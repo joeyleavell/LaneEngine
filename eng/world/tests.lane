@@ -1,0 +1,542 @@
+// Tests: handles and generations, hierarchy order through creates, destroys
+// and reparenting, world transforms against a scalar reference, dirty
+// subtrees, interpolation, render rows and the per-frame cap.
+//
+//   lane test eng/world
+
+import std.mem;
+import std.cpu;
+import eng.asset;
+import eng.render.data;
+
+fn hash(x: u32) -> u32
+{
+    var h = x * 0x9E3779B1;
+    h ^= h >> 15;
+    h *= 0x85EBCA77;
+    h ^= h >> 13;
+    return h;
+}
+
+fn unit(x: u32) -> f32 { return f32(hash(x) & 0xFFFFFF) / 16777216.0; }
+
+fn random_transform(seed: u32) -> Transform
+{
+    return {
+        position = f32x3(
+            unit(seed) * 4.0 - 2.0,
+            unit(seed + 1) * 4.0 - 2.0,
+            unit(seed + 2) * 4.0 - 2.0,
+        ),
+        rotation = quat_axis_angle(
+            f32x3(unit(seed + 3) - 0.5, unit(seed + 4) - 0.5, unit(seed + 5) + 0.1),
+            unit(seed + 6) * 6.0,
+        ),
+        scale = 0.5 + unit(seed + 7),
+    };
+}
+
+// The world transform from the locals, walking up to the root.
+fn reference(w: *const World, e: Entity) -> Transform
+{
+    let p = parent_of(w, e);
+    let l = local_of(w, e);
+    if (is_none(p)) { return l; }
+    return compose(reference(w, p), l);
+}
+
+fn near(a: Transform, b: Transform, eps: f32) -> bool
+{
+    // q and -q are the same rotation
+    let dq = min(length(a.rotation - b.rotation), length(a.rotation + b.rotation));
+    return length(a.position - b.position) <= eps * (1.0 + length(b.position))
+        && dq <= eps
+        && abs(a.scale - b.scale) <= eps * b.scale;
+}
+
+// Every invariant of the tables.
+fn check_tables(w: *const World)
+{
+    expect(w.level_start[0] == 0);
+    expect(w.level_start[MAX_DEPTH] == w.count);
+    expect(w.count + w.free_count == w.capacity);
+    for (d in 0..MAX_DEPTH)
+    {
+        expect(w.level_start[d] <= w.level_start[d + 1]);
+        for (r in w.level_start[d]..w.level_start[d + 1])
+        {
+            let s = w.rows.slot[r];
+            expect(w.row_of[s] == r);
+            expect(u32(w.depth[s]) == d);
+            let p = w.parent[s];
+            if (d == 0)
+            {
+                expect(p == NO_ROW);
+                expect(w.rows.parent_row[r] == NO_ROW);
+            }
+            else
+            {
+                expect(p != NO_ROW);
+                expect(w.rows.parent_row[r] == w.row_of[p]);
+                expect(w.rows.parent_row[r] < r);   // parents come first
+                expect(u32(w.depth[p]) + 1 == d);
+            }
+            // s is in its parent's list of children
+            if (p != NO_ROW)
+            {
+                var found = false;
+                var c = w.first_child[p];
+                while (c != NO_ROW)
+                {
+                    if (c == s) { found = true; }
+                    c = w.next_sibling[c];
+                }
+                expect(found);
+            }
+        }
+    }
+}
+
+fn check_transforms(w: *const World, eps: f32)
+{
+    for (r in 0..w.count)
+    {
+        let e = entity_at(w, r);
+        expect(near(world_of(w, e), reference(w, e), eps));
+    }
+}
+
+test "handles: reuse bumps the generation, stale handles are refused"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var w = make(&arena, { capacity = 8, render_rows = 8 });
+    expect(!valid(&w, NONE));
+    let a = create(&w, NONE, IDENTITY);
+    let b = create(&w, NONE, IDENTITY);
+    expect(valid(&w, a) && valid(&w, b));
+    expect(u32(a.index) == 0 && u32(b.index) == 1);
+    expect(u32(a.generation) == 1);
+    expect(destroy(&w, a));
+    expect(!valid(&w, a));
+    expect(!destroy(&w, a));                // twice: refused
+    let c = create(&w, NONE, IDENTITY);
+    expect(u32(c.index) == u32(a.index));   // the slot is reused...
+    expect(u32(c.generation) == 2);         // ...with a new generation
+    expect(!valid(&w, a) && valid(&w, c));
+    expect(!set_local(&w, a, IDENTITY));
+    expect(is_none(parent_of(&w, a)));
+
+    // Full: NONE, and nothing changes.
+    var made: u32 = 2;
+    while (!is_none(create(&w, NONE, IDENTITY))) { made += 1; }
+    expect(made == 8);
+    expect(w.count == 8);
+
+    // Generations are 12 bits and skip 0.
+    let e = entity_at(&w, 0);
+    var last = e;
+    for (i in 0..u32(4095))
+    {
+        expect(destroy(&w, last));
+        last = create(&w, NONE, IDENTITY);
+        expect(u32(last.index) == u32(e.index));
+        expect(u32(last.generation) != 0);
+    }
+    expect(u32(last.generation) == u32(e.generation));   // 4095 generations, then around
+}
+
+test "hierarchy: parents before children through creates, destroys and reparents"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var w = make(&arena, { capacity = 600, render_rows = 600 });
+    var live: [600]Entity = undefined;
+    var n: u32 = 0;
+    for (i in 0..u32(400))
+    {
+        // a random parent among the live ones, or a root
+        var p = NONE;
+        if (n > 0 && hash(i) % 5 != 0) { p = live[hash(i + 77) % n]; }
+        let e = create(&w, p, random_transform(i * 8));
+        if (!is_none(e))
+        {
+            live[n] = e;
+            n += 1;
+        }
+    }
+    expect(n > 300);
+    check_tables(&w);
+
+    var refused: u32 = 0;
+    for (i in 0..u32(300))
+    {
+        let e = live[hash(i * 3 + 1) % n];
+        let p = select(hash(i) % 7 == 0, NONE, live[hash(i * 3 + 2) % n]);
+        if (!valid(&w, e) || (!is_none(p) && !valid(&w, p))) { continue; }
+        if (!set_parent(&w, e, p, hash(i) % 2 == 0))
+        {
+            refused += 1;
+        }
+        else if (!is_none(p))
+        {
+            expect(same(parent_of(&w, e), p));
+        }
+        check_tables(&w);
+        if (i % 10 == 0)
+        {
+            destroy(&w, live[hash(i + 999) % n]);
+            check_tables(&w);
+        }
+    }
+    expect(refused > 0);   // some were cycles (e above p) or e itself
+
+    // A cycle is refused and changes nothing.
+    let root = create(&w, NONE, IDENTITY);
+    let child = create(&w, root, IDENTITY);
+    let grandchild = create(&w, child, IDENTITY);
+    expect(!set_parent(&w, root, grandchild, false));
+    expect(!set_parent(&w, root, root, false));
+    expect(same(parent_of(&w, grandchild), child));
+    check_tables(&w);
+
+    // Depth is capped.
+    var chain = root;
+    var depth: u32 = 0;
+    while (depth < MAX_DEPTH + 2)
+    {
+        let next = create(&w, chain, IDENTITY);
+        if (is_none(next)) { break; }
+        chain = next;
+        depth += 1;
+    }
+    expect(depth_of(&w, chain) == MAX_DEPTH - 1);
+    expect(!set_parent(&w, root, grandchild, false) && !set_parent(&w, child, chain, false));
+    check_tables(&w);
+}
+
+test "transforms: world matches a scalar reference, and only dirty subtrees move"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var w = make(&arena, { capacity = 512, render_rows = 512 });
+    var live: [512]Entity = undefined;
+    var n: u32 = 0;
+    for (i in 0..u32(500))
+    {
+        var p = NONE;
+        if (n > 0 && hash(i + 5) % 9 != 0) { p = live[hash(i + 11) % n]; }
+        let e = create(&w, p, random_transform(i * 8 + 3));
+        if (!is_none(e))
+        {
+            live[n] = e;
+            n += 1;
+        }
+    }
+    expect(update(&w) == w.count);   // everything is new
+    check_transforms(&w, 1.0e-4);
+    expect(update(&w) == 0);         // nothing changed
+
+    // One entity's local changes: it and its subtree move, nothing else.
+    let e = live[3];
+    let (subtree, _) = collect_subtree(&w, u32(e.index));
+    expect(set_local(&w, e, random_transform(12345)));
+    expect(update(&w) == subtree);
+    expect(w.stats.dirty == 1);
+    check_transforms(&w, 1.0e-4);
+
+    // Reparenting keeping the world transform: it stays where it was.
+    var moved = live[7];
+    var target = live[100];
+    var tries: u32 = 0;
+    while (!set_parent(&w, moved, target, true) && tries < 50)
+    {
+        tries += 1;
+        moved = live[hash(tries) % n];
+        target = live[hash(tries + 1000) % n];
+    }
+    let before = world_of(&w, moved);
+    update(&w);
+    expect(near(world_of(&w, moved), before, 1.0e-3));
+    check_transforms(&w, 1.0e-4);
+
+    // Many changes at once.
+    for (i in 0..n)
+    {
+        if (hash(i + 4242) % 3 == 0) { set_local(&w, live[i], random_transform(i * 8 + 999)); }
+    }
+    update(&w);
+    check_transforms(&w, 1.0e-4);
+}
+
+test "interpolation: between the last two updates; teleports do not interpolate"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var w = make(&arena, { capacity = 16, render_rows = 16 });
+    let parent = create(&w, NONE, IDENTITY);
+    let e = create(
+        &w,
+        parent,
+        { position = f32x3(1.0, 0.0, 0.0), rotation = IDENTITY.rotation, scale = 1.0 },
+    );
+    update(&w);
+    // New entities start where they are: no interpolation from nowhere.
+    expect(near(interpolated_of(&w, e, 0.0), world_of(&w, e), 1.0e-6));
+
+    // The parent moves 10 along x and turns a quarter around y.
+    let quarter = quat_axis_angle(f32x3(0.0, 1.0, 0.0), 1.5707963);
+    set_local(&w, parent, { position = f32x3(10.0, 0.0, 0.0), rotation = quarter, scale = 1.0 });
+    update(&w);
+    let a = interpolated_of(&w, e, 0.0);
+    let b = interpolated_of(&w, e, 1.0);
+    let mid = interpolated_of(&w, e, 0.5);
+    expect(
+        near(
+            a,
+            { position = f32x3(1.0, 0.0, 0.0), rotation = IDENTITY.rotation, scale = 1.0 },
+            1.0e-5,
+        ),
+    );
+    expect(near(b, world_of(&w, e), 1.0e-6));
+    expect(length(mid.position - (a.position + b.position) * 0.5) < 1.0e-5);
+    expect(
+        near(
+            { position = mid.position, rotation = mid.rotation, scale = 1.0 },
+            {
+                position = mid.position,
+                rotation = nlerp(IDENTITY.rotation, quarter, 0.5),
+                scale = 1.0,
+            },
+            1.0e-5,
+        ),
+    );
+
+    // A step with no change: both ends meet.
+    update(&w);
+    expect(near(interpolated_of(&w, e, 0.0), world_of(&w, e), 1.0e-6));
+
+    // A teleport (and everything under it) jumps.
+    teleport(
+        &w,
+        parent,
+        { position = f32x3(-50.0, 0.0, 0.0), rotation = IDENTITY.rotation, scale = 1.0 },
+    );
+    update(&w);
+    expect(near(interpolated_of(&w, e, 0.0), world_of(&w, e), 1.0e-6));
+    expect(abs(world_of(&w, e).position.x + 49.0) < 1.0e-4);
+
+    // What sync writes is the same interpolation, packed.
+    expect(attach_mesh(&w, e, 3, 5));
+    set_local(&w, parent, IDENTITY);
+    update(&w);
+    let n = collect(&w, 0.25, data.MAX_UPDATES);
+    expect(n == 1);
+    let want = interpolated_of(&w, e, 0.25);
+    expect(length(w.out_ps[0].xyz - want.position) < 1.0e-4);
+    let q = unpack_quat(w.out_rot[0]);
+    expect(min(length(q - want.rotation), length(q + want.rotation)) < 1.0e-3);
+}
+
+test "render rows: written when moved and once when stopped, at most the cap a frame"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    let total: u32 = data.MAX_UPDATES + 904;
+    var w = make(&arena, { capacity = total + 8, render_rows = total });
+    let root = create(&w, NONE, IDENTITY);
+    for (i in 0..total)
+    {
+        let e = create(&w, root, random_transform(i));
+        expect(attach_mesh(&w, e, 0, 0));
+    }
+    expect(collect(&w, 1.0, data.MAX_UPDATES) == 0);   // not computed yet: nothing to write
+    update(&w);
+
+    // Everything moved: the cap, then the rest and the first again (they still move).
+    var seen = mem.alloc(&arena, u32, u64(total));
+    var n = collect(&w, 1.0, data.MAX_UPDATES);
+    expect(n == data.MAX_UPDATES);
+    expect(w.stats.deferred == 904);
+    for (i in 0..n) { seen[w.rows.render_row[w.out_list[i]]] += 1; }
+    n = collect(&w, 1.0, data.MAX_UPDATES);
+    expect(n == data.MAX_UPDATES);
+    for (i in 0..n) { seen[w.rows.render_row[w.out_list[i]]] += 1; }
+    for (i in 0..total) { expect(seen[i] >= 1); }   // every row had its turn in two frames
+
+    // A step where nothing changes: each row is written once more, then never.
+    update(&w);
+    var written: u32 = 0;
+    var frames: u32 = 0;
+    while (frames < 5)
+    {
+        written += collect(&w, 0.5, data.MAX_UPDATES);
+        frames += 1;
+    }
+    expect(written == total);
+    expect(collect(&w, 0.5, data.MAX_UPDATES) == 0);
+
+    // One subtree moves: just its rows.
+    let mover = entity_at(&w, 5);
+    set_local(&w, mover, random_transform(777));
+    update(&w);
+    expect(collect(&w, 0.5, data.MAX_UPDATES) == 1);
+}
+
+test "destroy: subtrees go, their render rows are cleared once, then reused"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var w = make(&arena, { capacity = 64, render_rows = 4 });
+    let root = create(&w, NONE, IDENTITY);
+    let a = create(&w, root, IDENTITY);
+    let b = create(&w, a, IDENTITY);
+    let c = create(&w, root, IDENTITY);
+    expect(attach_mesh(&w, a, 1, 1) && attach_mesh(&w, b, 1, 1) && attach_mesh(&w, c, 1, 1));
+    let d = create(&w, NONE, IDENTITY);
+    expect(attach_mesh(&w, d, 1, 1));
+    let full = create(&w, NONE, IDENTITY);
+    expect(!attach_mesh(&w, full, 1, 1));   // 4 render rows
+    update(&w);
+    expect(destroy(&w, a));
+    expect(!valid(&w, a) && !valid(&w, b) && valid(&w, c));
+    expect(w.hide_count == 2);
+    check_tables(&w);
+    // The rows come back only after a sync cleared them.
+    expect(!attach_mesh(&w, full, 1, 1));
+    expect(w.free_row_count == 0);
+}
+
+test "spawn_asset: instances become children of one root"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var w = make(&arena, { capacity = 16, render_rows = 16 });
+    var instances: [3]asset.Instance = undefined;
+    for (i in 0..u32(3))
+    {
+        let t = random_transform(i * 8);
+        instances[i] = {
+            pos_scale = f32x4(t.position, t.scale),
+            rotation = data.pack_quat(t.rotation),
+            mesh = i,
+            material = 2 * i,
+        };
+    }
+    var a = asset.Asset{ .. };
+    a.instances = instances[..];
+    let place = random_transform(99);
+    let root = spawn_asset(&w, &a, 10, 20, NONE, place);
+    expect(!is_none(root));
+    expect(w.count == 4);
+    update(&w);
+    for (i in 0..u32(3))
+    {
+        let e = entity_at(&w, 1 + i);                       // level 1, after the root
+        expect(same(parent_of(&w, e), root));
+        let refs = bitcast(data.ObjectRefs, w.rows.refs[w.row_of[e.index]]);
+        expect(u32(refs.material) == u32(refs.mesh) * 2);   // 20 + 2i and 10 + i
+    }
+    check_transforms(&w, 1.0e-4);
+}
+
+test "set_locals: many at once, as set_local; stale handles skipped"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var w = make(&arena, { capacity = 64, render_rows = 64 });
+    // the same, one set_local at a time
+    var v = make(&arena, { capacity = 64, render_rows = 64 });
+    var es: [40]Entity = undefined;
+    var vs: [40]Entity = undefined;
+    for (i in 0..u32(40))
+    {
+        let p = select(i < 4, NONE, es[i / 4]);
+        let pv = select(i < 4, NONE, vs[i / 4]);
+        es[i] = create(&w, p, IDENTITY);
+        vs[i] = create(&v, pv, IDENTITY);
+    }
+    update(&w);
+    update(&v);
+    destroy(&w, es[38]);             // stale: skipped
+    destroy(&v, vs[38]);
+    var ps: [40]f32x4 = undefined;
+    var rot: [40]f32x4 = undefined;
+    for (i in 0..u32(40))
+    {
+        let t = random_transform(i * 8 + 5);
+        ps[i] = f32x4(t.position, t.scale);
+        rot[i] = t.rotation * 3.0;   // not unit: set_locals normalizes, as set_local does
+        if (i % 3 != 0)
+        {
+            set_local(&v, vs[i], { position = t.position, rotation = rot[i], scale = t.scale });
+        }
+    }
+    // every third one is left out
+    var picked: [40]Entity = undefined;
+    var pps: [40]f32x4 = undefined;
+    var prot: [40]f32x4 = undefined;
+    var n: u32 = 0;
+    for (i in 0..u32(40))
+    {
+        if (i % 3 == 0) { continue; }
+        picked[n] = es[i];
+        pps[n] = ps[i];
+        prot[n] = rot[i];
+        n += 1;
+    }
+    expect(set_locals(&w, picked[0..n], pps[0..n], prot[0..n]) == n - 1);   // es[38] is gone
+    expect(w.dirty_count == v.dirty_count);
+    expect(update(&w) == update(&v));
+    for (i in 0..u32(40))
+    {
+        if (i != 38) { expect(near(world_of(&w, es[i]), world_of(&v, vs[i]), 1.0e-6)); }
+    }
+    check_transforms(&w, 1.0e-4);
+}
+
+test "update on a pool: the same transforms as on one thread"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 4 });
+    var w = make(&arena, { capacity = 700, render_rows = 700 });
+    var v = make(&arena, { capacity = 700, render_rows = 700 });
+    use_pool(&w, &pool, 16);   // every level of 16 rows or more on the pool
+    var live: [700]Entity = undefined;
+    var lv: [700]Entity = undefined;
+    for (i in 0..u32(700))
+    {
+        let parent = select(i < 10, u32(0xFFFFFFFF), hash(i) % max(i, 1));
+        let t = random_transform(i * 8);
+        live[i] = create(&w, select(parent == 0xFFFFFFFF, NONE, live[min(parent, 699)]), t);
+        lv[i] = create(&v, select(parent == 0xFFFFFFFF, NONE, lv[min(parent, 699)]), t);
+        if (i % 2 == 0)
+        {
+            attach_mesh(&w, live[i], 0, 0);
+            attach_mesh(&v, lv[i], 0, 0);
+        }
+    }
+    expect(update(&w) == update(&v));
+    for (step in 0..u32(3))
+    {
+        for (i in 0..u32(700))
+        {
+            if (hash(i + step * 1000) % 4 == 0)
+            {
+                set_local(&w, live[i], random_transform(i + step * 7));
+                set_local(&v, lv[i], random_transform(i + step * 7));
+            }
+        }
+        expect(update(&w) == update(&v));
+        for (r in 0..w.count)
+        {
+            expect(w.rows.flags[r] == v.rows.flags[r]);
+            // bit for bit: the same code on one gang or many
+            expect(length(w.rows.world_ps[r] - v.rows.world_ps[r]) == 0.0);
+            expect(length(w.rows.world_rot[r] - v.rows.world_rot[r]) == 0.0);
+            expect(length(w.rows.prev_ps[r] - v.rows.prev_ps[r]) == 0.0);
+        }
+    }
+    check_transforms(&w, 1.0e-4);
+}

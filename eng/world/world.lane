@@ -1,0 +1,796 @@
+// eng.world: entities as rows of tables, a transform hierarchy, and the
+// render rows it keeps current.
+//
+// An entity is a 32-bit handle: a slot index and the slot's generation. Its
+// data lives in columns (structure of arrays), one row per live entity, and
+// the rows are kept in hierarchy order: level 0 (roots) first, then every
+// entity at depth 1, then depth 2, and so on. A parent's row is therefore
+// always before its children's, and the world transforms of one level only
+// read the level before it, so `update` is an SPMD pass per level.
+//
+// Adding or removing a row moves at most one row per deeper level (the first
+// row of each deeper level goes to that level's end, or the last to its
+// start), so structural changes cost O(depth), never O(entities).
+//
+// See README.md for the design and measured costs.
+
+import std.mem;
+import std.io;
+import std.meta;
+import std.cpu;
+import eng.render.data;
+
+pub const MAX_ENTITIES: u32 = 1 << 20;   // an Entity's index is 20 bits
+pub const MAX_DEPTH: u32 = 16;           // levels of the hierarchy
+pub const NO_ROW: u32 = 0xFFFFFFFF;
+
+// A handle. Generation 0 is never live, so the all-zero handle is NONE.
+pub packed struct Entity : u32
+{
+    index: u20,
+    generation: u12,
+}
+
+pub const NONE: Entity = { index = 0, generation = 0 };
+
+pub fn is_none(e: Entity) -> bool { return bitcast(u32, e) == 0; }
+
+pub fn same(a: Entity, b: Entity) -> bool { return bitcast(u32, a) == bitcast(u32, b); }
+
+// Position, rotation (a unit quaternion, xyzw) and uniform scale: TRS with a
+// uniform scale is closed under composition, and it is what a render row
+// holds (data.Object).
+pub struct Transform
+{
+    position: f32x3,
+    rotation: f32x4,
+    scale: f32,
+}
+
+pub const IDENTITY: Transform = {
+    position = f32x3(0.0, 0.0, 0.0),
+    rotation = f32x4(0.0, 0.0, 0.0, 1.0),
+    scale = 1.0,
+};
+
+// Per-row flags (the `flags` column).
+pub const DIRTY: u32 = 1;     // the local transform changed since the last update
+pub const SNAP: u32 = 2;      // ... and the change is a jump: do not interpolate across it
+pub const MOVED: u32 = 4;     // the world transform changed in the last update
+pub const SNAPPED: u32 = 8;   // ... with a jump
+pub const GPU: u32 = 16;      // the render row needs writing (see sync)
+
+// The columns, one entry per row. A row moves when the hierarchy changes;
+// `move_row` copies every field of this struct, through reflection, so a new
+// column is one line here and one in RowValues.
+pub struct Rows
+{
+    slot: []u32,         // the entity's slot (its handle's index)
+    parent_row: []u32,   // the parent's row (roots: NO_ROW)
+    flags: []u32,
+    local_ps: []f32x4,   // local position, uniform scale
+    local_rot: []f32x4,
+    world_ps: []f32x4,   // world transform after the last update
+    world_rot: []f32x4,
+    prev_ps: []f32x4,    // world transform after the update before (for interpolation)
+    prev_rot: []f32x4,
+    render_row: []u32,   // the entity's row in the renderer's object table, or NO_ROW
+    refs: []u32,         // its data.ObjectRefs (mesh, material, visible) as bits
+}
+
+// One row's values, field for field as Rows.
+pub struct RowValues
+{
+    slot: u32,
+    parent_row: u32,
+    flags: u32,
+    local_ps: f32x4,
+    local_rot: f32x4,
+    world_ps: f32x4,
+    world_rot: f32x4,
+    prev_ps: f32x4,
+    prev_rot: f32x4,
+    render_row: u32,
+    refs: u32,
+}
+
+pub struct Desc
+{
+    capacity: u32 = 65536,      // entities
+    render_rows: u32 = 65536,   // entities with a mesh at once (renderer rows reserved by bind)
+}
+
+// What the last update and sync did, for display.
+pub struct Stats
+{
+    dirty: u32,      // entities whose local transform changed (set_local) before the last update
+    moved: u32,      // entities whose world transform the last update changed (dirty subtrees)
+    emitted: u32,    // render-row updates the last sync wrote
+    deferred: u32,   // render rows still waiting after the last sync (over the cap)
+    hidden: u32,     // render rows the last sync cleared (destroyed or detached)
+}
+
+pub struct World
+{
+    capacity: u32,
+    count: u32,                        // live entities = rows in use
+    level_start: [MAX_DEPTH + 1]u32,   // level d is rows level_start[d]..level_start[d + 1]
+    rows: Rows,
+
+    // By slot (stable while the entity lives).
+    generation: []u16,
+    row_of: []u32,        // NO_ROW: the slot is free
+    depth: []u8,
+    parent: []u32,        // parent's slot, or NO_ROW
+    first_child: []u32,   // children: a doubly linked list through next/prev_sibling
+    next_sibling: []u32,
+    prev_sibling: []u32,
+    free_slots: []u32,    // a stack
+    free_count: u32,
+    queue: []u32,         // scratch for walking a subtree
+
+    // Render rows: the world's share of the renderer's object table, reserved by bind.
+    render_first: u32,   // the first renderer row the world owns
+    render_capacity: u32,
+    render_next: u32,    // rows below this have been handed out
+    free_rows: []u32,    // rows handed back, cleared on the GPU, ready again
+    free_row_count: u32,
+    hide: []u32,         // rows to clear on the GPU at the next sync
+    hide_count: u32,
+    bound: bool,
+
+    // sync's scratch (render_capacity entries each) and its round-robin start
+    out_list: []u32,
+    out_ps: []f32x4,
+    out_rot: []u32x2,
+    cursor: u32,
+    dirty_count: u32,     // set_local calls since the last update (entities)
+    stats: Stats,
+    pool: *cpu.Pool,      // null: updates run on the calling thread (use_pool)
+    parallel_rows: u32,   // levels this big or more go to the pool
+    moved: []u32,         // the pool's per-gang counts
+    arena: *mem.Arena,
+}
+
+// ---------------------------------------------------------------------------
+// Creating the world
+
+pub fn make(arena: *mem.Arena, desc: Desc) -> World
+{
+    let cap = min(desc.capacity, MAX_ENTITIES);
+    let n = u64(cap);
+    let rr = u64(desc.render_rows);
+    var w = World{
+        capacity = cap,
+        count = 0,
+        rows = {
+            slot = mem.alloc(arena, u32, n),
+            parent_row = mem.alloc(arena, u32, n),
+            flags = mem.alloc(arena, u32, n),
+            local_ps = mem.alloc(arena, f32x4, n),
+            local_rot = mem.alloc(arena, f32x4, n),
+            world_ps = mem.alloc(arena, f32x4, n),
+            world_rot = mem.alloc(arena, f32x4, n),
+            prev_ps = mem.alloc(arena, f32x4, n),
+            prev_rot = mem.alloc(arena, f32x4, n),
+            render_row = mem.alloc(arena, u32, n),
+            refs = mem.alloc(arena, u32, n),
+        },
+        generation = mem.alloc(arena, u16, n),
+        row_of = mem.alloc(arena, u32, n),
+        depth = mem.alloc(arena, u8, n),
+        parent = mem.alloc(arena, u32, n),
+        first_child = mem.alloc(arena, u32, n),
+        next_sibling = mem.alloc(arena, u32, n),
+        prev_sibling = mem.alloc(arena, u32, n),
+        free_slots = mem.alloc(arena, u32, n),
+        free_count = cap,
+        queue = mem.alloc(arena, u32, n),
+        render_capacity = desc.render_rows,
+        free_rows = mem.alloc(arena, u32, rr),
+        hide = mem.alloc(arena, u32, rr),
+        out_list = mem.alloc(arena, u32, rr),
+        out_ps = mem.alloc(arena, f32x4, rr),
+        out_rot = mem.alloc(arena, u32x2, rr),
+        pool = null,
+        arena = arena,
+        ..
+    };
+    for (s in 0..cap)
+    {
+        w.row_of[s] = NO_ROW;
+        w.free_slots[s] = cap - 1 - s;   // slot 0 comes off the stack first
+    }
+    return w;
+}
+
+// ---------------------------------------------------------------------------
+// Handles
+
+pub fn valid(w: *const World, e: Entity) -> bool
+{
+    let s = u32(e.index);
+    return !is_none(e)
+        && s < w.capacity
+        && w.row_of[s] != NO_ROW
+        && u32(w.generation[s]) == u32(e.generation);
+}
+
+// Slot s's row (NO_ROW for NO_ROW).
+fn row_or_none(w: *const World, s: u32) -> u32
+{
+    if (s == NO_ROW) { return NO_ROW; }
+    return w.row_of[s];
+}
+
+fn handle(w: *const World, s: u32) -> Entity
+{
+    return { index = trunc(u20, s), generation = trunc(u12, w.generation[s]) };
+}
+
+// The entity in a row (for walking the tables in order).
+pub fn entity_at(w: *const World, row: u32) -> Entity { return handle(w, w.rows.slot[row]); }
+
+pub fn parent_of(w: *const World, e: Entity) -> Entity
+{
+    if (!valid(w, e)) { return NONE; }
+    let p = w.parent[e.index];
+    if (p == NO_ROW) { return NONE; }
+    return handle(w, p);
+}
+
+pub fn depth_of(w: *const World, e: Entity) -> u32
+{
+    if (!valid(w, e)) { return 0; }
+    return u32(w.depth[e.index]);
+}
+
+pub fn row_of(w: *const World, e: Entity) -> u32
+{
+    if (!valid(w, e)) { return NO_ROW; }
+    return w.row_of[e.index];
+}
+
+// ---------------------------------------------------------------------------
+// Rows in hierarchy order
+
+fn read_row(w: *const World, r: u32) -> RowValues
+{
+    var v = RowValues{ .. };
+    comptime for (i in 0..meta.field_count(Rows))
+    {
+        let column = slice(meta.field(&w.rows, i), 1)[0];
+        slice(meta.field(&v, i), 1)[0] = column[r];
+    }
+    return v;
+}
+
+fn write_row(w: *World, r: u32, v: *const RowValues)
+{
+    comptime for (i in 0..meta.field_count(Rows))
+    {
+        let column = slice(meta.field(&w.rows, i), 1)[0];
+        column[r] = slice(meta.field(v, i), 1)[0];
+    }
+}
+
+// Every child of slot s that has a row points its parent_row at `row`.
+fn point_children(w: *World, s: u32, row: u32)
+{
+    var c = w.first_child[s];
+    while (c != NO_ROW)
+    {
+        let cr = w.row_of[c];
+        if (cr != NO_ROW) { w.rows.parent_row[cr] = row; }
+        c = w.next_sibling[c];
+    }
+}
+
+fn move_row(w: *World, from: u32, to: u32)
+{
+    let v = read_row(w, from);
+    write_row(w, to, &v);
+    w.row_of[v.slot] = to;
+    point_children(w, v.slot, to);
+}
+
+// A free row at the end of level d. Each deeper level gives its first row to
+// its own end: one move per non-empty deeper level.
+fn insert_row(w: *World, d: u32) -> u32
+{
+    var hole = w.count;
+    var k = MAX_DEPTH - 1;
+    while (k > d)
+    {
+        let s = w.level_start[k];
+        if (s < w.level_start[k + 1])
+        {
+            move_row(w, s, hole);
+            hole = s;
+        }
+        k -= 1;
+    }
+    for (j in d + 1..MAX_DEPTH + 1) { w.level_start[j] += 1; }
+    w.count += 1;
+    return hole;
+}
+
+// Removes row r of level d: the level's last row fills it, and each deeper
+// level gives its last row to the hole before its start.
+fn remove_row(w: *World, r: u32, d: u32)
+{
+    let last = w.level_start[d + 1] - 1;
+    if (r != last) { move_row(w, last, r); }
+    var hole = last;
+    for (k in d + 1..MAX_DEPTH)
+    {
+        let s = w.level_start[k];
+        let e = w.level_start[k + 1];
+        if (s < e)
+        {
+            move_row(w, e - 1, hole);
+            hole = e - 1;
+        }
+    }
+    for (j in d + 1..MAX_DEPTH + 1) { w.level_start[j] -= 1; }
+    w.count -= 1;
+}
+
+fn link_child(w: *World, p: u32, s: u32)
+{
+    w.parent[s] = p;
+    w.prev_sibling[s] = NO_ROW;
+    if (p == NO_ROW)
+    {
+        w.next_sibling[s] = NO_ROW;
+        return;
+    }
+    let head = w.first_child[p];
+    w.next_sibling[s] = head;
+    if (head != NO_ROW) { w.prev_sibling[head] = s; }
+    w.first_child[p] = s;
+}
+
+fn unlink_child(w: *World, s: u32)
+{
+    let p = w.parent[s];
+    let prev = w.prev_sibling[s];
+    let next = w.next_sibling[s];
+    if (prev != NO_ROW)
+    {
+        w.next_sibling[prev] = next;
+    }
+    else if (p != NO_ROW)
+    {
+        w.first_child[p] = next;
+    }
+    if (next != NO_ROW) { w.prev_sibling[next] = prev; }
+    w.parent[s] = NO_ROW;
+    w.prev_sibling[s] = NO_ROW;
+    w.next_sibling[s] = NO_ROW;
+}
+
+// The subtree under slot s, s first, in breadth-first order (parents before
+// children), into w.queue. Returns its size and its deepest depth.
+fn collect_subtree(w: *World, s: u32) -> (u32, u32)
+{
+    w.queue[0] = s;
+    var n: u32 = 1;
+    var i: u32 = 0;
+    var deepest = u32(w.depth[s]);
+    while (i < n)
+    {
+        let q = w.queue[i];
+        deepest = max(deepest, u32(w.depth[q]));
+        var c = w.first_child[q];
+        while (c != NO_ROW)
+        {
+            w.queue[n] = c;
+            n += 1;
+            c = w.next_sibling[c];
+        }
+        i += 1;
+    }
+    return (n, deepest);
+}
+
+// ---------------------------------------------------------------------------
+// Entities
+
+fn pack_local(t: Transform) -> (f32x4, f32x4)
+{
+    return (f32x4(t.position, t.scale), normalize_quat(t.rotation));
+}
+
+// A new entity under `parent` (NONE: a root) with the local transform
+// `local`. NONE when the world is full, the parent is not live or the
+// hierarchy would be deeper than MAX_DEPTH. Its world transform is computed
+// by the next update; it does not interpolate in from anywhere.
+pub fn create(w: *World, parent: Entity, local: Transform) -> Entity
+{
+    if (w.free_count == 0) { return NONE; }
+    var p = NO_ROW;
+    var d: u32 = 0;
+    if (!is_none(parent))
+    {
+        if (!valid(w, parent)) { return NONE; }
+        p = u32(parent.index);
+        d = u32(w.depth[p]) + 1;
+        if (d >= MAX_DEPTH) { return NONE; }
+    }
+    w.free_count -= 1;
+    let s = w.free_slots[w.free_count];
+    var g = u32(w.generation[s]) + 1;
+    if (g > 0xFFF) { g = 1; }   // generations are 12 bits, and 0 is never live
+    w.generation[s] = trunc(u16, g);
+    w.depth[s] = trunc(u8, d);
+    w.first_child[s] = NO_ROW;
+    link_child(w, p, s);
+    let r = insert_row(w, d);   // may move the parent's row: read it after
+    let (ps, rot) = pack_local(local);
+    let v = RowValues{
+        slot = s,
+        parent_row = row_or_none(w, p),
+        flags = DIRTY | SNAP,
+        local_ps = ps,
+        local_rot = rot,
+        world_ps = ps,
+        world_rot = rot,
+        prev_ps = ps,
+        prev_rot = rot,
+        render_row = NO_ROW,
+        refs = 0,
+    };
+    write_row(w, r, &v);
+    w.row_of[s] = r;
+    w.dirty_count += 1;
+    return handle(w, s);
+}
+
+// Destroys e and everything under it. Their render rows are cleared at the
+// next sync. False for a handle that is not live.
+pub fn destroy(w: *World, e: Entity) -> bool
+{
+    if (!valid(w, e)) { return false; }
+    let root = u32(e.index);
+    unlink_child(w, root);
+    let (n, _) = collect_subtree(w, root);
+    // Deepest first: a row is removed once nothing under it has a row.
+    var i = n;
+    while (i > 0)
+    {
+        i -= 1;
+        let s = w.queue[i];
+        let r = w.row_of[s];
+        let rr = w.rows.render_row[r];
+        if (rr != NO_ROW) { release_render_row(w, rr); }
+        w.row_of[s] = NO_ROW;   // first: a parent moved by the removal must not point at r
+        remove_row(w, r, u32(w.depth[s]));
+        w.first_child[s] = NO_ROW;
+        w.parent[s] = NO_ROW;
+        w.free_slots[w.free_count] = s;
+        w.free_count += 1;
+    }
+    return true;
+}
+
+// The local transform (relative to the parent), from the next update on.
+pub fn set_local(w: *World, e: Entity, local: Transform) -> bool
+{
+    return put_local(w, e, local, DIRTY);
+}
+
+// As set_local, but a jump: rendering does not interpolate across it.
+pub fn teleport(w: *World, e: Entity, local: Transform) -> bool
+{
+    return put_local(w, e, local, DIRTY | SNAP);
+}
+
+fn put_local(w: *World, e: Entity, local: Transform, flags: u32) -> bool
+{
+    if (!valid(w, e)) { return false; }
+    let r = w.row_of[e.index];
+    let (ps, rot) = pack_local(local);
+    w.rows.local_ps[r] = ps;
+    w.rows.local_rot[r] = rot;
+    let f = w.rows.flags[r];
+    if (f & DIRTY == 0) { w.dirty_count += 1; }
+    w.rows.flags[r] = f | flags;
+    return true;
+}
+
+// Many local transforms at once (position and uniform scale, rotation), one
+// SPMD pass: what set_local does for each of `entities`. Handles that are not
+// live are skipped. Returns how many were set.
+pub fn set_locals(
+    w: *World,
+    entities: []const Entity,
+    pos_scale: []const f32x4,
+    rotation: []const f32x4,
+) -> u32
+{
+    expect(len(pos_scale) == len(entities) && len(rotation) == len(entities));
+    let raw = slice(ptr_cast(u32, entities.ptr), len(entities));
+    let counts = put_locals(
+        raw,
+        pos_scale,
+        rotation,
+        w.capacity,
+        w.generation,
+        w.row_of,
+        w.rows.local_ps,
+        w.rows.local_rot,
+        w.rows.flags,
+    );
+    w.dirty_count += counts.y;
+    return counts.x;
+}
+
+spmd fn put_locals(
+    entities: uniform []const u32,
+    pos_scale: uniform []const f32x4,
+    rotation: uniform []const f32x4,
+    capacity: uniform u32,
+    generation: uniform []const u16,
+    row_of: uniform []const u32,
+    local_ps: uniform []f32x4,
+    local_rot: uniform []f32x4,
+    flags: uniform []u32,
+) -> uniform u32x2   // set, and newly dirty
+{
+    var set: uniform u32 = 0;
+    var newly: uniform u32 = 0;
+    foreach (i in 0..trunc(u32, len(entities)))
+    {
+        let e = entities[i];
+        let s = e & 0xFFFFF;
+        let g = e >> 20;
+        let in_range = g != 0 && s < capacity;
+        let slot = select(in_range, s, u32(0));
+        let row = gather(row_of, slot);
+        let live = in_range && row != NO_ROW && u32(gather(generation, slot)) == g;
+        let r = select(live, row, u32(0));
+        let f = gather(flags, r);
+        if (live)
+        {
+            let q = rotation[i];
+            scatter(local_ps, r, pos_scale[i]);
+            scatter(local_rot, r, q / sqrt(dot(q, q)));
+            scatter(flags, r, f | DIRTY);
+        }
+        newly += reduce_add(select(live && f & DIRTY == 0, u32(1), u32(0)));
+        set += reduce_add(select(live, u32(1), u32(0)));
+    }
+    return u32x2(set, newly);
+}
+
+pub fn local_of(w: *const World, e: Entity) -> Transform
+{
+    if (!valid(w, e)) { return IDENTITY; }
+    let r = w.row_of[e.index];
+    let ps = w.rows.local_ps[r];
+    return { position = ps.xyz, rotation = w.rows.local_rot[r], scale = ps.w };
+}
+
+// The world transform as of the last update (set_local since then is not in it).
+pub fn world_of(w: *const World, e: Entity) -> Transform
+{
+    if (!valid(w, e)) { return IDENTITY; }
+    let r = w.row_of[e.index];
+    let ps = w.rows.world_ps[r];
+    return { position = ps.xyz, rotation = w.rows.world_rot[r], scale = ps.w };
+}
+
+// The world transform rendering uses: between the last two updates, at
+// `alpha` (0: the one before, 1: the last).
+pub fn interpolated_of(w: *const World, e: Entity, alpha: f32) -> Transform
+{
+    if (!valid(w, e)) { return IDENTITY; }
+    let r = w.row_of[e.index];
+    let a = w.rows.prev_ps[r];
+    let b = w.rows.world_ps[r];
+    let ps = a + (b - a) * alpha;
+    return {
+        position = ps.xyz,
+        rotation = nlerp(w.rows.prev_rot[r], w.rows.world_rot[r], alpha),
+        scale = ps.w,
+    };
+}
+
+// Moves e (and its subtree) under `parent` (NONE: make it a root). With
+// keep_world the local transform is changed so the world transform stays
+// where it was (as of the last update); without, the local transform stays
+// and the world transform jumps (not interpolated). False when either handle
+// is not live, when parent is e or under e, or when the subtree would be
+// deeper than MAX_DEPTH.
+pub fn set_parent(w: *World, e: Entity, parent: Entity, keep_world: bool) -> bool
+{
+    if (!valid(w, e)) { return false; }
+    let s = u32(e.index);
+    var p = NO_ROW;
+    var d: u32 = 0;
+    if (!is_none(parent))
+    {
+        if (!valid(w, parent)) { return false; }
+        p = u32(parent.index);
+        // No cycles: e must not be above the new parent.
+        var up = p;
+        while (up != NO_ROW)
+        {
+            if (up == s) { return false; }
+            up = w.parent[up];
+        }
+        d = u32(w.depth[p]) + 1;
+    }
+    let (n, deepest) = collect_subtree(w, s);
+    let old_d = u32(w.depth[s]);
+    if (deepest - old_d + d >= MAX_DEPTH) { return false; }
+
+    var local = local_of(w, e);
+    if (keep_world)
+    {
+        let mine = world_of(w, e);
+        local = mine;
+        if (p != NO_ROW) { local = relative(world_of(w, parent), mine); }
+    }
+    unlink_child(w, s);
+    link_child(w, p, s);
+
+    if (d == old_d)
+    {
+        w.rows.parent_row[w.row_of[s]] = row_or_none(w, p);
+    }
+    else
+    {
+        // Every row of the subtree changes level: out of its old level and
+        // into its new one, parents first (w.queue's order).
+        for (i in 0..n)
+        {
+            let q = w.queue[i];
+            let old_r = w.row_of[q];
+            var v = read_row(w, old_r);
+            w.row_of[q] = NO_ROW;   // first: a parent moved by the removal must not point at old_r
+            remove_row(w, old_r, u32(w.depth[q]));
+            let nd = u32(w.depth[q]) + d - old_d;
+            w.depth[q] = trunc(u8, nd);
+            let r = insert_row(w, nd);
+            let qp = w.parent[q];
+            v.parent_row = row_or_none(w, qp);
+            write_row(w, r, &v);
+            w.row_of[q] = r;
+            point_children(w, q, r);
+        }
+    }
+    return put_local(w, e, local, select(keep_world, DIRTY, DIRTY | SNAP));
+}
+
+// ---------------------------------------------------------------------------
+// Meshes: an entity with a mesh owns one of the world's render rows.
+
+// e is drawn with `mesh` and `material` (the renderer's ids). False when the
+// world's render rows are all in use.
+pub fn attach_mesh(w: *World, e: Entity, mesh: u32, material: u32) -> bool
+{
+    if (!valid(w, e)) { return false; }
+    let r = w.row_of[e.index];
+    if (w.rows.render_row[r] == NO_ROW)
+    {
+        var rr = NO_ROW;
+        if (w.free_row_count > 0)
+        {
+            w.free_row_count -= 1;
+            rr = w.free_rows[w.free_row_count];
+        }
+        else if (w.render_next < w.render_capacity)
+        {
+            rr = w.render_next;
+            w.render_next += 1;
+        }
+        else
+        {
+            return false;
+        }
+        w.rows.render_row[r] = rr;
+    }
+    var refs = data.ObjectRefs{ .. };
+    refs.mesh = trunc(u12, mesh);
+    refs.material = trunc(u12, material);
+    refs.visible = 1;
+    w.rows.refs[r] = bitcast(u32, refs);
+    // Written by the next sync, unless the world transform is not computed
+    // yet: then the next update asks for it.
+    let f = w.rows.flags[r];
+    if (f & DIRTY == 0) { w.rows.flags[r] = f | GPU; }
+    return true;
+}
+
+pub fn set_visible(w: *World, e: Entity, visible: bool) -> bool
+{
+    if (!valid(w, e)) { return false; }
+    let r = w.row_of[e.index];
+    if (w.rows.render_row[r] == NO_ROW) { return false; }
+    var refs = bitcast(data.ObjectRefs, w.rows.refs[r]);
+    refs.visible = u1(visible);
+    w.rows.refs[r] = bitcast(u32, refs);
+    w.rows.flags[r] |= GPU;
+    return true;
+}
+
+// e is no longer drawn; its render row is cleared at the next sync.
+pub fn detach_mesh(w: *World, e: Entity) -> bool
+{
+    if (!valid(w, e)) { return false; }
+    let r = w.row_of[e.index];
+    let rr = w.rows.render_row[r];
+    if (rr == NO_ROW) { return false; }
+    release_render_row(w, rr);
+    w.rows.render_row[r] = NO_ROW;
+    w.rows.refs[r] = 0;
+    w.rows.flags[r] &= ~GPU;
+    return true;
+}
+
+// The row is cleared on the GPU at the next sync, and only then handed out
+// again: a frame never writes one row twice.
+fn release_render_row(w: *World, rr: u32)
+{
+    w.hide[w.hide_count] = rr;
+    w.hide_count += 1;
+}
+
+// ---------------------------------------------------------------------------
+// Quaternions (host code; the SPMD forms are in transform.lane)
+
+pub fn normalize_quat(q: f32x4) -> f32x4
+{
+    let l = length(q);
+    return select(l > 0.0, q / l, f32x4(0.0, 0.0, 0.0, 1.0));
+}
+
+pub fn quat_mul(a: f32x4, b: f32x4) -> f32x4
+{
+    return f32x4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+pub fn quat_rotate(q: f32x4, v: f32x3) -> f32x3
+{
+    let t = cross(q.xyz, v) * 2.0;
+    return v + t * q.w + cross(q.xyz, t);
+}
+
+pub fn quat_conj(q: f32x4) -> f32x4 { return f32x4(-q.xyz, q.w); }
+
+pub fn quat_axis_angle(axis: f32x3, angle: f32) -> f32x4
+{
+    let a = normalize(axis);
+    return f32x4(a * sin(angle * 0.5), cos(angle * 0.5));
+}
+
+// Normalized linear interpolation along the shorter arc.
+pub fn nlerp(a: f32x4, b: f32x4, t: f32) -> f32x4
+{
+    let bb = select(dot(a, b) < 0.0, -b, b);
+    return normalize_quat(a + (bb - a) * t);
+}
+
+// parent then local: the child's world transform.
+pub fn compose(parent: Transform, local: Transform) -> Transform
+{
+    return {
+        position = parent.position + quat_rotate(parent.rotation, local.position * parent.scale),
+        rotation = normalize_quat(quat_mul(parent.rotation, local.rotation)),
+        scale = parent.scale * local.scale,
+    };
+}
+
+// The local transform that puts a child of `parent` at `world`.
+pub fn relative(parent: Transform, world: Transform) -> Transform
+{
+    let inv = quat_conj(parent.rotation);
+    let s = select(parent.scale != 0.0, 1.0 / parent.scale, 0.0);
+    return {
+        position = quat_rotate(inv, world.position - parent.position) * s,
+        rotation = normalize_quat(quat_mul(inv, world.rotation)),
+        scale = world.scale * s,
+    };
+}

@@ -1,0 +1,219 @@
+// World transforms: one SPMD pass per level of the hierarchy.
+//
+// Level d only reads level d - 1 (its parents), which the pass before has
+// finished, so the lanes of a level never depend on each other. Every row is
+// visited every update (its flags, its parent's flags), and the transform
+// math runs only in gangs where some lane's subtree is dirty: the cost is
+// bounded by the entity count and does not swing with what moved.
+
+import std.cpu;
+import std.mem;
+
+// SPMD quaternion math (the host forms are in world.lane).
+spmd fn q_mul(a: varying f32x4, b: varying f32x4) -> varying f32x4
+{
+    return f32x4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+spmd fn q_rotate(q: varying f32x4, v: varying f32x3) -> varying f32x3
+{
+    let t = cross(q.xyz, v) * 2.0;
+    return v + t * q.w + cross(q.xyz, t);
+}
+
+spmd fn q_normalize(q: varying f32x4) -> varying f32x4
+{
+    return q / sqrt(dot(q, q));
+}
+
+// Rows lo..hi of one level (`roots`: level 0, whose world transform is its
+// local one), on the calling thread. Returns how many rows moved. (Each
+// column is its own parameter: slices passed as parameters do not alias, so
+// the compiler keeps their pointers in registers.)
+spmd fn update_level(
+    lo: uniform u32,
+    hi: uniform u32,
+    roots: uniform bool,
+    parent_row: uniform []const u32,
+    flags: uniform []u32,
+    local_ps: uniform []const f32x4,
+    local_rot: uniform []const f32x4,
+    world_ps: uniform []f32x4,
+    world_rot: uniform []f32x4,
+    prev_ps: uniform []f32x4,
+    prev_rot: uniform []f32x4,
+    render_row: uniform []const u32,
+) -> uniform u32
+{
+    var moved: uniform u32 = 0;
+    foreach (r in lo..hi)
+    {
+        let f = flags[r];
+        var c = f & (DIRTY | SNAP);
+        if (!roots)
+        {
+            // The parent's MOVED / SNAPPED from this update become DIRTY / SNAP here.
+            let pf = gather(flags, parent_row[r]);
+            c |= (pf >> 2) & (DIRTY | SNAP);
+        }
+        let was = f & MOVED != 0;
+        let dirty = c & DIRTY != 0;
+        if (any(was || dirty))   // a real branch: gangs with nothing to do skip the math
+        {
+            // Last update's result becomes the start of the interpolation.
+            if (was)
+            {
+                prev_ps[r] = world_ps[r];
+                prev_rot[r] = world_rot[r];
+            }
+            if (any(dirty))
+            {
+                let lps = local_ps[r];
+                let lrot = local_rot[r];
+                var wps = lps;
+                var wrot = lrot;
+                if (!roots)
+                {
+                    let pr = parent_row[r];
+                    let pps = gather(world_ps, pr);
+                    let prot = gather(world_rot, pr);
+                    wps = f32x4(pps.xyz + q_rotate(prot, lps.xyz * pps.w), pps.w * lps.w);
+                    wrot = q_normalize(q_mul(prot, lrot));
+                }
+                if (dirty)
+                {
+                    world_ps[r] = wps;
+                    world_rot[r] = wrot;
+                    if (c & SNAP != 0)
+                    {
+                        prev_ps[r] = wps;
+                        prev_rot[r] = wrot;
+                    }
+                }
+            }
+        }
+        // A row with a mesh that moved, or stopped moving, has its render row
+        // written by the next sync. GPU stays set when the last sync left it.
+        let drawn = render_row[r] != NO_ROW;
+        let gpu = select(drawn && (was || dirty), GPU, u32(0));
+        flags[r] = (f & GPU) | gpu | (c << 2);
+        moved += reduce_add(select(dirty, u32(1), u32(0)));
+    }
+    return moved;
+}
+
+pub const GROUP: u32 = 256;
+
+// A level on every core: rows lo.. (the dispatch's count is the level's
+// size). Each workgroup writes how many of its rows moved.
+kernel update_rows(
+    lo: u32,
+    hi: u32,
+    roots: bool,
+    parent_row: []const u32,
+    flags: []u32,
+    local_ps: []const f32x4,
+    local_rot: []const f32x4,
+    world_ps: []f32x4,
+    world_rot: []f32x4,
+    prev_ps: []f32x4,
+    prev_rot: []f32x4,
+    render_row: []const u32,
+    moved: []u32,
+) grid(1) group(256)
+{
+    // Each gang takes its lane_count rows.
+    let first = lo + broadcast_first(global_id.x);
+    if (first < hi)
+    {
+        let m = update_level(
+            first,
+            min(first + lane_count, hi),
+            roots,
+            parent_row,
+            flags,
+            local_ps,
+            local_rot,
+            world_ps,
+            world_rot,
+            prev_ps,
+            prev_rot,
+            render_row,
+        );
+        moved[(first - lo) / lane_count] = m;
+    }
+}
+
+// Levels at least this big go to the pool, when the world has one (smaller
+// ones cost less than waking the pool's threads).
+pub const PARALLEL_ROWS: u32 = 32768;
+
+// From now on world.update runs levels of `min_rows` rows or more as a
+// kernel on `pool`'s threads (PARALLEL_ROWS is a good `min_rows`).
+pub fn use_pool(w: *World, pool: *cpu.Pool, min_rows: u32)
+{
+    w.pool = pool;
+    w.parallel_rows = max(min_rows, 1);
+}
+
+// The end of a simulation step: every entity whose local transform changed,
+// and everything under it, gets its new world transform; the world
+// transforms from before become the start of rendering's interpolation.
+// Returns how many entities moved.
+pub fn update(w: *World) -> u32
+{
+    var moved: u32 = 0;
+    for (d in 0..MAX_DEPTH)
+    {
+        let lo = w.level_start[d];
+        let hi = w.level_start[d + 1];
+        if (lo == hi) { break; }               // a level is empty only when every deeper one is
+        let c = w.rows;
+        if (w.pool != null && hi - lo >= w.parallel_rows)
+        {
+            let n = hi - lo;
+            let gangs = (n + 3) / 4 + GROUP;   // a count per gang, lane counts down to 4
+            if (u64(gangs) > len(w.moved)) { w.moved = mem.alloc(w.arena, u32, u64(gangs) * 2); }
+            let counts = w.moved[0..gangs];
+            for (i in 0..gangs) { counts[i] = 0; }
+            cpu.dispatch(
+                w.pool,
+                update_rows,
+                (n + GROUP - 1) / GROUP * GROUP,
+                lo,
+                hi,
+                d == 0,
+                c.parent_row,
+                c.flags,
+                c.local_ps,
+                c.local_rot,
+                c.world_ps,
+                c.world_rot,
+                c.prev_ps,
+                c.prev_rot,
+                c.render_row,
+                counts,
+            );
+            for (i in 0..gangs) { moved += counts[i]; }
+            continue;
+        }
+        moved += update_level(
+            lo,
+            hi,
+            d == 0,
+            c.parent_row,
+            c.flags,
+            c.local_ps,
+            c.local_rot,
+            c.world_ps,
+            c.world_rot,
+            c.prev_ps,
+            c.prev_rot,
+            c.render_row,
+        );
+    }
+    w.stats.dirty = w.dirty_count;
+    w.stats.moved = moved;
+    w.dirty_count = 0;
+    return moved;
+}

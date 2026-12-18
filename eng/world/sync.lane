@@ -1,0 +1,183 @@
+// Render rows: the renderer's object table follows the world.
+//
+// An entity with a mesh owns one of the world's render rows. A row is written
+// (render.set_object, a row update in the frame's upload slot) when its
+// entity moved in the last update, and once more when it stops, with the
+// world transform interpolated between the last two updates at the frame's
+// alpha. At most `cap` rows are written a frame (data.MAX_UPDATES, less what
+// the frame already used); the rest wait for the next frame, and the next
+// frame starts where this one stopped, so every row gets its turn.
+
+import std.mem;
+import eng.render;
+import eng.render.data;
+
+// Reserves the world's render rows at the end of the renderer's object table
+// (cleared: nothing is drawn until an entity gets a mesh). At load time:
+// render.add_objects waits for the GPU.
+pub fn bind(w: *World, r: *render.Renderer, scratch: *mem.Arena) -> bool
+{
+    let chunk = min(w.render_capacity, u32(16384));
+    let zeros = mem.alloc(scratch, data.Object, u64(chunk));   // visible = 0
+    var done: u32 = 0;
+    var first = NO_ROW;
+    while (done < w.render_capacity)
+    {
+        let n = min(chunk, w.render_capacity - done);
+        let (at, ok) = render.add_objects(r, zeros[0..n]);
+        if (!ok) { return false; }
+        if (done == 0) { first = at; }
+        done += n;
+    }
+    w.render_first = first;
+    w.bound = true;
+    return true;
+}
+
+spmd fn snorm16(x: varying f32) -> varying u32
+{
+    return bitcast(u32, i32(round(clamp(x, -1.0, 1.0) * 32767.0))) & 0xFFFF;
+}
+
+// The rows with GPU set in lo..hi, after the `n` already in `out`, until
+// `out` holds `cap`. Returns the new count.
+spmd fn pick(
+    flags: uniform []const u32,
+    lo: uniform u32,
+    hi: uniform u32,
+    out: uniform []u32,
+    count: uniform u32,
+    cap: uniform u32,
+) -> uniform u32
+{
+    var n = count;
+    foreach (r in lo..hi)
+    {
+        let want = flags[r] & GPU != 0;
+        if (n >= cap || !any(want)) { continue; }
+        let one = select(want, u32(1), u32(0));
+        let at = n + prefix_add(one);
+        if (want && at < cap) { scatter(out, at, r); }
+        n = min(n + reduce_add(one), cap);
+    }
+    return n;
+}
+
+// Each picked row's transform at `alpha` between the last two updates, as a
+// render row's position, scale and packed rotation. A row that did not move
+// in the last update is done once written (its two transforms are equal).
+spmd fn interpolate(
+    list: uniform []const u32,
+    n: uniform u32,
+    alpha: uniform f32,
+    rows: uniform Rows,
+    out_ps: uniform []f32x4,
+    out_rot: uniform []u32x2,
+)
+{
+    foreach (i in 0..n)
+    {
+        let r = list[i];
+        let a = gather(rows.prev_ps, r);
+        let b = gather(rows.world_ps, r);
+        let qa = gather(rows.prev_rot, r);
+        var qb = gather(rows.world_rot, r);
+        if (dot(qa, qb) < 0.0) { qb = -qb; }
+        let q = q_normalize(qa + (qb - qa) * alpha);
+        out_ps[i] = a + (b - a) * alpha;
+        out_rot[i] = u32x2(
+            snorm16(q.x) | (snorm16(q.y) << 16),
+            snorm16(q.z) | (snorm16(q.w) << 16),
+        );
+        let f = gather(rows.flags, r);
+        scatter(rows.flags, r, select(f & MOVED != 0, f, f & ~GPU));
+    }
+}
+
+// The render rows to write this frame, at most `cap`: their rows (in
+// w.out_list) and their positions and rotations (w.out_ps, w.out_rot).
+// Separate from sync so it runs without a renderer (tests).
+pub fn collect(w: *World, alpha: f32, cap: u32) -> u32
+{
+    let limit = min(cap, w.render_capacity);
+    let start = select(w.cursor < w.count, w.cursor, u32(0));
+    var n = pick(w.rows.flags, start, w.count, w.out_list, 0, limit);
+    if (n < limit) { n = pick(w.rows.flags, 0, start, w.out_list, n, limit); }
+    // Next frame starts after the last row written, when the cap cut this one short.
+    w.cursor = select(n == limit && n > 0, w.out_list[max(n, 1) - 1] + 1, u32(0));
+    interpolate(w.out_list, n, clamp(alpha, 0.0, 1.0), w.rows, w.out_ps, w.out_rot);
+    var left: u32 = 0;
+    if (n == limit)
+    {
+        for (r in 0..w.count) { left += select(w.rows.flags[r] & GPU != 0, u32(1), u32(0)); }
+        // (rows still moving stay set after being written: count only those not written)
+        for (i in 0..n) { left -= select(w.rows.flags[w.out_list[i]] & GPU != 0, u32(1), u32(0)); }
+    }
+    w.stats.emitted = n;
+    w.stats.deferred = left;
+    return n;
+}
+
+// Between render.begin_frame and render.end_frame: clears the render rows of
+// destroyed and detached entities, then writes the rows that moved, at
+// `alpha` between the last two updates, within what is left of the frame's
+// data.MAX_UPDATES. Returns false when the world is not bound.
+pub fn sync(w: *World, r: *render.Renderer, alpha: f32) -> bool
+{
+    if (!w.bound) { return false; }
+    let budget = data.MAX_UPDATES - min(r.pending, data.MAX_UPDATES);
+    let hides = min(w.hide_count, budget);
+    let clear = data.Object{ .. };
+    for (i in 0..hides)
+    {
+        let rr = w.hide[i];
+        render.set_object(r, w.render_first + rr, clear);
+        w.free_rows[w.free_row_count] = rr;
+        w.free_row_count += 1;
+    }
+    // Rows not cleared this frame (over the cap) wait for the next.
+    for (i in hides..w.hide_count) { w.hide[i - hides] = w.hide[i]; }
+    w.hide_count -= hides;
+    w.stats.hidden = hides;
+
+    let n = collect(w, alpha, budget - hides);
+    let dst = render.reserve_updates(r, n);
+    write_updates(
+        w.out_list[0..len(dst)],
+        w.out_ps,
+        w.out_rot,
+        w.rows.render_row,
+        w.rows.refs,
+        w.render_first,
+        dst,
+    );
+    return true;
+}
+
+// The picked rows as row updates, written in place in the frame's upload
+// slot (write-combined memory: whole entries, in order).
+spmd fn write_updates(
+    list: uniform []const u32,
+    out_ps: uniform []const f32x4,
+    out_rot: uniform []const u32x2,
+    render_row: uniform []const u32,
+    refs: uniform []const u32,
+    first: uniform u32,
+    dst: uniform []data.ObjectUpdate,
+)
+{
+    foreach (i in 0..trunc(u32, len(list)))
+    {
+        let row = list[i];
+        dst[i] = {
+            index = first + gather(render_row, row),
+            _pad = 0,
+            object = {
+                pos_scale = out_ps[i],
+                rotation = out_rot[i],
+                refs = bitcast(data.ObjectRefs, gather(refs, row)),
+                _pad = 0,
+            },
+        };
+    }
+}
