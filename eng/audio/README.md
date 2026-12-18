@@ -78,35 +78,22 @@ A COM method is an address in the object's vtable; `com.lane` reads it as an
 arguments, which the Win64 convention makes harmless when the method takes
 fewer) and calls it. This works in executables and under `lane run` alike.
 
-### Why the mixer runs on the game thread
+### The mixer thread
 
-The plan was a dedicated audio thread waiting on the WASAPI event. Lane cannot start one:
-`CreateThread` needs the address of a Lane function, and Lane has neither function-pointer
-values nor `@export` (the engine design notes say it does, but this compiler has no such
-attribute), and `std` has no thread primitive (`cpu.Pool` threads only run `cpu.dispatch`,
-which blocks its caller). Lane also has no atomics or fences yet (spec section 10.1 lists
-them; the compiler does not have them).
+The first `update` starts the mixer on a thread of its own (`cpu.spawn`), so
+the `Audio` must stay where it is from then on. The thread waits on the
+WASAPI event (once a device period, about 10 ms), applies the commands, mixes
+until the device is `latency_ms` (20) ahead, and goes back to waiting; with no
+device it looks again every 5 ms. The command and ended rings publish with
+`cpu.atomic_store(.release)` and read with `atomic_load(.acquire)`, so a
+command is complete before the mixer sees its head. `update` on the game
+thread only frees ended voices. `destroy` tells the thread to stop and joins
+it. A game loop that stalls (a window drag, a long load) no longer starves the
+device.
 
-Lane now has all three: `extern "C" fn` callbacks and function values,
-`cpu.spawn`/`cpu.join`, and `cpu.atomic_load`/`atomic_store` (Lane's spec 10.1
-and 12). Moving the mixer to its own thread is the next step; until then:
-
-So `update` mixes on the game thread, once a frame, keeping 40 ms queued in a 100 ms
-device buffer (a 60 Hz frame consumes about 17 ms). The cost: 40 ms of latency instead of
-about 10, and a game loop that stalls for longer than 40 ms (a window drag holds the
-message loop, a long load) underruns. The design is already split for a thread: the
-mixer side (`apply_commands`, `mix_block`, `feed`) touches only its own columns and the
-rings. To move it, Lane needs:
-
-1. **`cpu.spawn(&arena, f, args...) -> cpu.Thread`** (and `cpu.join`): a builtin like
-   `cpu.dispatch` that checks `args` against `fn f` and runs it on a new thread with
-   Lane's own context and MXCSR (denormals flushed). Function-pointer values in `fn` code
-   would do it too, and would also let COM be called without the import-slot patch.
-2. **CPU atomics**: `atomic_load(p, Order.acquire)` and `atomic_store(p, v, Order.release)`
-   on `u32`, for the ring heads. Today `push` relies on x86 keeping stores in order.
-
-Then the thread is `loop { WaitForSingleObject(event); apply_commands; mix; release }`
-with a 10 ms buffer.
+`Desc{ thread = false }` keeps the old way: `update` mixes on the game thread,
+40 ms ahead (the default `latency_ms` then), so a frame of 17 ms has slack.
+Without a device (tests, `--bench`) there is no thread either.
 
 ## Measured
 
@@ -147,13 +134,11 @@ mix, is a few microseconds (one `GetCurrentPadding`).
 - Sounds are decoded whole into one pool (`max_samples` f32, 64 MB by default); there is
   no unloading yet (the pool is append-only, like an arena).
 - When every voice is busy, `play` returns `NO_VOICE`; nothing is stolen.
-- The mixer runs from `update` on the game thread (above): 40 ms of latency, and stalls of
-  the game loop longer than that are heard.
 - Voices pause while no device is open.
 
 ## Next
 
-- An audio thread, once Lane can start one (above), and a 10 ms buffer.
+- A shorter device buffer (now `buffer_ms` 100) and latency, measured against underruns.
 - Streaming: music and long ambiences decoded a block ahead into a ring per voice instead
   of the pool, so a sound need not fit in memory.
 - OGG Vorbis and Opus decoding in Lane (in the asset baker, or streamed).

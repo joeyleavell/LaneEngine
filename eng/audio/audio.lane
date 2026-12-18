@@ -1,13 +1,13 @@
 // eng.audio: sounds, voices and a mixer, played through WASAPI.
 //
 // The game calls play/stop/set_* at any time; they write commands into a
-// single-producer, single-consumer ring and never block. update() (once a
-// frame) applies the commands, mixes as many fixed-size blocks as the device
-// needs to stay `latency_ms` ahead, and hands them to the device. Voices that
-// ended come back through a second ring, so a Voice handle (index and
-// generation) goes stale instead of pointing at someone else's sound.
-//
-// See README.md for why the mixer runs on the game thread for now.
+// single-producer, single-consumer ring and never block. The mixer, on its
+// own thread (started by the first update()), wakes on every device period,
+// applies the commands, mixes as many fixed-size blocks as the device needs
+// to stay `latency_ms` ahead, and hands them to the device. Voices that ended
+// come back through a second ring, so a Voice handle (index and generation)
+// goes stale instead of pointing at someone else's sound. With
+// Desc{ thread = false } (or no device) update() does the mixer's work itself.
 
 import std.mem;
 import std.fs;
@@ -18,11 +18,13 @@ pub struct Desc
 {
     max_sounds: u32 = 256,
     max_samples: u64 = 16777216,   // f32 samples for every sound (64 MB)
-    latency_ms: u32 = 40,          // how far ahead of the device update() mixes
+    // how far ahead of the device to mix; 0: 20 (own thread) or 40 (game thread)
+    latency_ms: u32 = 0,
     buffer_ms: u32 = 100,          // the device buffer asked for
     cubic: bool = false,           // 4-point interpolation instead of linear
     device: bool = true,           // false: mix only (tests, benchmarks)
     rate: u32 = 48000,             // the output rate when there is no device
+    thread: bool = true,           // mix on a thread of its own (with a device)
 }
 
 pub struct Sound
@@ -117,14 +119,19 @@ pub struct Audio
     ended_tail: u32,   // written by the game only
     ended_scratch: []u32,
     // Output.
-    scope: []f32x2,   // the last SCOPE frames written, a ring
+    scope: []f32x2,      // the last SCOPE frames written, a ring
     scope_at: u32,
     block_frames: u32,
     latency_ms: u32,
     buffer_ms: u32,
     use_device: bool,
-    retry_at: u64,    // time.now_ns() of the next attempt to open a device
-    check_at: u64,    // ... of the next look for a new default device
+    use_thread: bool,
+    arena: *mem.Arena,   // the mixer thread's arguments come from it
+    worker: cpu.Thread,
+    running: bool,       // the mixer thread was started
+    quit: u32,           // set by destroy: the mixer thread ends
+    retry_at: u64,       // time.now_ns() of the next attempt to open a device
+    check_at: u64,       // ... of the next look for a new default device
     stats: Stats,
 }
 
@@ -135,6 +142,8 @@ fn block_of(rate: u32) -> u32 { return clamp(rate / 100, 16, MAX_BLOCK); }
 // nothing) and update() keeps trying to open one twice a second.
 pub fn create(arena: *mem.Arena, desc: Desc) -> (Audio, bool)
 {
+    var latency = desc.latency_ms;
+    if (latency == 0) { latency = select(desc.device && desc.thread, u32(20), u32(40)); }
     var a = Audio{
         device = {
             slot = null,
@@ -161,9 +170,14 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Audio, bool)
         scope = mem.alloc(arena, f32x2, u64(SCOPE)),
         scope_at = 0,
         block_frames = block_of(desc.rate),
-        latency_ms = max(desc.latency_ms, 10),
-        buffer_ms = max(desc.buffer_ms, desc.latency_ms + 20),
+        latency_ms = max(latency, 10),
+        buffer_ms = max(desc.buffer_ms, latency + 20),
         use_device = desc.device,
+        use_thread = desc.device && desc.thread,
+        arena = arena,
+        worker = { handle = 0 },
+        running = false,
+        quit = 0,
         retry_at = 0,
         check_at = 0,
         stats = { .. },
@@ -184,6 +198,12 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Audio, bool)
 
 pub fn destroy(a: *Audio)
 {
+    if (a.running)
+    {
+        cpu.atomic_store(&a.quit, 1, .release);   // it waits at most one period, then ends
+        cpu.join(a.worker);
+        a.running = false;
+    }
     if (a.use_device) { device_shutdown(&a.device); }
 }
 
@@ -252,16 +272,15 @@ pub fn sound_seconds(a: *const Audio, s: Sound) -> f32
 
 fn push(a: *Audio, c: Command) -> bool
 {
-    if (a.command_head - a.command_tail >= RING)
+    let head = a.command_head;
+    if (head - cpu.atomic_load(&a.command_tail, .acquire) >= RING)
     {
         a.stats.commands_dropped += 1;
         return false;
     }
-    a.commands[a.command_head & (RING - 1)] = c;
-    // Publish after the command is written. Lane has no atomics or fences
-    // yet; on x86 stores are not reordered with other stores, so a consumer on
-    // another thread would see the command before the new head.
-    a.command_head += 1;
+    a.commands[head & (RING - 1)] = c;
+    // the command, then the head the mixer reads
+    cpu.atomic_store(&a.command_head, head + 1, .release);
     return true;
 }
 
@@ -392,12 +411,15 @@ pub fn set_master_volume(a: *Audio, volume: f32) -> bool
 // Voices the mixer finished with become free again.
 fn collect_ended(a: *Audio)
 {
-    while (a.ended_tail != a.ended_head)
+    let head = cpu.atomic_load(&a.ended_head, .acquire);
+    var tail = a.ended_tail;
+    while (tail != head)
     {
-        let e = a.ended[a.ended_tail & (RING - 1)];
+        let e = a.ended[tail & (RING - 1)];
         if (e.x < MAX_VOICES && a.generation[e.x] == e.y) { a.busy[e.x] = false; }
-        a.ended_tail += 1;
+        tail += 1;
     }
+    cpu.atomic_store(&a.ended_tail, tail, .release);
 }
 
 // ---------------------------------------------------------------------------
@@ -406,10 +428,11 @@ fn collect_ended(a: *Audio)
 fn apply_commands(a: *Audio)
 {
     let m = &a.mixer;
-    while (a.command_tail != a.command_head)
+    let head = cpu.atomic_load(&a.command_head, .acquire);
+    while (a.command_tail != head)
     {
         let c = a.commands[a.command_tail & (RING - 1)];
-        a.command_tail += 1;
+        cpu.atomic_store(&a.command_tail, a.command_tail + 1, .release);   // the slot is free again
         let v = c.voice;
         if (c.op == Op.group_volume)
         {
@@ -457,8 +480,9 @@ fn report_ended(a: *Audio, v: u32)
 {
     // The ring holds RING entries and at most MAX_VOICES voices can be
     // waiting to be collected, so it never overflows.
-    a.ended[a.ended_head & (RING - 1)] = u32x2(v, a.mixer.generation[v]);
-    a.ended_head += 1;
+    let head = a.ended_head;
+    a.ended[head & (RING - 1)] = u32x2(v, a.mixer.generation[v]);
+    cpu.atomic_store(&a.ended_head, head + 1, .release);
 }
 
 // Mixes one block of `frames` frames into a.mixer.out (and the scope), and
@@ -517,9 +541,51 @@ fn count_voices(a: *const Audio) -> u32
     return n;
 }
 
-// Once a frame: applies the commands, keeps the device `latency_ms` ahead,
-// and notices a lost or changed device (and opens the new one).
+// Once a frame. The first call starts the mixer thread (the Audio must stay
+// where it is from then on); with no thread it does the mixer's work here.
 pub fn update(a: *Audio)
+{
+    if (a.use_thread)
+    {
+        if (!a.running)
+        {
+            a.worker = cpu.spawn(a.arena, mixer_loop, a);
+            a.running = true;
+        }
+        collect_ended(a);
+        return;
+    }
+    service(a);
+    collect_ended(a);
+}
+
+@link("kernel32") extern "C" fn Sleep(ms: u32);
+
+const COINIT_MULTITHREADED: u32 = 0x0;
+
+// The mixer thread: services the device every time it asks for more (its
+// event, once a period), or every 5 ms while there is none.
+fn mixer_loop(a: *Audio)
+{
+    let hr = CoInitializeEx(null, COINIT_MULTITHREADED);
+    while (cpu.atomic_load(&a.quit, .acquire) == 0)
+    {
+        service(a);
+        if (a.device.open && a.device.event != null)
+        {
+            WaitForSingleObject(a.device.event, 10);
+        }
+        else
+        {
+            Sleep(5);
+        }
+    }
+    if (!failed(hr)) { CoUninitialize(); }
+}
+
+// The mixer's work: applies the commands, keeps the device `latency_ms`
+// ahead, and notices a lost or changed device (and opens the new one).
+fn service(a: *Audio)
 {
     apply_commands(a);
     let now = time.now_ns();
@@ -542,7 +608,6 @@ pub fn update(a: *Audio)
         if (a.device.open) { feed(a); }
     }
     a.stats.voices = count_voices(a);
-    collect_ended(a);
 }
 
 fn lost(a: *Audio, hr: u32)
