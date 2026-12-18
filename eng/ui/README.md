@@ -85,6 +85,6 @@ Two rules keep this low, and the code follows both:
 - The font is ASCII only, with one size per `Font`.
 - There is no keyboard navigation between widgets, and no text selection or
   clipboard in `input_text`.
-- The window state is reached through pointers (`&c.windows[i]`), because
-  the x86 backend cannot yet index an array of structs that mix 8-byte and
-  4-byte fields as a value (L0701).
+- `create` fills the window table through a pointer (`&c.windows[i]`): writing
+  a field of an element of a local struct's array of mixed-size structs is
+  still L0701 in the x86 backend (reading one works now).
