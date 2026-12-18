@@ -1,0 +1,144 @@
+// Packing for the compact formats in data.lane.
+//
+// Encoders run on the host (plain `fn`), decoders run in kernels and stages
+// (`spmd fn`). Lane does not let one function be both (an `fn` takes only
+// uniform arguments, and an `spmd fn` with varying parameters cannot be called
+// from `fn` code), so the pairs are written twice and tested against each other.
+
+// ---------------------------------------------------------------------------
+// Host side
+
+fn snorm16(x: f32) -> u32 {
+    let v = i32(round(clamp(x, -1.0, 1.0) * 32767.0));
+    return bitcast(u32, v) & 0xFFFF;
+}
+
+fn unorm16(x: f32) -> u32 {
+    return u32(round(clamp(x, 0.0, 1.0) * 65535.0));
+}
+
+pub fn pack_snorm16x2(v: f32x2) -> u32 {
+    return snorm16(v.x) | (snorm16(v.y) << 16);
+}
+
+pub fn pack_unorm16x2(v: f32x2) -> u32 {
+    return unorm16(v.x) | (unorm16(v.y) << 16);
+}
+
+pub fn pack_rgba8(c: f32x4) -> u32 {
+    let r = u32(round(clamp(c.x, 0.0, 1.0) * 255.0));
+    let g = u32(round(clamp(c.y, 0.0, 1.0) * 255.0));
+    let b = u32(round(clamp(c.z, 0.0, 1.0) * 255.0));
+    let a = u32(round(clamp(c.w, 0.0, 1.0) * 255.0));
+    return r | (g << 8) | (b << 16) | (a << 24);
+}
+
+// Octahedral normal: the unit sphere folded onto a square.
+pub fn pack_normal(n: f32x3) -> u32 {
+    let l1 = abs(n.x) + abs(n.y) + abs(n.z);
+    var p = f32x2(n.x, n.y) / l1;
+    if (n.z < 0.0) {
+        let sx = select(p.x >= 0.0, 1.0, -1.0);
+        let sy = select(p.y >= 0.0, 1.0, -1.0);
+        p = f32x2((1.0 - abs(p.y)) * sx, (1.0 - abs(p.x)) * sy);
+    }
+    return pack_snorm16x2(p);
+}
+
+pub fn pack_quat(q: f32x4) -> u32x2 {
+    return u32x2(pack_snorm16x2(q.xy), pack_snorm16x2(q.zw));
+}
+
+// ---------------------------------------------------------------------------
+// GPU side
+
+spmd fn snorm16_of(x: varying u32) -> varying f32 {
+    let s = bitcast(i32, x << 16) >> 16;              // sign-extend the low 16 bits
+    return max(f32(s) / 32767.0, -1.0);
+}
+
+pub spmd fn unpack_snorm16x2(v: varying u32) -> varying f32x2 {
+    return f32x2(snorm16_of(v & 0xFFFF), snorm16_of(v >> 16));
+}
+
+pub spmd fn unpack_unorm16x2(v: varying u32) -> varying f32x2 {
+    return f32x2(f32(v & 0xFFFF), f32(v >> 16)) / 65535.0;
+}
+
+pub spmd fn unpack_rgba8(c: varying u32) -> varying f32x4 {
+    return f32x4(f32(c & 0xFF), f32((c >> 8) & 0xFF), f32((c >> 16) & 0xFF), f32(c >> 24)) / 255.0;
+}
+
+pub spmd fn unpack_normal(v: varying u32) -> varying f32x3 {
+    let p = unpack_snorm16x2(v);
+    var n = f32x3(p.x, p.y, 1.0 - abs(p.x) - abs(p.y));
+    let t = max(-n.z, 0.0);
+    n.x += select(n.x >= 0.0, -t, t);
+    n.y += select(n.y >= 0.0, -t, t);
+    return normalize(n);
+}
+
+pub spmd fn unpack_quat(v: varying u32x2) -> varying f32x4 {
+    return normalize(f32x4(unpack_snorm16x2(v.x), unpack_snorm16x2(v.y)));
+}
+
+// v rotated by the unit quaternion q.
+pub spmd fn rotate(q: varying f32x4, v: varying f32x3) -> varying f32x3 {
+    let t = cross(q.xyz, v) * 2.0;
+    return v + t * q.w + cross(q.xyz, t);
+}
+
+// An object's point in world space.
+pub spmd fn object_to_world(o: varying Object, p: varying f32x3) -> varying f32x3 {
+    let q = unpack_quat(o.rotation);
+    return rotate(q, p * o.pos_scale.w) + o.pos_scale.xyz;
+}
+
+// ---------------------------------------------------------------------------
+// Encoders on the host, decoders in a kernel: they must agree.
+
+import std.mem;
+import std.cpu;
+
+kernel decode_for_test(normals: []const u32, quats: []const u32x2, colors: []const u32,
+                       out_n: []f32x3, out_q: []f32x4, out_c: []f32x4) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(normals)) {
+        out_n[i] = unpack_normal(normals[i]);
+        out_q[i] = unpack_quat(quats[i]);
+        out_c[i] = unpack_rgba8(colors[i]);
+    }
+}
+
+test "packing round trips" {
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    let n: u32 = 64;
+    let normals = mem.alloc(&arena, u32, n);
+    let quats = mem.alloc(&arena, u32x2, n);
+    let colors = mem.alloc(&arena, u32, n);
+    let src_n = mem.alloc(&arena, f32x3, n);
+    let src_q = mem.alloc(&arena, f32x4, n);
+    let src_c = mem.alloc(&arena, f32x4, n);
+    for (i in 0..n) {
+        let a = f32(i) * 0.37;
+        let b = f32(i) * 0.91 - 3.0;
+        src_n[i] = normalize(f32x3(cos(a) * cos(b), sin(a) * cos(b), sin(b)));
+        src_q[i] = normalize(f32x4(sin(a), cos(b), sin(b) * 0.5, cos(a)));
+        src_c[i] = f32x4(f32(i % 4) / 3.0, f32(i % 7) / 6.0, 0.5, 1.0);
+        normals[i] = pack_normal(src_n[i]);
+        quats[i] = pack_quat(src_q[i]);
+        colors[i] = pack_rgba8(src_c[i]);
+    }
+    let out_n = mem.alloc(&arena, f32x3, n);
+    let out_q = mem.alloc(&arena, f32x4, n);
+    let out_c = mem.alloc(&arena, f32x4, n);
+    cpu.dispatch(&pool, decode_for_test, n, normals, quats, colors, out_n, out_q, out_c);
+    for (i in 0..n) {
+        expect(dot(out_n[i], src_n[i]) > 0.99999);
+        expect(abs(dot(out_q[i], src_q[i])) > 0.99999);
+        let d = abs(out_c[i] - src_c[i]);
+        expect(max(max(d.x, d.y), max(d.z, d.w)) < 0.002);
+    }
+}
