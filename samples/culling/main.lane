@@ -1,0 +1,411 @@
+// samples/culling: GPU culling and LOD at scale.
+//
+// Up to a million objects (spheres with four LODs, and single-LOD cubes) on a
+// field, a camera flying over it, and the GPU deciding each frame which of
+// them to draw and at which LOD: no CPU work per object. The overlay shows the
+// visible draws, the draws at each LOD, and the GPU's time per pass (from
+// timestamps) and the CPU's per frame.
+//
+//   C        frustum culling on or off
+//   L        LOD selection on or off (off: every draw at LOD 0)
+//   + / -    the LOD error allowed, in pixels
+//   Escape   quit
+//
+//   lane-out\culling\culling.exe [--objects N] [--validation] [--frames N] [--bench]
+//
+// --bench runs the same flight with culling and LOD on, frustum culling only,
+// and neither, and prints the averages.
+
+import std.mem;
+import std.io;
+import std.os;
+import std.str;
+import std.time;
+import std.gpu;
+import eng.platform.window;
+import eng.render;
+import eng.render.data;
+import eng.render.camera;
+import eng.render.shapes;
+import eng.render.frame;
+import eng.draw2d;
+
+const SPACING: f32 = 4.0;
+const UPDATES: u32 = 1024;   // rows changed per frame (they turn)
+
+fn hash(x: u32) -> u32
+{
+    var h = x * 0x9E3779B1;
+    h ^= h >> 15;
+    h *= 0x85EBCA77;
+    h ^= h >> 13;
+    return h;
+}
+
+fn unit(x: u32) -> f32 { return f32(hash(x) & 0xFFFFFF) / 16777216.0; }
+
+fn object_at(row: u32, side: u32, angle: f32, sphere: u32, cube: u32, materials: u32) -> data.Object
+{
+    let half = f32(side) * 0.5;
+    let x = (f32(row % side) - half + unit(row * 3) - 0.5) * SPACING;
+    let z = (f32(row / side) - half + unit(row * 3 + 1) - 0.5) * SPACING;
+    let scale = 0.5 + unit(row * 3 + 2);
+    let axis = f32x3(unit(row) - 0.5, 1.0, unit(row + 7) - 0.5);
+    var o = data.Object{
+        pos_scale = f32x4(x, scale, z, scale),
+        rotation = data.pack_quat(camera.quat_axis_angle(axis, angle + f32(row) * 0.37)),
+        _pad = 0,
+        ..
+    };
+    o.refs.mesh = trunc(u12, select(hash(row) % 7 == 0, cube, sphere));
+    o.refs.material = trunc(u12, hash(row + 99) % materials);
+    o.refs.visible = 1;
+    return o;
+}
+
+// The camera at time t: a slow loop over the field, looking ahead and down.
+fn view_at(t: f32, side: u32, width: u32, height: u32) -> data.View
+{
+    let extent = f32(side) * SPACING * 0.5;
+    let r = extent * 0.6;
+    let a = t * 0.05;
+    let eye = f32x3(cos(a) * r, 14.0 + sin(t * 0.3) * 8.0, sin(a) * r);
+    let ahead = f32x3(-sin(a + 0.4), 0.0, cos(a + 0.4)) * 60.0;
+    let target = eye + ahead + f32x3(0.0, -18.0, 0.0);
+    let v = camera.look_at(eye, target, f32x3(0.0, 1.0, 0.0));
+    let p = camera.perspective(1.0, f32(width) / f32(height), 0.1);
+    return data.View{
+        view_proj = p * v,
+        camera_pos = f32x4(eye, 1.0),
+        size = u32x2(width, height),
+        frame = 0,
+        _pad = 0,
+    };
+}
+
+// 1234567 as "1,234,567".
+fn append_count(b: *str.Builder, n: u64)
+{
+    if (n >= 1000)
+    {
+        append_count(b, n / 1000);
+        str.append(b, ",");
+        let rest = n % 1000;
+        if (rest < 100) { str.append(b, "0"); }
+        if (rest < 10) { str.append(b, "0"); }
+        str.append_uint(b, rest);
+        return;
+    }
+    str.append_uint(b, n);
+}
+
+fn on_off(b: *str.Builder, on: bool) { str.append(b, select(on, "on", "off")); }
+
+// What a run of frames averaged.
+struct Totals
+{
+    frames: u64,
+    gpu_ns: f64,
+    cull_ns: f64,   // cull + scan + build_draws
+    only_cull_ns: f64,
+    scan_ns: f64,
+    build_ns: f64,
+    gbuffer_ns: f64,
+    cpu_ns: f64,
+    draws: f64,
+    lod0: f64,      // (four f64s, not an f64x4: the x86 backend wrote past one in a struct)
+    lod1: f64,
+    lod2: f64,
+    lod3: f64,
+}
+
+fn add(t: *Totals, r: *render.Renderer, cpu_ns: u64)
+{
+    t.frames += 1;
+    t.gpu_ns += r.gpu_ns;
+    let c = render.pass_ns(r, frame.Pass.cull);
+    let s = render.pass_ns(r, frame.Pass.scan);
+    let b = render.pass_ns(r, frame.Pass.build_draws);
+    t.cull_ns += c + s + b;
+    t.only_cull_ns += c;
+    t.scan_ns += s;
+    t.build_ns += b;
+    t.gbuffer_ns += render.pass_ns(r, frame.Pass.gbuffer);
+    t.cpu_ns += f64(cpu_ns);
+    t.draws += f64(r.stats.draws);
+    let l = r.stats.lod_draws;
+    t.lod0 += f64(l.x);
+    t.lod1 += f64(l.y);
+    t.lod2 += f64(l.z);
+    t.lod3 += f64(l.w);
+}
+
+fn report(name: []const u8, t: Totals)
+{
+    let n = f64(max(t.frames, 1));
+    io.print(name);
+    io.print(": draws ");
+    io.print_uint(u64(t.draws / n));
+    io.print(" (LOD 0-3: ");
+    io.print_uint(u64(t.lod0 / n));
+    io.print(" / ");
+    io.print_uint(u64(t.lod1 / n));
+    io.print(" / ");
+    io.print_uint(u64(t.lod2 / n));
+    io.print(" / ");
+    io.print_uint(u64(t.lod3 / n));
+    io.print("), GPU frame ");
+    io.print_float(t.gpu_ns / n / 1.0e6);
+    io.print(" ms (cull ");
+    io.print_float(t.only_cull_ns / n / 1000.0);
+    io.print(" us + scan ");
+    io.print_float(t.scan_ns / n / 1000.0);
+    io.print(" us + build ");
+    io.print_float(t.build_ns / n / 1000.0);
+    io.print(" us, g-buffer ");
+    io.print_float(t.gbuffer_ns / n / 1.0e6);
+    io.print(" ms), CPU ");
+    io.print_float(t.cpu_ns / n / 1000.0);
+    io.print(" us/frame\n");
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(1 << 31);
+    defer mem.arena_release(&arena);
+    let args = os.args(&arena);
+    var validation = false;
+    var benchmark = false;
+    var max_frames: u64 = 0;   // 0: until the window closes
+    var count: u64 = 1 << 20;
+    for (i in 0..len(args))
+    {
+        if (str.equal(args[i], "--validation")) { validation = true; }
+        if (str.equal(args[i], "--bench")) { benchmark = true; }
+        if (str.equal(args[i], "--frames") && i + 1 < len(args))
+        {
+            let (n, ok) = str.parse_uint(args[i + 1]);
+            if (ok) { max_frames = n; }
+        }
+        if (str.equal(args[i], "--objects") && i + 1 < len(args))
+        {
+            let (n, ok) = str.parse_uint(args[i + 1]);
+            if (ok) { count = clamp(n, 1, u64(data.MAX_OBJECTS)); }
+        }
+    }
+    let objects = trunc(u32, count);
+    var side: u32 = 1;
+    while (side * side < objects) { side += 1; }
+
+    let (opened, has_window) = window.open("Lane engine - culling", 1600, 900);
+    var w = opened;
+    if (!has_window) { io.print("no window\n"); return 1; }
+    defer window.close(&w);
+    let (created, made) = render.create(
+        &arena,
+        render.Desc{
+            width = w.width,
+            height = w.height,
+            validation = validation,
+            hinstance = w.instance,
+            hwnd = w.hwnd,
+            ..
+        },
+    );
+    var r = created;
+    if (!made) { io.print("renderer: startup failed\n"); return 1; }
+    defer render.destroy(&r);
+    io.print("GPU: ");
+    io.print(gpu.properties(r.dev).name);
+    io.print("\n");
+
+    // Meshes: a sphere at four tessellations in one vertex range, and a cube with one LOD.
+    let levels: [4]u32x2 = [u32x2(16, 32), u32x2(8, 16), u32x2(5, 10), u32x2(3, 6)];
+    let s = shapes.sphere_lods(&arena, levels[..]);
+    let (sphere, s_ok) = render.add_mesh_lods(
+        &r,
+        s.mesh.positions,
+        s.mesh.attrs,
+        s.mesh.indices,
+        s.lods[0..s.lod_count],
+        f32x4(0.0, 0.0, 0.0, 1.0),
+    );
+    let c = shapes.cube(&arena);
+    let (cube, c_ok) = render.add_mesh(&r, c.positions, c.attrs, c.indices);
+    if (!s_ok || !c_ok) { return 1; }
+    var materials: [32]data.Material = undefined;
+    for (i in 0..u32(32))
+    {
+        materials[i] = data.Material{
+            base_color = data.pack_rgba8(shapes.hue(f32(i) / 32.0)),
+            params = 60 + i * 5,
+        };
+    }
+    let (first_material, m_ok) = render.add_materials(&r, materials[..]);
+    if (!m_ok) { return 1; }
+
+    // Objects, all at once at load.
+    let rows = mem.alloc(&arena, data.Object, u64(objects));
+    for (row in 0..objects) { rows[row] = object_at(row, side, 0.0, sphere, cube, 32); }
+    for (row in 0..objects) { rows[row].refs.material += trunc(u12, first_material); }
+    let load0 = time.now_ns();
+    let (_, added) = render.add_objects(&r, rows);
+    if (!added) { return 1; }
+    io.print("objects: ");
+    io.print_uint(u64(objects));
+    io.print(", loaded in ");
+    io.print_float(f64(time.now_ns() - load0) / 1.0e6);
+    io.print(" ms\n");
+
+    let (font, has_font) = render.load_font(&r, &arena, "C:\\Windows\\Fonts\\segoeui.ttf", 17.0);
+    var words = str.builder(&arena, 512);
+
+    // --bench: the same flight in each mode, after a warm-up.
+    let modes: [3]render.Culling = [
+        render.Culling{ .. },
+        render.Culling{ lod = false, .. },
+        render.Culling{ frustum = false, lod = false, .. },
+    ];
+    let mode_names: [3][]const u8 = [
+        "culling + LOD     ",
+        "frustum culling   ",
+        "no culling, LOD 0 ",
+    ];
+    let WARM: u64 = 30;
+    let MEASURE: u64 = 150;
+    var mode: u32 = 0;
+    var totals = Totals{ .. };
+    // (The settings live in the renderer, not in a local here: a Culling local
+    // kept across this loop's calls lost its f32 in Lane's x86 backend.)
+    if (benchmark) { render.set_culling(&r, modes[0]); }
+
+    var shown = Totals{ .. };   // the overlay's numbers, averaged over half a second
+    var since = Totals{ .. };
+    let start = time.now_ns();
+    var last = start;
+    var fps: f64 = 0.0;
+    var frames: u64 = 0;
+    var phase_frame: u64 = 0;
+    while (window.pump(&w))
+    {
+        if (w.pressed[window.KEY_ESCAPE]) { break; }
+        if (max_frames != 0 && frames >= max_frames) { break; }
+        if (w.width == 0 || w.height == 0)
+        {
+            window.sleep_ms(16);
+            continue;
+        }
+        if (w.resized && !render.resize(&r)) { return 1; }
+        if (!benchmark)
+        {
+            if (w.pressed[0x43]) { r.culling.frustum = !r.culling.frustum; }             // C
+            if (w.pressed[0x4C]) { r.culling.lod = !r.culling.lod; }                     // L
+            if (w.pressed[0xBB] || w.pressed[0x6B]) { r.culling.lod_error_px *= 2.0; }   // +
+            if (w.pressed[0xBD] || w.pressed[0x6D])                                      // -
+            {
+                r.culling.lod_error_px = max(r.culling.lod_error_px * 0.5, 0.125);
+            }
+        }
+
+        // In a bench the flight restarts with each mode and runs on frame time.
+        let t = select(benchmark, f32(phase_frame) / 60.0, f32(f64(time.now_ns() - start) / 1.0e9));
+        if (!render.begin_frame(&r)) { return 1; }
+        let t0 = time.now_ns();
+        for (k in 0..min(UPDATES, objects))
+        {
+            let row = trunc(u32, (frames * u64(UPDATES) + u64(k)) % u64(objects));
+            var o = object_at(row, side, t, sphere, cube, 32);
+            o.refs.material += trunc(u12, first_material);
+            render.set_object(&r, row, o);
+        }
+        var view = view_at(t, side, r.width, r.height);
+        view.frame = trunc(u32, frames);
+
+        let ui = render.canvas(&r);
+        let x: f32 = 18.0;
+        var y: f32 = 16.0;
+        draw2d.fill_round_rect(ui, 10.0, 10.0, 560.0, 136.0, 10.0, draw2d.rgba(12, 14, 20, 210));
+        if (has_font)
+        {
+            let st = r.stats;
+            str.clear(&words);
+            append_count(&words, u64(st.draws));
+            str.append(&words, " of ");
+            append_count(&words, u64(st.objects));
+            str.append(&words, " objects drawn   LOD 0-3: ");
+            append_count(&words, u64(st.lod_draws.x));
+            str.append(&words, " / ");
+            append_count(&words, u64(st.lod_draws.y));
+            str.append(&words, " / ");
+            append_count(&words, u64(st.lod_draws.z));
+            str.append(&words, " / ");
+            append_count(&words, u64(st.lod_draws.w));
+            draw2d.text(ui, &font, x, y, str.text(&words), draw2d.rgb(255, 255, 255));
+            y += font.line_height;
+            let n = f64(max(shown.frames, 1));
+            str.clear(&words);
+            str.append(&words, "GPU ");
+            str.append_fixed(&words, shown.gpu_ns / n / 1.0e6, 2);
+            str.append(&words, " ms: cull + scan + build ");
+            str.append_fixed(&words, shown.cull_ns / n / 1.0e6, 3);
+            str.append(&words, " ms, g-buffer ");
+            str.append_fixed(&words, shown.gbuffer_ns / n / 1.0e6, 2);
+            str.append(&words, " ms");
+            draw2d.text(ui, &font, x, y, str.text(&words), draw2d.rgb(170, 220, 255));
+            y += font.line_height;
+            str.clear(&words);
+            str.append(&words, "CPU ");
+            str.append_fixed(&words, shown.cpu_ns / n / 1000.0, 1);
+            str.append(&words, " us/frame (");
+            str.append_uint(&words, u64(UPDATES));
+            str.append(&words, " row updates, submit, present), ");
+            str.append_fixed(&words, fps, 1);
+            str.append(&words, " fps");
+            draw2d.text(ui, &font, x, y, str.text(&words), draw2d.rgb(170, 180, 200));
+            y += font.line_height;
+            str.clear(&words);
+            str.append(&words, "[C] frustum culling ");
+            on_off(&words, r.culling.frustum);
+            str.append(&words, "   [L] LOD ");
+            on_off(&words, r.culling.lod);
+            str.append(&words, "   [+/-] LOD error ");
+            str.append_fixed(&words, f64(r.culling.lod_error_px), 3);
+            str.append(&words, " px");
+            draw2d.text(ui, &font, x, y, str.text(&words), draw2d.rgb(150, 160, 170));
+        }
+        if (!render.end_frame(&r, view)) { return 1; }
+        let cpu = time.now_ns() - t0 - r.waited_ns;
+        frames += 1;
+        phase_frame += 1;
+        add(&since, &r, cpu);
+
+        if (benchmark && phase_frame > WARM) { add(&totals, &r, cpu); }
+        if (benchmark && phase_frame == WARM + MEASURE)
+        {
+            report(mode_names[mode], totals);
+            totals = Totals{ .. };
+            phase_frame = 0;
+            mode += 1;
+            if (mode == 3) { break; }
+            render.set_culling(&r, modes[mode]);
+        }
+
+        let now = time.now_ns();
+        if (now - last > 500000000)
+        {
+            fps = f64(since.frames) / (f64(now - last) / 1.0e9);
+            shown = since;
+            since = Totals{ .. };
+            last = now;
+        }
+    }
+    render.wait_idle(&r);
+    io.print("frames: ");
+    io.print_uint(frames);
+    io.print(", last frame: ");
+    io.print_uint(u64(r.stats.draws));
+    io.print(" draws of ");
+    io.print_uint(u64(r.stats.objects));
+    io.print("\n");
+    return 0;
+}

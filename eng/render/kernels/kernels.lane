@@ -22,28 +22,286 @@ pub kernel apply_updates(
     scatter(objects, u.index, u.object);
 }
 
-// One indexed indirect draw per object row. The draw's first_instance carries
-// the row, so the vertex stage finds its object through instance_id. Hidden
-// objects draw zero instances. (Culling goes here: it will compact the visible
-// rows and write the count. That needs atomics, which Lane does not have yet.)
-pub kernel build_draws(
+// ---------------------------------------------------------------------------
+// Culling and the draw list, in three passes (Lane has no atomics yet, so the
+// visible rows are compacted with a prefix sum instead of an atomic counter):
+//
+//   cull          one lane per object row: frustum test and LOD choice into
+//                 `drawn`, and each workgroup's count of visible rows (per LOD)
+//                 into `blocks`
+//   scan_blocks   one workgroup: the blocks' exclusive prefix sum into
+//                 `offsets`, the draw count, and the frame's stats
+//   build_draws   one lane per object row again: each visible row writes its
+//                 draw at its block's offset plus its rank in the block
+//
+// The draw list comes out in row order, with no gaps, and the draw count is
+// read by draw_indexed_indirect_count straight from the GPU's own buffer.
+
+pub const CULL_GROUP: u32 = 256;   // rows per block
+pub const CULL_BLOCKS: u32 = data.MAX_OBJECTS / CULL_GROUP;
+pub const SCAN_GROUP: u32 = 256;   // the one scan workgroup
+
+// The view frustum's six planes from view_proj (column-major), as
+// (normal, distance) with unit normals pointing in: a point p is inside a
+// plane when dot(p, n) + d >= 0. Clip space is Vulkan's, with reverse Z:
+// -w <= x, y <= w and 0 <= z <= w. With an infinite far plane (camera.lane's
+// perspective) the far plane has no normal; it gets a huge positive distance,
+// so it never culls anything.
+// (Separate fields, not an array: the SPIR-V backend cannot index an array
+// value at run time yet.)
+pub struct Frustum
+{
+    left: f32x4,
+    right: f32x4,
+    bottom: f32x4,
+    top: f32x4,
+    near: f32x4,
+    far: f32x4,
+    // dot(p, depth.xyz) + depth.w: a point's view depth (distance in front of the camera)
+    depth: f32x4,
+    px_per_unit: f32,   // pixels covered by one unit at view depth 1, vertically
+    _pad: f32x3,
+}
+
+fn plane(p: f32x4) -> f32x4 { return p / max(length(p.xyz), 1.0e-30); }
+
+// (The matrix and the height, not the View: the SPIR-V backend cannot load a
+// struct holding a matrix yet.)
+pub fn frustum_of(m: f32x4x4, height: u32) -> Frustum
+{
+    // The matrix's rows. (Lane cannot index a matrix's columns yet: m * e_c is column c.)
+    let c0 = m * f32x4(1.0, 0.0, 0.0, 0.0);
+    let c1 = m * f32x4(0.0, 1.0, 0.0, 0.0);
+    let c2 = m * f32x4(0.0, 0.0, 1.0, 0.0);
+    let c3 = m * f32x4(0.0, 0.0, 0.0, 1.0);
+    let r0 = f32x4(c0.x, c1.x, c2.x, c3.x);
+    let r1 = f32x4(c0.y, c1.y, c2.y, c3.y);
+    let r2 = f32x4(c0.z, c1.z, c2.z, c3.z);
+    let r3 = f32x4(c0.w, c1.w, c2.w, c3.w);
+    // For a perspective projection after a rigid view, row 1 is the vertical
+    // focal length times the view's up axis, and row 3 is the view's
+    // (negated) forward axis: their lengths' ratio is the focal length.
+    let w = max(length(r3.xyz), 1.0e-30);
+    return Frustum{
+        left = plane(r3 + r0),
+        right = plane(r3 - r0),
+        bottom = plane(r3 + r1),   // y >= -w
+        top = plane(r3 - r1),      // y <= w
+        near = plane(r3 - r2),     // z <= w: depth 1
+        far = plane(r2),           // z >= 0: depth 0
+        depth = r3 / w,
+        px_per_unit = length(r1.xyz) / w * f32(height) * 0.5,
+        _pad = f32x3(0.0),
+    };
+}
+
+spmd fn outside(p: uniform f32x4, center: varying f32x3, radius: varying f32) -> varying bool
+{
+    return dot(p.xyz, center) + p.w < -radius;
+}
+
+// What row `row` draws this frame: hidden, culled, or visible at some LOD.
+spmd fn decide(
+    header: uniform *const data.FrameHeader,
+    meshes: uniform []const data.Mesh,
+    o: varying data.Object,
+) -> varying data.Drawn
+{
+    let m = gather(meshes, u32(o.refs.mesh));
+    let scale = o.pos_scale.w;
+    let center = data.object_to_world(o, m.bounds.xyz);
+    let radius = m.bounds.w * scale;
+    let f = frustum_of(header.view.view_proj, header.view.size.y);
+    var visible = o.refs.visible == 1;
+    if (header.cull.frustum == 1)
+    {
+        let out = outside(f.left, center, radius)
+            || outside(f.right, center, radius)
+            || outside(f.bottom, center, radius)
+            || outside(f.top, center, radius)
+            || outside(f.near, center, radius)
+            || outside(f.far, center, radius);
+        if (out) { visible = false; }
+    }
+    var lod: u32 = 0;
+    if (header.cull.lod == 1)
+    {
+        // The view depth of the sphere's nearest point; inside the sphere, LOD 0.
+        let depth = dot(f.depth.xyz, center) + f.depth.w - radius;
+        // An error of e object units at this depth covers e * px_per_error pixels.
+        let px_per_error = scale * f.px_per_unit / max(depth, 1.0e-6);
+        let count = u32(m.info.lod_count);
+        // the largest error that will do
+        let limit = select(depth > 0.0, header.lod_error_px / px_per_error, -1.0);
+        if (count > 1 && m.lod1.error <= limit) { lod = 1; }
+        if (count > 2 && m.lod2.error <= limit) { lod = 2; }
+        if (count > 3 && m.lod3.error <= limit) { lod = 3; }
+    }
+    var d = data.Drawn{ .. };
+    d.visible = u1(visible);
+    d.lod = trunc(u2, lod);
+    d.mesh = o.refs.mesh;
+    return d;
+}
+
+pub kernel cull(
     header: *const data.FrameHeader,
     meshes: []const data.Mesh,
     objects: []const data.Object,
-    draws: []data.DrawIndexed,
-) grid(1) group(64)
+    drawn: []data.Drawn,
+    blocks: []u32x4,   // per workgroup: visible rows at each LOD
+) grid(1) group(256)
 {
+    // per gang (sized for the smallest lane_count), per LOD
+    group_shared var counts: [CULL_GROUP / 4 * 4]u32;
     let i = global_id.x;
-    if (i >= header.object_count) { return; }
-    let o = objects[i];
-    let m = gather(meshes, u32(o.refs.mesh));
-    draws[i] = data.DrawIndexed{
-        index_count = m.index_count,
-        instance_count = u32(o.refs.visible),
-        first_index = m.first_index,
-        vertex_offset = bitcast(i32, m.vertex_offset),
-        first_instance = i,
-    };
+    let live = i < header.object_count && u64(i) < len(objects);
+    var d = data.Drawn{ .. };
+    if (live)
+    {
+        d = decide(header, meshes, objects[i]);
+        drawn[i] = d;
+    }
+    let shown = live && d.visible == 1;
+    for (k in 0..data.MAX_LODS)
+    {
+        let n = reduce_add(u32(u1(shown && u32(d.lod) == k)));
+        if (lane_id == 0) { counts[subgroup_id * 4 + k] = n; }
+    }
+    group_barrier();
+    if (subgroup_id == 0 && u64(group_id.x) < len(blocks))
+    {
+        var total = u32x4(0);
+        for (g in 0..CULL_GROUP / lane_count)
+        {
+            total += u32x4(counts[g * 4], counts[g * 4 + 1], counts[g * 4 + 2], counts[g * 4 + 3]);
+        }
+        if (lane_id == 0) { blocks[group_id.x] = total; }
+    }
+}
+
+// One workgroup: each lane takes a run of consecutive blocks, the lanes' sums
+// are scanned across the group, and each lane writes its blocks' offsets.
+pub kernel scan_blocks(
+    header: *const data.FrameHeader,
+    blocks: []const u32x4,
+    offsets: []u32,
+    count: *u32,                                      // the indirect draw count
+    stats: *data.DrawStats,                           // this frame slot's, in host-visible memory
+) grid(1) group(256)
+{
+    group_shared var sums: [SCAN_GROUP / 4 * 5]u32;   // per gang: visible rows, then per LOD
+    let n = trunc(u32, len(blocks));
+    let per = (n + SCAN_GROUP - 1) / SCAN_GROUP;
+    let first = local_id.x * per;
+    var sum: u32 = 0;
+    var lods = u32x4(0);
+    for (k in 0..per)
+    {
+        let b = first + k;
+        if (b < n)
+        {
+            let c = gather(blocks, b);
+            sum += c.x + c.y + c.z + c.w;
+            lods += c;
+        }
+    }
+    let rank = prefix_add(sum);
+    let gang = reduce_add(sum);
+    let l0 = reduce_add(lods.x);
+    let l1 = reduce_add(lods.y);
+    let l2 = reduce_add(lods.z);
+    let l3 = reduce_add(lods.w);
+    if (lane_id == 0)
+    {
+        sums[subgroup_id * 5] = gang;
+        sums[subgroup_id * 5 + 1] = l0;
+        sums[subgroup_id * 5 + 2] = l1;
+        sums[subgroup_id * 5 + 3] = l2;
+        sums[subgroup_id * 5 + 4] = l3;
+    }
+    group_barrier();
+    var before: u32 = 0;
+    var total: u32 = 0;
+    var per_lod = u32x4(0);
+    for (g in 0..SCAN_GROUP / lane_count)
+    {
+        let s = sums[g * 5];
+        if (g < subgroup_id) { before += s; }
+        total += s;
+        per_lod += u32x4(sums[g * 5 + 1], sums[g * 5 + 2], sums[g * 5 + 3], sums[g * 5 + 4]);
+    }
+    var at = before + rank;
+    for (k in 0..per)
+    {
+        let b = first + k;
+        if (b < n)
+        {
+            scatter(offsets, b, at);
+            let c = gather(blocks, b);
+            at += c.x + c.y + c.z + c.w;
+        }
+    }
+    if (subgroup_id == 0 && lane_id == 0)
+    {
+        slice(count, 1)[0] = total;
+        slice(stats, 1)[0] = data.DrawStats{
+            lod_draws = per_lod,
+            draws = total,
+            objects = header.object_count,
+            frame = header.view.frame,
+            _pad = 0,
+        };
+    }
+}
+
+// The draw list: each visible row's draw, at its place in the compacted list.
+// The draw's first_instance carries the row, so the vertex stage finds its
+// object through instance_id.
+pub kernel build_draws(
+    header: *const data.FrameHeader,
+    meshes: []const data.Mesh,
+    drawn: []const data.Drawn,
+    offsets: []const u32,
+    draws: []data.DrawIndexed,
+) grid(1) group(256)
+{
+    group_shared var counts: [CULL_GROUP / 4]u32;
+    let i = global_id.x;
+    let live = i < header.object_count && u64(i) < len(drawn);
+    var d = data.Drawn{ .. };
+    if (live) { d = drawn[i]; }
+    let shown = live && d.visible == 1;
+    let one = u32(u1(shown));
+    let rank = prefix_add(one);
+    let n = reduce_add(one);
+    if (lane_id == 0) { counts[subgroup_id] = n; }
+    group_barrier();
+    if (u64(group_id.x) < len(offsets))
+    {
+        var at = offsets[group_id.x];
+        for (g in 0..subgroup_id) { at += counts[g]; }
+        if (shown)
+        {
+            let m = gather(meshes, u32(d.mesh));
+            let lod = u32(d.lod);
+            var range = m.lod0;
+            if (lod == 1) { range = m.lod1; }
+            if (lod == 2) { range = m.lod2; }
+            if (lod == 3) { range = m.lod3; }
+            scatter(
+                draws,
+                at + rank,
+                data.DrawIndexed{
+                    index_count = range.index_count,
+                    instance_count = 1,
+                    first_index = range.first_index,
+                    vertex_offset = bitcast(i32, u32(m.info.vertex_offset)),
+                    first_instance = i,
+                },
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -51,61 +309,191 @@ pub kernel build_draws(
 import std.mem;
 import std.cpu;
 
-test "updates land in their rows and every live row gets a draw"
+fn test_object(k: u32, pos: f32x3, scale: f32, mesh: u32) -> data.Object
+{
+    var o = data.Object{
+        pos_scale = f32x4(pos, scale),
+        rotation = data.pack_quat(f32x4(0.0, 0.0, 0.0, 1.0)),
+        _pad = 0,
+        ..
+    };
+    o.refs.mesh = trunc(u12, mesh);
+    o.refs.material = trunc(u12, k);
+    o.refs.visible = u1(k % 11 != 0);
+    return o;
+}
+
+test "updates land in their rows"
 {
     var arena = mem.arena_reserve(1 << 24);
     defer mem.arena_release(&arena);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 2 });
-
-    let meshes = mem.alloc(&arena, data.Mesh, 3);
-    for (m in 0..u32(3))
-    {
-        meshes[m] = data.Mesh{
-            first_index = m * 36,
-            index_count = 36 + m,
-            vertex_offset = m * 24,
-            vertex_count = 24,
-            bounds = f32x4(0.0, 0.0, 0.0, 1.0),
-        };
-    }
     let objects = mem.alloc(&arena, data.Object, 1000);
     let updates = mem.alloc(&arena, data.ObjectUpdate, data.MAX_UPDATES);
     let header = mem.alloc(&arena, data.FrameHeader, 1);
-    let draws = mem.alloc(&arena, data.DrawIndexed, 1000);
-
-    // 300 changes, in scattered rows.
     let n: u32 = 300;
     for (k in 0..n)
     {
         let row = (k * 7) % 1000;
-        var o = data.Object{
-            pos_scale = f32x4(f32(k), 0.0, 0.0, 1.0),
-            rotation = u32x2(0, 0),
+        updates[k] = data.ObjectUpdate{
+            index = row,
             _pad = 0,
-            ..
+            object = test_object(k, f32x3(f32(k), 0.0, 0.0), 1.0, k % 3),
         };
-        o.refs.mesh = trunc(u12, k % 3);
-        o.refs.material = trunc(u12, k);
-        o.refs.visible = u1(k % 5 != 0);
-        updates[k] = data.ObjectUpdate{ index = row, _pad = 0, object = o };
     }
     header[0].update_count = n;
-    header[0].object_count = 1000;
-
     cpu.dispatch(&pool, apply_updates, data.MAX_UPDATES, &header[0], updates, objects);
-    cpu.dispatch(&pool, build_draws, 1000, &header[0], meshes, objects, draws);
-
     for (k in 0..n)
     {
         let row = (k * 7) % 1000;
-        expect(objects[row].pos_scale.x == f32(k));
-        let d = draws[row];
-        expect(d.first_instance == row);
-        expect(d.index_count == 36 + k % 3 && d.first_index == (k % 3) * 36);
-        expect(d.vertex_offset == bitcast(i32, (k % 3) * 24));
-        expect(d.instance_count == u32(u1(k % 5 != 0)));
+        expect(objects[row].pos_scale.x == f32(k) && u32(objects[row].refs.mesh) == k % 3);
     }
-    // Rows nobody updated draw mesh 0, hidden.
     // 7k % 1000 == 3 needs k = 429
-    expect(draws[3].instance_count == 0 && draws[3].index_count == 36);
+    expect(objects[3].pos_scale.x == 0.0 && objects[3].pos_scale.w == 0.0);
+}
+
+// The cull kernel's decision, on the host, for objects with no rotation.
+fn expected(h: data.FrameHeader, mesh: data.Mesh, o: data.Object) -> (bool, u32)
+{
+    var m = mesh;
+    let f = frustum_of(h.view.view_proj, h.view.size.y);
+    let scale = o.pos_scale.w;
+    let center = o.pos_scale.xyz + m.bounds.xyz * scale;
+    let radius = m.bounds.w * scale;
+    var visible = o.refs.visible == 1;
+    let planes: [6]f32x4 = [f.left, f.right, f.bottom, f.top, f.near, f.far];
+    for (k in 0..6)
+    {
+        let p = planes[k];
+        if (dot(p.xyz, center) + p.w < -radius) { visible = false; }
+    }
+    let depth = dot(f.depth.xyz, center) + f.depth.w - radius;
+    var lod: u32 = 0;
+    for (k in 1..u32(m.info.lod_count))
+    {
+        if (depth > 0.0 && data.lods(&m)[k].error * scale * f.px_per_unit / depth <= h.lod_error_px)
+        {
+            lod = k;
+        }
+    }
+    return (visible, lod);
+}
+
+test "culling keeps what the camera sees, picks LODs by size, and compacts the draws in row order"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 3 });
+
+    // Mesh m: 4 - m LODs, the finest 300 indices, each next one half as many
+    // with twice the error.
+    let meshes = mem.alloc(&arena, data.Mesh, 3);
+    for (m in 0..u32(3))
+    {
+        var row = data.Mesh{ bounds = f32x4(0.0, 0.5, 0.0, 1.5), .. };
+        row.info.vertex_offset = trunc(u24, m * 100);
+        row.info.lod_count = trunc(u3, 4 - m);
+        var first = m * 1000;
+        var count: u32 = 300;
+        var err: f32 = 0.0;
+        for (k in 0..4 - m)
+        {
+            data.lods(&row)[k] = data.Lod{ first_index = first, index_count = count, error = err };
+            first += count;
+            count /= 2;
+            err = select(err == 0.0, 0.01, err * 2.0);
+        }
+        meshes[m] = row;
+    }
+
+    // Objects on a 64 x 40 grid around the camera, in front and behind, near and far.
+    let n: u32 = 2560;
+    let objects = mem.alloc(&arena, data.Object, n);
+    for (k in 0..n)
+    {
+        let x = (f32(k % 64) - 32.0) * 6.0;
+        let z = (f32(k / 64) - 30.0) * 9.0;
+        objects[k] = test_object(k, f32x3(x, f32(k % 5) - 2.0, z), 0.5 + f32(k % 3) * 0.25, k % 3);
+    }
+    let header = mem.alloc(&arena, data.FrameHeader, 1);
+    let eye = f32x3(0.0, 2.0, 0.0);
+    let fwd = normalize(f32x3(0.2, -0.05, -1.0));
+    // camera.look_at and camera.perspective, written out
+    let s = normalize(cross(fwd, f32x3(0.0, 1.0, 0.0)));
+    let u = cross(s, fwd);
+    let view = f32x4x4(
+        f32x4(s.x, u.x, -fwd.x, 0.0),
+        f32x4(s.y, u.y, -fwd.y, 0.0),
+        f32x4(s.z, u.z, -fwd.z, 0.0),
+        f32x4(-dot(s, eye), -dot(u, eye), dot(fwd, eye), 1.0),
+    );
+    let fl = cos(0.5) / sin(0.5);
+    let proj = f32x4x4(
+        f32x4(fl / 1.5, 0.0, 0.0, 0.0),
+        f32x4(0.0, -fl, 0.0, 0.0),
+        f32x4(0.0, 0.0, 0.0, -1.0),
+        f32x4(0.0, 0.0, 0.1, 0.0),
+    );
+    header[0].view.view_proj = proj * view;
+    header[0].view.camera_pos = f32x4(eye, 1.0);
+    header[0].view.size = u32x2(960, 640);
+    header[0].view.frame = 7;
+    header[0].object_count = n - 60;   // the last rows are not live
+    header[0].cull.frustum = 1;
+    header[0].cull.lod = 1;
+    header[0].lod_error_px = 1.0;
+
+    let groups = (n + CULL_GROUP - 1) / CULL_GROUP;
+    let drawn = mem.alloc(&arena, data.Drawn, n);
+    let blocks = mem.alloc(&arena, u32x4, groups);
+    let offsets = mem.alloc(&arena, u32, groups);
+    let count = mem.alloc(&arena, u32, 1);
+    let stats = mem.alloc(&arena, data.DrawStats, 1);
+    let draws = mem.alloc(&arena, data.DrawIndexed, n);
+    cpu.dispatch(&pool, cull, n, &header[0], meshes, objects, drawn, blocks);
+    cpu.dispatch(&pool, scan_blocks, SCAN_GROUP, &header[0], blocks, offsets, &count[0], &stats[0]);
+    cpu.dispatch(&pool, build_draws, n, &header[0], meshes, drawn, offsets, draws);
+
+    var at: u32 = 0;
+    var lods = u32x4(0);
+    var culled: u32 = 0;
+    for (k in 0..header[0].object_count)
+    {
+        let m = &meshes[k % 3];
+        let (visible, lod) = expected(header[0], meshes[k % 3], objects[k]);
+        expect((drawn[k].visible == 1) == visible);
+        if (!visible) { culled += 1; continue; }
+        expect(u32(drawn[k].lod) == lod);
+        let d = &draws[at];
+        expect(d.first_instance == k && d.instance_count == 1);
+        let l = data.lods(m)[lod];
+        expect(d.first_index == l.first_index && d.index_count == l.index_count);
+        expect(d.vertex_offset == bitcast(i32, (k % 3) * 100));
+        lods[lod] += 1;
+        at += 1;
+    }
+    expect(count[0] == at);
+    expect(stats[0].draws == at && stats[0].objects == n - 60 && stats[0].frame == 7);
+    let sl = stats[0].lod_draws;
+    expect(sl.x == lods.x && sl.y == lods.y && sl.z == lods.z && sl.w == lods.w);
+    // The scene has something of each: culled rows, and visible rows at every LOD.
+    expect(culled > 100 && at > 100);
+    expect(lods.x > 0 && lods.y > 0 && lods.z > 0 && lods.w > 0);
+
+    // Culling off: every live, shown row draws, at LOD 0.
+    header[0].cull.frustum = 0;
+    header[0].cull.lod = 0;
+    cpu.dispatch(&pool, cull, n, &header[0], meshes, objects, drawn, blocks);
+    cpu.dispatch(&pool, scan_blocks, SCAN_GROUP, &header[0], blocks, offsets, &count[0], &stats[0]);
+    cpu.dispatch(&pool, build_draws, n, &header[0], meshes, drawn, offsets, draws);
+    var shown: u32 = 0;
+    for (k in 0..n - 60)
+    {
+        if (objects[k].refs.visible == 1)
+        {
+            expect(draws[shown].first_instance == k && draws[shown].index_count == 300);
+            shown += 1;
+        }
+    }
+    expect(count[0] == shown && stats[0].lod_draws.x == shown);
 }

@@ -12,8 +12,9 @@
 //                 image, and present)
 //
 // The scene lives in one device-local buffer (eng.render.data's tables); the
-// CPU keeps only counts. Draws are built on the GPU from the object table and
-// drawn with one draw_indexed_indirect_count.
+// CPU keeps only counts. Each frame the GPU culls the object table against the
+// view, picks each object's LOD, compacts the visible rows into the draw list,
+// and draws it with one draw_indexed_indirect_count whose count it wrote itself.
 
 import std.gpu;
 import std.mem;
@@ -43,6 +44,10 @@ pub struct SceneLayout
     meshes: u64,
     objects: u64,
     materials: u64,
+    drawn: u64,
+    blocks: u64,
+    offsets: u64,
+    count: u64,
     draws: u64,
     size: u64,
 }
@@ -63,6 +68,14 @@ fn scene_layout() -> SceneLayout
     at = align_up(at + u64(data.MAX_OBJECTS) * size_of(data.Object), 256);
     l.materials = at;
     at = align_up(at + u64(data.MAX_MATERIALS) * size_of(data.Material), 256);
+    l.drawn = at;
+    at = align_up(at + u64(data.MAX_OBJECTS) * size_of(data.Drawn), 256);
+    l.blocks = at;
+    at = align_up(at + u64(kernels.CULL_BLOCKS) * size_of(u32x4), 256);
+    l.offsets = at;
+    at = align_up(at + u64(kernels.CULL_BLOCKS) * size_of(u32), 256);
+    l.count = at;
+    at = align_up(at + 16, 256);
     l.draws = at;
     at = align_up(at + u64(data.MAX_OBJECTS) * size_of(data.DrawIndexed), 256);
     l.size = at;
@@ -74,9 +87,8 @@ pub const SCENE: SceneLayout = scene_layout();
 // One upload slot per frame in flight.
 pub const SLOT_SIZE: u64 = align_up(size_of(data.FrameUpload), 256);
 
-// Where draw_indexed_indirect_count reads the draw count: FrameHeader.object_count,
-// which follows the view. (Lane has no offset_of yet.)
-const COUNT_OFFSET: u64 = size_of(data.View);
+// One data.DrawStats per frame slot, in a host-visible buffer.
+const STATS_SIZE: u64 = 256;
 
 const STAGING_SIZE: u64 = 64 << 20;
 
@@ -95,6 +107,15 @@ pub struct Desc
     scene: bool = true,             // false: a 2D-only frame (just the canvas) in the window
     background: u32 = 0xFF201A18,   // 2D-only frames: the clear color (RGBA8, sRGB)
     max_shapes: u32 = 131072,       // the 2D canvas, per frame
+    timestamps: bool = true,        // GPU time per pass (Renderer.pass_ns), a frame slot late
+}
+
+// How the GPU culls; change it between frames with set_culling.
+pub struct Culling
+{
+    frustum: bool = true,      // drop objects outside the view frustum
+    lod: bool = true,          // pick each object's LOD from its projected size (else LOD 0)
+    lod_error_px: f32 = 1.0,   // the coarsest LOD whose error projects to at most this many pixels
 }
 
 // The compose pass's light (direction toward it) and sky color.
@@ -112,6 +133,10 @@ struct Tables
     meshes: gpu.Buffer,
     objects: gpu.Buffer,
     materials: gpu.Buffer,
+    drawn: gpu.Buffer,
+    blocks: gpu.Buffer,
+    offsets: gpu.Buffer,
+    count: gpu.Buffer,
     draws: gpu.Buffer,
 }
 
@@ -122,16 +147,32 @@ pub struct Renderer
     height: u32,
     graph: graph.Graph,   // one of eng.render.frame's baked variants
 
-    scene: gpu.Buffer,       // device-local: every table (SCENE)
+    scene: gpu.Buffer,          // device-local: every table (SCENE)
     tables: Tables,
-    upload: gpu.Buffer,      // data.FRAMES slots of data.FrameUpload
-    staging: gpu.Buffer,     // load-time copies
-    readback: gpu.Buffer,    // the G-buffer, when the graph reads it back
-    targets: [7]gpu.Image,   // indexed by frame.Res; the buffers' entries are none
+    upload: gpu.Buffer,         // data.FRAMES slots of data.FrameUpload
+    staging: gpu.Buffer,        // load-time copies
+    readback: gpu.Buffer,       // the G-buffer, when the graph reads it back
+    stats_buffer: gpu.Buffer,   // host-visible: a data.DrawStats per frame slot
+    // indexed by frame.Res; the buffers' entries are none
+    targets: [frame.RESOURCE_COUNT]gpu.Image,
 
     apply: gpu.Pipeline,
+    cull: gpu.Pipeline,
+    scan: gpu.Pipeline,
     build: gpu.Pipeline,
     gbuffer: gpu.Pipeline,
+
+    // GPU time: per frame slot, a timestamp before the frame and after each pass.
+    timing: bool,
+    timestamps: [data.FRAMES]gpu.Timestamps,
+    tick_ns: f64,
+    // the GPU's time in each pass of the graph, from the last finished frame of this slot
+    pass_ns: [graph.MAX_PASSES]f64,
+    gpu_ns: f64,   // the whole frame's
+
+    culling: Culling,
+    has_scene: bool,         // the graph draws the 3D scene (and writes stats)
+    stats: data.DrawStats,   // from the last finished frame of this slot (for display)
 
     frame_cmds: [data.FRAMES]gpu.CommandBuffer,   // recorded once, submitted every frame
 
@@ -242,6 +283,7 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass)
 {
     let dev = r.dev;
     let t = r.tables;
+    let stats = gpu.range(r.stats_buffer, u64(s) * STATS_SIZE, size_of(data.DrawStats));
     let up = slot_range(r, s);
     let header = gpu.range(up, 0, size_of(data.FrameHeader));
     let updates = gpu.range(
@@ -258,6 +300,34 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass)
             gpu.push(dev, cmd, push[..]);
             gpu.dispatch(dev, cmd, data.MAX_UPDATES / kernels.GROUP, 1, 1);
         }
+        case frame.Pass.cull:
+        {
+            gpu.bind_pipeline(dev, cmd, r.cull);
+            var push = gpu.push_constants(
+                kernels.cull,
+                header,
+                t.meshes,
+                t.objects,
+                t.drawn,
+                t.blocks,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, kernels.CULL_BLOCKS, 1, 1);
+        }
+        case frame.Pass.scan:
+        {
+            gpu.bind_pipeline(dev, cmd, r.scan);
+            var push = gpu.push_constants(
+                kernels.scan_blocks,
+                header,
+                t.blocks,
+                t.offsets,
+                gpu.range(t.count, 0, 4),
+                stats,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, 1, 1, 1);
+        }
         case frame.Pass.build_draws:
         {
             gpu.bind_pipeline(dev, cmd, r.build);
@@ -265,11 +335,12 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass)
                 kernels.build_draws,
                 header,
                 t.meshes,
-                t.objects,
+                t.drawn,
+                t.offsets,
                 t.draws,
             );
             gpu.push(dev, cmd, push[..]);
-            gpu.dispatch(dev, cmd, data.MAX_OBJECTS / kernels.GROUP, 1, 1);
+            gpu.dispatch(dev, cmd, kernels.CULL_BLOCKS, 1, 1);
         }
         case frame.Pass.gbuffer:
         {
@@ -309,12 +380,12 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass)
             );
             gpu.push(dev, cmd, push[..]);
             gpu.bind_index_buffer(dev, cmd, t.indices, gpu.IndexType.uint32);
-            // Every object row is a draw; the count is the frame header's object_count.
+            // The visible rows' draws; build_draws compacted them, and scan wrote the count.
             gpu.draw_indexed_indirect_count(
                 dev,
                 cmd,
                 t.draws,
-                gpu.range(up, COUNT_OFFSET, 4),
+                gpu.range(t.count, 0, 4),
                 data.MAX_OBJECTS,
                 trunc(u32, size_of(data.DrawIndexed)),
             );
@@ -416,6 +487,12 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass)
 fn record_frame(r: *Renderer, cmd: gpu.CommandBuffer, s: u32) -> bool
 {
     if (!ok(r.dev, gpu.begin(r.dev, cmd, gpu.Record.reusable), "begin")) { return false; }
+    let all = gpu.Stages{ all_commands = 1, .. };
+    if (r.timing)
+    {
+        gpu.reset_timestamps(r.dev, cmd, r.timestamps[s]);
+        gpu.write_timestamp(r.dev, cmd, r.timestamps[s], 0, all);
+    }
     for (p in 0..r.graph.pass_count)
     {
         record_barriers(
@@ -424,6 +501,7 @@ fn record_frame(r: *Renderer, cmd: gpu.CommandBuffer, s: u32) -> bool
             r.graph.barriers[r.graph.first_barrier[p]..r.graph.first_barrier[p + 1]],
         );
         record_pass(r, cmd, s, bitcast(frame.Pass, r.graph.passes[p]));
+        if (r.timing) { gpu.write_timestamp(r.dev, cmd, r.timestamps[s], p + 1, all); }
     }
     return ok(r.dev, gpu.end(r.dev, cmd), "end");
 }
@@ -521,6 +599,10 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     if (desc.readback) { r.graph = frame.GBUFFER_READBACK; }
     if (presenting) { r.graph = select(desc.scene, frame.GBUFFER_PRESENT, frame.PRESENT_2D); }
     r.background = desc.background;
+    r.culling = Culling{ .. };
+    r.has_scene = !presenting || desc.scene;
+    r.timing = desc.timestamps;
+    r.tick_ns = f64(gpu.properties(dev).timestamp_ns);
 
     // The window's swapchain decides the size.
     if (presenting)
@@ -571,10 +653,21 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
             ..
         },
     );
+    let (stats, e7) = gpu.create_buffer(
+        dev,
+        gpu.BufferDesc{
+            size = STATS_SIZE * u64(data.FRAMES),
+            usage = gpu.BufferUsage{ storage = 1, .. },
+            memory = gpu.Memory.readback,
+            name = "draw stats",
+            ..
+        },
+    );
     if (!ok(dev, e1, "scene buffer")
         || !ok(dev, e2, "upload buffer")
         || !ok(dev, e3, "staging")
-        || !ok(dev, e4, "readback"))
+        || !ok(dev, e4, "readback")
+        || !ok(dev, e7, "stats"))
     {
         return (r, false);
     }
@@ -582,6 +675,7 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     r.upload = upload;
     r.staging = staging;
     r.readback = readback;
+    r.stats_buffer = stats;
     r.tables = Tables{
         positions = gpu.range(scene, SCENE.positions, u64(data.MAX_VERTICES) * size_of(f32x3)),
         attrs = gpu.range(scene, SCENE.attrs, u64(data.MAX_VERTICES) * size_of(data.VertexAttr)),
@@ -593,6 +687,10 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
             SCENE.materials,
             u64(data.MAX_MATERIALS) * size_of(data.Material),
         ),
+        drawn = gpu.range(scene, SCENE.drawn, u64(data.MAX_OBJECTS) * size_of(data.Drawn)),
+        blocks = gpu.range(scene, SCENE.blocks, u64(kernels.CULL_BLOCKS) * size_of(u32x4)),
+        offsets = gpu.range(scene, SCENE.offsets, u64(kernels.CULL_BLOCKS) * size_of(u32)),
+        count = gpu.range(scene, SCENE.count, 16),
         draws = gpu.range(scene, SCENE.draws, u64(data.MAX_OBJECTS) * size_of(data.DrawIndexed)),
     };
 
@@ -604,6 +702,18 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         gpu.ComputeDesc{
             code = gpu.spirv(kernels.apply_updates),
             info = gpu.kernel_info(kernels.apply_updates),
+            ..
+        },
+    );
+    let (cull, p5) = gpu.create_compute_pipeline(
+        dev,
+        gpu.ComputeDesc{ code = gpu.spirv(kernels.cull), info = gpu.kernel_info(kernels.cull), .. },
+    );
+    let (scan, p6) = gpu.create_compute_pipeline(
+        dev,
+        gpu.ComputeDesc{
+            code = gpu.spirv(kernels.scan_blocks),
+            info = gpu.kernel_info(kernels.scan_blocks),
             ..
         },
     );
@@ -642,12 +752,16 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         },
     );
     if (!ok(dev, p1, "apply_updates")
+        || !ok(dev, p5, "cull")
+        || !ok(dev, p6, "scan_blocks")
         || !ok(dev, p2, "build_draws")
         || !ok(dev, p3, "g-buffer pipeline"))
     {
         return (r, false);
     }
     r.apply = apply;
+    r.cull = cull;
+    r.scan = scan;
     r.build = build;
     r.gbuffer = gbuffer;
     if (presenting)
@@ -692,6 +806,12 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         let (cmd, e) = gpu.create_command_buffer(dev);
         if (!ok(dev, e, "command buffer")) { return (r, false); }
         r.frame_cmds[s] = cmd;
+        if (r.timing)
+        {
+            let (ts, te) = gpu.create_timestamps(dev, graph.MAX_PASSES + 1);
+            if (!ok(dev, te, "timestamps")) { return (r, false); }
+            r.timestamps[s] = ts;
+        }
         if (!presenting) { continue; }
         let (sem, se) = gpu.create_binary(dev);
         if (!ok(dev, se, "semaphore")) { return (r, false); }
@@ -815,6 +935,7 @@ pub fn destroy(r: *Renderer)
 // Loading: geometry and materials go straight to the GPU. The CPU keeps the
 // counts and nothing else.
 
+// A mesh with one LOD (all of `indices`), its bounding sphere computed from the positions.
 pub fn add_mesh(
     r: *Renderer,
     positions: []const f32x3,
@@ -822,9 +943,33 @@ pub fn add_mesh(
     indices: []const u32,
 ) -> (u32, bool)
 {
+    let lods: [1]data.Lod = [
+        data.Lod{ first_index = 0, index_count = trunc(u32, len(indices)), error = 0.0 },
+    ];
+    return add_mesh_lods(r, positions, attrs, indices, lods[..], bounding_sphere(positions));
+}
+
+// A mesh with levels of detail: every LOD is a range of `indices` (counted
+// from its start) over the same vertices, finest first, with its geometric
+// error in object units (0 for LOD 0). `bounds` is the object-space bounding
+// sphere (center, radius) the GPU culls with.
+pub fn add_mesh_lods(
+    r: *Renderer,
+    positions: []const f32x3,
+    attrs: []const data.VertexAttr,
+    indices: []const u32,
+    lods: []const data.Lod,
+    bounds: f32x4,
+) -> (u32, bool)
+{
     let vertices = trunc(u32, len(positions));
     let count = trunc(u32, len(indices));
     expect(len(attrs) == len(positions));
+    if (len(lods) == 0 || len(lods) > u64(data.MAX_LODS))
+    {
+        io.print("render: a mesh needs 1 to 4 LODs\n");
+        return (0, false);
+    }
     if (r.mesh_count >= data.MAX_MESHES
         || r.vertex_count + vertices > data.MAX_VERTICES
         || r.index_count + count > data.MAX_INDICES)
@@ -832,13 +977,23 @@ pub fn add_mesh(
         io.print("render: out of mesh space\n");
         return (0, false);
     }
-    let mesh = data.Mesh{
-        first_index = r.index_count,
-        index_count = count,
-        vertex_offset = r.vertex_count,
-        vertex_count = vertices,
-        bounds = bounding_sphere(positions),
-    };
+    var mesh = data.Mesh{ bounds = bounds, .. };
+    mesh.info.vertex_offset = trunc(u24, r.vertex_count);
+    mesh.info.lod_count = trunc(u3, len(lods));
+    for (k in 0..len(lods))
+    {
+        let l = lods[k];
+        if (u64(l.first_index) + u64(l.index_count) > u64(count))
+        {
+            io.print("render: a LOD's indices are outside the mesh's\n");
+            return (0, false);
+        }
+        data.lods(&mesh)[k] = data.Lod{
+            first_index = r.index_count + l.first_index,
+            index_count = l.index_count,
+            error = l.error,
+        };
+    }
     let pos_bytes = len(positions) * size_of(f32x3);
     let attr_bytes = len(attrs) * size_of(data.VertexAttr);
     let index_bytes = len(indices) * size_of(u32);
@@ -884,6 +1039,40 @@ pub fn add_mesh(
     r.vertex_count += vertices;
     r.index_count += count;
     return (id, true);
+}
+
+// Many new rows at the end of the object table at once, at load time (not
+// between begin_frame and end_frame): waits for the GPU, then copies them
+// straight into the table. Returns the first new row.
+pub fn add_objects(r: *Renderer, objects: []const data.Object) -> (u32, bool)
+{
+    let n = len(objects);
+    if (u64(r.object_count) + n > u64(data.MAX_OBJECTS))
+    {
+        io.print("render: out of object rows\n");
+        return (0, false);
+    }
+    if (!wait(r, r.submitted)) { return (0, false); }   // no frame reads the table meanwhile
+    let first = r.object_count;
+    var done: u64 = 0;
+    while (done < n)
+    {
+        let rows = min(n - done, STAGING_SIZE / size_of(data.Object));
+        let bytes = rows * size_of(data.Object);
+        let dst = gpu.values(r.dev, gpu.range(r.staging, 0, bytes), data.Object);
+        for (i in 0..rows) { dst[i] = objects[done + i]; }
+        if (!begin_load(r)) { return (0, false); }
+        gpu.copy_buffer(
+            r.dev,
+            r.load_cmd,
+            gpu.range(r.staging, 0, bytes),
+            gpu.range(r.tables.objects, (u64(first) + done) * size_of(data.Object), bytes),
+        );
+        if (!end_load(r)) { return (0, false); }
+        done += rows;
+    }
+    r.object_count += trunc(u32, n);
+    return (first, true);
 }
 
 fn bounding_sphere(positions: []const f32x3) -> f32x4
@@ -933,9 +1122,50 @@ pub fn begin_frame(r: *Renderer) -> bool
 {
     r.pending = 0;
     if (!wait(r, r.slot_done[slot(r)])) { return false; }
+    read_back_stats(r, slot(r));
     r.up = slot_upload(r, slot(r));   // once a frame, not once per update
     if (r.presenting) { draw2d.begin(&r.canvas, slot(r), r.width, r.height); }
     return true;
+}
+
+// What the slot's last frame left: its draw stats and its GPU time per pass.
+// Its submit is done (begin_frame waited for it).
+fn read_back_stats(r: *Renderer, s: u32)
+{
+    if (r.slot_done[s] == 0) { return; }
+    if (r.has_scene)
+    {
+        let stats = gpu.values(
+            r.dev,
+            gpu.range(r.stats_buffer, u64(s) * STATS_SIZE, size_of(data.DrawStats)),
+            data.DrawStats,
+        );
+        r.stats = stats[0];
+    }
+    if (!r.timing) { return; }
+    var ticks: [graph.MAX_PASSES + 1]u64 = undefined;
+    let n = r.graph.pass_count;
+    if (!gpu.read_timestamps(r.dev, r.timestamps[s], ticks[0..n + 1])) { return; }
+    for (p in 0..n) { r.pass_ns[p] = f64(ticks[p + 1] - ticks[p]) * r.tick_ns; }
+    r.gpu_ns = f64(ticks[n] - ticks[0]) * r.tick_ns;
+}
+
+// The GPU's time in pass `p` (all of the graph's passes of that kind), in the
+// last finished frame of this slot; 0 without timestamps.
+pub fn pass_ns(r: *Renderer, p: frame.Pass) -> f64
+{
+    var ns: f64 = 0.0;
+    for (i in 0..r.graph.pass_count)
+    {
+        if (r.graph.passes[i] == bitcast(u8, p)) { ns += r.pass_ns[i]; }
+    }
+    return ns;
+}
+
+// How the GPU culls from the next end_frame on.
+pub fn set_culling(r: *Renderer, c: Culling)
+{
+    r.culling = c;
 }
 
 // A view for frames that draw no 3D scene (2D-only, Desc.scene false).
@@ -1002,11 +1232,15 @@ pub fn end_frame(r: *Renderer, view: data.View) -> bool
 {
     let s = slot(r);
     let up = slot_upload(r, s);
+    var flags = data.CullFlags{ .. };
+    flags.frustum = u1(r.culling.frustum);
+    flags.lod = u1(r.culling.lod);
     up.header = data.FrameHeader{
         view = view,
         object_count = r.object_count,
         update_count = r.pending,
-        _pad = u32x2(0, 0),
+        cull = flags,
+        lod_error_px = r.culling.lod_error_px,
     };
     if (!r.presenting)
     {
