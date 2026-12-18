@@ -4,7 +4,7 @@ A `.lasset` file holds meshes, materials and instances in exactly the formats th
 
 ```lane
 var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
-let loaded = asset.load_or_convert(&arena, &pool, "level.glb");   // level.lasset when current, else converted (and cached)
+let loaded = asset.load_or_convert(&arena, &pool, "level.glb");   // its cache when current, else converted (and cached)
 if (!loaded.ok) { io.print(loaded.message); return 1; }
 let (first_mesh, first_material, ok) = render.add_asset(&r, &loaded.asset);   // one copy per section
 let (first_row, placed) = render.add_instances(&r, &arena, &loaded.asset, first_mesh, first_material, f32x4(0.0, 0.0, 0.0, 1.0));
@@ -14,7 +14,7 @@ let (first_row, placed) = render.add_instances(&r, &arena, &loaded.asset, first_
 |---|---|
 | `format.lane` | The header, section table and records; `layout`; `open`, which validates a file's bytes and returns views into them (`Asset`) |
 | `convert.lane` | `.glb` → `.lasset` in memory: `convert(arena, pool, glb_bytes) -> Result` (bytes, stats) |
-| `cache.lane` | `load(arena, path)` for a `.lasset`; `load_or_convert(arena, pool, glb_path)` / `load_or_convert_to(..., cache_path)` |
+| `cache.lane` | `load(arena, path)` for a `.lasset`; `load_or_convert(arena, pool, glb_path)`, `load_or_convert_in(..., dir)`, `load_or_convert_to(..., cache_path)`; `cache_path`, `make_dirs` |
 | `hash.lane` | The source hash a cache is checked with |
 | `verify.lane` | `verify(arena, pool, glb, asset)`: every triangle decoded (with the vertex stage's functions) against the source |
 | `json/` | A minimal JSON tokenizer (`eng.asset.json`) |
@@ -142,7 +142,7 @@ In the vertex kernel a gang's lanes are consecutive vertices. Their interleaved 
 
 ### The cache
 
-`load_or_convert_to(arena, pool, glb_path, cache_path)` reads the `.glb`, hashes it, and reads `cache_path`; the cache is used when it opens and its header has the `.glb`'s hash and size and this converter's version. Otherwise the `.glb` is converted in memory, opened (validated) and written to `cache_path`. `load_or_convert` puts the cache next to the `.glb` (`x.glb` → `x.lasset`).
+`load_or_convert_to(arena, pool, glb_path, cache_path)` reads the `.glb`, hashes it, and reads `cache_path`; the cache is used when it opens and its header has the `.glb`'s hash and size and this converter's version. Otherwise the `.glb` is converted in memory, opened (validated) and written to `cache_path`. `load_or_convert` keeps caches in `lane-out\cache` under the working directory (`default_cache_dir()`; `load_or_convert_in` takes another folder, and makes it if missing). A cache is named for the `.glb`'s stem and a hash of its full path: `C:\models\plaza.glb` → `lane-out\cache\plaza-1f0c3a9e5b7d2468.lasset`. So two models with one name in different folders keep separate caches. **Nothing is ever written next to the source**, which may be in another project, a read-only folder or a download. `assetc` without an output path writes that same cache.
 
 The hash sums murmur3's finalizer of every 32-bit word mixed with its position, twice with different keys (64 bits), plus the tail and the length. A sum does not depend on the order of its terms, so any split of the work over lanes and threads gives the same value, and it runs on every core at memory speed (≈30 GB/s here). It is a change detector, not a cryptographic hash.
 
