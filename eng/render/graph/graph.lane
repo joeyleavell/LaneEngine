@@ -1,0 +1,245 @@
+// eng.render.graph: a fixed frame graph, baked at compile time.
+//
+// The renderer describes its frame as a list of passes, and each pass lists
+// the resources it touches and how. `bake` runs in the compiler (a `const`
+// initializer) and produces every barrier and image-layout transition of the
+// frame. At run time nothing is computed: the renderer records the baked list
+// into command buffers once and resubmits them every frame, so the CPU does
+// the same work each frame whatever the scene holds.
+//
+// Variants of the frame (a debug view, a readback, later a different shadow
+// setup) are separate baked constants, chosen when the renderer starts.
+
+import std.vk;
+
+pub const MAX_PASSES:    u32 = 16;
+pub const MAX_RESOURCES: u32 = 32;
+pub const MAX_BARRIERS:  u32 = 64;
+
+pub enum Kind : u8 {
+    buffer,
+    color_image,
+    depth_image,
+}
+
+// How a pass uses a resource. Each use is one Vulkan stage, access and layout.
+pub enum Use : u8 {
+    compute_read,
+    compute_write,
+    vertex_read,
+    fragment_read,
+    index_read,
+    indirect_read,        // draw or dispatch arguments, and draw counts
+    color_target,
+    depth_target,
+    copy_src,
+    copy_dst,
+    host_read,            // read back by the CPU after the frame's semaphore
+}
+
+pub struct Access {
+    res: u8,              // index into the graph's resources
+    use: Use,
+}
+
+pub struct ResourceDesc {
+    name: []const u8,
+    kind: Kind,
+}
+
+pub struct PassDesc {
+    name:     []const u8,
+    pass:     u8,         // the renderer's own pass id: what to record
+    accesses: []const Access,
+}
+
+pub struct Desc {
+    res:    []const ResourceDesc,
+    passes:    []const PassDesc,
+}
+
+pub struct Barrier {
+    res:        u8,
+    image:      bool,
+    depth:      bool,
+    src_stage:  u64,
+    src_access: u64,
+    dst_stage:  u64,
+    dst_access: u64,
+    old_layout: vk.VkImageLayout,
+    new_layout: vk.VkImageLayout,
+}
+
+pub struct Graph {
+    pass_count:     u32,
+    passes:         [MAX_PASSES]u8,           // the renderer's pass ids, in order
+    first_barrier:  [MAX_PASSES + 1]u32,      // barriers[first_barrier[p] .. first_barrier[p + 1]] go before pass p
+    barrier_count:  u32,
+    barriers:       [MAX_BARRIERS]Barrier,
+    // Once, after the resources are created: from UNDEFINED to the layout each
+    // image has when a frame starts (the one the previous frame left it in).
+    init_count:     u32,
+    init:           [MAX_RESOURCES]Barrier,
+}
+
+// ---------------------------------------------------------------------------
+// Uses as Vulkan sees them.
+
+struct Sync {
+    stage:  u64,
+    access: u64,
+    layout: vk.VkImageLayout,
+    write:  bool,
+}
+
+fn sync_of(use: Use, kind: Kind) -> Sync {
+    let image = kind != Kind.buffer;
+    let read_layout = select(image, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vk.VK_IMAGE_LAYOUT_UNDEFINED);
+    let shader_read = select(image, vk.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, vk.VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+    switch (use) {
+        case Use.compute_read:  { return Sync{ stage = vk.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, access = shader_read, layout = read_layout, write = false }; }
+        case Use.compute_write: { return Sync{ stage = vk.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, access = vk.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                               layout = select(image, vk.VK_IMAGE_LAYOUT_GENERAL, vk.VK_IMAGE_LAYOUT_UNDEFINED), write = true }; }
+        case Use.vertex_read:   { return Sync{ stage = vk.VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, access = shader_read, layout = read_layout, write = false }; }
+        case Use.fragment_read: { return Sync{ stage = vk.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, access = shader_read, layout = read_layout, write = false }; }
+        case Use.index_read:    { return Sync{ stage = vk.VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, access = vk.VK_ACCESS_2_INDEX_READ_BIT,
+                                               layout = vk.VK_IMAGE_LAYOUT_UNDEFINED, write = false }; }
+        case Use.indirect_read: { return Sync{ stage = vk.VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, access = vk.VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+                                               layout = vk.VK_IMAGE_LAYOUT_UNDEFINED, write = false }; }
+        case Use.color_target:  { return Sync{ stage = vk.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, access = vk.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                                               layout = vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, write = true }; }
+        case Use.depth_target:  { return Sync{ stage = vk.VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | vk.VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                               access = vk.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | vk.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                               layout = vk.VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, write = true }; }
+        case Use.copy_src:      { return Sync{ stage = vk.VK_PIPELINE_STAGE_2_COPY_BIT, access = vk.VK_ACCESS_2_TRANSFER_READ_BIT,
+                                               layout = vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, write = false }; }
+        case Use.copy_dst:      { return Sync{ stage = vk.VK_PIPELINE_STAGE_2_COPY_BIT, access = vk.VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                               layout = vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, write = true }; }
+        // Use.host_read. (An exhaustive switch still counts as falling off the end, L0207.)
+        default:                { return Sync{ stage = vk.VK_PIPELINE_STAGE_2_HOST_BIT, access = vk.VK_ACCESS_2_HOST_READ_BIT,
+                                               layout = vk.VK_IMAGE_LAYOUT_UNDEFINED, write = false }; }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Baking: walk the passes and keep, per resource, the last write and the
+// stages that have seen it.
+
+struct State {
+    layout:       vk.VkImageLayout,
+    write_stage:  u64,          // 0: nothing written yet
+    write_access: u64,
+    synced:       u64,          // stages the last write is visible to
+    readers:      u64,          // stages that read since the last write
+}
+
+struct Walk {
+    states:   [MAX_RESOURCES]State,
+    count:    u32,
+    barriers: [MAX_BARRIERS]Barrier,
+}
+
+fn barrier(res: u8, kind: Kind, src_stage: u64, src_access: u64, dst: Sync, old: vk.VkImageLayout) -> Barrier {
+    let image = kind != Kind.buffer;
+    return Barrier{
+        res = res, image = image, depth = kind == Kind.depth_image,
+        src_stage = src_stage, src_access = src_access, dst_stage = dst.stage, dst_access = dst.access,
+        old_layout = select(image, old, vk.VK_IMAGE_LAYOUT_UNDEFINED),
+        new_layout = select(image, dst.layout, vk.VK_IMAGE_LAYOUT_UNDEFINED),
+    };
+}
+
+fn push(w: *Walk, b: Barrier) {
+    expect(w.count < MAX_BARRIERS);
+    w.barriers[w.count] = b;
+    w.count += 1;
+}
+
+fn walk_access(w: *Walk, res: u8, kind: Kind, use: Use) {
+    let s = sync_of(use, kind);
+    var st = w.states[res];
+    let image = kind != Kind.buffer;
+    let relayout = image && s.layout != st.layout;
+    if (s.write) {
+        // Write after anything: wait for the last writer and every reader since.
+        if (relayout || st.write_stage != 0 || st.readers != 0) {
+            push(w, barrier(res, kind, st.write_stage | st.readers, st.write_access, s, st.layout));
+        }
+        st.write_stage = s.stage;
+        st.write_access = s.access;
+        st.synced = 0;              // a new write is visible to nothing yet, not even its own stage
+        st.readers = 0;
+    } else if (relayout) {
+        // A read in a new layout: the transition waits for the writer and the readers.
+        push(w, barrier(res, kind, st.write_stage | st.readers, st.write_access, s, st.layout));
+        st.synced |= s.stage;
+        st.readers = s.stage;
+    } else if (st.write_stage != 0 && (st.synced & s.stage) != s.stage) {
+        // A read in a stage the last write is not yet visible to.
+        push(w, barrier(res, kind, st.write_stage, st.write_access, s, st.layout));
+        st.synced |= s.stage;
+        st.readers |= s.stage;
+    } else {
+        st.readers |= s.stage;
+    }
+    st.layout = select(image, s.layout, st.layout);
+    w.states[res] = st;
+}
+
+fn walk_frame(desc: Desc, w: *Walk, first: *[MAX_PASSES + 1]u32) {
+    for (p in 0..len(desc.passes)) {
+        first[p] = w.count;
+        let pass = desc.passes[p];
+        for (a in 0..len(pass.accesses)) {
+            let acc = pass.accesses[a];
+            walk_access(w, acc.res, desc.res[acc.res].kind, acc.use);
+        }
+    }
+    first[len(desc.passes)] = w.count;
+}
+
+// The graph for `desc`. A frame starts with the resources as the previous frame
+// left them, so the frame is walked twice: the first walk finds that state,
+// and the second produces the barriers every frame records.
+pub fn bake(desc: Desc) -> Graph {
+    expect(len(desc.passes) <= MAX_PASSES);
+    expect(len(desc.res) <= MAX_RESOURCES);
+    var g = Graph{ pass_count = trunc(u32, len(desc.passes)), .. };
+    for (p in 0..len(desc.passes)) {
+        let pass = desc.passes[p];
+        g.passes[p] = pass.pass;
+        for (a in 0..len(pass.accesses)) { expect(u64(pass.accesses[a].res) < len(desc.res)); }
+    }
+
+    var warm = Walk{ .. };
+    var scratch: [MAX_PASSES + 1]u32 = undefined;
+    walk_frame(desc, &warm, &scratch);
+
+    // Steady state: start from the end of a frame, with the end-of-frame
+    // writes treated as not yet visible to anything.
+    var w = Walk{ .. };
+    for (r in 0..len(desc.res)) {
+        var st = warm.states[r];
+        st.synced = 0;
+        w.states[r] = st;
+    }
+    walk_frame(desc, &w, &g.first_barrier);
+    g.barrier_count = w.count;
+    for (i in 0..w.count) { g.barriers[i] = w.barriers[i]; }
+
+    // Images enter their end-of-frame layout once, after creation.
+    for (r in 0..len(desc.res)) {
+        let kind = desc.res[r].kind;
+        if (kind != Kind.buffer) {
+            let st = warm.states[r];
+            g.init[g.init_count] = Barrier{
+                res = trunc(u8, r), image = true, depth = kind == Kind.depth_image,
+                src_stage = 0, src_access = 0,
+                dst_stage = vk.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dst_access = 0,
+                old_layout = vk.VK_IMAGE_LAYOUT_UNDEFINED, new_layout = st.layout,
+            };
+            g.init_count += 1;
+        }
+    }
+    return g;
+}
