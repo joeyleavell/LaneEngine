@@ -37,4 +37,4 @@ Both run clean under the Khronos validation layer, synchronization validation in
 
 ## Next
 
-Rotated sprites and arbitrary triangles (an imgui needs neither yet), font kerning and hinting, more than ASCII, and a GPU path that lets kernels write shapes into the frame (`reserve` from the GPU).
+Rotated sprites and arbitrary triangles (`eng.ui`, the GUI built on this, needs neither yet), font kerning and hinting, more than ASCII, and a GPU path that lets kernels write shapes into the frame (`reserve` from the GPU).
