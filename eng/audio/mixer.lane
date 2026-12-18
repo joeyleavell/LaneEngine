@@ -1,0 +1,473 @@
+// The mixer: a fixed table of voices, mixed one block at a time by an SPMD
+// kernel, then limited.
+//
+// The work per block is fixed. Every voice in the table is mixed on every
+// block; a voice that is not playing has zero gains and points at the silent
+// sound 0, so it costs exactly what a playing one costs and nothing branches
+// on which voices are live. One lane is one output frame and sums every voice
+// in voice order, so the result does not depend on the lane count (or on how
+// a dispatch splits the frames): it is bit-exact everywhere.
+
+import std.mem;
+
+pub const MAX_VOICES: u32 = 256;
+pub const GROUPS: u32 = 3;
+pub const MAX_BLOCK: u32 = 1024;    // frames per block, at most (10 ms up to 96 kHz)
+pub const SILENT_PAD: u32 = 4;      // zero samples at the start of the pool, around sound 0
+const SILENT_BASE: u32 = 2;         // sound 0: no frames, between those zeros
+const LIMIT_CEILING: f32 = 0.95;    // the limiter keeps block peaks under this
+const CLIP_KNEE: f32 = 0.95;        // the soft clip is the identity up to here, and never reaches 1
+const LIMIT_ATTACK: u32 = 64;       // frames to reach a lower limiter gain
+const LIMIT_RELEASE_S: f32 = 0.2;   // time constant of the limiter's release
+
+pub enum Group : u32
+{
+    music,
+    sfx,
+    ui,
+}
+
+// The sounds: every sample of every sound in one pool of f32, interleaved by
+// channel. Append-only.
+pub struct Sounds
+{
+    base: []u32,       // index of the sound's first sample in `samples`
+    length: []u32,     // frames
+    channels: []u32,   // 1 or 2
+    rate: []u32,       // frames per second
+    count: u32,
+    samples: []f32,
+    used: u64,         // samples taken
+}
+
+// Voices, as columns. The mixer owns every column; the game side only sends
+// commands (audio.lane).
+pub struct Mixer
+{
+    // What is playing.
+    active: []bool,
+    generation: []u32,
+    sound: []u32,
+    group: []u32,
+    looping: []bool,
+    pitch: []f32,
+    volume: []f32,
+    pan: []f32,
+    fade: []f32,        // 0..1, applied on top of the volume
+    fade_rate: []f32,   // per frame: > 0 fading in, < 0 fading out (the voice ends at 0)
+    gain: []f32x2,      // the left and right gains reached at the end of the last block
+    // The kernel's inputs, per voice: the sound and where to read it.
+    base: []u32,
+    length: []u32,
+    stride: []u32,    // channels
+    loops: []u32,     // 1: wrap around the end
+    src_rate: []u32,
+    pos: []u64,       // 32.32 source frames at the start of the block
+    step: []u64,      // 32.32 source frames per output frame
+    gain0: []f32x2,   // gains at the block's first frame and after its last
+    gain1: []f32x2,
+    // Mixing.
+    group_volume: [GROUPS]f32,
+    master: f32,
+    limiter: f32,   // the limiter's gain after the last block
+    cubic: bool,    // 4-point (Catmull-Rom) interpolation instead of linear
+    rate: u32,      // output frames per second
+    mix: []f32x2,   // the block before the limiter
+    out: []f32x2,   // the block after it
+    peak_in: f32,   // the last block's peak before and after the limiter
+    peak_out: f32x2,
+}
+
+pub fn create_sounds(arena: *mem.Arena, max_sounds: u32, max_samples: u64) -> Sounds
+{
+    let n = max(max_sounds, 1);
+    var s = Sounds{
+        base = mem.alloc(arena, u32, u64(n)),
+        length = mem.alloc(arena, u32, u64(n)),
+        channels = mem.alloc(arena, u32, u64(n)),
+        rate = mem.alloc(arena, u32, u64(n)),
+        count = 1,
+        samples = mem.alloc(arena, f32, max_samples + u64(SILENT_PAD)),
+        used = u64(SILENT_PAD),
+    };
+    for (i in 0..u64(SILENT_PAD)) { s.samples[i] = 0.0; }
+    // Sound 0 is silence: no frames, between zeros.
+    s.base[0] = SILENT_BASE;
+    s.length[0] = 0;
+    s.channels[0] = 1;
+    s.rate[0] = 48000;
+    return s;
+}
+
+// Room for a new sound of `frames` frames; its samples to fill, and its id
+// (0 when the tables or the pool are full). Every sound has a frame of zeros
+// on either side, which the mixer reads past its ends.
+fn reserve_sound(s: *Sounds, frames: u32, channels: u32, rate: u32) -> ([]f32, u32)
+{
+    let none = s.samples[0..0];
+    if (channels < 1 || channels > 2 || rate == 0 || frames >= 0x40000000) { return (none, 0); }
+    let n = u64(frames) * u64(channels);
+    let c = u64(channels);
+    if (s.count >= trunc(u32, len(s.base)) || s.used + n + 2 * c > len(s.samples))
+    {
+        return (none, 0);
+    }
+    if (s.used + n + 2 * c > 0x7FFFFFFF) { return (none, 0); }
+    let id = s.count;
+    for (k in 0..c)
+    {
+        s.samples[s.used + k] = 0.0;
+        s.samples[s.used + c + n + k] = 0.0;
+    }
+    s.base[id] = trunc(u32, s.used + c);
+    s.length[id] = frames;
+    s.channels[id] = channels;
+    s.rate[id] = rate;
+    let out = s.samples[s.used + c..s.used + c + n];
+    s.used += n + 2 * c;
+    s.count += 1;
+    return (out, id);
+}
+
+pub fn create_mixer(arena: *mem.Arena, rate: u32, cubic: bool) -> Mixer
+{
+    let n = u64(MAX_VOICES);
+    var m = Mixer{
+        active = mem.alloc(arena, bool, n),
+        generation = mem.alloc(arena, u32, n),
+        sound = mem.alloc(arena, u32, n),
+        group = mem.alloc(arena, u32, n),
+        looping = mem.alloc(arena, bool, n),
+        pitch = mem.alloc(arena, f32, n),
+        volume = mem.alloc(arena, f32, n),
+        pan = mem.alloc(arena, f32, n),
+        fade = mem.alloc(arena, f32, n),
+        fade_rate = mem.alloc(arena, f32, n),
+        gain = mem.alloc(arena, f32x2, n),
+        base = mem.alloc(arena, u32, n),
+        length = mem.alloc(arena, u32, n),
+        stride = mem.alloc(arena, u32, n),
+        loops = mem.alloc(arena, u32, n),
+        src_rate = mem.alloc(arena, u32, n),
+        pos = mem.alloc(arena, u64, n),
+        step = mem.alloc(arena, u64, n),
+        gain0 = mem.alloc(arena, f32x2, n),
+        gain1 = mem.alloc(arena, f32x2, n),
+        group_volume = [1.0, 1.0, 1.0],
+        master = 1.0,
+        limiter = 1.0,
+        cubic = cubic,
+        rate = rate,
+        mix = mem.alloc(arena, f32x2, u64(MAX_BLOCK)),
+        out = mem.alloc(arena, f32x2, u64(MAX_BLOCK)),
+        peak_in = 0.0,
+        peak_out = f32x2(0.0),
+    };
+    for (v in 0..MAX_VOICES) { silence_voice(&m, v); }
+    return m;
+}
+
+fn silence_voice(m: *Mixer, v: u32)
+{
+    m.active[v] = false;
+    m.sound[v] = 0;
+    m.looping[v] = false;
+    m.pitch[v] = 1.0;
+    m.volume[v] = 0.0;
+    m.pan[v] = 0.0;
+    m.fade[v] = 0.0;
+    m.fade_rate[v] = 0.0;
+    m.gain[v] = f32x2(0.0);
+    m.base[v] = SILENT_BASE;
+    m.length[v] = 0;
+    m.stride[v] = 1;
+    m.loops[v] = 0;
+    m.src_rate[v] = m.rate;
+    m.pos[v] = 0;
+    m.step[v] = 0;
+    m.gain0[v] = f32x2(0.0);
+    m.gain1[v] = f32x2(0.0);
+}
+
+// Constant-power pan: pan -1 is hard left, 0 the middle, 1 hard right.
+// A mono source gets cos and sin of (pan + 1) * pi / 4, so left^2 + right^2 = 1
+// everywhere (-3 dB each in the middle). A stereo source is balanced instead:
+// both channels at full gain in the middle, the far side fading out the same way.
+pub fn pan_gains(pan: f32, channels: u32) -> f32x2
+{
+    let angle = (clamp(pan, -1.0, 1.0) + 1.0) * 0.78539816;
+    let g = f32x2(cos(angle), sin(angle));
+    if (channels == 2) { return min(g * 1.41421356, f32x2(1.0)); }
+    return g;
+}
+
+// 32.32 source frames per output frame.
+pub fn pitch_step(pitch: f32, src_rate: u32, out_rate: u32) -> u64
+{
+    let p = f64(clamp(pitch, 1.0 / 64.0, 64.0));
+    return u64(p * f64(src_rate) / f64(max(out_rate, 1)) * 4294967296.0);
+}
+
+fn level(m: *const Mixer, v: u32) -> f32
+{
+    return m.volume[v] * m.group_volume[min(m.group[v], GROUPS - 1)] * m.master;
+}
+
+// Starts voice v (the caller checked the generation).
+fn start_voice(
+    m: *Mixer,
+    s: *const Sounds,
+    v: u32,
+    generation: u32,
+    sound: u32,
+    group: u32,
+    looping: bool,
+    volume: f32,
+    pan: f32,
+    pitch: f32,
+    fade_in: f32,
+)
+{
+    let id = select(sound < s.count, sound, 0);
+    m.active[v] = true;
+    m.generation[v] = generation;
+    m.sound[v] = id;
+    m.group[v] = min(group, GROUPS - 1);
+    m.looping[v] = looping;
+    m.volume[v] = max(volume, 0.0);
+    m.pan[v] = clamp(pan, -1.0, 1.0);
+    m.pitch[v] = pitch;
+    m.base[v] = s.base[id];
+    m.length[v] = s.length[id];
+    m.stride[v] = s.channels[id];
+    m.loops[v] = u32(u1(looping && s.length[id] > 0));
+    m.src_rate[v] = s.rate[id];
+    m.pos[v] = 0;
+    let fade_frames = fade_in * f32(m.rate);
+    m.fade[v] = select(fade_frames >= 1.0, 0.0, 1.0);
+    m.fade_rate[v] = select(fade_frames >= 1.0, 1.0 / fade_frames, 0.0);
+    m.gain[v] = pan_gains(m.pan[v], m.stride[v]) * (level(m, v) * m.fade[v]);
+}
+
+// Fades voice v out over `seconds` (at least one block, so it never clicks).
+fn stop_voice(m: *Mixer, v: u32, seconds: f32, block: u32)
+{
+    let frames = max(seconds * f32(m.rate), f32(block));
+    m.fade_rate[v] = -max(m.fade[v], 1.0e-6) / frames;
+}
+
+// Before the kernel: each voice's gains and step for this block.
+fn prepare_block(m: *Mixer, frames: u32)
+{
+    for (v in 0..MAX_VOICES)
+    {
+        if (m.active[v])
+        {
+            let fade_end = clamp(m.fade[v] + m.fade_rate[v] * f32(frames), 0.0, 1.0);
+            m.gain0[v] = m.gain[v];
+            m.gain1[v] = pan_gains(m.pan[v], m.stride[v]) * (level(m, v) * fade_end);
+            m.step[v] = pitch_step(m.pitch[v], m.src_rate[v], m.rate);
+        }
+        else
+        {
+            m.gain0[v] = f32x2(0.0);
+            m.gain1[v] = f32x2(0.0);
+            m.step[v] = 0;
+        }
+    }
+}
+
+// After the kernel: move every voice on. Returns the voices that ended in
+// `ended` (their count).
+fn advance_block(m: *Mixer, frames: u32, ended: []u32) -> u32
+{
+    var n: u32 = 0;
+    for (v in 0..MAX_VOICES)
+    {
+        if (!m.active[v]) { continue; }
+        let fade_end = clamp(m.fade[v] + m.fade_rate[v] * f32(frames), 0.0, 1.0);
+        m.fade[v] = fade_end;
+        if (m.fade_rate[v] > 0.0 && fade_end >= 1.0) { m.fade_rate[v] = 0.0; }
+        m.gain[v] = m.gain1[v];
+        var pos = m.pos[v] + m.step[v] * u64(frames);
+        let end = u64(m.length[v]) << 32;
+        var done = m.fade_rate[v] < 0.0 && fade_end <= 0.0;
+        if (m.looping[v] && end != 0)
+        {
+            pos = pos % end;
+        }
+        else if (pos >= end)
+        {
+            done = true;
+        }
+        m.pos[v] = pos;
+        if (done)
+        {
+            m.active[v] = false;
+            silence_voice(m, v);
+            if (n < len(ended))
+            {
+                ended[n] = v;
+                n += 1;
+            }
+        }
+    }
+    return n;
+}
+
+// Where frame k of a voice's sound is: wrapped into [0, n) when the voice
+// loops (k may be any number of loops past the end), else clamped to the zero
+// frame on either side (-1 or n). Either way inside the sound's padding, so a
+// gather never leaves it. The wrap divides by one f32 multiply, rounded to an
+// integer by adding 1.5 * 2^23 (exact below 2^22), off by at most one, and
+// corrects.
+spmd fn place(
+    k: varying i32,
+    n: uniform i32,
+    inv_n: uniform f32,
+    looping: uniform bool,
+) -> varying i32
+{
+    let q = bitcast(i32, f32(k) * inv_n + 12582912.0) - 0x4B400000;
+    var r = k - q * n;
+    r = select(r < 0, r + n, r);
+    r = select(r >= n, r - n, r);
+    return clamp(select(looping, r, k), -1, n);
+}
+
+// The frame after a placed frame j, placed.
+spmd fn next(j: varying i32, n: uniform i32, looping: uniform bool) -> varying i32
+{
+    let k = j + 1;
+    return select(looping, select(k >= n, 0, k), min(k, n));
+}
+
+// Frame k (placed) of a sound as (left, right): a mono sound's one channel twice.
+spmd fn tap(
+    samples: uniform []const f32,
+    base: uniform u32,
+    stride: uniform u32,
+    k: varying i32,
+) -> varying f32x2
+{
+    let at = bitcast(u32, bitcast(i32, base) + (k << (stride - 1)));   // stride is 1 or 2
+    return f32x2(gather(samples, at), gather(samples, at + stride - 1));
+}
+
+// One lane per output frame: every voice, resampled (32.32 position, linear
+// or Catmull-Rom) and panned, summed in voice order.
+kernel mix_voices(
+    samples: []const f32,
+    base: []const u32,
+    length: []const u32,
+    stride: []const u32,
+    loops: []const u32,
+    pos: []const u64,
+    step: []const u64,
+    gain0: []const f32x2,
+    gain1: []const f32x2,
+    out: []f32x2,
+    frames: u32,
+    voices: u32,
+    cubic: u32,
+) grid(1) group(64)
+{
+    let f = global_id.x;
+    let ramp = f32(f) / f32(frames);
+    var acc = f32x2(0.0);
+    for (v in 0..voices)
+    {
+        // The position at frame f, pos + f * step, in 32-bit pieces (AVX2
+        // has no 64-bit multiply): the step's fraction is split in two 16-bit
+        // halves so every product fits, and the carries are added by hand.
+        let p0 = pos[v];
+        let st = step[v];
+        let pf = trunc(u32, p0);
+        let sf = trunc(u32, st);
+        let a = f * (sf & 0xFFFF);
+        let b = f * (sf >> 16);
+        let lo = (pf & 0xFFFF) + (a & 0xFFFF);
+        let mid = (pf >> 16) + (a >> 16) + (b & 0xFFFF) + (lo >> 16);
+        let frac = (mid << 16) | (lo & 0xFFFF);
+        let whole = trunc(u32, p0 >> 32) + f * trunc(u32, st >> 32) + (mid >> 16) + (b >> 16);
+        let i = bitcast(i32, whole);
+        let t = f32(bitcast(i32, frac >> 8)) * (1.0 / 16777216.0);
+        let n = bitcast(i32, length[v]);
+        let inv_n = 1.0 / f32(n);
+        let lp = loops[v] != 0;
+        let bs = base[v];
+        let c = stride[v];
+        let j0 = place(i, n, inv_n, lp);
+        let j1 = next(j0, n, lp);
+        let s0 = tap(samples, bs, c, j0);
+        let s1 = tap(samples, bs, c, j1);
+        var s = s0 + (s1 - s0) * t;
+        if (cubic != 0)
+        {
+            // Catmull-Rom through the four frames around the position.
+            let jm = select(lp, select(j0 == 0, n - 1, j0 - 1), max(j0 - 1, -1));
+            let sm = tap(samples, bs, c, jm);
+            let s2 = tap(samples, bs, c, next(j1, n, lp));
+            let a0 = s1 - sm;
+            let a1 = sm * 2.0 - s0 * 5.0 + s1 * 4.0 - s2;
+            let a2 = (s0 - s1) * 3.0 + s2 - sm;
+            s = s0 + (a0 + (a1 + a2 * t) * t) * (t * 0.5);
+        }
+        let g0 = gain0[v];
+        let g = g0 + (gain1[v] - g0) * ramp;
+        acc += s * g;
+    }
+    if (f < frames) { out[f] = acc; }
+}
+
+// Identity up to the knee, then bends towards 1 without reaching it; the
+// slope is continuous at the knee.
+pub spmd fn soft_clip(x: varying f32x2, knee: uniform f32) -> varying f32x2
+{
+    let a = abs(x);
+    let u = max(a - knee, f32x2(0.0)) / (1.0 - knee);
+    let bent = knee + (1.0 - knee) * u / (1.0 + u);
+    let y = select(a > knee, bent, a);
+    return select(x < f32x2(0.0), -y, y);
+}
+
+// The limiter's gain ramps from g0 to g1 over the first `ramp` frames, then
+// the soft clip catches what is left over.
+kernel limit(
+    mix: []const f32x2,
+    out: []f32x2,
+    frames: u32,
+    g0: f32,
+    g1: f32,
+    ramp: u32,
+    knee: f32,
+) grid(1) group(64)
+{
+    let f = global_id.x;
+    if (f >= frames) { return; }
+    let k = min(f32(f) / f32(ramp), 1.0);
+    let g = g0 + (g1 - g0) * k;
+    out[f] = soft_clip(mix[f] * g, knee);
+}
+
+// The largest absolute sample of a block (both channels).
+spmd fn block_peak(x: uniform []const f32x2, frames: uniform u32) -> uniform f32x2
+{
+    var peak = f32x2(0.0);
+    foreach (f in 0..frames)
+    {
+        let a = abs(x[f]);
+        peak = max(peak, f32x2(reduce_max(a.x), reduce_max(a.y)));
+    }
+    return peak;
+}
+
+// The limiter's gain for the next block, from the one before and this
+// block's peak: down at once (within LIMIT_ATTACK frames), up slowly.
+pub fn limiter_target(previous: f32, peak: f32, frames: u32, rate: u32) -> f32
+{
+    let wanted = select(peak > LIMIT_CEILING, LIMIT_CEILING / peak, 1.0);
+    if (wanted <= previous) { return wanted; }
+    let keep = exp(-f32(frames) / (LIMIT_RELEASE_S * f32(max(rate, 1))));
+    return min(wanted, wanted - (wanted - previous) * keep);
+}

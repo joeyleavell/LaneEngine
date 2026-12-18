@@ -1,0 +1,574 @@
+// Tests: WAV files (good, corrupt and truncated), the resampler against an
+// f64 reference, the pan law, the limiter, voice handles, and the mixer
+// matching a scalar copy of itself bit for bit at every lane count.
+
+import std.mem;
+import std.cpu;
+
+// ---------------------------------------------------------------------------
+// WAV files
+
+fn put16(b: []u8, at: u64, v: u32)
+{
+    b[at] = trunc(u8, v);
+    b[at + 1] = trunc(u8, v >> 8);
+}
+
+fn put32(b: []u8, at: u64, v: u32)
+{
+    put16(b, at, v & 0xFFFF);
+    put16(b, at + 2, v >> 16);
+}
+
+fn put_tag(b: []u8, at: u64, t: []const u8)
+{
+    for (i in 0..u64(4)) { b[at + i] = t[i]; }
+}
+
+// A WAV file: RIFF header, a 3-byte "LIST" chunk (odd, so padded), "fmt "
+// (extensible when asked), then "data".
+fn make_wav(
+    arena: *mem.Arena,
+    format: u32,
+    channels: u32,
+    rate: u32,
+    bits: u32,
+    extensible: bool,
+    data: []const u8,
+) -> []u8
+{
+    let fmt_size: u64 = select(extensible, u64(40), u64(16));
+    let total = 12 + (8 + 4) + (8 + fmt_size) + 8 + len(data);
+    let b = mem.alloc(arena, u8, total);
+    for (i in 0..total) { b[i] = 0; }
+    put_tag(b, 0, "RIFF");
+    put32(b, 4, trunc(u32, total - 8));
+    put_tag(b, 8, "WAVE");
+    put_tag(b, 12, "LIST");
+    put32(b, 16, 3);
+    b[20] = 'a';
+    b[21] = 'b';
+    b[22] = 'c';
+    // b[23] is the pad byte
+    let f: u64 = 24;
+    put_tag(b, f, "fmt ");
+    put32(b, f + 4, trunc(u32, fmt_size));
+    put16(b, f + 8, select(extensible, u32(0xFFFE), format));
+    put16(b, f + 10, channels);
+    put32(b, f + 12, rate);
+    put32(b, f + 16, rate * channels * bits / 8);
+    put16(b, f + 20, channels * bits / 8);
+    put16(b, f + 22, bits);
+    if (extensible)
+    {
+        put16(b, f + 24, 22);
+        put16(b, f + 26, bits);
+        put32(b, f + 28, 3);
+        put16(b, f + 32, format);   // the sub-format GUID's first two bytes
+    }
+    let d = f + 8 + fmt_size;
+    put_tag(b, d, "data");
+    put32(b, d + 4, trunc(u32, len(data)));
+    for (i in 0..len(data)) { b[d + 8 + i] = data[i]; }
+    return b;
+}
+
+fn decoded(arena: *mem.Arena, bytes: []const u8) -> ([]f32, WavInfo, WavError)
+{
+    let (info, e) = parse_wav(bytes);
+    let out = mem.alloc(arena, f32, u64(info.frames) * u64(info.channels));
+    if (e == WavError.ok) { decode_wav(bytes, info, out); }
+    return (out, info, e);
+}
+
+test "WAV: 8, 16, 24 and 32-bit PCM, float, mono and stereo, extensible headers"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    let pcm8: [4]u8 = [128, 0, 255, 192];
+    let (s8, i8, e8) = decoded(&arena, make_wav(&arena, 1, 1, 22050, 8, false, pcm8[..]));
+    expect(e8 == WavError.ok && i8.channels == 1 && i8.rate == 22050 && i8.frames == 4);
+    expect(s8[0] == 0.0 && s8[1] == -1.0 && s8[2] == 127.0 / 128.0 && s8[3] == 0.5);
+
+    let pcm16: [8]u8 = [0x00, 0x00, 0xFF, 0x7F, 0x00, 0x80, 0x00, 0x40];
+    let (s16, i16, e16) = decoded(&arena, make_wav(&arena, 1, 2, 44100, 16, false, pcm16[..]));
+    expect(e16 == WavError.ok && i16.channels == 2 && i16.frames == 2 && i16.bits == 16);
+    expect(s16[0] == 0.0 && s16[1] == 32767.0 / 32768.0 && s16[2] == -1.0 && s16[3] == 0.5);
+
+    let pcm24: [9]u8 = [0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x80, 0x00, 0x00, 0xC0];
+    let (s24, i24, e24) = decoded(&arena, make_wav(&arena, 1, 1, 96000, 24, true, pcm24[..]));
+    expect(e24 == WavError.ok && i24.frames == 3);
+    expect(s24[0] == 8388607.0 / 8388608.0 && s24[1] == -1.0 && s24[2] == -0.5);
+
+    let pcm32: [8]u8 = [0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x40];
+    let (s32, i32w, e32) = decoded(&arena, make_wav(&arena, 1, 1, 48000, 32, false, pcm32[..]));
+    expect(e32 == WavError.ok && i32w.frames == 2 && !i32w.float);
+    expect(s32[0] == -1.0 && s32[1] == 0.5);
+
+    // 0.25, -0.75, NaN (becomes 0), 2.0 (kept: the mixer clamps when it adds the sound)
+    let fl: [16]u8 = [
+        0x00, 0x00, 0x80, 0x3E, 0x00, 0x00, 0x40, 0xBF, 0x00, 0x00, 0xC0, 0x7F, 0x00, 0x00, 0x00,
+        0x40,
+    ];
+    let (sf, inf, ef) = decoded(&arena, make_wav(&arena, 3, 2, 8000, 32, true, fl[..]));
+    expect(ef == WavError.ok && inf.float && inf.channels == 2 && inf.frames == 2);
+    expect(sf[0] == 0.25 && sf[1] == -0.75 && sf[2] == 0.0 && sf[3] == 2.0);
+}
+
+test "WAV: corrupt and truncated files are refused, never read past the end"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    let pcm: [8]u8 = [1, 2, 3, 4, 5, 6, 7, 8];
+    let good = make_wav(&arena, 1, 2, 44100, 16, false, pcm[..]);
+    let (_, ok) = parse_wav(good);
+    expect(ok == WavError.ok);
+    // Every shorter prefix fails.
+    for (n in 0..len(good))
+    {
+        let (_, e) = parse_wav(good[0..n]);
+        expect(e != WavError.ok);
+    }
+    // Header fields that do not hold together.
+    let bad_magic = make_wav(&arena, 1, 2, 44100, 16, false, pcm[..]);
+    bad_magic[8] = 'X';
+    let (_, e1) = parse_wav(bad_magic);
+    expect(e1 == WavError.not_riff);
+    let (_, e2) = parse_wav(make_wav(&arena, 1, 3, 44100, 16, false, pcm[0..6]));
+    expect(e2 == WavError.unsupported);    // three channels
+    let (_, e3) = parse_wav(make_wav(&arena, 1, 1, 44100, 12, false, pcm[..]));
+    expect(e3 != WavError.ok);             // 12-bit
+    let (_, e4) = parse_wav(make_wav(&arena, 2, 1, 44100, 16, false, pcm[..]));
+    expect(e4 == WavError.unsupported);    // ADPCM
+    let (_, e5) = parse_wav(make_wav(&arena, 3, 1, 44100, 16, false, pcm[..]));
+    expect(e5 == WavError.unsupported);    // 16-bit float
+    let (_, e6) = parse_wav(make_wav(&arena, 1, 1, 0, 16, false, pcm[..]));
+    expect(e6 == WavError.inconsistent);   // rate 0
+    let (_, e7) = parse_wav(make_wav(&arena, 1, 2, 44100, 16, false, pcm[0..6]));
+    expect(e7 == WavError.inconsistent);   // 6 bytes of 4-byte frames
+    let align = make_wav(&arena, 1, 2, 44100, 16, false, pcm[..]);
+    put16(align, 24 + 20, 3);
+    let (_, e8) = parse_wav(align);
+    expect(e8 == WavError.inconsistent);
+    let huge = make_wav(&arena, 1, 2, 44100, 16, false, pcm[..]);
+    put32(huge, 16, 0xFFFFFFF0);           // the LIST chunk claims 4 GB
+    let (_, e9) = parse_wav(huge);
+    expect(e9 == WavError.truncated);
+    let long_data = make_wav(&arena, 1, 2, 44100, 16, false, pcm[..]);
+    put32(long_data, len(long_data) - 12, 4096);
+    let (_, e10) = parse_wav(long_data);
+    expect(e10 == WavError.truncated);
+    // data before fmt
+    let swapped = make_wav(&arena, 1, 2, 44100, 16, false, pcm[..]);
+    put_tag(swapped, 24, "junk");
+    let (_, e11) = parse_wav(swapped);
+    expect(e11 == WavError.no_format);
+    // Every byte of the header set to a few values: whatever parses must fit.
+    let values: [5]u8 = [0, 1, 0x7F, 0x80, 0xFF];
+    for (at in 0..u64(52))
+    {
+        for (k in 0..u64(5))
+        {
+            let b = make_wav(&arena, 1, 2, 44100, 16, false, pcm[..]);
+            b[at] = values[k];
+            let (info, e) = parse_wav(b);
+            if (e == WavError.ok)
+            {
+                let bytes = u64(info.frames) * u64(info.channels) * u64(info.bits / 8);
+                expect(info.data + bytes <= len(b));
+                let out = mem.alloc(&arena, f32, u64(info.frames) * u64(info.channels));
+                decode_wav(b, info, out);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The mixer
+
+fn test_audio(arena: *mem.Arena, cubic: bool) -> Audio
+{
+    // 8 kHz: 80-frame blocks keep the interpreter quick.
+    let (a, ok) = create(
+        arena,
+        Desc{ max_samples = 1 << 18, device = false, cubic = cubic, rate = 8000, .. },
+    );
+    expect(ok);
+    return a;
+}
+
+// The source the f64 references read: frame k of a sound, zero outside unless looping.
+fn source_at(s: []const f32, frames: i64, k: i64, looping: bool) -> f64
+{
+    var j = k;
+    if (looping) { j = ((k % frames) + frames) % frames; }
+    if (j < 0 || j >= frames) { return 0.0; }
+    return f64(s[bitcast(u64, j)]);
+}
+
+fn check_resampler(cubic: bool, looping: bool, src_frames: u32, pitch: f32)
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var a = test_audio(&arena, cubic);
+    let src = mem.alloc(&arena, f32, u64(src_frames));
+    for (i in 0..src_frames) { src[i] = sin(f32(i) * 0.21) * 0.6 + f32(i % 7) * 0.03; }
+    let snd = add_sound(&a, src, 1, 32000);
+    // Hard left: a mono voice's left gain is cos(0) = 1 exactly, so the left
+    // channel is the resampled sound itself.
+    let v = play(&a, snd, PlayParams{ pan = -1.0, pitch = pitch, looping = looping, .. });
+    expect(v.index != NO_VOICE);
+    apply_commands(&a);
+    let step = pitch_step(pitch, 32000, a.mixer.rate);
+    let n = i64(src_frames);
+    var frame: u64 = 0;
+    var worst: f64 = 0.0;
+    for (block in 0..u32(6))
+    {
+        let frames = a.block_frames;
+        prepare_block(&a.mixer, frames);
+        cpu.dispatch(
+            &a.pool,
+            mix_voices,
+            frames,
+            a.sounds.samples[..],
+            a.mixer.base[..],
+            a.mixer.length[..],
+            a.mixer.stride[..],
+            a.mixer.loops[..],
+            a.mixer.pos[..],
+            a.mixer.step[..],
+            a.mixer.gain0[..],
+            a.mixer.gain1[..],
+            a.mixer.mix,
+            frames,
+            MAX_VOICES,
+            u32(u1(cubic)),
+        );
+        for (f in 0..frames)
+        {
+            let p = step * frame;
+            let k = bitcast(i64, p >> 32);
+            let t = f64(p & 0xFFFFFFFF) / 4294967296.0;
+            let s0 = source_at(src, n, k, looping);
+            let s1 = source_at(src, n, k + 1, looping);
+            var want = s0 + (s1 - s0) * t;
+            if (cubic)
+            {
+                let sm = source_at(src, n, k - 1, looping);
+                let s2 = source_at(src, n, k + 2, looping);
+                want = s0
+                    + 0.5
+                        * t
+                        * ((s1 - sm)
+                            + t
+                                * ((2.0 * sm - 5.0 * s0 + 4.0 * s1 - s2)
+                                    + t * (3.0 * (s0 - s1) + s2 - sm)));
+            }
+            let got = f64(a.mixer.mix[f].x);
+            worst = max(worst, abs(got - want));
+            expect(a.mixer.mix[f].y == 0.0);
+            frame += 1;
+        }
+        let ended = mem.alloc(&arena, u32, u64(MAX_VOICES));
+        advance_block(&a.mixer, frames, ended);
+    }
+    expect(worst < 2.0e-6);
+}
+
+test "the resampler matches an f64 reference: linear and cubic, one-shot and looping, across blocks"
+{
+    check_resampler(false, false, 2000, 1.37);   // ends during the third block
+    check_resampler(false, true, 1500, 0.61);
+    check_resampler(true, false, 2000, 0.83);
+    check_resampler(true, true, 1500, 2.9);
+    check_resampler(false, true, 5, 3.7);   // a loop far shorter than a block: many wraps per block
+    check_resampler(true, true, 3, 1.01);
+    // the same rate ratio as the reference's: plain copy
+    check_resampler(false, false, 4000, 1.0);
+}
+
+test "pan law: constant power for mono, balance for stereo"
+{
+    for (k in 0..u32(21))
+    {
+        let pan = -1.0 + f32(k) * 0.1;
+        let g = pan_gains(pan, 1);
+        expect(abs(g.x * g.x + g.y * g.y - 1.0) < 1.0e-6);
+        let s = pan_gains(pan, 2);
+        expect(s.x <= 1.0 && s.y <= 1.0 && max(s.x, s.y) > 0.99999);
+    }
+    let left = pan_gains(-1.0, 1);
+    expect(left.x == 1.0 && left.y == 0.0);
+    let middle = pan_gains(0.0, 1);
+    expect(abs(middle.x - 0.70710678) < 1.0e-6 && middle.x == middle.y);
+    let right = pan_gains(1.0, 1);
+    expect(right.x < 1.0e-7 && right.y == 1.0);
+    let stereo = pan_gains(0.0, 2);
+    expect(abs(stereo.x - 1.0) < 1.0e-6 && abs(stereo.y - 1.0) < 1.0e-6);
+    expect(pan_gains(-5.0, 1).x == 1.0);   // clamped
+}
+
+test "the limiter: transparent when quiet, never reaches full scale when loud"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    // The soft clip alone, from -10 to 10.
+    let n: u32 = 512;
+    let x = mem.alloc(&arena, f32x2, u64(n));
+    let y = mem.alloc(&arena, f32x2, u64(n));
+    for (i in 0..n) { x[i] = f32x2(-10.0 + f32(i) * (20.0 / f32(n)), f32(i) / f32(n) - 0.5); }
+    cpu.dispatch(&pool, limit, n, x[..], y, n, 1.0, 1.0, n, CLIP_KNEE);
+    for (i in 0..n)
+    {
+        expect(abs(y[i].x) < 1.0 && abs(y[i].y) < 1.0);
+        if (abs(x[i].x) <= CLIP_KNEE) { expect(y[i].x == x[i].x); }
+        expect(y[i].y == x[i].y);   // all of them under the knee
+        if (i > 0) { expect(y[i].x >= y[i - 1].x); }
+    }
+
+    // Quiet: the output is the mix, bit for bit.
+    var a = test_audio(&arena, false);
+    let src = mem.alloc(&arena, f32, 4800);
+    for (i in 0..u32(4800)) { src[i] = sin(f32(i) * 0.05); }
+    let snd = add_sound(&a, src, 1, 48000);
+    play(&a, snd, PlayParams{ volume = 0.5, looping = true, .. });
+    apply_commands(&a);
+    for (block in 0..u32(4))
+    {
+        mix_block(&a, a.block_frames);
+        for (f in 0..a.block_frames) { expect(bits_of(a.mixer.out[f]) == bits_of(a.mixer.mix[f])); }
+    }
+    // Loud: 40 copies in phase, 28 times full scale.
+    for (k in 0..u32(40)) { play(&a, snd, PlayParams{ looping = true, .. }); }
+    apply_commands(&a);
+    for (block in 0..u32(12))
+    {
+        mix_block(&a, a.block_frames);
+        expect(a.mixer.peak_in > 10.0);
+        expect(a.mixer.peak_out.x < 1.0 && a.mixer.peak_out.y < 1.0);
+        // Once it has caught up, only the start of a block (while the gain
+        // ramps down to a slightly louder block's) can pass the ceiling.
+        if (block >= 2)
+        {
+            expect(max(a.mixer.peak_out.x, a.mixer.peak_out.y) <= LIMIT_CEILING * 1.01);
+        }
+    }
+    // And back up slowly once it is quiet again.
+    let g = a.mixer.limiter;
+    set_master_volume(&a, 0.001);
+    update(&a);
+    mix_block(&a, a.block_frames);
+    mix_block(&a, a.block_frames);
+    expect(a.mixer.limiter > g && a.mixer.limiter < 1.0);
+}
+
+test "voices: handles, generations, the end of a sound, a full table"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var a = test_audio(&arena, false);
+    let src = mem.alloc(&arena, f32, 1000);
+    for (i in 0..u32(1000)) { src[i] = 0.1; }
+    let short = add_sound(&a, src[0..100], 1, 48000);
+    let long = add_sound(&a, src, 1, 48000);
+    expect(short.id != 0 && long.id != 0 && short.id != long.id);
+    let v1 = play(&a, short, PlayParams{ .. });
+    let v2 = play(&a, long, PlayParams{ looping = true, .. });
+    expect(v1.index != v2.index && playing(&a, v1) && playing(&a, v2));
+    update(&a);
+    mix_block(&a, a.block_frames);      // the short one is over within a block
+    update(&a);
+    expect(!playing(&a, v1) && playing(&a, v2));
+    expect(!set_volume(&a, v1, 0.5));   // stale
+    // Its slot comes back with a new generation; the old handle stays dead.
+    var reused = Voice{ index = NO_VOICE, generation = 0 };
+    for (k in 0..MAX_VOICES)
+    {
+        let v = play(&a, short, PlayParams{ .. });
+        if (v.index == v1.index) { reused = v; }
+    }
+    expect(reused.index == v1.index && reused.generation != v1.generation);
+    expect(!playing(&a, v1) && playing(&a, reused));
+    // Every voice is busy now: no more.
+    let none = play(&a, short, PlayParams{ .. });
+    expect(none.index == NO_VOICE);
+    // A stop fades out over at least a block, then frees the voice (the
+    // short ones end in the same block).
+    expect(stop(&a, v2, 0.0));
+    update(&a);
+    expect(stats(&a).voices == MAX_VOICES);
+    mix_block(&a, a.block_frames);
+    update(&a);
+    expect(!playing(&a, v2));
+    expect(stats(&a).voices == 0);
+}
+
+test "the command ring refuses instead of blocking when full"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var a = test_audio(&arena, false);
+    var accepted: u32 = 0;
+    for (k in 0..RING + 10)
+    {
+        if (set_master_volume(&a, 0.5)) { accepted += 1; }
+    }
+    expect(accepted == RING && stats(&a).commands_dropped == 10);
+    update(&a);
+    expect(set_master_volume(&a, 1.0));
+}
+
+// ---------------------------------------------------------------------------
+// The mixer, bit for bit, against a scalar copy of the kernel
+
+fn ref_place(k: i32, n: i32, inv_n: f32, looping: bool) -> i32
+{
+    let q = bitcast(i32, f32(k) * inv_n + 12582912.0) - 0x4B400000;
+    var r = k - q * n;
+    r = select(r < 0, r + n, r);
+    r = select(r >= n, r - n, r);
+    return clamp(select(looping, r, k), -1, n);
+}
+
+fn ref_next(j: i32, n: i32, looping: bool) -> i32
+{
+    let k = j + 1;
+    return select(looping, select(k >= n, 0, k), min(k, n));
+}
+
+fn ref_tap(samples: []const f32, base: u32, stride: u32, k: i32) -> f32x2
+{
+    let at = bitcast(u32, bitcast(i32, base) + (k << (stride - 1)));
+    return f32x2(samples[at], samples[at + stride - 1]);
+}
+
+fn ref_mix(m: *const Mixer, samples: []const f32, frames: u32, cubic: bool, out: []f32x2)
+{
+    for (f in 0..frames)
+    {
+        let ramp = f32(f) / f32(frames);
+        var acc = f32x2(0.0);
+        for (v in 0..MAX_VOICES)
+        {
+            let p0 = m.pos[v];
+            let st = m.step[v];
+            let pf = trunc(u32, p0);
+            let sf = trunc(u32, st);
+            let a = f * (sf & 0xFFFF);
+            let b = f * (sf >> 16);
+            let lo = (pf & 0xFFFF) + (a & 0xFFFF);
+            let mid = (pf >> 16) + (a >> 16) + (b & 0xFFFF) + (lo >> 16);
+            let frac = (mid << 16) | (lo & 0xFFFF);
+            let whole = trunc(u32, p0 >> 32) + f * trunc(u32, st >> 32) + (mid >> 16) + (b >> 16);
+            let i = bitcast(i32, whole);
+            let t = f32(bitcast(i32, frac >> 8)) * (1.0 / 16777216.0);
+            let n = bitcast(i32, m.length[v]);
+            let inv_n = 1.0 / f32(n);
+            let lp = m.loops[v] != 0;
+            let bs = m.base[v];
+            let c = m.stride[v];
+            let j0 = ref_place(i, n, inv_n, lp);
+            let j1 = ref_next(j0, n, lp);
+            let s0 = ref_tap(samples, bs, c, j0);
+            let s1 = ref_tap(samples, bs, c, j1);
+            var s = s0 + (s1 - s0) * t;
+            if (cubic)
+            {
+                let jm = select(lp, select(j0 == 0, n - 1, j0 - 1), max(j0 - 1, -1));
+                let sm = ref_tap(samples, bs, c, jm);
+                let s2 = ref_tap(samples, bs, c, ref_next(j1, n, lp));
+                let a0 = s1 - sm;
+                let a1 = sm * 2.0 - s0 * 5.0 + s1 * 4.0 - s2;
+                let a2 = (s0 - s1) * 3.0 + s2 - sm;
+                s = s0 + (a0 + (a1 + a2 * t) * t) * (t * 0.5);
+            }
+            let g0 = m.gain0[v];
+            let g = g0 + (m.gain1[v] - g0) * ramp;
+            acc += s * g;
+        }
+        out[f] = acc;
+    }
+}
+
+fn bits_of(x: f32x2) -> u64 { return u64(bitcast(u32, x.x)) | (u64(bitcast(u32, x.y)) << 32); }
+
+fn check_bit_exact(cubic: bool)
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var a = test_audio(&arena, cubic);
+    let mono = mem.alloc(&arena, f32, 3000);
+    let stereo = mem.alloc(&arena, f32, 4000);
+    for (i in 0..u32(3000)) { mono[i] = sin(f32(i) * 0.013) * 0.7; }
+    for (i in 0..u32(4000)) { stereo[i] = cos(f32(i) * 0.031) * 0.5 - f32(i % 13) * 0.01; }
+    let s_mono = add_sound(&a, mono, 1, 22050);
+    let s_stereo = add_sound(&a, stereo, 2, 44100);
+    let s_tiny = add_sound(&a, mono[0..7], 1, 48000);
+    var voices: [40]Voice = undefined;
+    for (k in 0..u32(40))
+    {
+        let snd = select(k % 3 == 0, s_mono, select(k % 3 == 1, s_stereo, s_tiny));
+        voices[k] = play(
+            &a,
+            snd,
+            PlayParams{
+                volume = 0.05 + f32(k) * 0.01,
+                pan = f32(k % 9) * 0.25 - 1.0,
+                pitch = 0.3 + f32(k) * 0.137,
+                looping = k % 2 == 0,
+                fade_in = select(k % 5 == 0, 0.02, 0.0),
+                group = bitcast(Group, k % 3),
+            },
+        );
+    }
+    let ref = mem.alloc(&arena, f32x2, u64(MAX_BLOCK));
+    let ended = mem.alloc(&arena, u32, u64(MAX_VOICES));
+    var hash: u64 = 14695981039346656037;
+    for (block in 0..u32(8))
+    {
+        if (block == 2)
+        {
+            set_pitch(&a, voices[4], 2.5);
+            set_pan(&a, voices[6], 0.9);
+            set_group_volume(&a, Group.music, 0.3);
+            stop(&a, voices[8], 0.005);
+        }
+        apply_commands(&a);
+        let frames = a.block_frames;
+        prepare_block(&a.mixer, frames);
+        ref_mix(&a.mixer, a.sounds.samples, frames, cubic, ref);
+        cpu.dispatch(
+            &a.pool,
+            mix_voices,
+            frames,
+            a.sounds.samples[..],
+            a.mixer.base[..],
+            a.mixer.length[..],
+            a.mixer.stride[..],
+            a.mixer.loops[..],
+            a.mixer.pos[..],
+            a.mixer.step[..],
+            a.mixer.gain0[..],
+            a.mixer.gain1[..],
+            a.mixer.mix,
+            frames,
+            MAX_VOICES,
+            u32(u1(cubic)),
+        );
+        for (f in 0..frames)
+        {
+            expect(bits_of(a.mixer.mix[f]) == bits_of(ref[f]));
+            hash = (hash ^ bits_of(ref[f])) * 1099511628211;
+        }
+        advance_block(&a.mixer, frames, ended);
+    }
+    expect(hash != 0);
+}
+
+test "the mixer gives the same bits as a scalar copy of it, at every lane count"
+{
+    check_bit_exact(false);
+    check_bit_exact(true);
+}

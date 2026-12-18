@@ -1,0 +1,606 @@
+// eng.audio: sounds, voices and a mixer, played through WASAPI.
+//
+// The game calls play/stop/set_* at any time; they write commands into a
+// single-producer, single-consumer ring and never block. update() (once a
+// frame) applies the commands, mixes as many fixed-size blocks as the device
+// needs to stay `latency_ms` ahead, and hands them to the device. Voices that
+// ended come back through a second ring, so a Voice handle (index and
+// generation) goes stale instead of pointing at someone else's sound.
+//
+// See README.md for why the mixer runs on the game thread for now.
+
+import std.mem;
+import std.fs;
+import std.time;
+import std.cpu;
+
+pub struct Desc
+{
+    max_sounds: u32 = 256,
+    max_samples: u64 = 16777216,   // f32 samples for every sound (64 MB)
+    latency_ms: u32 = 40,          // how far ahead of the device update() mixes
+    buffer_ms: u32 = 100,          // the device buffer asked for
+    cubic: bool = false,           // 4-point interpolation instead of linear
+    device: bool = true,           // false: mix only (tests, benchmarks)
+    rate: u32 = 48000,             // the output rate when there is no device
+}
+
+pub struct Sound
+{
+    id: u32,
+}
+
+pub struct Voice
+{
+    index: u32,
+    generation: u32,
+}
+
+pub const NO_VOICE: u32 = 0xFFFFFFFF;
+
+pub struct PlayParams
+{
+    volume: f32 = 1.0,
+    pan: f32 = 0.0,       // -1 left .. 1 right
+    pitch: f32 = 1.0,     // 2: an octave up
+    looping: bool = false,
+    fade_in: f32 = 0.0,   // seconds
+    group: Group = Group.sfx,
+}
+
+pub struct Stats
+{
+    device_open: bool,
+    rate: u32,               // output frames per second
+    block_frames: u32,       // frames per mixed block (10 ms)
+    buffer_frames: u32,      // the device buffer
+    queued_frames: u32,      // queued in the device at the last update
+    blocks: u64,             // blocks mixed
+    underruns: u64,          // updates that found the device buffer empty while playing
+    late: u64,               // updates that found less than one block left
+    reopens: u64,            // times the device was opened again (lost, or a new default)
+    voices: u32,             // voices playing
+    commands_dropped: u64,   // commands refused because the ring was full
+    mix_ns: u64,             // the last block's mix, limiter included
+    mix_ns_max: u64,         // the most a block took since reset_peaks
+    mix_ns_total: u64,
+    peak: f32x2,             // the last block's output peak, left and right
+    error: u32,              // the device's last failed HRESULT
+}
+
+// What the game sends the mixer.
+enum Op : u32
+{
+    play,
+    stop,
+    volume,
+    pan,
+    pitch,
+    group_volume,
+    master,
+}
+
+struct Command
+{
+    op: Op,
+    voice: u32,
+    generation: u32,
+    sound: u32,
+    group: u32,
+    flags: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+pub const RING: u32 = 1024;    // commands in flight (a power of two)
+pub const SCOPE: u32 = 2048;   // frames of output kept for scopes and meters
+
+pub struct Audio
+{
+    device: Device,
+    sounds: Sounds,
+    mixer: Mixer,
+    pool: cpu.Pool,
+    // The game's side: which voices it may hand out.
+    busy: []bool,
+    generation: []u32,
+    next_voice: u32,
+    // game -> mixer
+    commands: []Command,
+    command_head: u32,   // written by the game only
+    command_tail: u32,   // written by the mixer only
+    // mixer -> game: voices that ended (index, generation)
+    ended: []u32x2,
+    ended_head: u32,   // written by the mixer only
+    ended_tail: u32,   // written by the game only
+    ended_scratch: []u32,
+    // Output.
+    scope: []f32x2,   // the last SCOPE frames written, a ring
+    scope_at: u32,
+    block_frames: u32,
+    latency_ms: u32,
+    buffer_ms: u32,
+    use_device: bool,
+    retry_at: u64,    // time.now_ns() of the next attempt to open a device
+    check_at: u64,    // ... of the next look for a new default device
+    stats: Stats,
+}
+
+fn block_of(rate: u32) -> u32 { return clamp(rate / 100, 16, MAX_BLOCK); }
+
+// The mixer, the tables and (with desc.device) the default output device.
+// False when no device could be opened; the Audio still works (mixing into
+// nothing) and update() keeps trying to open one twice a second.
+pub fn create(arena: *mem.Arena, desc: Desc) -> (Audio, bool)
+{
+    var a = Audio{
+        device = Device{
+            slot = null,
+            enumerator = null,
+            device = null,
+            client = null,
+            render = null,
+            event = null,
+            ..
+        },
+        sounds = create_sounds(arena, desc.max_sounds, desc.max_samples),
+        mixer = create_mixer(arena, desc.rate, desc.cubic),
+        pool = cpu.create_pool(arena, cpu.PoolDesc{ threads = 1 }),
+        busy = mem.alloc(arena, bool, u64(MAX_VOICES)),
+        generation = mem.alloc(arena, u32, u64(MAX_VOICES)),
+        next_voice = 0,
+        commands = mem.alloc(arena, Command, u64(RING)),
+        command_head = 0,
+        command_tail = 0,
+        ended = mem.alloc(arena, u32x2, u64(RING)),
+        ended_head = 0,
+        ended_tail = 0,
+        ended_scratch = mem.alloc(arena, u32, u64(MAX_VOICES)),
+        scope = mem.alloc(arena, f32x2, u64(SCOPE)),
+        scope_at = 0,
+        block_frames = block_of(desc.rate),
+        latency_ms = max(desc.latency_ms, 10),
+        buffer_ms = max(desc.buffer_ms, desc.latency_ms + 20),
+        use_device = desc.device,
+        retry_at = 0,
+        check_at = 0,
+        stats = Stats{ .. },
+    };
+    for (v in 0..MAX_VOICES)
+    {
+        a.busy[v] = false;
+        a.generation[v] = 1;
+    }
+    for (i in 0..SCOPE) { a.scope[i] = f32x2(0.0); }
+    a.stats.rate = desc.rate;
+    a.stats.block_frames = a.block_frames;
+    if (!desc.device) { return (a, true); }
+    if (!device_init(&a.device)) { return (a, false); }
+    let ok = open_device(&a);
+    return (a, ok);
+}
+
+pub fn destroy(a: *Audio)
+{
+    if (a.use_device) { device_shutdown(&a.device); }
+}
+
+fn open_device(a: *Audio) -> bool
+{
+    if (!device_open(&a.device, a.buffer_ms))
+    {
+        a.stats.error = a.device.error;
+        a.stats.device_open = false;
+        return false;
+    }
+    let rate = a.device.rate;
+    a.mixer.rate = rate;
+    a.block_frames = block_of(rate);
+    a.stats.rate = rate;
+    a.stats.block_frames = a.block_frames;
+    a.stats.buffer_frames = a.device.buffer_frames;
+    a.stats.device_open = true;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Sounds
+
+// A sound from samples in [-1, 1], interleaved when stereo, copied into the
+// pool. Sound{ id = 0 } (silence) when the pool or the table is full.
+pub fn add_sound(a: *Audio, samples: []const f32, channels: u32, rate: u32) -> Sound
+{
+    if (channels < 1 || channels > 2) { return Sound{ id = 0 }; }
+    let frames = len(samples) / u64(channels);
+    if (frames > 0xFFFFFFFF) { return Sound{ id = 0 }; }
+    let (out, id) = reserve_sound(&a.sounds, trunc(u32, frames), channels, rate);
+    for (i in 0..len(out)) { out[i] = clamp(samples[i], -1.0, 1.0); }
+    return Sound{ id = id };
+}
+
+// A sound from the bytes of a WAV file.
+pub fn add_wav(a: *Audio, bytes: []const u8) -> (Sound, WavError)
+{
+    let (info, e) = parse_wav(bytes);
+    if (e != WavError.ok) { return (Sound{ id = 0 }, e); }
+    let (out, id) = reserve_sound(&a.sounds, info.frames, info.channels, info.rate);
+    if (id == 0) { return (Sound{ id = 0 }, WavError.unsupported); }
+    decode_wav(bytes, info, out);
+    return (Sound{ id = id }, WavError.ok);
+}
+
+// A sound from a WAV file; the file is read into `scratch` (which the caller
+// may reset afterwards: the samples live in the Audio's pool).
+pub fn load_wav(a: *Audio, scratch: *mem.Arena, path: []const u8) -> (Sound, bool)
+{
+    let (bytes, err) = fs.read_file(scratch, path);
+    if (err != fs.Error.ok) { return (Sound{ id = 0 }, false); }
+    let (s, e) = add_wav(a, bytes);
+    return (s, e == WavError.ok);
+}
+
+pub fn sound_seconds(a: *const Audio, s: Sound) -> f32
+{
+    if (s.id >= a.sounds.count) { return 0.0; }
+    return f32(a.sounds.length[s.id]) / f32(a.sounds.rate[s.id]);
+}
+
+// ---------------------------------------------------------------------------
+// Commands (the game's side)
+
+fn push(a: *Audio, c: Command) -> bool
+{
+    if (a.command_head - a.command_tail >= RING)
+    {
+        a.stats.commands_dropped += 1;
+        return false;
+    }
+    a.commands[a.command_head & (RING - 1)] = c;
+    // Publish after the command is written. Lane has no atomics or fences
+    // yet; on x86 stores are not reordered with other stores, so a consumer on
+    // another thread would see the command before the new head.
+    a.command_head += 1;
+    return true;
+}
+
+fn command(op: Op, v: Voice) -> Command
+{
+    return Command{
+        op = op,
+        voice = v.index,
+        generation = v.generation,
+        sound = 0,
+        group = 0,
+        flags = 0,
+        x = 0.0,
+        y = 0.0,
+        z = 0.0,
+        w = 0.0,
+    };
+}
+
+// Starts a sound on a free voice. Voice{ index = NO_VOICE } when every voice
+// is busy or the command ring is full.
+pub fn play(a: *Audio, s: Sound, p: PlayParams) -> Voice
+{
+    let none = Voice{ index = NO_VOICE, generation = 0 };
+    collect_ended(a);
+    var v: u32 = NO_VOICE;
+    for (k in 0..MAX_VOICES)
+    {
+        let i = (a.next_voice + k) % MAX_VOICES;
+        if (!a.busy[i])
+        {
+            v = i;
+            break;
+        }
+    }
+    if (v == NO_VOICE) { return none; }
+    a.generation[v] += 1;
+    let voice = Voice{ index = v, generation = a.generation[v] };
+    var c = command(Op.play, voice);
+    c.sound = s.id;
+    c.group = bitcast(u32, p.group);
+    c.flags = u32(u1(p.looping));
+    c.x = p.volume;
+    c.y = p.pan;
+    c.z = p.pitch;
+    c.w = p.fade_in;
+    if (!push(a, c)) { return none; }
+    a.busy[v] = true;
+    a.next_voice = (v + 1) % MAX_VOICES;
+    return voice;
+}
+
+fn valid(a: *const Audio, v: Voice) -> bool
+{
+    return v.index < MAX_VOICES && a.busy[v.index] && a.generation[v.index] == v.generation;
+}
+
+// Whether the voice is still playing (as far as the game has heard).
+pub fn playing(a: *Audio, v: Voice) -> bool
+{
+    collect_ended(a);
+    return valid(a, v);
+}
+
+// Fades the voice out over `fade_out` seconds (at least one block) and frees it.
+pub fn stop(a: *Audio, v: Voice, fade_out: f32) -> bool
+{
+    if (!valid(a, v)) { return false; }
+    var c = command(Op.stop, v);
+    c.x = fade_out;
+    return push(a, c);
+}
+
+// Stops every voice; how many stops were sent.
+pub fn stop_all(a: *Audio, fade_out: f32) -> u32
+{
+    collect_ended(a);
+    var n: u32 = 0;
+    for (i in 0..MAX_VOICES)
+    {
+        if (a.busy[i] && stop(a, Voice{ index = i, generation = a.generation[i] }, fade_out))
+        {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+pub fn set_volume(a: *Audio, v: Voice, volume: f32) -> bool
+{
+    if (!valid(a, v)) { return false; }
+    var c = command(Op.volume, v);
+    c.x = volume;
+    return push(a, c);
+}
+
+pub fn set_pan(a: *Audio, v: Voice, pan: f32) -> bool
+{
+    if (!valid(a, v)) { return false; }
+    var c = command(Op.pan, v);
+    c.x = pan;
+    return push(a, c);
+}
+
+pub fn set_pitch(a: *Audio, v: Voice, pitch: f32) -> bool
+{
+    if (!valid(a, v)) { return false; }
+    var c = command(Op.pitch, v);
+    c.x = pitch;
+    return push(a, c);
+}
+
+pub fn set_group_volume(a: *Audio, g: Group, volume: f32) -> bool
+{
+    var c = command(Op.group_volume, Voice{ index = 0, generation = 0 });
+    c.group = bitcast(u32, g);
+    c.x = volume;
+    return push(a, c);
+}
+
+pub fn set_master_volume(a: *Audio, volume: f32) -> bool
+{
+    var c = command(Op.master, Voice{ index = 0, generation = 0 });
+    c.x = volume;
+    return push(a, c);
+}
+
+// Voices the mixer finished with become free again.
+fn collect_ended(a: *Audio)
+{
+    while (a.ended_tail != a.ended_head)
+    {
+        let e = a.ended[a.ended_tail & (RING - 1)];
+        if (e.x < MAX_VOICES && a.generation[e.x] == e.y) { a.busy[e.x] = false; }
+        a.ended_tail += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The mixer's side
+
+fn apply_commands(a: *Audio)
+{
+    let m = &a.mixer;
+    while (a.command_tail != a.command_head)
+    {
+        let c = a.commands[a.command_tail & (RING - 1)];
+        a.command_tail += 1;
+        let v = c.voice;
+        if (c.op == Op.group_volume)
+        {
+            if (c.group < GROUPS) { m.group_volume[c.group] = max(c.x, 0.0); }
+            continue;
+        }
+        if (c.op == Op.master)
+        {
+            m.master = max(c.x, 0.0);
+            continue;
+        }
+        if (v >= MAX_VOICES) { continue; }
+        if (c.op == Op.play)
+        {
+            // cannot happen with one producer; keeps the books right
+            if (m.active[v]) { report_ended(a, v); }
+            start_voice(
+                m,
+                &a.sounds,
+                v,
+                c.generation,
+                c.sound,
+                c.group,
+                c.flags != 0,
+                c.x,
+                c.y,
+                c.z,
+                c.w,
+            );
+            continue;
+        }
+        if (!m.active[v] || m.generation[v] != c.generation) { continue; }   // a stale handle
+        switch (c.op)
+        {
+            case Op.stop: { stop_voice(m, v, c.x, a.block_frames); }
+            case Op.volume: { m.volume[v] = max(c.x, 0.0); }
+            case Op.pan: { m.pan[v] = clamp(c.x, -1.0, 1.0); }
+            case Op.pitch: { m.pitch[v] = c.x; }
+            default: {}
+        }
+    }
+}
+
+fn report_ended(a: *Audio, v: u32)
+{
+    // The ring holds RING entries and at most MAX_VOICES voices can be
+    // waiting to be collected, so it never overflows.
+    a.ended[a.ended_head & (RING - 1)] = u32x2(v, a.mixer.generation[v]);
+    a.ended_head += 1;
+}
+
+// Mixes one block of `frames` frames into a.mixer.out (and the scope), and
+// moves every voice on. The same inputs give the same bits on any machine.
+pub fn mix_block(a: *Audio, frames: u32) -> []const f32x2
+{
+    let t0 = time.now_ns();
+    let m = &a.mixer;
+    let n = min(frames, MAX_BLOCK);
+    prepare_block(m, n);
+    cpu.dispatch(
+        &a.pool,
+        mix_voices,
+        n,
+        a.sounds.samples[..],
+        m.base[..],
+        m.length[..],
+        m.stride[..],
+        m.loops[..],
+        m.pos[..],
+        m.step[..],
+        m.gain0[..],
+        m.gain1[..],
+        m.mix,
+        n,
+        MAX_VOICES,
+        u32(u1(m.cubic)),
+    );
+    let peak = block_peak(m.mix[..], n);
+    m.peak_in = max(peak.x, peak.y);
+    let g1 = limiter_target(m.limiter, m.peak_in, n, m.rate);
+    let ramp = select(g1 < m.limiter, LIMIT_ATTACK, n);
+    cpu.dispatch(&a.pool, limit, n, m.mix[..], m.out, n, m.limiter, g1, ramp, CLIP_KNEE);
+    m.limiter = g1;
+    m.peak_out = block_peak(m.out[..], n);
+    // Voices that ended (their own end, or a finished fade-out).
+    for (k in 0..advance_block(m, n, a.ended_scratch)) { report_ended(a, a.ended_scratch[k]); }
+    for (f in 0..n)
+    {
+        a.scope[a.scope_at] = m.out[f];
+        a.scope_at = (a.scope_at + 1) % SCOPE;
+    }
+    let spent = time.now_ns() - t0;
+    a.stats.blocks += 1;
+    a.stats.mix_ns = spent;
+    a.stats.mix_ns_max = max(a.stats.mix_ns_max, spent);
+    a.stats.mix_ns_total += spent;
+    a.stats.peak = m.peak_out;
+    return m.out[0..n];
+}
+
+fn count_voices(a: *const Audio) -> u32
+{
+    var n: u32 = 0;
+    for (v in 0..MAX_VOICES) { n += u32(u1(a.mixer.active[v])); }
+    return n;
+}
+
+// Once a frame: applies the commands, keeps the device `latency_ms` ahead,
+// and notices a lost or changed device (and opens the new one).
+pub fn update(a: *Audio)
+{
+    apply_commands(a);
+    let now = time.now_ns();
+    if (a.use_device && a.device.enumerator != null)
+    {
+        if (!a.device.open && now >= a.retry_at)
+        {
+            if (open_device(a)) { a.stats.reopens += 1; }
+            a.retry_at = now + 500000000;
+        }
+        if (a.device.open && now >= a.check_at)
+        {
+            a.check_at = now + 1000000000;
+            if (device_default_changed(&a.device))
+            {
+                device_close(&a.device);
+                if (open_device(a)) { a.stats.reopens += 1; }
+            }
+        }
+        if (a.device.open) { feed(a); }
+    }
+    a.stats.voices = count_voices(a);
+    collect_ended(a);
+}
+
+fn lost(a: *Audio, hr: u32)
+{
+    a.stats.error = hr;
+    device_close(&a.device);
+    a.stats.device_open = false;
+    a.retry_at = 0;   // try again on the next update
+}
+
+fn feed(a: *Audio)
+{
+    let d = &a.device;
+    let (queued, hr) = device_padding(d);
+    if (failed(hr))
+    {
+        lost(a, hr);
+        return;
+    }
+    a.stats.queued_frames = queued;
+    let block = a.block_frames;
+    if (d.started)
+    {
+        if (queued == 0)
+        {
+            a.stats.underruns += 1;
+        }
+        else if (queued < block)
+        {
+            a.stats.late += 1;
+        }
+    }
+    device_signalled(d);
+    let target = min(d.rate / 1000 * a.latency_ms, d.buffer_frames);
+    if (queued >= target) { return; }
+    let room = d.buffer_frames - queued;
+    let blocks = min((target - queued + block - 1) / block, room / block);
+    if (blocks == 0) { return; }
+    let (dst, got) = device_buffer(d, blocks * block);
+    if (failed(got) || len(dst) == 0)
+    {
+        lost(a, got);
+        return;
+    }
+    for (b in 0..blocks)
+    {
+        let out = mix_block(a, block);
+        for (f in 0..block) { dst[b * block + f] = out[f]; }
+    }
+    let sent = device_submit(d, blocks * block);
+    if (failed(sent))
+    {
+        lost(a, sent);
+        return;
+    }
+    if (!d.started && !device_start(d)) { lost(a, d.error); }
+}
+
+pub fn stats(a: *const Audio) -> Stats { return a.stats; }
+
+pub fn reset_peaks(a: *Audio) { a.stats.mix_ns_max = 0; }
