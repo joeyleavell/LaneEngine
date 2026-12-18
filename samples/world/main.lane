@@ -1,0 +1,714 @@
+// samples/world: eng.world and eng.app.
+//
+// A galaxy of star systems, each with planets, moons and rocks, all orbiting
+// their parents: a hierarchy six levels deep (each body is a pivot that
+// orbits, and under it a visible sphere that spins). The simulation runs at a
+// fixed 120 Hz; rendering interpolates between its last two steps. The
+// "Scene" window turns each level's motion on and off, so only those
+// subtrees are dirty; "Stats" shows what the world and the loop cost.
+//
+//   W A S D / left stick       move            Q E / triggers   down, up
+//   arrows / right stick       look            right mouse drag look
+//   Shift / left shoulder      faster          P / Start        pause
+//   I / X                      interpolation   Escape / Back    quit
+//
+//   lane-out\world\world.exe [--systems N] [--validation] [--frames N] [--bench]
+//
+// --systems N: N star systems of 249 bodies each (16: 7,969 entities, 3,984
+// with a mesh). --bench times world.update and world.collect alone, on worlds
+// up to a million entities, and exits.
+
+import std.mem;
+import std.io;
+import std.os;
+import std.str;
+import std.time;
+import std.cpu;
+import eng.platform.window;
+import eng.platform.gamepad;
+import eng.render;
+import eng.render.data;
+import eng.render.shapes;
+import eng.app;
+import eng.world;
+import eng.ui;
+
+const PLANETS: u32 = 8;
+const MOONS: u32 = 6;
+const ROCKS: u32 = 4;
+const LEVELS: u32 = 5;   // galaxy, systems, planets, moons, rocks
+
+fn hash(x: u32) -> u32
+{
+    var h = x * 0x9E3779B1;
+    h ^= h >> 15;
+    h *= 0x85EBCA77;
+    h ^= h >> 13;
+    return h;
+}
+
+fn unit(x: u32) -> f32 { return f32(hash(x) & 0xFFFFFF) / 16777216.0; }
+
+// The game's own table of bodies (structure of arrays), level by level:
+// level l is bodies level_start[l]..level_start[l + 1].
+struct Bodies
+{
+    count: u32,
+    level_start: [LEVELS + 1]u32,
+    pivot: []world.Entity,    // orbits its parent: its local position goes round
+    visual: []world.Entity,   // under the pivot: the sphere, which spins (NONE for the galaxy)
+    radius: []f32,            // orbit radius
+    speed: []f32,             // radians a second
+    phase: []f32x2,           // cos and sin of the angle around the orbit
+    turn: []f32x2,            // cos and sin of a step's turn (speed x step): no trig per step
+    side: []f32x3,            // the orbit's plane
+    ahead: []f32x3,
+    spin: []f32,              // the sphere's radians a second
+    angle: []f32x2,           // cos and sin of half the sphere's angle (a quaternion's)
+    spin_turn: []f32x2,       // ... and of half a step's turn
+    size: []f32,
+    step: f32,                // the step `turn` and `spin_turn` are for
+    // this step's local transforms, for world.set_locals
+    pivot_ps: []f32x4,
+    pivot_rot: []f32x4,
+    visual_ps: []f32x4,
+    visual_rot: []f32x4,
+}
+
+struct Game
+{
+    w: world.World,
+    b: Bodies,
+    animate: [LEVELS]bool,
+    galaxy_angle: f32,
+    spin: bool,
+    speed: f32,
+    paused: bool,
+    interpolate: bool,
+    // the camera: this step's and the last, for interpolation
+    eye: f32x3,
+    prev_eye: f32x3,
+    yaw: f32,
+    pitch: f32,
+    prev_yaw: f32,
+    prev_pitch: f32,
+    // controls
+    move_x: u32,
+    move_y: u32,
+    move_z: u32,
+    look_x: u32,
+    look_y: u32,
+    mouse_x: u32,
+    mouse_y: u32,
+    drag: u32,
+    boost: u32,
+    pause: u32,
+    interp: u32,
+    quit: u32,
+    // costs, summed over half a second
+    sim_ns: u64,
+    update_ns: u64,
+    updates: u64,
+    sync_ns: u64,
+    syncs: u64,
+    emitted: u64,
+    shown_sim_us: f64,
+    shown_update_us: f64,
+    shown_sync_us: f64,
+    shown_emitted: f64,
+}
+
+const SPIN_AXIS = f32x3(0.19245009, 0.96225045, 0.09622504);   // (0.2, 1, 0.1), normalized
+
+fn add_body(
+    g: *Game,
+    parent: world.Entity,
+    radius: f32,
+    size: f32,
+    mesh: u32,
+    material: u32,
+) -> world.Entity
+{
+    let b = &g.b;
+    let i = b.count;
+    let seed = i * 16 + 1;
+    b.radius[i] = radius;
+    b.speed[i] = (0.15 + unit(seed) * 0.6) / sqrt(max(radius, 1.0) * 0.1);
+    let a = unit(seed + 1) * 6.2831853;
+    b.phase[i] = f32x2(cos(a), sin(a));
+    // the orbit's plane is perpendicular to a tilted axis
+    let tilt = normalize(f32x3(unit(seed + 2) - 0.5, 4.0, unit(seed + 3) - 0.5));
+    b.side[i] = normalize(cross(tilt, f32x3(0.0, 0.0, 1.0)));
+    b.ahead[i] = cross(b.side[i], tilt);
+    b.spin[i] = unit(seed + 4) * 2.0 + 0.2;
+    b.angle[i] = f32x2(1.0, 0.0);
+    b.size[i] = size;
+    let at = (b.side[i] * cos(a) + b.ahead[i] * sin(a)) * radius;
+    b.pivot[i] = world.create(
+        &g.w,
+        parent,
+        { position = at, rotation = world.IDENTITY.rotation, scale = 1.0 },
+    );
+    b.visual[i] = world.NONE;
+    if (!is_none_parent(parent))
+    {
+        b.visual[i] = world.create(
+            &g.w,
+            b.pivot[i],
+            { position = f32x3(0.0, 0.0, 0.0), rotation = world.IDENTITY.rotation, scale = size },
+        );
+        world.attach_mesh(&g.w, b.visual[i], mesh, material);
+    }
+    b.count += 1;
+    return b.pivot[i];
+}
+
+fn is_none_parent(e: world.Entity) -> bool { return world.is_none(e); }
+
+// Breadth first, so each level's bodies are one range.
+fn build(g: *Game, systems: u32, mesh: u32, first_material: u32)
+{
+    let b = &g.b;
+    b.level_start[0] = 0;
+    add_body(g, world.NONE, 0.0, 1.0, mesh, first_material);   // the galaxy: turns, has no sphere
+    b.level_start[1] = b.count;
+    for (s in 0..systems)
+    {
+        add_body(g, b.pivot[0], 120.0 + f32(s % 4) * 70.0, 6.0, mesh, first_material + 2);
+    }
+    b.level_start[2] = b.count;
+    for (j in b.level_start[1]..b.level_start[2])
+    {
+        for (p in 0..PLANETS)
+        {
+            add_body(
+                g,
+                b.pivot[j],
+                14.0 + f32(p) * 5.0,
+                1.2 + unit(j * 64 + p) * 1.3,
+                mesh,
+                first_material + (5 + p * 4) % 32,
+            );
+        }
+    }
+    b.level_start[3] = b.count;
+    for (j in b.level_start[2]..b.level_start[3])
+    {
+        for (m in 0..MOONS)
+        {
+            add_body(g, b.pivot[j], 3.2 + f32(m) * 0.7, 0.35, mesh, first_material + 16 + m);
+        }
+    }
+    b.level_start[4] = b.count;
+    for (j in b.level_start[3]..b.level_start[4])
+    {
+        for (k in 0..ROCKS)
+        {
+            add_body(g, b.pivot[j], 0.7 + f32(k) * 0.12, 0.09, mesh, first_material + 24 + k);
+        }
+    }
+    b.level_start[5] = b.count;
+}
+
+// (cos, sin) turned by (cos, sin) of another angle, kept unit length (a
+// first-order correction: it never drifts).
+spmd fn turned(v: varying f32x2, by: varying f32x2) -> varying f32x2
+{
+    let r = f32x2(v.x * by.x - v.y * by.y, v.y * by.x + v.x * by.y);
+    return r * (1.5 - 0.5 * dot(r, r));
+}
+
+// Bodies lo..hi go one step round their orbits: new local transforms.
+spmd fn orbit(
+    lo: uniform u32,
+    hi: uniform u32,
+    phase: uniform []f32x2,
+    turn: uniform []const f32x2,
+    radius: uniform []const f32,
+    side: uniform []const f32x3,
+    ahead: uniform []const f32x3,
+    out_ps: uniform []f32x4,
+    out_rot: uniform []f32x4,
+)
+{
+    foreach (i in lo..hi)
+    {
+        let cs = turned(phase[i], turn[i]);
+        phase[i] = cs;
+        out_ps[i] = f32x4((side[i] * cs.x + ahead[i] * cs.y) * radius[i], 1.0);
+        out_rot[i] = f32x4(0.0, 0.0, 0.0, 1.0);
+    }
+}
+
+// The spheres of bodies lo..hi turn one step.
+spmd fn spin(
+    lo: uniform u32,
+    hi: uniform u32,
+    angle: uniform []f32x2,
+    turn: uniform []const f32x2,
+    size: uniform []const f32,
+    out_ps: uniform []f32x4,
+    out_rot: uniform []f32x4,
+)
+{
+    foreach (i in lo..hi)
+    {
+        let cs = turned(angle[i], turn[i]);
+        angle[i] = cs;
+        out_ps[i] = f32x4(0.0, 0.0, 0.0, size[i]);
+        out_rot[i] = f32x4(SPIN_AXIS * cs.y, cs.x);
+    }
+}
+
+// A step's turn for every body, when the step (the speed slider) changed.
+fn set_step(b: *Bodies, step: f32)
+{
+    if (step == b.step) { return; }
+    b.step = step;
+    for (i in 0..b.count)
+    {
+        let t = b.speed[i] * step;
+        b.turn[i] = f32x2(cos(t), sin(t));
+        let h = b.spin[i] * step * 0.5;
+        b.spin_turn[i] = f32x2(cos(h), sin(h));
+    }
+}
+
+// One fixed step.
+fn simulate(g: *Game, a: *app.App)
+{
+    let t_sim = time.now_ns();
+    let m = &a.input;
+    if (app.pressed(m, g.quit)) { a.quit = true; }
+    if (app.pressed(m, g.pause)) { g.paused = !g.paused; }
+    if (app.pressed(m, g.interp)) { g.interpolate = !g.interpolate; }
+    let dt = a.dt;
+
+    // The camera.
+    g.prev_eye = g.eye;
+    g.prev_yaw = g.yaw;
+    g.prev_pitch = g.pitch;
+    var look = f32x2(app.value(m, g.look_x), app.value(m, g.look_y)) * (2.0 * dt);
+    if (app.held(m, g.drag))
+    {
+        look += f32x2(app.value(m, g.mouse_x), app.value(m, g.mouse_y)) * 0.004;
+    }
+    g.yaw += look.x;
+    g.pitch = clamp(g.pitch + look.y, -1.5, 1.5);
+    let forward = forward_of(g.yaw, g.pitch);
+    let right = normalize(cross(forward, f32x3(0.0, 1.0, 0.0)));
+    let speed = select(app.held(m, g.boost), 160.0, 40.0);
+    g.eye += (forward * app.value(m, g.move_z)
+        + right * app.value(m, g.move_x)
+        + f32x3(0.0, app.value(m, g.move_y), 0.0))
+        * (speed * dt);
+
+    // The bodies, a level at a time: only the levels that move are dirty.
+    if (!g.paused)
+    {
+        let b = &g.b;
+        set_step(b, dt * g.speed);
+        if (g.animate[0])
+        {
+            g.galaxy_angle += b.step * 0.02;
+            world.set_local(
+                &g.w,
+                b.pivot[0],
+                {
+                    position = f32x3(0.0, 0.0, 0.0),
+                    rotation = world.quat_axis_angle(f32x3(0.0, 1.0, 0.0), g.galaxy_angle),
+                    scale = 1.0,
+                },
+            );
+        }
+        for (l in 1..LEVELS)
+        {
+            if (!g.animate[l]) { continue; }
+            let lo = b.level_start[l];
+            let hi = b.level_start[l + 1];
+            orbit(lo, hi, b.phase, b.turn, b.radius, b.side, b.ahead, b.pivot_ps, b.pivot_rot);
+            world.set_locals(&g.w, b.pivot[lo..hi], b.pivot_ps[lo..hi], b.pivot_rot[lo..hi]);
+        }
+        if (g.spin)
+        {
+            let lo = b.level_start[1];
+            spin(lo, b.count, b.angle, b.spin_turn, b.size, b.visual_ps, b.visual_rot);
+            world.set_locals(
+                &g.w,
+                b.visual[lo..b.count],
+                b.visual_ps[lo..b.count],
+                b.visual_rot[lo..b.count],
+            );
+        }
+    }
+    let t0 = time.now_ns();
+    world.update(&g.w);
+    let t1 = time.now_ns();
+    g.update_ns += t1 - t0;
+    g.sim_ns += t0 - t_sim;
+    g.updates += 1;
+}
+
+fn forward_of(yaw: f32, pitch: f32) -> f32x3
+{
+    return f32x3(sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch));
+}
+
+fn stats_window(g: *Game, a: *app.App, gui: *ui.Context)
+{
+    let s = &a.stats;
+    let st = g.w.stats;
+    if (ui.begin_window(gui, "Stats", f32(a.renderer.width) - 360.0, 20.0, 340.0, 690.0))
+    {
+        ui.value(gui, "entities", f64(g.w.count), 0);
+        ui.value(gui, "with a mesh", f64(g.w.render_next - g.w.free_row_count), 0);
+        ui.value(gui, "set_local in the last step", f64(st.dirty), 0);
+        ui.value(gui, "moved in the last step", f64(st.moved), 0);
+        ui.value(gui, "row updates a frame", g.shown_emitted, 0);
+        ui.value(gui, "rows waiting (over the cap)", f64(st.deferred), 0);
+        ui.separator(gui);
+        ui.value(gui, "frames a second", s.fps, 1);
+        ui.value(gui, "steps a frame (120 Hz)", s.ticks_per_frame, 2);
+        ui.value(gui, "step (us)", s.tick_us, 1);
+        ui.value(gui, "  the bodies' motion (us)", g.shown_sim_us, 1);
+        ui.value(gui, "  world.update (us)", g.shown_update_us, 1);
+        ui.value(gui, "world.sync (us)", g.shown_sync_us, 1);
+        ui.value(gui, "render CPU a frame (us)", s.render_us, 1);
+        ui.value(gui, "input, window, pads (us)", s.pump_us, 1);
+        ui.value(gui, "GPU frame (ms)", a.renderer.gpu_ns / 1.0e6, 2);
+        ui.value(gui, "draws", f64(a.renderer.stats.draws), 0);
+        ui.plot(gui, "frame time (ms)", s.frame_ms[..], 0.0, 20.0, 60.0);
+        var pads: u32 = 0;
+        for (i in 0..gamepad.MAX_PADS) { pads += select(a.pads.pads[i].connected, u32(1), u32(0)); }
+        ui.value(gui, "gamepads", f64(pads), 0);
+    }
+    ui.end_window(gui);
+}
+
+fn scene_window(g: *Game, a: *app.App, gui: *ui.Context)
+{
+    if (ui.begin_window(gui, "Scene", 20.0, 20.0, 300.0, 420.0))
+    {
+        ui.label_dim(gui, "moving (only these subtrees are dirty)");
+        ui.checkbox(gui, "galaxy turns", &g.animate[0]);
+        ui.checkbox(gui, "systems orbit", &g.animate[1]);
+        ui.checkbox(gui, "planets orbit", &g.animate[2]);
+        ui.checkbox(gui, "moons orbit", &g.animate[3]);
+        ui.checkbox(gui, "rocks orbit", &g.animate[4]);
+        ui.checkbox(gui, "bodies spin", &g.spin);
+        ui.slider(gui, "speed", &g.speed, 0.0, 8.0);
+        ui.separator(gui);
+        ui.checkbox(gui, "interpolate (I)", &g.interpolate);
+        ui.checkbox(gui, "paused (P)", &g.paused);
+    }
+    ui.end_window(gui);
+}
+
+// --bench: world.update and world.collect alone, no window.
+fn measure(arena: *mem.Arena)
+{
+    var pool = cpu.create_pool(arena, { threads = 0 });
+    let sizes: [6]u32 = [4096, 65536, 1048575, 4096, 65536, 1048575];
+    for (k in 0..6)
+    {
+        let n = sizes[k];
+        var w = world.make(arena, { capacity = n, render_rows = n });
+        if (k >= 3) { world.use_pool(&w, &pool, world.PARALLEL_ROWS); }
+        // A hierarchy 4 deep: 1/64 roots, then fans of 4.
+        var made: u32 = 0;
+        let roots = max(n / 85, 1);
+        for (i in 0..roots)
+        {
+            if (made >= n) { break; }
+            let r = world.create(&w, world.NONE, world.IDENTITY);
+            made += 1;
+            for (j in 0..u32(4))
+            {
+                if (made >= n) { break; }
+                let c = world.create(
+                    &w,
+                    r,
+                    {
+                        position = f32x3(1.0, 0.0, 0.0),
+                        rotation = world.IDENTITY.rotation,
+                        scale = 1.0,
+                    },
+                );
+                made += 1;
+                for (l in 0..u32(4))
+                {
+                    if (made >= n) { break; }
+                    let d = world.create(
+                        &w,
+                        c,
+                        {
+                            position = f32x3(0.0, 1.0, 0.0),
+                            rotation = world.IDENTITY.rotation,
+                            scale = 0.5,
+                        },
+                    );
+                    world.attach_mesh(&w, d, 0, 0);
+                    made += 1;
+                    for (m in 0..u32(4))
+                    {
+                        if (made >= n) { break; }
+                        let e = world.create(
+                            &w,
+                            d,
+                            {
+                                position = f32x3(0.0, 0.0, 1.0),
+                                rotation = world.IDENTITY.rotation,
+                                scale = 0.5,
+                            },
+                        );
+                        world.attach_mesh(&w, e, 0, 0);
+                        made += 1;
+                    }
+                }
+            }
+        }
+        world.update(&w);
+        var times: [5]f64 = undefined;
+        // every root moves: everything is dirty
+        for (rep in 0..u32(5))
+        {
+            for (r in 0..w.level_start[1])
+            {
+                world.set_local(&w, world.entity_at(&w, r), world.IDENTITY);
+            }
+            let t0 = time.now_ns();
+            world.update(&w);
+            times[rep] = f64(time.now_ns() - t0) / 1000.0;
+        }
+        let all_us = median(times);
+        for (rep in 0..u32(5))
+        {
+            let t0 = time.now_ns();
+            world.collect(&w, 0.5, data.MAX_UPDATES);
+            times[rep] = f64(time.now_ns() - t0) / 1000.0;
+        }
+        let collect_us = median(times);
+        // nothing moved
+        for (rep in 0..u32(5))
+        {
+            let t0 = time.now_ns();
+            world.update(&w);
+            times[rep] = f64(time.now_ns() - t0) / 1000.0;
+        }
+        let none_us = median(times);
+        // one entity in a hundred moved (a leaf each)
+        for (rep in 0..u32(5))
+        {
+            var r = w.level_start[3];
+            while (r < w.count)
+            {
+                world.set_local(&w, world.entity_at(&w, r), world.IDENTITY);
+                r += 100;
+            }
+            let t0 = time.now_ns();
+            world.update(&w);
+            times[rep] = f64(time.now_ns() - t0) / 1000.0;
+        }
+        let some_us = median(times);
+        io.print(select(k >= 3, "pool: ", "one thread: "));
+        io.print(
+            f"{w.count} entities: update {all_us:.1} us all moving, {some_us:.1} us 1% moving, {none_us:.1} us none; collect {data.MAX_UPDATES} rows {collect_us:.1} us\n",
+        );
+    }
+}
+
+fn median(t: [5]f64) -> f64
+{
+    var s = t;
+    for (i in 0..5)
+    {
+        for (j in i + 1..5)
+        {
+            if (s[j] < s[i])
+            {
+                let x = s[i];
+                s[i] = s[j];
+                s[j] = x;
+            }
+        }
+    }
+    return s[2];
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(u64(4) << 30);
+    defer mem.arena_release(&arena);
+    let args = os.args(&arena);
+    var systems: u32 = 16;
+    for (i in 0..len(args))
+    {
+        if (str.equal(args[i], "--bench"))
+        {
+            measure(&arena);
+            return 0;
+        }
+        if (str.equal(args[i], "--systems") && i + 1 < len(args))
+        {
+            let (n, ok) = str.parse_uint(args[i + 1]);
+            if (ok) { systems = trunc(u32, clamp(n, 1, 1024)); }
+        }
+    }
+    var desc = app.Desc{ title = "Lane engine - world", width = 1600, height = 900, .. };
+    app.parse_args(&arena, &desc);
+    let (a, ok) = app.create(&arena, desc);
+    if (!ok) { return 1; }
+    defer app.destroy(a);
+    let r = &a.renderer;
+
+    // One sphere with four LODs for every body; 32 colors.
+    let levels: [4]u32x2 = [u32x2(16, 32), u32x2(10, 20), u32x2(6, 12), u32x2(4, 8)];
+    let s = shapes.sphere_lods(&arena, levels[..]);
+    let (sphere, s_ok) = render.add_mesh_lods(
+        r,
+        s.mesh.positions,
+        s.mesh.attrs,
+        s.mesh.indices,
+        s.lods[0..s.lod_count],
+        f32x4(0.0, 0.0, 0.0, 1.0),
+    );
+    var materials: [32]data.Material = undefined;
+    for (i in 0..u32(32))
+    {
+        materials[i] = {
+            base_color = data.pack_rgba8(shapes.hue(f32(i) / 32.0)),
+            params = 60 + i * 5,
+        };
+    }
+    // stars
+    materials[2] = { base_color = data.pack_rgba8(f32x4(1.0, 0.85, 0.4, 1.0)), params = 255 };
+    let (first_material, m_ok) = render.add_materials(r, materials[..]);
+    let (font, f_ok) = render.load_font(r, &arena, "C:\\Windows\\Fonts\\segoeui.ttf", 16.0);
+    if (!s_ok || !m_ok || !f_ok) { return 1; }
+    var gui = ui.create(&arena, &font);
+
+    // The world: every body is two entities (pivot and sphere), but the galaxy's one.
+    let bodies = 1 + systems * (1 + PLANETS * (1 + MOONS * (1 + ROCKS)));
+    let entities = bodies * 2;
+    var g = Game{
+        w = world.make(&arena, { capacity = entities, render_rows = entities / 2 + 16 }),
+        b = {
+            pivot = mem.alloc(&arena, world.Entity, u64(bodies)),
+            visual = mem.alloc(&arena, world.Entity, u64(bodies)),
+            radius = mem.alloc(&arena, f32, u64(bodies)),
+            speed = mem.alloc(&arena, f32, u64(bodies)),
+            phase = mem.alloc(&arena, f32x2, u64(bodies)),
+            turn = mem.alloc(&arena, f32x2, u64(bodies)),
+            spin_turn = mem.alloc(&arena, f32x2, u64(bodies)),
+            side = mem.alloc(&arena, f32x3, u64(bodies)),
+            ahead = mem.alloc(&arena, f32x3, u64(bodies)),
+            pivot_ps = mem.alloc(&arena, f32x4, u64(bodies)),
+            pivot_rot = mem.alloc(&arena, f32x4, u64(bodies)),
+            visual_ps = mem.alloc(&arena, f32x4, u64(bodies)),
+            visual_rot = mem.alloc(&arena, f32x4, u64(bodies)),
+            spin = mem.alloc(&arena, f32, u64(bodies)),
+            angle = mem.alloc(&arena, f32x2, u64(bodies)),
+            size = mem.alloc(&arena, f32, u64(bodies)),
+            count = 0,
+            ..
+        },
+        animate = [true, true, true, true, true],
+        spin = true,
+        speed = 1.0,
+        interpolate = true,
+        eye = f32x3(0.0, 140.0, 420.0),
+        pitch = -0.3,
+        ..
+    };
+    if (!world.bind(&g.w, r, &arena)) { return 1; }
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    // levels of 32,768 rows or more (--systems 128 and up)
+    world.use_pool(&g.w, &pool, world.PARALLEL_ROWS);
+    build(&g, systems, sphere, first_material);
+    world.update(&g.w);
+    io.print(f"{g.w.count} entities, {g.w.render_next} with a mesh, {systems} systems\n");
+
+    // Controls: names, and what drives them.
+    let m = &a.input;
+    g.move_x = app.add(m, "move x");
+    g.move_y = app.add(m, "move y");
+    g.move_z = app.add(m, "move z");
+    g.look_x = app.add(m, "look x");
+    g.look_y = app.add(m, "look y");
+    g.mouse_x = app.add(m, "mouse x");
+    g.mouse_y = app.add(m, "mouse y");
+    g.drag = app.add(m, "drag to look");
+    g.boost = app.add(m, "faster");
+    g.pause = app.add(m, "pause");
+    g.interp = app.add(m, "interpolation");
+    g.quit = app.add(m, "quit");
+    app.bind(m, g.move_x, { keys = { negative = 'A', positive = 'D' } });
+    app.bind(m, g.move_x, { pad_axis = .left_x });
+    app.bind(m, g.move_z, { keys = { negative = 'S', positive = 'W' } });
+    app.bind(m, g.move_z, { pad_axis = .left_y });
+    app.bind(m, g.move_y, { keys = { negative = 'Q', positive = 'E' } });
+    app.bind(m, g.move_y, { pad_axis = .right_trigger });
+    app.bind_scaled(m, g.move_y, { pad_axis = .left_trigger }, -1.0);
+    app.bind(m, g.look_x, { keys = { negative = 0x25, positive = 0x27 } });   // left, right
+    app.bind(m, g.look_x, { pad_axis = .right_x });
+    app.bind(m, g.look_y, { keys = { negative = 0x28, positive = 0x26 } });   // down, up
+    app.bind(m, g.look_y, { pad_axis = .right_y });
+    app.bind(m, g.mouse_x, { mouse = .x });
+    app.bind_scaled(m, g.mouse_y, { mouse = .y }, -1.0);
+    app.bind(m, g.drag, { mouse_button = window.MOUSE_RIGHT });
+    app.bind(m, g.boost, { key = window.KEY_SHIFT });
+    app.bind(m, g.boost, { pad_button = gamepad.LEFT_SHOULDER });
+    app.bind(m, g.pause, { key = 'P' });
+    app.bind(m, g.pause, { pad_button = gamepad.START });
+    app.bind(m, g.interp, { key = 'I' });
+    app.bind(m, g.interp, { pad_button = gamepad.X });
+    app.bind(m, g.quit, { key = window.KEY_ESCAPE });
+    app.bind(m, g.quit, { pad_button = gamepad.BACK });
+
+    var last_shown = time.now_ns();
+    while (app.next_frame(a))
+    {
+        while (app.tick(a)) { simulate(&g, a); }
+        if (!app.begin_render(a)) { return 1; }
+        let alpha = select(g.interpolate, a.alpha, 1.0);
+        let t0 = time.now_ns();
+        world.sync(&g.w, r, alpha);
+        g.sync_ns += time.now_ns() - t0;
+        g.syncs += 1;
+        g.emitted += u64(g.w.stats.emitted);
+
+        ui.begin(&gui, render.canvas(r), ui.input_of(&a.window, f32(a.time)));
+        scene_window(&g, a, &gui);
+        stats_window(&g, a, &gui);
+        ui.end(&gui);
+
+        let eye = g.prev_eye + (g.eye - g.prev_eye) * alpha;
+        let yaw = g.prev_yaw + (g.yaw - g.prev_yaw) * alpha;
+        let pitch = g.prev_pitch + (g.pitch - g.prev_pitch) * alpha;
+        if (!app.end_render(a, app.view_of(a, eye, forward_of(yaw, pitch), 1.0))) { return 1; }
+
+        let now = time.now_ns();
+        if (now - last_shown > 500000000)
+        {
+            g.shown_update_us = f64(g.update_ns) / f64(max(g.updates, 1)) / 1000.0;
+            g.shown_sim_us = f64(g.sim_ns) / f64(max(g.updates, 1)) / 1000.0;
+            g.sim_ns = 0;
+            g.shown_sync_us = f64(g.sync_ns) / f64(max(g.syncs, 1)) / 1000.0;
+            g.shown_emitted = f64(g.emitted) / f64(max(g.syncs, 1));
+            g.update_ns = 0;
+            g.updates = 0;
+            g.sync_ns = 0;
+            g.syncs = 0;
+            g.emitted = 0;
+            last_shown = now;
+        }
+    }
+    let st = &a.stats;
+    io.print(
+        f"frames {a.frame}, steps {a.clock.ticks} (dropped {a.clock.dropped}), {st.fps:.1} fps\n",
+    );
+    io.print(
+        f"step {st.tick_us:.1} us (motion {g.shown_sim_us:.1} us, world.update {g.shown_update_us:.1} us), sync {g.shown_sync_us:.1} us for {g.shown_emitted:.0} rows, render CPU {st.render_us:.1} us, input {st.pump_us:.1} us a frame\n",
+    );
+    return 0;
+}
