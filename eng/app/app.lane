@@ -1,0 +1,288 @@
+// eng.app: the game loop. A window, the renderer, the gamepads, input
+// actions, and a fixed-step clock, driven one of two ways:
+//
+//   while (app.next_frame(&a))                 // pump the window and pads, sample input, advance the clock
+//   {
+//       while (app.tick(&a)) { ... }            // each due fixed step (input.begin_tick done)
+//       if (!app.begin_render(&a)) { break; }   // render.begin_frame
+//       ...                                     // a.alpha: where this frame is between the last two steps
+//       if (!app.end_render(&a, view)) { break; }
+//   }
+//
+// or app.run(&a, &state, callbacks), which is that loop with function values.
+//
+// See README.md.
+
+import std.mem;
+import std.io;
+import std.os;
+import std.str;
+import std.time;
+import eng.platform.window;
+import eng.platform.gamepad;
+import eng.render;
+import eng.render.data;
+import eng.render.camera;
+
+pub struct Desc
+{
+    title: []const u8,
+    width: u32 = 1280,
+    height: u32 = 720,
+    tick_hz: u32 = 120,    // fixed steps a second
+    max_ticks: u32 = 8,    // per frame at most; time past that is dropped
+    validation: bool = false,
+    max_frames: u64 = 0,   // 0: until the window closes
+    scene: bool = true,    // false: a 2D-only renderer (render.Desc.scene)
+}
+
+pub const HISTORY: u32 = 120;   // frames of frame time kept for a plot
+
+// The loop's costs, averaged over the last half second (sim_us and so on
+// are per frame; tick_us per step).
+pub struct Stats
+{
+    fps: f64,
+    frame_ms: [HISTORY]f32,   // every frame's time, a ring (`at` is the next)
+    at: u32,
+    worst_ms: f64,            // the longest frame in the window
+    sim_us: f64,              // the frame's steps
+    tick_us: f64,             // one step
+    ticks_per_frame: f64,
+    render_us: f64,           // begin_render to end_render, less waiting
+    wait_us: f64,   // blocked on the GPU's frame slot and the swapchain (the display's pace)
+    pump_us: f64,             // window, pads and input
+    dropped: u64,             // steps dropped by the catch-up cap, in all
+}
+
+struct Totals
+{
+    frames: u64,
+    ticks: u64,
+    frame_ns: u64,
+    worst_ns: u64,
+    sim_ns: u64,
+    render_ns: u64,
+    wait_ns: u64,
+    pump_ns: u64,
+    start_ns: u64,
+}
+
+pub struct App
+{
+    window: window.Window,
+    renderer: render.Renderer,
+    pads: gamepad.Pads,
+    input: Input,
+    devices: Devices,   // what the last frame read
+    clock: Clock,
+    dt: f32,            // a step, in seconds
+    alpha: f32,         // this frame: 0 at the state before the last step, 1 at the last
+    time: f64,          // simulated seconds (steps x dt)
+    frame: u64,         // frames begun
+    quit: bool,         // set it to end the loop
+    stats: Stats,
+    max_frames: u64,
+
+    last_mouse: i32x2,
+    frame_start: u64,
+    tick_start: u64,
+    in_ticks: bool,
+    render_start: u64,
+    acc: Totals,
+}
+
+// --validation and --frames N from the command line into `desc`.
+pub fn parse_args(arena: *mem.Arena, desc: *Desc)
+{
+    let args = os.args(arena);
+    for (i in 0..len(args))
+    {
+        if (str.equal(args[i], "--validation")) { desc.validation = true; }
+        if (str.equal(args[i], "--frames") && i + 1 < len(args))
+        {
+            let (n, ok) = str.parse_uint(args[i + 1]);
+            if (ok) { desc.max_frames = n; }
+        }
+    }
+}
+
+// The window and the renderer. The App lives in `arena` (it is large, and
+// holds the renderer): pass the pointer around. False, with a message
+// printed, when the window or the renderer could not be made.
+pub fn create(arena: *mem.Arena, desc: Desc) -> (*App, bool)
+{
+    let a = &mem.alloc(arena, App, 1)[0];   // zeroed
+    a.input = input();
+    a.clock = clock(desc.tick_hz, desc.max_ticks);
+    a.max_frames = desc.max_frames;
+    a.dt = dt(&a.clock);
+    let (w, opened) = window.open(desc.title, desc.width, desc.height);
+    a.window = w;
+    if (!opened)
+    {
+        io.print("app: no window\n");
+        return (a, false);
+    }
+    let (r, made) = render.create(
+        arena,
+        {
+            width = w.width,
+            height = w.height,
+            validation = desc.validation,
+            hinstance = w.instance,
+            hwnd = w.hwnd,
+            scene = desc.scene,
+            ..
+        },
+    );
+    a.renderer = r;
+    if (!made)
+    {
+        io.print("app: renderer startup failed\n");
+        return (a, false);
+    }
+    a.pads = gamepad.open();
+    a.last_mouse = w.mouse;
+    return (a, true);
+}
+
+pub fn destroy(a: *App)
+{
+    render.wait_idle(&a.renderer);
+    render.destroy(&a.renderer);
+    window.close(&a.window);
+}
+
+// The start of a frame: the window's messages, the pads, input, and the
+// clock. False when the loop should end (the window closed, `quit`, or
+// --frames reached).
+pub fn next_frame(a: *App) -> bool
+{
+    if (a.quit || (a.max_frames != 0 && a.frame >= a.max_frames)) { return false; }
+    let t0 = time.now_ns();
+    if (!window.pump(&a.window)) { return false; }
+    // Minimized: nothing to draw, and no catching up afterwards.
+    while (a.window.width == 0 || a.window.height == 0)
+    {
+        window.sleep_ms(16);
+        if (!window.pump(&a.window)) { return false; }
+        pause(&a.clock, time.now_ns());
+    }
+    if (a.window.resized && !render.resize(&a.renderer)) { return false; }
+    gamepad.poll(&a.pads, t0);
+    read_devices(&a.devices, &a.window, &a.pads, a.last_mouse);
+    a.last_mouse = a.window.mouse;
+    sample(&a.input, &a.devices);
+    let now = time.now_ns();
+    advance(&a.clock, now);
+    a.alpha = alpha(&a.clock);
+    if (a.frame > 0)
+    {
+        let f = now - a.frame_start;
+        a.acc.frame_ns += f;
+        a.acc.worst_ns = max(a.acc.worst_ns, f);
+        a.stats.frame_ms[a.stats.at] = f32(f64(f) / 1.0e6);
+        a.stats.at = (a.stats.at + 1) % HISTORY;
+    }
+    a.frame_start = now;
+    a.acc.pump_ns += now - t0;
+    a.frame += 1;
+    a.in_ticks = false;
+    return true;
+}
+
+// Takes the next due fixed step: input.begin_tick, and true; false once the
+// frame's steps are done. Simulate one `a.dt` after each true.
+pub fn tick(a: *App) -> bool
+{
+    let now = time.now_ns();
+    if (a.in_ticks) { a.acc.sim_ns += now - a.tick_start; }
+    if (!take(&a.clock))
+    {
+        a.in_ticks = false;
+        return false;
+    }
+    a.in_ticks = true;
+    a.tick_start = now;
+    a.acc.ticks += 1;
+    a.time += f64(a.dt);
+    begin_tick(&a.input);
+    return true;
+}
+
+// render.begin_frame: waits until the frame slot's last submit is done
+// (counted as waiting, not as CPU work).
+pub fn begin_render(a: *App) -> bool
+{
+    let t0 = time.now_ns();
+    let ok = render.begin_frame(&a.renderer);
+    a.render_start = time.now_ns();
+    a.acc.wait_ns += a.render_start - t0;
+    return ok;
+}
+
+pub fn end_render(a: *App, view: data.View) -> bool
+{
+    var v = view;
+    v.frame = trunc(u32, a.frame);
+    if (!render.end_frame(&a.renderer, v)) { return false; }
+    let now = time.now_ns();
+    a.acc.render_ns += now - a.render_start - a.renderer.waited_ns;
+    a.acc.wait_ns += a.renderer.waited_ns;
+    a.acc.frames += 1;
+    if (a.acc.start_ns == 0) { a.acc.start_ns = now; }
+    if (now - a.acc.start_ns >= 500000000)
+    {
+        let n = f64(max(a.acc.frames, 1));
+        let s = &a.stats;
+        s.fps = f64(a.acc.frames) / (f64(now - a.acc.start_ns) / 1.0e9);
+        s.worst_ms = f64(a.acc.worst_ns) / 1.0e6;
+        s.sim_us = f64(a.acc.sim_ns) / n / 1000.0;
+        s.tick_us = f64(a.acc.sim_ns) / f64(max(a.acc.ticks, 1)) / 1000.0;
+        s.ticks_per_frame = f64(a.acc.ticks) / n;
+        s.render_us = f64(a.acc.render_ns) / n / 1000.0;
+        s.wait_us = f64(a.acc.wait_ns) / n / 1000.0;
+        s.pump_us = f64(a.acc.pump_ns) / n / 1000.0;
+        a.acc = { start_ns = now, .. };
+    }
+    a.stats.dropped = a.clock.dropped;
+    return true;
+}
+
+// The loop with callbacks. `state` is the game's, passed back to each.
+pub struct Callbacks
+{
+    // one fixed step of a.dt seconds
+    tick: fn (*void, *App),
+    // between begin_render and end_render; returns the view to draw
+    render: fn (*void, *App) -> data.View,
+}
+
+// Runs the loop until the window closes or a.quit; false when the renderer failed.
+pub fn run(a: *App, state: *void, cb: Callbacks) -> bool
+{
+    while (next_frame(a))
+    {
+        while (tick(a)) { cb.tick(state, a); }
+        if (!begin_render(a)) { return false; }
+        let view = cb.render(state, a);
+        if (!end_render(a, view)) { return false; }
+    }
+    return true;
+}
+
+// A view for a 3D frame: the camera at `eye` looking along `forward`.
+pub fn view_of(a: *const App, eye: f32x3, forward: f32x3, fov_y: f32) -> data.View
+{
+    let r = &a.renderer;
+    let v = camera.look_at(eye, eye + forward, f32x3(0.0, 1.0, 0.0));
+    let p = camera.perspective(fov_y, f32(r.width) / f32(max(r.height, 1)), 0.1);
+    return {
+        view_proj = p * v,
+        camera_pos = f32x4(eye, 1.0),
+        size = u32x2(r.width, r.height),
+        frame = 0,
+        _pad = 0,
+    };
+}
