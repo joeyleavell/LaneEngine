@@ -21,7 +21,7 @@ A GPU-driven renderer with a fixed frame, on Lane's GPU library (`std.gpu`, Lane
 | `camera` | `look_at`, reverse-Z infinite `perspective`, quaternions | yes, tested |
 | `render` (this directory) | The renderer on Lane's GPU library (`std.gpu`): startup, loading, the frame, presenting, resizing, GPU timestamps | yes; `samples/gbuffer`, `samples/window` and `samples/culling` render, clean under validation |
 
-The window is `eng.platform.window` (Win32, from Lane: the class's procedure is `DefWindowProcA` itself, since Lane has no function-pointer values yet; input comes from the message loop).
+The window is `eng.platform.window` (Win32, from Lane: the class's procedure is `DefWindowProcA` itself; input comes from the message loop. Lane now has `extern "C" fn` callbacks, so a real window procedure is possible).
 
 ## Data model
 
@@ -109,9 +109,9 @@ At a million objects the LOD split is about 44,600 / 300 / 2,200 / 266,500 draws
 Found while writing this, most important first:
 
 1. ~~Graphics stages~~: done (Lane's spec §9.4).
-2. **Atomics** are in the spec but not implemented. Culling compacts the draw list with a prefix sum instead (`cull` → `scan_blocks` → `build_draws`); an atomic counter would save a dispatch.
+2. **GPU atomics** are in the spec but not implemented (CPU atomics are: `cpu.atomic_*`). Culling compacts the draw list with a prefix sum instead (`cull` → `scan_blocks` → `build_draws`); an atomic counter would save a dispatch.
 3. **`gpu.push_constants` can't take a `resources` struct**, so kernels and stages take each table as its own slice parameter.
 4. **One function for both uniformities**: an `spmd fn` with varying parameters can't be called from `fn` code, so every pack/unpack pair is written twice (host encode, GPU decode).
 5. **The SPIR-V backend** cannot index an array value at run time, or with a constant (so `Mesh` holds `lod0`..`lod3`, the same bytes as a `[4]Lod`, and `kernels.Frustum` six named planes), nor load a struct that holds a matrix (so `frustum_of` takes `view_proj` alone). A matrix's columns cannot be indexed (`m[c]`, in the spec): `m * e_c` stands in.
 6. **The x86 backend** lost the `f32` field of a small struct local (`bool, bool, f32`) kept live across a loop full of calls in `samples/culling`: it read as ~1e-9 from the second iteration on, and adding prints made it go away. The sample keeps the settings in the renderer instead.
-7. Small things: `static_assert` only inside functions; an exhaustive `switch` still counts as falling off the end (L0207); no `unreachable`, `tan`, or `offset_of`; `all()` doesn't work on vector compares in `fn` code; `var (a, b) = f();` doesn't parse; `resources` is a keyword, so it can't be a field name.
+7. Small things: `static_assert` only inside functions; no `unreachable` or `tan`; `all()` doesn't work on vector compares in `fn` code; `resources` is a keyword, so it can't be a field name. (Exhaustive switches, `offset_of` and `var (a, b) = f();` are done.)

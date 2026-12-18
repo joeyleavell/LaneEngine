@@ -73,14 +73,10 @@ meters drawn with draw2d, and the mixer's cost and the device's underruns live.
 
 ### Calling COM from Lane
 
-Lane has no function-pointer values, so a vtable entry cannot be called. Executables call
-every C function through their import address table, which is ordinary memory:
-`com_init` (`com.lane`) parses the PE headers of the executable, finds the import slot of
-one function the module imports and nothing else uses (`avrt!AvQuerySystemResponsiveness`),
-and makes the page writable. `call` writes a method's address into that slot just before
-calling the import with `this` and up to six more integer arguments; the Win64 convention
-(caller-cleaned stack) makes extra arguments harmless. Under the interpreter there is no
-such table, so `create` reports no device and nothing is called.
+A COM method is an address in the object's vtable; `com.lane` reads it as an
+`extern "C" fn` value (seven `u64`s: `this` and up to six integer or pointer
+arguments, which the Win64 convention makes harmless when the method takes
+fewer) and calls it. This works in executables and under `lane run` alike.
 
 ### Why the mixer runs on the game thread
 
@@ -90,6 +86,10 @@ values nor `@export` (the engine design notes say it does, but this compiler has
 attribute), and `std` has no thread primitive (`cpu.Pool` threads only run `cpu.dispatch`,
 which blocks its caller). Lane also has no atomics or fences yet (spec section 10.1 lists
 them; the compiler does not have them).
+
+Lane now has all three: `extern "C" fn` callbacks and function values,
+`cpu.spawn`/`cpu.join`, and `cpu.atomic_load`/`atomic_store` (Lane's spec 10.1
+and 12). Moving the mixer to its own thread is the next step; until then:
 
 So `update` mixes on the game thread, once a frame, keeping 40 ms queued in a 100 ms
 device buffer (a 60 Hz frame consumes about 17 ms). The cost: 40 ms of latency instead of
