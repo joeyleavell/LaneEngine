@@ -10,13 +10,17 @@ A GPU-driven renderer with a fixed frame, on Lane's GPU library (`std.gpu`, Lane
 
 ## Modules
 
+Code that runs only on the GPU lives under `shaders/`, in one folder (one module) per purpose and one file per pass of the frame graph. Every engine module with GPU code uses that layout (`eng/draw2d/shaders/canvas` too), next to a `data` module holding the layouts it shares with the host.
+
 | Module | What | Compiles today |
 |---|---|---|
 | `data` | Every GPU table and per-frame struct, defined once; packing helpers (host encode, GPU decode) | yes, tested |
 | `graph` | Frame-graph description and `bake`, which computes every barrier and layout transition at compile time, as `gpu.Stages` / `gpu.Access` / `gpu.Layout` | yes, tested |
 | `frame` | This renderer's passes and resources, and its baked variants `GBUFFER`, `GBUFFER_READBACK`, `GBUFFER_PRESENT` and `PRESENT_2D` | yes, tested |
-| `kernels` | One file per compute pass of the frame graph: `apply_updates.lane`; culling: `cull.lane`, `scan.lane` (`scan_blocks`), `build_draws.lane`; shared constants and the culling overview in `common.lane` | yes, tested on the interpreter, AVX2 and the GPU |
-| `stages` | G-buffer `vertex` / `fragment` stages, and the compose pass's (the G-buffer, lit, into the swapchain image) | yes (Lane's spec §9.4) |
+| `shaders/scene` | Keeping the GPU's scene tables current: `apply_updates.lane` (compute) | yes, tested on the interpreter, AVX2 and the GPU |
+| `shaders/culling` | Which objects are drawn, at which LOD, as a compact draw list: `cull.lane`, `scan.lane` (`scan_blocks`), `build_draws.lane` (compute); shared constants and the overview in `common.lane` | yes, tested on the interpreter, AVX2 and the GPU |
+| `shaders/gbuffer` | The G-buffer's vertex and fragment stages: `gbuffer.lane` | yes (Lane's spec §9.4) |
+| `shaders/lighting` | Lighting the G-buffer into the swapchain image: `compose.lane` (vertex and fragment) | yes |
 | `shapes` | Procedural cube and sphere meshes, a sphere with LODs, hue colors | yes |
 | `camera` | `look_at`, reverse-Z infinite `perspective`, quaternions | yes, tested |
 | `render` (this directory) | The renderer on Lane's GPU library (`std.gpu`): startup, loading, the frame, presenting, resizing, GPU timestamps | yes; `samples/gbuffer`, `samples/window` and `samples/culling` render, clean under validation |
