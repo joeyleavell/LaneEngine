@@ -1,0 +1,370 @@
+// samples/canvas: eng.draw2d in a 2D-only frame.
+//
+// A UI panel (gradient title bar, rounded panel, outline, text at two sizes,
+// buttons, a clipped scrolling list), shapes (circles, rings, a polyline), and
+// many sprites that an SPMD kernel moves and writes straight into the frame's
+// shape memory, on every core.
+//
+//   lane-out\canvas\canvas.exe [--sprites N] [--validation] [--frames N]
+
+import std.mem;
+import std.io;
+import std.os;
+import std.str;
+import std.time;
+import std.cpu;
+import eng.platform.window;
+import eng.render;
+import eng.draw2d;
+
+struct Sprite
+{
+    pos: f32x2,
+    vel: f32x2,
+    color: u32,
+    size: f32,
+}
+
+// One sprite per lane: move, bounce off the edges, write its shape.
+kernel move_sprites(
+    sprites: []Sprite,
+    out: []draw2d.Shape,
+    dt: f32,
+    bounds: f32x2,
+    style: draw2d.Style,
+    refs: draw2d.Refs,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(out)) { return; }
+    var s = sprites[i];
+    var p = s.pos + s.vel * dt;
+    let low = p < f32x2(0.0);
+    let high = p > bounds;
+    s.vel = select(low | high, -s.vel, s.vel);
+    p = clamp(p, f32x2(0.0), bounds);
+    s.pos = p;
+    sprites[i] = s;
+    out[i] = draw2d.Shape{
+        rect = f32x4(p - s.size, p + s.size),
+        uv = f32x4(0.0, 0.0, 1.0, 1.0),
+        color = s.color,
+        color2 = s.color,
+        style = style,
+        refs = refs,
+    };
+}
+
+fn hash(x: u32) -> u32
+{
+    var h = x * 0x9E3779B1;
+    h = (h ^ (h >> 15)) * 0x85EBCA77;
+    return h ^ (h >> 13);
+}
+
+fn unit(x: u32) -> f32 { return f32(hash(x) & 0xFFFF) / 65535.0; }
+
+fn hue(h: f32, a: u32) -> u32
+{
+    let r = clamp(abs(h * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+    let g = clamp(2.0 - abs(h * 6.0 - 2.0), 0.0, 1.0);
+    let b = clamp(2.0 - abs(h * 6.0 - 4.0), 0.0, 1.0);
+    return draw2d.rgba(u32(r * 255.0), u32(g * 255.0), u32(b * 255.0), a);
+}
+
+// Text in one reused builder: draw2d.text copies it into shapes at once, so
+// nothing is allocated per frame.
+fn label(
+    b: *str.Builder,
+    what: []const u8,
+    value: f64,
+    decimals: u32,
+    unit_text: []const u8,
+) -> []const u8
+{
+    str.clear(b);
+    str.append(b, what);
+    str.append_fixed(b, value, decimals);
+    str.append(b, unit_text);
+    return str.text(b);
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    let args = os.args(&arena);
+    var validation = false;
+    var max_frames: u64 = 0;
+    var count: u32 = 100000;
+    for (i in 0..len(args))
+    {
+        if (str.equal(args[i], "--validation")) { validation = true; }
+        if (i + 1 < len(args))
+        {
+            let (n, ok) = str.parse_uint(args[i + 1]);
+            if (ok && str.equal(args[i], "--frames")) { max_frames = n; }
+            if (ok && str.equal(args[i], "--sprites")) { count = trunc(u32, n); }
+        }
+    }
+
+    let (opened, has_window) = window.open("Lane engine - 2D", 1280, 720);
+    var w = opened;
+    if (!has_window) { io.print("no window\n"); return 1; }
+    defer window.close(&w);
+    let (created, made) = render.create(
+        &arena,
+        render.Desc{
+            width = w.width,
+            height = w.height,
+            validation = validation,
+            hinstance = w.instance,
+            hwnd = w.hwnd,
+            scene = false,
+            max_shapes = count + 4096,
+            ..
+        },
+    );
+    var r = created;
+    if (!made) { io.print("renderer: startup failed\n"); return 1; }
+    defer render.destroy(&r);
+
+    let (body, f1) = render.load_font(&r, &arena, "C:\\Windows\\Fonts\\segoeui.ttf", 17.0);
+    let (big, f2) = render.load_font(&r, &arena, "C:\\Windows\\Fonts\\segoeuib.ttf", 30.0);
+    if (!f1 || !f2) { io.print("cannot load Segoe UI\n"); return 1; }
+
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    var words = str.builder(&arena, 256);
+    let sprites = mem.alloc(&arena, Sprite, u64(count));
+    for (i in 0..count)
+    {
+        let a = unit(i * 3) * 6.2831853;
+        let speed = 40.0 + unit(i * 3 + 1) * 160.0;
+        sprites[i] = Sprite{
+            pos = f32x2(unit(i * 3 + 2) * f32(w.width), unit(i * 5 + 7) * f32(w.height)),
+            vel = f32x2(cos(a), sin(a)) * speed,
+            color = hue(unit(i * 11), 200),
+            size = 1.5 + unit(i * 13) * 2.5,
+        };
+    }
+
+    let start = time.now_ns();
+    var last = start;
+    var fps: f64 = 0.0;
+    var cpu_us: f64 = 0.0;
+    var kernel_us: f64 = 0.0;
+    var frames_since: u64 = 0;
+    var cpu_since: u64 = 0;
+    var kernel_since: u64 = 0;
+    var frames: u64 = 0;
+    var prev = start;
+    while (window.pump(&w))
+    {
+        if (w.pressed[window.KEY_ESCAPE]) { break; }
+        if (max_frames != 0 && frames >= max_frames) { break; }
+        if (w.width == 0 || w.height == 0)
+        {
+            window.sleep_ms(16);
+            continue;
+        }
+        if (w.resized && !render.resize(&r)) { return 1; }
+        let now = time.now_ns();
+        let dt = min(f32(f64(now - prev) / 1.0e9), 0.05);
+        prev = now;
+        let t = f32(f64(now - start) / 1.0e9);
+
+        if (!render.begin_frame(&r)) { return 1; }
+        let t0 = time.now_ns();
+        let b = render.canvas(&r);
+        let width = b.width;
+        let height = b.height;
+
+        // The sprites: one kernel writes them all into the frame's shapes.
+        let out = draw2d.reserve(b, count);
+        let k0 = time.now_ns();
+        var sprite_style = draw2d.Style{
+            kind = draw2d.Kind.rect,
+            nearest = 0,
+            radius = 12,
+            width = 0,
+            _ = 0,
+        };
+        cpu.dispatch(
+            &pool,
+            move_sprites,
+            trunc(u32, len(out)),
+            sprites,
+            out,
+            dt,
+            f32x2(width, height),
+            sprite_style,
+            draw2d.plain_refs(b),
+        );
+        kernel_since += time.now_ns() - k0;
+
+        // Shapes: rings, circles and a polyline.
+        for (i in 0..u32(5))
+        {
+            let cx = width - 160.0;
+            let cy = height - 160.0;
+            draw2d.stroke_circle(b, cx, cy, 30.0 + f32(i) * 22.0, 3.0, hue(f32(i) / 5.0, 255));
+        }
+        draw2d.fill_circle(
+            b,
+            width - 160.0,
+            height - 160.0,
+            18.0 + sin(t * 3.0) * 6.0,
+            draw2d.rgb(255, 255, 255),
+        );
+        var px = 40.0;
+        var py = height - 80.0;
+        for (i in 1..u32(120))
+        {
+            let x = 40.0 + f32(i) * 6.0;
+            let y = height - 80.0 + sin(t * 2.0 + f32(i) * 0.12) * 40.0;
+            draw2d.line(b, px, py, x, y, 2.5, draw2d.rgba(120, 220, 255, 255));
+            px = x;
+            py = y;
+        }
+
+        // The panel.
+        let x = 40.0;
+        let y = 40.0;
+        let pw = 380.0;
+        let ph = 330.0;
+        // shadow
+        draw2d.fill_round_rect(b, x + 4.0, y + 6.0, pw, ph, 12.0, draw2d.rgba(0, 0, 0, 90));
+        draw2d.fill_round_rect(b, x, y, pw, ph, 12.0, draw2d.rgba(30, 33, 40, 235));
+        draw2d.gradient_rect(
+            b,
+            x,
+            y,
+            pw,
+            56.0,
+            12.0,
+            draw2d.rgb(70, 110, 220),
+            draw2d.rgb(40, 60, 140),
+        );
+        // square off the bar's bottom
+        draw2d.fill_rect(b, x, y + 44.0, pw, 12.0, draw2d.rgb(40, 60, 140));
+        draw2d.stroke_rect(b, x, y, pw, ph, 12.0, 1.5, draw2d.rgba(255, 255, 255, 60));
+        draw2d.text(b, &big, x + 18.0, y + 10.0, "draw2d", draw2d.rgb(255, 255, 255));
+        let lh = body.line_height;
+        var ty = y + 70.0;
+        draw2d.text(
+            b,
+            &body,
+            x + 18.0,
+            ty,
+            label(&words, "frame rate: ", fps, 1, " fps"),
+            draw2d.rgb(230, 230, 235),
+        );
+        ty += lh;
+        draw2d.text(
+            b,
+            &body,
+            x + 18.0,
+            ty,
+            label(&words, "CPU per frame: ", cpu_us, 1, " us"),
+            draw2d.rgb(230, 230, 235),
+        );
+        ty += lh;
+        draw2d.text(
+            b,
+            &body,
+            x + 18.0,
+            ty,
+            label(&words, "sprite kernel: ", kernel_us, 1, " us"),
+            draw2d.rgb(230, 230, 235),
+        );
+        ty += lh;
+        draw2d.text(
+            b,
+            &body,
+            x + 18.0,
+            ty,
+            label(&words, "sprites: ", f64(count), 0, ""),
+            draw2d.rgb(230, 230, 235),
+        );
+        ty += lh + 10.0;
+        // Buttons.
+        let names: [3][]const u8 = ["Play", "Pause", "Reset"];
+        var bx = x + 18.0;
+        for (i in 0..u32(3))
+        {
+            let hot = w.mouse.x >= i32(bx)
+                && w.mouse.x < i32(bx + 106.0)
+                && w.mouse.y >= i32(ty)
+                && w.mouse.y < i32(ty + 34.0);
+            draw2d.fill_round_rect(
+                b,
+                bx,
+                ty,
+                106.0,
+                34.0,
+                8.0,
+                select(hot, draw2d.rgb(90, 130, 240), draw2d.rgb(55, 60, 72)),
+            );
+            let tw = draw2d.text_width(&body, names[i]);
+            draw2d.text(
+                b,
+                &body,
+                bx + (106.0 - tw) * 0.5,
+                ty + (34.0 - lh) * 0.5,
+                names[i],
+                draw2d.rgb(255, 255, 255),
+            );
+            bx += 118.0;
+        }
+        ty += 48.0;
+        // A list scrolling inside a clip rectangle.
+        let lx = x + 18.0;
+        let lw = pw - 36.0;
+        let lhgt = y + ph - 16.0 - ty;
+        draw2d.fill_round_rect(b, lx, ty, lw, lhgt, 6.0, draw2d.rgba(0, 0, 0, 80));
+        draw2d.push_clip(b, lx, ty, lw, lhgt);
+        let scroll = (t * 20.0) % (lh * 20.0);
+        for (i in 0..u32(24))
+        {
+            let iy = ty + 4.0 + f32(i) * lh - scroll;
+            draw2d.fill_circle(b, lx + 12.0, iy + lh * 0.5, 4.0, hue(f32(i % 20) / 20.0, 255));
+            draw2d.text(
+                b,
+                &body,
+                lx + 24.0,
+                iy,
+                label(&words, "list item ", f64(i % 20), 0, ""),
+                draw2d.rgb(200, 200, 210),
+            );
+        }
+        draw2d.pop_clip(b);
+
+        if (!render.end_frame(&r, render.flat_view(&r))) { return 1; }
+        cpu_since += time.now_ns() - t0 - r.waited_ns;
+        frames += 1;
+        frames_since += 1;
+        let after = time.now_ns();
+        if (after - last > 500000000)
+        {
+            let seconds = f64(after - last) / 1.0e9;
+            fps = f64(frames_since) / seconds;
+            cpu_us = f64(cpu_since) / f64(frames_since) / 1000.0;
+            kernel_us = f64(kernel_since) / f64(frames_since) / 1000.0;
+            last = after;
+            frames_since = 0;
+            cpu_since = 0;
+            kernel_since = 0;
+        }
+    }
+    render.wait_idle(&r);
+    io.print("frames: ");
+    io.print_uint(frames);
+    io.print(", ");
+    io.print_float(fps);
+    io.print(" fps, CPU ");
+    io.print_float(cpu_us);
+    io.print(" us/frame, sprite kernel ");
+    io.print_float(kernel_us);
+    io.print(" us\n");
+    return 0;
+}

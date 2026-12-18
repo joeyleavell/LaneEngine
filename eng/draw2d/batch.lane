@@ -1,0 +1,275 @@
+// eng.draw2d: fast 2D drawing for UIs and 2D games.
+//
+// Every primitive is one 48-byte Shape, written straight into the frame's
+// upload memory by the calls below (or in bulk, by a kernel, through reserve).
+// The GPU draws them all with one instanced draw, in the order they were
+// written: later shapes cover earlier ones. Rectangles, rounded rectangles,
+// outlines, circles and lines are signed distance fields, anti-aliased per
+// pixel; images and glyphs sample bindless textures. Clipping happens in the
+// vertex stage, so a clipped shape costs only what is still visible.
+//
+// Coordinates are pixels from the top-left of the target, y down. Colors are
+// RGBA8 in sRGB, straight alpha: rgba(255, 128, 0, 255), or 0xAABBGGRR.
+
+pub const MAX_CLIPS: u32 = 1024;
+
+pub enum Kind : u3
+{
+    rect,    // filled, optionally rounded; a gradient from color to color2, top to bottom
+    ring,    // the outline of a rounded rectangle, `width` thick
+    line,    // a segment from rect.xy to rect.zw, `width` thick, round caps
+    image,   // texture texels times the color
+    glyph,   // the texture's red channel is coverage; the color fills it
+}
+
+pub packed struct Style : u32
+{
+    kind: Kind,
+    nearest: u1,   // sample with the nearest-texel sampler (pixel art)
+    radius: u12,   // corner radius, in eighths of a pixel
+    width: u12,    // ring and line thickness, in eighths of a pixel
+    _: u4,
+}
+
+pub packed struct Refs : u32
+{
+    clip: u12,      // index into the frame's clip rectangles (0: the whole target)
+    texture: u20,   // bindless texture index (the white texture for plain shapes)
+}
+
+pub struct Shape
+{
+    rect: f32x4,   // x0, y0, x1, y1 in pixels (a line: its two end points)
+    uv: f32x4,     // texture coordinates at (x0, y0) and (x1, y1)
+    color: u32,    // RGBA8, sRGB, straight alpha
+    color2: u32,   // rect: the bottom color of a vertical gradient
+    style: Style,
+    refs: Refs,
+}
+
+// The frame's shapes and clip rectangles: the memory the GPU reads this frame.
+pub struct Batch
+{
+    shapes: []Shape,
+    clips: []f32x4,
+    count: u32,
+    clip_count: u32,
+    clip: u32,      // the clip rectangle new shapes get
+    clip_stack: [32]u32,
+    clip_depth: u32,
+    width: f32,
+    height: f32,
+    white: u32,     // the 1x1 white texture: plain shapes sample it
+    dropped: u32,   // shapes that did not fit this frame
+}
+
+pub fn rgba(r: u32, g: u32, b: u32, a: u32) -> u32
+{
+    return (r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16) | ((a & 0xFF) << 24);
+}
+
+pub fn rgb(r: u32, g: u32, b: u32) -> u32 { return rgba(r, g, b, 255); }
+
+// `color` with its alpha scaled by a (0..1).
+pub fn fade(color: u32, a: f32) -> u32
+{
+    let alpha = u32(clamp(f32(color >> 24) * a, 0.0, 255.0));
+    return (color & 0x00FFFFFF) | (alpha << 24);
+}
+
+fn eighths(px: f32) -> u12 { return sat(u12, u32(max(px, 0.0) * 8.0 + 0.5)); }
+
+fn style(kind: Kind, radius: f32, width: f32) -> Style
+{
+    return Style{
+        kind = kind,
+        nearest = 0,
+        radius = eighths(radius),
+        width = eighths(width),
+        _ = 0,
+    };
+}
+
+fn refs(b: *Batch, texture: u32) -> Refs
+{
+    return Refs{ clip = trunc(u12, b.clip), texture = trunc(u20, texture) };
+}
+
+// One shape, as is. False when the frame's shapes are full.
+pub fn shape(b: *Batch, s: Shape) -> bool
+{
+    if (u64(b.count) >= len(b.shapes))
+    {
+        b.dropped += 1;
+        return false;
+    }
+    b.shapes[b.count] = s;
+    b.count += 1;
+    return true;
+}
+
+// The next n shapes, for code that writes many at once (a kernel through
+// cpu.dispatch, say). Fewer when the frame is nearly full. Use b.clip and
+// b.white for their refs.
+pub fn reserve(b: *Batch, n: u32) -> []Shape
+{
+    let room = trunc(u32, len(b.shapes)) - b.count;
+    let got = min(n, room);
+    b.dropped += n - got;
+    let at = b.count;
+    b.count += got;
+    return b.shapes[at..at + got];
+}
+
+pub fn plain_refs(b: *const Batch) -> Refs
+{
+    return Refs{ clip = trunc(u12, b.clip), texture = trunc(u20, b.white) };
+}
+
+// ---------------------------------------------------------------------------
+// Shapes
+
+pub fn fill_rect(b: *Batch, x: f32, y: f32, w: f32, h: f32, color: u32)
+{
+    shape(
+        b,
+        Shape{
+            rect = f32x4(x, y, x + w, y + h),
+            uv = f32x4(0.0, 0.0, 1.0, 1.0),
+            color = color,
+            color2 = color,
+            style = style(Kind.rect, 0.0, 0.0),
+            refs = refs(b, b.white),
+        },
+    );
+}
+
+pub fn fill_round_rect(b: *Batch, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32)
+{
+    shape(
+        b,
+        Shape{
+            rect = f32x4(x, y, x + w, y + h),
+            uv = f32x4(0.0, 0.0, 1.0, 1.0),
+            color = color,
+            color2 = color,
+            style = style(Kind.rect, min(radius, min(w, h) * 0.5), 0.0),
+            refs = refs(b, b.white),
+        },
+    );
+}
+
+// A vertical gradient, top to bottom.
+pub fn gradient_rect(b: *Batch, x: f32, y: f32, w: f32, h: f32, radius: f32, top: u32, bottom: u32)
+{
+    shape(
+        b,
+        Shape{
+            rect = f32x4(x, y, x + w, y + h),
+            uv = f32x4(0.0, 0.0, 1.0, 1.0),
+            color = top,
+            color2 = bottom,
+            style = style(Kind.rect, min(radius, min(w, h) * 0.5), 0.0),
+            refs = refs(b, b.white),
+        },
+    );
+}
+
+// An outline `width` thick, inside the rectangle.
+pub fn stroke_rect(b: *Batch, x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32, color: u32)
+{
+    shape(
+        b,
+        Shape{
+            rect = f32x4(x, y, x + w, y + h),
+            uv = f32x4(0.0, 0.0, 1.0, 1.0),
+            color = color,
+            color2 = color,
+            style = style(Kind.ring, min(radius, min(w, h) * 0.5), width),
+            refs = refs(b, b.white),
+        },
+    );
+}
+
+pub fn fill_circle(b: *Batch, cx: f32, cy: f32, r: f32, color: u32)
+{
+    fill_round_rect(b, cx - r, cy - r, r * 2.0, r * 2.0, r, color);
+}
+
+pub fn stroke_circle(b: *Batch, cx: f32, cy: f32, r: f32, width: f32, color: u32)
+{
+    stroke_rect(b, cx - r, cy - r, r * 2.0, r * 2.0, r, width, color);
+}
+
+pub fn line(b: *Batch, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: u32)
+{
+    shape(
+        b,
+        Shape{
+            rect = f32x4(x0, y0, x1, y1),
+            uv = f32x4(0.0, 0.0, 1.0, 1.0),
+            color = color,
+            color2 = color,
+            style = style(Kind.line, 0.0, width),
+            refs = refs(b, b.white),
+        },
+    );
+}
+
+// A texture (gpu.texture(image)) over the rectangle, uv from (u0, v0) to
+// (u1, v1), times `tint`. `nearest` samples without filtering (pixel art).
+pub fn image(
+    b: *Batch,
+    texture: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    uv: f32x4,
+    tint: u32,
+    nearest: bool,
+)
+{
+    var st = style(Kind.image, 0.0, 0.0);
+    st.nearest = u1(nearest);
+    shape(
+        b,
+        Shape{
+            rect = f32x4(x, y, x + w, y + h),
+            uv = uv,
+            color = tint,
+            color2 = tint,
+            style = st,
+            refs = refs(b, texture),
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Clipping: shapes after push_clip are cut to the rectangle (and to every
+// rectangle pushed before it), until the matching pop_clip.
+
+pub fn push_clip(b: *Batch, x: f32, y: f32, w: f32, h: f32)
+{
+    let outer = b.clips[b.clip];
+    var r = f32x4(max(x, outer.x), max(y, outer.y), min(x + w, outer.z), min(y + h, outer.w));
+    r = f32x4(r.x, r.y, max(r.z, r.x), max(r.w, r.y));
+    if (b.clip_depth < 32)
+    {
+        b.clip_stack[b.clip_depth] = b.clip;
+        b.clip_depth += 1;
+    }
+    if (b.clip_count < MAX_CLIPS)
+    {
+        b.clips[b.clip_count] = r;
+        b.clip = b.clip_count;
+        b.clip_count += 1;
+    }
+}
+
+pub fn pop_clip(b: *Batch)
+{
+    if (b.clip_depth == 0) { return; }
+    b.clip_depth -= 1;
+    b.clip = b.clip_stack[b.clip_depth];
+}

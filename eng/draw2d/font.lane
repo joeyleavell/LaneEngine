@@ -1,0 +1,625 @@
+// TrueType fonts, rasterized once into a glyph atlas.
+//
+// A .ttf file's outlines (glyf: quadratic curves) are flattened to line
+// segments and rasterized with exact area coverage: each segment adds the
+// area it covers to an accumulation buffer, and a running sum along each row
+// turns that into coverage (the method of font-rs and stb_truetype's v2
+// rasterizer). The printable ASCII glyphs at one pixel size go into an r8
+// atlas; text() lays them out on the CPU and draws each as a glyph shape.
+//
+// No hinting and no kerning yet; composite glyphs are placed by their offsets.
+
+import std.gpu;
+import std.mem;
+import std.fs;
+
+pub const FIRST_CHAR: u32 = 32;
+pub const LAST_CHAR: u32 = 126;
+const GLYPHS: u32 = LAST_CHAR - FIRST_CHAR + 1;
+const ATLAS: u32 = 1024;
+
+pub struct Glyph
+{
+    uv: f32x4,       // in the atlas: x0, y0, x1, y1
+    offset: f32x2,   // the bitmap's top-left, from the pen on the baseline, in pixels
+    size: f32x2,     // the bitmap, in pixels
+    advance: f32,
+}
+
+pub struct Font
+{
+    glyphs: [95]Glyph,
+    size: f32,      // pixels per em
+    ascent: f32,    // pixels above the baseline
+    descent: f32,   // pixels below it (positive)
+    line_height: f32,
+    texture: u32,   // the atlas's bindless index
+    atlas: gpu.Image,
+}
+
+// ---------------------------------------------------------------------------
+// Reading the file
+
+struct Ttf
+{
+    data: []const u8,
+    glyf: u64,
+    loca: u64,
+    hmtx: u64,
+    cmap: u64,   // the chosen subtable
+    cmap_format: u32,
+    long_loca: bool,
+    hmetrics: u32,
+    units_per_em: f32,
+    ascent: f32,
+    descent: f32,
+    line_gap: f32,
+}
+
+fn u8_at(d: []const u8, at: u64) -> u32 { return u32(d[at]); }
+fn u16_at(d: []const u8, at: u64) -> u32 { return (u32(d[at]) << 8) | u32(d[at + 1]); }
+fn i16_at(d: []const u8, at: u64) -> i32 { return i32(bitcast(i16, trunc(u16, u16_at(d, at)))); }
+fn u32_at(d: []const u8, at: u64) -> u32 { return (u16_at(d, at) << 16) | u16_at(d, at + 2); }
+
+fn tag(s: []const u8) -> u32
+{
+    return (u32(s[0]) << 24) | (u32(s[1]) << 16) | (u32(s[2]) << 8) | u32(s[3]);
+}
+
+fn table(d: []const u8, name: []const u8) -> (u64, bool)
+{
+    if (len(d) < 12) { return (0, false); }
+    let count = u16_at(d, 4);
+    for (i in 0..count)
+    {
+        let rec = 12 + u64(i) * 16;
+        if (rec + 16 > len(d)) { return (0, false); }
+        if (u32_at(d, rec) == tag(name)) { return (u64(u32_at(d, rec + 8)), true); }
+    }
+    return (0, false);
+}
+
+fn open_ttf(d: []const u8) -> (Ttf, bool)
+{
+    var t = Ttf{ data = d, .. };
+    let (head, h1) = table(d, "head");
+    let (hhea, h2) = table(d, "hhea");
+    let (cmap, h3) = table(d, "cmap");
+    let (loca, h4) = table(d, "loca");
+    let (glyf, h5) = table(d, "glyf");
+    let (hmtx, h6) = table(d, "hmtx");
+    // no glyf: CFF outlines (.otf) are not read
+    if (!h1 || !h2 || !h3 || !h4 || !h5 || !h6) { return (t, false); }
+    t.units_per_em = f32(u16_at(d, head + 18));
+    t.long_loca = i16_at(d, head + 50) != 0;
+    t.ascent = f32(i16_at(d, hhea + 4));
+    t.descent = f32(-i16_at(d, hhea + 6));
+    t.line_gap = f32(i16_at(d, hhea + 8));
+    t.hmetrics = u16_at(d, hhea + 34);
+    t.loca = loca;
+    t.glyf = glyf;
+    t.hmtx = hmtx;
+    // A Unicode subtable: format 12 (any code point) or 4 (the basic plane).
+    let n = u16_at(d, cmap + 2);
+    var found = false;
+    for (i in 0..n)
+    {
+        let rec = cmap + 4 + u64(i) * 8;
+        let platform = u16_at(d, rec);
+        let encoding = u16_at(d, rec + 2);
+        let sub = cmap + u64(u32_at(d, rec + 4));
+        let format = u16_at(d, sub);
+        let unicode = platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10));
+        if (unicode && (format == 4 || format == 12) && (!found || format == 12))
+        {
+            t.cmap = sub;
+            t.cmap_format = format;
+            found = true;
+        }
+    }
+    return (t, found);
+}
+
+fn glyph_index(t: *const Ttf, c: u32) -> u32
+{
+    let d = t.data;
+    let sub = t.cmap;
+    if (t.cmap_format == 12)
+    {
+        let groups = u32_at(d, sub + 12);
+        for (i in 0..groups)
+        {
+            let g = sub + 16 + u64(i) * 12;
+            let start = u32_at(d, g);
+            let end = u32_at(d, g + 4);
+            if (c >= start && c <= end) { return u32_at(d, g + 8) + (c - start); }
+        }
+        return 0;
+    }
+    let segs = u16_at(d, sub + 6) / 2;
+    let ends = sub + 14;
+    let starts = ends + u64(segs) * 2 + 2;
+    let deltas = starts + u64(segs) * 2;
+    let ranges = deltas + u64(segs) * 2;
+    for (i in 0..segs)
+    {
+        let end = u16_at(d, ends + u64(i) * 2);
+        if (c > end) { continue; }
+        let start = u16_at(d, starts + u64(i) * 2);
+        if (c < start) { return 0; }
+        let delta = u16_at(d, deltas + u64(i) * 2);
+        let ro_at = ranges + u64(i) * 2;
+        let ro = u16_at(d, ro_at);
+        if (ro == 0) { return (c + delta) & 0xFFFF; }
+        let g = u16_at(d, ro_at + u64(ro) + u64(c - start) * 2);
+        if (g == 0) { return 0; }
+        return (g + delta) & 0xFFFF;
+    }
+    return 0;
+}
+
+fn glyph_offset(t: *const Ttf, g: u32) -> (u64, u64)
+{
+    let d = t.data;
+    if (t.long_loca)
+    {
+        return (
+            t.glyf + u64(u32_at(d, t.loca + u64(g) * 4)),
+            t.glyf + u64(u32_at(d, t.loca + u64(g) * 4 + 4)),
+        );
+    }
+    return (
+        t.glyf + u64(u16_at(d, t.loca + u64(g) * 2)) * 2,
+        t.glyf + u64(u16_at(d, t.loca + u64(g) * 2 + 2)) * 2,
+    );
+}
+
+fn advance_of(t: *const Ttf, g: u32) -> f32
+{
+    let i = min(g, t.hmetrics - 1);
+    return f32(u16_at(t.data, t.hmtx + u64(i) * 4));
+}
+
+// ---------------------------------------------------------------------------
+// Outlines to line segments, in pixels (y down), into `lines`.
+
+struct Lines
+{
+    items: []f32x4,
+    count: u32,
+}
+
+fn add_line(l: *Lines, a: f32x2, b: f32x2)
+{
+    if (u64(l.count) < len(l.items))
+    {
+        l.items[l.count] = f32x4(a, b);
+        l.count += 1;
+    }
+}
+
+fn add_quad(l: *Lines, a: f32x2, c: f32x2, b: f32x2)
+{
+    let dev = a - c * 2.0 + b;
+    let n = 1 + u32(floor(sqrt(sqrt(dot(dev, dev)) * 3.0)));
+    var prev = a;
+    for (i in 1..n + 1)
+    {
+        let t = f32(i) / f32(n);
+        let p = a * ((1.0 - t) * (1.0 - t)) + c * (2.0 * (1.0 - t) * t) + b * (t * t);
+        add_line(l, prev, p);
+        prev = p;
+    }
+}
+
+struct Point
+{
+    p: f32x2,
+    on: bool,
+}
+
+// The glyph's contours, scaled and moved by `at` (pixels), appended to `l`.
+fn outline(arena: *mem.Arena, t: *const Ttf, g: u32, scale: f32, at: f32x2, l: *Lines, depth: u32)
+{
+    let d = t.data;
+    let (start, end) = glyph_offset(t, g);
+    if (end <= start || depth > 4) { return; }
+    let contours = i16_at(d, start);
+    if (contours < 0)
+    {
+        // Composite: components placed by offsets (scales are not applied yet).
+        var p = start + 10;
+        var more = true;
+        while (more)
+        {
+            let flags = u16_at(d, p);
+            let part = u16_at(d, p + 2);
+            p += 4;
+            var dx: i32 = 0;
+            var dy: i32 = 0;
+            if ((flags & 1) != 0)
+            {
+                dx = i16_at(d, p);
+                dy = i16_at(d, p + 2);
+                p += 4;
+            }
+            else
+            {
+                dx = i32(bitcast(i8, trunc(u8, u8_at(d, p))));
+                dy = i32(bitcast(i8, trunc(u8, u8_at(d, p + 1))));
+                p += 2;
+            }
+            if ((flags & 0x8) != 0)
+            {
+                p += 2;
+            }
+            else if ((flags & 0x40) != 0)
+            {
+                p += 4;
+            }
+            else if ((flags & 0x80) != 0)
+            {
+                p += 8;
+            }
+            if ((flags & 2) != 0)
+            {
+                outline(
+                    arena,
+                    t,
+                    part,
+                    scale,
+                    at + f32x2(f32(dx) * scale, -f32(dy) * scale),
+                    l,
+                    depth + 1,
+                );
+            }
+            more = (flags & 0x20) != 0;
+        }
+        return;
+    }
+    let nc = bitcast(u32, contours);
+    if (nc == 0) { return; }
+    let ends_at = start + 10;
+    let count = u16_at(d, ends_at + u64(nc - 1) * 2) + 1;
+    let instructions = u16_at(d, ends_at + u64(nc) * 2);
+    var p = ends_at + u64(nc) * 2 + 2 + u64(instructions);
+    let pts = mem.alloc(arena, Point, u64(count));
+    let flags = mem.alloc(arena, u8, u64(count));
+    var i: u32 = 0;
+    while (i < count)
+    {
+        let f = trunc(u8, u8_at(d, p));
+        p += 1;
+        flags[i] = f;
+        i += 1;
+        if ((f & 8) != 0)
+        {
+            var repeat = u8_at(d, p);
+            p += 1;
+            while (repeat > 0 && i < count)
+            {
+                flags[i] = f;
+                i += 1;
+                repeat -= 1;
+            }
+        }
+    }
+    var x: i32 = 0;
+    for (k in 0..count)
+    {
+        let f = u32(flags[k]);
+        if ((f & 2) != 0)
+        {
+            let v = bitcast(i32, u8_at(d, p));
+            p += 1;
+            x += select((f & 16) != 0, v, -v);
+        }
+        else if ((f & 16) == 0)
+        {
+            x += i16_at(d, p);
+            p += 2;
+        }
+        pts[k].p.x = f32(x) * scale + at.x;
+        pts[k].on = (f & 1) != 0;
+    }
+    var y: i32 = 0;
+    for (k in 0..count)
+    {
+        let f = u32(flags[k]);
+        if ((f & 4) != 0)
+        {
+            let v = bitcast(i32, u8_at(d, p));
+            p += 1;
+            y += select((f & 32) != 0, v, -v);
+        }
+        else if ((f & 32) == 0)
+        {
+            y += i16_at(d, p);
+            p += 2;
+        }
+        pts[k].p.y = -f32(y) * scale + at.y;
+    }
+    // Each contour: on-curve points, with an implied on-curve point between
+    // two off-curve ones.
+    var first: u32 = 0;
+    for (ci in 0..nc)
+    {
+        let last = u16_at(d, ends_at + u64(ci) * 2);
+        let n = last - first + 1;
+        if (n >= 2)
+        {
+            // Start on a point on the curve.
+            var s = pts[first].p;
+            var skip: u32 = 1;
+            if (!pts[first].on)
+            {
+                if (pts[last].on)
+                {
+                    s = pts[last].p;
+                    skip = 0;
+                }
+                else
+                {
+                    s = (pts[first].p + pts[last].p) * 0.5;
+                    skip = 0;
+                }
+            }
+            var prev = s;
+            var ctrl = f32x2(0.0, 0.0);
+            var has_ctrl = false;
+            for (k in skip..n)
+            {
+                let pt = pts[first + k];
+                if (k == 0 && !pts[first].on && pts[last].on)
+                {
+                    ctrl = pt.p;
+                    has_ctrl = true;
+                    continue;
+                }
+                if (pt.on)
+                {
+                    if (has_ctrl)
+                    {
+                        add_quad(l, prev, ctrl, pt.p);
+                    }
+                    else
+                    {
+                        add_line(l, prev, pt.p);
+                    }
+                    prev = pt.p;
+                    has_ctrl = false;
+                }
+                else
+                {
+                    if (has_ctrl)
+                    {
+                        let mid = (ctrl + pt.p) * 0.5;
+                        add_quad(l, prev, ctrl, mid);
+                        prev = mid;
+                    }
+                    ctrl = pt.p;
+                    has_ctrl = true;
+                }
+            }
+            if (has_ctrl)
+            {
+                add_quad(l, prev, ctrl, s);
+            }
+            else
+            {
+                add_line(l, prev, s);
+            }
+        }
+        first = last + 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rasterizing: signed area accumulation.
+
+fn accumulate(acc: []f32, w: u32, h: u32, p0: f32x2, p1: f32x2)
+{
+    if (abs(p0.y - p1.y) < 0.00001) { return; }
+    var a = p0;
+    var b = p1;
+    var dir: f32 = 1.0;
+    if (a.y > b.y)
+    {
+        a = p1;
+        b = p0;
+        dir = -1.0;
+    }
+    let dxdy = (b.x - a.x) / (b.y - a.y);
+    var x = a.x;
+    if (a.y < 0.0) { x -= a.y * dxdy; }
+    let y_first = u32(max(a.y, 0.0));
+    let y_last = min(u32(max(ceil(b.y), 0.0)), h);
+    for (y in y_first..y_last)
+    {
+        let row = u64(y) * u64(w);
+        let dy = min(f32(y + 1), b.y) - max(f32(y), a.y);
+        let xnext = x + dxdy * dy;
+        let d = dy * dir;
+        let x0 = max(min(x, xnext), 0.0);
+        let x1 = max(max(x, xnext), 0.0);
+        let x0f = floor(x0);
+        let x0i = u64(x0f);
+        let x1c = ceil(x1);
+        let x1i = u64(x1c);
+        if (x1i <= x0i + 1)
+        {
+            let xm = 0.5 * (x + xnext) - x0f;
+            acc[row + x0i] += d - d * xm;
+            acc[row + x0i + 1] += d * xm;
+        }
+        else
+        {
+            let s = 1.0 / (x1 - x0);
+            let fx0 = x0 - x0f;
+            let a0 = 0.5 * s * (1.0 - fx0) * (1.0 - fx0);
+            let fx1 = x1 - x1c + 1.0;
+            let am = 0.5 * s * fx1 * fx1;
+            acc[row + x0i] += d * a0;
+            if (x1i == x0i + 2)
+            {
+                acc[row + x0i + 1] += d * (1.0 - a0 - am);
+            }
+            else
+            {
+                let a1 = s * (1.5 - fx0);
+                acc[row + x0i + 1] += d * (a1 - a0);
+                for (xi in x0i + 2..x1i - 1) { acc[row + xi] += d * s; }
+                let a2 = a1 + f32(x1i - x0i - 3) * s;
+                acc[row + x1i - 1] += d * (1.0 - a2 - am);
+            }
+            acc[row + x1i] += d * am;
+        }
+        x = xnext;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loading
+
+// The font at `path` (a TrueType .ttf), rasterized at `size` pixels per em
+// into an atlas on the GPU. Its glyph table lives in the returned Font.
+pub fn load_font(c: *Canvas, arena: *mem.Arena, path: []const u8, size: f32) -> (Font, bool)
+{
+    let (rasterized, atlas, ok) = rasterize_font(arena, path, size);
+    var font = rasterized;
+    if (!ok) { return (font, false); }
+    let (image, uploaded) = create_texture(c, ATLAS, ATLAS, gpu.Format.r8_unorm, atlas);
+    font.atlas = image;
+    font.texture = gpu.texture(image);
+    return (font, uploaded);
+}
+
+pub const ATLAS_SIZE: u32 = ATLAS;
+
+// The CPU half of load_font: the glyph table and the ATLAS_SIZE x ATLAS_SIZE
+// coverage bytes.
+pub fn rasterize_font(arena: *mem.Arena, path: []const u8, size: f32) -> (Font, []u8, bool)
+{
+    var font = Font{ size = size, .. };
+    let none = mem.alloc(arena, u8, 0);
+    let (data, err) = fs.read_file(arena, path);
+    if (err != fs.Error.ok) { return (font, none, false); }
+    let (t, opened) = open_ttf(data);
+    if (!opened) { return (font, none, false); }
+    let scale = size / t.units_per_em;
+    font.ascent = t.ascent * scale;
+    font.descent = t.descent * scale;
+    font.line_height = (t.ascent + t.descent + t.line_gap) * scale;
+
+    let atlas = mem.alloc(arena, u8, u64(ATLAS) * u64(ATLAS));
+    var lines = Lines{ items = mem.alloc(arena, f32x4, 16384), count = 0 };
+    var pen = u32x2(1, 1);   // where the next glyph goes in the atlas
+    var row_height: u32 = 0;
+    for (ci in FIRST_CHAR..LAST_CHAR + 1)
+    {
+        let g = glyph_index(&t, ci);
+        var glyph = Glyph{ advance = advance_of(&t, g) * scale, .. };
+        lines.count = 0;
+        outline(arena, &t, g, scale, f32x2(0.0, 0.0), &lines, 0);
+        if (lines.count > 0)
+        {
+            // The bitmap: the outline's box, a pixel of margin around it.
+            var lo = f32x2(1.0e9, 1.0e9);
+            var hi = f32x2(-1.0e9, -1.0e9);
+            for (i in 0..lines.count)
+            {
+                let s = lines.items[i];
+                lo = min(lo, min(s.xy, s.zw));
+                hi = max(hi, max(s.xy, s.zw));
+            }
+            let origin = floor(lo) - 1.0;
+            let w = u32(ceil(hi.x) - origin.x) + 2;
+            let h = u32(ceil(hi.y) - origin.y) + 2;
+            if (pen.x + w + 1 > ATLAS)
+            {
+                pen = u32x2(1, pen.y + row_height + 1);
+                row_height = 0;
+            }
+            // the size is too large for the atlas
+            if (pen.y + h + 1 > ATLAS) { return (font, atlas, false); }
+            let acc = mem.alloc(arena, f32, u64(w) * u64(h) + 4);
+            for (i in 0..lines.count)
+            {
+                let s = lines.items[i];
+                accumulate(acc, w, h, s.xy - origin, s.zw - origin);
+            }
+            var sum: f32 = 0.0;
+            for (y in 0..h)
+            {
+                for (x in 0..w)
+                {
+                    sum += acc[u64(y) * u64(w) + u64(x)];
+                    let coverage = min(abs(sum), 1.0);
+                    atlas[u64(pen.y + y) * u64(ATLAS) + u64(pen.x + x)] = trunc(
+                        u8,
+                        u32(coverage * 255.0 + 0.5),
+                    );
+                }
+            }
+            let a = f32(ATLAS);
+            glyph.uv = f32x4(
+                f32(pen.x) / a,
+                f32(pen.y) / a,
+                f32(pen.x + w) / a,
+                f32(pen.y + h) / a,
+            );
+            glyph.offset = origin;
+            glyph.size = f32x2(f32(w), f32(h));
+            pen.x += w + 1;
+            row_height = max(row_height, h);
+        }
+        font.glyphs[ci - FIRST_CHAR] = glyph;
+    }
+    return (font, atlas, true);
+}
+
+// ---------------------------------------------------------------------------
+// Text
+
+// Draws `text` with its top-left at (x, y); returns where the next character
+// would go. Characters outside the atlas draw as nothing.
+pub fn text(b: *Batch, f: *const Font, x: f32, y: f32, text: []const u8, color: u32) -> f32
+{
+    var pen = x;
+    let baseline = floor(y + f.ascent + 0.5);
+    for (i in 0..len(text))
+    {
+        let ch = u32(text[i]);
+        if (ch < FIRST_CHAR || ch > LAST_CHAR) { continue; }
+        let g = f.glyphs[ch - FIRST_CHAR];
+        if (g.size.x > 0.0)
+        {
+            let at = f32x2(floor(pen + 0.5), baseline) + g.offset;
+            shape(
+                b,
+                Shape{
+                    rect = f32x4(at, at + g.size),
+                    uv = g.uv,
+                    color = color,
+                    color2 = color,
+                    style = Style{ kind = Kind.glyph, nearest = 0, radius = 0, width = 0, _ = 0 },
+                    refs = Refs{ clip = trunc(u12, b.clip), texture = trunc(u20, f.texture) },
+                },
+            );
+        }
+        pen += g.advance;
+    }
+    return pen;
+}
+
+// How wide `text` is, in pixels.
+pub fn text_width(f: *const Font, text: []const u8) -> f32
+{
+    var w: f32 = 0.0;
+    for (i in 0..len(text))
+    {
+        let ch = u32(text[i]);
+        if (ch >= FIRST_CHAR && ch <= LAST_CHAR) { w += f.glyphs[ch - FIRST_CHAR].advance; }
+    }
+    return w;
+}

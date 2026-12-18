@@ -1,0 +1,289 @@
+// The canvas: what draws a Batch on the GPU.
+//
+// Each frame slot owns a region of one upload buffer: the header (the
+// indirect draw's arguments and the target size), the clip rectangles and the
+// shapes. begin() hands out the slot's Batch, finish() writes the header, and
+// record() -- called once per slot when command buffers are recorded -- draws
+// whatever the slot holds with one draw_indirect. Nothing in a recorded command
+// buffer depends on how many shapes a frame has.
+
+import std.gpu;
+import std.mem;
+import std.io;
+
+pub struct CanvasDesc
+{
+    format: gpu.Format,         // the target's color format
+    frames: u32 = 2,            // frame slots (frames in flight)
+    max_shapes: u32 = 131072,   // per frame
+}
+
+pub struct Canvas
+{
+    dev: *gpu.Device,
+    frames: u32,
+    max_shapes: u32,
+    slot_size: u64,
+    upload: gpu.Buffer,
+    pipeline: gpu.Pipeline,
+    white: gpu.Image,
+    linear: gpu.Sampler,
+    nearest: gpu.Sampler,
+    load_cmd: gpu.CommandBuffer,
+    load_timeline: gpu.Semaphore,
+    loads: u64,
+    slot: u32,
+    batch: Batch,
+}
+
+const CLIPS_AT: u64 = 256;
+const SHAPES_AT: u64 = CLIPS_AT + u64(MAX_CLIPS) * 16;
+
+fn align_up(v: u64, a: u64) -> u64 { return (v + a - 1) / a * a; }
+
+fn ok(dev: *gpu.Device, e: gpu.Error, what: []const u8) -> bool
+{
+    if (e == gpu.Error.ok) { return true; }
+    io.print("draw2d: ");
+    io.print(what);
+    io.print(": ");
+    io.print(gpu.describe(e));
+    io.print(" (");
+    io.print(gpu.message(dev));
+    io.print(")\n");
+    return false;
+}
+
+fn slot_range(c: *Canvas, slot: u32) -> gpu.Buffer
+{
+    return gpu.range(c.upload, u64(slot) * c.slot_size, c.slot_size);
+}
+
+pub fn create(dev: *gpu.Device, desc: CanvasDesc) -> (Canvas, bool)
+{
+    var c = Canvas{ dev = dev, frames = desc.frames, max_shapes = desc.max_shapes, .. };
+    c.slot_size = align_up(SHAPES_AT + u64(desc.max_shapes) * size_of(Shape), 256);
+    let (upload, e1) = gpu.create_buffer(
+        dev,
+        gpu.BufferDesc{
+            size = c.slot_size * u64(desc.frames),
+            usage = gpu.BufferUsage{ storage = 1, indirect = 1, .. },
+            memory = gpu.Memory.upload,
+            name = "draw2d shapes",
+            ..
+        },
+    );
+    let (linear, e2) = gpu.create_sampler(
+        dev,
+        gpu.SamplerDesc{ wrap_u = gpu.Wrap.clamp, wrap_v = gpu.Wrap.clamp, .. },
+    );
+    let (nearest, e3) = gpu.create_sampler(
+        dev,
+        gpu.SamplerDesc{
+            mag = gpu.Filter.nearest,
+            min = gpu.Filter.nearest,
+            mip = gpu.Filter.nearest,
+            wrap_u = gpu.Wrap.clamp,
+            wrap_v = gpu.Wrap.clamp,
+            ..
+        },
+    );
+    let (load_cmd, e4) = gpu.create_command_buffer(dev);
+    let (timeline, e5) = gpu.create_timeline(dev, 0);
+    if (!ok(dev, e1, "upload buffer")
+        || !ok(dev, e2, "sampler")
+        || !ok(dev, e3, "sampler")
+        || !ok(dev, e4, "command buffer")
+        || !ok(dev, e5, "timeline"))
+    {
+        return (c, false);
+    }
+    c.upload = upload;
+    c.linear = linear;
+    c.nearest = nearest;
+    c.load_cmd = load_cmd;
+    c.load_timeline = timeline;
+
+    // Premultiplied alpha: the fragment stage multiplies, the blend adds what shows through.
+    gpu.check_pipeline(canvas_vs, canvas_fs);
+    let targets: [1]gpu.ColorTarget = [
+        gpu.ColorTarget{
+            format = desc.format,
+            blend = true,
+            src_color = gpu.BlendFactor.one,
+            dst_color = gpu.BlendFactor.one_minus_src_alpha,
+            src_alpha = gpu.BlendFactor.one,
+            dst_alpha = gpu.BlendFactor.one_minus_src_alpha,
+            ..
+        },
+    ];
+    let (pipeline, e6) = gpu.create_graphics_pipeline(
+        dev,
+        gpu.GraphicsDesc{
+            vs = gpu.StageCode{
+                code = gpu.spirv(canvas_vs),
+                entry = gpu.stage_info(canvas_vs).name,
+            },
+            fs = gpu.StageCode{
+                code = gpu.spirv(canvas_fs),
+                entry = gpu.stage_info(canvas_fs).name,
+            },
+            colors = targets[..],
+            cull = gpu.Cull.none,
+            name = "draw2d",
+            ..
+        },
+    );
+    if (!ok(dev, e6, "pipeline")) { return (c, false); }
+    c.pipeline = pipeline;
+
+    let white_pixel: [1]u32 = [0xFFFFFFFF];
+    let (white, made) = create_texture(
+        &c,
+        1,
+        1,
+        gpu.Format.rgba8_unorm,
+        slice(ptr_cast(u8, &white_pixel[0]), 4),
+    );
+    c.white = white;
+    return (c, made);
+}
+
+// A sampled texture of width x height texels from `texels` (tightly packed,
+// in `format`), uploaded now; draw it with image(b, gpu.texture(img), ...).
+// Waits for the upload. Load time only.
+pub fn create_texture(
+    c: *Canvas,
+    width: u32,
+    height: u32,
+    format: gpu.Format,
+    texels: []const u8,
+) -> (gpu.Image, bool)
+{
+    let dev = c.dev;
+    let (img, e1) = gpu.create_image(
+        dev,
+        gpu.ImageDesc{
+            format = format,
+            usage = gpu.ImageUsage{ sampled = 1, copy_dst = 1, .. },
+            width = width,
+            height = height,
+            ..
+        },
+    );
+    let (staging, e2) = gpu.create_buffer(
+        dev,
+        gpu.BufferDesc{
+            size = max(len(texels), u64(4)),
+            usage = gpu.BufferUsage{ copy_src = 1, .. },
+            memory = gpu.Memory.upload,
+            ..
+        },
+    );
+    if (!ok(dev, e1, "texture") || !ok(dev, e2, "staging")) { return (img, false); }
+    defer gpu.destroy_buffer(dev, staging);
+    let bytes = gpu.bytes(dev, staging);
+    for (i in 0..len(texels)) { bytes[i] = texels[i]; }
+
+    let copy = gpu.Stages{ copy = 1, .. };
+    let cmd = c.load_cmd;
+    gpu.begin(dev, cmd, gpu.Record.once);
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            gpu.ImageBarrier{
+                image = img,
+                dst_stages = copy,
+                dst_access = gpu.Access{ copy_write = 1, .. },
+                old_layout = gpu.Layout.discard,
+                new_layout = gpu.Layout.copy_dst,
+                ..
+            },
+        ],
+    );
+    gpu.copy_buffer_to_image(
+        dev,
+        cmd,
+        gpu.range(staging, 0, len(texels)),
+        img,
+        gpu.ImageRegion{ .. },
+    );
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            gpu.ImageBarrier{
+                image = img,
+                src_stages = copy,
+                src_access = gpu.Access{ copy_write = 1, .. },
+                dst_stages = gpu.Stages{ fragment_shader = 1, .. },
+                dst_access = gpu.Access{ sampled_read = 1, .. },
+                old_layout = gpu.Layout.copy_dst,
+                new_layout = gpu.Layout.read,
+                ..
+            },
+        ],
+    );
+    gpu.end(dev, cmd);
+    c.loads += 1;
+    let signal: [1]gpu.Signal = [gpu.Signal{ semaphore = c.load_timeline, value = c.loads }];
+    if (!ok(dev, gpu.submit(dev, cmd, [], signal[..]), "submit")) { return (img, false); }
+    return (img, ok(dev, gpu.wait(dev, c.load_timeline, c.loads, 0xFFFFFFFFFFFFFFFF), "wait"));
+}
+
+// The batch for frame slot `slot` (whose previous frame the GPU has finished),
+// emptied, with the whole target as clip rectangle 0.
+pub fn begin(c: *Canvas, slot: u32, width: u32, height: u32) -> *Batch
+{
+    let r = slot_range(c, slot);
+    c.slot = slot;
+    c.batch = Batch{
+        shapes = gpu.values(
+            c.dev,
+            gpu.range(r, SHAPES_AT, u64(c.max_shapes) * size_of(Shape)),
+            Shape,
+        ),
+        clips = gpu.values(c.dev, gpu.range(r, CLIPS_AT, u64(MAX_CLIPS) * 16), f32x4),
+        count = 0,
+        clip_count = 1,
+        clip = 0,
+        clip_depth = 0,
+        width = f32(width),
+        height = f32(height),
+        white = gpu.texture(c.white),
+        dropped = 0,
+        ..
+    };
+    c.batch.clips[0] = f32x4(0.0, 0.0, f32(width), f32(height));
+    return &c.batch;
+}
+
+// The slot's header: how many shapes to draw, into what size.
+pub fn finish(c: *Canvas)
+{
+    let h = gpu.values(c.dev, gpu.range(slot_range(c, c.slot), 0, size_of(Header)), Header);
+    h[0] = Header{
+        draw = u32x4(6, c.batch.count, 0, 0),
+        screen = f32x2(c.batch.width, c.batch.height),
+        samplers = u32x2(gpu.sampler_index(c.linear), gpu.sampler_index(c.nearest)),
+    };
+}
+
+// Draws slot `slot`'s shapes. Inside begin_rendering, with the viewport set.
+pub fn record(c: *Canvas, cmd: gpu.CommandBuffer, slot: u32)
+{
+    let dev = c.dev;
+    let r = slot_range(c, slot);
+    gpu.bind_pipeline(dev, cmd, c.pipeline);
+    var push = gpu.push_constants(
+        canvas_vs,
+        gpu.range(r, 0, size_of(Header)),
+        gpu.range(r, SHAPES_AT, u64(c.max_shapes) * size_of(Shape)),
+        gpu.range(r, CLIPS_AT, u64(MAX_CLIPS) * 16),
+    );
+    gpu.push(dev, cmd, push[..]);
+    gpu.draw_indirect(dev, cmd, gpu.range(r, 0, 16), 1, 16);
+}
