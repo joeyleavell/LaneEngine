@@ -26,6 +26,7 @@ import eng.render.frame;
 import eng.render.kernels;
 import eng.render.stages;
 import eng.draw2d;
+import eng.asset;
 
 pub const ALBEDO_FORMAT = gpu.Format.rgba8_unorm;
 pub const NORMAL_FORMAT = gpu.Format.rg16_snorm;
@@ -57,11 +58,11 @@ fn scene_layout() -> SceneLayout
     var l = SceneLayout{ .. };
     var at: u64 = 0;
     l.positions = at;
-    at = align_up(at + u64(data.MAX_VERTICES) * size_of(f32x3), 256);
+    at = align_up(at + u64(data.MAX_VERTICES) * size_of(u32x2), 256);
     l.attrs = at;
     at = align_up(at + u64(data.MAX_VERTICES) * size_of(data.VertexAttr), 256);
     l.indices = at;
-    at = align_up(at + u64(data.MAX_INDICES) * size_of(u32), 256);
+    at = align_up(at + u64(data.MAX_INDICES) * size_of(u16), 256);
     l.meshes = at;
     at = align_up(at + u64(data.MAX_MESHES) * size_of(data.Mesh), 256);
     l.objects = at;
@@ -375,11 +376,12 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass)
                 header,
                 t.positions,
                 t.attrs,
+                t.meshes,
                 t.objects,
                 t.materials,
             );
             gpu.push(dev, cmd, push[..]);
-            gpu.bind_index_buffer(dev, cmd, t.indices, gpu.IndexType.uint32);
+            gpu.bind_index_buffer(dev, cmd, t.indices, gpu.IndexType.uint16);
             // The visible rows' draws; build_draws compacted them, and scan wrote the count.
             gpu.draw_indexed_indirect_count(
                 dev,
@@ -571,10 +573,25 @@ fn end_load(r: *Renderer) -> bool
     return wait(r, r.submitted);
 }
 
+// Upload memory is write-combined: written in whole vectors, never read.
+spmd fn copy_words(dst: uniform []u32, src: uniform []const u32)
+{
+    foreach (i in 0..trunc(u32, len(src))) { dst[i] = src[i]; }
+}
+
 fn stage_bytes(r: *Renderer, at: u64, src: []const u8)
 {
     let dst = gpu.bytes(r.dev, r.staging);
-    for (i in 0..len(src)) { dst[at + i] = src[i]; }
+    let words = len(src) / 4;
+    if (at % 4 == 0 && words > 0)
+    {
+        copy_words(
+            slice(ptr_cast(u32, dst[at..].ptr), words),
+            slice(ptr_cast(u32, src.ptr), words),
+        );
+    }
+    let from = select(at % 4 == 0, words * 4, u64(0));
+    for (i in from..len(src)) { dst[at + i] = src[i]; }
 }
 
 // ---------------------------------------------------------------------------
@@ -677,9 +694,9 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     r.readback = readback;
     r.stats_buffer = stats;
     r.tables = Tables{
-        positions = gpu.range(scene, SCENE.positions, u64(data.MAX_VERTICES) * size_of(f32x3)),
+        positions = gpu.range(scene, SCENE.positions, u64(data.MAX_VERTICES) * size_of(u32x2)),
         attrs = gpu.range(scene, SCENE.attrs, u64(data.MAX_VERTICES) * size_of(data.VertexAttr)),
-        indices = gpu.range(scene, SCENE.indices, u64(data.MAX_INDICES) * size_of(u32)),
+        indices = gpu.range(scene, SCENE.indices, u64(data.MAX_INDICES) * size_of(u16)),
         meshes = gpu.range(scene, SCENE.meshes, u64(data.MAX_MESHES) * size_of(data.Mesh)),
         objects = gpu.range(scene, SCENE.objects, u64(data.MAX_OBJECTS) * size_of(data.Object)),
         materials = gpu.range(
@@ -935,7 +952,11 @@ pub fn destroy(r: *Renderer)
 // Loading: geometry and materials go straight to the GPU. The CPU keeps the
 // counts and nothing else.
 
-// A mesh with one LOD (all of `indices`), its bounding sphere computed from the positions.
+// A mesh with one LOD (all of `indices`), its bounding sphere computed from
+// the positions. Plain arrays (procedural shapes, tests) are encoded here into
+// the GPU's formats (positions quantized in the bounds' cube, indices as u16):
+// at most data.MAX_MESH_VERTICES vertices. Assets come in already encoded:
+// add_asset.
 pub fn add_mesh(
     r: *Renderer,
     positions: []const f32x3,
@@ -952,7 +973,8 @@ pub fn add_mesh(
 // A mesh with levels of detail: every LOD is a range of `indices` (counted
 // from its start) over the same vertices, finest first, with its geometric
 // error in object units (0 for LOD 0). `bounds` is the object-space bounding
-// sphere (center, radius) the GPU culls with.
+// sphere (center, radius) the GPU culls with; it must hold every vertex, since
+// positions are quantized in its cube.
 pub fn add_mesh_lods(
     r: *Renderer,
     positions: []const f32x3,
@@ -970,6 +992,11 @@ pub fn add_mesh_lods(
         io.print("render: a mesh needs 1 to 4 LODs\n");
         return (0, false);
     }
+    if (len(positions) > u64(data.MAX_MESH_VERTICES))
+    {
+        io.print("render: a mesh has more than 65536 vertices\n");
+        return (0, false);
+    }
     if (r.mesh_count >= data.MAX_MESHES
         || r.vertex_count + vertices > data.MAX_VERTICES
         || r.index_count + count > data.MAX_INDICES)
@@ -977,7 +1004,7 @@ pub fn add_mesh_lods(
         io.print("render: out of mesh space\n");
         return (0, false);
     }
-    var mesh = data.Mesh{ bounds = bounds, .. };
+    var mesh = data.Mesh{ bounds = f32x4(bounds.xyz, select(bounds.w > 0.0, bounds.w, 1.0)), .. };
     mesh.info.vertex_offset = trunc(u24, r.vertex_count);
     mesh.info.lod_count = trunc(u3, len(lods));
     for (k in 0..len(lods))
@@ -994,16 +1021,20 @@ pub fn add_mesh_lods(
             error = l.error,
         };
     }
-    let pos_bytes = len(positions) * size_of(f32x3);
+    let pos_bytes = len(positions) * size_of(u32x2);
     let attr_bytes = len(attrs) * size_of(data.VertexAttr);
-    let index_bytes = len(indices) * size_of(u32);
-    let mesh_at = pos_bytes + attr_bytes + index_bytes;
+    let index_bytes = len(indices) * size_of(u16);
+    let attr_at = pos_bytes;
+    let index_at = attr_at + attr_bytes;
+    let mesh_at = align_up(index_at + index_bytes, 16);
     expect(mesh_at + size_of(data.Mesh) <= STAGING_SIZE);
 
-    // Staging: positions, attributes, indices, the mesh row.
-    stage_bytes(r, 0, slice(ptr_cast(u8, positions.ptr), pos_bytes));
-    stage_bytes(r, pos_bytes, slice(ptr_cast(u8, attrs.ptr), attr_bytes));
-    stage_bytes(r, pos_bytes + attr_bytes, slice(ptr_cast(u8, indices.ptr), index_bytes));
+    // Staging, written in the GPU's formats: positions, attributes, indices, the mesh row.
+    let quantized = gpu.values(r.dev, gpu.range(r.staging, 0, pos_bytes), u32x2);
+    for (i in 0..len(positions)) { quantized[i] = data.pack_position(positions[i], mesh.bounds); }
+    stage_bytes(r, attr_at, slice(ptr_cast(u8, attrs.ptr), attr_bytes));
+    let narrow = gpu.values(r.dev, gpu.range(r.staging, index_at, index_bytes), u16);
+    for (i in 0..len(indices)) { narrow[i] = trunc(u16, indices[i]); }
     stage_bytes(r, mesh_at, slice(ptr_cast(u8, &mesh), size_of(data.Mesh)));
 
     let t = r.tables;
@@ -1012,19 +1043,19 @@ pub fn add_mesh_lods(
         r.dev,
         r.load_cmd,
         gpu.range(r.staging, 0, pos_bytes),
-        gpu.range(t.positions, u64(r.vertex_count) * size_of(f32x3), pos_bytes),
+        gpu.range(t.positions, u64(r.vertex_count) * size_of(u32x2), pos_bytes),
     );
     gpu.copy_buffer(
         r.dev,
         r.load_cmd,
-        gpu.range(r.staging, pos_bytes, attr_bytes),
+        gpu.range(r.staging, attr_at, attr_bytes),
         gpu.range(t.attrs, u64(r.vertex_count) * size_of(data.VertexAttr), attr_bytes),
     );
     gpu.copy_buffer(
         r.dev,
         r.load_cmd,
-        gpu.range(r.staging, pos_bytes + attr_bytes, index_bytes),
-        gpu.range(t.indices, u64(r.index_count) * size_of(u32), index_bytes),
+        gpu.range(r.staging, index_at, index_bytes),
+        gpu.range(t.indices, u64(r.index_count) * size_of(u16), index_bytes),
     );
     gpu.copy_buffer(
         r.dev,
@@ -1089,6 +1120,164 @@ fn bounding_sphere(positions: []const f32x3) -> f32x4
     var radius: f32 = 0.0;
     for (i in 0..len(positions)) { radius = max(radius, length(positions[i] - center)); }
     return f32x4(center, radius);
+}
+
+// Load-time copies through staging, in as many submits as the data needs.
+struct Loader
+{
+    at: u64,   // staging bytes used by the open submit
+    ok: bool,
+}
+
+fn load_copy(r: *Renderer, l: *Loader, dst: gpu.Buffer, src: []const u8)
+{
+    var done: u64 = 0;
+    while (l.ok && done < len(src))
+    {
+        if (l.at >= STAGING_SIZE)
+        {
+            l.ok = end_load(r) && begin_load(r);
+            l.at = 0;
+            if (!l.ok) { return; }
+        }
+        let n = min(len(src) - done, STAGING_SIZE - l.at);
+        stage_bytes(r, l.at, src[done..done + n]);
+        gpu.copy_buffer(r.dev, r.load_cmd, gpu.range(r.staging, l.at, n), gpu.range(dst, done, n));
+        l.at = align_up(l.at + n, 16);
+        done += n;
+    }
+}
+
+fn bytes_of(p: *const void, n: u64) -> []const u8 { return slice(ptr_cast(u8, p), n); }
+
+// An asset (eng.asset): its streams are the GPU's formats, so each section is
+// one copy. Mesh rows are rebased on the way. Returns the asset's first mesh
+// and first material (add_instances takes them).
+pub fn add_asset(r: *Renderer, a: *const asset.Asset) -> (u32, u32, bool)
+{
+    let h = a.header;
+    if (r.mesh_count + h.mesh_count > data.MAX_MESHES
+        || r.vertex_count + h.vertex_count > data.MAX_VERTICES
+        || r.index_count + h.index_count > data.MAX_INDICES
+        || r.material_count + h.material_count > data.MAX_MATERIALS)
+    {
+        io.print("render: out of space for the asset\n");
+        return (0, 0, false);
+    }
+    let t = r.tables;
+    let nv = u64(h.vertex_count);
+    let ni = u64(h.index_count);
+    let nm = u64(h.mesh_count);
+    let nmat = u64(h.material_count);
+    var l = Loader{ at = 0, ok = begin_load(r) };
+    load_copy(
+        r,
+        &l,
+        gpu.range(t.positions, u64(r.vertex_count) * 8, nv * 8),
+        bytes_of(a.positions.ptr, nv * 8),
+    );
+    load_copy(
+        r,
+        &l,
+        gpu.range(
+            t.attrs,
+            u64(r.vertex_count) * size_of(data.VertexAttr),
+            nv * size_of(data.VertexAttr),
+        ),
+        bytes_of(a.attrs.ptr, nv * size_of(data.VertexAttr)),
+    );
+    load_copy(
+        r,
+        &l,
+        gpu.range(t.indices, u64(r.index_count) * 2, ni * 2),
+        bytes_of(a.indices.ptr, ni * 2),
+    );
+    load_copy(
+        r,
+        &l,
+        gpu.range(
+            t.materials,
+            u64(r.material_count) * size_of(data.Material),
+            nmat * size_of(data.Material),
+        ),
+        bytes_of(a.materials.ptr, nmat * size_of(data.Material)),
+    );
+    // The mesh rows, rebased, written straight into staging.
+    let rows = nm * size_of(data.Mesh);
+    if (l.ok && l.at + rows > STAGING_SIZE)
+    {
+        l.ok = end_load(r) && begin_load(r);
+        l.at = 0;
+    }
+    if (!l.ok) { return (0, 0, false); }
+    expect(rows <= STAGING_SIZE);
+    let out = gpu.values(r.dev, gpu.range(r.staging, l.at, rows), data.Mesh);
+    for (m in 0..nm)
+    {
+        let src = &a.meshes[m];
+        var row = data.Mesh{ bounds = src.bounds, .. };
+        row.info.vertex_offset = trunc(u24, src.vertex_offset + r.vertex_count);
+        row.info.lod_count = trunc(u3, src.lod_count);
+        for (k in 0..u64(src.lod_count))
+        {
+            let lod = &src.lods[k];
+            data.lods(&row)[k] = data.Lod{
+                first_index = lod.first_index + r.index_count,
+                index_count = lod.index_count,
+                error = lod.error,
+            };
+        }
+        out[m] = row;
+    }
+    if (rows > 0)
+    {
+        gpu.copy_buffer(
+            r.dev,
+            r.load_cmd,
+            gpu.range(r.staging, l.at, rows),
+            gpu.range(t.meshes, u64(r.mesh_count) * size_of(data.Mesh), rows),
+        );
+    }
+    if (!end_load(r)) { return (0, 0, false); }
+    let first_mesh = r.mesh_count;
+    let first_material = r.material_count;
+    r.mesh_count += h.mesh_count;
+    r.vertex_count += h.vertex_count;
+    r.index_count += h.index_count;
+    r.material_count += h.material_count;
+    return (first_mesh, first_material, true);
+}
+
+// The asset's instances as new object rows, placed by `place` (position,
+// uniform scale) after their own transforms. At load time, as add_objects
+// (it waits for the GPU); `scratch` holds the rows on the way. Returns the
+// first row.
+pub fn add_instances(
+    r: *Renderer,
+    scratch: *mem.Arena,
+    a: *const asset.Asset,
+    first_mesh: u32,
+    first_material: u32,
+    place: f32x4,
+) -> (u32, bool)
+{
+    let n = len(a.instances);
+    let rows = mem.alloc(scratch, data.Object, n);
+    for (i in 0..n)
+    {
+        let inst = &a.instances[i];
+        var o = data.Object{
+            pos_scale = f32x4(inst.pos_scale.xyz * place.w + place.xyz, inst.pos_scale.w * place.w),
+            rotation = inst.rotation,
+            _pad = 0,
+            ..
+        };
+        o.refs.mesh = trunc(u12, first_mesh + inst.mesh);
+        o.refs.material = trunc(u12, first_material + inst.material);
+        o.refs.visible = 1;
+        rows[i] = o;
+    }
+    return add_objects(r, rows);
 }
 
 pub fn add_materials(r: *Renderer, materials: []const data.Material) -> (u32, bool)

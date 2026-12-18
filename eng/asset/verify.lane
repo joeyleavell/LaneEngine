@@ -1,0 +1,191 @@
+// Checking a converted asset against its .glb: every triangle of every
+// primitive, decoded with the same functions the vertex stage uses, against
+// the source's positions, normals and UVs.
+
+import std.mem;
+import std.cpu;
+import eng.render.data;
+import eng.asset.gltf;
+
+kernel decode_vertices(
+    positions: []const u32x2,
+    attrs: []const data.VertexAttr,
+    bounds: f32x4,
+    out_p: []f32x3,
+    out_n: []f32x3,
+    out_uv: []f32x2,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(positions))
+    {
+        out_p[i] = data.decode_position(positions[i], bounds);
+        out_n[i] = data.unpack_normal(attrs[i].normal);
+        out_uv[i] = data.unpack_half2(attrs[i].uv);
+    }
+}
+
+pub struct Check
+{
+    ok: bool,
+    message: []const u8,
+    triangles: u64,
+    // the largest error, in units of the mesh's quantization step (2r / (2^21 - 1))
+    max_position: f32,
+    min_normal_dot: f32,   // the smallest cos(angle) between a source and a decoded normal
+    max_uv: f32,           // the largest UV error, relative to max(1, |uv|)
+}
+
+fn source_uv(bin: []const u8, s: gltf.Stream, v: u32) -> f32x2
+{
+    let at = u64(s.offset) + u64(v) * u64(s.stride);
+    if (s.component == gltf.FLOAT)
+    {
+        let w = slice(ptr_cast(f32, bin[at..].ptr), 2);
+        return f32x2(w[0], w[1]);
+    }
+    if (s.component == gltf.UNSIGNED_SHORT)
+    {
+        let h = slice(ptr_cast(u16, bin[at..].ptr), 2);
+        return f32x2(f32(h[0]), f32(h[1])) / 65535.0;
+    }
+    return f32x2(f32(bin[at]), f32(bin[at + 1])) / 255.0;
+}
+
+fn source_vec3(bin: []const u8, s: gltf.Stream, v: u32) -> f32x3
+{
+    let w = slice(ptr_cast(f32, bin[u64(s.offset) + u64(v) * u64(s.stride)..].ptr), 3);
+    return f32x3(w[0], w[1], w[2]);
+}
+
+fn source_index(bin: []const u8, s: gltf.Stream, i: u32) -> u32
+{
+    let at = u64(s.offset) + u64(i) * u64(s.stride);
+    if (s.component == gltf.UNSIGNED_BYTE) { return u32(bin[at]); }
+    if (s.component == gltf.UNSIGNED_SHORT) { return u32(bin[at]) | (u32(bin[at + 1]) << 8); }
+    return slice(ptr_cast(u32, bin[at..].ptr), 1)[0];
+}
+
+fn bad(c: Check, m: []const u8) -> Check
+{
+    var out = c;
+    out.ok = false;
+    out.message = m;
+    return out;
+}
+
+pub fn verify(arena: *mem.Arena, pool: *cpu.Pool, glb: []const u8, a: *const Asset) -> Check
+{
+    var c = Check{ ok = true, message = "", min_normal_dot = 1.0, .. };
+    let (g, e) = gltf.read(arena, glb);
+    if (!e.ok) { return bad(c, e.message); }
+    let bin = g.bin;
+    let nv = len(a.positions);
+    let dp = mem.alloc(arena, f32x3, nv);
+    let dn = mem.alloc(arena, f32x3, nv);
+    let duv = mem.alloc(arena, f32x2, nv);
+    for (m in 0..len(a.meshes))
+    {
+        let mesh = &a.meshes[m];
+        let lo = u64(mesh.vertex_offset);
+        let hi = lo + u64(mesh.vertex_count);
+        cpu.dispatch(
+            pool,
+            decode_vertices,
+            mesh.vertex_count,
+            a.positions[lo..hi],
+            a.attrs[lo..hi],
+            mesh.bounds,
+            dp[lo..hi],
+            dn[lo..hi],
+            duv[lo..hi],
+        );
+    }
+
+    // Meshes come in primitive order, a split primitive's pieces in a row,
+    // its triangles in their source order.
+    var mesh_at: u32 = 0;
+    for (pi in 0..len(g.primitives))
+    {
+        let gp = &g.primitives[pi];
+        if (gp.mode != 4 || gp.position == gltf.NONE) { continue; }
+        let (pos, _) = gltf.stream(&g, gp.position, 3, "POSITION");
+        var nrm = pos;
+        let has_n = gp.normal != gltf.NONE;
+        if (has_n)
+        {
+            let (sn, _) = gltf.stream(&g, gp.normal, 3, "NORMAL");
+            nrm = sn;
+        }
+        var uv = pos;
+        let has_uv = gp.uv != gltf.NONE;
+        if (has_uv)
+        {
+            let (su, _) = gltf.stream(&g, gp.uv, 2, "TEXCOORD_0");
+            uv = su;
+        }
+        var idx = pos;
+        let has_idx = gp.indices != gltf.NONE;
+        if (has_idx)
+        {
+            let (si, _) = gltf.stream(&g, gp.indices, 1, "indices");
+            idx = si;
+        }
+        let tris = select(has_idx, idx.count, pos.count) / 3;
+        var local: u32 = 0;   // the triangle within the current mesh
+        for (t in 0..tris)
+        {
+            if (u64(mesh_at) >= len(a.meshes))
+            {
+                return bad(c, "fewer meshes than primitives need");
+            }
+            var mesh = &a.meshes[mesh_at];
+            if (local * 3 >= mesh.index_count)
+            {
+                mesh_at += 1;
+                local = 0;
+                if (u64(mesh_at) >= len(a.meshes))
+                {
+                    return bad(c, "fewer meshes than primitives need");
+                }
+                mesh = &a.meshes[mesh_at];
+            }
+            let step = 2.0 * mesh.bounds.w / f32(data.POSITION_MAX);
+            for (k in 0..u32(3))
+            {
+                let sv = select(has_idx, source_index(bin, idx, t * 3 + k), t * 3 + k);
+                let lv = u32(a.indices[mesh.first_index + local * 3 + k]);
+                let av = mesh.vertex_offset + lv;
+                let p = source_vec3(bin, pos, sv);
+                let d = abs(dp[av] - p);
+                // f32 rounding of the decode
+                let tol = max(abs(p.x), max(abs(p.y), abs(p.z))) * 2.0e-7;
+                let err = max(max(d.x, d.y), d.z);
+                c.max_position = max(c.max_position, max(err - tol, 0.0) / step);
+                if (has_n)
+                {
+                    let sn = source_vec3(bin, nrm, sv);
+                    let l = length(sn);
+                    if (l > 0.0) { c.min_normal_dot = min(c.min_normal_dot, dot(sn / l, dn[av])); }
+                }
+                if (has_uv)
+                {
+                    let su = source_uv(bin, uv, sv);
+                    let du = abs(duv[av] - su) / max(f32x2(1.0), abs(su));
+                    c.max_uv = max(c.max_uv, max(du.x, du.y));
+                }
+            }
+            local += 1;
+            c.triangles += 1;
+        }
+        if (tris > 0) { mesh_at += 1; }
+    }
+    if (u64(mesh_at) != len(a.meshes)) { return bad(c, "more meshes than primitives need"); }
+    if (c.max_position > 0.6)
+    {
+        return bad(c, "a position is off by more than half a step (and f32 rounding)");
+    }
+    if (c.min_normal_dot < 0.9999) { return bad(c, "a normal is off"); }
+    if (c.max_uv > 1.0 / 1024.0) { return bad(c, "a UV is off"); }
+    return c;
+}

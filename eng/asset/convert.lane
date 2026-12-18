@@ -1,0 +1,1430 @@
+// .glb -> .lasset, in memory.
+//
+//   parse    the glb container, the JSON (eng.asset.json), glTF's tables
+//   plan     every primitive becomes one or more meshes of at most
+//            data.MAX_MESH_VERTICES vertices; the file's size is known
+//   encode   two kernels on every core write the vertex and index sections
+//            straight into the file: positions quantized, normals folded,
+//            UVs as half floats, indices as u16
+//   finish   mesh records, materials, instances (from the node hierarchy),
+//            the header and the section table
+//
+// The kernels take their work as a table of 64-vertex blocks, one block per
+// workgroup, so one dispatch covers every primitive of the file whatever
+// their sizes and source formats.
+
+import std.mem;
+import std.cpu;
+import std.time;
+import eng.render.data;
+import eng.asset.gltf;
+
+pub struct Stats
+{
+    glb_bytes: u64,
+    file_bytes: u64,
+    json_bytes: u64,
+    parse_ns: u64,    // glb chunks, JSON, glTF tables
+    plan_ns: u64,     // streams, pieces, splitting, computed normals
+    encode_ns: u64,   // the vertex and index kernels
+    finish_ns: u64,   // records, instances, header
+    hash_ns: u64,     // the source hash, for the cache
+    total_ns: u64,
+    vertices: u32,
+    indices: u32,
+    meshes: u32,
+    materials: u32,
+    instances: u32,
+    primitives: u32,
+    split: u32,       // primitives over data.MAX_MESH_VERTICES vertices, split into several meshes
+    computed_normals: u32,
+    skipped: u32,     // primitives that are not triangle lists
+}
+
+pub struct Result
+{
+    bytes: []u8,
+    ok: bool,
+    message: []const u8,
+    stats: Stats,
+}
+
+// ---------------------------------------------------------------------------
+// The kernels' work
+
+pub const BLOCK: u32 = 1024;   // vertices or indices per workgroup
+
+pub struct Block
+{
+    job: u32,
+    start: u32,   // the job's element this block starts at
+    count: u32,   // 1..BLOCK
+    _pad: u32,
+}
+
+const UV_NONE: u32 = 0;
+const UV_FLOAT: u32 = 1;
+const UV_UNORM8: u32 = 2;
+const UV_UNORM16: u32 = 3;
+
+// One mesh's vertices. Offsets and strides count elements of the array they
+// index: f32 words of the BIN chunk (positions, normals, float UVs), u16 or
+// u8 units for normalized UVs, f32 words of `computed` for computed normals.
+pub struct VertexJob
+{
+    center_scale: f32x4,   // the bounds' center, 0.5 / radius
+    pos: u32,
+    pos_stride: u32,
+    nrm: u32,
+    nrm_stride: u32,
+    nrm_computed: u32,     // 1: the normals are in `computed`
+    uv: u32,
+    uv_stride: u32,
+    uv_kind: u32,
+    first: u32,            // the first source vertex, or the first remap entry
+    remapped: u32,         // 1: source vertex k is remap[first + k]
+    out: u32,              // the mesh's first vertex in the file
+    _pad: u32,
+}
+
+const IDX_SEQUENCE: u32 = 0;   // 0, 1, 2, ...: a non-indexed primitive
+const IDX_U8: u32 = 1;
+const IDX_U16: u32 = 2;
+const IDX_U32: u32 = 3;
+const IDX_SPLIT: u32 = 4;      // from `split`, made by split_primitive
+
+pub struct IndexJob
+{
+    kind: u32,
+    src: u32,   // the first source index, in elements of its array
+    out: u32,   // the first index in the file
+    _pad: u32,
+}
+
+// A workgroup takes one block; each of its gangs takes an equal, lane-aligned
+// part of the block.
+spmd fn gang_range(blk: uniform Block, gang: uniform u32) -> uniform u32x2
+{
+    let gangs = 64 / lane_count;
+    let per = ((blk.count + gangs - 1) / gangs + lane_count - 1) / lane_count * lane_count;
+    let lo = min(gang * per, blk.count);
+    let hi = min(lo + per, blk.count);
+    return u32x2(blk.start + lo, blk.start + hi);
+}
+
+// The encoders, as eng.render.data's (bit for bit; a test holds them to it).
+// They are copied here because the native backend inlines only calls within
+// a module, and these run once per vertex. Rounding is by the float adder:
+// adding 1.5 * 2^23 to a value of magnitude below 2^22 leaves it rounded to
+// the nearest integer (ties to even, as round()) in the low mantissa bits,
+// two's complement for negatives. (u32(f) and i32(f) saturate and handle NaN
+// through f64 in the backend: several times the cost.)
+const ROUNDER: f32 = 12582912.0;   // 1.5 * 2^23
+
+spmd fn quantize(x: varying f32, c: uniform f32, s: uniform f32) -> varying u32
+{
+    let t = clamp((x - c) * s + 0.5, 0.0, 1.0) * f32(data.POSITION_MAX);
+    return bitcast(u32, t + ROUNDER) & 0x3FFFFF;
+}
+
+spmd fn snorm16_bits(x: varying f32) -> varying u32
+{
+    return bitcast(u32, clamp(x, -1.0, 1.0) * 32767.0 + ROUNDER) & 0xFFFF;
+}
+
+spmd fn octahedral(x: varying f32, y: varying f32, z: varying f32) -> varying u32
+{
+    let l1 = abs(x) + abs(y) + abs(z);
+    let px = x / l1;
+    let py = y / l1;
+    let fx = (1.0 - abs(py)) * select(px >= 0.0, 1.0, -1.0);
+    let fy = (1.0 - abs(px)) * select(py >= 0.0, 1.0, -1.0);
+    let neg = z < 0.0;
+    return snorm16_bits(select(neg, fx, px)) | (snorm16_bits(select(neg, fy, py)) << 16);
+}
+
+spmd fn half(x: varying f32) -> varying u32
+{
+    let b = bitcast(u32, x);
+    let sign = (b >> 16) & 0x8000;
+    let a = b & 0x7FFFFFFF;
+    let r = a - 0x38000000;
+    var h = (r + 0xFFF + ((r >> 13) & 1)) >> 13;
+    h = select(a < 0x38800000, u32(0), h);
+    h = select(a >= 0x477FF000, u32(0x7C00), h);
+    h = select(a > 0x7F800000, u32(0x7E00), h);
+    return sign | h;
+}
+
+// Loads and stores of whole vectors. A gang's lanes are L consecutive
+// vertices; their interleaved source words (x, y, z, x, ...) come in as
+// contiguous vectors and are dealt to the lanes with shuffles, and their
+// output words go out the same way. (Varying struct loads and stores, and
+// masked u16 stores, cost far more in the native backend today.)
+
+// (`lid` is lane_id, made once by the kernel: the backend rebuilds lane_id
+// through memory at each use as a value. As an index, lane_id costs nothing:
+// a contiguous access needs only lane 0's.)
+
+// Word `at + lane_id` of src, or 0 past `count`.
+spmd fn words_at(
+    src: uniform []const f32,
+    at: uniform u32,
+    count: uniform u32,
+    lid: varying u32,
+) -> varying f32
+{
+    var w: varying f32 = 0.0;
+    if (lid < count) { w = src[at + lane_id]; }
+    return w;
+}
+
+// Element i (0 .. 3 * lane_count) of the words w0, w1, w2 laid end to end.
+spmd fn pick3(w0: varying f32, w1: varying f32, w2: varying f32, i: varying u32) -> varying f32
+{
+    let j = i & (lane_count - 1);
+    return select(
+        i < lane_count,
+        shuffle(w0, j),
+        select(i < 2 * lane_count, shuffle(w1, j), shuffle(w2, j)),
+    );
+}
+
+spmd fn pick2(w0: varying f32, w1: varying f32, i: varying u32) -> varying f32
+{
+    return select(
+        i < lane_count,
+        shuffle(w0, i & (lane_count - 1)),
+        shuffle(w1, i & (lane_count - 1)),
+    );
+}
+
+// Three floats per vertex, tightly packed from word `at`, for `m` vertices.
+spmd fn load_vec3(
+    src: uniform []const f32,
+    at: uniform u32,
+    m: uniform u32,
+    lid: varying u32,
+) -> varying f32x3
+{
+    let w0 = words_at(src, at, m * 3, lid);
+    let w1 = words_at(src, at + lane_count, m * 3 - min(m * 3, lane_count), lid);
+    let w2 = words_at(src, at + 2 * lane_count, m * 3 - min(m * 3, 2 * lane_count), lid);
+    let i = lid * 3;
+    return f32x3(pick3(w0, w1, w2, i), pick3(w0, w1, w2, i + 1), pick3(w0, w1, w2, i + 2));
+}
+
+spmd fn load_vec2(
+    src: uniform []const f32,
+    at: uniform u32,
+    m: uniform u32,
+    lid: varying u32,
+) -> varying f32x2
+{
+    let w0 = words_at(src, at, m * 2, lid);
+    let w1 = words_at(src, at + lane_count, m * 2 - min(m * 2, lane_count), lid);
+    let i = lid * 2;
+    return f32x2(pick2(w0, w1, i), pick2(w0, w1, i + 1));
+}
+
+// Lane k's (a, b) to words at + 2k and at + 2k + 1, for `m` lanes.
+spmd fn store_pairs(
+    out: uniform []u32,
+    at: uniform u32,
+    m: uniform u32,
+    a: varying u32,
+    b: varying u32,
+    lid: varying u32,
+)
+{
+    let j = lid >> 1;
+    let even = (lid & 1) == 0;
+    let lo = select(even, shuffle(a, j), shuffle(b, j));
+    let half_lanes = lane_count / 2;
+    let hi = select(even, shuffle(a, j + half_lanes), shuffle(b, j + half_lanes));
+    if (lid < 2 * m) { out[at + lane_id] = lo; }
+    if (lid + lane_count < 2 * m) { out[at + lane_count + lane_id] = hi; }
+}
+
+// One element of a strided or remapped stream, through gathers.
+spmd fn gather3(src: uniform []const f32, i: varying u32) -> varying f32x3
+{
+    return f32x3(gather(src, i), gather(src, i + 1), gather(src, i + 2));
+}
+
+kernel encode_vertices(
+    blocks: []const Block,
+    jobs: []const VertexJob,
+    words: []const f32,
+    shorts: []const u16,
+    bytes: []const u8,
+    computed: []const f32,
+    remap: []const u32,
+    out_pos: []u32,                   // the position section, as words: 2 per vertex
+    out_attr: []u32,                  // the attribute section, as words: 2 per vertex
+) grid(1) group(64)
+{
+    let blk = blocks[group_id.x];
+    let job = jobs[blk.job];
+    let r = gang_range(blk, subgroup_id);
+    let cx = job.center_scale.x;
+    let cy = job.center_scale.y;
+    let cz = job.center_scale.z;
+    let s = job.center_scale.w;
+    var nsrc = words;
+    if (job.nrm_computed != 0) { nsrc = computed; }
+    let direct = job.remapped == 0;
+    let tight_pos = direct && job.pos_stride == 3;
+    let tight_nrm = direct && job.nrm_stride == 3;
+    let tight_uv = direct && job.uv_kind == UV_FLOAT && job.uv_stride == 2;
+    let lid: varying u32 = lane_id;
+    var k0 = r.x;
+    while (k0 < r.y)
+    {
+        let m = min(lane_count, r.y - k0);
+        let k = k0 + lid;
+        let live = lid < m;
+        var v: varying u32 = job.first + k;
+        if (!direct)
+        {
+            if (live) { v = gather(remap, job.first + k); }
+        }
+        let first = job.first + k0;   // the iteration's first vertex, when direct
+        var p = f32x3(0.0);
+        if (tight_pos)
+        {
+            p = load_vec3(words, job.pos + first * 3, m, lid);
+        }
+        else if (live)
+        {
+            p = gather3(words, job.pos + v * job.pos_stride);
+        }
+        var n = f32x3(0.0, 0.0, 1.0);
+        if (tight_nrm)
+        {
+            n = load_vec3(nsrc, job.nrm + first * 3, m, lid);
+        }
+        else if (live)
+        {
+            n = gather3(nsrc, job.nrm + v * job.nrm_stride);
+        }
+        var uv = f32x2(0.0, 0.0);
+        if (tight_uv)
+        {
+            uv = load_vec2(words, job.uv + first * 2, m, lid);
+        }
+        else if (job.uv_kind != UV_NONE && live)
+        {
+            let ui = job.uv + v * job.uv_stride;
+            if (job.uv_kind == UV_FLOAT)
+            {
+                uv = f32x2(gather(words, ui), gather(words, ui + 1));
+            }
+            else if (job.uv_kind == UV_UNORM16)
+            {
+                uv = f32x2(f32(gather(shorts, ui)), f32(gather(shorts, ui + 1))) / 65535.0;
+            }
+            else
+            {
+                uv = f32x2(f32(gather(bytes, ui)), f32(gather(bytes, ui + 1))) / 255.0;
+            }
+        }
+        let x = quantize(p.x, cx, s);
+        let y = quantize(p.y, cy, s);
+        let z = quantize(p.z, cz, s);
+        let at = (job.out + k0) * 2;
+        store_pairs(out_pos, at, m, x | (y << 21), (y >> 11) | (z << 10), lid);
+        store_pairs(
+            out_attr,
+            at,
+            m,
+            octahedral(n.x, n.y, n.z),
+            half(uv.x) | (half(uv.y) << 16),
+            lid,
+        );
+        k0 += lane_count;
+    }
+}
+
+// Indices go out in pairs, one u32 word each: a mesh's indices start at an
+// even index (the plan pads odd counts), and so does every gang's range.
+kernel encode_indices(
+    blocks: []const Block,
+    jobs: []const IndexJob,
+    words: []const u32,
+    shorts: []const u16,
+    bytes: []const u8,
+    split: []const u16,
+    out: []u32,                    // the index section, as words
+) grid(1) group(64)
+{
+    let blk = blocks[group_id.x];
+    let job = jobs[blk.job];
+    let r = gang_range(blk, subgroup_id);
+    if (r.y <= r.x) { return; }
+    let n = r.y - r.x;
+    let pairs = (n + 1) / 2;
+    let o = (job.out + r.x) / 2;   // the first output word
+    let at = job.src + r.x;        // the first source index
+    // u16 sources two to a word: a copy, when they are word-aligned.
+    var halves = shorts;
+    if (job.kind == IDX_SPLIT) { halves = split; }
+    if ((job.kind == IDX_U16 || job.kind == IDX_SPLIT) && at % 2 == 0)
+    {
+        let full = n / 2;
+        let src = slice(ptr_cast(u32, halves[at..at + full * 2].ptr), u64(full));
+        let dst = out[o..o + pairs];
+        foreach (w in 0..full) { dst[w] = src[w]; }
+        if (pairs > full) { dst[full] = u32(halves[at + n - 1]); }
+        return;
+    }
+    // Otherwise each lane makes word w from indices 2w and 2w + 1, taken from
+    // two contiguous vectors of indices with shuffles.
+    let lid: varying u32 = lane_id;
+    let e = lid * 2;
+    let lo_lane = e & (lane_count - 1);
+    let hi_lane = (e + 1) & (lane_count - 1);
+    let first_half = e < lane_count;
+    var w0: u32 = 0;
+    while (w0 < pairs)
+    {
+        let i0 = w0 * 2;   // the iteration's first index, of n
+        var a: varying u32 = 0;
+        var b: varying u32 = 0;
+        let ia = i0 + lid;
+        let ib = i0 + lane_count + lid;
+        if (job.kind == IDX_U32)
+        {
+            if (ia < n) { a = words[at + i0 + lane_id]; }
+            if (ib < n) { b = words[at + i0 + lane_count + lane_id]; }
+        }
+        else if (job.kind == IDX_SEQUENCE)
+        {
+            a = r.x + ia;
+            b = r.x + ib;
+        }
+        else if (job.kind == IDX_U8)
+        {
+            if (ia < n) { a = u32(bytes[at + i0 + lane_id]); }
+            if (ib < n) { b = u32(bytes[at + i0 + lane_count + lane_id]); }
+        }
+        else
+        {
+            if (ia < n) { a = u32(halves[at + i0 + lane_id]); }
+            if (ib < n) { b = u32(halves[at + i0 + lane_count + lane_id]); }
+        }
+        let lo = select(first_half, shuffle(a, lo_lane), shuffle(b, lo_lane));
+        let hi = select(first_half, shuffle(a, hi_lane), shuffle(b, hi_lane));
+        let w = w0 + lid;
+        if (w < pairs) { out[o + w0 + lane_id] = (lo & 0xFFFF) | (hi << 16); }
+        w0 += lane_count;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Planning
+
+// One mesh of the file: a primitive, or a piece of one.
+struct Piece
+{
+    prim: u32,
+    first: u32,       // the first source vertex, or remap entry when remapped
+    vertex_count: u32,
+    remapped: u32,
+    index_kind: u32,
+    index_src: u32,   // the first source index (elements), or in `split`
+    index_count: u32,
+    material: u32,
+    bounds: f32x4,
+    out_vertex: u32,
+    out_index: u32,
+    _pad: u32x2,
+}
+
+// What the plan found for one primitive.
+struct Prim
+{
+    first_piece: u32,
+    piece_count: u32,
+    pos: gltf.Stream,
+    nrm: gltf.Stream,
+    uv: gltf.Stream,
+    idx: gltf.Stream,
+    has_nrm: bool,
+    has_uv: bool,
+    has_idx: bool,
+    _pad: bool,
+    nrm_computed: u32,   // offset in f32 words into `computed`, or NONE
+    bounds: f32x4,
+}
+
+struct Plan
+{
+    pieces: []Piece,
+    piece_count: u32,
+    prims: []Prim,
+    computed: []f32,
+    computed_used: u32,
+    remap: []u32,
+    remap_used: u32,
+    split: []u16,
+    split_used: u32,
+    vertices: u32,
+    indices: u32,
+    default_material: u32,   // NONE when every primitive has one
+}
+
+fn index_at(bin: []const u8, s: gltf.Stream, i: u32) -> u32
+{
+    let at = u64(s.offset) + u64(i) * u64(s.stride);
+    if (s.component == gltf.UNSIGNED_BYTE) { return u32(bin[at]); }
+    if (s.component == gltf.UNSIGNED_SHORT) { return u32(bin[at]) | (u32(bin[at + 1]) << 8); }
+    return slice(ptr_cast(u32, bin[at..].ptr), 1)[0];
+}
+
+fn position_at(bin: []const u8, s: gltf.Stream, i: u32) -> f32x3
+{
+    let w = slice(ptr_cast(f32, bin[u64(s.offset) + u64(i) * u64(s.stride)..].ptr), 3);
+    return f32x3(w[0], w[1], w[2]);
+}
+
+spmd fn widen16(dst: uniform []u32, src: uniform []const u16)
+{
+    foreach (i in 0..trunc(u32, len(dst))) { dst[i] = u32(src[i]); }
+}
+
+spmd fn widen8(dst: uniform []u32, src: uniform []const u8)
+{
+    foreach (i in 0..trunc(u32, len(dst))) { dst[i] = u32(src[i]); }
+}
+
+// A primitive's indices as u32: the BIN chunk's own when they are u32, else
+// widened into the arena.
+fn indices_u32(arena: *mem.Arena, bin: []const u8, s: gltf.Stream) -> []const u32
+{
+    let n = u64(s.count);
+    let at = u64(s.offset);
+    if (s.component == gltf.UNSIGNED_INT)
+    {
+        return slice(ptr_cast(u32, bin[at..at + n * 4].ptr), n);
+    }
+    let out = mem.alloc(arena, u32, n);
+    if (s.component == gltf.UNSIGNED_SHORT)
+    {
+        widen16(out, slice(ptr_cast(u16, bin[at..at + n * 2].ptr), n));
+    }
+    else
+    {
+        widen8(out, bin[at..at + n]);
+    }
+    return out;
+}
+
+// The positions' floats: vertex v's x at [v * stride], with stride in floats.
+fn position_words(bin: []const u8, s: gltf.Stream) -> []const f32
+{
+    if (s.count == 0) { return slice(ptr_cast(f32, bin.ptr), 0); }
+    let words = (u64(s.count) - 1) * u64(s.stride / 4) + 3;
+    let at = u64(s.offset);
+    return slice(ptr_cast(f32, bin[at..at + words * 4].ptr), words);
+}
+
+// Word `at + lane_id` of src, or 0 past `count`.
+spmd fn uwords_at(
+    src: uniform []const u32,
+    at: uniform u32,
+    count: uniform u32,
+    lid: varying u32,
+) -> varying u32
+{
+    var w: varying u32 = 0;
+    if (lid < count) { w = src[at + lane_id]; }
+    return w;
+}
+
+spmd fn upick3(w0: varying u32, w1: varying u32, w2: varying u32, i: varying u32) -> varying u32
+{
+    let j = i & (lane_count - 1);
+    return select(
+        i < lane_count,
+        shuffle(w0, j),
+        select(i < 2 * lane_count, shuffle(w1, j), shuffle(w2, j)),
+    );
+}
+
+// Each triangle's area-weighted normal, x, y and z in their own arrays (zero
+// for a triangle with an index out of range).
+spmd fn face_normals(
+    ids: uniform []const u32,
+    pw: uniform []const f32,
+    ps: uniform u32,
+    vcount: uniform u32,
+    fx: uniform []f32,
+    fy: uniform []f32,
+    fz: uniform []f32,
+)
+{
+    let tris = trunc(u32, len(fx));
+    let lid: varying u32 = lane_id;
+    var t0: u32 = 0;
+    while (t0 < tris)
+    {
+        let m = min(lane_count, tris - t0);
+        let at = t0 * 3;
+        let w0 = uwords_at(ids, at, m * 3, lid);
+        let w1 = uwords_at(ids, at + lane_count, m * 3 - min(m * 3, lane_count), lid);
+        let w2 = uwords_at(ids, at + 2 * lane_count, m * 3 - min(m * 3, 2 * lane_count), lid);
+        let i = lid * 3;
+        let a = upick3(w0, w1, w2, i);
+        let b = upick3(w0, w1, w2, i + 1);
+        let c = upick3(w0, w1, w2, i + 2);
+        let ok = lid < m && a < vcount && b < vcount && c < vcount;
+        var n = f32x3(0.0);
+        if (ok)
+        {
+            if (ps == 3)
+            {
+                // Tightly packed: one gather of whole vectors.
+                let pv = slice(ptr_cast(f32x3, pw.ptr), len(pw) / 3);
+                let pa = gather(pv, a);
+                n = cross(gather(pv, b) - pa, gather(pv, c) - pa);
+            }
+            else
+            {
+                let ia = a * ps;
+                let ib = b * ps;
+                let ic = c * ps;
+                let pa = f32x3(gather(pw, ia), gather(pw, ia + 1), gather(pw, ia + 2));
+                let pb = f32x3(gather(pw, ib), gather(pw, ib + 1), gather(pw, ib + 2));
+                let pc = f32x3(gather(pw, ic), gather(pw, ic + 1), gather(pw, ic + 2));
+                n = cross(pb - pa, pc - pa);
+            }
+        }
+        if (lid < m)
+        {
+            fx[t0 + lane_id] = n.x;
+            fy[t0 + lane_id] = n.y;
+            fz[t0 + lane_id] = n.z;
+        }
+        t0 += lane_count;
+    }
+}
+
+// 0, 1, 2, ...: a non-indexed primitive's corners.
+spmd fn sequence(dst: uniform []u32)
+{
+    foreach (i in 0..trunc(u32, len(dst))) { dst[i] = i; }
+}
+
+// Smooth normals for a primitive without them: every triangle adds its
+// area-weighted normal to its corners. (The encoder folds them, so they need
+// no normalizing.) A non-indexed primitive gets its faces' normals. The faces
+// come from a gang (face_normals); adding them to the corners is scalar,
+// since corners collide.
+fn compute_normals(arena: *mem.Arena, bin: []const u8, p: *const Prim, out: []f32)
+{
+    let vcount = p.pos.count;
+    let tris = select(p.has_idx, p.idx.count, vcount) / 3;
+    var ids = slice(ptr_cast(u32, bin.ptr), 0);
+    if (p.has_idx)
+    {
+        ids = indices_u32(arena, bin, p.idx);
+    }
+    else
+    {
+        let seq = mem.alloc(arena, u32, u64(tris) * 3);
+        sequence(seq);
+        ids = seq;
+    }
+    let corners = slice(ptr_cast(u32x3, ids.ptr), u64(tris));
+    let acc = slice(ptr_cast(f32x3, out.ptr), u64(vcount));
+    if (p.pos.stride == 12)
+    {
+        // Tightly packed positions: one fused pass, as C would.
+        let pv = slice(
+            ptr_cast(f32x3, bin[p.pos.offset..p.pos.offset + vcount * 12].ptr),
+            u64(vcount),
+        );
+        for (t in 0..tris)
+        {
+            let tri = corners[t];
+            if (tri.x >= vcount || tri.y >= vcount || tri.z >= vcount) { continue; }
+            let a = pv[tri.x];
+            let n = cross(pv[tri.y] - a, pv[tri.z] - a);
+            acc[tri.x] += n;
+            acc[tri.y] += n;
+            acc[tri.z] += n;
+        }
+        return;
+    }
+    let fx = mem.alloc(arena, f32, u64(tris));
+    let fy = mem.alloc(arena, f32, u64(tris));
+    let fz = mem.alloc(arena, f32, u64(tris));
+    face_normals(
+        ids[0..u64(tris) * 3],
+        position_words(bin, p.pos),
+        p.pos.stride / 4,
+        vcount,
+        fx,
+        fy,
+        fz,
+    );
+    for (t in 0..tris)
+    {
+        let tri = corners[t];
+        if (tri.x >= vcount || tri.y >= vcount || tri.z >= vcount) { continue; }
+        let n = f32x3(fx[t], fy[t], fz[t]);
+        acc[tri.x] += n;
+        acc[tri.y] += n;
+        acc[tri.z] += n;
+    }
+}
+
+// Splits an indexed primitive with too many vertices: triangles in order,
+// each piece taking new vertices until the next triangle would not fit.
+// Writes each piece's vertex list (remap) and its u16 indices (split).
+// tag[v] is (piece << 16) | v's index in it, for the last piece that took v
+// (pieces count from 1).
+fn split_primitive(arena: *mem.Arena, bin: []const u8, plan: *Plan, prim_index: u32, material: u32)
+{
+    let p = &plan.prims[prim_index];
+    let vcount = p.pos.count;
+    let tag = mem.alloc(arena, u32, u64(vcount));
+    zero_words(tag);
+    let ids = indices_u32(arena, bin, p.idx);
+    let remap = plan.remap;
+    let split = plan.split;
+    var remap_used = plan.remap_used;
+    var split_used = plan.split_used;
+    let tris = p.idx.count / 3;
+    var piece: u32 = 0;
+    var used: u32 = data.MAX_MESH_VERTICES + 1;   // forces a first piece
+    var piece_tris: u32 = 0;
+    p.first_piece = plan.piece_count;
+    let corners = slice(ptr_cast(u32x3, ids.ptr), u64(tris));
+    for (t in 0..tris)
+    {
+        let tri = corners[t];
+        var a = tri.x;
+        var b = tri.y;
+        var c = tri.z;
+        if (a >= vcount) { a = 0; }               // out of range: degenerate, stays in bounds
+        if (b >= vcount) { b = 0; }
+        if (c >= vcount) { c = 0; }
+        var ta = tag[a];
+        var tb = tag[b];
+        var tc = tag[c];
+        if (used + 3 > data.MAX_MESH_VERTICES
+            && used
+                + u32(u1(ta >> 16 != piece))
+                + u32(u1(tb >> 16 != piece))
+                + u32(u1(tc >> 16 != piece))
+                > data.MAX_MESH_VERTICES)
+        {
+            if (piece > 0)
+            {
+                let done = &plan.pieces[plan.piece_count - 1];
+                done.vertex_count = used;
+                done.index_count = piece_tris * 3;
+            }
+            piece += 1;
+            used = 0;
+            piece_tris = 0;
+            split_used += split_used & 1;         // each piece's indices start word-aligned
+            plan.pieces[plan.piece_count] = Piece{
+                prim = prim_index,
+                first = remap_used,
+                vertex_count = 0,
+                remapped = 1,
+                index_kind = IDX_SPLIT,
+                index_src = split_used,
+                index_count = 0,
+                material = material,
+                bounds = p.bounds,
+                ..
+            };
+            plan.piece_count += 1;
+        }
+        let mark = piece << 16;
+        if (ta >> 16 != piece)
+        {
+            ta = mark | used;
+            tag[a] = ta;
+            remap[remap_used] = a;
+            remap_used += 1;
+            used += 1;
+        }
+        if (b == a) { tb = ta; }
+        if (tb >> 16 != piece)
+        {
+            tb = mark | used;
+            tag[b] = tb;
+            remap[remap_used] = b;
+            remap_used += 1;
+            used += 1;
+        }
+        if (c == a) { tc = ta; }
+        if (c == b) { tc = tb; }
+        if (tc >> 16 != piece)
+        {
+            tc = mark | used;
+            tag[c] = tc;
+            remap[remap_used] = c;
+            remap_used += 1;
+            used += 1;
+        }
+        split[split_used] = trunc(u16, ta);
+        split[split_used + 1] = trunc(u16, tb);
+        split[split_used + 2] = trunc(u16, tc);
+        split_used += 3;
+        piece_tris += 1;
+    }
+    if (piece > 0)
+    {
+        let done = &plan.pieces[plan.piece_count - 1];
+        done.vertex_count = used;
+        done.index_count = piece_tris * 3;
+    }
+    plan.remap_used = remap_used;
+    plan.split_used = split_used;
+    p.piece_count = plan.piece_count - p.first_piece;
+}
+
+// mem.alloc's memory is zero only the first time: arenas are rewound and reused.
+spmd fn zero_words(dst: uniform []u32)
+{
+    foreach (i in 0..trunc(u32, len(dst))) { dst[i] = 0; }
+}
+
+fn add_piece(plan: *Plan, piece: Piece)
+{
+    plan.pieces[plan.piece_count] = piece;
+    plan.piece_count += 1;
+}
+
+fn bounds_of_stream(bin: []const u8, s: gltf.Stream) -> f32x4
+{
+    if (s.count == 0) { return f32x4(0.0, 0.0, 0.0, 1.0); }
+    var lo = position_at(bin, s, 0);
+    var hi = lo;
+    for (i in 0..s.count)
+    {
+        let p = position_at(bin, s, i);
+        lo = min(lo, p);
+        hi = max(hi, p);
+    }
+    return data.bounds_of(lo, hi);
+}
+
+fn failed(stats: Stats, m: []const u8) -> Result
+{
+    return Result{ ok = false, message = m, stats = stats, .. };
+}
+
+// ---------------------------------------------------------------------------
+// Instances: the node hierarchy's world transforms, decomposed into what an
+// Object holds (position, rotation, uniform scale).
+
+fn quat_of(c0: f32x3, c1: f32x3, c2: f32x3) -> f32x4
+{
+    let tr = c0.x + c1.y + c2.z;
+    var q = f32x4(0.0, 0.0, 0.0, 1.0);
+    if (tr > 0.0)
+    {
+        let s = sqrt(tr + 1.0) * 2.0;
+        q = f32x4((c1.z - c2.y) / s, (c2.x - c0.z) / s, (c0.y - c1.x) / s, 0.25 * s);
+    }
+    else if (c0.x > c1.y && c0.x > c2.z)
+    {
+        let s = sqrt(1.0 + c0.x - c1.y - c2.z) * 2.0;
+        q = f32x4(0.25 * s, (c1.x + c0.y) / s, (c2.x + c0.z) / s, (c1.z - c2.y) / s);
+    }
+    else if (c1.y > c2.z)
+    {
+        let s = sqrt(1.0 + c1.y - c0.x - c2.z) * 2.0;
+        q = f32x4((c1.x + c0.y) / s, 0.25 * s, (c2.y + c1.z) / s, (c2.x - c0.z) / s);
+    }
+    else
+    {
+        let s = sqrt(1.0 + c2.z - c0.x - c1.y) * 2.0;
+        q = f32x4((c2.x + c0.z) / s, (c2.y + c1.z) / s, 0.25 * s, (c0.y - c1.x) / s);
+    }
+    return normalize(q);
+}
+
+pub struct Placement
+{
+    pos_scale: f32x4,
+    rotation: f32x4,
+}
+
+// A world matrix as position, rotation and one scale: the largest axis's.
+// (Non-uniform scale is approximated; a mirroring matrix loses its mirror.)
+pub fn decompose(m: f32x4x4) -> Placement
+{
+    // Columns as products: m[c] does not compile yet.
+    let m0 = (m * f32x4(1.0, 0.0, 0.0, 0.0)).xyz;
+    let m1 = (m * f32x4(0.0, 1.0, 0.0, 0.0)).xyz;
+    let m2 = (m * f32x4(0.0, 0.0, 1.0, 0.0)).xyz;
+    let m3 = (m * f32x4(0.0, 0.0, 0.0, 1.0)).xyz;
+    let sx = length(m0);
+    let sy = length(m1);
+    let sz = length(m2);
+    var c0 = m0 / select(sx > 0.0, sx, 1.0);
+    let c1 = m1 / select(sy > 0.0, sy, 1.0);
+    let c2 = m2 / select(sz > 0.0, sz, 1.0);
+    if (dot(cross(c0, c1), c2) < 0.0) { c0 = -c0; }
+    return Placement{ pos_scale = f32x4(m3, max(sx, max(sy, sz))), rotation = quat_of(c0, c1, c2) };
+}
+
+fn rotate_host(q: f32x4, v: f32x3) -> f32x3
+{
+    let t = cross(q.xyz, v) * 2.0;
+    return v + t * q.w + cross(q.xyz, t);
+}
+
+// ---------------------------------------------------------------------------
+
+fn uv_stream(s: gltf.Stream) -> (u32, u32, u32)
+{
+    if (s.component == gltf.FLOAT) { return (UV_FLOAT, s.offset / 4, s.stride / 4); }
+    if (s.component == gltf.UNSIGNED_SHORT && s.normalized)
+    {
+        return (UV_UNORM16, s.offset / 2, s.stride / 2);
+    }
+    if (s.component == gltf.UNSIGNED_BYTE && s.normalized)
+    {
+        return (UV_UNORM8, s.offset, s.stride);
+    }
+    return (UV_NONE, 0, 0);
+}
+
+fn index_kind_of(component: u32) -> u32
+{
+    if (component == gltf.UNSIGNED_BYTE) { return IDX_U8; }
+    if (component == gltf.UNSIGNED_SHORT) { return IDX_U16; }
+    return IDX_U32;
+}
+
+fn index_src(s: gltf.Stream) -> u32 { return s.offset / gltf.component_size(s.component); }
+
+// Converts a .glb's bytes to a .lasset's. The file is allocated from `arena`
+// (16-byte aligned); so is scratch memory, which is not given back.
+pub fn convert(arena: *mem.Arena, pool: *cpu.Pool, glb: []const u8) -> Result
+{
+    let t0 = time.now_ns();
+    var st = Stats{ glb_bytes = len(glb), .. };
+
+    // Parse.
+    let (g, e) = gltf.read(arena, glb);
+    if (!e.ok) { return failed(st, e.message); }
+    st.json_bytes = u64(g.json_bytes);
+    let bin = g.bin;
+    let t1 = time.now_ns();
+    st.parse_ns = t1 - t0;
+
+    // Plan: streams, pieces, sizes.
+    let nprims = trunc(u32, len(g.primitives));
+    st.primitives = nprims;
+    var plan = Plan{
+        prims = mem.alloc(arena, Prim, u64(nprims)),
+        default_material = gltf.NONE,
+        ..
+    };
+    var max_pieces: u32 = 0;
+    var computed_words: u32 = 0;
+    var split_indices: u32 = 0;
+    let nmat = trunc(u32, len(g.materials));
+    for (i in 0..nprims)
+    {
+        let gp = &g.primitives[i];
+        let p = &plan.prims[i];
+        plan.prims[i] = Prim{ nrm_computed = gltf.NONE, .. };
+        if (gp.mode != 4 || gp.position == gltf.NONE)
+        {
+            st.skipped += 1;
+            continue;
+        }
+        let (pos, pe) = gltf.stream(&g, gp.position, 3, "POSITION is not a VEC3");
+        if (!pe.ok) { return failed(st, pe.message); }
+        if (pos.component != gltf.FLOAT)
+        {
+            return failed(st, "POSITION is not float (quantized meshes are not supported)");
+        }
+        p.pos = pos;
+        if (gp.normal != gltf.NONE)
+        {
+            let (nrm, ne) = gltf.stream(&g, gp.normal, 3, "NORMAL is not a VEC3");
+            if (!ne.ok) { return failed(st, ne.message); }
+            if (nrm.component != gltf.FLOAT || nrm.count < pos.count)
+            {
+                return failed(st, "NORMAL is not float, or short");
+            }
+            p.nrm = nrm;
+            p.has_nrm = true;
+        }
+        if (gp.uv != gltf.NONE)
+        {
+            let (uv, ue) = gltf.stream(&g, gp.uv, 2, "TEXCOORD_0 is not a VEC2");
+            if (!ue.ok) { return failed(st, ue.message); }
+            let (kind, _, _) = uv_stream(uv);
+            if (kind == UV_NONE || uv.count < pos.count)
+            {
+                return failed(st, "TEXCOORD_0 is not float or normalized unsigned byte or short");
+            }
+            p.uv = uv;
+            p.has_uv = true;
+        }
+        if (gp.indices != gltf.NONE)
+        {
+            let (idx, ie) = gltf.stream(&g, gp.indices, 1, "indices are not SCALAR");
+            if (!ie.ok) { return failed(st, ie.message); }
+            if (idx.component != gltf.UNSIGNED_BYTE
+                && idx.component != gltf.UNSIGNED_SHORT
+                && idx.component != gltf.UNSIGNED_INT)
+            {
+                return failed(st, "indices are not unsigned byte, short or int");
+            }
+            if (idx.stride != gltf.component_size(idx.component))
+            {
+                return failed(st, "strided indices");
+            }
+            p.idx = idx;
+            p.has_idx = true;
+        }
+        if (pos.has_bounds)
+        {
+            p.bounds = data.bounds_of(pos.min.xyz, pos.max.xyz);
+        }
+        else
+        {
+            p.bounds = bounds_of_stream(bin, pos);
+        }
+        if (!p.has_nrm)
+        {
+            p.nrm_computed = computed_words;
+            computed_words += pos.count * 3;
+            st.computed_normals += 1;
+        }
+        if (gp.material >= nmat) { plan.default_material = nmat; }
+        if (p.has_idx)
+        {
+            if (pos.count <= data.MAX_MESH_VERTICES)
+            {
+                max_pieces += 1;
+            }
+            else
+            {
+                max_pieces += p.idx.count / 3 + 1;   // at worst
+                split_indices += p.idx.count - p.idx.count % 3;
+                st.split += 1;
+            }
+        }
+        else
+        {
+            max_pieces += pos.count / 65535 + 1;
+        }
+    }
+    plan.pieces = mem.alloc(arena, Piece, u64(max_pieces));
+    plan.computed = mem.alloc(arena, f32, u64(computed_words));
+    zero_words(slice(ptr_cast(u32, plan.computed.ptr), u64(computed_words)));
+    plan.remap = mem.alloc(arena, u32, u64(split_indices));
+    // and a pad per piece
+    plan.split = mem.alloc(arena, u16, u64(split_indices) + u64(max_pieces));
+    for (i in 0..nprims)
+    {
+        let gp = &g.primitives[i];
+        let p = &plan.prims[i];
+        if (gp.mode != 4 || gp.position == gltf.NONE) { continue; }
+        let material = select(gp.material < nmat, gp.material, nmat);
+        if (p.nrm_computed != gltf.NONE)
+        {
+            compute_normals(
+                arena,
+                bin,
+                p,
+                plan.computed[p.nrm_computed..p.nrm_computed + p.pos.count * 3],
+            );
+        }
+        p.first_piece = plan.piece_count;
+        if (p.has_idx && p.pos.count > data.MAX_MESH_VERTICES)
+        {
+            split_primitive(arena, bin, &plan, i, material);
+            continue;
+        }
+        if (p.has_idx)
+        {
+            if (p.pos.count > 0 && p.idx.count >= 3)
+            {
+                add_piece(
+                    &plan,
+                    Piece{
+                        prim = i,
+                        first = 0,
+                        vertex_count = p.pos.count,
+                        index_kind = index_kind_of(p.idx.component),
+                        index_src = index_src(p.idx),
+                        index_count = p.idx.count - p.idx.count % 3,
+                        material = material,
+                        bounds = p.bounds,
+                        ..
+                    },
+                );
+            }
+        }
+        else
+        {
+            // Non-indexed: whole triangles, 65535 vertices a piece, indices 0, 1, 2, ...
+            let total = p.pos.count - p.pos.count % 3;
+            var at: u32 = 0;
+            while (at < total)
+            {
+                let n = min(total - at, u32(65535));
+                add_piece(
+                    &plan,
+                    Piece{
+                        prim = i,
+                        first = at,
+                        vertex_count = n,
+                        index_kind = IDX_SEQUENCE,
+                        index_count = n,
+                        material = material,
+                        bounds = p.bounds,
+                        ..
+                    },
+                );
+                at += n;
+            }
+        }
+        p.piece_count = plan.piece_count - p.first_piece;
+    }
+
+    // Where every piece goes, and the kernels' blocks.
+    var vblocks: u32 = 0;
+    var iblocks: u32 = 0;
+    for (k in 0..plan.piece_count)
+    {
+        let pc = &plan.pieces[k];
+        pc.out_vertex = plan.vertices;
+        pc.out_index = plan.indices;
+        plan.vertices += pc.vertex_count;
+        plan.indices += pc.index_count + (pc.index_count & 1);   // every mesh's indices start even
+        vblocks += (pc.vertex_count + BLOCK - 1) / BLOCK;
+        iblocks += (pc.index_count + BLOCK - 1) / BLOCK;
+    }
+    if (plan.piece_count > data.MAX_MESHES)
+    {
+        return failed(st, "more meshes than the renderer holds");
+    }
+    let materials = nmat + select(plan.default_material != gltf.NONE, u32(1), u32(0));
+
+    // Instances: count them first.
+    let nnodes = trunc(u32, len(g.nodes));
+    var instances: u32 = 0;
+    let stack = mem.alloc(arena, u32, u64(nnodes) + 1);
+    let worlds = mem.alloc(arena, f32x4x4, u64(nnodes) + 1);
+    if (nnodes == 0)
+    {
+        instances = plan.piece_count;
+    }
+    else
+    {
+        for (i in 0..nnodes)
+        {
+            let m = g.nodes[i].mesh;
+            if (u64(m) >= len(g.meshes)) { continue; }
+            let gm = &g.meshes[m];
+            for (q in gm.first_primitive..gm.first_primitive + gm.primitive_count)
+            {
+                instances += plan.prims[q].piece_count;
+            }
+        }
+    }
+    // (A node reached twice through the hierarchy counts once here; the walk
+    // below stops at the count, so a malformed graph cannot overrun.)
+
+    let lay = layout(plan.vertices, plan.indices, plan.piece_count, materials, instances);
+    let file = mem.alloc(arena, u8, lay.size);
+    // Each section's padding is zero (the kernels write the rest).
+    for (k in 0..lay.section_count)
+    {
+        let sec = lay.sections[k];
+        if (sec.size >= 16)
+        {
+            zero_words(slice(ptr_cast(u32, file[sec.offset + sec.size - 16..].ptr), 4));
+        }
+    }
+    let s_pos = lay.sections[0];
+    let s_attr = lay.sections[1];
+    let s_idx = lay.sections[2];
+    let s_mesh = lay.sections[3];
+    let s_mat = lay.sections[4];
+    let s_inst = lay.sections[5];
+    let out_pos = slice(ptr_cast(u32x2, file[s_pos.offset..].ptr), u64(plan.vertices));
+    let out_attr = slice(ptr_cast(data.VertexAttr, file[s_attr.offset..].ptr), u64(plan.vertices));
+    let out_idx = slice(ptr_cast(u16, file[s_idx.offset..].ptr), u64(plan.indices));
+    let out_mesh = slice(ptr_cast(Mesh, file[s_mesh.offset..].ptr), u64(plan.piece_count));
+    let out_mat = slice(ptr_cast(data.Material, file[s_mat.offset..].ptr), u64(materials));
+    let out_inst = slice(ptr_cast(Instance, file[s_inst.offset..].ptr), u64(instances));
+
+    // The jobs.
+    let vjobs = mem.alloc(arena, VertexJob, u64(plan.piece_count));
+    let ijobs = mem.alloc(arena, IndexJob, u64(plan.piece_count));
+    let vb = mem.alloc(arena, Block, u64(vblocks));
+    let ib = mem.alloc(arena, Block, u64(iblocks));
+    var nvb: u32 = 0;
+    var nib: u32 = 0;
+    for (k in 0..plan.piece_count)
+    {
+        let pc = &plan.pieces[k];
+        let p = &plan.prims[pc.prim];
+        var job = VertexJob{
+            center_scale = f32x4(pc.bounds.xyz, 0.5 / pc.bounds.w),
+            pos = p.pos.offset / 4,
+            pos_stride = p.pos.stride / 4,
+            first = pc.first,
+            remapped = pc.remapped,
+            out = pc.out_vertex,
+            ..
+        };
+        if (p.has_nrm)
+        {
+            job.nrm = p.nrm.offset / 4;
+            job.nrm_stride = p.nrm.stride / 4;
+        }
+        else
+        {
+            job.nrm = p.nrm_computed;
+            job.nrm_stride = 3;
+            job.nrm_computed = 1;
+        }
+        if (p.has_uv)
+        {
+            let (kind, at, stride) = uv_stream(p.uv);
+            job.uv_kind = kind;
+            job.uv = at;
+            job.uv_stride = stride;
+        }
+        vjobs[k] = job;
+        ijobs[k] = IndexJob{
+            kind = pc.index_kind,
+            src = pc.index_src,
+            out = pc.out_index,
+            _pad = 0,
+        };
+        var s: u32 = 0;
+        while (s < pc.vertex_count)
+        {
+            vb[nvb] = Block{
+                job = k,
+                start = s,
+                count = min(BLOCK, pc.vertex_count - s),
+                _pad = 0,
+            };
+            nvb += 1;
+            s += BLOCK;
+        }
+        s = 0;
+        while (s < pc.index_count)
+        {
+            ib[nib] = Block{ job = k, start = s, count = min(BLOCK, pc.index_count - s), _pad = 0 };
+            nib += 1;
+            s += BLOCK;
+        }
+    }
+    let t2 = time.now_ns();
+    st.plan_ns = t2 - t1;
+
+    // Encode, on every core.
+    let words = slice(ptr_cast(f32, bin.ptr), len(bin) / 4);
+    let uwords = slice(ptr_cast(u32, bin.ptr), len(bin) / 4);
+    let shorts = slice(ptr_cast(u16, bin.ptr), len(bin) / 2);
+    if (nvb > 0)
+    {
+        cpu.dispatch(
+            pool,
+            encode_vertices,
+            nvb * 64,   // a workgroup per block
+            vb,
+            vjobs,
+            words,
+            shorts,
+            bin,
+            plan.computed,
+            plan.remap,
+            slice(ptr_cast(u32, out_pos.ptr), len(out_pos) * 2),
+            slice(ptr_cast(u32, out_attr.ptr), len(out_attr) * 2),
+        );
+    }
+    if (nib > 0)
+    {
+        cpu.dispatch(
+            pool,
+            encode_indices,
+            nib * 64,
+            ib,
+            ijobs,
+            uwords,
+            shorts,
+            bin,
+            plan.split,
+            slice(ptr_cast(u32, file[s_idx.offset..].ptr), u64(s_idx.size / 4)),
+        );
+    }
+    let t3 = time.now_ns();
+    st.encode_ns = t3 - t2;
+
+    // Records.
+    for (k in 0..plan.piece_count)
+    {
+        let pc = &plan.pieces[k];
+        var m = Mesh{
+            first_index = pc.out_index,
+            index_count = pc.index_count,
+            vertex_offset = pc.out_vertex,
+            vertex_count = pc.vertex_count,
+            bounds = pc.bounds,
+            material = pc.material,
+            lod_count = 1,
+            ..
+        };
+        m.lods[0] = data.Lod{
+            first_index = pc.out_index,
+            index_count = pc.index_count,
+            error = 0.0,
+        };
+        out_mesh[k] = m;
+    }
+    for (i in 0..nmat)
+    {
+        let gm = &g.materials[i];
+        let rough = u32(round(clamp(gm.roughness, 0.0, 1.0) * 255.0));
+        let metal = u32(round(clamp(gm.metallic, 0.0, 1.0) * 255.0));
+        out_mat[i] = data.Material{
+            base_color = data.pack_rgba8(gm.base_color),
+            params = rough | (metal << 8),
+        };
+    }
+    if (plan.default_material != gltf.NONE)
+    {
+        // glTF's default
+        out_mat[nmat] = data.Material{ base_color = 0xFFFFFFFF, params = 255 | (255 << 8) };
+    }
+
+    // Instances: walk the hierarchy from the scene's roots.
+    var placed: u32 = 0;
+    var lo = f32x3(3.0e38);
+    var hi = f32x3(-3.0e38);
+    if (nnodes == 0)
+    {
+        for (k in 0..plan.piece_count)
+        {
+            let pc = &plan.pieces[k];
+            out_inst[k] = Instance{
+                pos_scale = f32x4(0.0, 0.0, 0.0, 1.0),
+                rotation = data.pack_quat(f32x4(0.0, 0.0, 0.0, 1.0)),
+                mesh = k,
+                material = pc.material,
+            };
+            lo = min(lo, pc.bounds.xyz - pc.bounds.w);
+            hi = max(hi, pc.bounds.xyz + pc.bounds.w);
+        }
+        placed = plan.piece_count;
+    }
+    else
+    {
+        var visited: u32 = 0;
+        for (r in 0..len(g.roots))
+        {
+            var depth: u32 = 1;
+            stack[0] = g.roots[r];
+            worlds[0] = g.nodes[g.roots[r]].local;
+            while (depth > 0 && visited <= nnodes * 2)
+            {
+                depth -= 1;
+                visited += 1;
+                let ni = stack[depth];
+                let world = worlds[depth];
+                let node = &g.nodes[ni];
+                if (u64(node.mesh) < len(g.meshes))
+                {
+                    let pl = decompose(world);
+                    let rot = data.pack_quat(pl.rotation);
+                    let gm = &g.meshes[node.mesh];
+                    for (q in gm.first_primitive..gm.first_primitive + gm.primitive_count)
+                    {
+                        let p = &plan.prims[q];
+                        for (k in p.first_piece..p.first_piece + p.piece_count)
+                        {
+                            if (placed >= instances) { continue; }
+                            let pc = &plan.pieces[k];
+                            out_inst[placed] = Instance{
+                                pos_scale = pl.pos_scale,
+                                rotation = rot,
+                                mesh = k,
+                                material = pc.material,
+                            };
+                            placed += 1;
+                            let c = rotate_host(pl.rotation, pc.bounds.xyz * pl.pos_scale.w)
+                                + pl.pos_scale.xyz;
+                            let rad = pc.bounds.w * pl.pos_scale.w;
+                            lo = min(lo, c - rad);
+                            hi = max(hi, c + rad);
+                        }
+                    }
+                }
+                for (ci in 0..node.child_count)
+                {
+                    if (depth > nnodes) { break; }
+                    let child = g.children[node.first_child + ci];
+                    stack[depth] = child;
+                    worlds[depth] = world * g.nodes[child].local;
+                    depth += 1;
+                }
+            }
+        }
+    }
+    // Instances the walk did not reach (a node with a mesh outside the scene)
+    // are dropped: the count shrinks.
+    let section_table = slice(
+        ptr_cast(Section, file[size_of(Header)..].ptr),
+        u64(lay.section_count),
+    );
+    for (i in 0..lay.section_count) { section_table[i] = lay.sections[i]; }
+    section_table[5].count = placed;
+    let h = slice(ptr_cast(Header, file.ptr), 1);
+    h[0] = Header{
+        magic = MAGIC,
+        version = VERSION,
+        converter = CONVERTER,
+        section_count = lay.section_count,
+        source_hash = u32x2(0, 0),
+        source_size = u32x2(trunc(u32, len(glb)), trunc(u32, len(glb) >> 32)),
+        file_size = trunc(u32, lay.size),
+        vertex_count = plan.vertices,
+        index_count = plan.indices,
+        mesh_count = plan.piece_count,
+        material_count = materials,
+        instance_count = placed,
+        flags = 0,
+        _pad = 0,
+        bounds = select(placed > 0, data.bounds_of(lo, hi), f32x4(0.0, 0.0, 0.0, 1.0)),
+    };
+    let t4 = time.now_ns();
+    st.finish_ns = t4 - t3;
+    st.total_ns = t4 - t0;
+    st.file_bytes = lay.size;
+    st.vertices = plan.vertices;
+    st.indices = plan.indices;
+    st.meshes = plan.piece_count;
+    st.materials = materials;
+    st.instances = placed;
+    return Result{ bytes = file, ok = true, message = "", stats = st };
+}
+
+// Stamps the source's hash into a converted file's header.
+pub fn set_source_hash(file: []u8, h: u32x2)
+{
+    let hdr = slice(ptr_cast(Header, file.ptr), 1);
+    hdr[0].source_hash = h;
+}
