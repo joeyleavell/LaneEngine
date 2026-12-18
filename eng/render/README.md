@@ -14,11 +14,14 @@ A GPU-driven renderer with a fixed frame, on Lane's GPU library (`std.gpu`, Lane
 |---|---|---|
 | `data` | Every GPU table and per-frame struct, defined once; packing helpers (host encode, GPU decode) | yes, tested |
 | `graph` | Frame-graph description and `bake`, which computes every barrier and layout transition at compile time, as `gpu.Stages` / `gpu.Access` / `gpu.Layout` | yes, tested |
-| `frame` | This renderer's passes and resources, and its baked variants `GBUFFER` and `GBUFFER_READBACK` | yes, tested |
+| `frame` | This renderer's passes and resources, and its baked variants `GBUFFER`, `GBUFFER_READBACK` and `GBUFFER_PRESENT` | yes, tested |
 | `kernels` | `apply_updates`, `build_draws` | yes, tested on the interpreter, AVX2 and the GPU |
-| `stages` | G-buffer `vertex` / `fragment` stages | yes (Lane's spec §9.4) |
+| `stages` | G-buffer `vertex` / `fragment` stages, and the compose pass's (the G-buffer, lit, into the swapchain image) | yes (Lane's spec §9.4) |
+| `shapes` | Procedural cube and sphere meshes, hue colors | yes |
 | `camera` | `look_at`, reverse-Z infinite `perspective`, quaternions | yes, tested |
-| `render` (this directory) | The renderer on Lane's GPU library (`std.gpu`): startup, loading, the frame | yes; `samples/gbuffer` renders, clean under validation |
+| `render` (this directory) | The renderer on Lane's GPU library (`std.gpu`): startup, loading, the frame, presenting, resizing | yes; `samples/gbuffer` and `samples/window` render, clean under validation |
+
+The window is `eng.platform.window` (Win32, from Lane: the class's procedure is `DefWindowProcA` itself, since Lane has no function-pointer values yet; input comes from the message loop).
 
 ## Data model
 
@@ -45,12 +48,15 @@ apply_updates   compute    objects  ← this slot's updates
 build_draws     compute    draws    ← objects × meshes     (culling goes here)
 gbuffer         graphics   albedo, normal, depth ← one indirect multi-draw
 [readback]      transfer   targets → host-visible buffer  (GBUFFER_READBACK only)
+[compose]       graphics   albedo, normal → swapchain image  (GBUFFER_PRESENT only)
+[present]       -          swapchain image → presentation    (GBUFFER_PRESENT only)
 ```
 
 - **Baked at compile time.** `graph.bake` walks the passes twice: once to learn the state a frame leaves things in, once to produce the steady-state barriers. The result is a `const`; see `frame.lane`'s tests for what it produces. Variants are separate constants, and you pick one at startup.
 - **Recorded once.** Each frame slot's command buffer is recorded at startup and resubmitted every frame. Kernels dispatch over the tables' full capacity, and lanes past the live count turn off, so nothing in a command buffer depends on the scene.
-- **The CPU's frame:** wait for the slot, append updates, write the header (view and counts), `gpu.submit`. 1024 objects with 64 updates a frame cost **≈40–60 µs** per frame on the CPU, and it is the same work every frame.
-- **Validated.** The sample runs clean under the Khronos validation layer, synchronization validation included.
+- **In a window.** The swapchain image is a graph resource of its own kind: every frame starts with a newly acquired image (its first barrier chains from the acquire semaphore's color-output stage) and ends in `present`. There is one recorded command buffer per frame slot and swapchain image; `end_frame` acquires, submits the buffer for that slot and image (waiting on the slot's acquire semaphore, signaling the timeline and the image's render semaphore) and presents. A resize, or an out-of-date or suboptimal swapchain, waits for the GPU, makes the swapchain and targets again and records every buffer again.
+- **The CPU's frame:** wait for the slot, append updates, write the header (view and counts), `gpu.submit`. 1024 objects with 64 updates a frame cost **≈40–60 µs** per frame on the CPU, and it is the same work every frame. In `samples/window`, with all 1024 objects updated every frame (a quaternion each), acquire, submit and present: **≈180–200 µs**, at the display's rate (≈144 fps here).
+- **Validated.** Both samples run clean under the Khronos validation layer, synchronization validation included; `samples/window --frames 300 --resize` exercises a resize too.
 
 ## What this needs from Lane
 

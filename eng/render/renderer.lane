@@ -7,7 +7,9 @@
 //   begin_frame   wait until the slot's previous submit is done
 //   set_object    append a row change to the slot's upload buffer
 //   end_frame     write the frame header (view, counts), submit the slot's
-//                 pre-recorded command buffer
+//                 pre-recorded command buffer (in a window: acquire a swapchain
+//                 image first, submit the buffer recorded for that slot and
+//                 image, and present)
 //
 // The scene lives in one device-local buffer (eng.render.data's tables); the
 // CPU keeps only counts. Draws are built on the GPU from the object table and
@@ -16,6 +18,7 @@
 import std.gpu;
 import std.mem;
 import std.io;
+import std.time;
 import eng.render.data;
 import eng.render.graph;
 import eng.render.frame;
@@ -76,6 +79,24 @@ const COUNT_OFFSET: u64 = size_of(data.View);
 
 const STAGING_SIZE: u64 = 64 << 20;
 
+pub const MAX_IMAGES: u32 = 8;   // swapchain images
+
+// What to make. With a window (hwnd), the frame ends in the window; without
+// one it stays on the GPU, or is read back for the CPU.
+pub struct Desc
+{
+    width: u32,   // without a window; a window's swapchain has the window's size
+    height: u32,
+    readback: bool = false,
+    validation: bool = false,
+    hinstance: *void = null,
+    hwnd: *void = null,
+}
+
+// The compose pass's light (direction toward it) and sky color.
+const LIGHT = f32x4(0.4, 0.8, 0.45, 0.0);
+const SKY = f32x4(0.18, 0.22, 0.3, 1.0);
+
 // ---------------------------------------------------------------------------
 
 // The scene buffer's tables as ranges: what push constants hand to kernels and stages.
@@ -102,17 +123,31 @@ pub struct Renderer
     upload: gpu.Buffer,      // data.FRAMES slots of data.FrameUpload
     staging: gpu.Buffer,     // load-time copies
     readback: gpu.Buffer,    // the G-buffer, when the graph reads it back
-    targets: [6]gpu.Image,   // indexed by frame.Res; the buffers' entries are none
+    targets: [7]gpu.Image,   // indexed by frame.Res; the buffers' entries are none
 
     apply: gpu.Pipeline,
     build: gpu.Pipeline,
     gbuffer: gpu.Pipeline,
 
     frame_cmds: [data.FRAMES]gpu.CommandBuffer,   // recorded once, submitted every frame
+
+    // Presenting: one command buffer per frame slot and swapchain image
+    // ([slot * MAX_IMAGES + image]), recorded once, and re-recorded on resize.
+    presenting: bool,
+    surface: gpu.Surface,
+    swapchain: gpu.Swapchain,
+    image_count: u32,
+    compose: gpu.Pipeline,
+    present_cmds: [data.FRAMES * MAX_IMAGES]gpu.CommandBuffer,
+    acquired: [data.FRAMES]gpu.Semaphore,   // binary: the slot's swapchain image can be written
+    rendered: [MAX_IMAGES]gpu.Semaphore,    // binary: the image's frame is done, present it
+    resize_needed: bool,
+    waited_ns: u64,   // in the last end_frame, blocked on acquire (the display's pace), not working
+
     load_cmd: gpu.CommandBuffer,
     timeline: gpu.Semaphore,
-    submitted: u64,                               // the timeline value of the last submit
-    slot_done: [data.FRAMES]u64,                  // the value each slot's last submit signals
+    submitted: u64,                // the timeline value of the last submit
+    slot_done: [data.FRAMES]u64,   // the value each slot's last submit signals
     frame: u64,
 
     // All the CPU knows about the scene.
@@ -300,12 +335,47 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass)
         {
             // Only the barrier: the CPU reads after waiting on the timeline.
         }
+        case frame.Pass.compose:
+        {
+            let colors: [1]gpu.Attachment = [
+                gpu.Attachment{
+                    image = target(r, frame.Res.swapchain),
+                    load = gpu.Load.dont_care,
+                    ..
+                },
+            ];
+            gpu.begin_rendering(
+                dev,
+                cmd,
+                gpu.Rendering{ width = r.width, height = r.height, colors = colors[..], .. },
+            );
+            gpu.set_viewport(
+                dev,
+                cmd,
+                gpu.Viewport{ width = f32(r.width), height = f32(r.height), .. },
+            );
+            gpu.set_scissor(dev, cmd, 0, 0, r.width, r.height);
+            gpu.bind_pipeline(dev, cmd, r.compose);
+            var push = gpu.push_constants(
+                stages.compose_vs,
+                bitcast(tex2d<f32x4>, gpu.texture(target(r, frame.Res.albedo))),
+                bitcast(tex2d<f32x2>, gpu.texture(target(r, frame.Res.normal))),
+                LIGHT,
+                SKY,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.draw(dev, cmd, 3, 1, 0, 0);
+            gpu.end_rendering(dev, cmd);
+        }
+        case frame.Pass.present:
+        {
+            // Only the barrier: the present waits on the frame's semaphore.
+        }
     }
 }
 
-fn record_frame(r: *Renderer, s: u32) -> bool
+fn record_frame(r: *Renderer, cmd: gpu.CommandBuffer, s: u32) -> bool
 {
-    let cmd = r.frame_cmds[s];
     if (!ok(r.dev, gpu.begin(r.dev, cmd, gpu.Record.reusable), "begin")) { return false; }
     for (p in 0..r.graph.pass_count)
     {
@@ -317,6 +387,27 @@ fn record_frame(r: *Renderer, s: u32) -> bool
         record_pass(r, cmd, s, bitcast(frame.Pass, r.graph.passes[p]));
     }
     return ok(r.dev, gpu.end(r.dev, cmd), "end");
+}
+
+// Every command buffer a frame can submit. In a window: one per slot and
+// swapchain image, each with that image as the swapchain resource.
+fn record_all(r: *Renderer) -> bool
+{
+    for (s in 0..data.FRAMES)
+    {
+        if (!r.presenting)
+        {
+            if (!record_frame(r, r.frame_cmds[s], s)) { return false; }
+            continue;
+        }
+        let images = gpu.swapchain_images(r.dev, r.swapchain);
+        for (i in 0..r.image_count)
+        {
+            r.targets[bitcast(u8, frame.Res.swapchain)] = images[i];
+            if (!record_frame(r, r.present_cmds[s * MAX_IMAGES + i], s)) { return false; }
+        }
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -372,18 +463,33 @@ fn stage_bytes(r: *Renderer, at: u64, src: []const u8)
 // ---------------------------------------------------------------------------
 // Startup
 
-pub fn create(
-    arena: *mem.Arena,
-    width: u32,
-    height: u32,
-    with_readback: bool,
-    validation: bool,
-) -> (Renderer, bool)
+pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
 {
-    let (dev, made) = gpu.create_device(arena, gpu.DeviceDesc{ validation = validation, .. });
-    var r = Renderer{ dev = dev, width = width, height = height, .. };
+    let presenting = desc.hwnd != null;
+    let (dev, made) = gpu.create_device(
+        arena,
+        gpu.DeviceDesc{ validation = desc.validation, swapchain = presenting, .. },
+    );
+    var r = Renderer{
+        dev = dev,
+        width = desc.width,
+        height = desc.height,
+        presenting = presenting,
+        ..
+    };
     if (!ok(dev, made, "create_device")) { return (r, false); }
-    r.graph = select(with_readback, frame.GBUFFER_READBACK, frame.GBUFFER);
+    r.graph = frame.GBUFFER;
+    if (desc.readback) { r.graph = frame.GBUFFER_READBACK; }
+    if (presenting) { r.graph = frame.GBUFFER_PRESENT; }
+
+    // The window's swapchain decides the size.
+    if (presenting)
+    {
+        let (surface, se) = gpu.create_surface_win32(dev, desc.hinstance, desc.hwnd);
+        if (!ok(dev, se, "surface")) { return (r, false); }
+        r.surface = surface;
+        if (!make_swapchain(&r)) { return (r, false); }
+    }
 
     // Buffers.
     let (scene, e1) = gpu.create_buffer(
@@ -418,7 +524,7 @@ pub fn create(
     let (readback, e4) = gpu.create_buffer(
         dev,
         gpu.BufferDesc{
-            size = select(with_readback, u64(width) * u64(height) * 8, u64(256)),
+            size = select(desc.readback, u64(desc.width) * u64(desc.height) * 8, u64(256)),
             usage = gpu.BufferUsage{ copy_dst = 1, .. },
             memory = gpu.Memory.readback,
             name = "readback",
@@ -450,56 +556,9 @@ pub fn create(
         draws = gpu.range(scene, SCENE.draws, u64(data.MAX_OBJECTS) * size_of(data.DrawIndexed)),
     };
 
-    // Render targets.
-    let color_usage = gpu.ImageUsage{
-        color_target = 1,
-        sampled = 1,
-        copy_src = u1(with_readback),
-        ..
-    };
-    let (albedo, i1) = gpu.create_image(
-        dev,
-        gpu.ImageDesc{
-            format = ALBEDO_FORMAT,
-            usage = color_usage,
-            width = width,
-            height = height,
-            name = "albedo",
-            ..
-        },
-    );
-    let (normal, i2) = gpu.create_image(
-        dev,
-        gpu.ImageDesc{
-            format = NORMAL_FORMAT,
-            usage = color_usage,
-            width = width,
-            height = height,
-            name = "normal",
-            ..
-        },
-    );
-    let (depth, i3) = gpu.create_image(
-        dev,
-        gpu.ImageDesc{
-            format = DEPTH_FORMAT,
-            usage = gpu.ImageUsage{ depth_target = 1, sampled = 1, .. },
-            width = width,
-            height = height,
-            name = "depth",
-            ..
-        },
-    );
-    if (!ok(dev, i1, "albedo") || !ok(dev, i2, "normal") || !ok(dev, i3, "depth"))
-    {
-        return (r, false);
-    }
-    r.targets[bitcast(u8, frame.Res.albedo)] = albedo;
-    r.targets[bitcast(u8, frame.Res.normal)] = normal;
-    r.targets[bitcast(u8, frame.Res.depth)] = depth;
-
     // Pipelines. gpu.check_pipeline is a compile-time check that the stages link.
     gpu.check_pipeline(stages.gbuffer_vs, stages.gbuffer_fs);
+    gpu.check_pipeline(stages.compose_vs, stages.compose_fs);
     let (apply, p1) = gpu.create_compute_pipeline(
         dev,
         gpu.ComputeDesc{
@@ -551,13 +610,57 @@ pub fn create(
     r.apply = apply;
     r.build = build;
     r.gbuffer = gbuffer;
+    if (presenting)
+    {
+        let out: [1]gpu.ColorTarget = [
+            gpu.ColorTarget{ format = gpu.swapchain_format(dev, r.swapchain), .. },
+        ];
+        let (compose, p4) = gpu.create_graphics_pipeline(
+            dev,
+            gpu.GraphicsDesc{
+                vs = gpu.StageCode{
+                    code = gpu.spirv(stages.compose_vs),
+                    entry = gpu.stage_info(stages.compose_vs).name,
+                },
+                fs = gpu.StageCode{
+                    code = gpu.spirv(stages.compose_fs),
+                    entry = gpu.stage_info(stages.compose_fs).name,
+                },
+                colors = out[..],
+                cull = gpu.Cull.none,
+                name = "compose",
+                ..
+            },
+        );
+        if (!ok(dev, p4, "compose pipeline")) { return (r, false); }
+        r.compose = compose;
+    }
 
-    // Commands and the timeline.
+    // Commands, semaphores and the timeline.
     for (s in 0..data.FRAMES)
     {
         let (cmd, e) = gpu.create_command_buffer(dev);
         if (!ok(dev, e, "command buffer")) { return (r, false); }
         r.frame_cmds[s] = cmd;
+        if (!presenting) { continue; }
+        let (sem, se) = gpu.create_binary(dev);
+        if (!ok(dev, se, "semaphore")) { return (r, false); }
+        r.acquired[s] = sem;
+        for (i in 0..MAX_IMAGES)
+        {
+            let (pc, pe) = gpu.create_command_buffer(dev);
+            if (!ok(dev, pe, "command buffer")) { return (r, false); }
+            r.present_cmds[s * MAX_IMAGES + i] = pc;
+        }
+    }
+    if (presenting)
+    {
+        for (i in 0..MAX_IMAGES)
+        {
+            let (sem, se) = gpu.create_binary(dev);
+            if (!ok(dev, se, "semaphore")) { return (r, false); }
+            r.rendered[i] = sem;
+        }
     }
     let (load_cmd, e5) = gpu.create_command_buffer(dev);
     let (timeline, e6) = gpu.create_timeline(dev, 0);
@@ -565,16 +668,91 @@ pub fn create(
     r.load_cmd = load_cmd;
     r.timeline = timeline;
 
-    // Images into the layouts a frame starts in.
-    if (!begin_load(&r)) { return (r, false); }
-    record_barriers(&r, r.load_cmd, r.graph.init[0..r.graph.init_count]);
-    if (!end_load(&r)) { return (r, false); }
+    if (!make_targets(&r)) { return (r, false); }
+    return (r, record_all(&r));
+}
 
-    for (s in 0..data.FRAMES)
-    {
-        if (!record_frame(&r, s)) { return (r, false); }
-    }
-    return (r, true);
+fn make_swapchain(r: *Renderer) -> bool
+{
+    let (sc, e) = gpu.create_swapchain(
+        r.dev,
+        gpu.SwapchainDesc{
+            surface = r.surface,
+            width = r.width,
+            height = r.height,
+            format = gpu.Format.bgra8_srgb,
+            old = r.swapchain,
+            ..
+        },
+    );
+    if (!ok(r.dev, e, "swapchain")) { return false; }
+    r.swapchain = sc;
+    let size = gpu.swapchain_size(r.dev, sc);
+    r.width = size.x;
+    r.height = size.y;
+    r.image_count = trunc(u32, len(gpu.swapchain_images(r.dev, sc)));
+    return r.image_count <= MAX_IMAGES;
+}
+
+// The G-buffer targets at the current size, in the layouts a frame starts in.
+fn make_targets(r: *Renderer) -> bool
+{
+    let dev = r.dev;
+    let color_usage = gpu.ImageUsage{ color_target = 1, sampled = 1, copy_src = 1, .. };
+    let (albedo, i1) = gpu.create_image(
+        dev,
+        gpu.ImageDesc{
+            format = ALBEDO_FORMAT,
+            usage = color_usage,
+            width = r.width,
+            height = r.height,
+            name = "albedo",
+            ..
+        },
+    );
+    let (normal, i2) = gpu.create_image(
+        dev,
+        gpu.ImageDesc{
+            format = NORMAL_FORMAT,
+            usage = color_usage,
+            width = r.width,
+            height = r.height,
+            name = "normal",
+            ..
+        },
+    );
+    let (depth, i3) = gpu.create_image(
+        dev,
+        gpu.ImageDesc{
+            format = DEPTH_FORMAT,
+            usage = gpu.ImageUsage{ depth_target = 1, sampled = 1, .. },
+            width = r.width,
+            height = r.height,
+            name = "depth",
+            ..
+        },
+    );
+    if (!ok(dev, i1, "albedo") || !ok(dev, i2, "normal") || !ok(dev, i3, "depth")) { return false; }
+    r.targets[bitcast(u8, frame.Res.albedo)] = albedo;
+    r.targets[bitcast(u8, frame.Res.normal)] = normal;
+    r.targets[bitcast(u8, frame.Res.depth)] = depth;
+    if (!begin_load(r)) { return false; }
+    record_barriers(r, r.load_cmd, r.graph.init[0..r.graph.init_count]);
+    return end_load(r);
+}
+
+// After the window's size changed: a new swapchain and targets at the new
+// size, and every frame's command buffers recorded again. Waits for the GPU.
+pub fn resize(r: *Renderer) -> bool
+{
+    if (!r.presenting) { return true; }
+    r.resize_needed = false;
+    if (!ok(r.dev, gpu.wait_idle(r.dev), "wait_idle")) { return false; }
+    gpu.destroy_image(r.dev, target(r, frame.Res.albedo));
+    gpu.destroy_image(r.dev, target(r, frame.Res.normal));
+    gpu.destroy_image(r.dev, target(r, frame.Res.depth));
+    if (!make_swapchain(r) || !make_targets(r)) { return false; }
+    return record_all(r);
 }
 
 // Everything the renderer made goes with the device.
@@ -737,7 +915,52 @@ pub fn end_frame(r: *Renderer, view: data.View) -> bool
         update_count = r.pending,
         _pad = u32x2(0, 0),
     };
-    if (!submit(r, r.frame_cmds[s])) { return false; }
+    if (!r.presenting)
+    {
+        if (!submit(r, r.frame_cmds[s])) { return false; }
+    }
+    else
+    {
+        if (r.resize_needed && !resize(r)) { return false; }
+        let before = time.now_ns();
+        let (first_image, first_got) = gpu.acquire(r.dev, r.swapchain, r.acquired[s]);
+        r.waited_ns = time.now_ns() - before;
+        var image = first_image;   // `var (a, b) = f();` does not parse yet
+        var got = first_got;
+        if (got == gpu.Acquire.out_of_date)
+        {
+            if (!resize(r)) { return false; }
+            let (again, got2) = gpu.acquire(r.dev, r.swapchain, r.acquired[s]);
+            image = again;
+            got = got2;
+        }
+        if (got != gpu.Acquire.ok && got != gpu.Acquire.suboptimal)
+        {
+            io.print("render: acquire failed\n");
+            return false;
+        }
+        r.resize_needed = got == gpu.Acquire.suboptimal;
+        r.submitted += 1;
+        let waits: [1]gpu.Wait = [
+            gpu.Wait{ semaphore = r.acquired[s], stages = gpu.Stages{ color_output = 1, .. } },
+        ];
+        let signals: [2]gpu.Signal = [
+            gpu.Signal{ semaphore = r.timeline, value = r.submitted },
+            gpu.Signal{ semaphore = r.rendered[image] },
+        ];
+        let e = gpu.submit(r.dev, r.present_cmds[s * MAX_IMAGES + image], waits[..], signals[..]);
+        if (!ok(r.dev, e, "submit")) { return false; }
+        let shown = gpu.present(r.dev, r.swapchain, image, r.rendered[image]);
+        if (shown == gpu.Acquire.out_of_date || shown == gpu.Acquire.suboptimal)
+        {
+            r.resize_needed = true;
+        }
+        else if (shown != gpu.Acquire.ok)
+        {
+            io.print("render: present failed\n");
+            return false;
+        }
+    }
     r.slot_done[s] = r.submitted;
     r.frame += 1;
     return true;
