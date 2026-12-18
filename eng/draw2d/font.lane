@@ -29,10 +29,12 @@ pub struct Glyph
 pub struct Font
 {
     glyphs: [95]Glyph,
-    size: f32,      // pixels per em
-    ascent: f32,    // pixels above the baseline
-    descent: f32,   // pixels below it (positive)
+    size: f32,         // pixels per em
+    ascent: f32,       // pixels above the baseline
+    descent: f32,      // pixels below it (positive)
     line_height: f32,
+    cap_height: f32,   // the height of capitals above the baseline: to center text on
+
     texture: u32,   // the atlas's bindless index
     atlas: gpu.Image,
 }
@@ -54,6 +56,7 @@ struct Ttf
     ascent: f32,
     descent: f32,
     line_gap: f32,
+    cap_height: f32,
 }
 
 fn u8_at(d: []const u8, at: u64) -> u32 { return u32(d[at]); }
@@ -96,6 +99,10 @@ fn open_ttf(d: []const u8) -> (Ttf, bool)
     t.descent = f32(-i16_at(d, hhea + 6));
     t.line_gap = f32(i16_at(d, hhea + 8));
     t.hmetrics = u16_at(d, hhea + 34);
+    // OS/2 version 2 and later give the capitals' height; else about 70% of the ascent.
+    t.cap_height = t.ascent * 0.7;
+    let (os2, h7) = table(d, "OS/2");
+    if (h7 && u16_at(d, os2) >= 2) { t.cap_height = f32(i16_at(d, os2 + 88)); }
     t.loca = loca;
     t.glyf = glyf;
     t.hmtx = hmtx;
@@ -481,6 +488,86 @@ fn accumulate(acc: []f32, w: u32, h: u32, p0: f32x2, p1: f32x2)
 // ---------------------------------------------------------------------------
 // Loading
 
+// Where the next glyph goes in an atlas `size` texels square, packed in rows.
+struct Packer
+{
+    atlas: []u8,
+    size: u32,
+    pen: u32x2,
+    row_height: u32,
+}
+
+// Glyph g at `scale` (pixels per font unit), rasterized into the packer's
+// atlas. False when the atlas is full.
+fn pack_glyph(
+    arena: *mem.Arena,
+    t: *const Ttf,
+    g: u32,
+    scale: f32,
+    p: *Packer,
+    lines: *Lines,
+) -> (Glyph, bool)
+{
+    var glyph = Glyph{ advance = advance_of(t, g) * scale, .. };
+    lines.count = 0;
+    outline(arena, t, g, scale, f32x2(0.0, 0.0), lines, 0);
+    if (lines.count == 0) { return (glyph, true); }
+    // The bitmap: the outline's box, a pixel of margin around it.
+    var lo = f32x2(1.0e9, 1.0e9);
+    var hi = f32x2(-1.0e9, -1.0e9);
+    for (i in 0..lines.count)
+    {
+        let s = lines.items[i];
+        lo = min(lo, min(s.xy, s.zw));
+        hi = max(hi, max(s.xy, s.zw));
+    }
+    let origin = floor(lo) - 1.0;
+    let w = u32(ceil(hi.x) - origin.x) + 2;
+    let h = u32(ceil(hi.y) - origin.y) + 2;
+    if (p.pen.x + w + 1 > p.size)
+    {
+        p.pen = u32x2(1, p.pen.y + p.row_height + 1);
+        p.row_height = 0;
+    }
+    if (p.pen.y + h + 1 > p.size) { return (glyph, false); }
+    // Taken back after this glyph; memory the arena hands out again is not
+    // zeroed, so clear it.
+    let mark = arena.used;
+    let acc = mem.alloc(arena, f32, u64(w) * u64(h) + 4);
+    for (i in 0..len(acc)) { acc[i] = 0.0; }
+    for (i in 0..lines.count)
+    {
+        let s = lines.items[i];
+        accumulate(acc, w, h, s.xy - origin, s.zw - origin);
+    }
+    var sum: f32 = 0.0;
+    for (y in 0..h)
+    {
+        for (x in 0..w)
+        {
+            sum += acc[u64(y) * u64(w) + u64(x)];
+            let coverage = min(abs(sum), 1.0);
+            p.atlas[u64(p.pen.y + y) * u64(p.size) + u64(p.pen.x + x)] = trunc(
+                u8,
+                u32(coverage * 255.0 + 0.5),
+            );
+        }
+    }
+    arena.used = mark;
+    let a = f32(p.size);
+    glyph.uv = f32x4(
+        f32(p.pen.x) / a,
+        f32(p.pen.y) / a,
+        f32(p.pen.x + w) / a,
+        f32(p.pen.y + h) / a,
+    );
+    glyph.offset = origin;
+    glyph.size = f32x2(f32(w), f32(h));
+    p.pen.x += w + 1;
+    p.row_height = max(p.row_height, h);
+    return (glyph, true);
+}
+
 // The font at `path` (a TrueType .ttf), rasterized at `size` pixels per em
 // into an atlas on the GPU. Its glyph table lives in the returned Font.
 pub fn load_font(c: *Canvas, arena: *mem.Arena, path: []const u8, size: f32) -> (Font, bool)
@@ -510,72 +597,123 @@ pub fn rasterize_font(arena: *mem.Arena, path: []const u8, size: f32) -> (Font, 
     font.ascent = t.ascent * scale;
     font.descent = t.descent * scale;
     font.line_height = (t.ascent + t.descent + t.line_gap) * scale;
+    font.cap_height = t.cap_height * scale;
 
-    let atlas = mem.alloc(arena, u8, u64(ATLAS) * u64(ATLAS));
+    var p = Packer{
+        atlas = mem.alloc(arena, u8, u64(ATLAS) * u64(ATLAS)),
+        size = ATLAS,
+        pen = u32x2(1, 1),
+        row_height = 0,
+    };
     var lines = Lines{ items = mem.alloc(arena, f32x4, 16384), count = 0 };
-    var pen = u32x2(1, 1);   // where the next glyph goes in the atlas
-    var row_height: u32 = 0;
     for (ci in FIRST_CHAR..LAST_CHAR + 1)
     {
-        let g = glyph_index(&t, ci);
-        var glyph = Glyph{ advance = advance_of(&t, g) * scale, .. };
-        lines.count = 0;
-        outline(arena, &t, g, scale, f32x2(0.0, 0.0), &lines, 0);
-        if (lines.count > 0)
-        {
-            // The bitmap: the outline's box, a pixel of margin around it.
-            var lo = f32x2(1.0e9, 1.0e9);
-            var hi = f32x2(-1.0e9, -1.0e9);
-            for (i in 0..lines.count)
-            {
-                let s = lines.items[i];
-                lo = min(lo, min(s.xy, s.zw));
-                hi = max(hi, max(s.xy, s.zw));
-            }
-            let origin = floor(lo) - 1.0;
-            let w = u32(ceil(hi.x) - origin.x) + 2;
-            let h = u32(ceil(hi.y) - origin.y) + 2;
-            if (pen.x + w + 1 > ATLAS)
-            {
-                pen = u32x2(1, pen.y + row_height + 1);
-                row_height = 0;
-            }
-            // the size is too large for the atlas
-            if (pen.y + h + 1 > ATLAS) { return (font, atlas, false); }
-            let acc = mem.alloc(arena, f32, u64(w) * u64(h) + 4);
-            for (i in 0..lines.count)
-            {
-                let s = lines.items[i];
-                accumulate(acc, w, h, s.xy - origin, s.zw - origin);
-            }
-            var sum: f32 = 0.0;
-            for (y in 0..h)
-            {
-                for (x in 0..w)
-                {
-                    sum += acc[u64(y) * u64(w) + u64(x)];
-                    let coverage = min(abs(sum), 1.0);
-                    atlas[u64(pen.y + y) * u64(ATLAS) + u64(pen.x + x)] = trunc(
-                        u8,
-                        u32(coverage * 255.0 + 0.5),
-                    );
-                }
-            }
-            let a = f32(ATLAS);
-            glyph.uv = f32x4(
-                f32(pen.x) / a,
-                f32(pen.y) / a,
-                f32(pen.x + w) / a,
-                f32(pen.y + h) / a,
-            );
-            glyph.offset = origin;
-            glyph.size = f32x2(f32(w), f32(h));
-            pen.x += w + 1;
-            row_height = max(row_height, h);
-        }
+        let (glyph, fits) = pack_glyph(arena, &t, glyph_index(&t, ci), scale, &p, &lines);
+        // the size is too large for the atlas
+        if (!fits) { return (font, p.atlas, false); }
         font.glyphs[ci - FIRST_CHAR] = glyph;
     }
-    return (font, atlas, true);
+    return (font, p.atlas, true);
+}
+
+// ---------------------------------------------------------------------------
+// Icons: chosen glyphs of an icon font (Segoe Fluent Icons, Segoe MDL2 Assets),
+// each at two sizes, in an atlas of their own. icon(b, &icons, i, ...) draws
+// the i-th code point given to load_icons.
+
+pub const MAX_ICONS: u32 = 64;
+pub const ICON_ATLAS: u32 = 512;
+
+pub struct Icons
+{
+    glyphs: [128]Glyph,   // MAX_ICONS at `size`, then MAX_ICONS at `small`
+    count: u32,
+    size: f32,
+    small: f32,
+    texture: u32,
+    atlas: gpu.Image,
+}
+
+// The CPU half of load_icons: the glyph table and the ICON_ATLAS x ICON_ATLAS
+// coverage bytes.
+pub fn rasterize_icons(
+    arena: *mem.Arena,
+    path: []const u8,
+    codes: []const u32,
+    size: f32,
+    small: f32,
+) -> (Icons, []u8, bool)
+{
+    var icons = Icons{ size = size, small = small, .. };
+    let none = mem.alloc(arena, u8, 0);
+    let (data, err) = fs.read_file(arena, path);
+    if (err != fs.Error.ok) { return (icons, none, false); }
+    let (t, opened) = open_ttf(data);
+    if (!opened) { return (icons, none, false); }
+    var p = Packer{
+        atlas = mem.alloc(arena, u8, u64(ICON_ATLAS) * u64(ICON_ATLAS)),
+        size = ICON_ATLAS,
+        pen = u32x2(1, 1),
+        row_height = 0,
+    };
+    var lines = Lines{ items = mem.alloc(arena, f32x4, 16384), count = 0 };
+    let n = min(trunc(u32, len(codes)), MAX_ICONS);
+    let sizes: [2]f32 = [size, small];
+    for (k in 0..u32(2))
+    {
+        let scale = sizes[k] / t.units_per_em;
+        for (i in 0..n)
+        {
+            let (glyph, fits) = pack_glyph(arena, &t, glyph_index(&t, codes[i]), scale, &p, &lines);
+            if (!fits) { return (icons, p.atlas, false); }
+            icons.glyphs[k * MAX_ICONS + i] = glyph;
+        }
+    }
+    icons.count = n;
+    return (icons, p.atlas, true);
+}
+
+// The icons `codes` (code points) of the icon font at `path`, at `size` and
+// `small` pixels per em, on the GPU. False when the font cannot be read.
+pub fn load_icons(
+    c: *Canvas,
+    arena: *mem.Arena,
+    path: []const u8,
+    codes: []const u32,
+    size: f32,
+    small: f32,
+) -> (Icons, bool)
+{
+    let (rasterized, atlas, ok) = rasterize_icons(arena, path, codes, size, small);
+    var icons = rasterized;
+    if (!ok) { return (icons, false); }
+    let (image, uploaded) = create_texture(c, ICON_ATLAS, ICON_ATLAS, .r8_unorm, atlas);
+    icons.atlas = image;
+    icons.texture = gpu.texture(image);
+    return (icons, uploaded);
+}
+
+// Icon i centered on (cx, cy), at the small size or the large one, on whole
+// pixels. Draws nothing when the set has no icon i.
+pub fn icon(b: *Batch, icons: *const Icons, i: u32, small: bool, cx: f32, cy: f32, color: u32)
+{
+    if (i >= icons.count) { return; }
+    let g = &icons.glyphs[select(small, MAX_ICONS, u32(0)) + i];
+    if (g.size.x <= 0.0) { return; }
+    // The bitmap has a pixel of margin before the outline's box and two after
+    // it; center the box.
+    let at = floor(f32x2(cx, cy) - (g.size - 3.0) * 0.5 + 0.5) - 1.0;
+    shape(
+        b,
+        {
+            rect = f32x4(at, at + g.size),
+            uv = g.uv,
+            color = color,
+            color2 = color,
+            style = { kind = .glyph, nearest = 0, radius = 0, width = 0, corners = 0, _ = 0 },
+            refs = { clip = trunc(u12, b.clip), texture = trunc(u20, icons.texture) },
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -603,7 +741,14 @@ pub fn text(b: *Batch, f: *const Font, x: f32, y: f32, text: []const u8, color: 
                     uv = g.uv,
                     color = color,
                     color2 = color,
-                    style = { kind = .glyph, nearest = 0, radius = 0, width = 0, _ = 0 },
+                    style = {
+                        kind = .glyph,
+                        nearest = 0,
+                        radius = 0,
+                        width = 0,
+                        corners = 0,
+                        _ = 0,
+                    },
                     refs = { clip = trunc(u12, b.clip), texture = trunc(u20, f.texture) },
                 },
             );

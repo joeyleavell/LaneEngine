@@ -7,6 +7,10 @@ let b = render.canvas(&r);                                    // this frame's ba
 draw2d.fill_round_rect(b, 40.0, 40.0, 380.0, 330.0, 12.0, draw2d.rgba(30, 33, 40, 235));
 draw2d.gradient_rect(b, 40.0, 40.0, 380.0, 56.0, 12.0, draw2d.rgb(70, 110, 220), draw2d.rgb(40, 60, 140));
 draw2d.stroke_rect(b, 40.0, 40.0, 380.0, 330.0, 12.0, 1.5, draw2d.rgba(255, 255, 255, 60));
+draw2d.shadow(b, 40.0, 48.0, 380.0, 330.0, 16.0, 28.0, draw2d.rgba(0, 0, 0, 120));   // under a panel
+draw2d.framed_rect(b, 60.0, 80.0, 120.0, 24.0, 4.0, fill, border, 1.0);              // fill + crisp 1-px border, one shape
+draw2d.fill_round_rect_corners(b, 60.0, 120.0, 90.0, 26.0, f32x4(6.0, 6.0, 0.0, 0.0), color);   // a tab
+draw2d.icon(b, &icons, 3, false, 200.0, 92.0, color);                                 // icon 3 of an icon font
 draw2d.text(b, &font, 58.0, 50.0, "draw2d", draw2d.rgb(255, 255, 255));
 draw2d.push_clip(b, x, y, w, h);  ...  draw2d.pop_clip(b);
 let sprites = draw2d.reserve(b, 100000);                      // fill them from a kernel (cpu.dispatch)
@@ -14,13 +18,17 @@ let sprites = draw2d.reserve(b, 100000);                      // fill them from 
 
 ## How it works
 
-- **One shape, 48 bytes.** Rectangle, gradient, rounded rectangle, outline, circle, line, image and glyph are all one `Shape`: a rectangle (or a line's end points), texture coordinates, two colors, a packed style (kind, corner radius, thickness, filter) and packed refs (clip rectangle, bindless texture). Calls write it straight into the frame slot's upload memory; nothing is copied or sorted later.
+- **One shape, 48 bytes.** Rectangle, gradient, rounded rectangle, outline, framed rectangle, soft shadow, circle, line, image and glyph are all one `Shape`: a rectangle (or a line's end points), texture coordinates, two colors, a packed style (kind, corner radius, thickness, filter, per-corner flag) and packed refs (clip rectangle, bindless texture). Calls write it straight into the frame slot's upload memory; nothing is copied or sorted later.
+- **Kinds** (`data.Kind`, 3 bits): `rect` (a fill or vertical gradient; with `width` > 0 its edge is blurred over that many pixels: `shadow`), `ring` (an outline `width` thick inside the rectangle), `line`, `image`, `glyph`, and `framed` (a fill in `color` with a `width` border inside it in `color2`: what a button or a text field needs, in one shape instead of two).
+- **Per-corner radii.** With `style.corners` set, a plain shape's four corner radii (top-left, top-right, bottom-right, bottom-left, in pixels) are in `uv`, which plain shapes do not otherwise use (they sample a 1x1 white texture): `fill_round_rect_corners`, `framed_rect_corners`. The fragment stage picks the radius of the pixel's quadrant.
+- **Crisp hairlines.** A rectangle on whole pixels has exact edges, and a 1-pixel `ring` or `framed` border on it covers exactly one row of pixels. `snap(v)` rounds a coordinate to a pixel edge; `eng.ui` places every widget on whole pixels.
 - **One draw.** The GPU draws every shape of the frame with one `draw_indirect`, six vertices per shape, in the order they were written: later shapes cover earlier ones. The count is in a header the CPU writes each frame, so the recorded command buffers never change.
 - **Distance fields, no branches.** The fragment stage computes the rounded-box, outline and capsule distances for every fragment, picks the one its shape needs with `select`, and turns it into coverage over one pixel. Every shape samples a texture (plain ones a 1x1 white texture), so lanes drawing different kinds never diverge.
 - **Clipping in the vertex stage.** A shape's quad is cut to its clip rectangle before rasterization, with texture coordinates and gradients following the shape's own rectangle, so a clipped shape costs only what still shows.
 - **Files.** `batch.lane` (the shape calls), `canvas.lane` (the GPU side: pipeline, upload memory, recording), `font.lane`; the GPU layouts (`Shape`, `Style`, `Refs`, `Kind`, `Header`) in `data/` (`draw2d.Shape` names `data.Shape`); the vertex and fragment stages in `shaders/canvas/canvas.lane`.
 - **Colors** are RGBA8 in sRGB with straight alpha; the stages convert them to linear, blend premultiplied, and the sRGB target encodes the result.
-- **Text.** `load_font` reads a TrueType file (`C:\Windows\Fonts\segoeui.ttf`), flattens its quadratic outlines and rasterizes printable ASCII with exact area coverage (the accumulation method of font-rs) into an r8 atlas, all in Lane. `text` lays a string out on the CPU, one glyph shape per character. No hinting or kerning yet; CFF (.otf) outlines are not read.
+- **Text.** `load_font` reads a TrueType file (`C:\Windows\Fonts\segoeui.ttf`), flattens its quadratic outlines and rasterizes printable ASCII with exact area coverage (the accumulation method of font-rs) into an r8 atlas, all in Lane. `text` lays a string out on the CPU, one glyph shape per character. `Font.cap_height` (from the OS/2 table) lets callers centre text on its capitals. One size per `Font`: load several for several sizes. No hinting or kerning yet; CFF (.otf) outlines are not read.
+- **Icons.** `load_icons(c, arena, path, codes, size, small)` rasterizes the given code points of an icon font (Segoe Fluent Icons `SegoeIcons.ttf`, or Segoe MDL2 Assets `segmdl2.ttf`; their icons are in the Private Use Area, read through the cmap like any other character) at two sizes into a 512x512 atlas; `icon(b, &icons, i, small, cx, cy, color)` draws the i-th one centred on a point, on whole pixels. `rasterize_icons` is the CPU half.
 - **Bulk.** `reserve(b, n)` hands out the next n shapes. `samples/canvas` moves 100,000 sprites with an SPMD kernel on every core that writes their shapes directly into the frame's upload memory.
 
 ## Measured (RX 7900 XTX, Ryzen 9 5900X, 1280x720)
@@ -35,6 +43,10 @@ Both run clean under the Khronos validation layer, synchronization validation in
 ## In the renderer
 
 `render.canvas(&r)` is the batch between `begin_frame` and `end_frame`. In a 3D frame (`LIT_PRESENT`) the canvas draws over the composed image inside the compose pass; `render.Desc{ scene = false, .. }` makes a 2D-only frame (`PRESENT_2D`: the canvas alone, then present). `render.load_font` loads a font for `draw2d.text`.
+
+## Shape layout
+
+`Style` (32 bits): `kind` u3, `nearest` u1, `radius` u12 and `width` u12 (eighths of a pixel), `corners` u1, 3 spare bits. `corners` took one of the four spare bits; code that writes `Style` literals (a kernel filling shapes through `reserve`, say) names it: `{ kind = .rect, nearest = 0, radius = 12, width = 0, corners = 0, _ = 0 }`. `Shape` stays 48 bytes; `uv` holds the corner radii of a plain shape with `corners`, `color2` the border of a `framed` one, and `width` the blur of a `rect`.
 
 ## Next
 
