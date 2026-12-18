@@ -2,6 +2,12 @@
 
 A GPU-driven renderer with a fixed frame, on Lane's GPU library (`std.gpu`, Lane's spec §9.3): no Vulkan in the engine. This first version draws a G-buffer (albedo + roughness, octahedral normals, reverse-Z depth) with no culling, to settle the data model and the frame structure.
 
+`samples/gbuffer`: 1024 objects, two meshes, 16 materials, every draw built on the GPU and drawn with one indirect multi-draw through Lane's own vertex and fragment stages:
+
+| Albedo | Normals |
+|---|---|
+| ![albedo](gbuffer-albedo.png) | ![normals](gbuffer-normal.png) |
+
 ## Modules
 
 | Module | What | Compiles today |
@@ -10,9 +16,9 @@ A GPU-driven renderer with a fixed frame, on Lane's GPU library (`std.gpu`, Lane
 | `graph` | Frame-graph description and `bake`, which computes every barrier and layout transition at compile time, as `gpu.Stages` / `gpu.Access` / `gpu.Layout` | yes, tested |
 | `frame` | This renderer's passes and resources, and its baked variants `GBUFFER` and `GBUFFER_READBACK` | yes, tested |
 | `kernels` | `apply_updates`, `build_draws` | yes, tested on the interpreter, AVX2 and the GPU |
-| `stages` | G-buffer `vertex` / `fragment` stages | **no**: needs graphics stages in the compiler |
+| `stages` | G-buffer `vertex` / `fragment` stages | yes (Lane's spec §9.4) |
 | `camera` | `look_at`, reverse-Z infinite `perspective`, quaternions | yes, tested |
-| `render` (this directory) | The renderer on Lane's GPU library (`std.gpu`): startup, loading, the frame | type-checks with the stages stubbed |
+| `render` (this directory) | The renderer on Lane's GPU library (`std.gpu`): startup, loading, the frame | yes; `samples/gbuffer` renders, clean under validation |
 
 ## Data model
 
@@ -43,14 +49,14 @@ gbuffer         graphics   albedo, normal, depth ← one indirect multi-draw
 
 - **Baked at compile time.** `graph.bake` walks the passes twice: once to learn the state a frame leaves things in, once to produce the steady-state barriers. The result is a `const`; see `frame.lane`'s tests for what it produces. Variants are separate constants, and you pick one at startup.
 - **Recorded once.** Each frame slot's command buffer is recorded at startup and resubmitted every frame. Kernels dispatch over the tables' full capacity, and lanes past the live count turn off, so nothing in a command buffer depends on the scene.
-- **The CPU's frame:** wait for the slot, append updates, write the header (view and counts), `gpu.submit`. Measured with the draw stubbed out (the stages don't compile yet), 1024 objects with 64 updates a frame cost **≈40 µs** per frame on the CPU, and it is the same work every frame.
-- **Validated.** The partial run (device, buffers, both compute pipelines, pre-recorded frames, timeline, readback) is clean under the Khronos validation layer, synchronization validation included.
+- **The CPU's frame:** wait for the slot, append updates, write the header (view and counts), `gpu.submit`. 1024 objects with 64 updates a frame cost **≈40–60 µs** per frame on the CPU, and it is the same work every frame.
+- **Validated.** The sample runs clean under the Khronos validation layer, synchronization validation included.
 
 ## What this needs from Lane
 
 Found while writing this, most important first:
 
-1. **Graphics stages** (`vertex`/`fragment`, spec/engine.md): the only thing between this code and pixels.
+1. ~~Graphics stages~~: done (Lane's spec §9.4).
 2. **Atomics** are in the spec but not implemented. Culling needs them to compact the draw list (or a two-pass `prefix_add` scheme).
 3. **`gpu.push_constants` can't take a `resources` struct**, so kernels and stages take each table as its own slice parameter.
 4. **One function for both uniformities**: an `spmd fn` with varying parameters can't be called from `fn` code, so every pack/unpack pair is written twice (host encode, GPU decode).
