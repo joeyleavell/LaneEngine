@@ -1,6 +1,6 @@
 # eng.asset: `.lasset`, a file that is the GPU's data
 
-A `.lasset` file holds meshes, materials and instances in exactly the formats the renderer's GPU streams use (`eng.render.data`). Loading one is: read the file, check every offset in it, and copy each section into the renderer's tables: one copy per section, no decoding. `.glb` files are converted to it by a converter written in Lane, fast enough to run when a game loads (`asset.load_or_convert`) as well as offline (`tools/assetc`).
+A `.lasset` file holds meshes, materials, instances and textures in exactly the formats the renderer's GPU streams and images use (`eng.render.data`; BC7 and BC5 blocks for textures). Loading one is: read the file, check every offset in it, and copy each section into the renderer's tables and images: one copy per section (per mip level for textures), no decoding. `.glb` files are converted to it by a converter written in Lane, fast enough to run when a game loads (`asset.load_or_convert`) as well as offline (`tools/assetc`).
 
 ```lane
 var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
@@ -14,14 +14,17 @@ let (first_row, placed) = render.add_instances(&r, &arena, &loaded.asset, first_
 |---|---|
 | `format.lane` | The header, section table and records; `layout`; `open`, which validates a file's bytes and returns views into them (`Asset`) |
 | `convert.lane` | `.glb` → `.lasset` in memory: `convert(arena, pool, glb_bytes) -> Result` (bytes, stats) |
+| `textures.lane` | The converter's textures: which images the materials use, decoded, mip-mapped and compressed into the textures section |
 | `cache.lane` | `load(arena, path)` for a `.lasset`; `load_or_convert(arena, pool, glb_path)`, `load_or_convert_in(..., dir)`, `load_or_convert_to(..., cache_path)`; `cache_path`, `make_dirs` |
 | `hash.lane` | The source hash a cache is checked with |
 | `verify.lane` | `verify(arena, pool, glb, asset)`: every triangle decoded (with the vertex stage's functions) against the source |
 | `json/` | A minimal JSON tokenizer (`eng.asset.json`) |
 | `gltf/` | The `.glb` container and the glTF tables the converter needs (`eng.asset.gltf`) |
+| `image/` | PNG and baseline JPEG decoding into RGBA8, zlib inflate (`eng.asset.image`); `image/testdata` holds its test vectors |
+| `bc/` | Mip chains, BC7 and BC5 encoders (kernels, a lane per 4x4 block), BC7/BC5 decoders for tests and measurements (`eng.asset.bc`) |
 | `tests.lane` | `lane test eng/asset` from the repository's root |
 
-`tools/assetc` is the command-line converter, `tools/assetc/make_test_glbs.py` makes synthetic test files, and `samples/model` is a viewer.
+`tools/assetc` is the command-line converter, `tools/assetc/make_test_glbs.py` makes synthetic test files (`textures.glb` among them), `tools/assetc/make_test_images.py` the image test vectors, and `samples/model` is a viewer.
 
 ## The format
 
@@ -32,8 +35,8 @@ Little-endian. A header, a section table right after it, then sections, each at 
 | Offset | Type | Field | |
 |---|---|---|---|
 | 0 | u32 | magic | `0x5453414C`, the bytes `LAST` |
-| 4 | u32 | version | 1: this layout |
-| 8 | u32 | converter | 1: the converter's output version. A cache from another converter is converted again |
+| 4 | u32 | version | 2: this layout (1 had 8-byte materials and no textures) |
+| 8 | u32 | converter | 2: the converter's output version. A cache from another converter is converted again |
 | 12 | u32 | section_count | entries in the section table |
 | 16 | u32 × 2 | source_hash | the source `.glb`'s hash (`hash.lane`), low word first |
 | 24 | u32 × 2 | source_size | the source's size in bytes, low word first |
@@ -44,19 +47,19 @@ Little-endian. A header, a section table right after it, then sections, each at 
 | 48 | u32 | material_count | |
 | 52 | u32 | instance_count | |
 | 56 | u32 | flags | 0 |
-| 60 | u32 | _pad | 0 |
+| 60 | u32 | texture_count | records in the textures section; 0: the file has no textures section |
 | 64 | f32 × 4 | bounds | every instance's bounds in the asset's space: center xyz, half-diagonal (a viewer frames the camera with it) |
 
 ### Section table (16 bytes per entry, at 80)
 
 | Offset | Type | Field | |
 |---|---|---|---|
-| 0 | u32 | kind | 1 positions, 2 attrs, 3 indices, 4 meshes, 5 materials, 6 instances, 7 textures (reserved) |
+| 0 | u32 | kind | 1 positions, 2 attrs, 3 indices, 4 meshes, 5 materials, 6 instances, 7 textures |
 | 4 | u32 | count | elements |
 | 8 | u32 | offset | from the start of the file; a multiple of 16, past the table |
 | 12 | u32 | size | bytes, ≥ count × the element's size (rounded up to 16) |
 
-Kinds 1–6 must each appear exactly once; their counts must equal the header's. The converter writes them in this order, but any order that validates loads.
+Kinds 1–6 must each appear exactly once; their counts must equal the header's. Kind 7 appears once when `texture_count` is not 0, and not at all when it is. The converter writes them in this order, but any order that validates loads.
 
 ### Sections
 
@@ -97,7 +100,21 @@ The first three are the renderer's vertex and index streams byte for byte (`eng.
 | 40 | u32 × 2 | _pad | 0 |
 | 48 | `data.Lod` × 4 | lods | each 12 bytes: first_index (u32, in the index section), index_count (u32), error (f32: object-space geometric error; 0 for LOD 0). Entries past lod_count are zero |
 
-**5. materials**: `data.Material` (8 bytes) per material: `base_color` RGBA8 (linear; R in bits 0–7, A in 24–31) from `baseColorFactor`; `params`: roughness in bits 0–7, metallic in 8–15 (`roughnessFactor`, `metallicFactor`), 16–31 zero. A primitive without a material gets glTF's default (white, roughness 1, metallic 1), added as the last material.
+**5. materials**: `data.Material` (16 bytes) per material, the renderer's row with the asset's own references in the map and sampler fields (`render.add_asset` rewrites them to bindless indices):
+
+| Offset | Type | Field | |
+|---|---|---|---|
+| 0 | u32 | base_color | RGBA8 factor (linear; R in bits 0–7, A in 24–31), from `baseColorFactor` |
+| 4 | u8 | params.roughness | `roughnessFactor` × 255 |
+| 5 | u8 | params.metalness | `metallicFactor` × 255 |
+| 6 | u8 | params.sampler | a `SamplerMode`: bits 0–1 wrap u, 2–3 wrap v (0 repeat, 1 clamp, 2 mirror), bit 4 nearest filtering; 5–7 zero. From the base color map's glTF sampler, else the normal map's, else the metallic-roughness map's; 0 (repeat, linear) without one |
+| 7 | u8 | _ | 0 |
+| 8 | u16 | base_color_map | texture k + 1 in the textures section, 0: none (`baseColorTexture`) |
+| 10 | u16 | normal_map | the same (`normalTexture`) |
+| 12 | u16 | metal_rough_map | the same (`metallicRoughnessTexture`) |
+| 14 | u16 | _pad | 0 |
+
+A primitive without a material gets glTF's default (white, roughness 1, metallic 1, no maps), added as the last material.
 
 **6. instances**: 32 bytes per instance: an object to place.
 
@@ -108,13 +125,27 @@ The first three are the renderer's vertex and index streams byte for byte (`eng.
 | 24 | u32 | mesh | in the meshes section |
 | 28 | u32 | material | in the materials section |
 
-**7. textures** (reserved, not written yet): material textures, planned as BC7 (color) and BC5 (normals) blocks with their mip chains, to be copied into images as they are, the same way the streams are.
+**7. textures**: `texture_count` records of 80 bytes, then the textures' blocks. Each level is copied into its image as it is (`gpu.copy_buffer_to_image` per level).
+
+| Offset | Type | Field | |
+|---|---|---|---|
+| 0 | u32 | format | 1 BC7 sRGB (base color), 2 BC7 linear (not written yet), 3 BC5 (normal maps; metallic-roughness) |
+| 4 | u32 | width | 1..16384 |
+| 8 | u32 | height | 1..16384 |
+| 12 | u32 | mip_count | 1..16, at most down to 1×1 (the converter writes every level) |
+| 16 | u32 × 16 | mips | each level's first byte from the start of the file; a multiple of 16; entries past mip_count are 0 |
+
+Level m is `max(width >> m, 1)` × `max(height >> m, 1)` texels: `ceil(w / 4) × ceil(h / 4)` 16-byte blocks, rows of blocks top to bottom (what `copy_buffer_to_image` reads with a zero row length). The converter writes the records, then every level of every texture in order, with no gaps; records are 80 bytes, so the first block is 16-aligned.
+
+- **BC7 sRGB** (base color): RGBA. The GPU decodes it to linear.
+- **BC5** of a normal map: X and Y of the tangent-space normal (glTF's R and G), as unorm; Z is rebuilt (`sqrt(1 − x² − y²)`).
+- **BC5** of a metallic-roughness map: roughness (glTF's G) in the first channel, metalness (glTF's B) in the second; glTF's R (unused, or occlusion) is dropped.
 
 ### Loading and validation
 
-`asset.open(bytes)` checks, before anything is used: the header's size, magic, version and converter; the file size; the section table's bounds; every section's kind (known, not repeated), alignment, range inside the file, and size against its count; the required sections' counts against the header; every mesh's vertex range, index range, LOD ranges (inside the mesh's), index counts (multiples of 3), material, LOD count and bounds (finite, positive radius); **every index against its mesh's vertex count** (an SPMD pass, so a corrupt file can never make the GPU read outside a mesh); every instance's mesh and material. A failure is an `asset.Error`, never a crash: the tests cut a converted file at every length and flip bytes all over its header, table and records.
+`asset.open(bytes)` checks, before anything is used: the header's size, magic, version and converter; the file size; the section table's bounds; every section's kind (known, not repeated), alignment, range inside the file, and size against its count; the required sections' counts against the header, and the textures section's presence and count against `texture_count`; every mesh's vertex range, index range, LOD ranges (inside the mesh's), index counts (multiples of 3), material, LOD count and bounds (finite, positive radius); **every index against its mesh's vertex count** (an SPMD pass, so a corrupt file can never make the GPU read outside a mesh); every instance's mesh and material; every texture's format, size (1..16384), mip count (1..16 and no more than its size has), and **every level's blocks inside the textures section, past the records, 16-aligned**; every material's maps (at most `texture_count`) and sampler mode (below 32). A failure is an `asset.Error` (`bad_texture` for the textures), never a crash: the tests cut converted files at every length and flip bytes all over their header, table and records, textures and materials included.
 
-`render.add_asset` copies the positions, attrs, indices and materials sections through staging (in pieces when larger than the staging buffer) and writes the mesh rows rebased: `vertex_offset` and every LOD's `first_index` move by where the asset's vertices and indices landed. `render.add_instances` turns instances into object rows, with mesh and material rebased.
+`render.add_asset` copies the positions, attrs and indices sections through staging (in pieces when larger than the staging buffer), makes an image per texture and copies each level into it (a level larger than what staging has left goes in bands of block rows), and writes the mesh and material rows rebased: `vertex_offset` and every LOD's `first_index` move by where the asset's vertices and indices landed, and a material's maps become the images' bindless indices (the renderer's 1×1 defaults for none) and its sampler mode a sampler (`eng/render/README.md`). `render.add_instances` turns instances into object rows, with mesh and material rebased.
 
 ## The converter
 
@@ -125,6 +156,30 @@ The first three are the renderer's vertex and index streams byte for byte (`eng.
 - **Normals.** Missing normals are computed: every triangle's area-weighted normal added to its corners (smooth across shared vertices; a non-indexed primitive gets flat faces). Missing UVs are 0.
 - **Instances.** One per mesh piece per node with a mesh, walking the default scene's hierarchy (else every root node) and multiplying world matrices (`matrix`, or translation · rotation · scale). A world matrix becomes position, rotation and a uniform scale: **the largest axis's scale, so non-uniform scale is approximated**, and a mirroring matrix loses its mirror. A file with no nodes gets one instance per mesh at the origin.
 - **LODs**: one per mesh (the full mesh, error 0). Simplification comes later; the table has room for four.
+
+### Textures
+
+The textures materials use (`baseColorTexture`, `normalTexture`, `metallicRoughnessTexture`) become the textures section, one texture per image and role (an image used as two roles is two textures). An image comes from its `bufferView`; its bytes decide PNG or JPEG (the `mimeType` is not trusted).
+
+```
+plan     the materials' maps: probe each image's header (size, the memory decoding needs)
+decode   every image at once, a task each on the pool's threads: PNG whole, JPEG's Huffman
+         decoding; then JPEG's IDCT and color conversion on every core (tasks of 256 blocks,
+         then a kernel, a lane per pixel)
+mips     each level from the one above, a kernel per level (a lane per texel): a 2x2 box
+         (a level of odd size repeats its edge), in linear light for sRGB color (alpha
+         linear), plainly for metallic-roughness, averaged and renormalized for normal maps
+encode   one dispatch for every block of every level of every texture, straight into the
+         file: 64 blocks to a workgroup, a lane per block
+```
+
+- **PNG** (`image/png.lane`): every color type (gray, RGB, palette, gray + alpha, RGBA), depths 1, 2, 4, 8 and 16 (16-bit samples keep their high byte), `tRNS` (palette alpha and color keys), Adam7 interlacing, every filter. CRCs and the zlib Adler-32 are not checked (a corrupt stream fails on its codes or its length, or decodes to wrong pixels; never a crash). 8-bit RGB and RGBA without interlacing, almost every large texture, take a fast path: the rows are unfiltered as a **wavefront**, lane k on row y0 + k one pixel behind lane k − 1, so the pixels above and above-left are done when a lane needs them (from the next lane over, by a shuffle): lane_count rows at once, where a scanline is a serial chain.
+- **zlib** (`image/inflate.lane`): stored, fixed and dynamic blocks; a 64-bit bit buffer refilled 8 bytes at a time, a 10-bit first-level table (stb_image's scheme, the canonical search for longer codes), matches copied 8 bytes at a time when they do not overlap.
+- **JPEG** (`image/jpeg.lane`): baseline and extended sequential Huffman with 8-bit samples (SOF0, SOF1); gray or YCbCr (RGB with an Adobe marker saying so); sampling ratios of 1, 2 or 4 to the largest (4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1); restart intervals; interleaved and non-interleaved scans; 8- and 16-bit quantization tables. Chroma is upsampled with libjpeg's "fancy" triangle filter and converted with stb_image's fixed point, as stb_image does: Lane's output is within 2 of stb_image's for every test file and the Siamese Cat's 4096² JPEG (4:2:2 differs by up to 10 in its last column only, where stb_image's horizontal upsampler weights the last pair differently). **Not supported, refused as `Error.unsupported`**: progressive (SOF2), lossless and arithmetic-coded JPEG, 12-bit samples, CMYK (4 components), and heights given by a DNL marker.
+- **BC7** (`bc/bc7.lane`), for base color: mode 6 (one subset, RGBA endpoints of 7 bits + a p-bit, 4-bit indices) for every block: endpoints from the block's principal axis (power iteration on the 4×4 covariance), quantized with the better p-bit, indices by projection checked against the neighboring index, then two least-squares refits kept when better. An opaque block whose mode 6 error is above 256 (squared, summed over its 16 texels) also tries **mode 1** (two subsets of RGB, 6 bits + a shared p-bit, 3-bit indices) over the 4 partitions closest, in Hamming distance, to the split of its texels by its principal axis, each subset fitted the same way, and keeps the better. The bitstream is checked against the GPU: an RX 7900 XTX decodes every block within 1 of the CPU decoder (`bc/decode.lane`).
+- **BC5** (`bc/bc5.lane`), for normal maps (X, Y) and metallic-roughness maps (roughness, metalness): each channel's endpoints at its extremes in the 8-value mode, indices by rounding, one least-squares refit kept when better.
+- An image that cannot be read (no `bufferView`: a `uri`; neither PNG nor JPEG; a bad header) is dropped: its materials use the renderer's default for that map. One that fails to decode is filled with the map's neutral value (white; a flat normal). Both are counted in `Stats` (`textures_dropped`, `textures_failed`, `texture_message`); conversion goes on.
+- **Not converted:** `occlusionTexture`, `emissiveTexture`, `KHR_texture_transform`, alpha modes (the G-buffer is opaque), and texture coordinates other than `TEXCOORD_0` (a map on `texCoord` 1 is sampled with `TEXCOORD_0` and counted). `TANGENT` is not stored: the G-buffer stage builds the tangent frame from screen-space derivatives (`eng/render/README.md`).
 
 ### How it runs
 
@@ -159,10 +214,10 @@ The hash sums murmur3's finalizer of every 32-bit word mixed with its position, 
 |---|---|---|---|---|---|
 | plaza.glb (real, non-indexed) | 641,052 | 641,060 | 30.8 MB | 11.5 MB | 15.4 → 11.5 MB |
 | ship.glb (real) | 404,685 | 404,692 | 19.4 MB | 7.3 MB | 9.7 → 7.3 MB |
-| Siamese Cat.glb (real; 3.6 MB JSON, textures) | 7,914 | 36,912 | 68.4 MB | 0.20 MB | 0.31 → 0.20 MB |
+| Siamese Cat.glb (real; 3.6 MB JSON, textures) | 7,914 | 36,912 | 68.4 MB | 67.3 MB (67.1 MB of BC7 / BC5 textures) | 0.31 → 0.20 MB |
 | huge.glb (synthetic, 48 × 65536 vertices) | 3,145,728 | 18,727,200 | 175.6 MB | 87.8 MB | 137.8 → 87.8 MB |
 
-The `.glb`s are float positions, normals and UVs (and textures and animation the converter skips).
+The `.glb`s are float positions, normals and UVs (and animation the converter skips); the Siamese Cat's textures are in its `.lasset` now (below).
 
 ## Speed
 
@@ -197,13 +252,47 @@ Measured on a Ryzen 9 5900X (12 cores, 24 threads), the `.glb` in memory (disk e
 - **Where Lane is slower: splitting a primitive over 65536 vertices.** The split is a sequential greedy loop in scalar code, and the native backend's scalar loops run at about half the speed of clang's (see below): 1.2 ms against C's 0.62 ms for split_n.glb. Computed normals (the corners' sums are scalar too) cost 0.85 against 0.74 ms. On all cores the two run at once as tasks, so split.glb (both) is faster than C end to end, but split_n.glb (a split alone) is not. Encoding the split pieces (gathers through the remap) is at parity with C on one core.
 - **The hash** (for the cache) is not in these numbers: 0.2–0.5 ms on all cores for these files, 4–6 ms on one core for huge.glb.
 
+### Textures
+
+The Siamese Cat (68.4 MB `.glb`, `C:\Users\joeyl\Documents\Models\Cat\Siamese Cat`): three 4096² maps the material uses, a base color PNG (RGBA, 18.1 MB), a normal map PNG (RGB, 26.5 MB) and a metallic-roughness PNG (RGB, 10.5 MB); its fourth image, a 4096² baseline 4:2:0 JPEG, is the emissive map, which is not converted. 67.1 Mpixels with their mips (268 MB as RGBA8) become 67.1 MB of BC7 / BC5. `assetc --repeat 9`, medians, the `.glb` in memory; the machine was shared with other work, so times vary by ±20%.
+
+| Stage | Lane, 24 threads | Lane, 1 thread | C, 1 thread |
+|---|---|---|---|
+| decode (3 PNGs) | **380 ms** (the three at once: the largest PNG's time) | 952 ms | 834 ms (stb_image 2.30: 338 + 291 + 205) |
+| mips | 27 ms | 242 ms | |
+| BC7 (base color) + BC5 (2 maps) | **249 ms** (269 Mpixels/s) | 3.7 s (18 Mpixels/s) | no C BC7 encoder on this machine; stb_dxt's BC5: 163 ms per 4096² level 0 |
+| conversion in all | **680 ms** | 4.9 s | |
+
+Each image alone, one thread, medians of 7–9 (Lane `image.decode`, against stb_image's `stbi_load_from_memory` built with `clang-cl /O2 /arch:AVX2`):
+
+| Image | Lane | stb_image | |
+|---|---|---|---|
+| normal map, PNG RGB 4096², 26.5 MB (85% Paeth rows) | 434 ms (inflate ≈ 215 ms, 233 MB/s out) | 338 ms | 0.78× |
+| base color, PNG RGBA 4096², 18.1 MB | 308 ms (inflate ≈ 170 ms) | 291 ms | 0.94× |
+| emissive, JPEG 4:2:0 4096², 0.29 MB (mostly flat) | 62 ms (on every core after the Huffman decoding) | 38 ms | 0.61× |
+
+- **Decoding is at about stb_image's speed per image, and images decode at once**, so a model's decode costs its largest image. The unfilter wavefront took the 8-bit RGB/RGBA unfilter from 7–21 ns a pixel (a scalar loop) to ≈ 7 ns with the bytes gathered from the scanline (RGB) and ≈ 5.5 ns (RGBA); a scalar `fn` loop here runs at about half of clang's speed (codegen notes, item 8). The JPEG's time is mostly memory: 140 MB of coefficients, planes and pixels touched for the first time.
+- **Compression is the main cost on one core, and scales**: 15× on 24 threads (BC7 mode search per lane, no shared state). BC5 runs at ≈ 510 Mpixels/s on every core (stb_dxt: 103 on one).
+- `textures.glb` (4 maps of 64 × 48: a PNG and a JPEG base color, a normal map, a metallic-roughness map) converts in 3.8 ms; the BC dispatch is most of it.
+
+**Quality** (PSNR of the decoded blocks against the source, `bc/tests.lane` and measurements):
+
+| Image | Format | PSNR |
+|---|---|---|
+| Siamese Cat base color (RGBA) | BC7, mode 6 only / with mode 1 | 52.5 / 52.6 dB |
+| `tex_color` (smooth color, hard edges, alpha) | BC7, mode 6 only / with mode 1 | 41.1 / 42.1 dB |
+| `tex_normal` as BC7 (for comparison) | BC7, mode 6 only / with mode 1 | 38.3 / 41.1 dB |
+| Siamese Cat normal map | BC5 | 42.7 dB |
+| `tex_normal` | BC5 | 44.7 dB |
+| `tex_color`, G and B | BC5 | 48.3 dB |
+
 **Loading** (`samples/model`, files in the OS's cache, 24 threads):
 
 | File | Converted (first time) | From the cache | `.lasset` alone | `add_asset` + `add_instances` (to the GPU) |
 |---|---|---|---|---|
 | plaza.glb | 17.7 ms (read 9.0, hash 1.2, convert 3.2) | ≈12–16 ms (read both files ≈11, hash 1.2) | 4.0 ms | 1.2–1.8 ms |
 | ship.glb | 12.9 ms | ≈9–10 ms | 2.4–3.9 ms | 1.3–2.0 ms |
-| Siamese Cat.glb | 35.8 ms | ≈24 ms (reading the 68 MB `.glb` to hash it) | 0.22 ms | 0.25 ms |
+| Siamese Cat.glb | 35.8 ms without textures; ≈0.7–1.0 s with its three 4096² maps (decode, mips, BC7 / BC5) | ≈55–80 ms (reading the 68 MB `.glb` to hash it, and the 67 MB cache) | 0.22 ms | 0.25 ms; 16–20 ms with its textures (67 MB through staging, 39 levels) |
 | huge.glb | 143 ms | ≈80 ms | 43 ms | 12 ms |
 
 Reading dominates: `fs.read_file` into a fresh arena runs at 2–3 GB/s here (page faults as the arena commits). A cached load still reads the whole `.glb` to hash it; a game that ships `.lasset` files loads them directly (`asset.load`). Reading sections straight into the renderer's staging memory would skip the arena copy (std.fs has no partial reads yet).
@@ -230,6 +319,16 @@ What the converter works around today, found by profiling (`bench/tools/sample.c
 9. **`if (uniform && varying) { gather(...) }`** spent 7% of samples in the gather's check sequence with the uniform side false; nesting `if (uniform) { if (varying) { ... } }` removed it.
 10. Language/library: matrix column indexing `m[c]` (spec §3.2) is not implemented (L0200 "f32x4x4 cannot be indexed"; worked around with `m * f32x4(1, 0, 0, 0)`); `cpu.dispatch` gives a dispatch one helper thread per 1024 lanes, so a kernel whose items are big blocks gets too few threads (worked around with one workgroup per block, and `group(1024)` for the task kernel).
 
+Found while adding textures (reported, with minimal snippets, to the compiler's session):
+
+11. **A local array in a kernel loses its lane masks** (the most serious): in a kernel whose `if` body has a local array, masked-off lanes still store (`if (i < n) { var t: [4]u32 = ...; out[i] = ... }` writes past `n`), `select(global_id.x < n, global_id.x, n - 1)` returns the unselected value, and a local copy of a constant array (`let tab = TABLE;`), even in a branch not taken, breaks a later masked store the same way. A kernel with two `[64]f32` locals (an 8×8 IDCT) computed garbage indices. Worked around: tables passed to kernels as slices; the BC kernel's lanes clamp their block with `min` (a lane past a level's end encodes and stores the level's last block again, the same bytes); the JPEG IDCT runs as scalar tasks.
+12. **A uniform 64-bit value flowing into a varying loop value** is refused (L0701), e.g. `var idx: u64 = 0; for (...) { idx |= u64(k) << ... }` in an `spmd fn`. `@unroll` does not help; `comptime for` does (the encoders' index packing).
+13. **A large struct local loses a field across calls**: `load_or_convert_to` returned an `Asset` whose `header.bounds.x` was pointer-like garbage (the interpreter is right; a print of the local makes it go away). The same family as `eng/render/README.md`'s item 6. Worked around by opening the asset again just before returning.
+14. **Zeroing a struct with a large array field** (`[2048]u32` in `render.Renderer`): L0900 "cannot lower a zero value of this type yet". The renderer's table is an arena slice.
+15. **Gathers in an `spmd fn` called from `fn` code**, outside a `foreach`: "a uniform mask on a vector access" (L0701). Worked around with a one-iteration `foreach (lid in 0..lane_count)`.
+16. `bitcast(u8x4, u32)` is not supported natively; vector `&&` is refused in `fn` code; module constants cannot be sliced (`gather(TABLE[..], i)`, L0214).
+
+
 ## Tests and tools
 
 ```
@@ -240,3 +339,5 @@ lane-out\model\model.exe [file.glb | file.lasset] [--cache path] [--validation] 
 ```
 
 The tests cover JSON (escapes, skipping, malformed text, depth), fast float parsing against the general parser, the f16 and 21-bit position round trips with their error bounds (in `eng/render/data`), the converter's encoders against `eng.render.data`'s bit for bit, `cases.glb` decoded triangle by triangle (u8, u16 and u32 indices, an interleaved strided buffer, normalized u8 and u16 UVs, tiling UVs, missing normals, a non-indexed primitive, a hierarchy with rotation, non-uniform scale and a matrix, a node outside the scene, a primitive without a material), a primitive over 65536 vertices split and decoded, truncated and corrupted files, and the hash. `samples/model/data/cases.glb` comes from `make_test_glbs.py`; the larger synthetic files (`split.glb`, `huge.glb`) are made on demand and not kept in git. `assetc --verify` checks any `.glb` the same way.
+
+The texture tests (`lane test eng/asset`, which runs `image` and `bc` too): zlib streams of every block kind against their raw bytes (`make_test_images.py`, Python's zlib), with every truncation and flipped bytes; PNGs of every color type, depth 1–16, `tRNS`, Adam7 and every filter against their reference pixels; baseline JPEGs (4:4:4, 4:2:2, 4:2:0, restart intervals, separate scans, gray; encoded by `make_test_images.py`'s own encoder) against their source within PSNR bounds, progressive refused, every truncation and flipped bytes; BC7 and BC5 round trips within PSNR bounds, flat blocks, partial blocks, a mode 6 block decoded by hand; mip sizes and the three filters; `textures.glb` converted (formats, mip chains, materials' maps and sampler modes, level 0 of each map against its source image); a corrupt textures section or material map (every 16-byte truncation of the section, every byte of the records and materials flipped).

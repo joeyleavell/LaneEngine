@@ -178,6 +178,94 @@ def make_cases(path):
     g.write(path, {'scene': 0, 'scenes': [{'nodes': [0]}], 'nodes': nodes, 'meshes': meshes, 'materials': mats})
 
 
+def png_rgba(w, h, rgba, color=6):
+    """A PNG of RGBA8 rows (color 6) or their RGB (color 2), every row filtered with Paeth."""
+    import zlib
+    ch = 4 if color == 6 else 3
+    rows = []
+    for y in range(h):
+        row = bytearray()
+        for x in range(w):
+            row += rgba[(y * w + x) * 4:(y * w + x) * 4 + ch]
+        rows.append(bytes(row))
+    raw = bytearray()
+    prior = bytes(len(rows[0]))
+    for row in rows:
+        raw.append(4)
+        for i in range(len(row)):
+            a = row[i - ch] if i >= ch else 0
+            b = prior[i]
+            c = prior[i - ch] if i >= ch else 0
+            pr = a + b - c
+            pa, pb, pc = abs(pr - a), abs(pr - b), abs(pr - c)
+            pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+            raw.append((row[i] - pred) & 255)
+        prior = row
+    def chunk(k, body):
+        return struct.pack('>I', len(body)) + k + body + struct.pack('>I', zlib.crc32(k + body) & 0xFFFFFFFF)
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, color, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(bytes(raw), 9)) + chunk(b'IEND', b''))
+
+
+def texture_images():
+    """Base color (RGBA), normal map, metallic-roughness: RGBA8 rows."""
+    w, h = 64, 48
+    color, normal, mr = bytearray(), bytearray(), bytearray()
+    for y in range(h):
+        for x in range(w):
+            color += bytes((int(127 + 120 * math.sin(x * 0.13) * math.cos(y * 0.07)) & 255,
+                            int(127 + 110 * math.sin((x + y) * 0.05)) & 255,
+                            200 if (x // 16 + y // 16) % 2 else 40, 255 if x < 48 else int(255 * y / (h - 1))))
+            nx = 0.6 * math.sin(x * 0.3) * math.cos(y * 0.2)
+            ny = 0.5 * math.cos(x * 0.15 + y * 0.1)
+            nz = math.sqrt(max(1.0 - nx * nx - ny * ny, 0.0))
+            normal += bytes((int((nx * 0.5 + 0.5) * 255 + 0.5), int((ny * 0.5 + 0.5) * 255 + 0.5),
+                             int((nz * 0.5 + 0.5) * 255 + 0.5), 255))
+            mr += bytes((0, int(255 * x / (w - 1)), 255 if y > h // 2 else 0, 255))
+    return w, h, color, normal, mr
+
+
+def make_textures(path):
+    """Textured materials: PNG and JPEG base colors, a normal map, a metallic-roughness
+    map, samplers; and an image the converter cannot read (a uri)."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import make_test_images
+    w, h, color, normal, mr = texture_images()
+    tmp = path + '.tmp.jpg'
+    make_test_images.make_jpeg(tmp, w, h, color, (2, 2), quality=90)
+    with open(tmp, 'rb') as f:
+        jpeg = f.read()
+    os.remove(tmp)
+    g = Glb()
+    images = []
+    for data, mime in ((png_rgba(w, h, color), 'image/png'), (jpeg, 'image/jpeg'),
+                       (png_rgba(w, h, normal, 2), 'image/png'), (png_rgba(w, h, mr, 2), 'image/png')):
+        images.append({'bufferView': g.view(data), 'mimeType': mime})
+    images.append({'uri': 'missing.png'})
+    textures = [{'source': 0, 'sampler': 0}, {'source': 1}, {'source': 2, 'sampler': 1}, {'source': 3}, {'source': 4}]
+    samplers = [{'magFilter': 9729, 'minFilter': 9987, 'wrapS': 33071, 'wrapT': 33648},
+                {'magFilter': 9728, 'minFilter': 9728}]
+    mats = [
+        {'pbrMetallicRoughness': {'baseColorTexture': {'index': 0}, 'roughnessFactor': 0.5, 'metallicFactor': 0.0}},
+        {'pbrMetallicRoughness': {'baseColorTexture': {'index': 1}, 'baseColorFactor': [1, 0.5, 0.5, 1]}},
+        {'pbrMetallicRoughness': {'baseColorTexture': {'index': 0}, 'metallicRoughnessTexture': {'index': 3}},
+         'normalTexture': {'index': 2}},
+        {'pbrMetallicRoughness': {'baseColorTexture': {'index': 4}}, 'normalTexture': {'index': 2, 'texCoord': 1}},
+    ]
+    prims = []
+    pos, nrm, uv, idx = cube()
+    prims.append({'attributes': {'POSITION': g.floats(pos, 'VEC3', True), 'NORMAL': g.floats(nrm, 'VEC3'),
+                                 'TEXCOORD_0': g.floats(uv, 'VEC2')}, 'indices': g.indices(idx, 5123), 'material': 0})
+    for m in (1, 2, 3):
+        pos, nrm, uv, idx = sphere(10, 20)
+        prims.append({'attributes': {'POSITION': g.floats(pos, 'VEC3', True), 'NORMAL': g.floats(nrm, 'VEC3'),
+                                     'TEXCOORD_0': g.floats(uv, 'VEC2')}, 'indices': g.indices(idx, 5123), 'material': m})
+    meshes = [{'primitives': [p]} for p in prims]
+    nodes = [{'mesh': i, 'translation': [i * 2.5 - 3.75, 0, 0]} for i in range(4)]
+    g.write(path, {'scene': 0, 'scenes': [{'nodes': [0, 1, 2, 3]}], 'nodes': nodes, 'meshes': meshes,
+                   'materials': mats, 'images': images, 'textures': textures, 'samplers': samplers})
+
+
 def make_split(path, n=300):
     g = Glb()
     pos, uv, idx = grid(n)
@@ -232,6 +320,7 @@ if __name__ == '__main__':
     out = sys.argv[1] if len(sys.argv) > 1 else '.'
     os.makedirs(out, exist_ok=True)
     make_cases(os.path.join(out, 'cases.glb'))
+    make_textures(os.path.join(out, 'textures.glb'))
     make_split(os.path.join(out, 'split.glb'))
     make_no_nodes(os.path.join(out, 'no_nodes.glb'))
     if '--huge' in sys.argv:

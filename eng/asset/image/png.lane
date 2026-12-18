@@ -1,0 +1,591 @@
+// PNG decoding into RGBA8.
+//
+// Every color type (gray, RGB, palette, gray + alpha, RGBA), bit depths 1,
+// 2, 4, 8 and 16 (16-bit samples keep their high byte), tRNS transparency,
+// and Adam7 interlacing. Ancillary chunks are skipped; CRCs are not checked.
+//
+// Decoding needs no allocation: png_probe gives the size and the scratch it
+// needs (the IDAT data, concatenated, then the inflated scanlines), and
+// png_decode fills an RGBA8 image from them. So a pool's threads can decode
+// several images at once from memory set aside up front.
+
+const SIGNATURE: u64 = 0x0A1A0A0D474E5089;   // \x89PNG\r\n\x1a\n, little-endian
+
+pub const MAX_SIDE: u32 = 16384;
+
+pub struct PngInfo
+{
+    width: u32,
+    height: u32,
+    depth: u32,        // bits per sample
+    color: u32,        // 0 gray, 2 RGB, 3 palette, 4 gray + alpha, 6 RGBA
+    interlaced: bool,
+    _pad: [3]u8,
+    idat_bytes: u64,   // the IDAT chunks' data, all together
+    raw_bytes: u64,    // the inflated scanlines (a filter byte per row, every pass)
+}
+
+fn be32(b: []const u8, at: u64) -> u32
+{
+    return (u32(b[at]) << 24) | (u32(b[at + 1]) << 16) | (u32(b[at + 2]) << 8) | u32(b[at + 3]);
+}
+
+fn chunk_is(b: []const u8, at: u64, name: []const u8) -> bool
+{
+    return b[at] == name[0] && b[at + 1] == name[1] && b[at + 2] == name[2] && b[at + 3] == name[3];
+}
+
+fn channels_of(color: u32) -> u32
+{
+    switch (color)
+    {
+        case 0: { return 1; }
+        case 2: { return 3; }
+        case 3: { return 1; }
+        case 4: { return 2; }
+        default: { return 4; }
+    }
+}
+
+// Adam7: each pass's first pixel and step, in x and y.
+const PASS_X0: [7]u32 = [0, 4, 0, 2, 0, 1, 0];
+const PASS_Y0: [7]u32 = [0, 0, 4, 0, 2, 0, 1];
+const PASS_DX: [7]u32 = [8, 8, 4, 4, 2, 2, 1];
+const PASS_DY: [7]u32 = [8, 8, 8, 4, 4, 2, 2];
+
+fn pass_size(info: *const PngInfo, p: u32) -> u32x2
+{
+    if (!info.interlaced) { return select(p == 0, u32x2(info.width, info.height), u32x2(0, 0)); }
+    let w = (info.width + PASS_DX[p] - 1 - PASS_X0[p]) / PASS_DX[p];
+    let h = (info.height + PASS_DY[p] - 1 - PASS_Y0[p]) / PASS_DY[p];
+    return select(info.width > PASS_X0[p] && info.height > PASS_Y0[p], u32x2(w, h), u32x2(0, 0));
+}
+
+fn row_bytes(info: *const PngInfo, width: u32) -> u64
+{
+    return (u64(width) * u64(channels_of(info.color) * info.depth) + 7) / 8;
+}
+
+// The header and sizes, from the chunks: no pixel is decoded.
+pub fn png_probe(b: []const u8) -> (PngInfo, Error)
+{
+    var info = PngInfo{ .. };
+    if (len(b) < 33) { return (info, .truncated); }
+    if (slice(ptr_cast(u64, b.ptr), 1)[0] != SIGNATURE) { return (info, .bad_header); }
+    if (be32(b, 8) != 13 || !chunk_is(b, 12, "IHDR")) { return (info, .bad_header); }
+    info.width = be32(b, 16);
+    info.height = be32(b, 20);
+    info.depth = u32(b[24]);
+    info.color = u32(b[25]);
+    if (b[26] != 0 || b[27] != 0 || b[28] > 1) { return (info, .bad_header); }
+    info.interlaced = b[28] == 1;
+    if (info.width == 0 || info.height == 0) { return (info, .bad_header); }
+    if (info.width > MAX_SIDE || info.height > MAX_SIDE) { return (info, .too_large); }
+    let d = info.depth;
+    let c = info.color;
+    let depth_ok = (c == 0 && (d == 1 || d == 2 || d == 4 || d == 8 || d == 16))
+        || (c == 3 && (d == 1 || d == 2 || d == 4 || d == 8))
+        || ((c == 2 || c == 4 || c == 6) && (d == 8 || d == 16));
+    if (!depth_ok) { return (info, .bad_header); }
+    var at: u64 = 33;
+    var ended = false;
+    while (at + 12 <= len(b))
+    {
+        let n = u64(be32(b, at));
+        if (n > 0x7FFFFFFF || at + 12 + n > len(b)) { return (info, .truncated); }
+        if (chunk_is(b, at + 4, "IDAT")) { info.idat_bytes += n; }
+        if (chunk_is(b, at + 4, "IEND"))
+        {
+            ended = true;
+            break;
+        }
+        at += 12 + n;
+    }
+    if (!ended) { return (info, .truncated); }
+    if (info.idat_bytes == 0) { return (info, .corrupt); }
+    for (p in u32(0)..7)
+    {
+        let s = pass_size(&info, p);
+        if (s.x > 0) { info.raw_bytes += u64(s.y) * (1 + row_bytes(&info, s.x)); }
+    }
+    return (info, .ok);
+}
+
+// The scratch png_decode needs (with slack for the inflater's 8-byte copies).
+pub fn png_scratch(info: *const PngInfo) -> u64
+{
+    return (info.idat_bytes + 15) / 16 * 16 + info.raw_bytes + 16;
+}
+
+fn paeth(a: u32, b: u32, c: u32) -> u32
+{
+    let ia = bitcast(i32, a);
+    let ib = bitcast(i32, b);
+    let ic = bitcast(i32, c);
+    let p = ia + ib - ic;
+    let pa = abs(p - ia);
+    let pb = abs(p - ib);
+    let pc = abs(p - ic);
+    if (pa <= pb && pa <= pc) { return a; }
+    if (pb <= pc) { return b; }
+    return c;
+}
+
+// Undoes a scanline's filter in place. `prior` is the previous scanline of
+// the pass, unfiltered (empty for the first).
+fn unfilter(kind: u8, row: []u8, prior: []const u8, bpp: u64) -> bool
+{
+    let n = len(row);
+    let first = len(prior) == 0;
+    switch (kind)
+    {
+        case 0: {}
+        case 1:
+        {
+            for (i in bpp..n) { row[i] = row[i] + row[i - bpp]; }
+        }
+        case 2:
+        {
+            if (!first)
+            {
+                for (i in 0..n) { row[i] = row[i] + prior[i]; }
+            }
+        }
+        case 3:
+        {
+            if (first)
+            {
+                for (i in bpp..n) { row[i] = row[i] + (row[i - bpp] >> 1); }
+            }
+            else
+            {
+                for (i in 0..bpp) { row[i] = row[i] + (prior[i] >> 1); }
+                for (i in bpp..n)
+                {
+                    row[i] = row[i] + trunc(u8, (u32(row[i - bpp]) + u32(prior[i])) >> 1);
+                }
+            }
+        }
+        case 4:
+        {
+            if (first)
+            {
+                for (i in bpp..n) { row[i] = row[i] + row[i - bpp]; }   // Paeth of (a, 0, 0) is a
+            }
+            else
+            {
+                for (i in 0..bpp) { row[i] = row[i] + prior[i]; }
+                for (i in bpp..n)
+                {
+                    let p = paeth(u32(row[i - bpp]), u32(prior[i]), u32(prior[i - bpp]));
+                    row[i] = row[i] + trunc(u8, p);
+                }
+            }
+        }
+        default: { return false; }
+    }
+    return true;
+}
+
+struct Palette
+{
+    rgba: [256]u32,
+    count: u32,
+    key: u32x3,   // tRNS for gray and RGB: the transparent color (in the image's depth)
+    has_key: bool,
+}
+
+// One unfiltered scanline of `w` pixels into RGBA8 texels out[at], out[at + step], ...
+fn expand(
+    info: *const PngInfo,
+    pal: *const Palette,
+    row: []const u8,
+    w: u32,
+    out: []u32,
+    at: u64,
+    step: u64,
+)
+{
+    let d = info.depth;
+    var o = at;
+    if (d == 8)
+    {
+        switch (info.color)
+        {
+            case 0:
+            {
+                for (x in 0..u64(w))
+                {
+                    let g = u32(row[x]);
+                    let a = select(pal.has_key && g == pal.key.x, u32(0), u32(255));
+                    out[o] = g * 0x010101 | (a << 24);
+                    o += step;
+                }
+            }
+            case 2:
+            {
+                for (x in 0..u64(w))
+                {
+                    let r = u32(row[x * 3]);
+                    let g = u32(row[x * 3 + 1]);
+                    let b = u32(row[x * 3 + 2]);
+                    let keyed = pal.has_key && r == pal.key.x && g == pal.key.y && b == pal.key.z;
+                    out[o] = r | (g << 8) | (b << 16) | select(keyed, u32(0), u32(0xFF000000));
+                    o += step;
+                }
+            }
+            case 3:
+            {
+                for (x in 0..u64(w))
+                {
+                    out[o] = pal.rgba[row[x]];
+                    o += step;
+                }
+            }
+            case 4:
+            {
+                for (x in 0..u64(w))
+                {
+                    out[o] = u32(row[x * 2]) * 0x010101 | (u32(row[x * 2 + 1]) << 24);
+                    o += step;
+                }
+            }
+            default:
+            {
+                for (x in 0..u64(w))
+                {
+                    out[o] = slice(ptr_cast(u32, row[x * 4..x * 4 + 4].ptr), 1)[0];
+                    o += step;
+                }
+            }
+        }
+        return;
+    }
+    if (d == 16)
+    {
+        let ch = u64(channels_of(info.color));
+        for (x in 0..u64(w))
+        {
+            let s = x * ch * 2;
+            var c: u32 = 0xFF000000;
+            if (ch <= 2)
+            {
+                let g16 = (u32(row[s]) << 8) | u32(row[s + 1]);
+                c = u32(row[s]) * 0x010101;
+                if (ch == 2)
+                {
+                    c |= u32(row[s + 2]) << 24;
+                }
+                else if (!(pal.has_key && g16 == pal.key.x))
+                {
+                    c |= 0xFF000000;
+                }
+            }
+            else
+            {
+                c = u32(row[s]) | (u32(row[s + 2]) << 8) | (u32(row[s + 4]) << 16);
+                if (ch == 4)
+                {
+                    c |= u32(row[s + 6]) << 24;
+                }
+                else
+                {
+                    let r16 = (u32(row[s]) << 8) | u32(row[s + 1]);
+                    let g16 = (u32(row[s + 2]) << 8) | u32(row[s + 3]);
+                    let b16 = (u32(row[s + 4]) << 8) | u32(row[s + 5]);
+                    let keyed = pal.has_key
+                        && r16 == pal.key.x
+                        && g16 == pal.key.y
+                        && b16 == pal.key.z;
+                    if (!keyed) { c |= 0xFF000000; }
+                }
+            }
+            out[o] = c;
+            o += step;
+        }
+        return;
+    }
+    // 1, 2 or 4 bits: gray or palette indices, most significant first.
+    let mask = (u32(1) << d) - 1;
+    let scale = 255 / mask;
+    for (x in 0..u64(w))
+    {
+        let bit = x * u64(d);
+        let v = (u32(row[bit >> 3]) >> (8 - d - trunc(u32, bit & 7))) & mask;
+        if (info.color == 3)
+        {
+            out[o] = pal.rgba[v];
+        }
+        else
+        {
+            let a = select(pal.has_key && v == pal.key.x, u32(0), u32(255));
+            out[o] = (v * scale) * 0x010101 | (a << 24);
+        }
+        o += step;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The common case, fast: 8-bit RGB or RGBA, not interlaced.
+//
+// A scanline's filter makes each pixel depend on its left, upper and
+// upper-left neighbors, so a row is a chain. But rows can run side by side
+// as a wavefront: lane k unfilters row y0 + k one pixel behind lane k - 1,
+// so when it reaches pixel x, the pixel above (lane k - 1's previous step)
+// and the one above-left are done. A gang unfilters lane_count rows at once;
+// the pixel above comes from the next lane over, by a shuffle.
+//
+// RGBA's raw pixels are first copied into the output (contiguous words) and
+// unfiltered there in place; RGB's are read from the scanline as bytes.
+
+spmd fn add_bytes(x: varying u32, y: varying u32) -> varying u32
+{
+    return ((x & 0x7F7F7F7F) + (y & 0x7F7F7F7F)) ^ ((x ^ y) & 0x80808080);
+}
+
+spmd fn avg_bytes(x: varying u32, y: varying u32) -> varying u32
+{
+    return (x & y) + (((x ^ y) >> 1) & 0x7F7F7F7F);
+}
+
+spmd fn paeth1(a: varying u32, b: varying u32, c: varying u32) -> varying u32
+{
+    let ia = bitcast(i32, a);
+    let ib = bitcast(i32, b);
+    let ic = bitcast(i32, c);
+    let pa = abs(ib - ic);
+    let pb = abs(ia - ic);
+    let pc = abs(ia + ib - ic - ic);
+    return select(pa <= pb && pa <= pc, a, select(pb <= pc, b, c));
+}
+
+spmd fn paeth4(a: varying u32, b: varying u32, c: varying u32) -> varying u32
+{
+    var r: u32 = 0;
+    for (i in u32(0)..4)
+    {
+        let s = 8 * i;
+        r |= paeth1((a >> s) & 0xFF, (b >> s) & 0xFF, (c >> s) & 0xFF) << s;
+    }
+    return r;
+}
+
+// RGBA: the raw scanlines' pixels into `out`, to be unfiltered in place.
+spmd fn copy_pixels(
+    raw: uniform []const u8,
+    rb: uniform u64,
+    w: uniform u32,
+    h: uniform u32,
+    out: uniform []u32,
+)
+{
+    for (y in 0..h)
+    {
+        let at = u64(y) * (rb + 1) + 1;
+        let row = out[u64(y) * u64(w)..u64(y + 1) * u64(w)];
+        let words = slice(ptr_cast(u32, raw[at..at + rb].ptr), u64(w));
+        foreach (x in 0..w) { row[x] = words[x]; }
+    }
+}
+
+spmd fn unfilter_wave(
+    raw: uniform []const u8,
+    rb: uniform u64,
+    w: uniform u32,
+    h: uniform u32,
+    bpp: uniform u32,
+    out: uniform []u32,
+)
+{
+    // (one gang iteration of a foreach: gathers need a varying mask on x86 today)
+    foreach (lid in 0..lane_count)
+    {
+        let words = slice(ptr_cast(u32, raw.ptr), len(raw) / 4);   // raw starts 4-byte aligned
+        let mask = select(bpp == 4, u32(0xFFFFFFFF), u32(0x00FFFFFF));
+        let opaque = select(bpp == 4, u32(0), u32(0xFF000000));
+        let from = select(lid == 0, u32(0), lid - 1);
+        for (band in 0..(h + lane_count - 1) / lane_count)
+        {
+            let y0 = band * lane_count;
+            let row = y0 + lid;
+            let live = row < h;
+            // the row's filter byte (a u32 gather: byte gathers under this loop's mask are not
+            // supported natively yet)
+            let k = select(live, u64(row) * (rb + 1), u64(0));
+            let kind = (gather(words, k >> 2) >> (8 * trunc(u32, k & 3))) & 0xFF;
+            var a: u32 = 0;        // the pixel to the left (this row's last result)
+            var c: u32 = 0;        // the pixel above-left
+            var done: u32 = 0;     // this step's results: the next row's pixels above, next step
+            for (t in 0..w + lane_count - 1)
+            {
+                let x = t - lid;   // wraps below zero: then x >= w
+                let on = live && x < w;
+                let at = select(on, row * w + x, u32(0));
+                // RGBA: the pixel copied into `out`; RGB: its bytes from the scanline
+                var p: u32 = 0;
+                if (bpp == 4)
+                {
+                    p = gather(out, at);
+                }
+                else
+                {
+                    let rp = select(on, u64(row) * (rb + 1) + 1 + u64(x) * 3, u64(0));
+                    p = u32(gather(raw, rp))
+                        | (u32(gather(raw, rp + 1)) << 8)
+                        | (u32(gather(raw, rp + 2)) << 16);
+                }
+                var up_mem: u32 = 0;
+                if (y0 > 0 && t < w) { up_mem = out[(y0 - 1) * w + t]; }
+                let b = select(lid == 0, up_mem, shuffle(done, from)) & mask;
+                let f1 = add_bytes(p, a);
+                let f2 = add_bytes(p, b);
+                let f3 = add_bytes(p, avg_bytes(a, b));
+                let f4 = add_bytes(p, paeth4(a, b, c));
+                let r = select(
+                    kind == 0,
+                    p,
+                    select(kind == 1, f1, select(kind == 2, f2, select(kind == 3, f3, f4))),
+                )
+                    & mask;
+                if (on) { scatter(out, at, r | opaque); }
+                a = select(on, r, a);
+                c = select(on, b, c);
+                done = r;
+            }
+        }
+    }
+}
+
+fn rows_fast(info: *const PngInfo, pal: *const Palette, raw: []const u8, out: []u32) -> bool
+{
+    let w = info.width;
+    let h = info.height;
+    let bpp = select(info.color == 6, u32(4), u32(3));
+    let rb = u64(w) * u64(bpp);
+    for (y in 0..u64(h))
+    {
+        if (raw[y * (rb + 1)] > 4) { return false; }
+    }
+    if (bpp == 4) { copy_pixels(raw, rb, w, h, out); }
+    unfilter_wave(raw, rb, w, h, bpp, out);
+    if (pal.has_key)
+    {
+        for (i in 0..u64(w) * u64(h))
+        {
+            let v = out[i];
+            let keyed = (v & 0xFF) == pal.key.x
+                && ((v >> 8) & 0xFF) == pal.key.y
+                && ((v >> 16) & 0xFF) == pal.key.z;
+            if (keyed) { out[i] = v & 0xFFFFFF; }
+        }
+    }
+    return true;
+}
+
+// Decodes into `out` (width * height texels, RGBA8: R in the low byte).
+// `scratch` holds png_scratch(info) bytes.
+pub fn png_decode(b: []const u8, info: *const PngInfo, scratch: []u8, out: []u32) -> Error
+{
+    if (len(out) < u64(info.width) * u64(info.height) || len(scratch) < png_scratch(info))
+    {
+        return .too_large;
+    }
+    var pal = Palette{ count = 0, has_key = false, .. };
+    for (i in 0..256) { pal.rgba[i] = 0xFF000000; }
+    let idat = scratch[0..info.idat_bytes];
+    let raw_at = (info.idat_bytes + 15) / 16 * 16;
+    let raw = scratch[raw_at..raw_at + info.raw_bytes + 16];
+    var got: u64 = 0;
+    var at: u64 = 33;
+    while (at + 12 <= len(b))
+    {
+        let n = u64(be32(b, at));
+        if (at + 12 + n > len(b)) { return .truncated; }
+        let body = b[at + 8..at + 8 + n];
+        if (chunk_is(b, at + 4, "IDAT"))
+        {
+            if (got + n > len(idat)) { return .corrupt; }
+            for (i in 0..n) { idat[got + i] = body[i]; }
+            got += n;
+        }
+        else if (chunk_is(b, at + 4, "PLTE"))
+        {
+            if (n % 3 != 0 || n > 768) { return .corrupt; }
+            pal.count = trunc(u32, n / 3);
+            for (i in 0..n / 3)
+            {
+                pal.rgba[i] = u32(body[i * 3])
+                    | (u32(body[i * 3 + 1]) << 8)
+                    | (u32(body[i * 3 + 2]) << 16)
+                    | 0xFF000000;
+            }
+        }
+        else if (chunk_is(b, at + 4, "tRNS"))
+        {
+            if (info.color == 3)
+            {
+                for (i in 0..min(n, u64(256)))
+                {
+                    pal.rgba[i] = (pal.rgba[i] & 0xFFFFFF) | (u32(body[i]) << 24);
+                }
+            }
+            else if (info.color == 0 && n >= 2)
+            {
+                pal.key = u32x3((u32(body[0]) << 8) | u32(body[1]), 0, 0);
+                pal.has_key = true;
+            }
+            else if (info.color == 2 && n >= 6)
+            {
+                pal.key = u32x3(
+                    (u32(body[0]) << 8) | u32(body[1]),
+                    (u32(body[2]) << 8) | u32(body[3]),
+                    (u32(body[4]) << 8) | u32(body[5]),
+                );
+                pal.has_key = true;
+            }
+        }
+        else if (chunk_is(b, at + 4, "IEND"))
+        {
+            break;
+        }
+        at += 12 + n;
+    }
+    if (got != info.idat_bytes) { return .truncated; }
+    if (info.color == 3 && pal.count == 0) { return .corrupt; }
+    if (info.depth == 8 && pal.has_key)
+    {
+        // 8-bit keys compare against 8-bit samples
+        pal.key = pal.key & u32x3(0xFF);
+    }
+    let e = inflate(idat, raw[0..info.raw_bytes]);
+    if (e != .ok) { return select(e == .truncated, Error.truncated, Error.corrupt); }
+
+    if (info.depth == 8 && (info.color == 2 || info.color == 6) && !info.interlaced)
+    {
+        // (the keyed alpha above: only RGB has a key here, and an RGB pixel's
+        // keyed test is on the unfiltered output)
+        return select(rows_fast(info, &pal, raw, out), Error.ok, Error.corrupt);
+    }
+    let bpp = u64(max(channels_of(info.color) * info.depth / 8, 1));
+    var r: u64 = 0;   // the pass's first scanline in `raw`
+    for (p in u32(0)..select(info.interlaced, u32(7), u32(1)))
+    {
+        let s = pass_size(info, p);
+        if (s.x == 0) { continue; }
+        let rb = row_bytes(info, s.x);
+        let x0 = u64(select(info.interlaced, PASS_X0[p], u32(0)));
+        let y0 = u64(select(info.interlaced, PASS_Y0[p], u32(0)));
+        let dx = u64(select(info.interlaced, PASS_DX[p], u32(1)));
+        let dy = u64(select(info.interlaced, PASS_DY[p], u32(1)));
+        for (y in 0..u64(s.y))
+        {
+            let line = raw[r + 1..r + 1 + rb];
+            var prior = raw[0..0];
+            if (y > 0) { prior = raw[r - rb..r]; }
+            if (!unfilter(raw[r], line, prior, bpp)) { return .corrupt; }
+            expand(info, &pal, line, s.x, out, (y0 + y * dy) * u64(info.width) + x0, dx);
+            r += 1 + rb;
+        }
+    }
+    return .ok;
+}

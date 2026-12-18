@@ -1,0 +1,262 @@
+// eng.render: material textures and samplers.
+//
+// Textures are images in the device's bindless arrays: a material row holds
+// gpu.texture(image) for each of its maps and gpu.sampler_index(sampler) for
+// its sampler. Where a material has no map (0), the renderer puts its own
+// 1x1 defaults: white for base color and metallic-roughness (so the factors
+// apply as they are), a flat normal for the normal map. Samplers are made per
+// asset.SamplerMode as assets need them.
+//
+// Uploads go through the staging buffer, a level at a time (a level larger
+// than what staging has left is copied in bands of block rows), in the load
+// command buffer: copy_buffer_to_image per level, then the image to
+// Layout.read for the fragment stage.
+
+import std.gpu;
+import std.io;
+import eng.render.data;
+import eng.asset;
+
+fn sampler_desc(mode: asset.SamplerMode) -> gpu.SamplerDesc
+{
+    let wraps: [3]gpu.Wrap = [.repeat, .clamp, .mirror];
+    let nearest = mode.nearest == 1;
+    return {
+        mag = select(nearest, gpu.Filter.nearest, gpu.Filter.linear),
+        min = select(nearest, gpu.Filter.nearest, gpu.Filter.linear),
+        mip = select(nearest, gpu.Filter.nearest, gpu.Filter.linear),
+        wrap_u = wraps[min(u32(mode.wrap_u), 2)],
+        wrap_v = wraps[min(u32(mode.wrap_v), 2)],
+        anisotropy = select(nearest, f32(0.0), f32(8.0)),
+        ..
+    };
+}
+
+// The sampler for `mode`, made the first time: its bindless index.
+pub fn sampler_for(r: *Renderer, mode: asset.SamplerMode) -> (u32, bool)
+{
+    let code = u32(bitcast(u8, mode)) % asset.SAMPLER_MODES;
+    if (r.samplers[code] == 0)
+    {
+        let (s, e) = gpu.create_sampler(r.dev, sampler_desc(mode));
+        if (!ok(r.dev, e, "sampler")) { return (0, false); }
+        r.samplers[code] = gpu.sampler_index(s);   // never 0: slot 0 is no sampler
+    }
+    return (r.samplers[code], true);
+}
+
+fn level_rows(format: gpu.Format, h: u32) -> u32
+{
+    return select(gpu.is_compressed(format), (h + 3) / 4, h);
+}
+
+fn row_bytes(format: gpu.Format, w: u32) -> u64
+{
+    let units = select(gpu.is_compressed(format), (w + 3) / 4, w);
+    return u64(units) * u64(gpu.format_bytes(format));
+}
+
+// One level of `img` from `data` (rows of texels or of 4x4 blocks, tightly
+// packed), through staging, in bands that fit what staging has left.
+fn upload_level(
+    r: *Renderer,
+    l: *Loader,
+    img: gpu.Image,
+    format: gpu.Format,
+    mip: u32,
+    w: u32,
+    h: u32,
+    data: []const u8,
+)
+{
+    let rows = level_rows(format, h);
+    let per_row = row_bytes(format, w);
+    let texel_rows = select(gpu.is_compressed(format), u32(4), u32(1));   // texel rows per row
+    var row: u32 = 0;
+    while (l.ok && row < rows)
+    {
+        if (l.at + per_row > STAGING_SIZE)
+        {
+            l.ok = end_load(r) && begin_load(r);
+            l.at = 0;
+            if (!l.ok) { return; }
+        }
+        let fit = trunc(u32, min(u64(rows - row), (STAGING_SIZE - l.at) / per_row));
+        let bytes = u64(fit) * per_row;
+        let from = u64(row) * per_row;
+        stage_bytes(r, l.at, data[from..from + bytes]);
+        let y = row * texel_rows;
+        gpu.copy_buffer_to_image(
+            r.dev,
+            r.load_cmd,
+            gpu.range(r.staging, l.at, bytes),
+            img,
+            { mip = mip, y = y, width = w, height = min(fit * texel_rows, h - y), depth = 1, .. },
+        );
+        l.at = align_up(l.at + bytes, 16);
+        row += fit;
+    }
+}
+
+fn to_copy_dst(r: *Renderer, img: gpu.Image)
+{
+    gpu.barrier(
+        r.dev,
+        r.load_cmd,
+        [],
+        [
+            {
+                image = img,
+                dst_stages = { copy = 1, .. },
+                dst_access = { copy_write = 1, .. },
+                old_layout = .discard,
+                new_layout = .copy_dst,
+                ..
+            },
+        ],
+    );
+}
+
+fn to_read(r: *Renderer, img: gpu.Image)
+{
+    gpu.barrier(
+        r.dev,
+        r.load_cmd,
+        [],
+        [
+            {
+                image = img,
+                src_stages = { copy = 1, .. },
+                src_access = { copy_write = 1, .. },
+                dst_stages = { fragment_shader = 1, .. },
+                dst_access = { sampled_read = 1, .. },
+                old_layout = .copy_dst,
+                new_layout = .read,
+                ..
+            },
+        ],
+    );
+}
+
+// The default maps (1x1) and the default sampler.
+fn make_defaults(r: *Renderer) -> bool
+{
+    let (white, e1) = gpu.create_image(
+        r.dev,
+        {
+            format = .rgba8_unorm,
+            usage = { sampled = 1, copy_dst = 1, .. },
+            width = 1,
+            name = "white",
+            ..
+        },
+    );
+    let (flat, e2) = gpu.create_image(
+        r.dev,
+        {
+            format = .rg16_unorm,
+            usage = { sampled = 1, copy_dst = 1, .. },
+            width = 1,
+            name = "flat normal",
+            ..
+        },
+    );
+    if (!ok(r.dev, e1, "white texture") || !ok(r.dev, e2, "flat normal texture")) { return false; }
+    r.white = white;
+    r.flat_normal = flat;
+    let (_, made) = sampler_for(r, { .. });
+    if (!made) { return false; }
+    let white_texel: [1]u32 = [0xFFFFFFFF];
+    let flat_texel: [1]u32 = [0x80008000];   // 0.5, 0.5: a normal straight out of the surface
+    var l = Loader{ at = 0, ok = begin_load(r) };
+    if (!l.ok) { return false; }
+    to_copy_dst(r, white);
+    to_copy_dst(r, flat);
+    upload_level(r, &l, white, .rgba8_unorm, 0, 1, 1, slice(ptr_cast(u8, &white_texel[0]), 4));
+    upload_level(r, &l, flat, .rg16_unorm, 0, 1, 1, slice(ptr_cast(u8, &flat_texel[0]), 4));
+    to_read(r, white);
+    to_read(r, flat);
+    return l.ok && end_load(r);
+}
+
+fn gpu_format(f: asset.TextureFormat) -> gpu.Format
+{
+    switch (f)
+    {
+        case .bc7_srgb: { return .bc7_srgb; }
+        case .bc7_unorm: { return .bc7_unorm; }
+        default: { return .bc5_unorm; }
+    }
+}
+
+// The asset's textures as images, every level uploaded, in the open load
+// (`l`). Their bindless indices go to r.texture_index from r.texture_count.
+fn add_textures(r: *Renderer, l: *Loader, a: *const asset.Asset) -> bool
+{
+    for (t in 0..len(a.textures))
+    {
+        let tex = &a.textures[t];
+        let format = gpu_format(tex.format);
+        let (img, e) = gpu.create_image(
+            r.dev,
+            {
+                format = format,
+                usage = { sampled = 1, copy_dst = 1, .. },
+                width = tex.width,
+                height = tex.height,
+                mips = tex.mip_count,
+                name = "material texture",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "texture")) { return false; }
+        r.texture_index[r.texture_count] = gpu.texture(img);
+        r.texture_count += 1;
+        to_copy_dst(r, img);
+        for (m in 0..tex.mip_count)
+        {
+            let size = asset.mip_extent(tex, m);
+            upload_level(r, l, img, format, m, size.x, size.y, asset.mip_data(a.bytes, tex, m));
+            r.texture_bytes += asset.mip_bytes(tex, m);
+            r.texture_raw_bytes += u64(size.x) * u64(size.y) * 4;
+        }
+        if (!l.ok) { return false; }
+        to_read(r, img);
+    }
+    return true;
+}
+
+// A material row for the GPU: maps an asset's material names (k + 1 among
+// the asset's textures, from `first_texture` in r.texture_index; 0: none) or the
+// renderer's defaults, and the sampler for its mode.
+fn asset_material(r: *Renderer, m: data.Material, first_texture: u32) -> (data.Material, bool)
+{
+    var row = m;
+    row.base_color_map = map_index(r, m.base_color_map, first_texture, r.white);
+    row.normal_map = map_index(r, m.normal_map, first_texture, r.flat_normal);
+    row.metal_rough_map = map_index(r, m.metal_rough_map, first_texture, r.white);
+    let (s, made) = sampler_for(r, bitcast(asset.SamplerMode, m.params.sampler));
+    row.params.sampler = trunc(u8, s);
+    return (row, made);
+}
+
+fn map_index(r: *Renderer, k: u16, first: u32, fallback: gpu.Image) -> u16
+{
+    if (k == 0) { return trunc(u16, gpu.texture(fallback)); }
+    return trunc(u16, r.texture_index[first + u32(k) - 1]);
+}
+
+// A material row given to add_materials: bindless indices as they are, the
+// defaults for the zeros.
+fn plain_material(r: *Renderer, m: data.Material) -> data.Material
+{
+    var row = m;
+    if (row.base_color_map == 0) { row.base_color_map = trunc(u16, gpu.texture(r.white)); }
+    if (row.normal_map == 0) { row.normal_map = trunc(u16, gpu.texture(r.flat_normal)); }
+    if (row.metal_rough_map == 0) { row.metal_rough_map = trunc(u16, gpu.texture(r.white)); }
+    if (row.params.sampler == 0)
+    {
+        row.params.sampler = trunc(u8, r.samplers[0]);
+    }
+    return row;
+}

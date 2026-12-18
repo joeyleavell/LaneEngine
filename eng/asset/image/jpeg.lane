@@ -1,0 +1,843 @@
+// Baseline JPEG decoding into RGBA8.
+//
+// Sequential Huffman JPEG with 8-bit samples (SOF0, SOF1): gray or YCbCr
+// (RGB when an Adobe marker says so), any sampling factors whose ratios to
+// the largest are 1, 2 or 4 (4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1), restart
+// intervals, interleaved and non-interleaved scans. Progressive (SOF2),
+// lossless, arithmetic-coded, 12-bit and CMYK files are refused as
+// Error.unsupported.
+//
+// Decoding is two phases:
+//   jpeg_entropy  the Huffman-coded data into every block's 64 coefficients
+//                 (scalar: one long dependency chain), no allocation, so a
+//                 pool's threads can each decode an image at once;
+//   jpeg_finish   dequantization and the 8x8 IDCT (scalar, a task per run of
+//                 blocks on every core: SPMD local arrays of 64 floats per
+//                 lane do not compile correctly on x86 today), then
+//                 upsampling (libjpeg's "fancy" triangle filter, as
+//                 stb_image does) and YCbCr -> RGB (stb_image's fixed point),
+//                 a lane per pixel: kernels on every core.
+
+import std.cpu;
+
+pub const MAX_COMPONENTS: u32 = 3;
+
+pub struct JpegComponent
+{
+    id: u32,
+    h: u32,          // sampling factors
+    v: u32,
+    tq: u32,         // quantization table
+    bw: u32,         // blocks across and down the component's plane (whole MCUs)
+    bh: u32,
+    width: u32,      // the component's samples across and down (its own resolution)
+    height: u32,
+    coef_at: u64,    // its first block's coefficients, in coefficients
+    plane_at: u64,   // its plane's first sample, in bytes (bw * 8 per row)
+    scanned: bool,
+    _pad: [7]u8,
+}
+
+pub struct JpegFrame
+{
+    width: u32,
+    height: u32,
+    count: u32,        // components: 1 or 3
+    hmax: u32,
+    vmax: u32,
+    mcux: u32,         // MCUs across and down
+    mcuy: u32,
+    rgb: bool,         // an Adobe marker says the components are RGB, not YCbCr
+    _pad: [3]u8,
+    comps: [MAX_COMPONENTS]JpegComponent,
+    quant: [256]u16,   // four tables, natural order
+}
+
+struct Reader
+{
+    b: []const u8,
+    at: u64,
+}
+
+fn be16(b: []const u8, at: u64) -> u32 { return (u32(b[at]) << 8) | u32(b[at + 1]); }
+
+// The next marker's code (after any fill bytes) and the segment's start, or 0 at the end.
+fn next_marker(b: []const u8, at: u64) -> (u32, u64)
+{
+    var p = at;
+    while (p + 1 < len(b))
+    {
+        if (b[p] == 0xFF && b[p + 1] != 0xFF && b[p + 1] != 0)
+        {
+            return (u32(b[p + 1]), p + 2);
+        }
+        p += 1;
+    }
+    return (0, len(b));
+}
+
+fn has_length(m: u32) -> bool
+{
+    return !(m == 0xD8 || m == 0xD9 || m == 0x01 || (m >= 0xD0 && m <= 0xD7));
+}
+
+fn read_sof(b: []const u8, at: u64, n: u64, f: *JpegFrame) -> Error
+{
+    if (n < 6) { return .bad_header; }
+    if (b[at] != 8) { return .unsupported; }                     // 12-bit samples
+    f.height = be16(b, at + 1);
+    f.width = be16(b, at + 3);
+    f.count = u32(b[at + 5]);
+    if (f.width == 0 || f.height == 0) { return .bad_header; }   // DNL heights are not supported
+    if (f.width > MAX_SIDE || f.height > MAX_SIDE) { return .too_large; }
+    if (f.count != 1 && f.count != 3) { return .unsupported; }
+    if (n < 6 + 3 * u64(f.count)) { return .bad_header; }
+    f.hmax = 1;
+    f.vmax = 1;
+    for (c in 0..f.count)
+    {
+        let p = at + 6 + 3 * u64(c);
+        let comp = &f.comps[c];
+        comp.id = u32(b[p]);
+        comp.h = u32(b[p + 1]) >> 4;
+        comp.v = u32(b[p + 1]) & 15;
+        comp.tq = u32(b[p + 2]);
+        if (comp.h == 0 || comp.h > 4 || comp.v == 0 || comp.v > 4 || comp.tq > 3)
+        {
+            return .bad_header;
+        }
+        f.hmax = max(f.hmax, comp.h);
+        f.vmax = max(f.vmax, comp.v);
+    }
+    if (f.count == 1)
+    {
+        // One component: its scan is non-interleaved, a block per MCU.
+        f.comps[0].h = 1;
+        f.comps[0].v = 1;
+        f.hmax = 1;
+        f.vmax = 1;
+    }
+    f.mcux = (f.width + 8 * f.hmax - 1) / (8 * f.hmax);
+    f.mcuy = (f.height + 8 * f.vmax - 1) / (8 * f.vmax);
+    var coefs: u64 = 0;
+    var plane: u64 = 0;
+    for (c in 0..f.count)
+    {
+        let comp = &f.comps[c];
+        let rx = f.hmax / comp.h;
+        let ry = f.vmax / comp.v;
+        if (f.hmax % comp.h != 0 || f.vmax % comp.v != 0 || rx == 3 || ry == 3)
+        {
+            return .unsupported;
+        }
+        comp.bw = f.mcux * comp.h;
+        comp.bh = f.mcuy * comp.v;
+        comp.width = (f.width * comp.h + f.hmax - 1) / f.hmax;
+        comp.height = (f.height * comp.v + f.vmax - 1) / f.vmax;
+        comp.coef_at = coefs;
+        comp.plane_at = plane;
+        comp.scanned = false;
+        coefs += u64(comp.bw) * u64(comp.bh) * 64;
+        plane += u64(comp.bw) * u64(comp.bh) * 64;
+    }
+    return .ok;
+}
+
+// The frame's header and sizes: every marker up to the first scan.
+pub fn jpeg_probe(b: []const u8) -> (JpegFrame, Error)
+{
+    var f = JpegFrame{ .. };
+    if (len(b) < 4 || b[0] != 0xFF || b[1] != 0xD8) { return (f, .bad_header); }
+    var at: u64 = 2;
+    var seen_sof = false;
+    while (true)
+    {
+        let (m, p) = next_marker(b, at);
+        if (m == 0 || m == 0xD9)
+        {
+            return (f, select(seen_sof, Error.truncated, Error.bad_header));
+        }
+        if (!has_length(m))
+        {
+            at = p;
+            continue;
+        }
+        if (p + 2 > len(b)) { return (f, .truncated); }
+        let n = u64(be16(b, p));
+        if (n < 2 || p + n > len(b)) { return (f, .truncated); }
+        if (m == 0xC0 || m == 0xC1)
+        {
+            if (seen_sof) { return (f, .bad_header); }
+            let e = read_sof(b, p + 2, n - 2, &f);
+            if (e != .ok) { return (f, e); }
+            seen_sof = true;
+        }
+        else if (m >= 0xC2 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC)
+        {
+            return (f, .unsupported);   // progressive, lossless, arithmetic
+        }
+        else if (m == 0xDA)
+        {
+            return (f, select(seen_sof, Error.ok, Error.bad_header));
+        }
+        else if (m == 0xEE && n >= 14 && b[p + 2] == 'A' && b[p + 3] == 'd' && b[p + 4] == 'o')
+        {
+            f.rgb = b[p + 13] == 0;     // Adobe: transform 0 is RGB (or CMYK, refused above)
+        }
+        at = p + n;
+    }
+    return (f, .bad_header);
+}
+
+pub fn jpeg_coefficients(f: *const JpegFrame) -> u64
+{
+    let last = &f.comps[f.count - 1];
+    return last.coef_at + u64(last.bw) * u64(last.bh) * 64;
+}
+
+pub fn jpeg_plane_bytes(f: *const JpegFrame) -> u64 { return jpeg_coefficients(f); }
+
+// ---------------------------------------------------------------------------
+// Huffman decoding
+
+const JFAST: u32 = 9;
+
+struct JHuff
+{
+    lookup: [512]u16,   // (length << 8) | value for codes of at most JFAST bits; 0: longer
+    maxcode: [18]u32,   // the largest code of each length, left-aligned in 16 bits, + 1 (0: none)
+    delta: [17]i32,     // value index = code + delta[length]
+    values: [256]u8,
+    present: bool,
+}
+
+fn build_huff(h: *JHuff, counts: []const u8, values: []const u8) -> bool
+{
+    var total: u32 = 0;
+    for (i in 0..16) { total += u32(counts[i]); }
+    if (total > 256 || u64(total) > len(values)) { return false; }
+    for (i in 0..u64(total)) { h.values[i] = values[i]; }
+    for (i in 0..512) { h.lookup[i] = 0; }
+    var code: u32 = 0;
+    var k: u32 = 0;
+    for (l in u32(1)..17)
+    {
+        let n = u32(counts[l - 1]);
+        h.delta[l] = bitcast(i32, k) - bitcast(i32, code);
+        if (code + n > (u32(1) << l)) { return false; }   // over-subscribed
+        if (n > 0 && l <= JFAST)
+        {
+            for (j in 0..n)
+            {
+                let c = code + j;
+                let first = c << (JFAST - l);
+                let entry = trunc(u16, (l << 8) | u32(h.values[k + j]));
+                for (t in 0..u32(1) << (JFAST - l)) { h.lookup[first + t] = entry; }
+            }
+        }
+        code += n;
+        h.maxcode[l] = code << (16 - l);                  // the first code too long for this length
+        k += n;
+        code <<= 1;
+    }
+    h.maxcode[17] = 0xFFFFFFFF;
+    h.present = true;
+    return true;
+}
+
+// The entropy-coded data's bits, most significant first; 0xFF00 is 0xFF and
+// a marker ends the data (zeros are read past it).
+struct JBits
+{
+    b: []const u8,
+    at: u64,
+    bits: u64,      // left-aligned
+    count: u32,
+    marker: bool,   // a marker was reached
+    past: u32,      // zero bytes read past the end of the input
+    _pad: [3]u8,
+}
+
+fn jfill(r: *JBits)
+{
+    while (r.count <= 56)
+    {
+        var byte: u64 = 0;
+        if (!r.marker && r.at < len(r.b))
+        {
+            byte = u64(r.b[r.at]);
+            if (byte == 0xFF)
+            {
+                if (r.at + 1 >= len(r.b))
+                {
+                    r.marker = true;
+                    byte = 0;
+                }
+                else if (r.b[r.at + 1] == 0)
+                {
+                    r.at += 2;
+                }
+                else
+                {
+                    r.marker = true;   // the marker stays for the caller
+                    byte = 0;
+                }
+            }
+            else
+            {
+                r.at += 1;
+            }
+        }
+        else if (!r.marker)
+        {
+            r.past += 1;
+        }
+        r.bits |= byte << u64(56 - r.count);
+        r.count += 8;
+    }
+}
+
+// A Huffman symbol, or 0xFFFF for an invalid code.
+fn jdecode(r: *JBits, h: *const JHuff) -> u32
+{
+    if (r.count < 16) { jfill(r); }
+    let peek = trunc(u32, r.bits >> 48);
+    let e = u32(h.lookup[peek >> (16 - JFAST)]);
+    if (e != 0)
+    {
+        let l = e >> 8;
+        r.bits <<= u64(l);
+        r.count -= l;
+        return e & 255;
+    }
+    var l = JFAST + 1;
+    while (peek >= h.maxcode[l]) { l += 1; }
+    if (l > 16) { return 0xFFFF; }
+    let idx = bitcast(i32, peek >> (16 - l)) + h.delta[l];
+    if (idx < 0 || idx >= 256) { return 0xFFFF; }
+    r.bits <<= u64(l);
+    r.count -= l;
+    return u32(h.values[bitcast(u32, idx)]);
+}
+
+// `s` bits (s <= 16), sign-extended as JPEG does.
+fn receive(r: *JBits, s: u32) -> i32
+{
+    if (s == 0) { return 0; }
+    if (r.count < s) { jfill(r); }
+    let v = trunc(u32, r.bits >> u64(64 - s));
+    r.bits <<= u64(s);
+    r.count -= s;
+    let vi = bitcast(i32, v);
+    return select(v < (u32(1) << (s - 1)), vi - bitcast(i32, (u32(1) << s) - 1), vi);
+}
+
+const ZIGZAG: [80]u8 = [
+    0,
+    1,
+    8,
+    16,
+    9,
+    2,
+    3,
+    10,
+    17,
+    24,
+    32,
+    25,
+    18,
+    11,
+    4,
+    5,
+    12,
+    19,
+    26,
+    33,
+    40,
+    48,
+    41,
+    34,
+    27,
+    20,
+    13,
+    6,
+    7,
+    14,
+    21,
+    28,
+    35,
+    42,
+    49,
+    56,
+    57,
+    50,
+    43,
+    36,
+    29,
+    22,
+    15,
+    23,
+    30,
+    37,
+    44,
+    51,
+    58,
+    59,
+    52,
+    45,
+    38,
+    31,
+    39,
+    46,
+    53,
+    60,
+    61,
+    54,
+    47,
+    55,
+    62,
+    63,
+    // past the end: a run that overshoots lands here, harmlessly
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+];
+
+fn decode_block(r: *JBits, dc: *const JHuff, ac: *const JHuff, pred: *i32, out: []i16) -> bool
+{
+    for (i in 0..64) { out[i] = 0; }
+    let t = jdecode(r, dc);
+    if (t > 11) { return false; }
+    let diff = receive(r, t);
+    let p = slice(pred, 1);
+    p[0] += diff;
+    out[0] = trunc(i16, p[0]);
+    var k: u32 = 1;
+    while (k < 64)
+    {
+        let rs = jdecode(r, ac);
+        if (rs == 0xFFFF) { return false; }
+        let run = rs >> 4;
+        let s = rs & 15;
+        if (s == 0)
+        {
+            if (run != 15) { break; }   // end of block
+            k += 16;
+            continue;
+        }
+        k += run;
+        if (k > 63) { return false; }
+        out[ZIGZAG[k]] = trunc(i16, receive(r, s));
+        k += 1;
+    }
+    return true;
+}
+
+// Every scan's Huffman-coded data into `coefs` (jpeg_coefficients(f) of them),
+// with the quantization tables into f. No allocation.
+pub fn jpeg_entropy(b: []const u8, f: *JpegFrame, coefs: []i16) -> Error
+{
+    if (len(coefs) < jpeg_coefficients(f)) { return .too_large; }
+    var huff: [8]JHuff = undefined;   // DC 0-3, AC 0-3
+    for (i in 0..8) { huff[i].present = false; }
+    var restart: u32 = 0;
+    var at: u64 = 2;
+    var scans: u32 = 0;
+    while (true)
+    {
+        let (m, p) = next_marker(b, at);
+        if (m == 0) { return .truncated; }
+        if (m == 0xD9) { break; }
+        if (!has_length(m))
+        {
+            at = p;
+            continue;
+        }
+        if (p + 2 > len(b)) { return .truncated; }
+        let n = u64(be16(b, p));
+        if (n < 2 || p + n > len(b)) { return .truncated; }
+        let seg = b[p + 2..p + n];
+        if (m == 0xDB)
+        {
+            var q: u64 = 0;
+            while (q < len(seg))
+            {
+                let pq = seg[q] >> 4;
+                let tq = u64(seg[q] & 15);
+                if (tq > 3 || pq > 1) { return .bad_header; }
+                let size = select(pq == 0, u64(64), u64(128));
+                if (q + 1 + size > len(seg)) { return .truncated; }
+                for (k in u64(0)..64)
+                {
+                    var v = u32(seg[q + 1 + k]);
+                    if (pq == 1) { v = be16(seg, q + 1 + 2 * k); }
+                    f.quant[tq * 64 + u64(ZIGZAG[k])] = trunc(u16, v);
+                }
+                q += 1 + size;
+            }
+        }
+        else if (m == 0xC4)
+        {
+            var q: u64 = 0;
+            while (q < len(seg))
+            {
+                if (q + 17 > len(seg)) { return .truncated; }
+                let tc = seg[q] >> 4;
+                let th = u64(seg[q] & 15);
+                if (tc > 1 || th > 3) { return .bad_header; }
+                var total: u64 = 0;
+                for (i in u64(0)..16) { total += u64(seg[q + 1 + i]); }
+                if (q + 17 + total > len(seg)) { return .truncated; }
+                let h = &huff[u64(tc) * 4 + th];
+                if (!build_huff(h, seg[q + 1..q + 17], seg[q + 17..q + 17 + total]))
+                {
+                    return .corrupt;
+                }
+                q += 17 + total;
+            }
+        }
+        else if (m == 0xDD)
+        {
+            if (len(seg) < 2) { return .truncated; }
+            restart = be16(seg, 0);
+        }
+        else if (m == 0xDA)
+        {
+            let e = scan(b, p + n, seg, f, huff[..], restart, coefs);
+            if (e.x != 0) { return bitcast(Error, trunc(u8, e.x)); }
+            at = e.y;
+            scans += 1;
+            continue;
+        }
+        at = p + n;
+    }
+    if (scans == 0) { return .truncated; }
+    for (c in 0..f.count)
+    {
+        if (!f.comps[c].scanned) { return .truncated; }
+    }
+    return .ok;
+}
+
+// One scan. Returns (error, where the data after the scan starts).
+fn scan(
+    b: []const u8,
+    data_at: u64,
+    seg: []const u8,
+    f: *JpegFrame,
+    huff: []JHuff,
+    restart: u32,
+    coefs: []i16,
+) -> u64x2
+{
+    let bad = u64x2(u64(bitcast(u8, Error.bad_header)), 0);
+    if (len(seg) < 1) { return bad; }
+    let ns = u64(seg[0]);
+    if (ns == 0 || ns > u64(f.count) || len(seg) < 1 + 2 * ns + 3) { return bad; }
+    var which: [MAX_COMPONENTS]u32 = undefined;
+    var dc: [MAX_COMPONENTS]u32 = undefined;
+    var ac: [MAX_COMPONENTS]u32 = undefined;
+    for (i in 0..ns)
+    {
+        let id = u32(seg[1 + 2 * i]);
+        var found: u32 = 0xFF;
+        for (c in 0..f.count)
+        {
+            if (f.comps[c].id == id) { found = trunc(u32, c); }
+        }
+        if (found == 0xFF) { return bad; }
+        which[i] = found;
+        dc[i] = u32(seg[2 + 2 * i] >> 4);
+        ac[i] = 4 + u32(seg[2 + 2 * i] & 15);
+        if (dc[i] > 3 || ac[i] > 7 || !huff[dc[i]].present || !huff[ac[i]].present) { return bad; }
+        f.comps[found].scanned = true;
+    }
+    var r = JBits{ b = b, at = data_at, bits = 0, count = 0, marker = false, past = 0, .. };
+    var pred: [MAX_COMPONENTS]i32 = [0, 0, 0];
+    let corrupt = u64x2(u64(bitcast(u8, Error.corrupt)), 0);
+    // Interleaved: MCUs of every component's h x v blocks. One component:
+    // its own blocks, in rows of its width.
+    var mx = f.mcux;
+    var my = f.mcuy;
+    if (ns == 1)
+    {
+        let c = &f.comps[which[0]];
+        mx = (c.width + 7) / 8;
+        my = (c.height + 7) / 8;
+    }
+    let total = mx * my;
+    var todo = restart;
+    for (mcu in 0..total)
+    {
+        if (restart != 0 && todo == 0)
+        {
+            // An RST marker: realign, reset the predictions.
+            r.count = 0;
+            r.bits = 0;
+            r.marker = false;
+            let (m, p) = next_marker(b, r.at);
+            if (m < 0xD0 || m > 0xD7) { return corrupt; }
+            r.at = p;
+            for (i in 0..MAX_COMPONENTS) { pred[i] = 0; }
+            todo = restart;
+        }
+        todo -= 1;
+        let ux = mcu % mx;
+        let uy = mcu / mx;
+        for (i in 0..ns)
+        {
+            let c = &f.comps[which[i]];
+            let hs = select(ns == 1, u32(1), c.h);
+            let vs = select(ns == 1, u32(1), c.v);
+            for (v in 0..vs)
+            {
+                for (h in 0..hs)
+                {
+                    let bx = ux * hs + h;
+                    let by = uy * vs + v;
+                    let at = c.coef_at + (u64(by) * u64(c.bw) + u64(bx)) * 64;
+                    if (!decode_block(&r, &huff[dc[i]], &huff[ac[i]], &pred[i], coefs[at..at + 64]))
+                    {
+                        return corrupt;
+                    }
+                }
+            }
+        }
+        if (r.past > 8) { return u64x2(u64(bitcast(u8, Error.truncated)), 0); }
+    }
+    return u64x2(0, r.at);
+}
+
+// ---------------------------------------------------------------------------
+// The IDCT and color conversion: kernels.
+
+fn idct_basis() -> [64]f32
+{
+    var m: [64]f32 = undefined;
+    for (x in 0..8)
+    {
+        for (u in 0..8)
+        {
+            let cu = select(u == 0, 0.70710678, 1.0);
+            m[x * 8 + u] = 0.5 * cu * cos(f32((2 * x + 1) * u) * 3.14159265358979 / 16.0);
+        }
+    }
+    return m;
+}
+
+// IDCT[x * 8 + u]: sample x's weight of frequency u, orthonormal.
+const IDCT: [64]f32 = idct_basis();
+
+// Blocks per IDCT task.
+const IDCT_RUN: u32 = 256;
+
+// Dequantize, transform, shift and clamp blocks [first, first + count) of a
+// component into its plane (bw * 8 samples per row), separably: columns,
+// then rows. Scalar: one task per run of blocks, on every core.
+fn idct_blocks(coefs: []const i16, quant: []const f32, bw: u32, first: u32, count: u32, plane: []u8)
+{
+    var f: [64]f32 = undefined;
+    var t: [64]f32 = undefined;
+    let stride = u64(bw) * 8;
+    for (b in first..first + count)
+    {
+        let c = coefs[u64(b) * 64..u64(b) * 64 + 64];
+        var nonzero_ac = false;
+        for (k in 0..64)
+        {
+            f[k] = f32(c[k]) * quant[k];
+            if (k > 0 && c[k] != 0) { nonzero_ac = true; }
+        }
+        let bx = b % bw;
+        let by = b / bw;
+        let at = u64(by) * 8 * stride + u64(bx) * 8;
+        if (!nonzero_ac)
+        {
+            // DC only (most blocks of smooth images): one value for the block
+            let v = trunc(u8, u32(clamp(f[0] * 0.125 + 128.5, 0.0, 255.0)));
+            for (y in u64(0)..8)
+            {
+                for (x in u64(0)..8) { plane[at + y * stride + x] = v; }
+            }
+            continue;
+        }
+        // Columns: t[y * 8 + u] = sum over v of IDCT[y, v] F[v, u].
+        for (u in u64(0)..8)
+        {
+            for (y in u64(0)..8)
+            {
+                var s: f32 = 0.0;
+                for (v in u64(0)..8) { s += IDCT[y * 8 + v] * f[v * 8 + u]; }
+                t[y * 8 + u] = s;
+            }
+        }
+        // Rows, then the level shift.
+        for (y in u64(0)..8)
+        {
+            for (x in u64(0)..8)
+            {
+                var s: f32 = 128.5;
+                for (u in u64(0)..8) { s += IDCT[x * 8 + u] * t[y * 8 + u]; }
+                plane[at + y * stride + x] = trunc(u8, u32(clamp(s, 0.0, 255.0)));
+            }
+        }
+    }
+}
+
+// A task per run of IDCT_RUN blocks: the first gang of each workgroup runs it.
+kernel jpeg_idct(
+    coefs: []const i16,
+    quant: []const f32,   // the component's table, natural order
+    bw: u32,
+    blocks: u32,
+    plane: []u8,
+) grid(1) group(1024)
+{
+    if (subgroup_id != 0) { return; }
+    let first = group_id.x * IDCT_RUN;
+    idct_blocks(coefs, quant, bw, first, min(IDCT_RUN, blocks - first), plane);
+}
+
+// stb_image's fixed point YCbCr -> RGB.
+const CR_R: i32 = 1470208;   // 1.40200 * 4096 + 0.5, << 8
+const CR_G: i32 = -748800;   // -0.71414
+const CB_G: i32 = -360960;   // -0.34414
+const CB_B: i32 = 1858048;   // 1.77200
+
+spmd fn chroma(
+    plane: uniform []const u8,
+    stride: uniform u32,
+    w: uniform u32,
+    h: uniform u32,
+    rx: uniform u32,
+    ry: uniform u32,
+    x: varying u32,
+    y: varying u32,
+) -> varying i32
+{
+    // The sample under the pixel and its nearer neighbor, weighted 3:1 (a
+    // ratio of 2), or the sample alone (ratio 1; ratio 4: the nearest).
+    let cx = x / rx;
+    let cy = y / ry;
+    let nx = select(rx == 2, select((x & 1) == 0, max(cx, 1) - 1, min(cx + 1, w - 1)), cx);
+    let ny = select(ry == 2, select((y & 1) == 0, max(cy, 1) - 1, min(cy + 1, h - 1)), cy);
+    let wx = select(rx == 2, 3, 4);
+    let wy = select(ry == 2, 3, 4);
+    let a = bitcast(i32, u32(gather(plane, cy * stride + cx)));
+    let b = bitcast(i32, u32(gather(plane, cy * stride + nx)));
+    let c = bitcast(i32, u32(gather(plane, ny * stride + cx)));
+    let d = bitcast(i32, u32(gather(plane, ny * stride + nx)));
+    let s = (wx * a + (4 - wx) * b) * wy + (wx * c + (4 - wx) * d) * (4 - wy);
+    return (s + 8) >> 4;
+}
+
+kernel jpeg_color(
+    frame: JpegFrame,
+    planes: []const u8,
+    out: []u32,
+    row_groups: u32,                   // workgroups per row: rows are padded to whole workgroups
+) grid(1) group(64)
+{
+    let y = group_id.x / row_groups;   // uniform: so the store below is contiguous
+    let skip = y * row_groups * 64 - y * frame.width;
+    let x = global_id.x - y * row_groups * 64;
+    let on = x < frame.width && y < frame.height;
+    // (a gang past the end skips: its store's bounds check would see lane 0 out of range)
+    if (any(on))
+    {
+        if (on)
+        {
+            let c0 = frame.comps[0];
+            let yv = bitcast(i32, u32(gather(planes, trunc(u32, c0.plane_at) + y * c0.bw * 8 + x)));
+            var rgba = bitcast(u32, yv) * 0x010101 | 0xFF000000;
+            if (frame.count == 3)
+            {
+                let c1 = frame.comps[1];
+                let c2 = frame.comps[2];
+                let p1 = planes[c1.plane_at..c1.plane_at + u64(c1.bw) * u64(c1.bh) * 64];
+                let p2 = planes[c2.plane_at..c2.plane_at + u64(c2.bw) * u64(c2.bh) * 64];
+                let cb = chroma(
+                    p1,
+                    c1.bw * 8,
+                    c1.width,
+                    c1.height,
+                    frame.hmax / c1.h,
+                    frame.vmax / c1.v,
+                    x,
+                    y,
+                );
+                let cr = chroma(
+                    p2,
+                    c2.bw * 8,
+                    c2.width,
+                    c2.height,
+                    frame.hmax / c2.h,
+                    frame.vmax / c2.v,
+                    x,
+                    y,
+                );
+                if (frame.rgb)
+                {
+                    rgba = bitcast(u32, yv)
+                        | (bitcast(u32, cb) << 8)
+                        | (bitcast(u32, cr) << 16)
+                        | 0xFF000000;
+                }
+                else
+                {
+                    let yf = (yv << 20) + (1 << 19);
+                    let crc = cr - 128;
+                    let cbc = cb - 128;
+                    let r = (yf + crc * CR_R) >> 20;
+                    let g = (yf + crc * CR_G + ((cbc * CB_G) & bitcast(i32, u32(0xFFFF0000))))
+                        >> 20;
+                    let b = (yf + cbc * CB_B) >> 20;
+                    rgba = bitcast(u32, clamp(r, 0, 255))
+                        | (bitcast(u32, clamp(g, 0, 255)) << 8)
+                        | (bitcast(u32, clamp(b, 0, 255)) << 16)
+                        | 0xFF000000;
+                }
+            }
+            out[global_id.x - skip] = rgba;
+        }
+    }
+}
+
+// Phase two: every component's IDCT, then color, into `out` (width * height
+// RGBA8 texels). `planes` holds jpeg_plane_bytes(f) bytes, 4-byte aligned.
+pub fn jpeg_finish(pool: *cpu.Pool, f: JpegFrame, coefs: []const i16, planes: []u8, out: []u32)
+{
+    var q: [64]f32 = undefined;
+    for (c in 0..f.count)
+    {
+        let comp = &f.comps[c];
+        for (k in u64(0)..64) { q[k] = f32(f.quant[u64(comp.tq) * 64 + k]); }
+        let blocks = comp.bw * comp.bh;
+        let plane_bytes = u64(blocks) * 64;
+        cpu.dispatch(
+            pool,
+            jpeg_idct,
+            (blocks + IDCT_RUN - 1) / IDCT_RUN * 1024,
+            coefs[comp.coef_at..comp.coef_at + u64(blocks) * 64],
+            q[..],
+            comp.bw,
+            blocks,
+            planes[comp.plane_at..comp.plane_at + plane_bytes],
+        );
+    }
+    let row_groups = (f.width + 63) / 64;
+    cpu.dispatch(pool, jpeg_color, row_groups * 64 * f.height, f, planes, out, row_groups);
+}

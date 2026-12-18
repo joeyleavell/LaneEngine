@@ -1,0 +1,162 @@
+// Mip chains: each level from the one above it with a 2x2 box filter (a
+// level of odd size repeats its last row or column), a lane per texel.
+//
+//   srgb     color in sRGB: averaged in linear light, alpha linearly
+//   linear   every channel as it is (metallic-roughness, data)
+//   normal   a normal map: the texels' directions (xyz * 2 - 1) averaged
+//            and renormalized
+
+import std.cpu;
+
+pub enum Filter : u32 { srgb, linear, normal }
+
+fn srgb_to_linear(c: f32) -> f32
+{
+    return select(c <= 0.04045, c / 12.92, pow((c + 0.055) / 1.055, 2.4));
+}
+
+fn make_decode() -> [256]f32
+{
+    var t: [256]f32 = undefined;
+    for (i in 0..256) { t[i] = srgb_to_linear(f32(i) / 255.0); }
+    return t;
+}
+
+// The linear value halfway between each sRGB code and the next: encoding is
+// a search of this table, so it rounds as encoding in sRGB space would.
+fn make_mid() -> [256]f32
+{
+    var t: [256]f32 = undefined;
+    for (i in 0..255) { t[i] = srgb_to_linear((f32(i) + 0.5) / 255.0); }
+    t[255] = 1.0e30;
+    return t;
+}
+
+pub const SRGB_DECODE: [256]f32 = make_decode();
+const SRGB_MID: [256]f32 = make_mid();
+
+spmd fn encode_srgb(mid: uniform []const f32, v: varying f32) -> varying u32
+{
+    var lo: u32 = 0;
+    var step: u32 = 128;
+    for (k in 0..8)
+    {
+        lo += select(gather(mid, lo + step - 1) < v, step, u32(0));
+        step >>= 1;
+    }
+    return lo;
+}
+
+spmd fn channel(c: varying u32, i: uniform u32) -> varying f32
+{
+    return f32((c >> (8 * i)) & 0xFF);
+}
+
+kernel mip_level(
+    src: []const u32,
+    sw: u32,
+    sh: u32,
+    dst: []u32,
+    dw: u32,
+    dh: u32,
+    filter: Filter,
+    row_groups: u32,   // workgroups per row of dst: rows are padded to whole workgroups
+    dec: []const f32,   // SRGB_DECODE and SRGB_MID (parameters: a local copy of a constant
+    mid: []const f32,                  // array here breaks the store's mask on x86 today)
+) grid(1) group(64)
+{
+    let y = group_id.x / row_groups;   // uniform, so the store below is contiguous
+    let skip = y * (row_groups * 64 - dw);
+    let x = global_id.x - y * row_groups * 64;
+    let on = x < dw && y < dh;
+    // (a gang past the end skips: its store's bounds check would see lane 0 out of range)
+    if (any(on))
+    {
+        if (on)
+        {
+            let x0 = min(x * 2, sw - 1);
+            let x1 = min(x * 2 + 1, sw - 1);
+            let y0 = min(y * 2, sh - 1);
+            let y1 = min(y * 2 + 1, sh - 1);
+            let t00 = gather(src, y0 * sw + x0);
+            let t01 = gather(src, y0 * sw + x1);
+            let t10 = gather(src, y1 * sw + x0);
+            let t11 = gather(src, y1 * sw + x1);
+            var out: u32 = 0;
+            if (filter == .srgb)
+            {
+                for (i in u32(0)..3)
+                {
+                    let s = gather(dec, (t00 >> (8 * i)) & 0xFF)
+                        + gather(dec, (t01 >> (8 * i)) & 0xFF)
+                        + gather(dec, (t10 >> (8 * i)) & 0xFF)
+                        + gather(dec, (t11 >> (8 * i)) & 0xFF);
+                    out |= encode_srgb(mid, s * 0.25) << (8 * i);
+                }
+                let a = channel(t00, 3) + channel(t01, 3) + channel(t10, 3) + channel(t11, 3);
+                out |= u32(floor(a * 0.25 + 0.5)) << 24;
+            }
+            else if (filter == .linear)
+            {
+                for (i in u32(0)..4)
+                {
+                    let s = channel(t00, i) + channel(t01, i) + channel(t10, i) + channel(t11, i);
+                    out |= u32(floor(s * 0.25 + 0.5)) << (8 * i);
+                }
+            }
+            else
+            {
+                var n = f32x3(0.0);
+                n += f32x3(channel(t00, 0), channel(t00, 1), channel(t00, 2));
+                n += f32x3(channel(t01, 0), channel(t01, 1), channel(t01, 2));
+                n += f32x3(channel(t10, 0), channel(t10, 1), channel(t10, 2));
+                n += f32x3(channel(t11, 0), channel(t11, 1), channel(t11, 2));
+                var d = n * (2.0 / (4.0 * 255.0)) - 1.0;
+                let l2 = dot(d, d);
+                d = select(l2 > 1.0e-8, d / sqrt(l2), f32x3(0.0, 0.0, 1.0));
+                let e = clamp(floor((d * 0.5 + 0.5) * 255.0 + 0.5), f32x3(0.0), f32x3(255.0));
+                out = u32(e.x) | (u32(e.y) << 8) | (u32(e.z) << 16) | 0xFF000000;
+            }
+            dst[global_id.x - skip] = out;
+        }
+    }
+}
+
+pub fn mip_size(w: u32, h: u32) -> u32x2 { return u32x2(max(w / 2, 1), max(h / 2, 1)); }
+
+// The number of levels down to 1x1.
+pub fn mip_count(w: u32, h: u32) -> u32
+{
+    var n: u32 = 1;
+    var s = max(w, h);
+    while (s > 1)
+    {
+        s /= 2;
+        n += 1;
+    }
+    return n;
+}
+
+// Level `dst` (dw x dh, mip_size of src's) from `src`.
+pub fn make_mip(pool: *cpu.Pool, src: []const u32, sw: u32, sh: u32, dst: []u32, filter: Filter)
+{
+    let d = mip_size(sw, sh);
+    let row_groups = (d.x + 63) / 64;
+    let dec = SRGB_DECODE;
+    let mid = SRGB_MID;
+    cpu.dispatch(
+        pool,
+        mip_level,
+        row_groups * 64 * d.y,
+        src,
+        sw,
+        sh,
+        dst,
+        d.x,
+        d.y,
+        filter,
+        row_groups,
+        dec[..],
+        mid[..],
+    );
+}

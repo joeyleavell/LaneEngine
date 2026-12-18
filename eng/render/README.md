@@ -1,6 +1,6 @@
 # eng.render
 
-A GPU-driven renderer with a fixed frame, on Lane's GPU library (`std.gpu`, Lane's spec §9.3): no Vulkan in the engine. It draws a G-buffer (albedo + roughness, octahedral normals, reverse-Z depth) and lights it: a sun with four cascaded shadow maps, and up to 65,536 point and spot lights, culled into clusters. Each frame the GPU culls every object against the view frustum (and against each shadow cascade), picks its level of detail from its size on screen, and compacts the visible ones into one indirect multi-draw; it lists the lights that touch each cluster of the view and shades every pixel with the lights of its cluster. The CPU does the same few steps whatever the scene holds.
+A GPU-driven renderer with a fixed frame, on Lane's GPU library (`std.gpu`, Lane's spec §9.3): no Vulkan in the engine. It draws a G-buffer (albedo + roughness, octahedral normals, metalness, reverse-Z depth) from textured materials (BC7 / BC5, bindless), and lights it: a sun with four cascaded shadow maps, and up to 65,536 point and spot lights, culled into clusters. Each frame the GPU culls every object against the view frustum (and against each shadow cascade), picks its level of detail from its size on screen, and compacts the visible ones into one indirect multi-draw; it lists the lights that touch each cluster of the view and shades every pixel with the lights of its cluster. The CPU does the same few steps whatever the scene holds.
 
 `samples/lights`: 40,000 objects on a ground, 10,000 moving point lights (2,900 in view), a low sun through four shadow cascades, 1.5 ms of GPU time a frame at 1080p:
 
@@ -23,7 +23,7 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one module
 | `frame` | This renderer's passes and resources, and its baked variants `GBUFFER`, `GBUFFER_READBACK`, `LIT`, `LIT_READBACK`, `LIT_PRESENT` and `PRESENT_2D` | yes, tested |
 | `shaders/scene` | Keeping the GPU's scene tables current: `apply_updates.lane` (compute) | yes, tested on the interpreter, AVX2 and the GPU |
 | `shaders/culling` | Which objects are drawn, at which LOD, as a compact draw list: `cull.lane`, `scan.lane` (`scan_blocks`), `build_draws.lane` (compute); shared constants and the overview in `common.lane` | yes, tested on the interpreter, AVX2 and the GPU |
-| `shaders/gbuffer` | The G-buffer's vertex and fragment stages: `gbuffer.lane` | yes (Lane's spec §9.4) |
+| `shaders/gbuffer` | The G-buffer's vertex and fragment stages: `gbuffer.lane` (materials' maps sampled bindlessly, normal maps with a derivative tangent frame) | yes (Lane's spec §9.4) |
 | `shaders/lighting` | Lights into clusters, and the G-buffer lit: `light_cull.lane`, `clusters.lane` (compute), `compose.lane` (vertex and fragment); view space, cluster geometry, the BRDF and the shadow lookup in `common.lane` | yes, tested on the interpreter, AVX2 and the GPU |
 | `shaders/shadows` | The sun's cascades, depth only: `depth.lane` (vertex and fragment; culling is `shaders/culling`'s kernels, per cascade) | yes |
 | `shapes` | Procedural cube and sphere meshes, a sphere with LODs, hue colors | yes |
@@ -44,7 +44,7 @@ All scene data lives in GPU tables in one device-local buffer; each table is a `
 | indices | `u16` | one shared index buffer, relative to the mesh's first vertex: a mesh has at most 65536 vertices |
 | meshes | `Mesh`, 68 B | bounding sphere (also the positions' quantization cube); vertex offset and LOD count (packed); 4 × `Lod` (first index, index count, error) |
 | objects | `Object`, 32 B | position + uniform scale, snorm16 quaternion, packed mesh/material/visible; up to 2^20 rows |
-| materials | `Material`, 8 B | RGBA8 base color, roughness/metalness |
+| materials | `Material`, 16 B | RGBA8 base color factor; roughness, metalness and sampler (u8 each); base color, normal and metallic-roughness maps (u16 bindless indices) |
 | lights | `Light`, 32 B | position + radius, RGB9E5 color × intensity, octahedral spot axis, half-float cone (scale, offset), packed kind/visible; up to 2^16 rows |
 | visible | `ViewLight`, 20 B | written by `light_cull`: the lights in the view frustum, in view space, compacted, and their count |
 | cluster counts, cluster lights | `u32`, `u16` | per cluster: how many lights, and their rows (a fixed list of 256 per cluster) |
@@ -61,6 +61,26 @@ Host code, kernels and stages all import `eng.render.data`, so there is one defi
 
 Changes reach the GPU as **row updates**. Each frame slot has an upload area (`FrameUpload`: the headers, up to 4096 `ObjectUpdate`s and up to 16,384 `LightUpdate`s). The CPU appends to it, and the `apply_updates` and `apply_lights` kernels scatter the updates into the object and light tables. The `FrameHeader` carries the view, the live object count and the culling settings; the `LightingHeader` the inverse view-projection, the sun, the cascade splits, the cluster slicing and the live light count; then four `Cascade`s and, per cascade, a `FrameHeader` of its own. The draw count is the GPU's own (see Culling and LOD).
 
+## The G-buffer
+
+What each target holds, for the passes that read it (lighting). Formats are `render.ALBEDO_FORMAT`, `NORMAL_FORMAT`, `MATERIAL_FORMAT` and `DEPTH_FORMAT`; all are cleared to zero, so a zero normal marks a pixel nothing was drawn on.
+
+| Target | Format | Channels |
+|---|---|---|
+| `albedo` | `rgba8_unorm` | RGB: base color, **linear** (the factor × the base color map, which the GPU decodes from sRGB); A: perceptual roughness (glTF's, the factor × the map's) |
+| `normal` | `rg16_snorm` | the world-space shading normal (the normal map applied), octahedral (`data.fold_normal`; `data.unfold_normal` reads it) |
+| `material` | `r8_unorm` | metalness (the factor × the map's). New with textured materials: the compose passes declare it read (`frame.lane`) but do not sample it yet (the BRDF in `shaders/lighting` can take it from here) |
+| `depth` | `d32_float` | reverse-Z (1 near, 0 far: `camera.perspective`'s infinite far plane) |
+
+## Materials and textures
+
+A material row (`data.Material`, 16 bytes) holds factors and **bindless indices**: `base_color_map`, `normal_map` and `metal_rough_map` are `gpu.texture(image)` values, and `params.sampler` a `gpu.sampler_index`. No row on the GPU holds 0: `render.add_materials` and `render.add_asset` put the renderer's defaults where a material has no map, a 1×1 white texture for base color and metallic-roughness (so the factors apply as they are) and a 1×1 flat normal (`rg16_unorm` 0.5, 0.5), and the default sampler (linear, repeat, 8× anisotropic) where it has none. So the fragment stage samples all three maps of every material, with no branch on what it has.
+
+- **`render.add_asset`** makes an image per texture of the asset (`bc7_srgb`, or `bc5_unorm` for normal and metallic-roughness maps), copies every level from the file through staging (a level larger than what staging has left goes in bands of block rows), and rewrites the asset's material rows: map k + 1 becomes the k-th new image's index, and the sampler mode (wrap u, wrap v, nearest; `asset.SamplerMode`) a sampler, made the first time a mode is met (`textures.lane`). `r.texture_count`, `r.texture_bytes` (on the GPU) and `r.texture_raw_bytes` (the same levels as RGBA8) count them; `samples/model` shows them.
+- **`render.add_materials`** takes rows with bindless indices of images the caller made (and 0 for none); `data.material(color, roughness, metalness)` makes a row with factors only.
+- **Normal maps** use a tangent frame from screen-space derivatives of the world position and the UV (Schüler's cotangent frame, `perturb` in `shaders/gbuffer`): the vertex streams carry no tangents (glTF's `TANGENT` is not stored). The map's X and Y are BC5; Z is rebuilt. glTF's +Y is up in the image, toward decreasing v. Without UV derivatives (no UVs, a degenerate triangle) the surface normal is kept.
+- `samples/model --capture prefix` renders an asset once without a window and writes these targets as PNGs (albedo, normal, metalness, roughness).
+
 ## The frame
 
 The lit frame (`LIT_PRESENT` in a window; `LIT` and `LIT_READBACK` without one), 18 passes, every one every frame:
@@ -76,15 +96,15 @@ shadow_scan     compute    per cascade, scan_blocks
 shadow_build    compute    per cascade, build_draws
 light_cull      compute    visible lights (view space, compacted), their count  ← lights × the view
 clusters        compute    cluster counts and lists  ← visible lights × each cluster's box
-gbuffer         graphics   albedo, normal, depth ← one indirect multi-draw, `count` draws
+gbuffer         graphics   albedo, normal, material, depth ← one indirect multi-draw, `count` draws
 shadow × 4      graphics   the shadow atlas, one quarter per cascade ← the cascade's draws, positions only
-compose         graphics   albedo, normal, depth, atlas, lights, clusters → swapchain image (or the lit image)
+compose         graphics   albedo, normal, (material), depth, atlas, lights, clusters → swapchain image (or the lit image)
 [present]       -          swapchain image → presentation    (LIT_PRESENT)
 [readback]      transfer   the lit image → host-visible buffer  (LIT_READBACK)
 stats / host    -          stats (and readback) → the CPU, after the frame's semaphore
 ```
 
-The G-buffer frames (`GBUFFER`, `GBUFFER_READBACK`, used by `samples/gbuffer`) stop after `gbuffer` (and copy albedo and normals out).
+The G-buffer frames (`GBUFFER`, `GBUFFER_READBACK`, used by `samples/gbuffer` and `samples/model --capture`) stop after `gbuffer` (and copy albedo, normals and metalness out).
 
 - **Baked at compile time.** `graph.bake` walks the passes twice: once to learn the state a frame leaves things in, once to produce the steady-state barriers. The result is a `const`; see `frame.lane`'s tests for what it produces. Variants are separate constants, and you pick one at startup.
 - **Recorded once.** Each frame slot's command buffer is recorded at startup and resubmitted every frame. Kernels dispatch over the tables' full capacity, and lanes past the live count turn off, so nothing in a command buffer depends on the scene.

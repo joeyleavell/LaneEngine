@@ -8,6 +8,8 @@ import std.str;
 import eng.render.data;
 import eng.asset.json;
 import eng.asset.gltf;
+import eng.asset.image;
+import eng.asset.bc;
 
 test "layouts"
 {
@@ -16,6 +18,11 @@ test "layouts"
     static_assert(size_of(data.Lod) == 12, "data.Lod: the format's LOD entries");
     static_assert(size_of(Mesh) == 96, "Mesh");
     static_assert(size_of(Instance) == 32, "Instance");
+    static_assert(
+        size_of(Texture) == 80,
+        "Texture: 16-byte multiples keep the blocks after the records aligned",
+    );
+    static_assert(size_of(SamplerMode) == 1, "SamplerMode: a byte of the material's params");
 }
 
 test "JSON: objects, arrays, strings with escapes, numbers, literals, skipping"
@@ -108,7 +115,8 @@ test "cases.glb: converts, loads, and every triangle decodes to its source"
     // Materials: baseColorFactor as RGBA8, roughness and metallic as u8.
     let m0 = a.materials[0];
     expect(m0.base_color == data.pack_rgba8(f32x4(0.8, 0.2, 0.1, 1.0)));
-    expect((m0.params & 0xFF) == u32(round(0.3 * 255.0)) && ((m0.params >> 8) & 0xFF) == 0);
+    expect(u32(m0.params.roughness) == u32(round(0.3 * 255.0)) && m0.params.metalness == 0);
+    expect(m0.base_color_map == 0 && m0.normal_map == 0 && m0.metal_rough_map == 0);
     expect(a.materials[3].base_color == 0xFFFFFFFF);   // the default, for the primitive without one
     expect(a.meshes[3].material == 3);
 
@@ -387,4 +395,160 @@ test "the converter's encoders are eng.render.data's, bit for bit"
         expect(mine[i].x == theirs[i].x && mine[i].y == theirs[i].y);
         expect(mine[i].z == theirs[i].z && mine[i].w == theirs[i].w);
     }
+}
+
+// The source image of glTF image `i`, decoded.
+fn source_image(arena: *mem.Arena, pool: *cpu.Pool, glb: []const u8, i: u32) -> image.Image
+{
+    let (g, ge) = gltf.read(arena, glb);
+    expect(ge.ok);
+    let v = g.views[g.images[i].view];
+    let (img, e) = image.decode(arena, pool, g.bin[v.offset..v.offset + v.length]);
+    expect(e == image.Error.ok);
+    return img;
+}
+
+test "textures.glb: every map converted, mip-mapped and compressed; materials name them"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 2 });
+    let glb = read(&arena, "samples/model/data/textures.glb");
+    let r = convert(&arena, &pool, glb);
+    expect(r.ok);
+    // 4 textures: the PNG and JPEG base colors, the normal map, the metallic-roughness map;
+    // the image with a uri is dropped (its material samples the default); one map is on texCoord 1.
+    expect(r.stats.textures == 4 && r.stats.textures_dropped == 1 && r.stats.textures_failed == 0);
+    let (a, e) = open(r.bytes);
+    expect(e == Error.ok);
+    expect(a.header.texture_count == 4 && len(a.textures) == 4);
+    let formats: [4]TextureFormat = [.bc7_srgb, .bc7_srgb, .bc5_unorm, .bc5_unorm];
+    for (t in 0..4)
+    {
+        let tex = &a.textures[t];
+        expect(tex.format == formats[t]
+            && tex.width == 64
+            && tex.height == 48
+            && tex.mip_count == 7);
+        let last = mip_extent(tex, 6);
+        expect(last.x == 1 && last.y == 1);
+    }
+    // Materials: texture k + 1, and their samplers' modes.
+    expect(a.materials[0].base_color_map == 1 && a.materials[0].normal_map == 0);
+    expect(a.materials[1].base_color_map == 2);
+    expect(a.materials[2].base_color_map == 1
+        && a.materials[2].normal_map == 3
+        && a.materials[2].metal_rough_map == 4);
+    expect(a.materials[3].base_color_map == 0 && a.materials[3].normal_map == 3);
+    let m0 = bitcast(SamplerMode, a.materials[0].params.sampler);
+    expect(m0.wrap_u == 1 && m0.wrap_v == 2 && m0.nearest == 0);
+    let m2 = bitcast(SamplerMode, a.materials[2].params.sampler);
+    // its base color's sampler (texture 0's), not its normal map's
+    expect(m2.wrap_u == 1 && m2.wrap_v == 2);
+    expect(a.materials[1].params.sampler == 0);   // glTF's default
+
+    // Level 0 of each, decoded, against its source image.
+    let sources: [4]u32 = [0, 1, 2, 3];
+    let masks: [4]u32 = [15, 7, 3, 3];
+    let codecs: [4]bc.Codec = [.bc7, .bc7, .bc5_rg, .bc5_gb];
+    for (t in 0..4)
+    {
+        let tex = &a.textures[t];
+        let src = source_image(&arena, &pool, glb, sources[t]);
+        let blocks = mip_data(a.bytes, tex, 0);
+        let back = mem.alloc(&arena, u32, 64 * 48);
+        bc.decode_level(
+            select(codecs[t] == .bc7, bc.Codec.bc7, bc.Codec.bc5_rg),
+            slice(ptr_cast(u32x4, blocks.ptr), len(blocks) / 16),
+            64,
+            48,
+            back,
+        );
+        var want = src.texels;
+        if (codecs[t] == .bc5_gb)
+        {
+            let gb = mem.alloc(&arena, u32, len(src.texels));
+            for (i in 0..len(gb)) { gb[i] = (src.texels[i] >> 8) & 0xFFFF; }
+            want = gb;
+        }
+        expect(bc.psnr(back, want, masks[t]) > 38.0);
+    }
+    // The 1x1 level of the base color: the image's average in linear light, near its middle gray.
+    let one = mip_data(a.bytes, &a.textures[0], 6);
+    expect(len(one) == 16);
+}
+
+test "a corrupt textures section or material map is an error, never a crash"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    let r = convert(&arena, &pool, read(&arena, "samples/model/data/textures.glb"));
+    expect(r.ok);
+    let good = r.bytes;
+    let n = len(good);
+    let copy = mem.alloc(&arena, u8, n);
+    for (i in 0..n) { copy[i] = good[i]; }
+    let h = slice(ptr_cast(Header, good.ptr), 1)[0];
+    let table = slice(ptr_cast(Section, good[80..].ptr), u64(h.section_count));
+    expect(h.section_count == 7 && table[6].kind == .textures);
+    let tex_at = u64(table[6].offset);
+    let records_end = tex_at + u64(table[6].count) * size_of(Texture);
+    let mat_at = u64(table[4].offset);
+    let mat_end = mat_at + u64(table[4].count) * size_of(data.Material);
+
+    // Every truncation in the textures section, every 16 bytes: an error.
+    var cut = tex_at;
+    while (cut < n)
+    {
+        let (_, e) = open(copy[0..cut]);
+        expect(e != Error.ok);
+        cut += 16;
+    }
+    // Every byte of the texture records and the materials, flipped: an error, or
+    // a file whose every level lies in the section and every map is a texture.
+    let flips: [4]u8 = [0x01, 0x80, 0xFF, 0x10];
+    var failures: u32 = 0;
+    var i: u64 = 0;
+    while (i < records_end)
+    {
+        let in_records = (i >= mat_at && i < mat_end) || i >= tex_at || (i >= 56 && i < 64);
+        if (in_records)
+        {
+            for (f in 0..4)
+            {
+                copy[i] = good[i] ^ flips[f];
+                let (a, e) = open(copy);
+                if (e != Error.ok)
+                {
+                    failures += 1;
+                }
+                else
+                {
+                    for (t in 0..len(a.textures))
+                    {
+                        let tex = &a.textures[t];
+                        for (m in 0..tex.mip_count)
+                        {
+                            expect(u64(tex.mips[m]) + mip_bytes(tex, m) <= n);
+                        }
+                    }
+                    for (m in 0..len(a.materials))
+                    {
+                        expect(u64(a.materials[m].base_color_map) <= len(a.textures));
+                        expect(u64(a.materials[m].normal_map) <= len(a.textures));
+                        expect(u64(a.materials[m].metal_rough_map) <= len(a.textures));
+                    }
+                }
+                copy[i] = good[i];
+            }
+        }
+        i += 1;
+    }
+    expect(failures > 200);
+    // The header's texture count against the section's.
+    let count_at: u64 = 60;
+    copy[count_at] = good[count_at] + 1;
+    let (_, ec) = open(copy);
+    expect(ec == Error.bad_count);
 }

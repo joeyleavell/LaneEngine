@@ -8,6 +8,8 @@
 //            UVs as half floats, indices as u16
 //   finish   mesh records, materials, instances (from the node hierarchy),
 //            the header and the section table
+//   textures the images materials use: decoded, mip-mapped and compressed to
+//            BC7 / BC5 into the textures section (textures.lane)
 //
 // The kernels take their work as a table of 64-vertex blocks, one block per
 // workgroup, so one dispatch covers every primitive of the file whatever
@@ -24,11 +26,11 @@ pub struct Stats
     glb_bytes: u64,
     file_bytes: u64,
     json_bytes: u64,
-    parse_ns: u64,    // glb chunks, JSON, glTF tables
-    plan_ns: u64,     // streams, pieces, splitting, computed normals
-    encode_ns: u64,   // the vertex and index kernels
-    finish_ns: u64,   // records, instances, header
-    hash_ns: u64,     // the source hash, for the cache
+    parse_ns: u64,                 // glb chunks, JSON, glTF tables
+    plan_ns: u64,                  // streams, pieces, splitting, computed normals
+    encode_ns: u64,                // the vertex and index kernels
+    finish_ns: u64,                // records, instances, header
+    hash_ns: u64,                  // the source hash, for the cache
     total_ns: u64,
     vertices: u32,
     indices: u32,
@@ -36,9 +38,19 @@ pub struct Stats
     materials: u32,
     instances: u32,
     primitives: u32,
-    split: u32,       // primitives over data.MAX_MESH_VERTICES vertices, split into several meshes
+    split: u32,   // primitives over data.MAX_MESH_VERTICES vertices, split into several meshes
     computed_normals: u32,
-    skipped: u32,     // primitives that are not triangle lists
+    skipped: u32,                  // primitives that are not triangle lists
+    textures: u32,
+    textures_dropped: u32,         // images that could not be read (their materials use defaults)
+    textures_failed: u32,          // images that did not decode (filled with a neutral value)
+    texture_message: []const u8,   // why, for the first of those
+    image_bytes: u64,              // the source images (PNG, JPEG)
+    texels: u64,                   // every level of every texture, decoded (RGBA8: 4 bytes each)
+    texture_bytes: u64,            // their BC7 / BC5 blocks
+    decode_ns: u64,                // images: decoding
+    mips_ns: u64,                  //         mip chains
+    compress_ns: u64,              //         BC7 / BC5
 }
 
 pub struct Result
@@ -1332,7 +1344,17 @@ pub fn convert(arena: *mem.Arena, pool: *cpu.Pool, glb: []const u8) -> Result
     // (A node reached twice through the hierarchy counts once here; the walk
     // below stops at the count, so a malformed graph cannot overrun.)
 
-    let lay = layout(plan.vertices, plan.indices, plan.piece_count, materials, instances);
+    // Textures: which ones the materials use, and their sizes (decoded later, into the file).
+    var tex = plan_textures(arena, &g);
+    let lay = layout(
+        plan.vertices,
+        plan.indices,
+        plan.piece_count,
+        materials,
+        instances,
+        tex.count,
+        tex.block_bytes,
+    );
     let file = mem.alloc(arena, u8, lay.size);
     // Each section's padding is zero (the kernels write the rest).
     for (k in 0..lay.section_count)
@@ -1475,12 +1497,27 @@ pub fn convert(arena: *mem.Arena, pool: *cpu.Pool, glb: []const u8) -> Result
         let gm = &g.materials[i];
         let rough = u32(round(clamp(gm.roughness, 0.0, 1.0) * 255.0));
         let metal = u32(round(clamp(gm.metallic, 0.0, 1.0) * 255.0));
-        out_mat[i] = { base_color = data.pack_rgba8(gm.base_color), params = rough | (metal << 8) };
+        var m = data.Material{
+            base_color = data.pack_rgba8(gm.base_color),
+            base_color_map = trunc(u16, tex.map[i * 3]),
+            normal_map = trunc(u16, tex.map[i * 3 + 1]),
+            metal_rough_map = trunc(u16, tex.map[i * 3 + 2]),
+            ..
+        };
+        m.params.roughness = trunc(u8, rough);
+        m.params.metalness = trunc(u8, metal);
+        // one sampler per material: its base color's, else its normal map's, else its
+        // metallic-roughness map's
+        var t = gm.base_color_texture;
+        if (u64(t) >= len(g.textures)) { t = gm.normal_texture; }
+        if (u64(t) >= len(g.textures)) { t = gm.metal_rough_texture; }
+        m.params.sampler = bitcast(u8, sampler_mode(&g, t));
+        out_mat[i] = m;
     }
     if (plan.default_material != gltf.NONE)
     {
         // glTF's default
-        out_mat[nmat] = { base_color = 0xFFFFFFFF, params = 255 | (255 << 8) };
+        out_mat[nmat] = data.material(f32x4(1.0), 1.0, 1.0);
     }
 
     // Instances: walk the hierarchy from the scene's roots.
@@ -1579,12 +1616,27 @@ pub fn convert(arena: *mem.Arena, pool: *cpu.Pool, glb: []const u8) -> Result
         material_count = materials,
         instance_count = placed,
         flags = 0,
-        _pad = 0,
+        texture_count = tex.count,
         bounds = select(placed > 0, data.bounds_of(lo, hi), f32x4(0.0, 0.0, 0.0, 1.0)),
     };
     let t4 = time.now_ns();
     st.finish_ns = t4 - t3;
-    st.total_ns = t4 - t0;
+    if (tex.count > 0)
+    {
+        let times = build_textures(arena, pool, &tex, bin, file, lay.sections[6]);
+        st.decode_ns = times.decode_ns;
+        st.mips_ns = times.mips_ns;
+        st.compress_ns = times.encode_ns;
+    }
+    st.textures = tex.count;
+    st.textures_dropped = tex.dropped;
+    st.textures_failed = tex.failed;
+    st.texture_message = tex.message;
+    st.image_bytes = tex.image_bytes;
+    st.texels = tex.texels;
+    st.texture_bytes = tex.block_bytes;
+    let t5 = time.now_ns();
+    st.total_ns = t5 - t0;
     st.file_bytes = lay.size;
     st.vertices = plan.vertices;
     st.indices = plan.indices;

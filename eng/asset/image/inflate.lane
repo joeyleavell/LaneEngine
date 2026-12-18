@@ -1,0 +1,374 @@
+// zlib / DEFLATE (RFC 1950, 1951) decompression into a buffer of known size.
+//
+// Scalar code: a DEFLATE stream is one long dependency chain. It is written
+// for speed all the same: a 64-bit bit buffer refilled eight bytes at a time,
+// one table lookup per symbol for codes of up to FAST_BITS bits (almost all
+// of them), and matches copied eight bytes at a time when they do not overlap
+// themselves. Every read and write is checked: corrupt or truncated input is
+// an Error, never a read or write outside the buffers.
+//
+// The Adler-32 checksum is not verified: a stream that decodes to exactly the
+// expected size with valid codes is taken as it is (PNG's CRCs are skipped
+// for the same reason, as stb_image does).
+
+pub const FAST_BITS: u32 = 10;
+const FAST_SIZE: u32 = 1 << FAST_BITS;
+const FAST_MASK: u64 = u64(FAST_SIZE - 1);
+
+const LEN_BASE: [31]u32 = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258, 0, 0,
+];
+const LEN_EXTRA: [31]u32 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0, 0, 0,
+];
+const DIST_BASE: [32]u32 = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049,
+    3073, 4097, 6145, 8193, 12289, 16385, 24577, 0, 0,
+];
+const DIST_EXTRA: [32]u32 = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13, 0, 0,
+];
+const CLEN_ORDER: [19]u32 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+pub enum InflateError : u8
+{
+    ok,
+    truncated,      // the input ends inside the stream
+    bad_header,     // not a zlib stream (or a preset dictionary)
+    bad_block,      // a reserved block type, a stored block's length check
+    bad_codes,      // over-subscribed or invalid code lengths, or an invalid code
+    bad_distance,   // a match reaching before the output's start
+    overflow,       // more output than the buffer (the image's size) holds
+    short,          // the stream ended before the buffer was full
+}
+
+// A canonical Huffman code (stb_image's zhuffman): a FAST_BITS-bit lookup of
+// the bit-reversed next bits, and a canonical search for longer codes.
+struct Huffman
+{
+    lookup: [FAST_SIZE]u16,   // (length << 9) | symbol; 0: longer than FAST_BITS, or no code
+    first_code: [17]u32,
+    first_symbol: [17]u32,
+    max_code: [18]u32,        // the code after the last of each length, << (16 - length)
+    size: [288]u8,
+    value: [288]u16,
+}
+
+fn reverse_bits(v: u32, n: u32) -> u32
+{
+    var x = v;
+    x = ((x & 0xAAAA) >> 1) | ((x & 0x5555) << 1);
+    x = ((x & 0xCCCC) >> 2) | ((x & 0x3333) << 2);
+    x = ((x & 0xF0F0) >> 4) | ((x & 0x0F0F) << 4);
+    x = ((x & 0xFF00) >> 8) | ((x & 0x00FF) << 8);
+    return x >> (16 - n);
+}
+
+fn build(h: *Huffman, lengths: []const u8) -> bool
+{
+    var sizes: [17]u32 = undefined;
+    var next_code: [16]u32 = undefined;
+    for (i in 0..17) { sizes[i] = 0; }
+    for (i in 0..FAST_SIZE) { h.lookup[i] = 0; }
+    for (i in 0..len(lengths)) { sizes[lengths[i]] += 1; }
+    sizes[0] = 0;
+    for (i in 1..16)
+    {
+        if (sizes[i] > (u32(1) << trunc(u32, i))) { return false; }
+    }
+    var code: u32 = 0;
+    var k: u32 = 0;
+    for (i in 1..16)
+    {
+        next_code[i] = code;
+        h.first_code[i] = code;
+        h.first_symbol[i] = k;
+        code += sizes[i];
+        if (sizes[i] != 0 && code - 1 >= (u32(1) << trunc(u32, i))) { return false; }
+        h.max_code[i] = code << trunc(u32, 16 - i);
+        code <<= 1;
+        k += sizes[i];
+    }
+    h.max_code[16] = 0x10000;
+    h.max_code[17] = 0xFFFFFFFF;
+    for (i in 0..len(lengths))
+    {
+        let s = u32(lengths[i]);
+        if (s == 0) { continue; }
+        let c = next_code[s] - h.first_code[s] + h.first_symbol[s];
+        if (c >= 288) { return false; }
+        h.size[c] = trunc(u8, s);
+        h.value[c] = trunc(u16, i);
+        if (s <= FAST_BITS)
+        {
+            var j = reverse_bits(next_code[s], s);
+            let entry = trunc(u16, (s << 9) | trunc(u32, i));
+            while (j < FAST_SIZE)
+            {
+                h.lookup[j] = entry;
+                j += u32(1) << s;
+            }
+        }
+        next_code[s] += 1;
+    }
+    return true;
+}
+
+// The bit reader: bits are consumed from the bottom of `bits`.
+struct Bits
+{
+    src: []const u8,
+    pos: u64,     // the next byte to load
+    bits: u64,
+    count: u32,   // valid bits in `bits`
+    _pad: u32,
+}
+
+fn refill(b: *Bits)
+{
+    if (b.pos + 8 <= len(b.src))
+    {
+        // Eight bytes at once; the bytes past the ones counted are loaded
+        // again later at the same place, so ORing them in is harmless.
+        let w = slice(ptr_cast(u64, b.src[b.pos..b.pos + 8].ptr), 1)[0];
+        b.bits |= w << u64(b.count);
+        b.pos += u64((63 - b.count) >> 3);
+        b.count |= 56;
+        return;
+    }
+    while (b.count <= 56)
+    {
+        // Past the end: zeros, counted by pos, so overrun() sees them used.
+        var byte: u64 = 0;
+        if (b.pos < len(b.src)) { byte = u64(b.src[b.pos]); }
+        b.bits |= byte << u64(b.count);
+        b.pos += 1;
+        b.count += 8;
+    }
+}
+
+// Bits consumed past the end of the input.
+fn overrun(b: *const Bits) -> bool
+{
+    return b.pos * 8 - u64(b.count) > u64(len(b.src)) * 8;
+}
+
+fn take(b: *Bits, n: u32) -> u32
+{
+    if (b.count < n) { refill(b); }
+    let v = trunc(u32, b.bits & ((u64(1) << u64(n)) - 1));
+    b.bits >>= u64(n);
+    b.count -= n;
+    return v;
+}
+
+// The next symbol, or 0xFFFF for an invalid code. `b` has at least 16 bits.
+fn decode_symbol(b: *Bits, h: *const Huffman) -> u32
+{
+    let e = u32(h.lookup[b.bits & FAST_MASK]);
+    if (e != 0)
+    {
+        let s = e >> 9;
+        b.bits >>= u64(s);
+        b.count -= s;
+        return e & 511;
+    }
+    let k = reverse_bits(trunc(u32, b.bits & 0xFFFF), 16);
+    var s = FAST_BITS + 1;
+    while (k >= h.max_code[s]) { s += 1; }
+    if (s >= 16) { return 0xFFFF; }
+    let c = (k >> (16 - s)) - h.first_code[s] + h.first_symbol[s];
+    if (c >= 288 || u32(h.size[c]) != s) { return 0xFFFF; }
+    b.bits >>= u64(s);
+    b.count -= s;
+    return u32(h.value[c]);
+}
+
+fn fixed_codes(lit: *Huffman, dist: *Huffman) -> bool
+{
+    var l: [288]u8 = undefined;
+    for (i in 0..288)
+    {
+        l[i] = select(i < 144, u8(8), select(i < 256, u8(9), select(i < 280, u8(7), u8(8))));
+    }
+    var d: [32]u8 = undefined;
+    for (i in 0..32) { d[i] = 5; }
+    return build(lit, l[..]) && build(dist, d[..]);
+}
+
+fn dynamic_codes(b: *Bits, lit: *Huffman, dist: *Huffman) -> InflateError
+{
+    let hlit = take(b, 5) + 257;
+    let hdist = take(b, 5) + 1;
+    let hclen = take(b, 4) + 4;
+    var clen: [19]u8 = undefined;
+    for (i in 0..19) { clen[i] = 0; }
+    for (i in 0..hclen) { clen[CLEN_ORDER[i]] = trunc(u8, take(b, 3)); }
+    var ch = Huffman{ .. };
+    if (!build(&ch, clen[..])) { return .bad_codes; }
+    var lengths: [320]u8 = undefined;
+    let total = hlit + hdist;
+    var n: u32 = 0;
+    while (n < total)
+    {
+        if (b.count < 16) { refill(b); }
+        let sym = decode_symbol(b, &ch);
+        if (sym >= 19) { return .bad_codes; }
+        if (sym < 16)
+        {
+            lengths[n] = trunc(u8, sym);
+            n += 1;
+            continue;
+        }
+        var rep: u32 = 0;
+        var v: u8 = 0;
+        if (sym == 16)
+        {
+            if (n == 0) { return .bad_codes; }
+            rep = 3 + take(b, 2);
+            v = lengths[n - 1];
+        }
+        else if (sym == 17)
+        {
+            rep = 3 + take(b, 3);
+        }
+        else
+        {
+            rep = 11 + take(b, 7);
+        }
+        if (n + rep > total) { return .bad_codes; }
+        for (i in 0..rep) { lengths[n + i] = v; }
+        n += rep;
+    }
+    if (overrun(b)) { return .truncated; }
+    if (lengths[256] == 0) { return .bad_codes; }   // no end-of-block code
+    if (!build(lit, lengths[0..hlit]) || !build(dist, lengths[hlit..total])) { return .bad_codes; }
+    return .ok;
+}
+
+// A Huffman-coded block's symbols into out[*op..].
+fn codes(
+    b: *Bits,
+    lit: *const Huffman,
+    dist: *const Huffman,
+    out: []u8,
+    start: u64,
+) -> (InflateError, u64)
+{
+    var o = start;
+    let n = len(out);
+    while (true)
+    {
+        if (b.count < 48) { refill(b); }
+        let sym = decode_symbol(b, lit);
+        if (sym < 256)
+        {
+            if (o >= n) { return (.overflow, o); }
+            out[o] = trunc(u8, sym);
+            o += 1;
+            continue;
+        }
+        if (sym == 256) { break; }
+        if (sym > 285) { return (.bad_codes, o); }   // 286, 287, or an invalid code
+        let li = sym - 257;
+        let length = LEN_BASE[li] + take(b, LEN_EXTRA[li]);
+        let ds = decode_symbol(b, dist);
+        if (ds >= 30) { return (.bad_codes, o); }
+        if (b.count < 16) { refill(b); }
+        let distance = u64(DIST_BASE[ds] + take(b, DIST_EXTRA[ds]));
+        if (distance > o) { return (.bad_distance, o); }
+        if (o + u64(length) > n) { return (.overflow, o); }
+        var from = o - distance;
+        let end = o + u64(length);
+        if (distance >= 8 && end + 8 <= n)
+        {
+            // Eight bytes at a time; the source never runs into what is written.
+            while (o < end)
+            {
+                let w = slice(ptr_cast(u64, out[from..from + 8].ptr), 1)[0];
+                slice(ptr_cast(u64, out[o..o + 8].ptr), 1)[0] = w;
+                o += 8;
+                from += 8;
+            }
+            o = end;
+        }
+        else
+        {
+            while (o < end)
+            {
+                out[o] = out[from];
+                o += 1;
+                from += 1;
+            }
+        }
+        if (overrun(b)) { return (.truncated, o); }
+    }
+    if (overrun(b)) { return (.truncated, o); }
+    return (.ok, o);
+}
+
+// A raw DEFLATE stream into `out`, which it must fill exactly.
+pub fn inflate_raw(src: []const u8, out: []u8) -> InflateError
+{
+    var b = Bits{ src = src, pos = 0, bits = 0, count = 0, _pad = 0 };
+    var o: u64 = 0;
+    var lit = Huffman{ .. };
+    var dist = Huffman{ .. };
+    var last: u32 = 0;
+    while (last == 0)
+    {
+        last = take(&b, 1);
+        let kind = take(&b, 2);
+        if (overrun(&b)) { return .truncated; }
+        if (kind == 0)
+        {
+            // Stored: to the next byte boundary, LEN, NLEN, LEN bytes.
+            take(&b, b.count & 7);
+            let length = take(&b, 16);
+            let nlength = take(&b, 16);
+            if (length != (~nlength & 0xFFFF)) { return .bad_block; }
+            // The buffer's whole bytes are not consumed yet: read them again from src.
+            if (overrun(&b)) { return .truncated; }
+            b.pos -= u64(b.count / 8);
+            let rest = u64(length);
+            if (b.pos + rest > len(src)) { return .truncated; }
+            if (o + rest > len(out)) { return .overflow; }
+            for (i in 0..rest) { out[o + i] = src[b.pos + i]; }
+            o += rest;
+            b.pos += rest;
+            b.bits = 0;
+            b.count = 0;
+            continue;
+        }
+        if (kind == 3) { return .bad_block; }
+        if (kind == 1)
+        {
+            if (!fixed_codes(&lit, &dist)) { return .bad_codes; }
+        }
+        else
+        {
+            let e = dynamic_codes(&b, &lit, &dist);
+            if (e != .ok) { return e; }
+        }
+        let (e, after) = codes(&b, &lit, &dist, out, o);
+        if (e != .ok) { return e; }
+        o = after;
+    }
+    if (o != len(out)) { return .short; }
+    return .ok;
+}
+
+// A zlib stream (RFC 1950: a two-byte header, DEFLATE, Adler-32) into `out`.
+pub fn inflate(src: []const u8, out: []u8) -> InflateError
+{
+    if (len(src) < 2) { return .truncated; }
+    let cmf = u32(src[0]);
+    let flg = u32(src[1]);
+    if ((cmf * 256 + flg) % 31 != 0 || (cmf & 15) != 8 || (cmf >> 4) > 7 || (flg & 32) != 0)
+    {
+        return .bad_header;
+    }
+    return inflate_raw(src[2..], out);
+}

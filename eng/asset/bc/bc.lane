@@ -1,0 +1,150 @@
+// eng.asset.bc: GPU texture compression for the converter, on every core.
+//
+//   mips.lane     a mip level from the one above it: a 2x2 box filter, in
+//                 linear light for sRGB color, renormalized for normal maps
+//   bc7.lane      BC7 (color, sRGB or linear): mode 6 for every block, and
+//                 mode 1 (two subsets, a limited partition search) for opaque
+//                 blocks where it does better
+//   bc5.lane      BC5 (two channels: a normal map's X and Y, or a
+//                 metallic-roughness map's roughness and metalness)
+//   decode.lane   BC7 and BC5 decoders (the tests, and quality measurements)
+//
+// Encoders are kernels: a lane per 4x4 block, 64 blocks to a workgroup, one
+// dispatch for every block of every level of every texture.
+
+import std.cpu;
+
+pub enum Codec : u32
+{
+    bc7,      // RGBA
+    bc5_rg,   // BC5 of R and G (normal maps: X, Y)
+    bc5_gb,   // BC5 of G and B (glTF's metallic-roughness: roughness, metalness)
+}
+
+// One mip level to encode: its RGBA8 texels in the texel pool, and its
+// blocks' place in the output (in 16-byte blocks).
+pub struct Level
+{
+    texels_at: u32,
+    width: u32,
+    height: u32,
+    codec: Codec,
+    blocks_at: u64,
+}
+
+pub fn blocks_across(w: u32) -> u32 { return (w + 3) / 4; }
+
+pub fn level_blocks(w: u32, h: u32) -> u64 { return u64(blocks_across(w)) * u64(blocks_across(h)); }
+
+// A workgroup's work: up to 64 consecutive blocks of one level.
+pub struct Work
+{
+    level: u32,
+    first: u32,   // the level's block this workgroup starts at
+}
+
+pub const GROUP: u32 = 64;
+
+// The 4x4 block's texels as floats: rows top to bottom; texels past the
+// level's edge repeat the edge.
+spmd fn load_block(
+    texels: uniform []const u32,
+    lv: uniform Level,
+    bx: varying u32,
+    by: varying u32,
+    i: uniform u32,
+) -> varying f32x4
+{
+    let x = min(bx * 4 + (i & 3), lv.width - 1);
+    let y = min(by * 4 + (i >> 2), lv.height - 1);
+    let c = gather(texels, lv.texels_at + y * lv.width + x);
+    return f32x4(f32(c & 0xFF), f32((c >> 8) & 0xFF), f32((c >> 16) & 0xFF), f32(c >> 24));
+}
+
+kernel encode_blocks(
+    work: []const Work,
+    levels: []const Level,
+    texels: []const u32,
+    out: []u32x4,
+    mode1: u32,             // 1: also try BC7 mode 1 on opaque blocks
+    parts: []const u32,     // PARTITIONS2
+    anchors: []const u32,   // ANCHORS2
+) grid(1) group(64)
+{
+    let wk = work[group_id.x];
+    let lv = levels[wk.level];
+    let bw = blocks_across(lv.width);
+    let total = bw * blocks_across(lv.height);
+    // The encoders' local arrays make the x86 backend lose this kernel's
+    // lane masks and selects (Lane today): every lane runs and stores. So a
+    // lane past its level's end encodes the level's last block (min, not a
+    // compare) and stores the same bytes there as the lane that owns it.
+    let k = min(wk.first + local_id.x, total - 1);
+    let by = k / bw;
+    let bx = k - by * bw;
+    var block = u32x4(0);
+    if (lv.codec == .bc7)
+    {
+        block = bc7_encode(texels, lv, bx, by, mode1 != 0, parts, anchors);
+    }
+    else
+    {
+        block = bc5_encode(texels, lv, bx, by, select(lv.codec == .bc5_rg, u32(0), u32(1)));
+    }
+    scatter(out, trunc(u32, lv.blocks_at) + k, block);
+}
+
+// Every block of every level: `levels` index `texels`, and their blocks go
+// to `out` (16 bytes each, at blocks_at).
+pub fn encode(
+    pool: *cpu.Pool,
+    work: []const Work,
+    levels: []const Level,
+    texels: []const u32,
+    out: []u32x4,
+    mode1: bool,
+)
+{
+    if (len(work) == 0) { return; }
+    let parts = PARTITIONS2;
+    let anchors = ANCHORS2;
+    cpu.dispatch(
+        pool,
+        encode_blocks,
+        trunc(u32, len(work)) * GROUP,
+        work,
+        levels,
+        texels,
+        out,
+        u32(u1(mode1)),
+        parts[..],
+        anchors[..],
+    );
+}
+
+// The work list for `levels`, into `work` (work_count(levels) entries).
+pub fn work_count(levels: []const Level) -> u64
+{
+    var n: u64 = 0;
+    for (l in 0..len(levels))
+    {
+        n += (level_blocks(levels[l].width, levels[l].height) + u64(GROUP) - 1) / u64(GROUP);
+    }
+    return n;
+}
+
+pub fn make_work(levels: []const Level, work: []Work)
+{
+    var n: u64 = 0;
+    for (l in 0..len(levels))
+    {
+        let blocks = level_blocks(levels[l].width, levels[l].height);
+        var first: u64 = 0;
+        while (first < blocks)
+        {
+            work[n] = { level = trunc(u32, l), first = trunc(u32, first) };
+            n += 1;
+            first += u64(GROUP);
+        }
+    }
+}
