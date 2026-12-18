@@ -1,0 +1,295 @@
+// eng.render.device: the few Vulkan objects the renderer is built from.
+//
+// A device, large buffers ("blocks") with a device address, images, and the
+// translation of a baked frame graph's barriers into vkCmdPipelineBarrier2.
+// Nothing here is called while a frame runs: it all happens at startup, at
+// load time or when command buffers are recorded.
+
+import std.vk;
+import std.io;
+import eng.render.graph;
+
+pub fn ok(r: vk.VkResult, what: []const u8) -> bool {
+    if (r == vk.VK_SUCCESS) { return true; }
+    io.print("vulkan: "); io.print(what); io.print(" failed (VkResult "); io.print_int(i64(r)); io.print(")\n");
+    return false;
+}
+
+pub fn align_up(v: u64, a: u64) -> u64 { return (v + a - 1) / a * a; }
+
+pub struct Device {
+    instance: vk.VkInstance,
+    physical: vk.VkPhysicalDevice,
+    device:   vk.VkDevice,
+    queue:    vk.VkQueue,
+    family:   u32,
+    memory:   vk.VkPhysicalDeviceMemoryProperties,
+}
+
+// ---------------------------------------------------------------------------
+// Device
+
+pub fn create(validation: bool) -> (Device, bool) {
+    var d = Device{ instance = vk.VK_NULL_HANDLE, physical = vk.VK_NULL_HANDLE, device = vk.VK_NULL_HANDLE,
+                    queue = vk.VK_NULL_HANDLE, family = 0, memory = vk.VkPhysicalDeviceMemoryProperties{ .. } };
+    let app = vk.VkApplicationInfo{ pApplicationName = "lane-engine".ptr, apiVersion = vk.VK_API_VERSION_1_3, .. };
+    let layers: [1]*const u8 = ["VK_LAYER_KHRONOS_validation".ptr];
+    let instance_info = vk.VkInstanceCreateInfo{
+        pApplicationInfo = &app,
+        enabledLayerCount = select(validation, u32(1), u32(0)),
+        ppEnabledLayerNames = &layers[0],
+        ..
+    };
+    if (!ok(vk.vkCreateInstance(&instance_info, null, &d.instance), "vkCreateInstance")) { return (d, false); }
+
+    // The first discrete GPU, or else the first GPU.
+    var gpus: [8]vk.VkPhysicalDevice = undefined;
+    var gpu_count: u32 = 8;
+    vk.vkEnumeratePhysicalDevices(d.instance, &gpu_count, &gpus[0]);
+    if (gpu_count == 0) { io.print("vulkan: no GPU\n"); return (d, false); }
+    d.physical = gpus[0];
+    for (i in 0..gpu_count) {
+        var props = vk.VkPhysicalDeviceProperties{ .. };
+        vk.vkGetPhysicalDeviceProperties(gpus[i], &props);
+        if (props.deviceType == vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { d.physical = gpus[i]; break; }
+    }
+    vk.vkGetPhysicalDeviceMemoryProperties(d.physical, &d.memory);
+
+    // One queue for everything: graphics, compute and copies.
+    var families: [16]vk.VkQueueFamilyProperties = undefined;
+    var family_count: u32 = 16;
+    vk.vkGetPhysicalDeviceQueueFamilyProperties(d.physical, &family_count, &families[0]);
+    let want_queue = vk.VK_QUEUE_GRAPHICS_BIT | vk.VK_QUEUE_COMPUTE_BIT;
+    d.family = 0xFFFFFFFF;
+    for (i in 0..family_count) {
+        if (d.family == 0xFFFFFFFF && (families[i].queueFlags & want_queue) == want_queue) { d.family = i; }
+    }
+    if (d.family == 0xFFFFFFFF) { io.print("vulkan: no graphics queue\n"); return (d, false); }
+
+    // What the renderer and Lane code need. Lane: 64-bit integers, buffer device
+    // addresses, scalar block layout, full subgroups of a required size. The
+    // renderer: indirect multi-draws with a count, first_instance in indirect
+    // draws, dynamic rendering, synchronization2, timeline semaphores.
+    var has13 = vk.VkPhysicalDeviceVulkan13Features{ .. };
+    var has12 = vk.VkPhysicalDeviceVulkan12Features{ pNext = &has13, .. };
+    var has = vk.VkPhysicalDeviceFeatures2{ pNext = &has12, .. };
+    vk.vkGetPhysicalDeviceFeatures2(d.physical, &has);
+    if (has.features.shaderInt64 == 0 || has.features.multiDrawIndirect == 0 || has.features.drawIndirectFirstInstance == 0 ||
+        has12.bufferDeviceAddress == 0 || has12.scalarBlockLayout == 0 || has12.timelineSemaphore == 0 ||
+        has12.drawIndirectCount == 0 || has13.dynamicRendering == 0 || has13.synchronization2 == 0 ||
+        has13.subgroupSizeControl == 0 || has13.computeFullSubgroups == 0 || has13.shaderDemoteToHelperInvocation == 0) {
+        io.print("vulkan: the GPU lacks a feature the renderer needs\n");
+        return (d, false);
+    }
+    var want13 = vk.VkPhysicalDeviceVulkan13Features{
+        dynamicRendering = vk.VK_TRUE, synchronization2 = vk.VK_TRUE, subgroupSizeControl = vk.VK_TRUE,
+        computeFullSubgroups = vk.VK_TRUE, shaderDemoteToHelperInvocation = vk.VK_TRUE, ..
+    };
+    var want12 = vk.VkPhysicalDeviceVulkan12Features{
+        pNext = &want13, bufferDeviceAddress = vk.VK_TRUE, scalarBlockLayout = vk.VK_TRUE,
+        timelineSemaphore = vk.VK_TRUE, drawIndirectCount = vk.VK_TRUE, ..
+    };
+    let want = vk.VkPhysicalDeviceFeatures2{
+        pNext = &want12,
+        features = vk.VkPhysicalDeviceFeatures{
+            shaderInt64 = vk.VK_TRUE, multiDrawIndirect = vk.VK_TRUE, drawIndirectFirstInstance = vk.VK_TRUE, ..
+        },
+    };
+    let priority: f32 = 1.0;
+    let queue_info = vk.VkDeviceQueueCreateInfo{ queueFamilyIndex = d.family, queueCount = 1, pQueuePriorities = &priority, .. };
+    let device_info = vk.VkDeviceCreateInfo{ pNext = &want, queueCreateInfoCount = 1, pQueueCreateInfos = &queue_info, .. };
+    if (!ok(vk.vkCreateDevice(d.physical, &device_info, null, &d.device), "vkCreateDevice")) { return (d, false); }
+    vk.vkGetDeviceQueue(d.device, d.family, 0, &d.queue);
+    return (d, true);
+}
+
+pub fn destroy(d: *Device) {
+    vk.vkDestroyDevice(d.device, null);
+    vk.vkDestroyInstance(d.instance, null);
+}
+
+// The first memory type allowed by `bits` with every flag in `want`.
+fn memory_type(d: *const Device, bits: u32, want: u32) -> (u32, bool) {
+    for (i in 0..d.memory.memoryTypeCount) {
+        let flags = d.memory.memoryTypes[i].propertyFlags;
+        if (((bits >> i) & 1) != 0 && (flags & want) == want) { return (i, true); }
+    }
+    return (0, false);
+}
+
+fn allocate(d: *const Device, needs: vk.VkMemoryRequirements, want: u32, fallback: u32, address: bool,
+            memory: *vk.VkDeviceMemory) -> bool {
+    let (first, has_first) = memory_type(d, needs.memoryTypeBits, want);
+    let (second, has_second) = memory_type(d, needs.memoryTypeBits, fallback);
+    if (!has_first && !has_second) { io.print("vulkan: no suitable memory type\n"); return false; }
+    let flags_info = vk.VkMemoryAllocateFlagsInfo{ flags = vk.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, .. };
+    let alloc_info = vk.VkMemoryAllocateInfo{
+        pNext = select(address, ptr_cast(void, &flags_info), null),
+        allocationSize = needs.size,
+        memoryTypeIndex = select(has_first, first, second),
+        ..
+    };
+    return ok(vk.vkAllocateMemory(d.device, &alloc_info, null, memory), "vkAllocateMemory");
+}
+
+// ---------------------------------------------------------------------------
+// Blocks: one buffer over one allocation, carved up by offset.
+
+pub enum Where : u8 {
+    device,          // device-local; the host never sees it
+    upload,          // host-visible and coherent; the host writes, the GPU reads
+    readback,        // host-visible, coherent and cached if possible; the GPU writes, the host reads
+}
+
+pub struct Block {
+    buffer:  vk.VkBuffer,
+    memory:  vk.VkDeviceMemory,
+    address: u64,
+    size:    u64,
+    mapped:  *u8,    // null for device-local blocks
+}
+
+pub fn create_block(d: *const Device, size: u64, usage: u32, where: Where) -> (Block, bool) {
+    var b = Block{ buffer = vk.VK_NULL_HANDLE, memory = vk.VK_NULL_HANDLE, address = 0, size = size, mapped = null };
+    let info = vk.VkBufferCreateInfo{
+        size = size,
+        usage = usage | vk.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE,
+        ..
+    };
+    if (!ok(vk.vkCreateBuffer(d.device, &info, null, &b.buffer), "vkCreateBuffer")) { return (b, false); }
+    var needs = vk.VkMemoryRequirements{ .. };
+    vk.vkGetBufferMemoryRequirements(d.device, b.buffer, &needs);
+    let visible = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    var want = vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    var fallback = vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    if (where == Where.upload) {
+        want = visible | vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;   // resizable BAR when there is one
+        fallback = visible;
+    } else if (where == Where.readback) {
+        want = visible | vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        fallback = visible;
+    }
+    if (!allocate(d, needs, want, fallback, true, &b.memory)) { return (b, false); }
+    if (!ok(vk.vkBindBufferMemory(d.device, b.buffer, b.memory, 0), "vkBindBufferMemory")) { return (b, false); }
+    if (where != Where.device) {
+        var mapped: *void = null;
+        if (!ok(vk.vkMapMemory(d.device, b.memory, 0, vk.VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory")) { return (b, false); }
+        b.mapped = ptr_cast(u8, mapped);
+    }
+    let address_info = vk.VkBufferDeviceAddressInfo{ buffer = b.buffer, .. };
+    b.address = vk.vkGetBufferDeviceAddress(d.device, &address_info);
+    return (b, true);
+}
+
+pub fn destroy_block(d: *const Device, b: *Block) {
+    vk.vkDestroyBuffer(d.device, b.buffer, null);
+    vk.vkFreeMemory(d.device, b.memory, null);
+}
+
+// ---------------------------------------------------------------------------
+// Images: render targets, one allocation each (they are few and large).
+
+pub struct Image {
+    image:  vk.VkImage,
+    view:   vk.VkImageView,
+    memory: vk.VkDeviceMemory,
+    format: vk.VkFormat,
+    aspect: u32,
+}
+
+pub fn create_image(d: *const Device, width: u32, height: u32, format: vk.VkFormat, usage: u32, depth: bool) -> (Image, bool) {
+    let aspect = select(depth, vk.VK_IMAGE_ASPECT_DEPTH_BIT, vk.VK_IMAGE_ASPECT_COLOR_BIT);
+    var img = Image{ image = vk.VK_NULL_HANDLE, view = vk.VK_NULL_HANDLE, memory = vk.VK_NULL_HANDLE, format = format, aspect = aspect };
+    let info = vk.VkImageCreateInfo{
+        imageType = vk.VK_IMAGE_TYPE_2D,
+        format = format,
+        extent = vk.VkExtent3D{ width = width, height = height, depth = 1 },
+        mipLevels = 1,
+        arrayLayers = 1,
+        samples = vk.VK_SAMPLE_COUNT_1_BIT,
+        tiling = vk.VK_IMAGE_TILING_OPTIMAL,
+        usage = usage,
+        sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE,
+        initialLayout = vk.VK_IMAGE_LAYOUT_UNDEFINED,
+        ..
+    };
+    if (!ok(vk.vkCreateImage(d.device, &info, null, &img.image), "vkCreateImage")) { return (img, false); }
+    var needs = vk.VkMemoryRequirements{ .. };
+    vk.vkGetImageMemoryRequirements(d.device, img.image, &needs);
+    if (!allocate(d, needs, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, &img.memory)) {
+        return (img, false);
+    }
+    if (!ok(vk.vkBindImageMemory(d.device, img.image, img.memory, 0), "vkBindImageMemory")) { return (img, false); }
+    let view_info = vk.VkImageViewCreateInfo{
+        image = img.image,
+        viewType = vk.VK_IMAGE_VIEW_TYPE_2D,
+        format = format,
+        subresourceRange = vk.VkImageSubresourceRange{ aspectMask = aspect, baseMipLevel = 0, levelCount = 1, baseArrayLayer = 0, layerCount = 1 },
+        ..
+    };
+    if (!ok(vk.vkCreateImageView(d.device, &view_info, null, &img.view), "vkCreateImageView")) { return (img, false); }
+    return (img, true);
+}
+
+pub fn destroy_image(d: *const Device, img: *Image) {
+    vk.vkDestroyImageView(d.device, img.view, null);
+    vk.vkDestroyImage(d.device, img.image, null);
+    vk.vkFreeMemory(d.device, img.memory, null);
+}
+
+// ---------------------------------------------------------------------------
+// Barriers from a baked graph. Buffers get one global memory barrier per
+// barrier (cheaper to record and as fast as per-buffer barriers on current
+// drivers); images get image barriers with their layout transitions.
+// `images[res]` is the image of graph resource `res` (unused for buffers).
+
+pub fn record_barriers(cmd: vk.VkCommandBuffer, barriers: []const graph.Barrier, images: []const Image) {
+    if (len(barriers) == 0) { return; }
+    var memory: [graph.MAX_BARRIERS]vk.VkMemoryBarrier2 = undefined;
+    var image: [graph.MAX_BARRIERS]vk.VkImageMemoryBarrier2 = undefined;
+    var memory_count: u32 = 0;
+    var image_count: u32 = 0;
+    for (i in 0..len(barriers)) {
+        let b = barriers[i];
+        if (b.image) {
+            let img = images[b.res];
+            image[image_count] = vk.VkImageMemoryBarrier2{
+                srcStageMask = b.src_stage, srcAccessMask = b.src_access,
+                dstStageMask = b.dst_stage, dstAccessMask = b.dst_access,
+                oldLayout = b.old_layout, newLayout = b.new_layout,
+                srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+                image = img.image,
+                subresourceRange = vk.VkImageSubresourceRange{ aspectMask = img.aspect, baseMipLevel = 0, levelCount = 1, baseArrayLayer = 0, layerCount = 1 },
+                ..
+            };
+            image_count += 1;
+        } else {
+            memory[memory_count] = vk.VkMemoryBarrier2{
+                srcStageMask = b.src_stage, srcAccessMask = b.src_access,
+                dstStageMask = b.dst_stage, dstAccessMask = b.dst_access,
+                ..
+            };
+            memory_count += 1;
+        }
+    }
+    let dep = vk.VkDependencyInfo{
+        memoryBarrierCount = memory_count, pMemoryBarriers = &memory[0],
+        imageMemoryBarrierCount = image_count, pImageMemoryBarriers = &image[0],
+        ..
+    };
+    vk.vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+// Everything before, made visible to everything after. For load-time copies.
+pub fn full_barrier(cmd: vk.VkCommandBuffer) {
+    let all = vk.VkMemoryBarrier2{
+        srcStageMask = vk.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        srcAccessMask = vk.VK_ACCESS_2_MEMORY_WRITE_BIT,
+        dstStageMask = vk.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        dstAccessMask = vk.VK_ACCESS_2_MEMORY_READ_BIT | vk.VK_ACCESS_2_MEMORY_WRITE_BIT,
+        ..
+    };
+    let dep = vk.VkDependencyInfo{ memoryBarrierCount = 1, pMemoryBarriers = &all, .. };
+    vk.vkCmdPipelineBarrier2(cmd, &dep);
+}
