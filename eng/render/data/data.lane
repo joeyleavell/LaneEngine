@@ -16,10 +16,14 @@ pub const MAX_OBJECTS: u32 = 1 << 20;
 pub const MAX_MESHES: u32 = 1 << 12;
 pub const MAX_MATERIALS: u32 = 1 << 12;
 pub const MAX_VERTICES: u32 = 1 << 22;
-pub const MAX_INDICES: u32 = 1 << 25;   // u16: 64 MiB
-pub const MAX_UPDATES: u32 = 1 << 12;   // object changes per frame
-pub const FRAMES: u32 = 2;              // frames in flight
-pub const MAX_LODS: u32 = 4;            // levels of detail per mesh
+pub const MAX_INDICES: u32 = 1 << 25;         // u16: 64 MiB
+pub const MAX_UPDATES: u32 = 1 << 12;         // object changes per frame
+pub const FRAMES: u32 = 2;                    // frames in flight
+pub const MAX_LODS: u32 = 4;                  // levels of detail per mesh
+pub const MAX_LIGHTS: u32 = 1 << 16;          // point and spot lights
+pub const MAX_LIGHT_UPDATES: u32 = 1 << 14;   // light changes per frame
+pub const CASCADES: u32 = 4;                  // the sun's shadow cascades
+pub const MAX_SHADOW_DRAWS: u32 = 1 << 18;    // draws per cascade
 
 // ---------------------------------------------------------------------------
 // Geometry: every mesh's vertices and indices live in shared streams, in the
@@ -148,12 +152,130 @@ pub struct FrameHeader
     lod_error_px: f32,
 }
 
-// The layout of one upload slot: the header, then the row updates. Kernels
-// read both in place.
+// The layout of one upload slot: the headers, then the row updates. Kernels
+// read them in place.
 pub struct FrameUpload
 {
     header: FrameHeader,
+    lighting: LightingHeader,
+    cascades: [CASCADES]Cascade,
+    // Per cascade, the header the culling kernels and the shadow pass read: the
+    // cascade's matrix as the view, the same objects (object_count 0 with shadows off).
+    shadow_views: [CASCADES]FrameHeader,
     updates: [MAX_UPDATES]ObjectUpdate,
+    light_updates: [MAX_LIGHT_UPDATES]LightUpdate,
+}
+
+// ---------------------------------------------------------------------------
+// Lights: point and spot lights, one 32-byte row each, in a table of
+// MAX_LIGHTS rows. They change by row updates (LightUpdate), as objects do;
+// the sun is not a row but part of the LightingHeader.
+//
+//   pos_radius  world position, and the radius where the light reaches zero
+//   color       linear color times intensity, RGB9E5 (pack.lane: pack_rgb9e5)
+//   direction   spot lights: the unit axis the cone points along, octahedral snorm16 x 2
+//   cone        spot lights: the cone's falloff as half floats (scale, offset):
+//               saturate(cos(angle) * scale + offset), squared, is the spot
+//               factor (pack.lane: spot_light). Point lights: (0, 1), always 1.
+//   info        kind, visible
+
+pub packed struct LightInfo : u32
+{
+    spot: u1,      // 0: a point light
+    visible: u1,   // 0: hidden (a removed row)
+    _: u30,
+}
+
+pub struct Light
+{
+    pos_radius: f32x4,
+    color: u32,
+    direction: u32,
+    cone: u32,
+    info: LightInfo,
+}
+
+pub struct LightUpdate
+{
+    index: u32,
+    _pad: u32,
+    light: Light,
+}
+
+// The lit frame's settings, written by the host each frame.
+pub packed struct LightingFlags : u32
+{
+    shadows: u1,          // the sun casts shadows
+    debug_cascades: u1,   // tint each pixel by its shadow cascade
+    debug_clusters: u1,   // show each pixel's cluster light count as a heat map
+    _: u29,
+}
+
+pub struct LightingHeader
+{
+    inv_view_proj: f32x4x4,   // clip to world: a pixel's position from its depth
+    // xyz: the camera; w: its near plane (reverse-Z, infinite: view depth = near / depth)
+    camera: f32x4,
+    sun_dir: f32x4,     // toward the sun, unit
+    sun_color: f32x4,   // linear color times intensity
+    sky: f32x4,         // linear: where nothing was drawn
+    splits: f32x4,      // each cascade's far view depth; past the last, no shadow
+    // Clusters: slice = floor(log(depth) * x + y), clamped; z, w: the first
+    // slice's near depth and the last's far depth (cluster_depths)
+    cluster: f32x4,
+    size: u32x2,               // the target's size in pixels
+    shadow_size: u32,          // a cascade's side in texels (the atlas is 2 x 2 cascades)
+    light_count: u32,          // rows 0..light_count are live
+    light_update_count: u32,   // entries of FrameUpload.light_updates to apply
+    flags: LightingFlags,
+    _pad: u32x2,
+}
+
+// A shadow cascade: an orthographic projection of the world, toward the sun,
+// into its quarter of the shadow atlas. Rows, not a matrix (the SPIR-V backend
+// cannot load a struct holding one): clip.xyz = (dot(row_i.xyz, p) + row_i.w),
+// with x, y in [-1, 1] and z in [0, 1], 1 nearest the sun (reverse-Z).
+pub struct Cascade
+{
+    row0: f32x4,
+    row1: f32x4,
+    row2: f32x4,
+    // x: a texel's size in world units (normal offset scales with it);
+    // y: the receiver's depth bias, in z units; zw: the quarter's offset in the atlas, in uv
+    params: f32x4,
+}
+
+// Light statistics, written by the GPU each frame next to DrawStats.
+pub struct LightStats
+{
+    visible: u32,   // live lights that touch the view frustum
+    frame: u32,
+    _pad: u32x2,
+}
+
+// ---------------------------------------------------------------------------
+// Clusters: the view frustum cut into CLUSTER_X x CLUSTER_Y screen tiles and
+// CLUSTER_Z exponential depth slices (froxels). Each frame the GPU lists the
+// lights that touch each cluster; a pixel shades the lights of its cluster.
+//
+// Cluster c = (slice * CLUSTER_Y + tile_y) * CLUSTER_X + tile_x has
+// cluster_counts[c] lights, at cluster_lights[c * MAX_CLUSTER_LIGHTS ..]: a
+// fixed list per cluster (no atomics in Lane on the GPU yet, so no shared
+// pool), compacted with a prefix sum, in ascending light order.
+
+pub const CLUSTER_X: u32 = 16;
+pub const CLUSTER_Y: u32 = 9;
+pub const CLUSTER_Z: u32 = 24;
+pub const CLUSTERS: u32 = CLUSTER_X * CLUSTER_Y * CLUSTER_Z;
+pub const MAX_CLUSTER_LIGHTS: u32 = 256;   // lights a cluster lists; more are dropped
+
+// A light that touches the view, in view space: x right, y down (the
+// framebuffer's), z the view depth; and its row. Written by light_cull,
+// compacted, for the cluster pass.
+pub struct ViewLight
+{
+    sphere: f32x4,   // center, radius
+    row: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -212,4 +334,11 @@ test "layouts"
         "DrawIndexed is the GPU's indexed indirect draw: 5 u32",
     );
     static_assert(size_of(FrameHeader) % 16 == 0, "FrameHeader");
+    static_assert(size_of(Light) == 32, "Light");
+    static_assert(size_of(LightUpdate) == 40, "LightUpdate");
+    static_assert(size_of(Cascade) == 64, "Cascade");
+    static_assert(size_of(LightStats) == 16, "LightStats");
+    static_assert(size_of(ViewLight) == 20, "ViewLight");
+    static_assert(size_of(LightingHeader) % 16 == 0, "LightingHeader");
+    static_assert(size_of(ObjectUpdate) == 40, "ObjectUpdate");
 }

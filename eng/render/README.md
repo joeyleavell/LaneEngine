@@ -1,6 +1,10 @@
 # eng.render
 
-A GPU-driven renderer with a fixed frame, on Lane's GPU library (`std.gpu`, Lane's spec §9.3): no Vulkan in the engine. It draws a G-buffer (albedo + roughness, octahedral normals, reverse-Z depth). Each frame the GPU culls every object against the view frustum, picks its level of detail from its size on screen, and compacts the visible ones into one indirect multi-draw; the CPU does the same few steps whatever the scene holds.
+A GPU-driven renderer with a fixed frame, on Lane's GPU library (`std.gpu`, Lane's spec §9.3): no Vulkan in the engine. It draws a G-buffer (albedo + roughness, octahedral normals, reverse-Z depth) and lights it: a sun with four cascaded shadow maps, and up to 65,536 point and spot lights, culled into clusters. Each frame the GPU culls every object against the view frustum (and against each shadow cascade), picks its level of detail from its size on screen, and compacts the visible ones into one indirect multi-draw; it lists the lights that touch each cluster of the view and shades every pixel with the lights of its cluster. The CPU does the same few steps whatever the scene holds.
+
+`samples/lights`: 40,000 objects on a ground, 10,000 moving point lights (2,900 in view), a low sun through four shadow cascades, 1.5 ms of GPU time a frame at 1080p:
+
+![lights](lights.png)
 
 `samples/gbuffer`: 1024 objects, two meshes, 16 materials, every draw built on the GPU and drawn with one indirect multi-draw through Lane's own vertex and fragment stages:
 
@@ -16,14 +20,16 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one module
 |---|---|---|
 | `data` | Every GPU table and per-frame struct, defined once; packing helpers (host encode, GPU decode) | yes, tested |
 | `graph` | Frame-graph description and `bake`, which computes every barrier and layout transition at compile time, as `gpu.Stages` / `gpu.Access` / `gpu.Layout` | yes, tested |
-| `frame` | This renderer's passes and resources, and its baked variants `GBUFFER`, `GBUFFER_READBACK`, `GBUFFER_PRESENT` and `PRESENT_2D` | yes, tested |
+| `frame` | This renderer's passes and resources, and its baked variants `GBUFFER`, `GBUFFER_READBACK`, `LIT`, `LIT_READBACK`, `LIT_PRESENT` and `PRESENT_2D` | yes, tested |
 | `shaders/scene` | Keeping the GPU's scene tables current: `apply_updates.lane` (compute) | yes, tested on the interpreter, AVX2 and the GPU |
 | `shaders/culling` | Which objects are drawn, at which LOD, as a compact draw list: `cull.lane`, `scan.lane` (`scan_blocks`), `build_draws.lane` (compute); shared constants and the overview in `common.lane` | yes, tested on the interpreter, AVX2 and the GPU |
 | `shaders/gbuffer` | The G-buffer's vertex and fragment stages: `gbuffer.lane` | yes (Lane's spec §9.4) |
-| `shaders/lighting` | Lighting the G-buffer into the swapchain image: `compose.lane` (vertex and fragment) | yes |
+| `shaders/lighting` | Lights into clusters, and the G-buffer lit: `light_cull.lane`, `clusters.lane` (compute), `compose.lane` (vertex and fragment); view space, cluster geometry, the BRDF and the shadow lookup in `common.lane` | yes, tested on the interpreter, AVX2 and the GPU |
+| `shaders/shadows` | The sun's cascades, depth only: `depth.lane` (vertex and fragment; culling is `shaders/culling`'s kernels, per cascade) | yes |
 | `shapes` | Procedural cube and sphere meshes, a sphere with LODs, hue colors | yes |
-| `camera` | `look_at`, reverse-Z infinite `perspective`, quaternions | yes, tested |
-| `render` (this directory) | The renderer on Lane's GPU library (`std.gpu`): startup, loading, the frame, presenting, resizing, GPU timestamps | yes; `samples/gbuffer`, `samples/window` and `samples/culling` render, clean under validation |
+| `camera` | `look_at`, reverse-Z infinite `perspective`, `inverse`, quaternions | yes, tested |
+| `cascades` | Fitting the sun's cascades to the view (host): practical splits, stable bounding spheres, texel snapping | yes, tested |
+| `render` (this directory) | The renderer on Lane's GPU library (`std.gpu`): startup, loading, the frame, lights and the sun, presenting, resizing, GPU timestamps | yes; `samples/gbuffer`, `samples/window`, `samples/culling` and `samples/lights` render, clean under validation |
 
 The window is `eng.platform.window` (Win32, from Lane: the class's procedure is `DefWindowProcA` itself; input comes from the message loop. Lane now has `extern "C" fn` callbacks, so a real window procedure is possible).
 
@@ -39,6 +45,10 @@ All scene data lives in GPU tables in one device-local buffer; each table is a `
 | meshes | `Mesh`, 68 B | bounding sphere (also the positions' quantization cube); vertex offset and LOD count (packed); 4 × `Lod` (first index, index count, error) |
 | objects | `Object`, 32 B | position + uniform scale, snorm16 quaternion, packed mesh/material/visible; up to 2^20 rows |
 | materials | `Material`, 8 B | RGBA8 base color, roughness/metalness |
+| lights | `Light`, 32 B | position + radius, RGB9E5 color × intensity, octahedral spot axis, half-float cone (scale, offset), packed kind/visible; up to 2^16 rows |
+| visible | `ViewLight`, 20 B | written by `light_cull`: the lights in the view frustum, in view space, compacted, and their count |
+| cluster counts, cluster lights | `u32`, `u16` | per cluster: how many lights, and their rows (a fixed list of 256 per cluster) |
+| shadow drawn, blocks, offsets, count, draws | as for the view | one set per cascade, for the culling kernels; 2^18 draws per cascade (more are dropped) |
 | drawn | `Drawn`, 4 B | per object, written by `cull`: visible, LOD, mesh (packed) |
 | blocks, offsets | `u32x4`, `u32` | per 256 objects: visible objects at each LOD, and the block's first draw |
 | count | `u32` | the draw count, written by `scan_blocks`, read by `vkCmdDrawIndexedIndirectCount` |
@@ -49,27 +59,39 @@ Host code, kernels and stages all import `eng.render.data`, so there is one defi
 
 **Vertex streams.** A vertex is 16 bytes (8 position, 8 attributes) and an index 2: they were 20 and 4 (`f32x3` positions, unorm16 UVs, `u32` indices). The G-buffer vertex stage decodes a position with its mesh's bounds (`gather(meshes, o.refs.mesh)`, then `data.decode_position`): 21 bits per axis is a step of 2r / (2^21 − 1), a millionth of the mesh's size. These are the formats `eng.asset`'s `.lasset` files hold, so loading an asset is one copy per section (`render.add_asset`, `render.add_instances`); `render.add_mesh` / `add_mesh_lods` take plain `f32x3` positions and `u32` indices and encode them on the CPU (at most 65536 vertices). See `eng/asset/README.md`.
 
-Changes reach the GPU as **row updates**. Each frame slot has an upload area (`FrameUpload`: a header plus up to 4096 `ObjectUpdate`s). The CPU appends to it, and the `apply_updates` kernel scatters the updates into the object table. The header also carries the view, the live object count and the culling settings; the draw count is the GPU's own (see Culling and LOD).
+Changes reach the GPU as **row updates**. Each frame slot has an upload area (`FrameUpload`: the headers, up to 4096 `ObjectUpdate`s and up to 16,384 `LightUpdate`s). The CPU appends to it, and the `apply_updates` and `apply_lights` kernels scatter the updates into the object and light tables. The `FrameHeader` carries the view, the live object count and the culling settings; the `LightingHeader` the inverse view-projection, the sun, the cascade splits, the cluster slicing and the live light count; then four `Cascade`s and, per cascade, a `FrameHeader` of its own. The draw count is the GPU's own (see Culling and LOD).
 
 ## The frame
 
+The lit frame (`LIT_PRESENT` in a window; `LIT` and `LIT_READBACK` without one), 18 passes, every one every frame:
+
 ```
-apply_updates   compute    objects  ← this slot's updates
+apply_updates   compute    objects  ← this slot's object updates
+apply_lights    compute    lights   ← this slot's light updates
 cull            compute    drawn, blocks  ← objects × meshes × the view
 scan            compute    offsets, count, stats  ← blocks
 build_draws     compute    draws    ← drawn × offsets × meshes
+shadow_cull     compute    per cascade, cull with the cascade's header
+shadow_scan     compute    per cascade, scan_blocks
+shadow_build    compute    per cascade, build_draws
+light_cull      compute    visible lights (view space, compacted), their count  ← lights × the view
+clusters        compute    cluster counts and lists  ← visible lights × each cluster's box
 gbuffer         graphics   albedo, normal, depth ← one indirect multi-draw, `count` draws
-[readback]      transfer   targets → host-visible buffer  (GBUFFER_READBACK only)
-[compose]       graphics   albedo, normal → swapchain image  (GBUFFER_PRESENT only)
-[present]       -          swapchain image → presentation    (GBUFFER_PRESENT only)
+shadow × 4      graphics   the shadow atlas, one quarter per cascade ← the cascade's draws, positions only
+compose         graphics   albedo, normal, depth, atlas, lights, clusters → swapchain image (or the lit image)
+[present]       -          swapchain image → presentation    (LIT_PRESENT)
+[readback]      transfer   the lit image → host-visible buffer  (LIT_READBACK)
 stats / host    -          stats (and readback) → the CPU, after the frame's semaphore
 ```
+
+The G-buffer frames (`GBUFFER`, `GBUFFER_READBACK`, used by `samples/gbuffer`) stop after `gbuffer` (and copy albedo and normals out).
 
 - **Baked at compile time.** `graph.bake` walks the passes twice: once to learn the state a frame leaves things in, once to produce the steady-state barriers. The result is a `const`; see `frame.lane`'s tests for what it produces. Variants are separate constants, and you pick one at startup.
 - **Recorded once.** Each frame slot's command buffer is recorded at startup and resubmitted every frame. Kernels dispatch over the tables' full capacity, and lanes past the live count turn off, so nothing in a command buffer depends on the scene.
 - **In a window.** The swapchain image is a graph resource of its own kind: every frame starts with a newly acquired image (its first barrier chains from the acquire semaphore's color-output stage) and ends in `present`. There is one recorded command buffer per frame slot and swapchain image; `end_frame` acquires, submits the buffer for that slot and image (waiting on the slot's acquire semaphore, signaling the timeline and the image's render semaphore) and presents. A resize, or an out-of-date or suboptimal swapchain, waits for the GPU, makes the swapchain and targets again and records every buffer again.
 - **The CPU's frame:** wait for the slot, append updates, write the header (view and counts), `gpu.submit`. 1024 objects with 64 updates a frame cost **≈40–60 µs** per frame on the CPU, and it is the same work every frame. In `samples/window`, with all 1024 objects updated every frame (a quaternion each), acquire, submit and present: **≈180–200 µs**, at the display's rate (≈144 fps here).
-- **Validated.** Both samples run clean under the Khronos validation layer, synchronization validation included; `samples/window --frames 300 --resize` exercises a resize too.
+- **Validated.** Every sample runs clean under the Khronos validation layer, synchronization validation included; `samples/window --frames 300 --resize` exercises a resize too.
+- **A pass several times.** A `graph.PassDesc` has an `arg` (`Graph.args`): the shadow pass is listed four times, with its cascade as the argument, so each cascade has its own barriers and its own timestamp (`render.pass_ns_at`).
 
 ## Culling and LOD
 
@@ -87,7 +109,7 @@ Lane has no atomics yet, so the compaction is a prefix sum rather than an atomic
 
 ### Measured
 
-`samples/culling --bench --objects N`: N objects (6 in 7 a sphere with LODs of 1024, 256, 100 and 36 triangles, the rest a 12-triangle cube with one LOD) on a field, the camera flying over it at 1600×900, 1024 object updates a frame. The same 150-frame flight in each mode, after 30 frames of warm-up; GPU times from timestamps, averaged. AMD Radeon RX 7900 XTX.
+`samples/culling --bench --objects N`: N objects (6 in 7 a sphere with LODs of 1024, 256, 100 and 36 triangles, the rest a 12-triangle cube with one LOD) on a field, the camera flying over it at 1600×900, 1024 object updates a frame. The same 150-frame flight in each mode, after 30 frames of warm-up; GPU times from timestamps, averaged. AMD Radeon RX 7900 XTX. (Measured before lighting: in a window the frame now also culls and draws four shadow cascades and lights the image, see Lights and shadows.)
 
 | Objects | Mode | Draws | GPU frame | cull + scan + build | G-buffer | CPU / frame |
 |---|---|---|---|---|---|---|
@@ -108,14 +130,63 @@ At a million objects the LOD split is about 44,600 / 300 / 2,200 / 266,500 draws
 - **The CPU's frame does not depend on the scene.** It is the same work with culling on or off, at 100,000 objects or a million: 1024 object updates, the 2D overlay, the header, submit and present, ≈0.2–0.3 ms. (The spread between rows is noise from the machine; it does not follow the mode or the count.) Loading a million objects is one copy: ≈3–4 ms.
 - **Validated.** `samples/culling` (1M objects, and `--bench` at 100,000 through all three modes) runs clean under the validation layer with synchronization validation.
 
+## Lights and shadows
+
+`render.add_light(&r, data.point_light(pos, radius, color, intensity))` appends a light (`data.spot_light(pos, radius, dir, color, intensity, inner, outer)` a spot), `render.set_light(&r, row, l)` changes one, `render.remove_light(&r, row)` hides it (the row stays; the CPU keeps no free list) and `render.set_light_count` sets how many rows are live. Each is a row update in the frame's slot, applied by `apply_lights` at the start of the frame, as objects are. `render.set_sun(&r, toward, color, intensity)` sets the sun (a header field), and `render.set_lighting(&r, render.Lighting{ .. })` the rest: shadows on or off, the shadow distance, the split lambda, the clusters' depth range, the cascade and cluster debug views. Lit frames: every frame in a window that draws a scene, and `render.Desc{ lit = true }` without one (`readback` too: `render.lit_pixels`).
+
+**Clusters.** The view is cut into 16 × 9 screen tiles and 24 depth slices, exponential from 0.5 to 500 units (the first slice reaches the camera and the last infinity: the projection has no far plane). Two compute passes list each cluster's lights:
+
+- **`light_cull`**, one workgroup: walks the live rows a group's width at a time, keeps the lights that are shown, have a radius and touch the view frustum, and writes them in view space, compacted in row order (a prefix sum per chunk), with their count. With the lights culled to the view first, the next pass reads 20 bytes per light in view, not every row.
+- **`clusters`**, a workgroup per cluster (3,456): the cluster's box in view space (from the tile's sides in NDC at the slice's two depths, for `camera.perspective`'s reverse-Z infinite projection) against every visible light's sphere, 64 lights at a time; the ones that touch it go into the cluster's own list of 256, in row order (a prefix sum across the group, as `build_draws` compacts draws).
+
+Lane has no GPU atomics yet, so a cluster's list is a fixed slot of its own rather than a range of one shared pool: 1.7 MB for every cluster at 256 lights. A cluster with more lights keeps its first 256.
+
+**Shading** (`compose`, one fragment per pixel): the world position from the depth (the inverse view-projection), the cluster from the pixel and the view depth (`near / depth`), then GGX specular (height-correlated Smith visibility, Schlick Fresnel) and Lambert diffuse, with roughness from the G-buffer and metalness 0 (the G-buffer has none yet: a marked hook in `compose.lane`). Lights fall off as the inverse square, windowed to zero at their radius; spots by their cone. The sky and the hemispheric ambient are as before, and a soft shoulder above 0.8 keeps bright overlaps from clipping (no HDR target: the result goes straight to the sRGB image).
+
+**Cascaded shadows.** Four cascades of 2048² texels in one `d32_float` atlas (4096², `Desc.shadow_size`), reverse-Z (1 nearest the sun):
+
+- **Splits:** the practical distribution over [near, 120 units], lambda 0.75 (`Lighting.shadow_distance`, `split_lambda`).
+- **Stable:** each cascade is a bounding sphere of its slice of the view frustum, whose radius depends only on the slice's depths and the projection (rounded up to 1/16 unit), so its texels keep their size as the camera turns; its center, across the sun, moves in whole texels, so the edges of shadows stay still as the camera moves (`eng.render.cascades`, tested).
+- **Culled on the GPU:** each cascade's `FrameHeader` holds its orthographic matrix as the view, so `shaders/culling`'s three kernels run unchanged per cascade: the cascade's frustum culls, and its texel size picks the LOD (an orthographic matrix's depth row is constant, which makes the cull kernel's "pixels per unit" the cascade's texels per unit). The box reaches 200 units toward the sun past the sphere for casters outside it, and depth clamp flattens anything beyond.
+- **Drawn depth only:** `shadows.shadow_vs` reads the 8-byte positions stream and nothing else of a vertex; one indirect multi-draw per cascade into its quarter of the atlas (the render area and viewport).
+- **Filtered:** the receiver moves 1.5 texels along its normal and compares half a texel nearer; 3 × 3 bilinear PCF (16 texels, each clamped to the cascade's quarter). No blending between cascades.
+
+Shadows off (`Lighting.shadows = false`) keeps the same passes: the cascades' headers say no objects are live, so they cull nothing and draw nothing, and the lighting skips the lookup.
+
+| Cascades (debug view) | Light count per cluster (debug view) |
+|---|---|
+| ![cascades](lights-cascades.png) | ![clusters](lights-clusters.png) |
+
+### Measured
+
+`samples/lights --bench`: headless at 1920×1080 (the `LIT` frame), 40,000 objects (6 in 7 a sphere with four LODs) and the ground, the camera flying low over the field, the sun at 26° elevation; every light moves every frame (a row update each). Medians of 150 frames after 40 of warm-up, from timestamps, in ms; AMD Radeon RX 7900 XTX.
+
+| Lights (in view) | Shadows | GPU frame | updates | view cull | shadow cull | light cull | clusters | g-buffer | shadows 0 / 1 / 2 / 3 | lighting |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 0 | on | 0.73 | 0.003 | 0.029 | 0.085 | 0.002 | 0.002 | 0.213 | 0.024 / 0.030 / 0.074 / 0.180 | 0.064 |
+| 0 | off | 0.41 | 0.002 | 0.029 | 0.083 | 0.002 | 0.002 | 0.213 | 0.010 / 0.003 / 0.003 / 0.003 | 0.060 |
+| 1,000 (302) | on | 1.08 | 0.003 | 0.029 | 0.085 | 0.005 | 0.009 | 0.212 | 0.024 / 0.030 / 0.074 / 0.179 | 0.39 |
+| 1,000 (302) | off | 0.76 | 0.003 | 0.029 | 0.085 | 0.005 | 0.009 | 0.212 | 0.009 / 0.003 / 0.003 / 0.003 | 0.37 |
+| 10,000 (3,056) | on | 1.49 | 0.003 | 0.030 | 0.089 | 0.025 | 0.063 | 0.214 | 0.025 / 0.032 / 0.077 / 0.187 | 0.61 |
+| 10,000 (3,056) | off | 1.12 | 0.003 | 0.031 | 0.088 | 0.026 | 0.064 | 0.216 | 0.009 / 0.003 / 0.003 / 0.003 | 0.61 |
+
+The view draws 11,360 objects; the cascades 8,900 between them (about 30 / 180 / 840 / 7,700: the last covers the most ground).
+
+- **Listing lights is cheap.** 10,000 lights, 3,056 of them in view, cost 0.09 ms to cull and cluster; the cluster pass grows with the visible lights (3,456 clusters × 3,056 sphere-box tests).
+- **Shading is the cost.** The lighting pass goes from 0.06 ms with no lights to 0.39 ms with 302 in view and 0.61 ms with 3,056: per pixel it loops over its cluster's lights, and the slices near the horizon, many pixels deep, hold the most.
+- **Shadows cost 0.32 ms here**, nearly all of it in drawing the outer cascade (7,700 draws of mostly coarse LODs). Culling for four cascades costs 0.085 ms whether shadows are on or not (four dispatches over the object table's capacity, as for the view).
+- **The CPU's frame** is 40 µs with no lights and 0.65–0.72 ms with 10,000 that all move: the sample computes 10,000 positions (`sin`, `cos`, hashes) and writes 10,000 40-byte rows a frame. Lights that do not change cost nothing.
+
 ## What this needs from Lane
 
 Found while writing this, most important first:
 
 1. ~~Graphics stages~~: done (Lane's spec §9.4).
-2. **GPU atomics** are in the spec but not implemented (CPU atomics are: `cpu.atomic_*`). Culling compacts the draw list with a prefix sum instead (`cull` → `scan_blocks` → `build_draws`); an atomic counter would save a dispatch.
+2. **GPU atomics** are in the spec but not implemented (CPU atomics are: `cpu.atomic_*`). Culling compacts the draw list with a prefix sum instead (`cull` → `scan_blocks` → `build_draws`); an atomic counter would save a dispatch. The clusters do the same within each workgroup, and give every cluster a fixed list of its own: with atomics, the lists could share one pool sized for the lights actually listed.
 3. **`gpu.push_constants` can't take a `resources` struct**, so kernels and stages take each table as its own slice parameter.
 4. **One function for both uniformities**: an `spmd fn` with varying parameters can't be called from `fn` code, so every pack/unpack pair is written twice (host encode, GPU decode).
 5. **The SPIR-V backend** cannot index an array value at run time, or with a constant (so `Mesh` holds `lod0`..`lod3`, the same bytes as a `[4]Lod`, and `kernels.Frustum` six named planes), nor load a struct that holds a matrix (so `frustum_of` takes `view_proj` alone). A matrix's columns cannot be indexed (`m[c]`, in the spec): `m * e_c` stands in.
 6. **The x86 backend** lost the `f32` field of a small struct local (`bool, bool, f32`) kept live across a loop full of calls in `samples/culling`: it read as ~1e-9 from the second iteration on, and adding prints made it go away. The sample keeps the settings in the renderer instead.
-7. Small things: `static_assert` only inside functions; no `unreachable` or `tan`; `all()` doesn't work on vector compares in `fn` code; `resources` is a keyword, so it can't be a field name. (Exhaustive switches, `offset_of` and `var (a, b) = f();` are done.)
+7. **Debug information:** with `graph.MAX_BARRIERS` at 128 instead of 64 (the `Renderer` 1.5 KB larger), `lld-link` (LLVM 23.1.7) crashed with an access violation writing the PDB of every executable that uses the renderer; without `/debug` they linked. The lit frame needs 47 barriers, so the limit stays 64; the cause in Lane's CodeView output is not found yet.
+8. **`select` evaluates both arms**, also when one is a call with an `expect` (`gpu.swapchain_format` without a swapchain): an `if` stands in.
+9. Small things: `static_assert` only inside functions; no `unreachable` or `tan`; `all()` doesn't work on vector compares in `fn` code; `resources` is a keyword, so it can't be a field name. (Exhaustive switches, `offset_of` and `var (a, b) = f();` are done.)

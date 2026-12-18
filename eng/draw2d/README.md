@@ -34,7 +34,7 @@ Both run clean under the Khronos validation layer, synchronization validation in
 
 ## In the renderer
 
-`render.canvas(&r)` is the batch between `begin_frame` and `end_frame`. In a 3D frame (`GBUFFER_PRESENT`) the canvas draws over the composed image inside the compose pass; `render.Desc{ scene = false, .. }` makes a 2D-only frame (`PRESENT_2D`: the canvas alone, then present). `render.load_font` loads a font for `draw2d.text`.
+`render.canvas(&r)` is the batch between `begin_frame` and `end_frame`. In a 3D frame (`LIT_PRESENT`) the canvas draws over the composed image inside the compose pass; `render.Desc{ scene = false, .. }` makes a 2D-only frame (`PRESENT_2D`: the canvas alone, then present). `render.load_font` loads a font for `draw2d.text`.
 
 ## Next
 

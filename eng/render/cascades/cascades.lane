@@ -1,0 +1,219 @@
+// eng.render.cascades: the sun's shadow cascades, fitted to the view each
+// frame (host code; the GPU reads the result from the frame's upload slot).
+//
+// - Splits: the practical distribution, a blend of logarithmic and uniform
+//   splits of [near, distance] (lambda 1: logarithmic).
+// - Bounds: each cascade covers its slice of the view frustum with a sphere,
+//   whose radius depends only on the slice's depths and the projection, never
+//   on where the camera is or which way it looks; rounded up to 1/16 of a unit
+//   against rounding noise. So the cascade's size and its texels' size are the
+//   same every frame.
+// - Snapping: the sphere's center, across the sun's direction, moves in whole
+//   texels, so a moving camera never slides the texel grid over the world and
+//   shadow edges stay still.
+// - Depth: toward the sun the box reaches `back` past the sphere, for casters
+//   between the sun and the cascade (and depth clamp catches anything beyond).
+//   Reverse-Z: 1 nearest the sun.
+
+import eng.render.data;
+
+// The cascades' far view depths.
+pub fn splits(near: f32, distance: f32, lambda: f32) -> f32x4
+{
+    var s = f32x4(0.0);
+    let n = max(near, 1.0e-4);
+    let f = max(distance, n * 2.0);
+    for (i in 0..data.CASCADES)
+    {
+        let t = f32(i + 1) / f32(data.CASCADES);
+        let log_split = n * pow(f / n, t);
+        let uniform_split = n + (f - n) * t;
+        s[i] = lambda * log_split + (1.0 - lambda) * uniform_split;
+    }
+    s[data.CASCADES - 1] = f;
+    return s;
+}
+
+// What the fitting needs of the camera, from view_proj (a camera.perspective
+// projection after a rigid view) and the camera's position.
+pub struct ViewShape
+{
+    camera: f32x3,
+    forward: f32x3,   // unit
+    near: f32,        // the near plane's view depth
+    spread: f32,      // the frustum's half-diagonal at view depth 1
+}
+
+pub fn view_shape(view_proj: f32x4x4, camera_pos: f32x3) -> ViewShape
+{
+    // (Lane cannot index a matrix's columns yet: m * e_c is column c.)
+    let c0 = view_proj * f32x4(1.0, 0.0, 0.0, 0.0);
+    let c1 = view_proj * f32x4(0.0, 1.0, 0.0, 0.0);
+    let c2 = view_proj * f32x4(0.0, 0.0, 1.0, 0.0);
+    let c3 = view_proj * f32x4(0.0, 0.0, 0.0, 1.0);
+    let r0 = f32x3(c0.x, c1.x, c2.x);
+    let r1 = f32x3(c0.y, c1.y, c2.y);
+    let r3 = f32x4(c0.w, c1.w, c2.w, c3.w);
+    let w = length(r3.xyz);
+    let fx = length(r0) / w;
+    let fy = length(r1) / w;
+    return {
+        camera = camera_pos,
+        forward = r3.xyz / w,
+        // Reverse-Z with an infinite far plane: clip z is the near depth, row 2 = (0, 0, 0, near).
+        near = c3.z / w,
+        spread = sqrt(1.0 / (fx * fx) + 1.0 / (fy * fy)),
+    };
+}
+
+pub struct Fit
+{
+    cascade: data.Cascade,
+    view_proj: f32x4x4,   // the same projection as a matrix: for culling and the shadow pass
+    center: f32x3,        // the sphere, snapped
+    radius: f32,
+}
+
+// The cascade covering view depths d0..d1, for a sun in direction `toward`
+// (unit, toward the sun), `size` texels on a side, in atlas quarter `index`.
+pub fn fit(
+    shape: ViewShape,
+    d0: f32,
+    d1: f32,
+    toward: f32x3,
+    size: u32,
+    back: f32,
+    index: u32,
+) -> Fit
+{
+    let k2 = shape.spread * shape.spread;
+    // The sphere through the slice's near and far corners, centered on the view axis
+    // (or around the far face, for a slice wider than it is deep).
+    let along = min((d0 + d1) * 0.5 * (1.0 + k2), d1);
+    let far_r2 = (d1 - along) * (d1 - along) + d1 * d1 * k2;
+    let near_r2 = (along - d0) * (along - d0) + d0 * d0 * k2;
+    let radius = ceil(sqrt(max(far_r2, near_r2)) * 16.0) / 16.0;
+    let center = shape.camera + shape.forward * along;
+
+    // The sun's basis: z toward the sun.
+    let z = normalize(toward);
+    let up = select(abs(z.y) > 0.99, f32x3(1.0, 0.0, 0.0), f32x3(0.0, 1.0, 0.0));
+    let x = normalize(cross(up, z));
+    let y = cross(z, x);
+
+    // Whole texels across the sun's direction.
+    let texel = radius * 2.0 / f32(size);
+    let cx = floor(dot(center, x) / texel) * texel;
+    let cy = floor(dot(center, y) / texel) * texel;
+    let snapped = x * cx + y * cy + z * dot(center, z);
+
+    let hc = dot(center, z);
+    let lo = hc - radius;
+    let range = radius * 2.0 + back;
+    let row0 = f32x4(x / radius, -cx / radius);
+    let row1 = f32x4(y / radius, -cy / radius);
+    let row2 = f32x4(z / range, -lo / range);
+    let quarter = f32x2(f32(index % 2), f32(index / 2)) * 0.5;
+    return {
+        cascade = {
+            row0 = row0,
+            row1 = row1,
+            row2 = row2,
+            // half a texel of receiver bias, in z units
+            params = f32x4(texel, texel * 0.5 / range, quarter.x, quarter.y),
+        },
+        view_proj = f32x4x4(
+            f32x4(row0.x, row1.x, row2.x, 0.0),
+            f32x4(row0.y, row1.y, row2.y, 0.0),
+            f32x4(row0.z, row1.z, row2.z, 0.0),
+            f32x4(row0.w, row1.w, row2.w, 1.0),
+        ),
+        center = snapped,
+        radius = radius,
+    };
+}
+
+// ---------------------------------------------------------------------------
+
+import eng.render.camera;
+
+fn shape_at(eye: f32x3, target: f32x3) -> ViewShape
+{
+    let v = camera.look_at(eye, target, f32x3(0.0, 1.0, 0.0));
+    let p = camera.perspective(1.0, 16.0 / 9.0, 0.1);
+    return view_shape(p * v, eye);
+}
+
+test "practical splits grow from near to the shadow distance"
+{
+    let s = splits(0.1, 120.0, 0.75);
+    expect(s.x > 0.1 && s.x < s.y && s.y < s.z && s.z < s.w && s.w == 120.0);
+    // lambda 1: logarithmic (each split the same ratio); 0: uniform
+    let l = splits(1.0, 256.0, 1.0);
+    expect(abs(l.x - 4.0) < 1.0e-3 && abs(l.y - 16.0) < 1.0e-2 && abs(l.z - 64.0) < 0.05);
+    let u = splits(0.0, 100.0, 0.0);
+    expect(abs(u.y - 50.0) < 0.01 && abs(u.x - 25.0) < 0.01);
+    // between them for lambdas in between
+    expect(s.x > splits(0.1, 120.0, 1.0).x && s.x < splits(0.1, 120.0, 0.0).x);
+}
+
+test "the view shape comes from view_proj"
+{
+    let sh = shape_at(f32x3(1.0, 2.0, 3.0), f32x3(1.0, 2.0, -7.0));
+    expect(abs(sh.near - 0.1) < 1.0e-5);
+    expect(length(sh.forward - f32x3(0.0, 0.0, -1.0)) < 1.0e-5);
+    // fov 1 vertically, 16:9: tan(0.5) * (16/9, 1)
+    let t = sin(0.5) / cos(0.5);
+    expect(abs(sh.spread - t * sqrt(1.0 + (16.0 / 9.0) * (16.0 / 9.0))) < 1.0e-4);
+}
+
+test "cascades cover their slice of the view, keep their size, and snap to whole texels"
+{
+    let sun = normalize(f32x3(0.4, 0.8, 0.45));
+    let size: u32 = 2048;
+    let s = splits(0.1, 120.0, 0.75);
+    var d0: f32 = 0.1;
+    for (k in 0..data.CASCADES)
+    {
+        let d1 = s[k];
+        var radius: f32 = -1.0;
+        // A camera moving and turning: the cascade's size never changes, and its center
+        // across the sun moves in whole texels.
+        for (step in 0..u32(24))
+        {
+            let a = f32(step) * 0.37;
+            let eye = f32x3(f32(step) * 0.731, 3.0 + f32(step % 5) * 0.21, -f32(step) * 0.413);
+            let target = eye + f32x3(cos(a), -0.3, sin(a)) * 10.0;
+            let sh = shape_at(eye, target);
+            let f = fit(sh, d0, d1, sun, size, 200.0, k);
+            if (radius < 0.0) { radius = f.radius; }
+            expect(f.radius == radius);
+            let c = f.cascade;
+            let texel = c.params.x;
+            expect(abs(texel - radius * 2.0 / f32(size)) < 1.0e-6);
+            // row0.w = -cx / r: cx is a whole number of texels
+            let cx = -c.row0.w * radius / texel;
+            let cy = -c.row1.w * radius / texel;
+            expect(abs(cx - round(cx)) < 0.01 && abs(cy - round(cy)) < 0.01);
+            // Every corner of the slice lands inside the cascade: x, y in [-1, 1], z in [0, 1].
+            let fwd = sh.forward;
+            let side = normalize(cross(fwd, f32x3(0.0, 1.0, 0.0)));
+            let upv = cross(side, fwd);
+            let ty = sin(0.5) / cos(0.5);
+            let tx = ty * 16.0 / 9.0;
+            for (corner in 0..8)
+            {
+                let d = select((corner & 4) != 0, d1, d0);
+                let sx = select((corner & 1) != 0, 1.0, -1.0);
+                let sy = select((corner & 2) != 0, 1.0, -1.0);
+                let p = eye + (fwd + side * (sx * tx) + upv * (sy * ty)) * d;
+                let q = f.view_proj * f32x4(p, 1.0);
+                expect(abs(q.x) <= 1.0001 && abs(q.y) <= 1.0001 && q.z >= -1.0e-4 && q.z <= 1.0001);
+                // the rows and the matrix agree
+                expect(abs(dot(c.row0.xyz, p) + c.row0.w - q.x) < 1.0e-3);
+                expect(abs(dot(c.row2.xyz, p) + c.row2.w - q.z) < 1.0e-4);
+            }
+        }
+        d0 = d1;
+    }
+}

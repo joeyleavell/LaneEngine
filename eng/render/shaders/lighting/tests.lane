@@ -1,0 +1,340 @@
+// The lighting passes' tests: on the interpreter, AVX2 and the GPU (lane test).
+
+import std.mem;
+import std.cpu;
+import eng.render.data;
+import eng.render.shaders.culling;
+
+// camera.look_at and camera.perspective, written out (as the culling test does).
+fn view_proj_of(eye: f32x3, fwd_in: f32x3, aspect: f32, near: f32) -> f32x4x4
+{
+    let fwd = normalize(fwd_in);
+    let s = normalize(cross(fwd, f32x3(0.0, 1.0, 0.0)));
+    let u = cross(s, fwd);
+    let view = f32x4x4(
+        f32x4(s.x, u.x, -fwd.x, 0.0),
+        f32x4(s.y, u.y, -fwd.y, 0.0),
+        f32x4(s.z, u.z, -fwd.z, 0.0),
+        f32x4(-dot(s, eye), -dot(u, eye), dot(fwd, eye), 1.0),
+    );
+    let fl = cos(0.5) / sin(0.5);
+    let proj = f32x4x4(
+        f32x4(fl / aspect, 0.0, 0.0, 0.0),
+        f32x4(0.0, -fl, 0.0, 0.0),
+        f32x4(0.0, 0.0, 0.0, -1.0),
+        f32x4(0.0, 0.0, near, 0.0),
+    );
+    return proj * view;
+}
+
+fn host_view(v: ViewRows, p: f32x3) -> f32x3
+{
+    return f32x3(dot(v.x.xyz, p) + v.x.w, dot(v.y.xyz, p) + v.y.w, dot(v.z.xyz, p) + v.z.w);
+}
+
+// ---------------------------------------------------------------------------
+
+kernel clusters_of_points_for_test(
+    cluster: f32x4,
+    size: u32x2,
+    pixels: []const f32x2,
+    depths: []const f32,
+    out: []u32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(pixels)) { out[i] = cluster_of(cluster, size, pixels[i], depths[i]); }
+}
+
+test "a point's cluster, from its pixel and depth, holds the point in its box"
+{
+    var arena = mem.arena_reserve(1 << 22);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 2 });
+    let size = u32x2(1920, 1080);
+    let m = view_proj_of(f32x3(3.0, 5.0, -2.0), f32x3(0.3, -0.4, -1.0), 16.0 / 9.0, 0.1);
+    let rows = view_rows(m);
+    let params = cluster_params(0.5, 500.0);
+    let n: u32 = 2048;
+    let pixels = mem.alloc(&arena, f32x2, n);
+    let depths = mem.alloc(&arena, f32, n);
+    let views = mem.alloc(&arena, f32x3, n);
+    for (i in 0..n)
+    {
+        // Pixels anywhere on the screen, depths from right at the camera to far past the last
+        // slice; the world point that projects there, and its view-space position.
+        let a = f32(i) * 0.6180339;
+        // pixel centers
+        let px = f32x2(floor((a - floor(a)) * f32(size.x)) + 0.5, f32((i * 7919) % size.y) + 0.5);
+        let depth = 0.12 * pow(10000.0, f32(i % 97) / 96.0);
+        let ndc = px / f32x2(f32(size.x), f32(size.y)) * 2.0 - 1.0;
+        let v = f32x3(ndc.x * depth / rows.fx, ndc.y * depth / rows.fy, depth);
+        pixels[i] = px;
+        depths[i] = depth;
+        views[i] = v;
+        // The world point projects back to the pixel: the view space is the projection's.
+        let x = rows.x.xyz;
+        let y = rows.y.xyz;
+        let z = rows.z.xyz;
+        let world = x * (v.x - rows.x.w) + y * (v.y - rows.y.w) + z * (v.z - rows.z.w);
+        let clip = m * f32x4(world, 1.0);
+        expect(abs(clip.x / clip.w - ndc.x) < 1.0e-3 && abs(clip.y / clip.w - ndc.y) < 1.0e-3);
+        expect(abs(clip.w - depth) < depth * 1.0e-4 + 1.0e-4);
+        expect(length(host_view(rows, world) - v) < depth * 1.0e-4 + 1.0e-3);
+    }
+    let out = mem.alloc(&arena, u32, n);
+    cpu.dispatch(&pool, clusters_of_points_for_test, n, params, size, pixels, depths, out);
+    var slices_seen: u32 = 0;
+    for (i in 0..n)
+    {
+        let c = out[i];
+        expect(c < data.CLUSTERS);
+        let b = cluster_box(params, rows, c);
+        let v = views[i];
+        expect(v.x >= b.lo.x && v.x <= b.hi.x);
+        expect(v.y >= b.lo.y && v.y <= b.hi.y);
+        expect(v.z >= b.lo.z && v.z <= b.hi.z);
+        // the tile is the pixel's
+        expect(c % data.CLUSTER_X == u32(pixels[i].x * f32(data.CLUSTER_X) / f32(size.x)));
+        let k = c / (data.CLUSTER_X * data.CLUSTER_Y);
+        slices_seen |= 1 << k;
+    }
+    // Depths before the first slice, past the last, and in every slice between.
+    expect(slices_seen == (1 << data.CLUSTER_Z) - 1);
+    // The slices: exponential between 0.5 and 500, the first from the camera, the last to infinity.
+    let first = cluster_box(params, rows, 0);
+    let last = cluster_box(params, rows, data.CLUSTERS - 1);
+    expect(first.lo.z <= 0.0 && last.hi.z >= FAR_DEPTH);
+    let mid = cluster_box(params, rows, data.CLUSTER_X * data.CLUSTER_Y);   // slice 1
+    expect(abs(mid.lo.z - 0.5 * pow(1000.0, 1.0 / 24.0)) < 1.0e-3);
+}
+
+// ---------------------------------------------------------------------------
+
+fn host_light(i: u32) -> data.Light
+{
+    // Lights around and behind the camera, near and far, some hidden, some with no radius.
+    let a = f32(i) * 2.399963;
+    let d = 0.3 + f32(i % 61) * f32(i % 7) * 0.9;
+    let p = f32x3(cos(a) * d, f32(i % 5) - 1.5, sin(a) * d - 4.0);
+    var l = data.point_light(p, 0.25 + f32(i % 13) * 0.6, f32x3(1.0, 0.5, 0.25), 3.0);
+    if (i % 17 == 0) { l.info.visible = 0; }
+    if (i % 23 == 0) { l.pos_radius.w = 0.0; }
+    if (i % 5 == 1)
+    {
+        l = data.spot_light(p, 4.0, f32x3(0.0, -1.0, 0.2), f32x3(0.2, 1.0, 0.4), 8.0, 0.3, 0.6);
+    }
+    return l;
+}
+
+test "lights in the view frustum, then each cluster's lights, as a brute-force reference finds them"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 3 });
+    let n: u32 = 700;
+    let lights = mem.alloc(&arena, data.Light, n + 50);
+    for (i in 0..n + 50) { lights[i] = host_light(i); }
+    let header = mem.alloc(&arena, data.FrameHeader, 1);
+    let lighting = mem.alloc(&arena, data.LightingHeader, 1);
+    let m = view_proj_of(f32x3(0.0, 0.5, 2.0), f32x3(0.1, -0.1, -1.0), 16.0 / 9.0, 0.1);
+    header[0].view.view_proj = m;
+    header[0].view.size = u32x2(1280, 720);
+    header[0].view.frame = 9;
+    lighting[0].light_count = n;   // the last 50 rows are not live
+    // Slices from 0.5 to 40: most lights reach past several of them.
+    lighting[0].cluster = cluster_params(0.5, 40.0);
+    let visible = mem.alloc(&arena, data.ViewLight, n + 50);
+    let count = mem.alloc(&arena, u32, 4);
+    let stats = mem.alloc(&arena, data.LightStats, 1);
+    cpu.dispatch(
+        &pool,
+        light_cull,
+        LIGHT_GROUP,
+        &header[0],
+        &lighting[0],
+        lights,
+        visible,
+        &count[0],
+        &stats[0],
+    );
+
+    // The reference: shown, with a radius, not outside a frustum plane; in row order.
+    let f = culling.frustum_of(m, 720);
+    let planes: [5]f32x4 = [f.left, f.right, f.bottom, f.top, f.near];
+    let rows = view_rows(m);
+    let expected = mem.alloc(&arena, u32, n);
+    var e: u32 = 0;
+    var outside: u32 = 0;
+    for (i in 0..n)
+    {
+        let s = lights[i].pos_radius;
+        var shown = lights[i].info.visible == 1 && s.w > 0.0;
+        for (k in 0..5)
+        {
+            if (dot(planes[k].xyz, s.xyz) + planes[k].w < -s.w) { shown = false; }
+        }
+        if (lights[i].info.visible == 1 && s.w > 0.0 && !shown) { outside += 1; }
+        if (shown)
+        {
+            expected[e] = i;
+            e += 1;
+        }
+    }
+    expect(count[0] == e && stats[0].visible == e && stats[0].frame == 9);
+    expect(e > 100 && outside > 100);   // the scene has both
+    for (j in 0..e)
+    {
+        let v = visible[j];
+        expect(v.row == expected[j]);
+        let s = lights[v.row].pos_radius;
+        expect(length(v.sphere.xyz - host_view(rows, s.xyz)) < 1.0e-3 && v.sphere.w == s.w);
+    }
+
+    let cluster_counts = mem.alloc(&arena, u32, data.CLUSTERS);
+    let cluster_lights = mem.alloc(&arena, u16, u64(data.CLUSTERS) * u64(data.MAX_CLUSTER_LIGHTS));
+    cpu.dispatch(
+        &pool,
+        clusters,
+        data.CLUSTERS * CLUSTER_GROUP,
+        &header[0],
+        &lighting[0],
+        visible,
+        &count[0],
+        cluster_counts,
+        cluster_lights,
+    );
+    // Brute force: every visible light against every cluster's box.
+    var listed: u64 = 0;
+    var busiest: u32 = 0;
+    for (c in 0..data.CLUSTERS)
+    {
+        let b = cluster_box(lighting[0].cluster, rows, c);
+        var k: u32 = 0;
+        for (j in 0..e)
+        {
+            let s = visible[j].sphere;
+            let d = clamp(s.xyz, b.lo, b.hi) - s.xyz;
+            if (dot(d, d) <= s.w * s.w)
+            {
+                if (k < data.MAX_CLUSTER_LIGHTS)
+                {
+                    expect(u32(cluster_lights[c * data.MAX_CLUSTER_LIGHTS + k]) == visible[j].row);
+                }
+                k += 1;
+            }
+        }
+        expect(cluster_counts[c] == min(k, data.MAX_CLUSTER_LIGHTS));
+        listed += u64(k);
+        busiest = max(busiest, k);
+    }
+    expect(listed > 2000 && busiest > 20);
+}
+
+test "a cluster lists at most MAX_CLUSTER_LIGHTS lights, the first ones"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 2 });
+    // 300 big lights right in front of the camera: every cluster near them lists the first 256.
+    let n: u32 = 300;
+    let header = mem.alloc(&arena, data.FrameHeader, 1);
+    let lighting = mem.alloc(&arena, data.LightingHeader, 1);
+    header[0].view.view_proj = view_proj_of(f32x3(0.0), f32x3(0.0, 0.0, -1.0), 1.0, 0.1);
+    header[0].view.size = u32x2(512, 512);
+    lighting[0].cluster = cluster_params(0.5, 500.0);
+    let visible = mem.alloc(&arena, data.ViewLight, n);
+    for (i in 0..n) { visible[i] = { sphere = f32x4(0.0, 0.0, 3.0, 100.0), row = i * 2 }; }
+    let count = mem.alloc(&arena, u32, 1);
+    count[0] = n;
+    let cluster_counts = mem.alloc(&arena, u32, data.CLUSTERS);
+    let cluster_lights = mem.alloc(&arena, u16, u64(data.CLUSTERS) * u64(data.MAX_CLUSTER_LIGHTS));
+    cpu.dispatch(
+        &pool,
+        clusters,
+        data.CLUSTERS * CLUSTER_GROUP,
+        &header[0],
+        &lighting[0],
+        visible,
+        &count[0],
+        cluster_counts,
+        cluster_lights,
+    );
+    // The cluster at the screen's center at depth 3.
+    let p = lighting[0].cluster;
+    let slice = u32(floor(log(3.0) * p.x + p.y));
+    let c = (slice * data.CLUSTER_Y + data.CLUSTER_Y / 2) * data.CLUSTER_X + data.CLUSTER_X / 2;
+    expect(cluster_counts[c] == data.MAX_CLUSTER_LIGHTS);
+    for (k in 0..data.MAX_CLUSTER_LIGHTS)
+    {
+        expect(u32(cluster_lights[c * data.MAX_CLUSTER_LIGHTS + k]) == k * 2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+kernel light_rows_for_test(
+    lights: []const data.Light,
+    out_color: []f32x3,
+    out_dir: []f32x3,
+    out_spot: []f32,   // the falloff toward a point on the axis at distance 1, and off it
+    out_off: []f32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(lights))
+    {
+        let l = lights[i];
+        out_color[i] = data.unpack_rgb9e5(l.color);
+        let axis = data.unpack_normal(l.direction);
+        out_dir[i] = axis;
+        out_spot[i] = falloff(l, -axis);
+        let side = normalize(cross(axis, f32x3(0.3, 0.4, 0.5)));
+        out_off[i] = falloff(l, -(axis + side * 2.0));   // 63 degrees off the axis
+    }
+}
+
+test "light rows round trip: RGB9E5 colors, spot axes and cones"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    let n: u32 = 96;
+    let lights = mem.alloc(&arena, data.Light, n);
+    let colors = mem.alloc(&arena, f32x3, n);
+    let dirs = mem.alloc(&arena, f32x3, n);
+    for (i in 0..n)
+    {
+        let a = f32(i) * 0.37;
+        // colors from tiny to the format's top, and channels far apart
+        let scale = pow(10.0, f32(i % 12) * 0.5 - 2.0);
+        colors[i] = f32x3(scale, scale * (0.5 + 0.5 * sin(a)), scale * f32(i % 3) * 0.1);
+        dirs[i] = normalize(f32x3(cos(a), sin(a * 1.7), sin(a) * 0.5 - 0.2));
+        lights[i] = data.spot_light(f32x3(0.0), 10.0, dirs[i], colors[i], 1.0, 0.2, 0.5);
+    }
+    colors[0] = f32x3(0.0);
+    lights[0] = data.point_light(f32x3(0.0), 10.0, colors[0], 1.0);
+    colors[1] = f32x3(70000.0, 1.0, 0.0);   // clamps to RGB9E5_MAX
+    lights[1] = data.point_light(f32x3(0.0), 10.0, colors[1], 1.0);
+    expect(lights[0].color == 0);
+    let out_color = mem.alloc(&arena, f32x3, n);
+    let out_dir = mem.alloc(&arena, f32x3, n);
+    let out_spot = mem.alloc(&arena, f32, n);
+    let out_off = mem.alloc(&arena, f32, n);
+    cpu.dispatch(&pool, light_rows_for_test, n, lights, out_color, out_dir, out_spot, out_off);
+    for (i in 0..n)
+    {
+        let want = min(colors[i], f32x3(data.RGB9E5_MAX));
+        let top = max(want.x, max(want.y, want.z));
+        let d = abs(out_color[i] - want);
+        // 9 bits relative to the largest channel
+        expect(max(d.x, max(d.y, d.z)) <= top / 256.0 + 1.0e-9);
+        if (i < 2) { continue; }
+        expect(dot(out_dir[i], dirs[i]) > 0.9999);
+        // On the axis at distance 1: the whole cone, the window of radius 10 (0.9999^2), 1 / d^2.
+        expect(abs(out_spot[i] - 0.9998) < 1.0e-3);
+        expect(out_off[i] == 0.0);   // outside the 0.5 rad cone
+    }
+    // A point light has no cone.
+    expect(lights[0].info.spot == 0 && lights[5].info.spot == 1);
+}

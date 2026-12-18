@@ -15,6 +15,8 @@
 // CPU keeps only counts. Each frame the GPU culls the object table against the
 // view, picks each object's LOD, compacts the visible rows into the draw list,
 // and draws it with one draw_indexed_indirect_count whose count it wrote itself.
+// In a lit frame it does the same for each of the sun's four shadow cascades,
+// lists the lights that touch each cluster of the view, and lights every pixel.
 
 import std.gpu;
 import std.mem;
@@ -27,12 +29,18 @@ import eng.render.shaders.scene;
 import eng.render.shaders.culling;
 import eng.render.shaders.gbuffer;
 import eng.render.shaders.lighting;
+import eng.render.shaders.shadows;
+import eng.render.cascades;
+import eng.render.camera;
 import eng.draw2d;
 import eng.asset;
 
 pub const ALBEDO_FORMAT = gpu.Format.rgba8_unorm;
 pub const NORMAL_FORMAT = gpu.Format.rg16_snorm;
 pub const DEPTH_FORMAT = gpu.Format.d32_float;
+pub const SHADOW_FORMAT = gpu.Format.d32_float;
+// the lit image without a window: the swapchain's format
+pub const LIT_FORMAT = gpu.Format.bgra8_srgb;
 
 pub fn align_up(v: u64, a: u64) -> u64 { return (v + a - 1) / a * a; }
 
@@ -52,6 +60,16 @@ pub struct SceneLayout
     offsets: u64,
     count: u64,
     draws: u64,
+    lights: u64,
+    visible: u64,          // data.ViewLight per light: the lights in the view, compacted
+    visible_count: u64,
+    cluster_counts: u64,
+    cluster_lights: u64,   // u16
+    shadow_drawn: u64,     // per cascade, the culling tables
+    shadow_blocks: u64,
+    shadow_offsets: u64,
+    shadow_count: u64,     // a u32 per cascade
+    shadow_draws: u64,
     size: u64,
 }
 
@@ -81,17 +99,46 @@ fn scene_layout() -> SceneLayout
     at = align_up(at + 16, 256);
     l.draws = at;
     at = align_up(at + u64(data.MAX_OBJECTS) * size_of(data.DrawIndexed), 256);
+    l.lights = at;
+    at = align_up(at + u64(data.MAX_LIGHTS) * size_of(data.Light), 256);
+    l.visible = at;
+    at = align_up(at + u64(data.MAX_LIGHTS) * size_of(data.ViewLight), 256);
+    l.visible_count = at;
+    at = align_up(at + 16, 256);
+    l.cluster_counts = at;
+    at = align_up(at + u64(data.CLUSTERS) * size_of(u32), 256);
+    l.cluster_lights = at;
+    at = align_up(at + u64(data.CLUSTERS) * u64(data.MAX_CLUSTER_LIGHTS) * size_of(u16), 256);
+    let n = u64(data.CASCADES);
+    l.shadow_drawn = at;
+    at = align_up(at + n * SHADOW_DRAWN, 256);
+    l.shadow_blocks = at;
+    at = align_up(at + n * SHADOW_BLOCKS, 256);
+    l.shadow_offsets = at;
+    at = align_up(at + n * SHADOW_OFFSETS, 256);
+    l.shadow_count = at;
+    at = align_up(at + n * 4, 256);
+    l.shadow_draws = at;
+    at = align_up(at + n * SHADOW_DRAWS, 256);
     l.size = at;
     return l;
 }
+
+// One cascade's culling tables.
+const SHADOW_DRAWN: u64 = u64(data.MAX_OBJECTS) * size_of(data.Drawn);
+const SHADOW_BLOCKS: u64 = u64(culling.CULL_BLOCKS) * size_of(u32x4);
+const SHADOW_OFFSETS: u64 = u64(culling.CULL_BLOCKS) * size_of(u32);
+const SHADOW_DRAWS: u64 = u64(data.MAX_SHADOW_DRAWS) * size_of(data.DrawIndexed);
 
 pub const SCENE: SceneLayout = scene_layout();
 
 // One upload slot per frame in flight.
 pub const SLOT_SIZE: u64 = align_up(size_of(data.FrameUpload), 256);
 
-// One data.DrawStats per frame slot, in a host-visible buffer.
+// Per frame slot, in a host-visible buffer: the view's data.DrawStats, each
+// cascade's, and the data.LightStats.
 const STATS_SIZE: u64 = 256;
+const LIGHT_STATS_AT: u64 = size_of(data.DrawStats) * u64(1 + data.CASCADES);
 
 const STAGING_SIZE: u64 = 64 << 20;
 
@@ -111,6 +158,10 @@ pub struct Desc
     background: u32 = 0xFF201A18,   // 2D-only frames: the clear color (RGBA8, sRGB)
     max_shapes: u32 = 131072,       // the 2D canvas, per frame
     timestamps: bool = true,        // GPU time per pass (Renderer.pass_ns), a frame slot late
+    // Without a window: light the frame into an image of its own (LIT, or with
+    // readback LIT_READBACK: lit_pixels). In a window a 3D frame is always lit.
+    lit: bool = false,
+    shadow_size: u32 = 2048,   // texels on a side of each shadow cascade (the atlas: twice that)
 }
 
 // How the GPU culls; change it between frames with set_culling.
@@ -121,9 +172,23 @@ pub struct Culling
     lod_error_px: f32 = 1.0,   // the coarsest LOD whose error projects to at most this many pixels
 }
 
-// The compose pass's light (direction toward it) and sky color.
-const LIGHT = f32x4(0.4, 0.8, 0.45, 0.0);
+// The sky's color (linear) where nothing was drawn.
 const SKY = f32x4(0.18, 0.22, 0.3, 1.0);
+
+// How the frame is lit; change it between frames with set_lighting.
+pub struct Lighting
+{
+    shadows: bool = true,           // the sun casts shadows (off: the cascades draw nothing)
+    shadow_distance: f32 = 120.0,   // the view depth the last cascade reaches
+    split_lambda: f32 = 0.75,       // cascade splits: 1 logarithmic, 0 uniform
+    shadow_back: f32 = 200.0,       // casters this far toward the sun past a cascade still cast
+    // the cascades' LODs: the coarsest whose error covers at most this many texels
+    shadow_lod_px: f32 = 1.0,
+    cluster_near: f32 = 0.5,        // the clusters' depth slices run from here...
+    cluster_far: f32 = 500.0,       // ...to here (the first and last reach the camera and infinity)
+    debug_cascades: bool = false,   // tint pixels by their shadow cascade
+    debug_clusters: bool = false,   // show each pixel's cluster light count
+}
 
 // ---------------------------------------------------------------------------
 
@@ -141,6 +206,31 @@ struct Tables
     offsets: gpu.Buffer,
     count: gpu.Buffer,
     draws: gpu.Buffer,
+    lights: gpu.Buffer,
+    visible: gpu.Buffer,
+    visible_count: gpu.Buffer,
+    cluster_counts: gpu.Buffer,
+    cluster_lights: gpu.Buffer,
+}
+
+// Cascade k's culling tables.
+fn shadow_tables(r: *Renderer, k: u32) -> (
+    gpu.Buffer,
+    gpu.Buffer,
+    gpu.Buffer,
+    gpu.Buffer,
+    gpu.Buffer,
+)
+{
+    let b = r.scene;
+    let i = u64(k);
+    return (
+        gpu.range(b, SCENE.shadow_drawn + i * SHADOW_DRAWN, SHADOW_DRAWN),
+        gpu.range(b, SCENE.shadow_blocks + i * SHADOW_BLOCKS, SHADOW_BLOCKS),
+        gpu.range(b, SCENE.shadow_offsets + i * SHADOW_OFFSETS, SHADOW_OFFSETS),
+        gpu.range(b, SCENE.shadow_count + i * 4, 4),
+        gpu.range(b, SCENE.shadow_draws + i * SHADOW_DRAWS, SHADOW_DRAWS),
+    );
 }
 
 pub struct Renderer
@@ -164,6 +254,10 @@ pub struct Renderer
     scan: gpu.Pipeline,
     build: gpu.Pipeline,
     gbuffer: gpu.Pipeline,
+    apply_lights: gpu.Pipeline,
+    light_cull: gpu.Pipeline,
+    clusters: gpu.Pipeline,
+    shadow: gpu.Pipeline,
 
     // GPU time: per frame slot, a timestamp before the frame and after each pass.
     timing: bool,
@@ -176,6 +270,15 @@ pub struct Renderer
     culling: Culling,
     has_scene: bool,         // the graph draws the 3D scene (and writes stats)
     stats: data.DrawStats,   // from the last finished frame of this slot (for display)
+
+    // Lighting (lit frames)
+    lit: bool,                                     // the graph lights the frame
+    lighting: Lighting,
+    sun_toward: f32x3,                             // unit, toward the sun
+    sun_color: f32x3,                              // linear color times intensity
+    shadow_size: u32,
+    shadow_stats: [data.CASCADES]data.DrawStats,   // the cascades' draws, as stats
+    light_stats: data.LightStats,
 
     frame_cmds: [data.FRAMES]gpu.CommandBuffer,   // recorded once, submitted every frame
 
@@ -207,7 +310,9 @@ pub struct Renderer
     mesh_count: u32,
     material_count: u32,
     object_count: u32,
-    pending: u32,   // object updates in this frame's slot
+    pending: u32,         // object updates in this frame's slot
+    light_count: u32,
+    light_pending: u32,   // light updates in this frame's slot
 }
 
 fn target(r: *Renderer, res: frame.Res) -> gpu.Image
@@ -282,7 +387,7 @@ fn record_barriers(r: *Renderer, cmd: gpu.CommandBuffer, barriers: []const graph
     gpu.barrier(r.dev, cmd, memory[0..m], images[0..n]);
 }
 
-fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass)
+fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, arg: u32)
 {
     let dev = r.dev;
     let t = r.tables;
@@ -291,8 +396,13 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass)
     let header = gpu.range(up, 0, size_of(data.FrameHeader));
     let updates = gpu.range(
         up,
-        size_of(data.FrameHeader),
+        offset_of(data.FrameUpload, updates),
         u64(data.MAX_UPDATES) * size_of(data.ObjectUpdate),
+    );
+    let lights_header = gpu.range(
+        up,
+        offset_of(data.FrameUpload, lighting),
+        size_of(data.LightingHeader),
     );
     switch (pass)
     {
@@ -391,20 +501,33 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass)
         case .readback:
         {
             let pixels = u64(r.width) * u64(r.height);
-            gpu.copy_image_to_buffer(
-                dev,
-                cmd,
-                target(r, .albedo),
-                gpu.range(r.readback, 0, pixels * 4),
-                { .. },
-            );
-            gpu.copy_image_to_buffer(
-                dev,
-                cmd,
-                target(r, .normal),
-                gpu.range(r.readback, pixels * 4, pixels * 4),
-                { .. },
-            );
+            if (r.lit)
+            {
+                gpu.copy_image_to_buffer(
+                    dev,
+                    cmd,
+                    target(r, .lit),
+                    gpu.range(r.readback, 0, pixels * 4),
+                    { .. },
+                );
+            }
+            else
+            {
+                gpu.copy_image_to_buffer(
+                    dev,
+                    cmd,
+                    target(r, .albedo),
+                    gpu.range(r.readback, 0, pixels * 4),
+                    { .. },
+                );
+                gpu.copy_image_to_buffer(
+                    dev,
+                    cmd,
+                    target(r, .normal),
+                    gpu.range(r.readback, pixels * 4, pixels * 4),
+                    { .. },
+                );
+            }
         }
         case .host:
         {
@@ -412,9 +535,8 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass)
         }
         case .compose:
         {
-            let colors: [1]gpu.Attachment = [
-                { image = target(r, .swapchain), load = .dont_care, .. },
-            ];
+            let out = select(r.presenting, target(r, .swapchain), target(r, .lit));
+            let colors: [1]gpu.Attachment = [{ image = out, load = .dont_care, .. }];
             gpu.begin_rendering(
                 dev,
                 cmd,
@@ -425,14 +547,179 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass)
             gpu.bind_pipeline(dev, cmd, r.compose);
             var push = gpu.push_constants(
                 lighting.compose_vs,
+                lights_header,
+                t.lights,
+                t.cluster_counts,
+                t.cluster_lights,
+                gpu.range(
+                    up,
+                    offset_of(data.FrameUpload, cascades),
+                    u64(data.CASCADES) * size_of(data.Cascade),
+                ),
                 bitcast(tex2d<f32x4>, gpu.texture(target(r, .albedo))),
                 bitcast(tex2d<f32x2>, gpu.texture(target(r, .normal))),
-                LIGHT,
-                SKY,
+                bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+                bitcast(tex2d<f32>, gpu.texture(target(r, .shadow_map))),
             );
             gpu.push(dev, cmd, push[..]);
             gpu.draw(dev, cmd, 3, 1, 0, 0);
-            draw2d.record(&r.canvas, cmd, s);   // the 2D overlay, in the same rendering
+            // the 2D overlay, in the same rendering
+            if (r.presenting) { draw2d.record(&r.canvas, cmd, s); }
+            gpu.end_rendering(dev, cmd);
+        }
+        case .apply_lights:
+        {
+            gpu.bind_pipeline(dev, cmd, r.apply_lights);
+            let light_updates = gpu.range(
+                up,
+                offset_of(data.FrameUpload, light_updates),
+                u64(data.MAX_LIGHT_UPDATES) * size_of(data.LightUpdate),
+            );
+            var push = gpu.push_constants(
+                scene.apply_lights,
+                lights_header,
+                light_updates,
+                t.lights,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, data.MAX_LIGHT_UPDATES / scene.GROUP, 1, 1);
+        }
+        case .shadow_cull:
+        {
+            gpu.bind_pipeline(dev, cmd, r.cull);
+            for (k in 0..data.CASCADES)
+            {
+                let (drawn, blocks, _, _, _) = shadow_tables(r, k);
+                var push = gpu.push_constants(
+                    culling.cull,
+                    shadow_header(up, k),
+                    t.meshes,
+                    t.objects,
+                    drawn,
+                    blocks,
+                );
+                gpu.push(dev, cmd, push[..]);
+                gpu.dispatch(dev, cmd, culling.CULL_BLOCKS, 1, 1);
+            }
+        }
+        case .shadow_scan:
+        {
+            gpu.bind_pipeline(dev, cmd, r.scan);
+            for (k in 0..data.CASCADES)
+            {
+                let (_, blocks, offsets, count, _) = shadow_tables(r, k);
+                var push = gpu.push_constants(
+                    culling.scan_blocks,
+                    shadow_header(up, k),
+                    blocks,
+                    offsets,
+                    count,
+                    gpu.range(
+                        r.stats_buffer,
+                        u64(s) * STATS_SIZE + u64(k + 1) * size_of(data.DrawStats),
+                        size_of(data.DrawStats),
+                    ),
+                );
+                gpu.push(dev, cmd, push[..]);
+                gpu.dispatch(dev, cmd, 1, 1, 1);
+            }
+        }
+        case .shadow_build:
+        {
+            gpu.bind_pipeline(dev, cmd, r.build);
+            for (k in 0..data.CASCADES)
+            {
+                let (drawn, _, offsets, _, draws) = shadow_tables(r, k);
+                var push = gpu.push_constants(
+                    culling.build_draws,
+                    shadow_header(up, k),
+                    t.meshes,
+                    drawn,
+                    offsets,
+                    draws,
+                );
+                gpu.push(dev, cmd, push[..]);
+                gpu.dispatch(dev, cmd, culling.CULL_BLOCKS, 1, 1);
+            }
+        }
+        case .light_cull:
+        {
+            gpu.bind_pipeline(dev, cmd, r.light_cull);
+            var push = gpu.push_constants(
+                lighting.light_cull,
+                header,
+                lights_header,
+                t.lights,
+                t.visible,
+                gpu.range(t.visible_count, 0, 4),
+                gpu.range(
+                    r.stats_buffer,
+                    u64(s) * STATS_SIZE + LIGHT_STATS_AT,
+                    size_of(data.LightStats),
+                ),
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, 1, 1, 1);
+        }
+        case .clusters:
+        {
+            gpu.bind_pipeline(dev, cmd, r.clusters);
+            var push = gpu.push_constants(
+                lighting.clusters,
+                header,
+                lights_header,
+                t.visible,
+                gpu.range(t.visible_count, 0, 4),
+                t.cluster_counts,
+                t.cluster_lights,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, data.CLUSTERS, 1, 1);
+        }
+        case .shadow:
+        {
+            let k = arg;
+            let side = r.shadow_size;
+            let x = (k % 2) * side;
+            let y = (k / 2) * side;
+            let (_, _, _, count, draws) = shadow_tables(r, k);
+            gpu.begin_rendering(
+                dev,
+                cmd,
+                {
+                    width = side,
+                    height = side,
+                    x = bitcast(i32, x),
+                    y = bitcast(i32, y),
+                    colors = [],
+                    // reverse-Z: 0 is farthest from the sun
+                    depth = { image = target(r, .shadow_map), clear_depth = 0.0, .. },
+                },
+            );
+            gpu.set_viewport(
+                dev,
+                cmd,
+                { x = f32(x), y = f32(y), width = f32(side), height = f32(side), .. },
+            );
+            gpu.set_scissor(dev, cmd, bitcast(i32, x), bitcast(i32, y), side, side);
+            gpu.bind_pipeline(dev, cmd, r.shadow);
+            var push = gpu.push_constants(
+                shadows.shadow_vs,
+                shadow_header(up, k),
+                t.positions,
+                t.meshes,
+                t.objects,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.bind_index_buffer(dev, cmd, t.indices, .uint16);
+            gpu.draw_indexed_indirect_count(
+                dev,
+                cmd,
+                draws,
+                count,
+                data.MAX_SHADOW_DRAWS,
+                trunc(u32, size_of(data.DrawIndexed)),
+            );
             gpu.end_rendering(dev, cmd);
         }
         case .canvas:
@@ -465,6 +752,16 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass)
     }
 }
 
+// Cascade k's FrameHeader in the upload slot `up`.
+fn shadow_header(up: gpu.Buffer, k: u32) -> gpu.Buffer
+{
+    return gpu.range(
+        up,
+        offset_of(data.FrameUpload, shadow_views) + u64(k) * size_of(data.FrameHeader),
+        size_of(data.FrameHeader),
+    );
+}
+
 fn record_frame(r: *Renderer, cmd: gpu.CommandBuffer, s: u32) -> bool
 {
     if (!ok(r.dev, gpu.begin(r.dev, cmd, .reusable), "begin")) { return false; }
@@ -481,7 +778,7 @@ fn record_frame(r: *Renderer, cmd: gpu.CommandBuffer, s: u32) -> bool
             cmd,
             r.graph.barriers[r.graph.first_barrier[p]..r.graph.first_barrier[p + 1]],
         );
-        record_pass(r, cmd, s, bitcast(frame.Pass, r.graph.passes[p]));
+        record_pass(r, cmd, s, bitcast(frame.Pass, r.graph.passes[p]), u32(r.graph.args[p]));
         if (r.timing) { gpu.write_timestamp(r.dev, cmd, r.timestamps[s], p + 1, all); }
     }
     return ok(r.dev, gpu.end(r.dev, cmd), "end");
@@ -593,10 +890,15 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     if (!ok(dev, made, "create_device")) { return (r, false); }
     r.graph = frame.GBUFFER;
     if (desc.readback) { r.graph = frame.GBUFFER_READBACK; }
-    if (presenting) { r.graph = select(desc.scene, frame.GBUFFER_PRESENT, frame.PRESENT_2D); }
+    if (desc.lit) { r.graph = select(desc.readback, frame.LIT_READBACK, frame.LIT); }
+    if (presenting) { r.graph = select(desc.scene, frame.LIT_PRESENT, frame.PRESENT_2D); }
     r.background = desc.background;
     r.culling = { .. };
     r.has_scene = !presenting || desc.scene;
+    r.lit = desc.lit || (presenting && desc.scene);
+    r.lighting = { .. };
+    r.shadow_size = max(desc.shadow_size, 64);
+    set_sun(&r, f32x3(0.4, 0.8, 0.45), f32x3(1.0, 0.97, 0.92), 2.7);
     r.timing = desc.timestamps;
     r.tick_ns = f64(gpu.properties(dev).timestamp_ns);
 
@@ -704,11 +1006,29 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
             SCENE.draws,
             u64(data.MAX_OBJECTS) * size_of(data.DrawIndexed),
         ),
+        lights = gpu.range(scene_buffer, SCENE.lights, u64(data.MAX_LIGHTS) * size_of(data.Light)),
+        visible = gpu.range(
+            scene_buffer,
+            SCENE.visible,
+            u64(data.MAX_LIGHTS) * size_of(data.ViewLight),
+        ),
+        visible_count = gpu.range(scene_buffer, SCENE.visible_count, 16),
+        cluster_counts = gpu.range(
+            scene_buffer,
+            SCENE.cluster_counts,
+            u64(data.CLUSTERS) * size_of(u32),
+        ),
+        cluster_lights = gpu.range(
+            scene_buffer,
+            SCENE.cluster_lights,
+            u64(data.CLUSTERS) * u64(data.MAX_CLUSTER_LIGHTS) * size_of(u16),
+        ),
     };
 
     // Pipelines. gpu.check_pipeline is a compile-time check that the stages link.
     gpu.check_pipeline(gbuffer.gbuffer_vs, gbuffer.gbuffer_fs);
     gpu.check_pipeline(lighting.compose_vs, lighting.compose_fs);
+    gpu.check_pipeline(shadows.shadow_vs, shadows.shadow_fs);
     let (apply, p1) = gpu.create_compute_pipeline(
         dev,
         { code = gpu.spirv(scene.apply_updates), info = gpu.kernel_info(scene.apply_updates), .. },
@@ -742,7 +1062,7 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
             },
             colors = targets[..],
             cull = .back,
-            front_face = .ccw,   // with camera.perspective's y flip
+            front_face = .ccw,              // with camera.perspective's y flip
             depth_format = DEPTH_FORMAT,
             depth_test = true,
             depth_write = true,
@@ -764,9 +1084,81 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     r.scan = scan;
     r.build = build;
     r.gbuffer = gbuffer;
-    if (presenting)
+    if (r.lit)
     {
-        let out: [1]gpu.ColorTarget = [{ format = gpu.swapchain_format(dev, r.swapchain), .. }];
+        let (apply_lights, q1) = gpu.create_compute_pipeline(
+            dev,
+            {
+                code = gpu.spirv(scene.apply_lights),
+                info = gpu.kernel_info(scene.apply_lights),
+                ..
+            },
+        );
+        let (light_cull, q2) = gpu.create_compute_pipeline(
+            dev,
+            {
+                code = gpu.spirv(lighting.light_cull),
+                info = gpu.kernel_info(lighting.light_cull),
+                ..
+            },
+        );
+        let (clusters, q3) = gpu.create_compute_pipeline(
+            dev,
+            { code = gpu.spirv(lighting.clusters), info = gpu.kernel_info(lighting.clusters), .. },
+        );
+        let (shadow, q4) = gpu.create_graphics_pipeline(
+            dev,
+            {
+                vs = {
+                    code = gpu.spirv(shadows.shadow_vs),
+                    entry = gpu.stage_info(shadows.shadow_vs).name,
+                },
+                fs = {
+                    code = gpu.spirv(shadows.shadow_fs),
+                    entry = gpu.stage_info(shadows.shadow_fs).name,
+                },
+                colors = [],
+                cull = .none,
+                depth_format = SHADOW_FORMAT,
+                depth_test = true,
+                depth_write = true,
+                depth_compare = .greater,   // reverse-Z: 1 nearest the sun
+                depth_clamp = true,         // casters past the near side still cast (pancaking)
+                name = "shadow",
+                ..
+            },
+        );
+        if (!ok(dev, q1, "apply_lights")
+            || !ok(dev, q2, "light_cull")
+            || !ok(dev, q3, "clusters")
+            || !ok(dev, q4, "shadow pipeline"))
+        {
+            return (r, false);
+        }
+        r.apply_lights = apply_lights;
+        r.light_cull = light_cull;
+        r.clusters = clusters;
+        r.shadow = shadow;
+        let (atlas, ie) = gpu.create_image(
+            dev,
+            {
+                format = SHADOW_FORMAT,
+                usage = { depth_target = 1, sampled = 1, .. },
+                width = r.shadow_size * 2,
+                height = r.shadow_size * 2,
+                name = "shadow atlas",
+                ..
+            },
+        );
+        if (!ok(dev, ie, "shadow atlas")) { return (r, false); }
+        r.targets[bitcast(u8, frame.Res.shadow_map)] = atlas;
+    }
+    if (r.lit)
+    {
+        var format = LIT_FORMAT;
+        // (select evaluates both)
+        if (presenting) { format = gpu.swapchain_format(dev, r.swapchain); }
+        let out: [1]gpu.ColorTarget = [{ format = format, .. }];
         let (compose, p4) = gpu.create_graphics_pipeline(
             dev,
             {
@@ -786,6 +1178,9 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         );
         if (!ok(dev, p4, "compose pipeline")) { return (r, false); }
         r.compose = compose;
+    }
+    if (presenting)
+    {
         let (canvas, made_canvas) = draw2d.create(
             dev,
             {
@@ -901,6 +1296,22 @@ fn make_targets(r: *Renderer) -> bool
         },
     );
     if (!ok(dev, i1, "albedo") || !ok(dev, i2, "normal") || !ok(dev, i3, "depth")) { return false; }
+    if (r.lit && !r.presenting)
+    {
+        let (lit, i4) = gpu.create_image(
+            dev,
+            {
+                format = LIT_FORMAT,
+                usage = { color_target = 1, sampled = 1, copy_src = 1, .. },
+                width = r.width,
+                height = r.height,
+                name = "lit",
+                ..
+            },
+        );
+        if (!ok(dev, i4, "lit")) { return false; }
+        r.targets[bitcast(u8, frame.Res.lit)] = lit;
+    }
     r.targets[bitcast(u8, frame.Res.albedo)] = albedo;
     r.targets[bitcast(u8, frame.Res.normal)] = normal;
     r.targets[bitcast(u8, frame.Res.depth)] = depth;
@@ -1291,6 +1702,7 @@ pub fn add_materials(r: *Renderer, materials: []const data.Material) -> (u32, bo
 pub fn begin_frame(r: *Renderer) -> bool
 {
     r.pending = 0;
+    r.light_pending = 0;
     if (!wait(r, r.slot_done[slot(r)])) { return false; }
     read_back_stats(r, slot(r));
     r.up = slot_upload(r, slot(r));   // once a frame, not once per update
@@ -1307,10 +1719,28 @@ fn read_back_stats(r: *Renderer, s: u32)
     {
         let stats = gpu.values(
             r.dev,
-            gpu.range(r.stats_buffer, u64(s) * STATS_SIZE, size_of(data.DrawStats)),
+            gpu.range(
+                r.stats_buffer,
+                u64(s) * STATS_SIZE,
+                size_of(data.DrawStats) * u64(1 + data.CASCADES),
+            ),
             data.DrawStats,
         );
         r.stats = stats[0];
+        if (r.lit)
+        {
+            for (k in 0..data.CASCADES) { r.shadow_stats[k] = stats[k + 1]; }
+            let ls = gpu.values(
+                r.dev,
+                gpu.range(
+                    r.stats_buffer,
+                    u64(s) * STATS_SIZE + LIGHT_STATS_AT,
+                    size_of(data.LightStats),
+                ),
+                data.LightStats,
+            );
+            r.light_stats = ls[0];
+        }
     }
     if (!r.timing) { return; }
     var ticks: [graph.MAX_PASSES + 1]u64 = undefined;
@@ -1336,6 +1766,117 @@ pub fn pass_ns(r: *Renderer, p: frame.Pass) -> f64
 pub fn set_culling(r: *Renderer, c: Culling)
 {
     r.culling = c;
+}
+
+// The GPU's time in the graph's pass `index` (a pass of several, as one
+// shadow cascade), in the last finished frame of this slot.
+pub fn pass_ns_at(r: *Renderer, index: u32) -> f64
+{
+    if (index >= r.graph.pass_count) { return 0.0; }
+    return r.pass_ns[index];
+}
+
+// ---------------------------------------------------------------------------
+// Lights (lit frames). Rows change by updates in the frame's upload slot,
+// applied by the GPU at the start of the frame, as objects do.
+
+// How the frame is lit from the next end_frame on.
+pub fn set_lighting(r: *Renderer, l: Lighting)
+{
+    r.lighting = l;
+}
+
+// The sun: `toward` points at it (it need not be unit length), its color is
+// linear and `intensity` scales it (about pi: a white surface facing it is
+// white).
+pub fn set_sun(r: *Renderer, toward: f32x3, color: f32x3, intensity: f32)
+{
+    r.sun_toward = normalize(toward);
+    r.sun_color = color * intensity;
+}
+
+// Light row `row` becomes `l` from this frame on (data.point_light,
+// data.spot_light make rows).
+pub fn set_light(r: *Renderer, row: u32, l: data.Light) -> bool
+{
+    if (r.light_pending >= data.MAX_LIGHT_UPDATES || row >= data.MAX_LIGHTS) { return false; }
+    r.up.light_updates[r.light_pending] = { index = row, _pad = 0, light = l };
+    r.light_pending += 1;
+    return true;
+}
+
+// A new light row at the end of the table.
+pub fn add_light(r: *Renderer, l: data.Light) -> (u32, bool)
+{
+    if (r.light_count >= data.MAX_LIGHTS) { return (0, false); }
+    let row = r.light_count;
+    if (!set_light(r, row, l)) { return (0, false); }
+    r.light_count += 1;
+    return (row, true);
+}
+
+// Light row `row` goes dark: it stays in the table, hidden, until set_light
+// gives it a light again (the CPU keeps no free list: the caller reuses rows).
+pub fn remove_light(r: *Renderer, row: u32) -> bool
+{
+    return set_light(r, row, { .. });
+}
+
+// The live light rows: rows past it are skipped (they keep their data).
+pub fn set_light_count(r: *Renderer, n: u32)
+{
+    r.light_count = min(n, data.MAX_LIGHTS);
+}
+
+// The headers a lit frame reads: lighting, the cascades, and each cascade's
+// view for culling and the shadow pass.
+fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
+{
+    let l = r.lighting;
+    let shape = cascades.view_shape(view.view_proj, view.camera_pos.xyz);
+    let splits = cascades.splits(shape.near, l.shadow_distance, l.split_lambda);
+    var flags = data.LightingFlags{ .. };
+    flags.shadows = u1(l.shadows);
+    flags.debug_cascades = u1(l.debug_cascades);
+    flags.debug_clusters = u1(l.debug_clusters);
+    up.lighting = {
+        inv_view_proj = camera.inverse(view.view_proj),
+        camera = f32x4(view.camera_pos.xyz, shape.near),
+        sun_dir = f32x4(r.sun_toward, 0.0),
+        sun_color = f32x4(r.sun_color, 0.0),
+        sky = SKY,
+        splits = splits,
+        cluster = lighting.cluster_params(l.cluster_near, l.cluster_far),
+        size = u32x2(r.width, r.height),
+        shadow_size = r.shadow_size,
+        light_count = r.light_count,
+        light_update_count = r.light_pending,
+        flags = flags,
+        _pad = u32x2(0),
+    };
+    var cull = data.CullFlags{ .. };
+    cull.frustum = 1;
+    cull.lod = u1(r.culling.lod);
+    var d0 = shape.near;
+    for (k in 0..data.CASCADES)
+    {
+        let f = cascades.fit(shape, d0, splits[k], r.sun_toward, r.shadow_size, l.shadow_back, k);
+        up.cascades[k] = f.cascade;
+        up.shadow_views[k] = {
+            view = {
+                view_proj = f.view_proj,
+                camera_pos = f32x4(f.center, 1.0),
+                size = u32x2(r.shadow_size, r.shadow_size),
+                frame = view.frame,
+                _pad = 0,
+            },
+            object_count = select(l.shadows, r.object_count, 0),
+            update_count = 0,
+            cull = cull,
+            lod_error_px = l.shadow_lod_px,
+        };
+        d0 = splits[k];
+    }
 }
 
 // A view for frames that draw no 3D scene (2D-only, Desc.scene false).
@@ -1412,6 +1953,7 @@ pub fn end_frame(r: *Renderer, view: data.View) -> bool
         cull = flags,
         lod_error_px = r.culling.lod_error_px,
     };
+    if (r.lit) { write_lighting(r, up, view); }
     if (!r.presenting)
     {
         if (!submit(r, r.frame_cmds[s])) { return false; }
@@ -1469,6 +2011,13 @@ pub fn wait_idle(r: *Renderer) -> bool
 
 // After wait_idle, with a readback graph: the last frame's G-buffer.
 pub fn albedo_pixels(r: *Renderer) -> []const u32
+{
+    let pixels = u64(r.width) * u64(r.height);
+    return gpu.values(r.dev, gpu.range(r.readback, 0, pixels * 4), u32);
+}
+
+// After wait_idle, with Desc{ lit, readback }: the last frame's lit image, BGRA8 sRGB.
+pub fn lit_pixels(r: *Renderer) -> []const u32
 {
     let pixels = u64(r.width) * u64(r.height);
     return gpu.values(r.dev, gpu.range(r.readback, 0, pixels * 4), u32);

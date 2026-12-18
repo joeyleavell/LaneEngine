@@ -1,0 +1,698 @@
+// samples/lights: clustered lighting and the sun's cascaded shadows.
+//
+// The culling field (spheres with four LODs and cubes) on a ground, thousands
+// of moving colored point lights over it, and a sun that turns and casts
+// shadows through four cascades. Every light moves every frame (a row update
+// each); the GPU culls them to the view, lists them per cluster and lights
+// each pixel with the lights of its cluster. The "Lighting" window changes
+// the light count, the sun, shadows and the debug views, and shows the GPU's
+// time per pass.
+//
+//   lane-out\lights\lights.exe [--lights N] [--objects N] [--validation] [--frames N]
+//   lane-out\lights\lights.exe --bench [--objects N]     headless, 1920x1080: GPU time per
+//                                                        pass for 0, 1k and 10k lights,
+//                                                        shadows on and off (medians)
+//   lane-out\lights\lights.exe --shot FILE [--lights N] [--cascades] [--clusters]
+//                                                        headless, 1920x1080: one lit
+//                                                        frame into FILE (binary PPM)
+
+import std.mem;
+import std.io;
+import std.os;
+import std.str;
+import std.fs;
+import std.time;
+import std.gpu;
+import eng.platform.window;
+import eng.render;
+import eng.render.data;
+import eng.render.camera;
+import eng.render.shapes;
+import eng.render.frame;
+import eng.draw2d;
+import eng.ui;
+
+const SPACING: f32 = 4.0;
+const GROUND: f32 = 4096.0;   // the ground: a cube this big, its top at y = 0
+
+fn hash(x: u32) -> u32
+{
+    var h = x * 0x9E3779B1;
+    h ^= h >> 15;
+    h *= 0x85EBCA77;
+    h ^= h >> 13;
+    return h;
+}
+
+fn unit(x: u32) -> f32 { return f32(hash(x) & 0xFFFFFF) / 16777216.0; }
+
+// ---------------------------------------------------------------------------
+// The scene
+
+struct Scene
+{
+    lights: []data.Light,   // each light's row, packed once; only the position changes
+    side: u32,              // objects on a side of the field
+    sphere: u32,
+    cube: u32,
+    first_material: u32,
+    ground_material: u32,
+    objects: u32,           // rows, the ground included
+}
+
+fn object_at(s: *const Scene, row: u32) -> data.Object
+{
+    let half = f32(s.side) * 0.5;
+    let x = (f32(row % s.side) - half + unit(row * 3) - 0.5) * SPACING;
+    let z = (f32(row / s.side) - half + unit(row * 3 + 1) - 0.5) * SPACING;
+    let scale = 0.5 + unit(row * 3 + 2);
+    let axis = f32x3(unit(row) - 0.5, 1.0, unit(row + 7) - 0.5);
+    var o = data.Object{
+        pos_scale = f32x4(x, scale * (1.0 + unit(row * 5)), z, scale),
+        rotation = data.pack_quat(camera.quat_axis_angle(axis, f32(row) * 0.37)),
+        _pad = 0,
+        ..
+    };
+    o.refs.mesh = trunc(u12, select(hash(row) % 7 == 0, s.cube, s.sphere));
+    o.refs.material = trunc(u12, s.first_material + hash(row + 99) % 32);
+    o.refs.visible = 1;
+    return o;
+}
+
+fn load_scene(r: *render.Renderer, arena: *mem.Arena, objects: u32) -> (Scene, bool)
+{
+    var s = Scene{ .. };
+    s.side = 1;
+    while (s.side * s.side < objects) { s.side += 1; }
+    let levels: [4]u32x2 = [u32x2(16, 32), u32x2(8, 16), u32x2(5, 10), u32x2(3, 6)];
+    let sl = shapes.sphere_lods(arena, levels[..]);
+    let (sphere, s_ok) = render.add_mesh_lods(
+        r,
+        sl.mesh.positions,
+        sl.mesh.attrs,
+        sl.mesh.indices,
+        sl.lods[0..sl.lod_count],
+        f32x4(0.0, 0.0, 0.0, 1.0),
+    );
+    let c = shapes.cube(arena);
+    let (cube, c_ok) = render.add_mesh(r, c.positions, c.attrs, c.indices);
+    if (!s_ok || !c_ok) { return (s, false); }
+    s.sphere = sphere;
+    s.cube = cube;
+    var materials: [33]data.Material = undefined;
+    for (i in 0..u32(32))
+    {
+        // pale colors, so colored lights show; rougher and smoother ones
+        let h = shapes.hue(f32(i) / 32.0);
+        materials[i] = {
+            base_color = data.pack_rgba8(h * 0.35 + f32x4(0.45)),
+            params = 40 + (i % 8) * 25,
+        };
+    }
+    materials[32] = { base_color = data.pack_rgba8(f32x4(0.42, 0.42, 0.40, 1.0)), params = 200 };
+    let (first, m_ok) = render.add_materials(r, materials[..]);
+    if (!m_ok) { return (s, false); }
+    s.first_material = first;
+    s.ground_material = first + 32;
+
+    let rows = mem.alloc(arena, data.Object, u64(objects) + 1);
+    for (row in 0..objects) { rows[row] = object_at(&s, row); }
+    var ground = data.Object{
+        pos_scale = f32x4(0.0, -GROUND, 0.0, GROUND),
+        rotation = data.pack_quat(f32x4(0.0, 0.0, 0.0, 1.0)),
+        _pad = 0,
+        ..
+    };
+    ground.refs.mesh = trunc(u12, cube);
+    ground.refs.material = trunc(u12, s.ground_material);
+    ground.refs.visible = 1;
+    rows[objects] = ground;
+    s.lights = mem.alloc(arena, data.Light, u64(data.MAX_LIGHT_UPDATES));
+    for (i in 0..data.MAX_LIGHT_UPDATES) { s.lights[i] = light_row(i); }
+    let (_, added) = render.add_objects(r, rows);
+    s.objects = objects + 1;
+    return (s, added);
+}
+
+// Light i at time t: a slow circle around its own spot on the field, bobbing.
+fn light_position(s: *const Scene, i: u32, t: f32) -> f32x3
+{
+    let extent = f32(s.side) * SPACING * 0.5;
+    let base = f32x2(unit(i * 7) * 2.0 - 1.0, unit(i * 7 + 1) * 2.0 - 1.0) * extent;
+    let speed = 0.3 + unit(i * 7 + 2) * 0.7;
+    let a = t * speed + unit(i * 7 + 3) * 6.283;
+    let r = 2.0 + unit(i * 7 + 4) * 4.0;
+    return f32x3(
+        base.x + cos(a) * r,
+        1.0 + unit(i * 7 + 5) * 2.5 + sin(t * 1.3 + f32(i)) * 0.5,
+        base.y + sin(a) * r,
+    );
+}
+
+fn light_row(i: u32) -> data.Light
+{
+    let color = shapes.hue(unit(i * 7 + 6)).xyz;
+    return data.point_light(f32x3(0.0), 7.0 + unit(i * 13) * 6.0, color, 6.0 + unit(i * 17) * 10.0);
+}
+
+fn sun_toward(angle: f32, elevation: f32) -> f32x3
+{
+    return f32x3(cos(angle) * cos(elevation), sin(elevation), sin(angle) * cos(elevation));
+}
+
+// The camera at time t: a slow loop over the field, low, looking ahead and down.
+fn view_at(s: *const Scene, t: f32, width: u32, height: u32) -> data.View
+{
+    let extent = f32(s.side) * SPACING * 0.5;
+    let rad = extent * 0.45;
+    let a = t * 0.04;
+    let eye = f32x3(cos(a) * rad, 11.0 + sin(t * 0.25) * 4.0, sin(a) * rad);
+    let ahead = f32x3(-sin(a + 0.35), 0.0, cos(a + 0.35)) * 40.0;
+    let target = eye + ahead + f32x3(0.0, -11.0, 0.0);
+    let v = camera.look_at(eye, target, f32x3(0.0, 1.0, 0.0));
+    let p = camera.perspective(1.0, f32(width) / f32(height), 0.1);
+    return {
+        view_proj = p * v,
+        camera_pos = f32x4(eye, 1.0),
+        size = u32x2(width, height),
+        frame = 0,
+        _pad = 0,
+    };
+}
+
+// One frame's scene changes: every live light moves.
+fn update_lights(r: *render.Renderer, s: *const Scene, count: u32, t: f32)
+{
+    for (i in 0..count)
+    {
+        var l = s.lights[i];
+        l.pos_radius = f32x4(light_position(s, i, t), l.pos_radius.w);
+        render.set_light(r, i, l);
+    }
+    render.set_light_count(r, count);
+}
+
+// ---------------------------------------------------------------------------
+// Headless: a shot, and the benchmark
+
+fn write_ppm(
+    arena: *mem.Arena,
+    path: []const u8,
+    bgra: []const u32,
+    width: u32,
+    height: u32,
+) -> bool
+{
+    let pixels = u64(width) * u64(height);
+    var b = str.builder(arena, 32 + pixels * 3);
+    str.append(&b, "P6\n");
+    str.append_uint(&b, u64(width));
+    str.append(&b, " ");
+    str.append_uint(&b, u64(height));
+    str.append(&b, "\n255\n");
+    for (i in 0..pixels)
+    {
+        let c = bgra[i];
+        str.append_byte(&b, trunc(u8, c >> 16));
+        str.append_byte(&b, trunc(u8, c >> 8));
+        str.append_byte(&b, trunc(u8, c));
+    }
+    return fs.write_file(path, str.text(&b)) == fs.Error.ok;
+}
+
+struct Options
+{
+    lights: u32,
+    objects: u32,
+    validation: bool,
+    frames: u64,
+    shadows: bool,
+    debug_cascades: bool,
+    debug_clusters: bool,
+    sun_angle: f32,
+    sun_elevation: f32,
+    sun_intensity: f32,
+    time: f32,
+}
+
+fn headless(arena: *mem.Arena, o: *const Options, readback: bool) -> (render.Renderer, Scene, bool)
+{
+    let (created, made) = render.create(
+        arena,
+        {
+            width = 1920,
+            height = 1080,
+            validation = o.validation,
+            lit = true,
+            readback = readback,
+            ..
+        },
+    );
+    var r = created;
+    var s = Scene{ .. };
+    if (!made) { return (r, s, false); }
+    let (scene, loaded) = load_scene(&r, arena, o.objects);
+    return (r, scene, loaded);
+}
+
+fn shot(arena: *mem.Arena, o: *const Options, path: []const u8) -> i32
+{
+    let (created, s, ok) = headless(arena, o, true);
+    var r = created;
+    if (!ok) { io.print("renderer: startup failed\n"); return 1; }
+    defer render.destroy(&r);
+    render.set_lighting(
+        &r,
+        {
+            shadows = o.shadows,
+            debug_cascades = o.debug_cascades,
+            debug_clusters = o.debug_clusters,
+            ..
+        },
+    );
+    render.set_sun(
+        &r,
+        sun_toward(o.sun_angle, o.sun_elevation),
+        f32x3(1.0, 0.96, 0.9),
+        o.sun_intensity,
+    );
+    let frames = max(o.frames, 4);
+    for (f in 0..frames)
+    {
+        if (!render.begin_frame(&r)) { return 1; }
+        update_lights(&r, &s, o.lights, o.time);
+        var view = view_at(&s, o.time, r.width, r.height);
+        view.frame = trunc(u32, f);
+        if (!render.end_frame(&r, view)) { return 1; }
+    }
+    render.wait_idle(&r);
+    let pixels = render.lit_pixels(&r);
+    if (!write_ppm(arena, path, pixels, r.width, r.height))
+    {
+        io.print("cannot write the shot\n");
+        return 1;
+    }
+    // What the frame held: a sanity check of the lit image (sky, lit and dark pixels).
+    var sky: u64 = 0;
+    var bright: u64 = 0;
+    for (i in 0..len(pixels))
+    {
+        let c = pixels[i];
+        let lum = ((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF);
+        if (lum > 600) { bright += 1; }
+        if (c == pixels[0]) { sky += 1; }
+    }
+    io.print("shot: ");
+    io.print(path);
+    io.print(", ");
+    io.print_uint(u64(r.light_stats.visible));
+    io.print(" of ");
+    io.print_uint(u64(o.lights));
+    io.print(" lights in view, ");
+    io.print_uint(u64(r.stats.draws));
+    io.print(" draws, cascade draws ");
+    for (k in 0..data.CASCADES)
+    {
+        io.print_uint(u64(r.shadow_stats[k].draws));
+        io.print(select(k + 1 < data.CASCADES, " / ", ""));
+    }
+    io.print(", bright pixels ");
+    io.print_uint(bright);
+    io.print("\n");
+    return 0;
+}
+
+fn sort(v: []f64)
+{
+    for (i in 1..len(v))
+    {
+        let x = v[i];
+        var j = i;
+        while (j > 0 && v[j - 1] > x)
+        {
+            v[j] = v[j - 1];
+            j -= 1;
+        }
+        v[j] = x;
+    }
+}
+
+fn median(samples: []f64, n: u64, pass: u64, stride: u64, scratch: []f64) -> f64
+{
+    for (i in 0..n) { scratch[i] = samples[i * stride + pass]; }
+    sort(scratch[0..n]);
+    return scratch[n / 2];
+}
+
+fn print_ms(ns: f64)
+{
+    io.print(" | ");
+    io.print_float(f64(u64(ns / 1000.0 + 0.5)) / 1000.0);
+}
+
+fn run_bench(arena: *mem.Arena, o: *const Options) -> i32
+{
+    let (created, s, ok) = headless(arena, o, false);
+    var r = created;
+    if (!ok) { io.print("renderer: startup failed\n"); return 1; }
+    defer render.destroy(&r);
+    io.print("GPU: ");
+    io.print(gpu.properties(r.dev).name);
+    io.print(", 1920x1080, ");
+    io.print_uint(u64(o.objects));
+    io.print(" objects + the ground; medians of 150 frames\n\n");
+    let WARM: u64 = 40;
+    let MEASURE: u64 = 150;
+    let n = u64(r.graph.pass_count);
+    let stride = n + 2;   // the passes, the frame, the CPU's frame
+    let samples = mem.alloc(arena, f64, MEASURE * stride);
+    let scratch = mem.alloc(arena, f64, MEASURE);
+    io.print(
+        "| lights | shadows | visible lights | draws | shadow draws | GPU frame | updates | view cull | shadow cull | light cull | clusters | g-buffer | shadows 0-3 | lighting | CPU / frame (us) |\n",
+    );
+    io.print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+    let counts: [3]u32 = [0, 1000, 10000];
+    for (config in 0..u32(6))
+    {
+        let lights = counts[config / 2];
+        let shadows = config % 2 == 0;
+        render.set_lighting(&r, { shadows = shadows, .. });
+        render.set_sun(
+            &r,
+            sun_toward(o.sun_angle, o.sun_elevation),
+            f32x3(1.0, 0.96, 0.9),
+            o.sun_intensity,
+        );
+        var visible: u64 = 0;
+        var draws: u64 = 0;
+        var shadow_draws: u64 = 0;
+        for (f in 0..WARM + MEASURE)
+        {
+            let t = f32(f) / 60.0;
+            if (!render.begin_frame(&r)) { return 1; }
+            let t0 = time.now_ns();
+            update_lights(&r, &s, lights, t);
+            var view = view_at(&s, t, r.width, r.height);
+            view.frame = trunc(u32, f);
+            if (!render.end_frame(&r, view)) { return 1; }
+            let cpu = time.now_ns() - t0;
+            if (f < WARM) { continue; }
+            let row = (f - WARM) * stride;
+            for (p in 0..n) { samples[row + p] = r.pass_ns[p]; }
+            samples[row + n] = r.gpu_ns;
+            samples[row + n + 1] = f64(cpu);
+            visible += u64(r.light_stats.visible);
+            draws += u64(r.stats.draws);
+            for (k in 0..data.CASCADES) { shadow_draws += u64(r.shadow_stats[k].draws); }
+        }
+        var m: [40]f64 = undefined;
+        for (p in 0..n + 2) { m[p] = median(samples, MEASURE, p, stride, scratch); }
+        // By kind, in the graph's order (frame.LIT): 0 apply updates, 1 apply lights, 2-4
+        // cull/scan/build, 5-7 shadow cull/scan/build, 8 light cull, 9 clusters, 10 g-buffer,
+        // 11-14 shadows, 15 compose.
+        expect(r.graph.passes[15] == bitcast(u8, frame.Pass.compose));
+        io.print("| ");
+        io.print_uint(u64(lights));
+        io.print(select(shadows, " | on | ", " | off | "));
+        io.print_uint(visible / MEASURE);
+        io.print(" | ");
+        io.print_uint(draws / MEASURE);
+        io.print(" | ");
+        io.print_uint(shadow_draws / MEASURE);
+        print_ms(m[n]);
+        print_ms(m[0] + m[1]);
+        print_ms(m[2] + m[3] + m[4]);
+        print_ms(m[5] + m[6] + m[7]);
+        print_ms(m[8]);
+        print_ms(m[9]);
+        print_ms(m[10]);
+        io.print(" | ");
+        for (k in 0..u64(4))
+        {
+            io.print_float(f64(u64(m[11 + k] / 1000.0 + 0.5)) / 1000.0);
+            io.print(select(k < 3, " / ", ""));
+        }
+        print_ms(m[15]);
+        io.print(" | ");
+        io.print_uint(u64(m[n + 1] / 1000.0));
+        io.print(" |\n");
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// In a window
+
+struct Settings
+{
+    lights: f32,   // a slider's value
+    shadows: bool,
+    cascades: bool,
+    clusters: bool,
+    rotate: bool,
+    sun_angle: f32,
+    sun_elevation: f32,
+    sun_intensity: f32,
+    fly: bool,
+}
+
+fn ms_line(gui: *ui.Context, words: *str.Builder, name: []const u8, ns: f64)
+{
+    str.clear(words);
+    str.append(words, name);
+    str.append(words, ": ");
+    str.append_fixed(words, ns / 1.0e6, 3);
+    str.append(words, " ms");
+    ui.label(gui, str.text(words));
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(1 << 31);
+    defer mem.arena_release(&arena);
+    let args = os.args(&arena);
+    var o = Options{
+        lights = 4000,
+        objects = 40000,
+        shadows = true,
+        sun_angle = 0.8,
+        sun_elevation = 0.45,
+        sun_intensity = 1.2,
+        time = 20.0,
+        ..
+    };
+    var benchmark = false;
+    var shot_path: []const u8 = "";
+    for (i in 0..len(args))
+    {
+        if (str.equal(args[i], "--validation")) { o.validation = true; }
+        if (str.equal(args[i], "--bench")) { benchmark = true; }
+        if (str.equal(args[i], "--cascades")) { o.debug_cascades = true; }
+        if (str.equal(args[i], "--clusters")) { o.debug_clusters = true; }
+        if (str.equal(args[i], "--no-shadows")) { o.shadows = false; }
+        if (i + 1 < len(args))
+        {
+            let (n, ok) = str.parse_uint(args[i + 1]);
+            if (str.equal(args[i], "--shot")) { shot_path = args[i + 1]; }
+            if (str.equal(args[i], "--frames") && ok) { o.frames = n; }
+            if (str.equal(args[i], "--lights") && ok)
+            {
+                o.lights = trunc(u32, min(n, u64(data.MAX_LIGHT_UPDATES)));
+            }
+            if (str.equal(args[i], "--objects") && ok)
+            {
+                o.objects = trunc(u32, clamp(n, 1, u64(data.MAX_OBJECTS - 1)));
+            }
+            if (str.equal(args[i], "--time") && ok) { o.time = f32(n); }
+            // the sun's intensity in hundredths, its angle and elevation in degrees
+            if (str.equal(args[i], "--sun") && ok) { o.sun_intensity = f32(n) / 100.0; }
+            if (str.equal(args[i], "--sun-angle") && ok) { o.sun_angle = f32(n) * 0.0174533; }
+            if (str.equal(args[i], "--sun-elevation") && ok)
+            {
+                o.sun_elevation = f32(n) * 0.0174533;
+            }
+        }
+    }
+    if (benchmark) { return run_bench(&arena, &o); }
+    if (len(shot_path) > 0) { return shot(&arena, &o, shot_path); }
+
+    let (opened, has_window) = window.open("Lane engine - lights", 1600, 900);
+    var w = opened;
+    if (!has_window) { io.print("no window\n"); return 1; }
+    defer window.close(&w);
+    let (created, made) = render.create(
+        &arena,
+        {
+            width = w.width,
+            height = w.height,
+            validation = o.validation,
+            hinstance = w.instance,
+            hwnd = w.hwnd,
+            ..
+        },
+    );
+    var r = created;
+    if (!made) { io.print("renderer: startup failed\n"); return 1; }
+    defer render.destroy(&r);
+    io.print("GPU: ");
+    io.print(gpu.properties(r.dev).name);
+    io.print("\n");
+    let (s, loaded) = load_scene(&r, &arena, o.objects);
+    if (!loaded) { return 1; }
+    let (font, has_font) = render.load_font(&r, &arena, "C:\\Windows\\Fonts\\segoeui.ttf", 16.0);
+    if (!has_font) { io.print("cannot load Segoe UI\n"); return 1; }
+    var gui = ui.create(&arena, &font);
+    var words = str.builder(&arena, 256);
+
+    var settings = Settings{
+        lights = f32(o.lights),
+        shadows = true,
+        cascades = false,
+        clusters = false,
+        rotate = true,
+        sun_angle = o.sun_angle,
+        sun_elevation = o.sun_elevation,
+        sun_intensity = o.sun_intensity,
+        fly = true,
+    };
+    // The shadow passes in the graph, in order (for their times).
+    var shadow_at: [4]u32 = undefined;
+    var shadow_n: u32 = 0;
+    for (p in 0..r.graph.pass_count)
+    {
+        if (r.graph.passes[p] == bitcast(u8, frame.Pass.shadow) && shadow_n < 4)
+        {
+            shadow_at[shadow_n] = p;
+            shadow_n += 1;
+        }
+    }
+
+    let start = time.now_ns();
+    var prev = start;
+    var fly_t: f32 = 20.0;
+    var frames: u64 = 0;
+    while (window.pump(&w))
+    {
+        if (w.pressed[window.KEY_ESCAPE] && !ui.wants_keyboard(&gui)) { break; }
+        if (o.frames != 0 && frames >= o.frames) { break; }
+        if (w.width == 0 || w.height == 0)
+        {
+            window.sleep_ms(16);
+            continue;
+        }
+        if (w.resized && !render.resize(&r)) { return 1; }
+        let now = time.now_ns();
+        let dt = f32(f64(now - prev) / 1.0e9);
+        prev = now;
+        let t = f32(f64(now - start) / 1.0e9);
+        if (settings.rotate) { settings.sun_angle = settings.sun_angle + dt * 0.15; }
+        if (settings.sun_angle > 6.2832) { settings.sun_angle -= 6.2832; }
+        if (settings.fly) { fly_t += dt; }
+
+        if (!render.begin_frame(&r)) { return 1; }
+        let count = u32(clamp(settings.lights, 0.0, f32(data.MAX_LIGHT_UPDATES)));
+        update_lights(&r, &s, count, t);
+        render.set_lighting(
+            &r,
+            {
+                shadows = settings.shadows,
+                debug_cascades = settings.cascades,
+                debug_clusters = settings.clusters,
+                ..
+            },
+        );
+        render.set_sun(
+            &r,
+            sun_toward(settings.sun_angle, settings.sun_elevation),
+            f32x3(1.0, 0.96, 0.9),
+            settings.sun_intensity,
+        );
+        var view = view_at(&s, fly_t, r.width, r.height);
+        view.frame = trunc(u32, frames);
+
+        ui.begin(&gui, render.canvas(&r), ui.input_of(&w, t));
+        if (ui.begin_window(&gui, "Lighting", 16.0, 16.0, 330.0, 640.0))
+        {
+            ui.slider(&gui, "lights", &settings.lights, 0.0, f32(data.MAX_LIGHT_UPDATES));
+            ui.checkbox(&gui, "shadows", &settings.shadows);
+            ui.same_line(&gui);
+            ui.checkbox(&gui, "fly", &settings.fly);
+            ui.checkbox(&gui, "cascade view", &settings.cascades);
+            ui.same_line(&gui);
+            ui.checkbox(&gui, "cluster view", &settings.clusters);
+            ui.separator(&gui);
+            ui.checkbox(&gui, "turn the sun", &settings.rotate);
+            ui.slider(&gui, "sun angle", &settings.sun_angle, 0.0, 6.2832);
+            ui.slider(&gui, "sun elevation", &settings.sun_elevation, 0.05, 1.5);
+            ui.slider(&gui, "sun intensity", &settings.sun_intensity, 0.0, 6.0);
+            ui.separator(&gui);
+            str.clear(&words);
+            str.append_uint(&words, u64(r.light_stats.visible));
+            str.append(&words, " of ");
+            str.append_uint(&words, u64(count));
+            str.append(&words, " lights in view");
+            ui.label(&gui, str.text(&words));
+            str.clear(&words);
+            str.append_uint(&words, u64(r.stats.draws));
+            str.append(&words, " draws; cascades ");
+            for (k in 0..data.CASCADES)
+            {
+                str.append_uint(&words, u64(r.shadow_stats[k].draws));
+                str.append(&words, select(k + 1 < data.CASCADES, " / ", ""));
+            }
+            ui.label(&gui, str.text(&words));
+            ui.separator(&gui);
+            ms_line(&gui, &words, "GPU frame", r.gpu_ns);
+            ms_line(
+                &gui,
+                &words,
+                "updates",
+                render.pass_ns(&r, .apply_updates) + render.pass_ns(&r, .apply_lights),
+            );
+            ms_line(
+                &gui,
+                &words,
+                "view cull",
+                render.pass_ns(&r, .cull)
+                    + render.pass_ns(&r, .scan)
+                    + render.pass_ns(&r, .build_draws),
+            );
+            ms_line(
+                &gui,
+                &words,
+                "shadow cull",
+                render.pass_ns(&r, .shadow_cull)
+                    + render.pass_ns(&r, .shadow_scan)
+                    + render.pass_ns(&r, .shadow_build),
+            );
+            ms_line(&gui, &words, "light cull", render.pass_ns(&r, .light_cull));
+            ms_line(&gui, &words, "clusters", render.pass_ns(&r, .clusters));
+            ms_line(&gui, &words, "g-buffer", render.pass_ns(&r, .gbuffer));
+            for (k in 0..shadow_n)
+            {
+                str.clear(&words);
+                str.append(&words, "shadow cascade ");
+                str.append_uint(&words, u64(k));
+                str.append(&words, ": ");
+                str.append_fixed(&words, render.pass_ns_at(&r, shadow_at[k]) / 1.0e6, 3);
+                str.append(&words, " ms");
+                ui.label(&gui, str.text(&words));
+            }
+            ms_line(&gui, &words, "lighting", render.pass_ns(&r, .compose));
+        }
+        ui.end_window(&gui);
+        ui.end(&gui);
+
+        if (!render.end_frame(&r, view)) { return 1; }
+        frames += 1;
+    }
+    render.wait_idle(&r);
+    io.print("frames: ");
+    io.print_uint(frames);
+    io.print(", last frame: ");
+    io.print_uint(u64(r.light_stats.visible));
+    io.print(" lights in view, ");
+    io.print_uint(u64(r.stats.draws));
+    io.print(" draws\n");
+    return 0;
+}
