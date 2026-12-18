@@ -9,3 +9,6 @@ tools/      asset baker and other offline tools
 ```
 
 Build with `..\Lane\bin\lane.exe build <project dir>`.
+
+The pre-commit hook in `.githooks` runs `lane fmt` on the staged `.lane` files (Lane's canonical
+layout) and stages the result. Turn it on in a clone with `git config core.hooksPath .githooks`.
