@@ -610,6 +610,11 @@ spmd fn face_normals(
     }
 }
 
+spmd fn copy_u32(dst: uniform []u32, src: uniform []const u32)
+{
+    foreach (i in 0..trunc(u32, len(dst))) { dst[i] = src[i]; }
+}
+
 // 0, 1, 2, ...: a non-indexed primitive's corners.
 spmd fn sequence(dst: uniform []u32)
 {
@@ -618,33 +623,25 @@ spmd fn sequence(dst: uniform []u32)
 
 // Smooth normals for a primitive without them: every triangle adds its
 // area-weighted normal to its corners. (The encoder folds them, so they need
-// no normalizing.) A non-indexed primitive gets its faces' normals. The faces
-// come from a gang (face_normals); adding them to the corners is scalar,
-// since corners collide.
-fn compute_normals(arena: *mem.Arena, bin: []const u8, p: *const Prim, out: []f32)
+// no normalizing.) A non-indexed primitive gets its faces' normals. `pv` is
+// the positions when tightly packed (one fused pass, as C would), else
+// empty, and the faces come from a gang (face_normals) into fx, fy, fz;
+// adding them to the corners is scalar, since corners collide.
+fn compute_normals(
+    corners: []const u32x3,
+    pv: []const f32x3,
+    pw: []const f32,
+    ps: u32,
+    vcount: u32,
+    fx: []f32,
+    fy: []f32,
+    fz: []f32,
+    acc: []f32x3,
+)
 {
-    let vcount = p.pos.count;
-    let tris = select(p.has_idx, p.idx.count, vcount) / 3;
-    var ids = slice(ptr_cast(u32, bin.ptr), 0);
-    if (p.has_idx)
+    let tris = trunc(u32, len(corners));
+    if (len(pv) > 0)
     {
-        ids = indices_u32(arena, bin, p.idx);
-    }
-    else
-    {
-        let seq = mem.alloc(arena, u32, u64(tris) * 3);
-        sequence(seq);
-        ids = seq;
-    }
-    let corners = slice(ptr_cast(u32x3, ids.ptr), u64(tris));
-    let acc = slice(ptr_cast(f32x3, out.ptr), u64(vcount));
-    if (p.pos.stride == 12)
-    {
-        // Tightly packed positions: one fused pass, as C would.
-        let pv = slice(
-            ptr_cast(f32x3, bin[p.pos.offset..p.pos.offset + vcount * 12].ptr),
-            u64(vcount),
-        );
         for (t in 0..tris)
         {
             let tri = corners[t];
@@ -657,18 +654,7 @@ fn compute_normals(arena: *mem.Arena, bin: []const u8, p: *const Prim, out: []f3
         }
         return;
     }
-    let fx = mem.alloc(arena, f32, u64(tris));
-    let fy = mem.alloc(arena, f32, u64(tris));
-    let fz = mem.alloc(arena, f32, u64(tris));
-    face_normals(
-        ids[0..u64(tris) * 3],
-        position_words(bin, p.pos),
-        p.pos.stride / 4,
-        vcount,
-        fx,
-        fy,
-        fz,
-    );
+    face_normals(slice(ptr_cast(u32, corners.ptr), u64(tris) * 3), pw, ps, vcount, fx, fy, fz);
     for (t in 0..tris)
     {
         let tri = corners[t];
@@ -682,26 +668,30 @@ fn compute_normals(arena: *mem.Arena, bin: []const u8, p: *const Prim, out: []f3
 
 // Splits an indexed primitive with too many vertices: triangles in order,
 // each piece taking new vertices until the next triangle would not fit.
-// Writes each piece's vertex list (remap) and its u16 indices (split).
-// tag[v] is (piece << 16) | v's index in it, for the last piece that took v
-// (pieces count from 1).
-fn split_primitive(arena: *mem.Arena, bin: []const u8, plan: *Plan, prim_index: u32, material: u32)
+// Writes each piece's vertex list (remap, from remap_base in the plan's
+// array) and its u16 indices (split, from split_base), and the pieces.
+// Returns how many pieces. tag[v] is (piece << 16) | v's index in it, for
+// the last piece that took v (pieces count from 1); it starts zeroed.
+fn split_primitive(
+    corners: []const u32x3,
+    vcount: u32,
+    tag: []u32,
+    remap: []u32,
+    remap_base: u32,
+    split: []u16,
+    split_base: u32,
+    pieces: []Piece,
+    prim_index: u32,
+    material: u32,
+    bounds: f32x4,
+) -> u32
 {
-    let p = &plan.prims[prim_index];
-    let vcount = p.pos.count;
-    let tag = mem.alloc(arena, u32, u64(vcount));
-    zero_words(tag);
-    let ids = indices_u32(arena, bin, p.idx);
-    let remap = plan.remap;
-    let split = plan.split;
-    var remap_used = plan.remap_used;
-    var split_used = plan.split_used;
-    let tris = p.idx.count / 3;
+    let tris = trunc(u32, len(corners));
+    var remap_used: u32 = 0;
+    var split_used: u32 = 0;
     var piece: u32 = 0;
     var used: u32 = data.MAX_MESH_VERTICES + 1;   // forces a first piece
     var piece_tris: u32 = 0;
-    p.first_piece = plan.piece_count;
-    let corners = slice(ptr_cast(u32x3, ids.ptr), u64(tris));
     for (t in 0..tris)
     {
         let tri = corners[t];
@@ -723,27 +713,26 @@ fn split_primitive(arena: *mem.Arena, bin: []const u8, plan: *Plan, prim_index: 
         {
             if (piece > 0)
             {
-                let done = &plan.pieces[plan.piece_count - 1];
-                done.vertex_count = used;
-                done.index_count = piece_tris * 3;
+                pieces[piece - 1].vertex_count = used;
+                pieces[piece - 1].index_count = piece_tris * 3;
             }
             piece += 1;
             used = 0;
             piece_tris = 0;
-            split_used += split_used & 1;         // each piece's indices start word-aligned
-            plan.pieces[plan.piece_count] = Piece{
+            // each piece's indices start word-aligned
+            split_used += (split_base + split_used) & 1;
+            pieces[piece - 1] = Piece{
                 prim = prim_index,
-                first = remap_used,
+                first = remap_base + remap_used,
                 vertex_count = 0,
                 remapped = 1,
                 index_kind = IDX_SPLIT,
-                index_src = split_used,
+                index_src = split_base + split_used,
                 index_count = 0,
                 material = material,
-                bounds = p.bounds,
+                bounds = bounds,
                 ..
             };
-            plan.piece_count += 1;
         }
         let mark = piece << 16;
         if (ta >> 16 != piece)
@@ -781,14 +770,97 @@ fn split_primitive(arena: *mem.Arena, bin: []const u8, plan: *Plan, prim_index: 
     }
     if (piece > 0)
     {
-        let done = &plan.pieces[plan.piece_count - 1];
-        done.vertex_count = used;
-        done.index_count = piece_tris * 3;
+        pieces[piece - 1].vertex_count = used;
+        pieces[piece - 1].index_count = piece_tris * 3;
     }
-    plan.remap_used = remap_used;
-    plan.split_used = split_used;
-    p.piece_count = plan.piece_count - p.first_piece;
+    return piece;
 }
+
+// The scalar parts of planning as tasks: each primitive's computed normals,
+// and each split. They write disjoint memory, so a kernel runs them on the
+// pool's threads at once (a workgroup each; its first gang does the work, and
+// the large group makes the pool give every task a thread).
+const TASK_NORMALS: u32 = 0;
+const TASK_SPLIT: u32 = 1;
+
+struct Task
+{
+    bounds: f32x4,
+    kind: u32,
+    prim: u32,
+    ids: u32,          // the corners, in `ids`
+    tris: u32,
+    vcount: u32,
+    pos: u32,          // the positions, a byte offset in the BIN chunk
+    pos_stride: u32,   // bytes
+    out: u32,          // normals: in `computed` (floats); split: the remap and split regions' start
+    tag: u32,   // split: in `tags`; normals: the faces' start in fx, fy, fz (NONE when tight)
+    pieces: u32,       // split: in `pieces`
+    material: u32,
+    _pad: u32,
+}
+
+kernel run_tasks(
+    tasks: []const Task,
+    bin: []const u8,
+    ids: []const u32,
+    computed: []f32,
+    fx: []f32,
+    fy: []f32,
+    fz: []f32,
+    tags: []u32,
+    remap: []u32,
+    split: []u16,
+    pieces: []Piece,
+    piece_counts: []u32,
+) grid(1) group(1024)
+{
+    if (subgroup_id != 0) { return; }
+    let t = tasks[group_id.x];
+    let corners = slice(ptr_cast(u32x3, ids[t.ids..t.ids + t.tris * 3].ptr), u64(t.tris));
+    if (t.kind == TASK_NORMALS)
+    {
+        let acc = slice(ptr_cast(f32x3, computed[t.out..t.out + t.vcount * 3].ptr), u64(t.vcount));
+        let words = u64(t.vcount) * u64(t.pos_stride / 4);
+        let pw = slice(
+            ptr_cast(f32, bin[t.pos..].ptr),
+            select(t.vcount > 0, words - u64(t.pos_stride / 4) + 3, u64(0)),
+        );
+        var pv = slice(ptr_cast(f32x3, bin.ptr), 0);
+        var f0 = fx[0..0];
+        var f1 = fy[0..0];
+        var f2 = fz[0..0];
+        if (t.tag == NO_FACES)
+        {
+            pv = slice(ptr_cast(f32x3, bin[t.pos..t.pos + t.vcount * 12].ptr), u64(t.vcount));
+        }
+        else
+        {
+            f0 = fx[t.tag..t.tag + t.tris];
+            f1 = fy[t.tag..t.tag + t.tris];
+            f2 = fz[t.tag..t.tag + t.tris];
+        }
+        compute_normals(corners, pv, pw, t.pos_stride / 4, t.vcount, f0, f1, f2, acc);
+    }
+    else
+    {
+        piece_counts[group_id.x] = split_primitive(
+            corners,
+            t.vcount,
+            tags[t.tag..t.tag + t.vcount],
+            remap[t.out..t.out + t.tris * 3],
+            t.out,
+            split[t.out..t.out + t.tris * 4 + 2],
+            t.out,
+            pieces[t.pieces..t.pieces + t.tris + 1],
+            t.prim,
+            t.material,
+            t.bounds,
+        );
+    }
+}
+
+const NO_FACES: u32 = 0xFFFFFFFF;
 
 // mem.alloc's memory is zero only the first time: arenas are rewound and reused.
 spmd fn zero_words(dst: uniform []u32)
@@ -1028,31 +1100,148 @@ pub fn convert(arena: *mem.Arena, pool: *cpu.Pool, glb: []const u8) -> Result
     plan.pieces = mem.alloc(arena, Piece, u64(max_pieces));
     plan.computed = mem.alloc(arena, f32, u64(computed_words));
     zero_words(slice(ptr_cast(u32, plan.computed.ptr), u64(computed_words)));
-    plan.remap = mem.alloc(arena, u32, u64(split_indices));
-    // and a pad per piece
-    plan.split = mem.alloc(arena, u16, u64(split_indices) + u64(max_pieces));
+
+    // The tasks (computed normals, splits) and their memory, laid out first.
+    var ntasks: u32 = 0;
+    var id_words: u32 = 0;
+    var tag_words: u32 = 0;
+    var face_count: u32 = 0;
+    var region: u32 = 0;                                   // remap and split
+    var piece_room: u32 = 0;
+    for (i in 0..nprims)
+    {
+        let p = &plan.prims[i];
+        let split = p.has_idx && p.pos.count > data.MAX_MESH_VERTICES;
+        let normals = p.nrm_computed != gltf.NONE;
+        if (!split && !normals) { continue; }
+        let tris = select(p.has_idx, p.idx.count, p.pos.count) / 3;
+        id_words += tris * 3;
+        ntasks += u32(u1(split)) + u32(u1(normals));
+        if (normals && p.pos.stride != 12) { face_count += tris; }
+        if (split)
+        {
+            tag_words += p.pos.count;
+            region += tris * 4 + 2;
+            piece_room += tris + 1;
+        }
+    }
+    let tasks = mem.alloc(arena, Task, u64(ntasks));
+    let ids = mem.alloc(arena, u32, u64(id_words));
+    let tags = mem.alloc(arena, u32, u64(tag_words));
+    zero_words(tags);
+    let fx = mem.alloc(arena, f32, u64(face_count));
+    let fy = mem.alloc(arena, f32, u64(face_count));
+    let fz = mem.alloc(arena, f32, u64(face_count));
+    plan.remap = mem.alloc(arena, u32, u64(region));
+    plan.split = mem.alloc(arena, u16, u64(region));
+    let task_pieces = mem.alloc(arena, Piece, u64(piece_room));
+    let piece_counts = mem.alloc(arena, u32, u64(ntasks));
+    let split_task = mem.alloc(arena, u32, u64(nprims));   // a split primitive's task
+    var k_task: u32 = 0;
+    var at_ids: u32 = 0;
+    var at_tag: u32 = 0;
+    var at_face: u32 = 0;
+    var at_region: u32 = 0;
+    var at_piece: u32 = 0;
+    for (i in 0..nprims)
+    {
+        let gp = &g.primitives[i];
+        let p = &plan.prims[i];
+        split_task[i] = gltf.NONE;
+        let split = p.has_idx && p.pos.count > data.MAX_MESH_VERTICES;
+        let normals = p.nrm_computed != gltf.NONE;
+        if (!split && !normals) { continue; }
+        let tris = select(p.has_idx, p.idx.count, p.pos.count) / 3;
+        let mine = ids[at_ids..at_ids + tris * 3];
+        if (p.has_idx)
+        {
+            let src = indices_u32(arena, bin, p.idx);
+            copy_u32(mine, src[0..u64(tris) * 3]);
+        }
+        else
+        {
+            sequence(mine);
+        }
+        let material = select(gp.material < nmat, gp.material, nmat);
+        let base = Task{
+            bounds = p.bounds,
+            prim = i,
+            ids = at_ids,
+            tris = tris,
+            vcount = p.pos.count,
+            pos = p.pos.offset,
+            pos_stride = p.pos.stride,
+            material = material,
+            ..
+        };
+        if (normals)
+        {
+            var t = base;
+            t.kind = TASK_NORMALS;
+            t.out = p.nrm_computed;
+            t.tag = NO_FACES;
+            if (p.pos.stride != 12)
+            {
+                t.tag = at_face;
+                at_face += tris;
+            }
+            tasks[k_task] = t;
+            k_task += 1;
+        }
+        if (split)
+        {
+            var t = base;
+            t.kind = TASK_SPLIT;
+            t.out = at_region;
+            t.tag = at_tag;
+            t.pieces = at_piece;
+            split_task[i] = k_task;
+            tasks[k_task] = t;
+            k_task += 1;
+            at_tag += p.pos.count;
+            at_region += tris * 4 + 2;
+            at_piece += tris + 1;
+        }
+        at_ids += tris * 3;
+    }
+    if (ntasks > 0)
+    {
+        cpu.dispatch(
+            pool,
+            run_tasks,
+            ntasks * 1024,
+            tasks,
+            bin,
+            ids,
+            plan.computed,
+            fx,
+            fy,
+            fz,
+            tags,
+            plan.remap,
+            plan.split,
+            task_pieces,
+            piece_counts,
+        );
+    }
+
+    // The pieces, in primitive order.
     for (i in 0..nprims)
     {
         let gp = &g.primitives[i];
         let p = &plan.prims[i];
         if (gp.mode != 4 || gp.position == gltf.NONE) { continue; }
         let material = select(gp.material < nmat, gp.material, nmat);
-        if (p.nrm_computed != gltf.NONE)
-        {
-            compute_normals(
-                arena,
-                bin,
-                p,
-                plan.computed[p.nrm_computed..p.nrm_computed + p.pos.count * 3],
-            );
-        }
         p.first_piece = plan.piece_count;
-        if (p.has_idx && p.pos.count > data.MAX_MESH_VERTICES)
+        if (split_task[i] != gltf.NONE)
         {
-            split_primitive(arena, bin, &plan, i, material);
-            continue;
+            let t = &tasks[split_task[i]];
+            for (k in 0..piece_counts[split_task[i]])
+            {
+                add_piece(&plan, task_pieces[t.pieces + k]);
+            }
         }
-        if (p.has_idx)
+        else if (p.has_idx)
         {
             if (p.pos.count > 0 && p.idx.count >= 3)
             {

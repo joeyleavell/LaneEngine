@@ -29,10 +29,10 @@ All scene data lives in GPU tables in one device-local buffer; each table is a `
 
 | Table | Row | Notes |
 |---|---|---|
-| positions | `f32x3`, 12 B | its own stream, so depth-only passes read only this |
-| attrs | `VertexAttr`, 8 B | octahedral normal (snorm16×2), uv (unorm16×2) |
-| indices | `u32` | one shared index buffer |
-| meshes | `Mesh`, 68 B | bounding sphere; vertex offset and LOD count (packed); 4 × `Lod` (first index, index count, error) |
+| positions | `u32x2`, 8 B | x, y, z quantized to 21 bits each in the mesh's bounds cube (`bounds.xyz ± bounds.w`); its own stream, so depth-only passes read only this |
+| attrs | `VertexAttr`, 8 B | octahedral normal (snorm16×2), uv (half float ×2: tiling UVs work) |
+| indices | `u16` | one shared index buffer, relative to the mesh's first vertex: a mesh has at most 65536 vertices |
+| meshes | `Mesh`, 68 B | bounding sphere (also the positions' quantization cube); vertex offset and LOD count (packed); 4 × `Lod` (first index, index count, error) |
 | objects | `Object`, 32 B | position + uniform scale, snorm16 quaternion, packed mesh/material/visible; up to 2^20 rows |
 | materials | `Material`, 8 B | RGBA8 base color, roughness/metalness |
 | drawn | `Drawn`, 4 B | per object, written by `cull`: visible, LOD, mesh (packed) |
@@ -42,6 +42,8 @@ All scene data lives in GPU tables in one device-local buffer; each table is a `
 | stats | `DrawStats`, 32 B | per frame slot, in host-visible memory: draws, draws per LOD, objects tested |
 
 Host code, kernels and stages all import `eng.render.data`, so there is one definition of each layout. Lane lays structs out the same on the CPU and the GPU, and tests pin the sizes.
+
+**Vertex streams.** A vertex is 16 bytes (8 position, 8 attributes) and an index 2: they were 20 and 4 (`f32x3` positions, unorm16 UVs, `u32` indices). The G-buffer vertex stage decodes a position with its mesh's bounds (`gather(meshes, o.refs.mesh)`, then `data.decode_position`): 21 bits per axis is a step of 2r / (2^21 − 1), a millionth of the mesh's size. These are the formats `eng.asset`'s `.lasset` files hold, so loading an asset is one copy per section (`render.add_asset`, `render.add_instances`); `render.add_mesh` / `add_mesh_lods` take plain `f32x3` positions and `u32` indices and encode them on the CPU (at most 65536 vertices). See `eng/asset/README.md`.
 
 Changes reach the GPU as **row updates**. Each frame slot has an upload area (`FrameUpload`: a header plus up to 4096 `ObjectUpdate`s). The CPU appends to it, and the `apply_updates` kernel scatters the updates into the object table. The header also carries the view, the live object count and the culling settings; the draw count is the GPU's own (see Culling and LOD).
 

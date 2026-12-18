@@ -1,0 +1,242 @@
+# eng.asset: `.lasset`, a file that is the GPU's data
+
+A `.lasset` file holds meshes, materials and instances in exactly the formats the renderer's GPU streams use (`eng.render.data`). Loading one is: read the file, check every offset in it, and copy each section into the renderer's tables: one copy per section, no decoding. `.glb` files are converted to it by a converter written in Lane, fast enough to run when a game loads (`asset.load_or_convert`) as well as offline (`tools/assetc`).
+
+```lane
+var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+let loaded = asset.load_or_convert(&arena, &pool, "level.glb");   // level.lasset when current, else converted (and cached)
+if (!loaded.ok) { io.print(loaded.message); return 1; }
+let (first_mesh, first_material, ok) = render.add_asset(&r, &loaded.asset);   // one copy per section
+let (first_row, placed) = render.add_instances(&r, &arena, &loaded.asset, first_mesh, first_material, f32x4(0.0, 0.0, 0.0, 1.0));
+```
+
+| File | What |
+|---|---|
+| `format.lane` | The header, section table and records; `layout`; `open`, which validates a file's bytes and returns views into them (`Asset`) |
+| `convert.lane` | `.glb` → `.lasset` in memory: `convert(arena, pool, glb_bytes) -> Result` (bytes, stats) |
+| `cache.lane` | `load(arena, path)` for a `.lasset`; `load_or_convert(arena, pool, glb_path)` / `load_or_convert_to(..., cache_path)` |
+| `hash.lane` | The source hash a cache is checked with |
+| `verify.lane` | `verify(arena, pool, glb, asset)`: every triangle decoded (with the vertex stage's functions) against the source |
+| `json/` | A minimal JSON tokenizer (`eng.asset.json`) |
+| `gltf/` | The `.glb` container and the glTF tables the converter needs (`eng.asset.gltf`) |
+| `tests.lane` | `lane test eng/asset` from the repository's root |
+
+`tools/assetc` is the command-line converter, `tools/assetc/make_test_glbs.py` makes synthetic test files, and `samples/model` is a viewer.
+
+## The format
+
+Little-endian. A header, a section table right after it, then sections, each at an offset that is a multiple of 16 and padded with zeros to a multiple of 16. Offsets and sizes are `u32`: a file is under 4 GiB.
+
+### Header (80 bytes, at 0)
+
+| Offset | Type | Field | |
+|---|---|---|---|
+| 0 | u32 | magic | `0x5453414C`, the bytes `LAST` |
+| 4 | u32 | version | 1: this layout |
+| 8 | u32 | converter | 1: the converter's output version. A cache from another converter is converted again |
+| 12 | u32 | section_count | entries in the section table |
+| 16 | u32 × 2 | source_hash | the source `.glb`'s hash (`hash.lane`), low word first |
+| 24 | u32 × 2 | source_size | the source's size in bytes, low word first |
+| 32 | u32 | file_size | this file's size: a shorter or longer file is refused |
+| 36 | u32 | vertex_count | vertices in the positions and attrs sections |
+| 40 | u32 | index_count | indices in the index section (with the pads, below) |
+| 44 | u32 | mesh_count | |
+| 48 | u32 | material_count | |
+| 52 | u32 | instance_count | |
+| 56 | u32 | flags | 0 |
+| 60 | u32 | _pad | 0 |
+| 64 | f32 × 4 | bounds | every instance's bounds in the asset's space: center xyz, half-diagonal (a viewer frames the camera with it) |
+
+### Section table (16 bytes per entry, at 80)
+
+| Offset | Type | Field | |
+|---|---|---|---|
+| 0 | u32 | kind | 1 positions, 2 attrs, 3 indices, 4 meshes, 5 materials, 6 instances, 7 textures (reserved) |
+| 4 | u32 | count | elements |
+| 8 | u32 | offset | from the start of the file; a multiple of 16, past the table |
+| 12 | u32 | size | bytes, ≥ count × the element's size (rounded up to 16) |
+
+Kinds 1–6 must each appear exactly once; their counts must equal the header's. The converter writes them in this order, but any order that validates loads.
+
+### Sections
+
+The first three are the renderer's vertex and index streams byte for byte (`eng.render.data`), so they are copied to the GPU as they are.
+
+**1. positions**: `u32x2` (8 bytes) per vertex. x, y and z quantized to 21 bits each within the vertex's mesh's bounds cube, `bounds.xyz ± bounds.w`:
+
+| Word | Bits | |
+|---|---|---|
+| 0 | 0–20 | x |
+| 0 | 21–31 | y, its low 11 bits |
+| 1 | 0–9 | y, its high 10 bits |
+| 1 | 10–30 | z |
+| 1 | 31 | 0 |
+
+`q = round(clamp((p − c) · 0.5 / r + 0.5, 0, 1) · (2²¹ − 1))` per axis; decoding is `p = c + (q · 2 / (2²¹ − 1) − 1) · r` (`data.pack_position`, `data.decode_position`). A step is 2r / (2²¹ − 1), about a millionth of the mesh's size; decoding is within half a step of the source (and f32 rounding: the tests allow 0.6 steps).
+
+**2. attrs**: `data.VertexAttr` (8 bytes) per vertex.
+
+| Offset | Bits | |
+|---|---|---|
+| 0 | 0–15, 16–31 | normal: octahedral x, y as snorm16 (`round(v · 32767)`) |
+| 4 | 0–15, 16–31 | uv: u, v as IEEE half floats (round to nearest even; below 2⁻¹⁴ is zero, as Lane flushes f16 denormals). Tiling UVs outside [0, 1] keep 11 significant bits |
+
+**3. indices**: `u16` per index, relative to the mesh's first vertex (the draw's `vertex_offset` adds it), so a mesh has at most 65536 vertices. Every mesh's index range starts at an even index: after a mesh with an odd count comes one pad index (0), not part of any mesh.
+
+**4. meshes**: 96 bytes per mesh: one glTF primitive, or one piece of a primitive with more than 65536 vertices.
+
+| Offset | Type | Field | |
+|---|---|---|---|
+| 0 | u32 | first_index | in the index section: every LOD's indices lie in [first_index, first_index + index_count) |
+| 4 | u32 | index_count | a multiple of 3 |
+| 8 | u32 | vertex_offset | the mesh's first vertex in the positions and attrs sections |
+| 12 | u32 | vertex_count | 1..65536 |
+| 16 | f32 × 4 | bounds | object space: the AABB's center and half-diagonal. The renderer's culling sphere, and the cube positions are quantized in |
+| 32 | u32 | material | the primitive's material, in the materials section |
+| 36 | u32 | lod_count | 1..4 (the converter writes 1) |
+| 40 | u32 × 2 | _pad | 0 |
+| 48 | `data.Lod` × 4 | lods | each 12 bytes: first_index (u32, in the index section), index_count (u32), error (f32: object-space geometric error; 0 for LOD 0). Entries past lod_count are zero |
+
+**5. materials**: `data.Material` (8 bytes) per material: `base_color` RGBA8 (linear; R in bits 0–7, A in 24–31) from `baseColorFactor`; `params`: roughness in bits 0–7, metallic in 8–15 (`roughnessFactor`, `metallicFactor`), 16–31 zero. A primitive without a material gets glTF's default (white, roughness 1, metallic 1), added as the last material.
+
+**6. instances**: 32 bytes per instance: an object to place.
+
+| Offset | Type | Field | |
+|---|---|---|---|
+| 0 | f32 × 4 | pos_scale | world position, uniform scale |
+| 16 | u32 × 2 | rotation | unit quaternion, snorm16 × 4 (`data.pack_quat`) |
+| 24 | u32 | mesh | in the meshes section |
+| 28 | u32 | material | in the materials section |
+
+**7. textures** (reserved, not written yet): material textures, planned as BC7 (color) and BC5 (normals) blocks with their mip chains, to be copied into images as they are, the same way the streams are.
+
+### Loading and validation
+
+`asset.open(bytes)` checks, before anything is used: the header's size, magic, version and converter; the file size; the section table's bounds; every section's kind (known, not repeated), alignment, range inside the file, and size against its count; the required sections' counts against the header; every mesh's vertex range, index range, LOD ranges (inside the mesh's), index counts (multiples of 3), material, LOD count and bounds (finite, positive radius); **every index against its mesh's vertex count** (an SPMD pass, so a corrupt file can never make the GPU read outside a mesh); every instance's mesh and material. A failure is an `asset.Error`, never a crash: the tests cut a converted file at every length and flip bytes all over its header, table and records.
+
+`render.add_asset` copies the positions, attrs, indices and materials sections through staging (in pieces when larger than the staging buffer) and writes the mesh rows rebased: `vertex_offset` and every LOD's `first_index` move by where the asset's vertices and indices landed. `render.add_instances` turns instances into object rows, with mesh and material rebased.
+
+## The converter
+
+`.glb` only (one JSON chunk, one BIN chunk; buffers with a `uri` are refused). It reads triangle lists (other modes are skipped and counted); `POSITION` (float VEC3), `NORMAL` (float VEC3), `TEXCOORD_0` (float, or normalized unsigned byte or short, VEC2); indices as unsigned byte, short or int; `byteStride` and `byteOffset`. Sparse accessors are refused with a message saying so.
+
+- **Meshes.** Each glTF mesh is converted once, however many nodes use it. A primitive with at most 65536 vertices is one mesh (its indices narrowed to u16). An indexed primitive with more is split greedily: triangles in order, each piece taking vertices until the next triangle would not fit; the pieces' vertices are gathered through a remap list. A non-indexed primitive becomes pieces of 65535 vertices with indices 0, 1, 2, ...
+- **Bounds** come from `POSITION`'s `min`/`max` (which glTF requires), else from the positions; a piece of a split primitive keeps the primitive's.
+- **Normals.** Missing normals are computed: every triangle's area-weighted normal added to its corners (smooth across shared vertices; a non-indexed primitive gets flat faces). Missing UVs are 0.
+- **Instances.** One per mesh piece per node with a mesh, walking the default scene's hierarchy (else every root node) and multiplying world matrices (`matrix`, or translation · rotation · scale). A world matrix becomes position, rotation and a uniform scale: **the largest axis's scale, so non-uniform scale is approximated**, and a mirroring matrix loses its mirror. A file with no nodes gets one instance per mesh at the origin.
+- **LODs**: one per mesh (the full mesh, error 0). Simplification comes later; the table has room for four.
+
+### How it runs
+
+```
+parse    glb chunks; JSON tokens (SWAR scanning of strings and numbers); glTF tables.
+         Accessors are read only when a primitive needs them (animation data never is)
+plan     every primitive's pieces and the file's layout; the scalar jobs (computed normals,
+         splits) as tasks, run on the pool's threads at once
+encode   two kernels over every core write the vertex and index sections straight into the
+         file: one workgroup per 1024-vertex block of any mesh, so one dispatch covers the file
+finish   mesh records, materials, instances, header, section table
+```
+
+In the vertex kernel a gang's lanes are consecutive vertices. Their interleaved source floats (x, y, z, x, …) are read as whole contiguous vectors and dealt to the lanes with `shuffle`, and their two output words go out the same way; only strided or remapped sources use gathers. Indices go out as u32 pairs (made with shuffles), never as u16 stores. Rounding to integers is done by the float adder (adding 1.5 · 2²³). The reasons are in the codegen notes below.
+
+### The cache
+
+`load_or_convert_to(arena, pool, glb_path, cache_path)` reads the `.glb`, hashes it, and reads `cache_path`; the cache is used when it opens and its header has the `.glb`'s hash and size and this converter's version. Otherwise the `.glb` is converted in memory, opened (validated) and written to `cache_path`. `load_or_convert` puts the cache next to the `.glb` (`x.glb` → `x.lasset`).
+
+The hash sums murmur3's finalizer of every 32-bit word mixed with its position, twice with different keys (64 bits), plus the tail and the length. A sum does not depend on the order of its terms, so any split of the work over lanes and threads gives the same value, and it runs on every core at memory speed (≈30 GB/s here). It is a change detector, not a cryptographic hash.
+
+## Sizes
+
+| | Before | After |
+|---|---|---|
+| position | `f32x3`, 12 B | `u32x2`, 8 B |
+| attributes | 8 B (normal snorm16×2, uv unorm16×2) | 8 B (normal snorm16×2, uv half×2) |
+| per vertex | 20 B | **16 B** (−20%) |
+| per index | 4 B (`u32`) | **2 B** (`u16`, −50%) |
+
+| File | Vertices | Indices | `.glb` | `.lasset` | Geometry before → after |
+|---|---|---|---|---|---|
+| plaza.glb (real, non-indexed) | 641,052 | 641,060 | 30.8 MB | 11.5 MB | 15.4 → 11.5 MB |
+| ship.glb (real) | 404,685 | 404,692 | 19.4 MB | 7.3 MB | 9.7 → 7.3 MB |
+| Siamese Cat.glb (real; 3.6 MB JSON, textures) | 7,914 | 36,912 | 68.4 MB | 0.20 MB | 0.31 → 0.20 MB |
+| huge.glb (synthetic, 48 × 65536 vertices) | 3,145,728 | 18,727,200 | 175.6 MB | 87.8 MB | 137.8 → 87.8 MB |
+
+The `.glb`s are float positions, normals and UVs (and textures and animation the converter skips).
+
+## Speed
+
+Measured on a Ryzen 9 5900X (12 cores, 24 threads), the `.glb` in memory (disk excluded), best of 20 runs × 3 rounds, each process pinned (single thread: one core). The C baseline is cgltf 1.15 (`cgltf_parse` + `cgltf_load_buffers` from memory) followed by a straightforward, reasonably optimized single-threaded encoder writing the same format into a preallocated buffer (direct pointer reads of the accessors, F16C for halves, the same bounds, split and normals algorithms, instances from `cgltf_node_transform_world`), built with `clang-cl /O2 /arch:AVX2`. Times in ms; MB/s is the `.glb`'s size over the total.
+
+**Lane on every core (24 threads) vs C on one:**
+
+| File | MB | Lane parse | plan | encode | total | C parse | plan | encode | total | Lane ÷ C |
+|---|---|---|---|---|---|---|---|---|---|---|
+| plaza.glb | 30.8 | 0.036 | 0.019 | 0.462 | **0.536** (57 GB/s) | 0.064 | 0.000 | 6.716 | 6.784 | 12.7× faster |
+| ship.glb | 19.4 | 0.047 | 0.024 | 0.229 | **0.308** | 0.087 | 0.000 | 4.053 | 4.145 | 13.4× |
+| Siamese Cat.glb | 68.4 | 9.371 | 0.005 | 0.051 | **9.432** | 16.710 | 0.000 | 0.094 | 16.805 | 1.78× |
+| Cat_Simple_anim_RM.glb | 5.2 | 6.290 | 0.003 | 0.045 | **6.341** | 11.310 | 0.000 | 0.087 | 11.403 | 1.80× |
+| huge.glb | 175.6 | 0.106 | 0.139 | 13.417 | **13.674** (12.8 GB/s) | 0.221 | 0.000 | 38.535 | 38.778 | 2.84× |
+| split.glb (90,000 vertices, split, no normals) | 3.4 | 0.005 | 1.783 | 0.334 | **2.125** | 0.005 | 1.353 | 1.004 | 2.398 | 1.13× |
+| split_n.glb (the same with normals) | 4.5 | 0.004 | 1.745 | 0.293 | 2.099 | 0.005 | 0.609 | 0.885 | 1.501 | **0.71×** |
+
+**Single-threaded, Lane vs C:**
+
+| File | Lane parse | plan | encode | total | C parse | plan | encode | total | Lane ÷ C |
+|---|---|---|---|---|---|---|---|---|---|
+| plaza.glb | 0.032 | 0.018 | 3.366 | 3.419 | 0.072 | 0.000 | 6.974 | 7.061 | 2.07× faster |
+| ship.glb | 0.044 | 0.022 | 2.060 | 2.127 | 0.091 | 0.000 | 4.102 | 4.203 | 1.98× |
+| Siamese Cat.glb | 9.299 | 0.010 | 0.056 | 9.373 | 16.789 | 0.000 | 0.094 | 16.885 | 1.80× |
+| Cat_Simple_anim_RM.glb | 6.483 | 0.004 | 0.044 | 6.533 | 12.079 | 0.000 | 0.089 | 12.176 | 1.86× |
+| huge.glb | 0.107 | 0.112 | 23.913 | 24.142 | 0.229 | 0.001 | 39.669 | 39.931 | 1.65× |
+| split.glb | 0.004 | 2.050 | 0.967 | 3.021 | 0.005 | 1.386 | 1.020 | 2.420 | **0.80×** |
+| split_n.glb | 0.004 | 1.272 | 0.992 | 2.271 | 0.005 | 0.620 | 0.908 | 1.540 | **0.68×** |
+
+- **Parse** (glb, JSON, glTF tables) is 1.8–2.2× cgltf's on JSON-heavy files (Siamese Cat's 3.6 MB of JSON: 9.3 vs 16.8 ms, 390 MB/s of JSON): SWAR scanning, one pass over each object's members, accessors read only when used. Lane's plan includes reading the accessors it uses, which cgltf does in its parse; parse + plan is still below cgltf's parse on every file.
+- **Encode** is 1.7–2.1× C's on one core, and 3–15× on all of them (memory bound on huge.glb: 175 MB read and 88 MB written in 13.4 ms).
+- **Where Lane is slower: splitting a primitive over 65536 vertices.** The split is a sequential greedy loop in scalar code, and the native backend's scalar loops run at about half the speed of clang's (see below): 1.2 ms against C's 0.62 ms for split_n.glb. Computed normals (the corners' sums are scalar too) cost 0.85 against 0.74 ms. On all cores the two run at once as tasks, so split.glb (both) is faster than C end to end, but split_n.glb (a split alone) is not. Encoding the split pieces (gathers through the remap) is at parity with C on one core.
+- **The hash** (for the cache) is not in these numbers: 0.2–0.5 ms on all cores for these files, 4–6 ms on one core for huge.glb.
+
+**Loading** (`samples/model`, files in the OS's cache, 24 threads):
+
+| File | Converted (first time) | From the cache | `.lasset` alone | `add_asset` + `add_instances` (to the GPU) |
+|---|---|---|---|---|
+| plaza.glb | 17.7 ms (read 9.0, hash 1.2, convert 3.2) | ≈12–16 ms (read both files ≈11, hash 1.2) | 4.0 ms | 1.2–1.8 ms |
+| ship.glb | 12.9 ms | ≈9–10 ms | 2.4–3.9 ms | 1.3–2.0 ms |
+| Siamese Cat.glb | 35.8 ms | ≈24 ms (reading the 68 MB `.glb` to hash it) | 0.22 ms | 0.25 ms |
+| huge.glb | 143 ms | ≈80 ms | 43 ms | 12 ms |
+
+Reading dominates: `fs.read_file` into a fresh arena runs at 2–3 GB/s here (page faults as the arena commits). A cached load still reads the whole `.glb` to hash it; a game that ships `.lasset` files loads them directly (`asset.load`). Reading sections straight into the renderer's staging memory would skip the arena copy (std.fs has no partial reads yet).
+
+## Codegen notes (Lane's native backend)
+
+What the converter works around today, found by profiling (`bench/tools/sample.c` and llvm-symbolizer on the PDB). Each has a minimal snippet, what it lowers to, what it should lower to, and its measured cost here.
+
+1. **Masked contiguous `u16` stores are scalarized.** `foreach (k in 0..n) { o[k] = trunc(u16, src[k]); }` (o: `[]u16`) stores each lane separately, from the stack, even for full gangs:
+   ```
+   vmovdqu %ymm9, 0x100(%rsp)        ; the mask, spilled
+   cmpl $0x0, 0x100(%rsp) ; je  ...   ; per lane:
+   movl 0xc0(%rsp), %eax ; imulq $2 ; addq %r15, %rax ; movl 0x2c0(%rsp), %ecx ; movw %cx, (%rax)
+   ... × 8
+   ```
+   Should be, when every lane is on (the common case), `vpackusdw` + `vpermq` + one 16-byte `vmovdqu`; for a partial gang, a blend with the destination or the scalar path. Cost: the u32 → u16 index loop took 29% of the samples of huge.glb's single-threaded conversion (≈23 of its 62 ms). Worked around by writing index pairs as `u32`.
+2. **Varying struct loads and stores (`f32x2`, `f32x3`, `u32x2`) of contiguous elements** go through 128-bit halves and the stack: `uv = us[k]` (us: `[]const f32x2`) is eight `vmovsd`, four `vunpcklps/vunpckhps`, `vmovlhps/vmovhlps`, two 16-byte stores to the stack and a 32-byte reload (a store-forwarding stall). Should be two `vmovups`, `vshufps $0x88/$0xdd`, `vpermpd $0xd8` (f32x3: three loads and a fixed blend/permute sequence). Worked around with contiguous `f32`/`u32` vector loads and `shuffle`.
+3. **`lane_id` is rebuilt through memory at every use as a value**: `movabsq $0x100000000, %rax; movq %rax, 0xc0(%rsp)` × 4, then `vmovdqu 0xc0(%rsp), %ymm11` (four 8-byte stores read back as one 32-byte load: a store-forwarding stall), inside the loop. Should be one `vmovdqa` of a constant (or `vpmovzxbd` of a byte constant), hoisted. Worked around by `let lid: varying u32 = lane_id;` once per kernel, using `lane_id` only in indices (where lane 0's value is all a contiguous access needs).
+4. **Varying `u32` division by a power-of-two constant** (`i / lane_count`) is not a shift: that line alone was 12.8% of plaza.glb's samples. Worked around with compares.
+5. **`u32(f)` / `i32(f)` on varying f32 go through f64**: `vcvtps2pd`, `vroundpd`, `vmaxpd`/`vminpd` clamps, `vsubpd`, `vcvttpd2dq`, `vinserti128`, about 14 instructions per 8 lanes. Should be `vcvttps2dq` with a compare/blend for the saturating range and NaN (or nothing more when the value is known in range after a `clamp`). Worked around with `bitcast(u32, x + 1.5 · 2²³)`. Measured on plaza.glb's single-threaded encode: struct loads and stores (2) 6.6 ms; with word loads, shuffles, the hoisted `lane_id` and no division (2–4) 4.7 ms; with the rounding and item 9 3.4 ms.
+6. **Every `gather` re-derives its bounds check and index-width dispatch**: `len − 1` broadcast, sign-flip `vpxor`, `vpcmpgtd`, `vpand` with the mask, `vmovmskps`, branch; then a second `vmovmskps` of the indices' sign bits to choose `vpgatherdd` or two `vpgatherqd`; the mask reloaded from the stack. About 20 instructions per gather, none hoisted out of the loop though the slice is loop-invariant. Should be: the length broadcast hoisted, and the signed/unsigned split skipped when the slice is shorter than 2³¹ elements (known per slice, once). This is most of why the remapped (split) encode is only at parity with C.
+7. **Calls between modules are never inlined** (`native_inline.c` inlines within a unit): `data.encode_position`, `encode_normal` and `encode_half2`, called per vertex from `eng.asset`'s kernel, stayed calls (15% of samples were inside them, plus the calls' argument blocks). Worked around by local copies of the encoders, held to `eng.render.data`'s bit for bit by a test.
+8. **Scalar `fn` loops keep slices and locals in stack slots.** In the split loop every `tag[a]` reloads the slice's base and length from the stack (`movq 0x5b0(%rsp), %r10`), element addresses are computed and spilled for the later store (`movq %r10, 0x648(%rsp)`), and `u32(u1(a != b))` becomes `setne; movzbl; negq; mov 0; subq; movl`. The same loop in C (clang) runs in half the time: 1.2 vs 0.62 ms for split_n.glb. This is the one stage still slower than C.
+9. **`if (uniform && varying) { gather(...) }`** spent 7% of samples in the gather's check sequence with the uniform side false; nesting `if (uniform) { if (varying) { ... } }` removed it.
+10. Language/library: matrix column indexing `m[c]` (spec §3.2) is not implemented (L0200 "f32x4x4 cannot be indexed"; worked around with `m * f32x4(1, 0, 0, 0)`); `cpu.dispatch` gives a dispatch one helper thread per 1024 lanes, so a kernel whose items are big blocks gets too few threads (worked around with one workgroup per block, and `group(1024)` for the task kernel).
+
+## Tests and tools
+
+```
+lane test eng/asset                       # from the repository's root
+lane-out\assetc\assetc.exe in.glb [out.lasset] [--repeat N] [--threads N] [--verify]
+python tools/assetc/make_test_glbs.py <dir> [--huge N]
+lane-out\model\model.exe [file.glb | file.lasset] [--cache path] [--validation] [--frames N]
+```
+
+The tests cover JSON (escapes, skipping, malformed text, depth), fast float parsing against the general parser, the f16 and 21-bit position round trips with their error bounds (in `eng/render/data`), the converter's encoders against `eng.render.data`'s bit for bit, `cases.glb` decoded triangle by triangle (u8, u16 and u32 indices, an interleaved strided buffer, normalized u8 and u16 UVs, tiling UVs, missing normals, a non-indexed primitive, a hierarchy with rotation, non-uniform scale and a matrix, a node outside the scene, a primitive without a material), a primitive over 65536 vertices split and decoded, truncated and corrupted files, and the hash. `samples/model/data/cases.glb` comes from `make_test_glbs.py`; the larger synthetic files (`split.glb`, `huge.glb`) are made on demand and not kept in git. `assetc --verify` checks any `.glb` the same way.
