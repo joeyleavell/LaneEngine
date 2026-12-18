@@ -1,0 +1,142 @@
+// Pass cull: the first of the culling passes (common.lane describes all three).
+
+import eng.render.data;
+
+// The view frustum's six planes from view_proj (column-major), as
+// (normal, distance) with unit normals pointing in: a point p is inside a
+// plane when dot(p, n) + d >= 0. Clip space is Vulkan's, with reverse Z:
+// -w <= x, y <= w and 0 <= z <= w. With an infinite far plane (camera.lane's
+// perspective) the far plane has no normal; it gets a huge positive distance,
+// so it never culls anything.
+// (Separate fields, not an array: the SPIR-V backend cannot index an array
+// value at run time yet.)
+pub struct Frustum
+{
+    left: f32x4,
+    right: f32x4,
+    bottom: f32x4,
+    top: f32x4,
+    near: f32x4,
+    far: f32x4,
+    // dot(p, depth.xyz) + depth.w: a point's view depth (distance in front of the camera)
+    depth: f32x4,
+    px_per_unit: f32,   // pixels covered by one unit at view depth 1, vertically
+    _pad: f32x3,
+}
+
+fn plane(p: f32x4) -> f32x4 { return p / max(length(p.xyz), 1.0e-30); }
+
+// (The matrix and the height, not the View: the SPIR-V backend cannot load a
+// struct holding a matrix yet.)
+pub fn frustum_of(m: f32x4x4, height: u32) -> Frustum
+{
+    // The matrix's rows. (Lane cannot index a matrix's columns yet: m * e_c is column c.)
+    let c0 = m * f32x4(1.0, 0.0, 0.0, 0.0);
+    let c1 = m * f32x4(0.0, 1.0, 0.0, 0.0);
+    let c2 = m * f32x4(0.0, 0.0, 1.0, 0.0);
+    let c3 = m * f32x4(0.0, 0.0, 0.0, 1.0);
+    let r0 = f32x4(c0.x, c1.x, c2.x, c3.x);
+    let r1 = f32x4(c0.y, c1.y, c2.y, c3.y);
+    let r2 = f32x4(c0.z, c1.z, c2.z, c3.z);
+    let r3 = f32x4(c0.w, c1.w, c2.w, c3.w);
+    // For a perspective projection after a rigid view, row 1 is the vertical
+    // focal length times the view's up axis, and row 3 is the view's
+    // (negated) forward axis: their lengths' ratio is the focal length.
+    let w = max(length(r3.xyz), 1.0e-30);
+    return {
+        left = plane(r3 + r0),
+        right = plane(r3 - r0),
+        bottom = plane(r3 + r1),   // y >= -w
+        top = plane(r3 - r1),      // y <= w
+        near = plane(r3 - r2),     // z <= w: depth 1
+        far = plane(r2),           // z >= 0: depth 0
+        depth = r3 / w,
+        px_per_unit = length(r1.xyz) / w * f32(height) * 0.5,
+        _pad = f32x3(0.0),
+    };
+}
+
+spmd fn outside(p: uniform f32x4, center: varying f32x3, radius: varying f32) -> varying bool
+{
+    return dot(p.xyz, center) + p.w < -radius;
+}
+
+// What row `row` draws this frame: hidden, culled, or visible at some LOD.
+spmd fn decide(
+    header: uniform *const data.FrameHeader,
+    meshes: uniform []const data.Mesh,
+    o: varying data.Object,
+) -> varying data.Drawn
+{
+    let m = gather(meshes, u32(o.refs.mesh));
+    let scale = o.pos_scale.w;
+    let center = data.object_to_world(o, m.bounds.xyz);
+    let radius = m.bounds.w * scale;
+    let f = frustum_of(header.view.view_proj, header.view.size.y);
+    var visible = o.refs.visible == 1;
+    if (header.cull.frustum == 1)
+    {
+        let out = outside(f.left, center, radius)
+            || outside(f.right, center, radius)
+            || outside(f.bottom, center, radius)
+            || outside(f.top, center, radius)
+            || outside(f.near, center, radius)
+            || outside(f.far, center, radius);
+        if (out) { visible = false; }
+    }
+    var lod: u32 = 0;
+    if (header.cull.lod == 1)
+    {
+        // The view depth of the sphere's nearest point; inside the sphere, LOD 0.
+        let depth = dot(f.depth.xyz, center) + f.depth.w - radius;
+        // An error of e object units at this depth covers e * px_per_error pixels.
+        let px_per_error = scale * f.px_per_unit / max(depth, 1.0e-6);
+        let count = u32(m.info.lod_count);
+        // the largest error that will do
+        let limit = select(depth > 0.0, header.lod_error_px / px_per_error, -1.0);
+        if (count > 1 && m.lod1.error <= limit) { lod = 1; }
+        if (count > 2 && m.lod2.error <= limit) { lod = 2; }
+        if (count > 3 && m.lod3.error <= limit) { lod = 3; }
+    }
+    var d = data.Drawn{ .. };
+    d.visible = u1(visible);
+    d.lod = trunc(u2, lod);
+    d.mesh = o.refs.mesh;
+    return d;
+}
+
+pub kernel cull(
+    header: *const data.FrameHeader,
+    meshes: []const data.Mesh,
+    objects: []const data.Object,
+    drawn: []data.Drawn,
+    blocks: []u32x4,   // per workgroup: visible rows at each LOD
+) grid(1) group(256)
+{
+    // per gang (sized for the smallest lane_count), per LOD
+    group_shared var counts: [CULL_GROUP / 4 * 4]u32;
+    let i = global_id.x;
+    let live = i < header.object_count && u64(i) < len(objects);
+    var d = data.Drawn{ .. };
+    if (live)
+    {
+        d = decide(header, meshes, objects[i]);
+        drawn[i] = d;
+    }
+    let shown = live && d.visible == 1;
+    for (k in 0..data.MAX_LODS)
+    {
+        let n = reduce_add(u32(u1(shown && u32(d.lod) == k)));
+        if (lane_id == 0) { counts[subgroup_id * 4 + k] = n; }
+    }
+    group_barrier();
+    if (subgroup_id == 0 && u64(group_id.x) < len(blocks))
+    {
+        var total = u32x4(0);
+        for (g in 0..CULL_GROUP / lane_count)
+        {
+            total += u32x4(counts[g * 4], counts[g * 4 + 1], counts[g * 4 + 2], counts[g * 4 + 3]);
+        }
+        if (lane_id == 0) { blocks[group_id.x] = total; }
+    }
+}

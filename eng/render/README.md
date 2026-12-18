@@ -15,7 +15,7 @@ A GPU-driven renderer with a fixed frame, on Lane's GPU library (`std.gpu`, Lane
 | `data` | Every GPU table and per-frame struct, defined once; packing helpers (host encode, GPU decode) | yes, tested |
 | `graph` | Frame-graph description and `bake`, which computes every barrier and layout transition at compile time, as `gpu.Stages` / `gpu.Access` / `gpu.Layout` | yes, tested |
 | `frame` | This renderer's passes and resources, and its baked variants `GBUFFER`, `GBUFFER_READBACK`, `GBUFFER_PRESENT` and `PRESENT_2D` | yes, tested |
-| `kernels` | `apply_updates`; culling: `cull`, `scan_blocks`, `build_draws` | yes, tested on the interpreter, AVX2 and the GPU |
+| `kernels` | One file per compute pass of the frame graph: `apply_updates.lane`; culling: `cull.lane`, `scan.lane` (`scan_blocks`), `build_draws.lane`; shared constants and the culling overview in `common.lane` | yes, tested on the interpreter, AVX2 and the GPU |
 | `stages` | G-buffer `vertex` / `fragment` stages, and the compose pass's (the G-buffer, lit, into the swapchain image) | yes (Lane's spec §9.4) |
 | `shapes` | Procedural cube and sphere meshes, a sphere with LODs, hue colors | yes |
 | `camera` | `look_at`, reverse-Z infinite `perspective`, quaternions | yes, tested |
