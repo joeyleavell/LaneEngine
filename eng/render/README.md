@@ -1,23 +1,22 @@
 # eng.render
 
-A GPU-driven renderer with a fixed frame. This first version draws a G-buffer (albedo + roughness, octahedral normals, reverse-Z depth) with no culling, to settle the data model and the frame structure.
+A GPU-driven renderer with a fixed frame, on Lane's GPU library (`std.gpu`, Lane's spec §9.3): no Vulkan in the engine. This first version draws a G-buffer (albedo + roughness, octahedral normals, reverse-Z depth) with no culling, to settle the data model and the frame structure.
 
 ## Modules
 
 | Module | What | Compiles today |
 |---|---|---|
 | `data` | Every GPU table and per-frame struct, defined once; packing helpers (host encode, GPU decode) | yes, tested |
-| `graph` | Frame-graph description and `bake`, which computes every barrier and layout transition at compile time | yes, tested |
+| `graph` | Frame-graph description and `bake`, which computes every barrier and layout transition at compile time, as `gpu.Stages` / `gpu.Access` / `gpu.Layout` | yes, tested |
 | `frame` | This renderer's passes and resources, and its baked variants `GBUFFER` and `GBUFFER_READBACK` | yes, tested |
 | `kernels` | `apply_updates`, `build_draws` | yes, tested on the interpreter, AVX2 and the GPU |
 | `stages` | G-buffer `vertex` / `fragment` stages | **no**: needs graphics stages in the compiler |
-| `device` | Vulkan device, blocks (big buffers by address), images, graph barriers → `vkCmdPipelineBarrier2` | yes |
 | `camera` | `look_at`, reverse-Z infinite `perspective`, quaternions | yes, tested |
-| `render` (this directory) | The renderer: startup, loading, the frame | type-checks with the stages stubbed |
+| `render` (this directory) | The renderer on Lane's GPU library (`std.gpu`): startup, loading, the frame | type-checks with the stages stubbed |
 
 ## Data model
 
-All scene data lives in GPU tables in one device-local block. The CPU keeps counts, nothing else.
+All scene data lives in GPU tables in one device-local buffer; each table is a `gpu.range` of it. The CPU keeps counts, nothing else.
 
 | Table | Row | Notes |
 |---|---|---|
@@ -44,8 +43,8 @@ gbuffer         graphics   albedo, normal, depth ← one indirect multi-draw
 
 - **Baked at compile time.** `graph.bake` walks the passes twice: once to learn the state a frame leaves things in, once to produce the steady-state barriers. The result is a `const`; see `frame.lane`'s tests for what it produces. Variants are separate constants, and you pick one at startup.
 - **Recorded once.** Each frame slot's command buffer is recorded at startup and resubmitted every frame. Kernels dispatch over the tables' full capacity, and lanes past the live count turn off, so nothing in a command buffer depends on the scene.
-- **The CPU's frame:** wait for the slot, append updates, write the header (view and counts), `vkQueueSubmit2`. Measured with the draw stubbed out (the stages don't compile yet), 1024 objects with 64 updates a frame cost **≈35 µs** per frame on the CPU, and it is the same work every frame.
-- **Validated.** The partial run (device, blocks, both compute pipelines, pre-recorded frames, timeline, readback) is clean under the Khronos validation layer, synchronization validation included.
+- **The CPU's frame:** wait for the slot, append updates, write the header (view and counts), `gpu.submit`. Measured with the draw stubbed out (the stages don't compile yet), 1024 objects with 64 updates a frame cost **≈40 µs** per frame on the CPU, and it is the same work every frame.
+- **Validated.** The partial run (device, buffers, both compute pipelines, pre-recorded frames, timeline, readback) is clean under the Khronos validation layer, synchronization validation included.
 
 ## What this needs from Lane
 

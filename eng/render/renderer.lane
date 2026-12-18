@@ -1,4 +1,4 @@
-// eng.render: a GPU-driven renderer with a fixed frame.
+// eng.render: a GPU-driven renderer with a fixed frame, on std.gpu.
 //
 // Startup creates every buffer, image and pipeline, bakes nothing (the frame
 // graph was baked by the compiler), and records one command buffer per frame
@@ -9,26 +9,27 @@
 //   end_frame     write the frame header (view, counts), submit the slot's
 //                 pre-recorded command buffer
 //
-// The scene lives in one device-local block (eng.render.data's tables); the
+// The scene lives in one device-local buffer (eng.render.data's tables); the
 // CPU keeps only counts. Draws are built on the GPU from the object table and
-// drawn with one vkCmdDrawIndexedIndirectCount.
+// drawn with one draw_indexed_indirect_count.
 
-import std.vk;
 import std.gpu;
+import std.mem;
 import std.io;
 import eng.render.data;
 import eng.render.graph;
 import eng.render.frame;
-import eng.render.device;
 import eng.render.kernels;
 import eng.render.stages;
 
-pub const ALBEDO_FORMAT: vk.VkFormat = vk.VK_FORMAT_R8G8B8A8_UNORM;
-pub const NORMAL_FORMAT: vk.VkFormat = vk.VK_FORMAT_R16G16_SNORM;
-pub const DEPTH_FORMAT:  vk.VkFormat = vk.VK_FORMAT_D32_SFLOAT;
+pub const ALBEDO_FORMAT = gpu.Format.rgba8_unorm;
+pub const NORMAL_FORMAT = gpu.Format.rg16_snorm;
+pub const DEPTH_FORMAT = gpu.Format.d32_float;
+
+pub fn align_up(v: u64, a: u64) -> u64 { return (v + a - 1) / a * a; }
 
 // ---------------------------------------------------------------------------
-// Where each table sits in the scene block, computed at compile time.
+// Where each table sits in the scene buffer, computed at compile time.
 
 pub struct SceneLayout {
     positions: u64,
@@ -44,13 +45,13 @@ pub struct SceneLayout {
 fn scene_layout() -> SceneLayout {
     var l = SceneLayout{ .. };
     var at: u64 = 0;
-    l.positions = at; at = device.align_up(at + u64(data.MAX_VERTICES) * size_of(f32x3), 256);
-    l.attrs = at;     at = device.align_up(at + u64(data.MAX_VERTICES) * size_of(data.VertexAttr), 256);
-    l.indices = at;   at = device.align_up(at + u64(data.MAX_INDICES) * size_of(u32), 256);
-    l.meshes = at;    at = device.align_up(at + u64(data.MAX_MESHES) * size_of(data.Mesh), 256);
-    l.objects = at;   at = device.align_up(at + u64(data.MAX_OBJECTS) * size_of(data.Object), 256);
-    l.materials = at; at = device.align_up(at + u64(data.MAX_MATERIALS) * size_of(data.Material), 256);
-    l.draws = at;     at = device.align_up(at + u64(data.MAX_OBJECTS) * size_of(data.DrawIndexed), 256);
+    l.positions = at; at = align_up(at + u64(data.MAX_VERTICES) * size_of(f32x3), 256);
+    l.attrs = at;     at = align_up(at + u64(data.MAX_VERTICES) * size_of(data.VertexAttr), 256);
+    l.indices = at;   at = align_up(at + u64(data.MAX_INDICES) * size_of(u32), 256);
+    l.meshes = at;    at = align_up(at + u64(data.MAX_MESHES) * size_of(data.Mesh), 256);
+    l.objects = at;   at = align_up(at + u64(data.MAX_OBJECTS) * size_of(data.Object), 256);
+    l.materials = at; at = align_up(at + u64(data.MAX_MATERIALS) * size_of(data.Material), 256);
+    l.draws = at;     at = align_up(at + u64(data.MAX_OBJECTS) * size_of(data.DrawIndexed), 256);
     l.size = at;
     return l;
 }
@@ -58,9 +59,9 @@ fn scene_layout() -> SceneLayout {
 pub const SCENE: SceneLayout = scene_layout();
 
 // One upload slot per frame in flight.
-pub const SLOT_SIZE: u64 = device.align_up(size_of(data.FrameUpload), 256);
+pub const SLOT_SIZE: u64 = align_up(size_of(data.FrameUpload), 256);
 
-// Where vkCmdDrawIndexedIndirectCount reads the draw count: FrameHeader.object_count,
+// Where draw_indexed_indirect_count reads the draw count: FrameHeader.object_count,
 // which follows the view. (Lane has no offset_of yet.)
 const COUNT_OFFSET: u64 = size_of(data.View);
 
@@ -68,32 +69,37 @@ const STAGING_SIZE: u64 = 64 << 20;
 
 // ---------------------------------------------------------------------------
 
-pub struct Pipeline {
-    layout:    vk.VkPipelineLayout,
-    pipeline:  vk.VkPipeline,
-    push_size: u32,
+// The scene buffer's tables as ranges: what push constants hand to kernels and stages.
+struct Tables {
+    positions: gpu.Buffer,
+    attrs:     gpu.Buffer,
+    indices:   gpu.Buffer,
+    meshes:    gpu.Buffer,
+    objects:   gpu.Buffer,
+    materials: gpu.Buffer,
+    draws:     gpu.Buffer,
 }
 
 pub struct Renderer {
-    dev:      device.Device,
+    dev:      *gpu.Device,
     width:    u32,
     height:   u32,
     graph:    graph.Graph,              // one of eng.render.frame's baked variants
 
-    scene:    device.Block,             // device-local: every table (SCENE)
-    upload:   device.Block,             // host-visible: data.FRAMES slots of data.FrameUpload
-    staging:  device.Block,             // host-visible: load-time copies
-    readback: device.Block,             // host-visible: the G-buffer, when the graph reads it back
-    targets:  [6]device.Image,          // indexed by frame.Res; the buffers' entries are unused
+    scene:    gpu.Buffer,               // device-local: every table (SCENE)
+    tables:   Tables,
+    upload:   gpu.Buffer,               // data.FRAMES slots of data.FrameUpload
+    staging:  gpu.Buffer,               // load-time copies
+    readback: gpu.Buffer,               // the G-buffer, when the graph reads it back
+    targets:  [6]gpu.Image,             // indexed by frame.Res; the buffers' entries are none
 
-    apply:    Pipeline,
-    build:    Pipeline,
-    gbuffer:  Pipeline,
+    apply:    gpu.Pipeline,
+    build:    gpu.Pipeline,
+    gbuffer:  gpu.Pipeline,
 
-    pool:       vk.VkCommandPool,
-    frame_cmds: [data.FRAMES]vk.VkCommandBuffer,   // recorded once, submitted every frame
-    load_cmd:   vk.VkCommandBuffer,
-    timeline:   vk.VkSemaphore,
+    frame_cmds: [data.FRAMES]gpu.CommandBuffer,   // recorded once, submitted every frame
+    load_cmd:   gpu.CommandBuffer,
+    timeline:   gpu.Semaphore,
     submitted:  u64,                    // the timeline value of the last submit
     slot_done:  [data.FRAMES]u64,       // the value each slot's last submit signals
     frame:      u64,
@@ -107,216 +113,98 @@ pub struct Renderer {
     pending:        u32,                // object updates in this frame's slot
 }
 
-fn target(r: *Renderer, res: frame.Res) -> *device.Image {
-    return &r.targets[bitcast(u8, res)];
+fn target(r: *Renderer, res: frame.Res) -> gpu.Image {
+    return r.targets[bitcast(u8, res)];
 }
 
-fn slot_bytes(r: *Renderer, slot: u32) -> []u8 {
-    let all = slice(r.upload.mapped, r.upload.size);
-    return all[u64(slot) * SLOT_SIZE .. u64(slot + 1) * SLOT_SIZE];
+fn slot(r: *Renderer) -> u32 { return trunc(u32, r.frame % u64(data.FRAMES)); }
+
+fn slot_range(r: *Renderer, s: u32) -> gpu.Buffer {
+    return gpu.range(r.upload, u64(s) * SLOT_SIZE, SLOT_SIZE);
 }
 
-fn slot_upload(r: *Renderer, slot: u32) -> *data.FrameUpload {
-    return ptr_cast(data.FrameUpload, slot_bytes(r, slot).ptr);
+fn slot_upload(r: *Renderer, s: u32) -> *data.FrameUpload {
+    return ptr_cast(data.FrameUpload, gpu.bytes(r.dev, slot_range(r, s)).ptr);
 }
 
-fn buf(address: u64, size: u64) -> gpu.Buffer {
-    return gpu.Buffer{ address = address, size = size };
-}
-
-// ---------------------------------------------------------------------------
-// Pipelines
-
-fn create_compute(d: *const device.Device, code: []const u32, info: gpu.KernelInfo) -> (Pipeline, bool) {
-    var p = Pipeline{ layout = vk.VK_NULL_HANDLE, pipeline = vk.VK_NULL_HANDLE, push_size = info.push_size };
-    let module_info = vk.VkShaderModuleCreateInfo{ codeSize = len(code) * 4, pCode = code.ptr, .. };
-    var shader: vk.VkShaderModule = vk.VK_NULL_HANDLE;
-    if (!device.ok(vk.vkCreateShaderModule(d.device, &module_info, null, &shader), "vkCreateShaderModule")) { return (p, false); }
-    defer vk.vkDestroyShaderModule(d.device, shader, null);
-    let range = vk.VkPushConstantRange{ stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT, offset = 0, size = info.push_size };
-    let layout_info = vk.VkPipelineLayoutCreateInfo{ pushConstantRangeCount = 1, pPushConstantRanges = &range, .. };
-    if (!device.ok(vk.vkCreatePipelineLayout(d.device, &layout_info, null, &p.layout), "vkCreatePipelineLayout")) { return (p, false); }
-    let subgroup = vk.VkPipelineShaderStageRequiredSubgroupSizeCreateInfo{ requiredSubgroupSize = info.lanes, .. };
-    let pipeline_info = vk.VkComputePipelineCreateInfo{
-        stage = vk.VkPipelineShaderStageCreateInfo{
-            pNext = &subgroup,
-            flags = vk.VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT,
-            stage = vk.VK_SHADER_STAGE_COMPUTE_BIT,
-            module = shader,
-            pName = info.name.ptr,
-            ..
-        },
-        layout = p.layout,
-        ..
-    };
-    let made = device.ok(vk.vkCreateComputePipelines(d.device, vk.VK_NULL_HANDLE, 1, &pipeline_info, null, &p.pipeline),
-                         "vkCreateComputePipelines");
-    return (p, made);
-}
-
-fn create_gbuffer_pipeline(d: *const device.Device) -> (Pipeline, bool) {
-    // gpu.check_pipeline is a compile-time check that the stages link: the
-    // vertex stage's output struct is the fragment stage's input, and both take
-    // the same push constants.
-    gpu.check_pipeline(stages.gbuffer_vs, stages.gbuffer_fs);
-    let vs_code = gpu.spirv(stages.gbuffer_vs);
-    let fs_code = gpu.spirv(stages.gbuffer_fs);
-    let vs_info = gpu.stage_info(stages.gbuffer_vs);
-    let fs_info = gpu.stage_info(stages.gbuffer_fs);
-    var p = Pipeline{ layout = vk.VK_NULL_HANDLE, pipeline = vk.VK_NULL_HANDLE, push_size = vs_info.push_size };
-
-    let vs_module_info = vk.VkShaderModuleCreateInfo{ codeSize = len(vs_code) * 4, pCode = vs_code.ptr, .. };
-    let fs_module_info = vk.VkShaderModuleCreateInfo{ codeSize = len(fs_code) * 4, pCode = fs_code.ptr, .. };
-    var vs: vk.VkShaderModule = vk.VK_NULL_HANDLE;
-    var fs: vk.VkShaderModule = vk.VK_NULL_HANDLE;
-    if (!device.ok(vk.vkCreateShaderModule(d.device, &vs_module_info, null, &vs), "vkCreateShaderModule")) { return (p, false); }
-    defer vk.vkDestroyShaderModule(d.device, vs, null);
-    if (!device.ok(vk.vkCreateShaderModule(d.device, &fs_module_info, null, &fs), "vkCreateShaderModule")) { return (p, false); }
-    defer vk.vkDestroyShaderModule(d.device, fs, null);
-
-    let stage_flags = vk.VK_SHADER_STAGE_VERTEX_BIT | vk.VK_SHADER_STAGE_FRAGMENT_BIT;
-    let range = vk.VkPushConstantRange{ stageFlags = stage_flags, offset = 0, size = vs_info.push_size };
-    let layout_info = vk.VkPipelineLayoutCreateInfo{ pushConstantRangeCount = 1, pPushConstantRanges = &range, .. };
-    if (!device.ok(vk.vkCreatePipelineLayout(d.device, &layout_info, null, &p.layout), "vkCreatePipelineLayout")) { return (p, false); }
-
-    let shader_stages: [2]vk.VkPipelineShaderStageCreateInfo = [
-        vk.VkPipelineShaderStageCreateInfo{ stage = vk.VK_SHADER_STAGE_VERTEX_BIT, module = vs, pName = vs_info.name.ptr, .. },
-        vk.VkPipelineShaderStageCreateInfo{ stage = vk.VK_SHADER_STAGE_FRAGMENT_BIT, module = fs, pName = fs_info.name.ptr, .. },
-    ];
-    // No vertex input state: the vertex stage pulls from the streams itself.
-    let vertex_input = vk.VkPipelineVertexInputStateCreateInfo{ .. };
-    let input_assembly = vk.VkPipelineInputAssemblyStateCreateInfo{ topology = vk.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, .. };
-    let viewport_state = vk.VkPipelineViewportStateCreateInfo{ viewportCount = 1, scissorCount = 1, .. };
-    let raster = vk.VkPipelineRasterizationStateCreateInfo{
-        polygonMode = vk.VK_POLYGON_MODE_FILL,
-        cullMode = vk.VK_CULL_MODE_BACK_BIT,
-        frontFace = vk.VK_FRONT_FACE_COUNTER_CLOCKWISE,     // with camera.perspective's y flip
-        lineWidth = 1.0,
-        ..
-    };
-    let multisample = vk.VkPipelineMultisampleStateCreateInfo{ rasterizationSamples = vk.VK_SAMPLE_COUNT_1_BIT, .. };
-    let depth = vk.VkPipelineDepthStencilStateCreateInfo{
-        depthTestEnable = vk.VK_TRUE,
-        depthWriteEnable = vk.VK_TRUE,
-        depthCompareOp = vk.VK_COMPARE_OP_GREATER,          // reverse-Z
-        ..
-    };
-    let rgba = vk.VK_COLOR_COMPONENT_R_BIT | vk.VK_COLOR_COMPONENT_G_BIT | vk.VK_COLOR_COMPONENT_B_BIT | vk.VK_COLOR_COMPONENT_A_BIT;
-    let blend_attachments: [2]vk.VkPipelineColorBlendAttachmentState = [
-        vk.VkPipelineColorBlendAttachmentState{ colorWriteMask = rgba, .. },
-        vk.VkPipelineColorBlendAttachmentState{ colorWriteMask = rgba, .. },
-    ];
-    let blend = vk.VkPipelineColorBlendStateCreateInfo{ attachmentCount = 2, pAttachments = &blend_attachments[0], .. };
-    let dynamic_states: [2]vk.VkDynamicState = [vk.VK_DYNAMIC_STATE_VIEWPORT, vk.VK_DYNAMIC_STATE_SCISSOR];
-    let dynamic = vk.VkPipelineDynamicStateCreateInfo{ dynamicStateCount = 2, pDynamicStates = &dynamic_states[0], .. };
-    let formats: [2]vk.VkFormat = [ALBEDO_FORMAT, NORMAL_FORMAT];
-    let rendering = vk.VkPipelineRenderingCreateInfo{
-        colorAttachmentCount = 2, pColorAttachmentFormats = &formats[0], depthAttachmentFormat = DEPTH_FORMAT, ..
-    };
-    let info = vk.VkGraphicsPipelineCreateInfo{
-        pNext = &rendering,
-        stageCount = 2,
-        pStages = &shader_stages[0],
-        pVertexInputState = &vertex_input,
-        pInputAssemblyState = &input_assembly,
-        pViewportState = &viewport_state,
-        pRasterizationState = &raster,
-        pMultisampleState = &multisample,
-        pDepthStencilState = &depth,
-        pColorBlendState = &blend,
-        pDynamicState = &dynamic,
-        layout = p.layout,
-        ..
-    };
-    let made = device.ok(vk.vkCreateGraphicsPipelines(d.device, vk.VK_NULL_HANDLE, 1, &info, null, &p.pipeline),
-                         "vkCreateGraphicsPipelines");
-    return (p, made);
+fn ok(dev: *gpu.Device, e: gpu.Error, what: []const u8) -> bool {
+    if (e == gpu.Error.ok) { return true; }
+    io.print("render: "); io.print(what); io.print(": "); io.print(gpu.describe(e));
+    io.print(" ("); io.print(gpu.message(dev)); io.print(")\n");
+    return false;
 }
 
 // ---------------------------------------------------------------------------
 // Recording. Each pass of the baked graph: its barriers, then its commands.
 // This runs once per slot at startup, never per frame.
 
-fn record_pass(r: *Renderer, cmd: vk.VkCommandBuffer, slot: u32, pass: frame.Pass) {
-    let s = r.scene.address;
-    let header = r.upload.address + u64(slot) * SLOT_SIZE;
-    let updates = header + size_of(data.FrameHeader);
-    let objects = buf(s + SCENE.objects, u64(data.MAX_OBJECTS) * size_of(data.Object));
+fn record_barriers(r: *Renderer, cmd: gpu.CommandBuffer, barriers: []const graph.Barrier) {
+    if (len(barriers) == 0) { return; }
+    var memory: [16]gpu.MemoryBarrier = undefined;
+    var images: [16]gpu.ImageBarrier = undefined;
+    var m: u32 = 0;
+    var n: u32 = 0;
+    for (i in 0..len(barriers)) {
+        let b = barriers[i];
+        if (b.image) {
+            images[n] = gpu.ImageBarrier{
+                image = r.targets[b.res],
+                src_stages = b.src_stages, src_access = b.src_access, dst_stages = b.dst_stages, dst_access = b.dst_access,
+                old_layout = b.old_layout, new_layout = b.new_layout, ..
+            };
+            n += 1;
+        } else {
+            memory[m] = gpu.MemoryBarrier{ src_stages = b.src_stages, src_access = b.src_access, dst_stages = b.dst_stages, dst_access = b.dst_access };
+            m += 1;
+        }
+    }
+    gpu.barrier(r.dev, cmd, memory[0..m], images[0..n]);
+}
+
+fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass) {
+    let dev = r.dev;
+    let t = r.tables;
+    let up = slot_range(r, s);
+    let header = gpu.range(up, 0, size_of(data.FrameHeader));
+    let updates = gpu.range(up, size_of(data.FrameHeader), u64(data.MAX_UPDATES) * size_of(data.ObjectUpdate));
     switch (pass) {
         case frame.Pass.apply_updates: {
-            var push = gpu.push_constants(kernels.apply_updates,
-                buf(header, size_of(data.FrameHeader)),
-                buf(updates, u64(data.MAX_UPDATES) * size_of(data.ObjectUpdate)),
-                objects);
-            vk.vkCmdBindPipeline(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, r.apply.pipeline);
-            vk.vkCmdPushConstants(cmd, r.apply.layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, r.apply.push_size, &push[0]);
-            vk.vkCmdDispatch(cmd, data.MAX_UPDATES / kernels.GROUP, 1, 1);
+            gpu.bind_pipeline(dev, cmd, r.apply);
+            var push = gpu.push_constants(kernels.apply_updates, header, updates, t.objects);
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, data.MAX_UPDATES / kernels.GROUP, 1, 1);
         }
         case frame.Pass.build_draws: {
-            var push = gpu.push_constants(kernels.build_draws,
-                buf(header, size_of(data.FrameHeader)),
-                buf(s + SCENE.meshes, u64(data.MAX_MESHES) * size_of(data.Mesh)),
-                objects,
-                buf(s + SCENE.draws, u64(data.MAX_OBJECTS) * size_of(data.DrawIndexed)));
-            vk.vkCmdBindPipeline(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, r.build.pipeline);
-            vk.vkCmdPushConstants(cmd, r.build.layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, r.build.push_size, &push[0]);
-            vk.vkCmdDispatch(cmd, data.MAX_OBJECTS / kernels.GROUP, 1, 1);
+            gpu.bind_pipeline(dev, cmd, r.build);
+            var push = gpu.push_constants(kernels.build_draws, header, t.meshes, t.objects, t.draws);
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, data.MAX_OBJECTS / kernels.GROUP, 1, 1);
         }
         case frame.Pass.gbuffer: {
-            let albedo = target(r, frame.Res.albedo);
-            let normal = target(r, frame.Res.normal);
-            let depth = target(r, frame.Res.depth);
-            let color: [2]vk.VkRenderingAttachmentInfo = [
-                vk.VkRenderingAttachmentInfo{
-                    imageView = albedo.view, imageLayout = vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                    loadOp = vk.VK_ATTACHMENT_LOAD_OP_CLEAR, storeOp = vk.VK_ATTACHMENT_STORE_OP_STORE,
-                    clearValue = vk.VkClearValue{ color = vk.VkClearColorValue{ float32 = [0.0, 0.0, 0.0, 0.0] } },
-                    ..
-                },
-                vk.VkRenderingAttachmentInfo{
-                    imageView = normal.view, imageLayout = vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                    loadOp = vk.VK_ATTACHMENT_LOAD_OP_CLEAR, storeOp = vk.VK_ATTACHMENT_STORE_OP_STORE,
-                    clearValue = vk.VkClearValue{ color = vk.VkClearColorValue{ float32 = [0.0, 0.0, 0.0, 0.0] } },
-                    ..
-                },
+            let colors: [2]gpu.Attachment = [
+                gpu.Attachment{ image = target(r, frame.Res.albedo), .. },      // cleared to zero
+                gpu.Attachment{ image = target(r, frame.Res.normal), .. },
             ];
-            // VkClearValue is a union: depth is the first float.
-            let depth_attachment = vk.VkRenderingAttachmentInfo{
-                imageView = depth.view, imageLayout = vk.VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                loadOp = vk.VK_ATTACHMENT_LOAD_OP_CLEAR, storeOp = vk.VK_ATTACHMENT_STORE_OP_STORE,
-                clearValue = vk.VkClearValue{ color = vk.VkClearColorValue{ float32 = [0.0, 0.0, 0.0, 0.0] } },   // reverse-Z: far
+            gpu.begin_rendering(dev, cmd, gpu.Rendering{
+                width = r.width, height = r.height, colors = colors[..],
+                depth = gpu.Attachment{ image = target(r, frame.Res.depth), clear_depth = 0.0, .. },   // reverse-Z: 0 is far
                 ..
-            };
-            let area = vk.VkRect2D{ offset = vk.VkOffset2D{ x = 0, y = 0 }, extent = vk.VkExtent2D{ width = r.width, height = r.height } };
-            let rendering = vk.VkRenderingInfo{
-                renderArea = area, layerCount = 1,
-                colorAttachmentCount = 2, pColorAttachments = &color[0], pDepthAttachment = &depth_attachment,
-                ..
-            };
-            vk.vkCmdBeginRendering(cmd, &rendering);
-            let viewport = vk.VkViewport{ x = 0.0, y = 0.0, width = f32(r.width), height = f32(r.height), minDepth = 0.0, maxDepth = 1.0 };
-            vk.vkCmdSetViewport(cmd, 0, 1, &viewport);
-            vk.vkCmdSetScissor(cmd, 0, 1, &area);
-            vk.vkCmdBindPipeline(cmd, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, r.gbuffer.pipeline);
-            var push = gpu.push_constants(stages.gbuffer_vs,
-                buf(header, size_of(data.FrameHeader)),
-                buf(s + SCENE.positions, u64(data.MAX_VERTICES) * size_of(f32x3)),
-                buf(s + SCENE.attrs, u64(data.MAX_VERTICES) * size_of(data.VertexAttr)),
-                objects,
-                buf(s + SCENE.materials, u64(data.MAX_MATERIALS) * size_of(data.Material)));
-            vk.vkCmdPushConstants(cmd, r.gbuffer.layout, vk.VK_SHADER_STAGE_VERTEX_BIT | vk.VK_SHADER_STAGE_FRAGMENT_BIT,
-                                  0, r.gbuffer.push_size, &push[0]);
-            vk.vkCmdBindIndexBuffer(cmd, r.scene.buffer, SCENE.indices, vk.VK_INDEX_TYPE_UINT32);
+            });
+            gpu.set_viewport(dev, cmd, gpu.Viewport{ width = f32(r.width), height = f32(r.height), .. });
+            gpu.set_scissor(dev, cmd, 0, 0, r.width, r.height);
+            gpu.bind_pipeline(dev, cmd, r.gbuffer);
+            var push = gpu.push_constants(stages.gbuffer_vs, header, t.positions, t.attrs, t.objects, t.materials);
+            gpu.push(dev, cmd, push[..]);
+            gpu.bind_index_buffer(dev, cmd, t.indices, gpu.IndexType.uint32);
             // Every object row is a draw; the count is the frame header's object_count.
-            vk.vkCmdDrawIndexedIndirectCount(cmd, r.scene.buffer, SCENE.draws,
-                                             r.upload.buffer, u64(slot) * SLOT_SIZE + COUNT_OFFSET,
-                                             data.MAX_OBJECTS, trunc(u32, size_of(data.DrawIndexed)));
-            vk.vkCmdEndRendering(cmd);
+            gpu.draw_indexed_indirect_count(dev, cmd, t.draws, gpu.range(up, COUNT_OFFSET, 4),
+                                            data.MAX_OBJECTS, trunc(u32, size_of(data.DrawIndexed)));
+            gpu.end_rendering(dev, cmd);
         }
         case frame.Pass.readback: {
             let pixels = u64(r.width) * u64(r.height);
-            copy_image(cmd, target(r, frame.Res.albedo), r.readback.buffer, 0, r.width, r.height);
-            copy_image(cmd, target(r, frame.Res.normal), r.readback.buffer, pixels * 4, r.width, r.height);
+            gpu.copy_image_to_buffer(dev, cmd, target(r, frame.Res.albedo), gpu.range(r.readback, 0, pixels * 4), gpu.ImageRegion{ .. });
+            gpu.copy_image_to_buffer(dev, cmd, target(r, frame.Res.normal), gpu.range(r.readback, pixels * 4, pixels * 4), gpu.ImageRegion{ .. });
         }
         case frame.Pass.host: {
             // Only the barrier: the CPU reads after waiting on the timeline.
@@ -324,163 +212,138 @@ fn record_pass(r: *Renderer, cmd: vk.VkCommandBuffer, slot: u32, pass: frame.Pas
     }
 }
 
-fn copy_image(cmd: vk.VkCommandBuffer, img: *device.Image, dst: vk.VkBuffer, offset: u64, width: u32, height: u32) {
-    let region = vk.VkBufferImageCopy{
-        bufferOffset = offset, bufferRowLength = 0, bufferImageHeight = 0,
-        imageSubresource = vk.VkImageSubresourceLayers{ aspectMask = img.aspect, mipLevel = 0, baseArrayLayer = 0, layerCount = 1 },
-        imageOffset = vk.VkOffset3D{ x = 0, y = 0, z = 0 },
-        imageExtent = vk.VkExtent3D{ width = width, height = height, depth = 1 },
-    };
-    vk.vkCmdCopyImageToBuffer(cmd, img.image, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, 1, &region);
-}
-
-fn record_frame(r: *Renderer, slot: u32) -> bool {
-    let cmd = r.frame_cmds[slot];
-    let begin = vk.VkCommandBufferBeginInfo{ .. };     // reusable: submitted every time this slot comes round
-    if (!device.ok(vk.vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer")) { return false; }
+fn record_frame(r: *Renderer, s: u32) -> bool {
+    let cmd = r.frame_cmds[s];
+    if (!ok(r.dev, gpu.begin(r.dev, cmd, gpu.Record.reusable), "begin")) { return false; }
     for (p in 0..r.graph.pass_count) {
-        device.record_barriers(cmd, r.graph.barriers[r.graph.first_barrier[p] .. r.graph.first_barrier[p + 1]], r.targets[..]);
-        record_pass(r, cmd, slot, bitcast(frame.Pass, r.graph.passes[p]));
+        record_barriers(r, cmd, r.graph.barriers[r.graph.first_barrier[p] .. r.graph.first_barrier[p + 1]]);
+        record_pass(r, cmd, s, bitcast(frame.Pass, r.graph.passes[p]));
     }
-    return device.ok(vk.vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
+    return ok(r.dev, gpu.end(r.dev, cmd), "end");
 }
 
 // ---------------------------------------------------------------------------
 // Submitting
 
-fn submit(r: *Renderer, cmd: vk.VkCommandBuffer) -> bool {
+fn submit(r: *Renderer, cmd: gpu.CommandBuffer) -> bool {
     r.submitted += 1;
-    let cmd_info = vk.VkCommandBufferSubmitInfo{ commandBuffer = cmd, .. };
-    let signal = vk.VkSemaphoreSubmitInfo{
-        semaphore = r.timeline, value = r.submitted, stageMask = vk.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, ..
-    };
-    let info = vk.VkSubmitInfo2{
-        commandBufferInfoCount = 1, pCommandBufferInfos = &cmd_info,
-        signalSemaphoreInfoCount = 1, pSignalSemaphoreInfos = &signal,
-        ..
-    };
-    return device.ok(vk.vkQueueSubmit2(r.dev.queue, 1, &info, vk.VK_NULL_HANDLE), "vkQueueSubmit2");
+    let signal: [1]gpu.Signal = [gpu.Signal{ semaphore = r.timeline, value = r.submitted }];
+    return ok(r.dev, gpu.submit(r.dev, cmd, [], signal[..]), "submit");
 }
 
 fn wait(r: *Renderer, value: u64) -> bool {
     if (value == 0) { return true; }
-    let info = vk.VkSemaphoreWaitInfo{ semaphoreCount = 1, pSemaphores = &r.timeline, pValues = &value, .. };
-    return device.ok(vk.vkWaitSemaphores(r.dev.device, &info, 0xFFFFFFFFFFFFFFFF), "vkWaitSemaphores");
+    return ok(r.dev, gpu.wait(r.dev, r.timeline, value, 0xFFFFFFFFFFFFFFFF), "wait");
 }
 
-// Load-time work: record into the load command buffer with `body`, which
-// copies from the staging block. Submits and waits; never used in a frame.
+// Load-time work goes through load_cmd and waits; never used in a frame.
 fn begin_load(r: *Renderer) -> bool {
-    let begin = vk.VkCommandBufferBeginInfo{ flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, .. };
-    return device.ok(vk.vkBeginCommandBuffer(r.load_cmd, &begin), "vkBeginCommandBuffer");
+    return ok(r.dev, gpu.begin(r.dev, r.load_cmd, gpu.Record.once), "begin");
 }
 
 fn end_load(r: *Renderer) -> bool {
-    device.full_barrier(r.load_cmd);
-    if (!device.ok(vk.vkEndCommandBuffer(r.load_cmd), "vkEndCommandBuffer")) { return false; }
+    // Everything the load wrote, visible to everything after.
+    let all = gpu.Stages{ all_commands = 1, .. };
+    gpu.barrier(r.dev, r.load_cmd, [gpu.MemoryBarrier{ src_stages = all, src_access = gpu.Access{ memory_write = 1, .. },
+                                                       dst_stages = all, dst_access = gpu.Access{ memory_read = 1, memory_write = 1, .. } }], []);
+    if (!ok(r.dev, gpu.end(r.dev, r.load_cmd), "end")) { return false; }
     if (!submit(r, r.load_cmd)) { return false; }
     return wait(r, r.submitted);
 }
 
-fn copy_from_staging(r: *Renderer, staging_offset: u64, dst_offset: u64, size: u64) {
-    if (size == 0) { return; }
-    let region = vk.VkBufferCopy{ srcOffset = staging_offset, dstOffset = dst_offset, size = size };
-    vk.vkCmdCopyBuffer(r.load_cmd, r.staging.buffer, r.scene.buffer, 1, &region);
-}
-
 fn stage_bytes(r: *Renderer, at: u64, src: []const u8) {
-    let dst = slice(r.staging.mapped, r.staging.size);
+    let dst = gpu.bytes(r.dev, r.staging);
     for (i in 0..len(src)) { dst[at + i] = src[i]; }
 }
 
 // ---------------------------------------------------------------------------
 // Startup
 
-pub fn create(width: u32, height: u32, with_readback: bool, validation: bool) -> (Renderer, bool) {
-    var r = Renderer{ width = width, height = height, .. };
+pub fn create(arena: *mem.Arena, width: u32, height: u32, with_readback: bool, validation: bool) -> (Renderer, bool) {
+    let (dev, made) = gpu.create_device(arena, gpu.DeviceDesc{ validation = validation, .. });
+    var r = Renderer{ dev = dev, width = width, height = height, .. };
+    if (!ok(dev, made, "create_device")) { return (r, false); }
     r.graph = select(with_readback, frame.GBUFFER_READBACK, frame.GBUFFER);
 
-    let (dev, has_dev) = device.create(validation);
-    r.dev = dev;
-    if (!has_dev) { return (r, false); }
-    let d = &r.dev;
-
-    // Blocks.
-    let scene_usage = vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                      vk.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    let (scene, s_ok) = device.create_block(d, SCENE.size, scene_usage, device.Where.device);
-    let (upload, u_ok) = device.create_block(d, SLOT_SIZE * u64(data.FRAMES),
-                                             vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
-                                             device.Where.upload);
-    let (staging, st_ok) = device.create_block(d, STAGING_SIZE, vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, device.Where.upload);
-    let readback_size = select(with_readback, u64(width) * u64(height) * 8, u64(256));
-    let (readback, rb_ok) = device.create_block(d, readback_size, vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT, device.Where.readback);
+    // Buffers.
+    let (scene, e1) = gpu.create_buffer(dev, gpu.BufferDesc{
+        size = SCENE.size, usage = gpu.BufferUsage{ storage = 1, index = 1, indirect = 1, copy_dst = 1, .. }, name = "scene", ..
+    });
+    let (upload, e2) = gpu.create_buffer(dev, gpu.BufferDesc{
+        size = SLOT_SIZE * u64(data.FRAMES), usage = gpu.BufferUsage{ storage = 1, indirect = 1, .. }, memory = gpu.Memory.upload, name = "frame upload", ..
+    });
+    let (staging, e3) = gpu.create_buffer(dev, gpu.BufferDesc{
+        size = STAGING_SIZE, usage = gpu.BufferUsage{ copy_src = 1, .. }, memory = gpu.Memory.upload, name = "staging", ..
+    });
+    let (readback, e4) = gpu.create_buffer(dev, gpu.BufferDesc{
+        size = select(with_readback, u64(width) * u64(height) * 8, u64(256)), usage = gpu.BufferUsage{ copy_dst = 1, .. },
+        memory = gpu.Memory.readback, name = "readback", ..
+    });
+    if (!ok(dev, e1, "scene buffer") || !ok(dev, e2, "upload buffer") || !ok(dev, e3, "staging") || !ok(dev, e4, "readback")) { return (r, false); }
     r.scene = scene; r.upload = upload; r.staging = staging; r.readback = readback;
-    if (!s_ok || !u_ok || !st_ok || !rb_ok) { return (r, false); }
+    r.tables = Tables{
+        positions = gpu.range(scene, SCENE.positions, u64(data.MAX_VERTICES) * size_of(f32x3)),
+        attrs = gpu.range(scene, SCENE.attrs, u64(data.MAX_VERTICES) * size_of(data.VertexAttr)),
+        indices = gpu.range(scene, SCENE.indices, u64(data.MAX_INDICES) * size_of(u32)),
+        meshes = gpu.range(scene, SCENE.meshes, u64(data.MAX_MESHES) * size_of(data.Mesh)),
+        objects = gpu.range(scene, SCENE.objects, u64(data.MAX_OBJECTS) * size_of(data.Object)),
+        materials = gpu.range(scene, SCENE.materials, u64(data.MAX_MATERIALS) * size_of(data.Material)),
+        draws = gpu.range(scene, SCENE.draws, u64(data.MAX_OBJECTS) * size_of(data.DrawIndexed)),
+    };
 
     // Render targets.
-    let copyable = select(with_readback, vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT, u32(0));
-    let color_usage = vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_SAMPLED_BIT | copyable;
-    let (albedo, a_ok) = device.create_image(d, width, height, ALBEDO_FORMAT, color_usage, false);
-    let (normal, n_ok) = device.create_image(d, width, height, NORMAL_FORMAT, color_usage, false);
-    let (depth, z_ok) = device.create_image(d, width, height, DEPTH_FORMAT,
-                                            vk.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_SAMPLED_BIT, true);
+    let color_usage = gpu.ImageUsage{ color_target = 1, sampled = 1, copy_src = u1(with_readback), .. };
+    let (albedo, i1) = gpu.create_image(dev, gpu.ImageDesc{ format = ALBEDO_FORMAT, usage = color_usage, width = width, height = height, name = "albedo", .. });
+    let (normal, i2) = gpu.create_image(dev, gpu.ImageDesc{ format = NORMAL_FORMAT, usage = color_usage, width = width, height = height, name = "normal", .. });
+    let (depth, i3) = gpu.create_image(dev, gpu.ImageDesc{ format = DEPTH_FORMAT, usage = gpu.ImageUsage{ depth_target = 1, sampled = 1, .. },
+                                                           width = width, height = height, name = "depth", .. });
+    if (!ok(dev, i1, "albedo") || !ok(dev, i2, "normal") || !ok(dev, i3, "depth")) { return (r, false); }
     r.targets[bitcast(u8, frame.Res.albedo)] = albedo;
     r.targets[bitcast(u8, frame.Res.normal)] = normal;
     r.targets[bitcast(u8, frame.Res.depth)] = depth;
-    if (!a_ok || !n_ok || !z_ok) { return (r, false); }
 
-    // Pipelines.
-    let (apply, ap_ok) = create_compute(d, gpu.spirv(kernels.apply_updates), gpu.kernel_info(kernels.apply_updates));
-    let (build, bd_ok) = create_compute(d, gpu.spirv(kernels.build_draws), gpu.kernel_info(kernels.build_draws));
-    let (gbuffer, gb_ok) = create_gbuffer_pipeline(d);
+    // Pipelines. gpu.check_pipeline is a compile-time check that the stages link.
+    gpu.check_pipeline(stages.gbuffer_vs, stages.gbuffer_fs);
+    let (apply, p1) = gpu.create_compute_pipeline(dev, gpu.ComputeDesc{ code = gpu.spirv(kernels.apply_updates), info = gpu.kernel_info(kernels.apply_updates), .. });
+    let (build, p2) = gpu.create_compute_pipeline(dev, gpu.ComputeDesc{ code = gpu.spirv(kernels.build_draws), info = gpu.kernel_info(kernels.build_draws), .. });
+    let targets: [2]gpu.ColorTarget = [gpu.ColorTarget{ format = ALBEDO_FORMAT, .. }, gpu.ColorTarget{ format = NORMAL_FORMAT, .. }];
+    let (gbuffer, p3) = gpu.create_graphics_pipeline(dev, gpu.GraphicsDesc{
+        vs = gpu.StageCode{ code = gpu.spirv(stages.gbuffer_vs), entry = gpu.stage_info(stages.gbuffer_vs).name },
+        fs = gpu.StageCode{ code = gpu.spirv(stages.gbuffer_fs), entry = gpu.stage_info(stages.gbuffer_fs).name },
+        colors = targets[..],
+        cull = gpu.Cull.back, front_face = gpu.FrontFace.ccw,       // with camera.perspective's y flip
+        depth_format = DEPTH_FORMAT, depth_test = true, depth_write = true, depth_compare = gpu.Compare.greater,
+        name = "g-buffer",
+        ..
+    });
+    if (!ok(dev, p1, "apply_updates") || !ok(dev, p2, "build_draws") || !ok(dev, p3, "g-buffer pipeline")) { return (r, false); }
     r.apply = apply; r.build = build; r.gbuffer = gbuffer;
-    if (!ap_ok || !bd_ok || !gb_ok) { return (r, false); }
 
     // Commands and the timeline.
-    // The load buffer is re-recorded, so the pool lets buffers reset one by one.
-    let pool_info = vk.VkCommandPoolCreateInfo{
-        flags = vk.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queueFamilyIndex = d.family, ..
-    };
-    if (!device.ok(vk.vkCreateCommandPool(d.device, &pool_info, null, &r.pool), "vkCreateCommandPool")) { return (r, false); }
-    let frame_alloc = vk.VkCommandBufferAllocateInfo{ commandPool = r.pool, level = vk.VK_COMMAND_BUFFER_LEVEL_PRIMARY, commandBufferCount = data.FRAMES, .. };
-    if (!device.ok(vk.vkAllocateCommandBuffers(d.device, &frame_alloc, &r.frame_cmds[0]), "vkAllocateCommandBuffers")) { return (r, false); }
-    let load_alloc = vk.VkCommandBufferAllocateInfo{ commandPool = r.pool, level = vk.VK_COMMAND_BUFFER_LEVEL_PRIMARY, commandBufferCount = 1, .. };
-    if (!device.ok(vk.vkAllocateCommandBuffers(d.device, &load_alloc, &r.load_cmd), "vkAllocateCommandBuffers")) { return (r, false); }
-    let timeline = vk.VkSemaphoreTypeCreateInfo{ semaphoreType = vk.VK_SEMAPHORE_TYPE_TIMELINE, initialValue = 0, .. };
-    let semaphore_info = vk.VkSemaphoreCreateInfo{ pNext = &timeline, .. };
-    if (!device.ok(vk.vkCreateSemaphore(d.device, &semaphore_info, null, &r.timeline), "vkCreateSemaphore")) { return (r, false); }
+    for (s in 0..data.FRAMES) {
+        let (cmd, e) = gpu.create_command_buffer(dev);
+        if (!ok(dev, e, "command buffer")) { return (r, false); }
+        r.frame_cmds[s] = cmd;
+    }
+    let (load_cmd, e5) = gpu.create_command_buffer(dev);
+    let (timeline, e6) = gpu.create_timeline(dev, 0);
+    if (!ok(dev, e5, "command buffer") || !ok(dev, e6, "timeline")) { return (r, false); }
+    r.load_cmd = load_cmd; r.timeline = timeline;
 
     // Images into the layouts a frame starts in.
     if (!begin_load(&r)) { return (r, false); }
-    device.record_barriers(r.load_cmd, r.graph.init[0 .. r.graph.init_count], r.targets[..]);
+    record_barriers(&r, r.load_cmd, r.graph.init[0 .. r.graph.init_count]);
     if (!end_load(&r)) { return (r, false); }
 
-    for (slot in 0..data.FRAMES) {
-        if (!record_frame(&r, slot)) { return (r, false); }
+    for (s in 0..data.FRAMES) {
+        if (!record_frame(&r, s)) { return (r, false); }
     }
     return (r, true);
 }
 
+// Everything the renderer made goes with the device.
 pub fn destroy(r: *Renderer) {
-    let d = &r.dev;
-    vk.vkDeviceWaitIdle(d.device);
-    vk.vkDestroySemaphore(d.device, r.timeline, null);
-    vk.vkDestroyCommandPool(d.device, r.pool, null);
-    vk.vkDestroyPipeline(d.device, r.gbuffer.pipeline, null);
-    vk.vkDestroyPipelineLayout(d.device, r.gbuffer.layout, null);
-    vk.vkDestroyPipeline(d.device, r.build.pipeline, null);
-    vk.vkDestroyPipelineLayout(d.device, r.build.layout, null);
-    vk.vkDestroyPipeline(d.device, r.apply.pipeline, null);
-    vk.vkDestroyPipelineLayout(d.device, r.apply.layout, null);
-    device.destroy_image(d, target(r, frame.Res.depth));
-    device.destroy_image(d, target(r, frame.Res.normal));
-    device.destroy_image(d, target(r, frame.Res.albedo));
-    device.destroy_block(d, &r.readback);
-    device.destroy_block(d, &r.staging);
-    device.destroy_block(d, &r.upload);
-    device.destroy_block(d, &r.scene);
-    device.destroy(d);
+    gpu.destroy_device(r.dev);
 }
 
 // ---------------------------------------------------------------------------
@@ -503,21 +366,25 @@ pub fn add_mesh(r: *Renderer, positions: []const f32x3, attrs: []const data.Vert
     let pos_bytes = len(positions) * size_of(f32x3);
     let attr_bytes = len(attrs) * size_of(data.VertexAttr);
     let index_bytes = len(indices) * size_of(u32);
-    expect(pos_bytes + attr_bytes + index_bytes + size_of(data.Mesh) <= STAGING_SIZE);
+    let mesh_at = pos_bytes + attr_bytes + index_bytes;
+    expect(mesh_at + size_of(data.Mesh) <= STAGING_SIZE);
 
     // Staging: positions, attributes, indices, the mesh row.
-    var at: u64 = 0;
-    stage_bytes(r, at, slice(ptr_cast(u8, positions.ptr), pos_bytes));
-    stage_bytes(r, at + pos_bytes, slice(ptr_cast(u8, attrs.ptr), attr_bytes));
-    stage_bytes(r, at + pos_bytes + attr_bytes, slice(ptr_cast(u8, indices.ptr), index_bytes));
-    stage_bytes(r, at + pos_bytes + attr_bytes + index_bytes, slice(ptr_cast(u8, &mesh), size_of(data.Mesh)));
+    stage_bytes(r, 0, slice(ptr_cast(u8, positions.ptr), pos_bytes));
+    stage_bytes(r, pos_bytes, slice(ptr_cast(u8, attrs.ptr), attr_bytes));
+    stage_bytes(r, pos_bytes + attr_bytes, slice(ptr_cast(u8, indices.ptr), index_bytes));
+    stage_bytes(r, mesh_at, slice(ptr_cast(u8, &mesh), size_of(data.Mesh)));
 
+    let t = r.tables;
     if (!begin_load(r)) { return (0, false); }
-    copy_from_staging(r, at, SCENE.positions + u64(r.vertex_count) * size_of(f32x3), pos_bytes);
-    copy_from_staging(r, at + pos_bytes, SCENE.attrs + u64(r.vertex_count) * size_of(data.VertexAttr), attr_bytes);
-    copy_from_staging(r, at + pos_bytes + attr_bytes, SCENE.indices + u64(r.index_count) * size_of(u32), index_bytes);
-    copy_from_staging(r, at + pos_bytes + attr_bytes + index_bytes, SCENE.meshes + u64(r.mesh_count) * size_of(data.Mesh),
-                      size_of(data.Mesh));
+    gpu.copy_buffer(r.dev, r.load_cmd, gpu.range(r.staging, 0, pos_bytes),
+                    gpu.range(t.positions, u64(r.vertex_count) * size_of(f32x3), pos_bytes));
+    gpu.copy_buffer(r.dev, r.load_cmd, gpu.range(r.staging, pos_bytes, attr_bytes),
+                    gpu.range(t.attrs, u64(r.vertex_count) * size_of(data.VertexAttr), attr_bytes));
+    gpu.copy_buffer(r.dev, r.load_cmd, gpu.range(r.staging, pos_bytes + attr_bytes, index_bytes),
+                    gpu.range(t.indices, u64(r.index_count) * size_of(u32), index_bytes));
+    gpu.copy_buffer(r.dev, r.load_cmd, gpu.range(r.staging, mesh_at, size_of(data.Mesh)),
+                    gpu.range(t.meshes, u64(r.mesh_count) * size_of(data.Mesh), size_of(data.Mesh)));
     if (!end_load(r)) { return (0, false); }
 
     let id = r.mesh_count;
@@ -547,7 +414,8 @@ pub fn add_materials(r: *Renderer, materials: []const data.Material) -> (u32, bo
     let bytes = len(materials) * size_of(data.Material);
     stage_bytes(r, 0, slice(ptr_cast(u8, materials.ptr), bytes));
     if (!begin_load(r)) { return (0, false); }
-    copy_from_staging(r, 0, SCENE.materials + u64(r.material_count) * size_of(data.Material), bytes);
+    gpu.copy_buffer(r.dev, r.load_cmd, gpu.range(r.staging, 0, bytes),
+                    gpu.range(r.tables.materials, u64(r.material_count) * size_of(data.Material), bytes));
     if (!end_load(r)) { return (0, false); }
     let first = r.material_count;
     r.material_count += n;
@@ -559,16 +427,14 @@ pub fn add_materials(r: *Renderer, materials: []const data.Material) -> (u32, bo
 
 // Waits until this frame's slot is free. Object changes go into it until end_frame.
 pub fn begin_frame(r: *Renderer) -> bool {
-    let slot = trunc(u32, r.frame % u64(data.FRAMES));
     r.pending = 0;
-    return wait(r, r.slot_done[slot]);
+    return wait(r, r.slot_done[slot(r)]);
 }
 
 // Row `row` becomes `o` from this frame on.
 pub fn set_object(r: *Renderer, row: u32, o: data.Object) -> bool {
     if (r.pending >= data.MAX_UPDATES || row >= data.MAX_OBJECTS) { return false; }
-    let slot = trunc(u32, r.frame % u64(data.FRAMES));
-    let up = slot_upload(r, slot);
+    let up = slot_upload(r, slot(r));
     up.updates[r.pending] = data.ObjectUpdate{ index = row, _pad = 0, object = o };
     r.pending += 1;
     return true;
@@ -584,13 +450,11 @@ pub fn add_object(r: *Renderer, o: data.Object) -> (u32, bool) {
 }
 
 pub fn end_frame(r: *Renderer, view: data.View) -> bool {
-    let slot = trunc(u32, r.frame % u64(data.FRAMES));
-    let up = slot_upload(r, slot);
-    up.header = data.FrameHeader{
-        view = view, object_count = r.object_count, update_count = r.pending, _pad = u32x2(0, 0),
-    };
-    if (!submit(r, r.frame_cmds[slot])) { return false; }
-    r.slot_done[slot] = r.submitted;
+    let s = slot(r);
+    let up = slot_upload(r, s);
+    up.header = data.FrameHeader{ view = view, object_count = r.object_count, update_count = r.pending, _pad = u32x2(0, 0) };
+    if (!submit(r, r.frame_cmds[s])) { return false; }
+    r.slot_done[s] = r.submitted;
     r.frame += 1;
     return true;
 }
@@ -601,11 +465,11 @@ pub fn wait_idle(r: *Renderer) -> bool {
 
 // After wait_idle, with a readback graph: the last frame's G-buffer.
 pub fn albedo_pixels(r: *Renderer) -> []const u32 {
-    return slice(ptr_cast(u32, r.readback.mapped), u64(r.width) * u64(r.height));
+    let pixels = u64(r.width) * u64(r.height);
+    return gpu.values(r.dev, gpu.range(r.readback, 0, pixels * 4), u32);
 }
 
 pub fn normal_pixels(r: *Renderer) -> []const u32 {
     let pixels = u64(r.width) * u64(r.height);
-    let all = slice(ptr_cast(u32, r.readback.mapped), pixels * 2);
-    return all[pixels ..];
+    return gpu.values(r.dev, gpu.range(r.readback, pixels * 4, pixels * 4), u32);
 }
