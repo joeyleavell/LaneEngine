@@ -34,6 +34,120 @@ pub fn splits(near: f32, distance: f32, lambda: f32) -> f32x4
     return s;
 }
 
+// ---------------------------------------------------------------------------
+// The split range (sample distribution shadow maps, partial): the splits cover
+// the view depths the pixels cover, [visible near, visible far] within
+// [near, distance], not the whole of it. Only the splits move: each cascade is
+// still a sphere from its slice's depths, snapped to whole texels.
+//
+// The visible range comes from the GPU a frame slot late and moves with every
+// bob of the camera; the range the splits use must not, or every cascade's
+// size (and its texels) would change every frame. So:
+// - each end is quantized outward: the far end to RANGE_STEPS steps per
+//   octave, the near end to RANGE_NEAR_STEPS (it moves every split, and the
+//   nearest pixel comes and goes with whatever passes by the camera; cascade 0
+//   still reaches back to the near plane, so a pixel nearer than the range
+//   keeps its shadow), and it comes no nearer the far end than
+//   1 / RANGE_NEAR_RATIO of it: past that, a cascade's depth ratio gains
+//   little, and the nearest pixel is the least steady of the two;
+// - it grows at once (pixels past the range would lose their shadow);
+// - it shrinks only after the visible end has been more than RANGE_MARGIN
+//   inside it for RANGE_WAIT frames in a row, then eases in by RANGE_EASE of
+//   the gap (as a ratio) each frame: about 20 frames, the only ones in which
+//   the cascades change size.
+
+pub const RANGE_STEPS: f32 = 4.0;         // a step: 2^(1/4), about 19%
+pub const RANGE_NEAR_STEPS: f32 = 2.0;    // 2^(1/2), about 41%
+pub const RANGE_NEAR_RATIO: f32 = 32.0;   // the near end at most far / 32
+pub const RANGE_MARGIN: f32 = 0.85;       // shrink when the target is 15% inside
+pub const RANGE_WAIT: u32 = 20;           // a third of a second at 60 Hz
+pub const RANGE_EASE: f32 = 0.2;
+
+// Up (or down) to a step, 2^(k / steps): never past v the wrong way.
+pub fn step_up(v: f32, steps: f32) -> f32
+{
+    let k = ceil(log(max(v, 1.0e-6)) / log(2.0) * steps);
+    return max(pow(2.0, k / steps), v);
+}
+
+pub fn step_down(v: f32, steps: f32) -> f32
+{
+    let k = floor(log(max(v, 1.0e-6)) / log(2.0) * steps);
+    return min(pow(2.0, k / steps), v);
+}
+
+// The split range, frame to frame. A zero Range starts at its first target.
+pub struct Range
+{
+    near: f32 = 0.0,      // the splits' range; 0: not started
+    far: f32 = 0.0,
+    near_wait: u32 = 0,   // frames the target near end has been past the margin
+    far_wait: u32 = 0,
+    near_easing: bool = false,
+    far_easing: bool = false,
+}
+
+// One end of the range, as a value that grows outward (the far end; the near
+// end as 1 / depth). at 0: not started.
+struct End
+{
+    at: f32,
+    wait: u32,
+    easing: bool,
+}
+
+fn track_end(e: End, target: f32) -> End
+{
+    if (e.at <= 0.0 || target >= e.at) { return { at = target, wait = 0, easing = false }; }
+    var out = e;
+    if (!e.easing)
+    {
+        out.wait = select(target < e.at * RANGE_MARGIN, e.wait + 1, 0);
+        if (out.wait < RANGE_WAIT) { return out; }
+        out.easing = true;
+    }
+    let next = e.at * pow(target / e.at, RANGE_EASE);
+    if (next <= target * 1.02) { return { at = target, wait = 0, easing = false }; }
+    out.at = next;
+    return out;
+}
+
+// This frame's split range, from the full one ([near, distance]) and what the
+// GPU saw: the covered pixels' nearest and farthest view depths, or nothing
+// covered (then the full range). Returns (near, far). (Until the GPU has seen
+// the view, after a camera cut, use the full range and leave the Range zero:
+// it then starts at the first target the GPU sends, not shrinking toward it.)
+pub fn track(
+    r: *Range,
+    near: f32,
+    distance: f32,
+    seen_near: f32,
+    seen_far: f32,
+    covered: bool,
+) -> f32x2
+{
+    let target_far = select(
+        covered,
+        clamp(step_up(seen_far, RANGE_STEPS), near, distance),
+        distance,
+    );
+    let f = track_end({ at = r.far, wait = r.far_wait, easing = r.far_easing }, target_far);
+    r.far = f.at;
+    r.far_wait = f.wait;
+    r.far_easing = f.easing;
+    // The near end: at most the far end (as it is now) / RANGE_NEAR_RATIO, on its grid.
+    let most = step_down(r.far / RANGE_NEAR_RATIO, RANGE_NEAR_STEPS);
+    let tight = min(step_down(seen_near, RANGE_NEAR_STEPS), most);
+    let target_near = select(covered, clamp(tight, near, r.far), near);
+    // It grows toward the camera: track it as 1 / depth.
+    let inv = select(r.near > 0.0, 1.0 / r.near, 0.0);
+    let n = track_end({ at = inv, wait = r.near_wait, easing = r.near_easing }, 1.0 / target_near);
+    r.near = 1.0 / n.at;
+    r.near_wait = n.wait;
+    r.near_easing = n.easing;
+    return f32x2(r.near, max(r.far, r.near));
+}
+
 // What the fitting needs of the camera, from view_proj (a camera.perspective
 // projection after a rigid view) and the camera's position.
 pub struct ViewShape
@@ -216,4 +330,118 @@ test "cascades cover their slice of the view, keep their size, and snap to whole
         }
         d0 = d1;
     }
+}
+
+test "range steps: a quarter octave, outward, never past the value"
+{
+    expect(abs(step_up(10.0, 4.0) - pow(2.0, 14.0 / 4.0)) < 1.0e-4);   // 9.51 < 10 <= 11.31
+    expect(abs(step_down(10.0, 4.0) - pow(2.0, 13.0 / 4.0)) < 1.0e-4);
+    expect(step_up(8.0, 4.0) >= 8.0 && step_up(8.0, 4.0) < 8.01);      // a step is its own step
+    expect(step_down(8.0, 4.0) <= 8.0 && step_down(8.0, 4.0) > 7.99);
+    // Values within a step land on the same one.
+    expect(step_up(9.6, 4.0) == step_up(11.2, 4.0) && step_down(9.6, 4.0) == step_down(11.2, 4.0));
+    for (i in 1..200)
+    {
+        let v = f32(i) * 0.731;
+        expect(step_up(v, 4.0) >= v && step_up(v, 4.0) < v * 1.19 + 1.0e-4);
+        expect(step_down(v, 4.0) <= v && step_down(v, 4.0) > v / 1.19 - 1.0e-4);
+        expect(step_down(v, 2.0) <= v && step_down(v, 2.0) > v / 1.42 - 1.0e-4);
+    }
+    expect(abs(step_down(3.0, 2.0) - 2.8284) < 1.0e-3);   // half octaves
+}
+
+test "the split range starts at its target, falls back to the full range, and grows at once"
+{
+    var r = Range{ .. };
+    // Nothing covered: the full range.
+    let a = track(&r, 0.1, 120.0, 0.0, 0.0, false);
+    expect(a.x == 0.1 && a.y == 120.0);
+    // A range not started yet starts at its first target, however small.
+    var r2 = Range{ .. };
+    let b = track(&r2, 0.1, 120.0, 0.6, 30.0, true);
+    expect(b.x == step_down(0.6, RANGE_NEAR_STEPS) && b.y == step_up(30.0, RANGE_STEPS));
+    // Past the shadow distance, and nearer than near: clamped.
+    var r3 = Range{ .. };
+    let c = track(&r3, 0.1, 120.0, 0.01, 900.0, true);
+    expect(c.x == 0.1 && c.y == 120.0);
+    // The near end comes no nearer the far end than far / RANGE_NEAR_RATIO, on its grid.
+    var r4 = Range{ .. };
+    let d4 = track(&r4, 0.1, 120.0, 10.0, 40.0, true);
+    expect(d4.y == step_up(40.0, RANGE_STEPS));
+    expect(d4.x == step_down(d4.y / RANGE_NEAR_RATIO, RANGE_NEAR_STEPS) && d4.x < 10.0);
+    // Grows at once, at either end.
+    let d = track(&r2, 0.1, 120.0, 0.6, 50.0, true);
+    expect(d.y == step_up(50.0, RANGE_STEPS) && d.x == b.x);
+    let e = track(&r2, 0.1, 120.0, 0.3, 50.0, true);
+    expect(e.x == step_down(0.3, RANGE_NEAR_STEPS) && e.x < b.x);
+    // Nothing covered again: back to the full range, at once.
+    let f = track(&r2, 0.1, 120.0, 0.0, 0.0, false);
+    expect(f.x == 0.1 && f.y == 120.0);
+}
+
+test "the split range keeps still while the camera bobs, and shrinks only after a while, easing in"
+{
+    var r = Range{ .. };
+    let start = track(&r, 0.1, 120.0, 1.3, 40.0, true);
+    expect(start.x == 1.0 && start.y == step_up(40.0, RANGE_STEPS));
+    // A bobbing camera: the visible range wanders by several percent. The range never moves.
+    for (i in 0..u32(200))
+    {
+        let wobble = sin(f32(i) * 0.7) * 0.06;
+        let g = track(&r, 0.1, 120.0, 1.3 * (1.0 + wobble), 40.0 * (1.0 - abs(wobble)), true);
+        expect(g.x == start.x && g.y == start.y);
+    }
+    let steady = track(&r, 0.1, 120.0, 1.3, 40.0, true);   // (the bob's last frames counted)
+    expect(steady.y == start.y);
+    // The far end comes much nearer: nothing for RANGE_WAIT - 1 frames...
+    for (i in 0..RANGE_WAIT - 1)
+    {
+        let g = track(&r, 0.1, 120.0, 1.3, 12.0, true);
+        expect(g.x == start.x && g.y == start.y);
+    }
+    // ...a frame back out resets the wait...
+    let back = track(&r, 0.1, 120.0, 1.3, 41.0, true);
+    expect(back.y == start.y);
+    for (i in 0..RANGE_WAIT - 1)
+    {
+        let g = track(&r, 0.1, 120.0, 1.3, 12.0, true);
+        expect(g.y == start.y);
+    }
+    // ...then it eases in, a little each frame, and settles on the target's step. The near
+    // end follows it in, under far / RANGE_NEAR_RATIO.
+    var last = start.y;
+    var frames: u32 = 0;
+    while (frames < 100)
+    {
+        let g = track(&r, 0.1, 120.0, 1.3, 12.0, true);
+        expect(g.y <= last && g.y >= step_up(12.0, RANGE_STEPS));
+        expect(g.x <= step_down(g.y / RANGE_NEAR_RATIO, RANGE_NEAR_STEPS) || g.x == start.x);
+        if (frames == 0) { expect(g.y < start.y && g.y > start.y * 0.7); }
+        last = g.y;
+        frames += 1;
+        if (g.y == step_up(12.0, RANGE_STEPS)) { break; }
+    }
+    expect(last == step_up(12.0, RANGE_STEPS) && frames > 10 && frames < 30);
+    expect(r.near == step_down(r.far / RANGE_NEAR_RATIO, RANGE_NEAR_STEPS));
+    // The near end, the other way: the view reaches far again (the far end grows at once), and
+    // the nearest pixel is far from the camera. Nothing for a while, then it eases out.
+    let near0 = r.near;
+    for (i in 0..RANGE_WAIT - 1)
+    {
+        let g = track(&r, 0.1, 120.0, 4.5, 300.0, true);
+        expect(g.x == near0 && g.y == 120.0);
+    }
+    var near = near0;
+    for (i in 0..u32(100))
+    {
+        let g = track(&r, 0.1, 120.0, 4.5, 300.0, true);
+        expect(g.x >= near && g.x <= step_down(120.0 / RANGE_NEAR_RATIO, RANGE_NEAR_STEPS));
+        near = g.x;
+    }
+    expect(near == step_down(120.0 / RANGE_NEAR_RATIO, RANGE_NEAR_STEPS));
+    // Splits from a range that holds still hold still.
+    let s0 = splits(r.near, r.far, 0.9);
+    let again = track(&r, 0.1, 120.0, 4.9, 110.0, true);
+    let s1 = splits(again.x, again.y, 0.9);
+    expect(s0.x == s1.x && s0.y == s1.y && s0.z == s1.z && s0.w == s1.w);
 }

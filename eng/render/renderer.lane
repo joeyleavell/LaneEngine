@@ -140,9 +140,11 @@ pub const SCENE: SceneLayout = scene_layout();
 pub const SLOT_SIZE: u64 = align_up(size_of(data.FrameUpload), 256);
 
 // Per frame slot, in a host-visible buffer: the view's data.DrawStats, each
-// cascade's, and the data.LightStats.
-const STATS_SIZE: u64 = 256;
+// cascade's, and the data.LightStats; from DEPTH_TILES_AT, the depth range's
+// tiles (lit frames).
+const STATS_SIZE: u64 = DEPTH_TILES_AT + u64(shadows.MAX_DEPTH_TILES) * size_of(f32x2);
 const LIGHT_STATS_AT: u64 = size_of(data.DrawStats) * u64(1 + data.CASCADES);
+const DEPTH_TILES_AT: u64 = 256;
 
 const STAGING_SIZE: u64 = 64 << 20;
 
@@ -185,8 +187,11 @@ pub struct Lighting
     exposure: f32 = 1.0,            // scales the lit color before its shoulder (not the sky)
     shadows: bool = true,           // the sun casts shadows (off: the cascades draw nothing)
     shadow_distance: f32 = 120.0,   // the view depth the last cascade reaches
-    split_lambda: f32 = 0.75,       // cascade splits: 1 logarithmic, 0 uniform
-    shadow_back: f32 = 200.0,       // casters this far toward the sun past a cascade still cast
+    split_lambda: f32 = 0.9,        // cascade splits: 1 logarithmic, 0 uniform
+    // the splits cover the depths the pixels cover (a frame slot late), not all of
+    // [near, shadow_distance]: sharper shadows when the view is near (cascades.Range)
+    sdsm: bool = true,
+    shadow_back: f32 = 200.0,   // casters this far toward the sun past a cascade still cast
     // the cascades' LODs: the coarsest whose error covers at most this many texels
     shadow_lod_px: f32 = 1.0,
     cluster_near: f32 = 0.5,        // the clusters' depth slices run from here...
@@ -263,6 +268,7 @@ pub struct Renderer
     light_cull: gpu.Pipeline,
     clusters: gpu.Pipeline,
     shadow: gpu.Pipeline,
+    depth_range: gpu.Pipeline,
 
     // GPU time: per frame slot, a timestamp before the frame and after each pass.
     timing: bool,
@@ -284,6 +290,13 @@ pub struct Renderer
     shadow_size: u32,
     shadow_stats: [data.CASCADES]data.DrawStats,   // the cascades' draws, as stats
     light_stats: data.LightStats,
+    // The split range (Lighting.sdsm): the depths the slot's last frame covered
+    // (reverse-Z: the farthest pixel's and the nearest's), and the range kept.
+    seen_depths: f32x2,
+    seen_covered: bool,   // some pixel was drawn
+    seen_valid: bool,     // the slot ran a frame, after the last camera_cut
+    split_range: cascades.Range,
+    range_since: u64,     // the first frame after the last camera_cut
 
     frame_cmds: [data.FRAMES]gpu.CommandBuffer,   // recorded once, submitted every frame
 
@@ -770,6 +783,23 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             );
             gpu.end_rendering(dev, cmd);
         }
+        case .depth_range:
+        {
+            let size = u32x2(r.width, r.height);
+            gpu.bind_pipeline(dev, cmd, r.depth_range);
+            var push = gpu.push_constants(
+                shadows.depth_range,
+                bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+                size,
+                gpu.range(
+                    r.stats_buffer,
+                    u64(s) * STATS_SIZE + DEPTH_TILES_AT,
+                    u64(shadows.MAX_DEPTH_TILES) * size_of(f32x2),
+                ),
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, shadows.depth_tiles_for(size), 1, 1);
+        }
         case .canvas:
         {
             let bg = r.background;
@@ -1160,6 +1190,14 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
             dev,
             { code = gpu.spirv(lighting.clusters), info = gpu.kernel_info(lighting.clusters), .. },
         );
+        let (depth_range, q5) = gpu.create_compute_pipeline(
+            dev,
+            {
+                code = gpu.spirv(shadows.depth_range),
+                info = gpu.kernel_info(shadows.depth_range),
+                ..
+            },
+        );
         let (shadow, q4) = gpu.create_graphics_pipeline(
             dev,
             {
@@ -1185,10 +1223,12 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         if (!ok(dev, q1, "apply_lights")
             || !ok(dev, q2, "light_cull")
             || !ok(dev, q3, "clusters")
-            || !ok(dev, q4, "shadow pipeline"))
+            || !ok(dev, q4, "shadow pipeline")
+            || !ok(dev, q5, "depth_range"))
         {
             return (r, false);
         }
+        r.depth_range = depth_range;
         r.apply_lights = apply_lights;
         r.light_cull = light_cull;
         r.clusters = clusters;
@@ -1404,6 +1444,7 @@ pub fn resize(r: *Renderer) -> bool
     gpu.destroy_image(r.dev, target(r, .material));
     gpu.destroy_image(r.dev, target(r, .depth));
     if (!make_swapchain(r) || !make_targets(r)) { return false; }
+    camera_cut(r);   // the frames in flight covered another size
     return record_all(r);
 }
 
@@ -1782,6 +1823,7 @@ pub fn clear_scene(r: *Renderer) -> bool
     r.mesh_count = 0;
     r.material_count = 0;
     r.object_count = 0;
+    camera_cut(r);
     return true;
 }
 
@@ -1856,6 +1898,20 @@ fn read_back_stats(r: *Renderer, s: u32)
                 data.LightStats,
             );
             r.light_stats = ls[0];
+            // This slot's last frame: r.frame - FRAMES. Before a camera cut, it saw another view.
+            let tiles = gpu.values(
+                r.dev,
+                gpu.range(
+                    r.stats_buffer,
+                    u64(s) * STATS_SIZE + DEPTH_TILES_AT,
+                    u64(shadows.depth_tiles_for(u32x2(r.width, r.height))) * size_of(f32x2),
+                ),
+                f32x2,
+            );
+            let (seen, covered) = shadows.fold_depth_tiles(tiles);
+            r.seen_depths = seen;
+            r.seen_covered = covered;
+            r.seen_valid = r.frame >= r.range_since + u64(data.FRAMES);
         }
     }
     if (!r.timing) { return; }
@@ -1895,6 +1951,16 @@ pub fn pass_ns_at(r: *Renderer, index: u32) -> f64
 // ---------------------------------------------------------------------------
 // Lights (lit frames). Rows change by updates in the frame's upload slot,
 // applied by the GPU at the start of the frame, as objects do.
+
+// A camera cut (a jump, not a move), or the scene replaced: the cascades' split
+// range starts over from all of [near, shadow_distance], and the depths the
+// frames in flight saw are not used.
+pub fn camera_cut(r: *Renderer)
+{
+    r.split_range = { .. };
+    r.seen_valid = false;
+    r.range_since = r.frame;
+}
 
 // How the frame is lit from the next end_frame on.
 pub fn set_lighting(r: *Renderer, l: Lighting)
@@ -1967,7 +2033,28 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
 {
     let l = r.lighting;
     let shape = cascades.view_shape(view.view_proj, view.camera_pos.xyz);
-    let splits = cascades.splits(shape.near, l.shadow_distance, l.split_lambda);
+    // The split range: what the pixels covered (reverse-Z, infinite far: view depth = near /
+    // depth), held still against the camera's bobbing; or all of [near, shadow_distance]
+    // (and the range not started) until the GPU has seen this view.
+    var range = f32x2(shape.near, l.shadow_distance);
+    if (l.sdsm && r.seen_valid)
+    {
+        let seen = r.seen_depths;
+        range = cascades.track(
+            &r.split_range,
+            shape.near,
+            l.shadow_distance,
+            shape.near / max(seen.y, 1.0e-30),
+            shape.near / max(seen.x, 1.0e-30),
+            r.seen_covered,
+        );
+    }
+    else if (!l.sdsm)
+    {
+        r.split_range = { .. };
+    }
+    // (cascade 0 still reaches back to the near plane: d0 below)
+    let splits = cascades.splits(range.x, range.y, l.split_lambda);
     var flags = data.LightingFlags{ .. };
     flags.shadows = u1(l.shadows);
     flags.debug_cascades = u1(l.debug_cascades);

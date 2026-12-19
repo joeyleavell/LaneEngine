@@ -25,10 +25,10 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one module
 | `shaders/culling` | Which objects are drawn, at which LOD, as a compact draw list: `cull.lane`, `scan.lane` (`scan_blocks`), `build_draws.lane` (compute); shared constants and the overview in `common.lane` | yes, tested on the interpreter, AVX2 and the GPU |
 | `shaders/gbuffer` | The G-buffer's vertex and fragment stages: `gbuffer.lane` (materials' maps sampled bindlessly, normal maps with a derivative tangent frame) | yes (Lane's spec §9.4) |
 | `shaders/lighting` | Lights into clusters, and the G-buffer lit: `light_cull.lane`, `clusters.lane` (compute), `compose.lane` (vertex and fragment); view space, cluster geometry, the BRDF and the shadow lookup in `common.lane` | yes, tested on the interpreter, AVX2 and the GPU |
-| `shaders/shadows` | The sun's cascades, depth only: `depth.lane` (vertex and fragment; culling is `shaders/culling`'s kernels, per cascade) | yes |
+| `shaders/shadows` | The sun's cascades, depth only: `depth.lane` (vertex and fragment; culling is `shaders/culling`'s kernels, per cascade); `depth_range.lane`, the covered depths for the split range | yes, `depth_range` tested |
 | `shapes` | Procedural cube and sphere meshes, a sphere with LODs, hue colors | yes |
 | `camera` | `look_at`, reverse-Z infinite `perspective`, `inverse`, quaternions | yes, tested |
-| `cascades` | Fitting the sun's cascades to the view (host): practical splits, stable bounding spheres, texel snapping | yes, tested |
+| `cascades` | Fitting the sun's cascades to the view (host): practical splits, the split range (quantized, with hysteresis), stable bounding spheres, texel snapping | yes, tested |
 | `render` (this directory) | The renderer on Lane's GPU library (`std.gpu`): startup, loading, the frame, lights and the sun, presenting, resizing, GPU timestamps | yes; `samples/gbuffer`, `samples/window`, `samples/culling` and `samples/lights` render, clean under validation |
 
 The window is `eng.platform.window` (Win32, from Lane: the class's procedure is `DefWindowProcA` itself; input comes from the message loop. Lane now has `extern "C" fn` callbacks, so a real window procedure is possible).
@@ -84,7 +84,7 @@ A material row (`data.Material`, 16 bytes) holds factors and **bindless indices*
 
 ## The frame
 
-The lit frame (`LIT_PRESENT` in a window; `LIT` and `LIT_READBACK` without one), 18 passes, every one every frame:
+The lit frame (`LIT_PRESENT` in a window; `LIT` and `LIT_READBACK` without one), 19 passes, every one every frame:
 
 ```
 apply_updates   compute    objects  ← this slot's object updates
@@ -98,6 +98,7 @@ shadow_build    compute    per cascade, build_draws
 light_cull      compute    visible lights (view space, compacted), their count  ← lights × the view
 clusters        compute    cluster counts and lists  ← visible lights × each cluster's box
 gbuffer         graphics   albedo, normal, material, depth ← one indirect multi-draw, `count` draws
+depth_range     compute    per 64² tile, the nearest and farthest covered depth → stats (the split range)
 shadow × 4      graphics   the shadow atlas, one quarter per cascade ← the cascade's draws, positions only
 compose         graphics   albedo, normal, (material), depth, atlas, lights, clusters → swapchain image (or the lit image)
 [present]       -          swapchain image → presentation    (LIT_PRESENT)
@@ -166,7 +167,7 @@ Lane has no GPU atomics yet, so a cluster's list is a fixed slot of its own rath
 
 **Cascaded shadows.** Four cascades of 2048² texels in one `d32_float` atlas (4096², `Desc.shadow_size`), reverse-Z (1 nearest the sun):
 
-- **Splits:** the practical distribution over [near, 120 units], lambda 0.75 (`Lighting.shadow_distance`, `split_lambda`).
+- **Splits:** the practical distribution, lambda 0.9 (`split_lambda`), over the view depths the pixels cover (`Lighting.sdsm`, on by default; off: all of [near, `shadow_distance`]). Sample distribution shadow maps, the split range only: after the G-buffer, `shaders/shadows/depth_range.lane` writes each 64² tile's nearest and farthest covered depth (the sky skipped) to the frame slot's stats, and the CPU folds them when the slot comes round again (a frame slot late: the shadow passes run before the G-buffer). `cascades.track` holds the range still: each end quantized outward (the far end in quarter octaves, the near end in half octaves and at most far / 32), grown at once, shrunk only after 20 frames well inside, then eased in over about 20 frames. Nothing covered, the first frames, and the frames after `render.camera_cut` (also on resize and `clear_scene`) use the full range. Cascade 0 still reaches back to the near plane, so nothing nearer than the range loses its shadow; past the far end there is no shadow (as past the shadow distance). The cascades themselves are fitted as before; a cascade is never fitted to its own pixels, which would make it shimmer.
 - **Stable:** each cascade is a bounding sphere of its slice of the view frustum, whose radius depends only on the slice's depths and the projection (rounded up to 1/16 unit), so its texels keep their size as the camera turns; its center, across the sun, moves in whole texels, so the edges of shadows stay still as the camera moves (`eng.render.cascades`, tested).
 - **Culled on the GPU:** each cascade's `FrameHeader` holds its orthographic matrix as the view, so `shaders/culling`'s three kernels run unchanged per cascade: the cascade's frustum culls, and its texel size picks the LOD (an orthographic matrix's depth row is constant, which makes the cull kernel's "pixels per unit" the cascade's texels per unit). The box reaches 200 units toward the sun past the sphere for casters outside it, and depth clamp flattens anything beyond.
 - **Drawn depth only:** `shadows.shadow_vs` reads the 8-byte positions stream and nothing else of a vertex; one indirect multi-draw per cascade into its quarter of the atlas (the render area and viewport).
