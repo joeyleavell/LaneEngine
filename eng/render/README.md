@@ -69,7 +69,7 @@ What each target holds, for the passes that read it (lighting). Formats are `ren
 |---|---|---|
 | `albedo` | `rgba8_unorm` | RGB: base color, **linear** (the factor × the base color map, which the GPU decodes from sRGB); A: perceptual roughness (glTF's, the factor × the map's) |
 | `normal` | `rg16_snorm` | the world-space shading normal (the normal map applied), octahedral (`data.fold_normal`; `data.unfold_normal` reads it) |
-| `material` | `r8_unorm` | metalness (the factor × the map's). New with textured materials: the compose passes declare it read (`frame.lane`) but do not sample it yet (the BRDF in `shaders/lighting` can take it from here) |
+| `material` | `r8_unorm` | metalness (the factor × the map's). Read by the lighting pass (`compose`) for the BRDF |
 | `depth` | `d32_float` | reverse-Z (1 near, 0 far: `camera.perspective`'s infinite far plane) |
 
 ## Materials and textures
@@ -161,7 +161,7 @@ At a million objects the LOD split is about 44,600 / 300 / 2,200 / 266,500 draws
 
 Lane has no GPU atomics yet, so a cluster's list is a fixed slot of its own rather than a range of one shared pool: 1.7 MB for every cluster at 256 lights. A cluster with more lights keeps its first 256.
 
-**Shading** (`compose`, one fragment per pixel): the world position from the depth (the inverse view-projection), the cluster from the pixel and the view depth (`near / depth`), then GGX specular (height-correlated Smith visibility, Schlick Fresnel) and Lambert diffuse, with roughness from the G-buffer and metalness 0 (the G-buffer has none yet: a marked hook in `compose.lane`). Lights fall off as the inverse square, windowed to zero at their radius; spots by their cone. The sky and the hemispheric ambient are as before, and a soft shoulder above 0.8 keeps bright overlaps from clipping (no HDR target: the result goes straight to the sRGB image).
+**Shading** (`compose`, one fragment per pixel): the world position from the depth (the inverse view-projection), the cluster from the pixel and the view depth (`near / depth`), then GGX specular (height-correlated Smith visibility, Schlick Fresnel) and Lambert diffuse, with roughness and metalness from the G-buffer. Lights fall off as the inverse square, windowed to zero at their radius; spots by their cone. The sky and the hemispheric ambient are as before, and a soft shoulder above 0.8 keeps bright overlaps from clipping (no HDR target: the result goes straight to the sRGB image).
 
 **Cascaded shadows.** Four cascades of 2048² texels in one `d32_float` atlas (4096², `Desc.shadow_size`), reverse-Z (1 nearest the sun):
 
