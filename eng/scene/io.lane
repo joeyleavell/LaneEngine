@@ -1,0 +1,572 @@
+// eng.scene: .lscene JSON serialization and deserialization.
+//
+// Human-readable JSON so scenes diff cleanly in git. Entity parent references
+// are stored as dense indices into the `entities` array (-1 for root), and
+// mesh/material references are indices into `meshes` and `materials`. GPU ids
+// are never stored: loading restores CPU tables, and the host mounts assets
+// and uploads materials before sync_render().
+
+import std.mem;
+import std.str;
+import std.fs;
+import std.meta;
+import std.bits;
+import eng.asset.json;
+
+pub const SCENE_VERSION: u32 = 1;
+
+pub enum IoError : u8
+{
+    ok,
+    fs_error,
+    bad_json,
+    bad_version,
+    bad_schema,
+    capacity,
+    bad_ref,
+    bad_hierarchy,
+}
+
+pub const IO_ERROR_COUNT: u32 = meta.variant_count(IoError);
+
+pub fn describe_io_error(e: IoError) -> []const u8
+{
+    switch (e)
+    {
+        case .ok: { return "ok"; }
+        case .fs_error: { return "file read or write failed"; }
+        case .bad_json: { return "malformed JSON"; }
+        case .bad_version: { return "unsupported .lscene version"; }
+        case .bad_schema: { return "unexpected .lscene structure"; }
+        case .capacity: { return "scene exceeds World capacity"; }
+        case .bad_ref: { return "invalid asset, mesh or material index"; }
+        case .bad_hierarchy: { return "invalid or cyclic entity parent"; }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON string escaping / unescaping
+
+fn append_json_string(b: *str.Builder, s: []const u8)
+{
+    str.append_byte(b, '"');
+    for (i in 0..len(s))
+    {
+        let c = s[i];
+        if (c == '"')
+        {
+            str.append(b, "\\\"");
+        }
+        else if (c == '\\')
+        {
+            str.append(b, "\\\\");
+        }
+        else if (c == '\n')
+        {
+            str.append(b, "\\n");
+        }
+        else if (c == '\r')
+        {
+            str.append(b, "\\r");
+        }
+        else if (c == '\t')
+        {
+            str.append(b, "\\t");
+        }
+        else if (c >= 0x20)
+        {
+            str.append_byte(b, c);
+        }
+    }
+    str.append_byte(b, '"');
+}
+
+fn unescape_json_string(out: []u8, raw: []const u8) -> u32
+{
+    var at: u32 = 0;
+    let cap = trunc(u32, len(out));
+    var i: u64 = 0;
+    let n = len(raw);
+    while (i < n && at < cap)
+    {
+        let c = raw[i];
+        if (c == '\\' && i + 1 < n)
+        {
+            let next = raw[i + 1];
+            var decoded: u8 = next;
+            if (next == 'n')
+            {
+                decoded = '\n';
+            }
+            else if (next == 'r')
+            {
+                decoded = '\r';
+            }
+            else if (next == 't')
+            {
+                decoded = '\t';
+            }
+            else if (next == '"' || next == '\\' || next == '/')
+            {
+                decoded = next;
+            }
+            out[at] = decoded;
+            at += 1;
+            i += 2;
+        }
+        else
+        {
+            out[at] = c;
+            at += 1;
+            i += 1;
+        }
+    }
+    return at;
+}
+
+fn append_f32(b: *str.Builder, v: f32)
+{
+    let clean = select(abs(v) < 1.0e-7, 0.0, v);
+    str.append_fixed(b, f64(clean), 6);
+}
+
+fn append_f32x3(b: *str.Builder, v: f32x3)
+{
+    str.append_byte(b, '[');
+    append_f32(b, v.x);
+    str.append(b, ", ");
+    append_f32(b, v.y);
+    str.append(b, ", ");
+    append_f32(b, v.z);
+    str.append_byte(b, ']');
+}
+
+fn append_f32x4(b: *str.Builder, v: f32x4)
+{
+    str.append_byte(b, '[');
+    append_f32(b, v.x);
+    str.append(b, ", ");
+    append_f32(b, v.y);
+    str.append(b, ", ");
+    append_f32(b, v.z);
+    str.append(b, ", ");
+    append_f32(b, v.w);
+    str.append_byte(b, ']');
+}
+
+fn append_i32(b: *str.Builder, v: i32)
+{
+    if (v < 0)
+    {
+        str.append_byte(b, '-');
+        str.append_uint(b, bitcast(u64, -i64(v)));
+    }
+    else
+    {
+        str.append_uint(b, u64(bitcast(u32, v)));
+    }
+}
+
+fn asset_kind_name(k: AssetKind) -> []const u8
+{
+    switch (k)
+    {
+        case .file: { return "file"; }
+        case .builtin: { return "builtin"; }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Writing (.lscene)
+
+// Serializes `w` to JSON text allocated from `arena`.
+pub fn write_json(arena: *mem.Arena, w: *const World) -> []const u8
+{
+    // Map live entity slots to dense 0..live-1 indices for parent references.
+    let slot_to_dense = mem.alloc(arena, u32, u64(max(w.high_water, 1)));
+    var live_count: u32 = 0;
+    for (i in 0..w.high_water)
+    {
+        if (bits.get(&w.alive, i))
+        {
+            slot_to_dense[i] = live_count;
+            live_count += 1;
+        }
+        else
+        {
+            slot_to_dense[i] = NONE;
+        }
+    }
+
+    let est = u64(256)
+        + u64(w.asset_count) * 160
+        + u64(w.material_count) * 160
+        + u64(w.mesh_count) * 112
+        + u64(live_count) * 280;
+    var b = str.builder(arena, est);
+
+    str.append(&b, "{\n  \"version\": ");
+    str.append_uint(&b, u64(SCENE_VERSION));
+
+    // Assets
+    str.append(&b, ",\n  \"assets\": [");
+    for (i in 0..w.asset_count)
+    {
+        let a = w.assets[i];
+        if (i > 0) { str.append_byte(&b, ','); }
+        str.append(&b, "\n    { \"kind\": ");
+        append_json_string(&b, asset_kind_name(a.kind));
+        str.append(&b, ", \"path\": ");
+        append_json_string(&b, asset_path(w, i));
+        str.append(&b, ", \"bounds\": ");
+        append_f32x4(&b, a.bounds);
+        str.append(&b, " }");
+    }
+    if (w.asset_count > 0) { str.append(&b, "\n  "); }
+    str.append_byte(&b, ']');
+
+    // Materials
+    str.append(&b, ",\n  \"materials\": [");
+    for (i in 0..w.material_count)
+    {
+        let m = w.materials[i];
+        if (i > 0) { str.append_byte(&b, ','); }
+        str.append(&b, "\n    { \"name\": ");
+        append_json_string(&b, material_name(w, i));
+        str.append(&b, ", \"base_color\": ");
+        append_f32x4(&b, m.base_color);
+        str.append(&b, ", \"roughness\": ");
+        append_f32(&b, m.roughness);
+        str.append(&b, ", \"metallic\": ");
+        append_f32(&b, m.metallic);
+        str.append(&b, " }");
+    }
+    if (w.material_count > 0) { str.append(&b, "\n  "); }
+    str.append_byte(&b, ']');
+
+    // Meshes
+    str.append(&b, ",\n  \"meshes\": [");
+    for (i in 0..w.mesh_count)
+    {
+        let m = w.meshes[i];
+        if (i > 0) { str.append_byte(&b, ','); }
+        str.append(&b, "\n    { \"asset\": ");
+        if (m.asset == NONE) { str.append(&b, "-1"); } else { str.append_uint(&b, u64(m.asset)); }
+        str.append(&b, ", \"asset_mesh\": ");
+        str.append_uint(&b, u64(m.asset_mesh));
+        str.append(&b, ", \"bounds\": ");
+        append_f32x4(&b, m.bounds);
+        str.append(&b, " }");
+    }
+    if (w.mesh_count > 0) { str.append(&b, "\n  "); }
+    str.append_byte(&b, ']');
+
+    // Entities
+    str.append(&b, ",\n  \"entities\": [");
+    var emitted: u32 = 0;
+    var it = bits.iter(&w.alive);
+    while (bits.next(&it))
+    {
+        let i = it.index;
+        if (i >= w.high_water) { break; }
+        if (emitted > 0) { str.append_byte(&b, ','); }
+        let e = Entity{ index = i, generation = w.generation[i] };
+        var parent_idx: i32 = -1;
+        let p = w.parent[i];
+        if (p != NONE && p < w.high_water && slot_to_dense[p] != NONE)
+        {
+            parent_idx = bitcast(i32, slot_to_dense[p]);
+        }
+
+        str.append(&b, "\n    {\n      \"name\": ");
+        append_json_string(&b, name_of(w, e));
+        str.append(&b, ",\n      \"parent\": ");
+        append_i32(&b, parent_idx);
+        str.append(&b, ",\n      \"visible\": ");
+        str.append(&b, select(bits.get(&w.visible, i), "true", "false"));
+        str.append(&b, ",\n      \"position\": ");
+        append_f32x3(&b, w.local_pos[i]);
+        str.append(&b, ",\n      \"rotation\": ");
+        append_f32x4(&b, w.local_rot[i]);
+        str.append(&b, ",\n      \"scale\": ");
+        append_f32(&b, w.local_scale[i]);
+        if (bits.get(&w.has_mesh, i))
+        {
+            str.append(&b, ",\n      \"mesh\": ");
+            str.append_uint(&b, u64(w.mesh[i]));
+            str.append(&b, ",\n      \"material\": ");
+            str.append_uint(&b, u64(w.material[i]));
+        }
+        str.append(&b, "\n    }");
+        emitted += 1;
+    }
+    if (emitted > 0) { str.append(&b, "\n  "); }
+    str.append(&b, "]\n}\n");
+
+    return str.text(&b);
+}
+
+// ---------------------------------------------------------------------------
+// Reading (.lscene)
+
+fn int_or(j: *const json.Json, t: u32, fallback: i32) -> i32
+{
+    if (!json.is(j, t, .number)) { return fallback; }
+    let s = json.text_of(j, t);
+    if (len(s) == 0 || len(s) > 11) { return fallback; }
+    var i: u64 = 0;
+    var neg = false;
+    if (s[0] == '-')
+    {
+        neg = true;
+        i = 1;
+    }
+    if (i >= len(s)) { return fallback; }
+    var v: u64 = 0;
+    while (i < len(s))
+    {
+        let c = s[i];
+        if (c < '0' || c > '9') { return fallback; }
+        v = v * 10 + u64(c - '0');
+        i += 1;
+    }
+    if (neg)
+    {
+        if (v > 2147483648) { return fallback; }
+        if (v == 2147483648) { return -2147483648; }
+        return -trunc(i32, v);
+    }
+    if (v > 2147483647) { return fallback; }
+    return trunc(i32, v);
+}
+
+fn read_f32x3(j: *const json.Json, t: u32, fallback: f32x3) -> f32x3
+{
+    var vals: [3]f32 = [fallback.x, fallback.y, fallback.z];
+    json.floats(j, t, vals[..]);
+    return f32x3(vals[0], vals[1], vals[2]);
+}
+
+fn read_f32x4(j: *const json.Json, t: u32, fallback: f32x4) -> f32x4
+{
+    var vals: [4]f32 = [fallback.x, fallback.y, fallback.z, fallback.w];
+    json.floats(j, t, vals[..]);
+    return f32x4(vals[0], vals[1], vals[2], vals[3]);
+}
+
+// Parses .lscene JSON text and replaces the contents of `w`.
+// On failure, returns the error and description; `w` is only cleared after
+// top-level validation succeeds.
+pub fn read_json(scratch: *mem.Arena, w: *World, text: []const u8) -> (IoError, []const u8)
+{
+    let (parsed, ok) = json.parse(scratch, text);
+    if (!ok) { return (.bad_json, describe_io_error(.bad_json)); }
+    let j = &parsed;
+    if (!json.is(j, 0, .object)) { return (.bad_schema, describe_io_error(.bad_schema)); }
+
+    let ver_tok = json.get(j, 0, "version");
+    if (json.uint_or(j, ver_tok, 0) != SCENE_VERSION)
+    {
+        return (.bad_version, describe_io_error(.bad_version));
+    }
+
+    let assets_tok = json.get(j, 0, "assets");
+    let mats_tok = json.get(j, 0, "materials");
+    let meshes_tok = json.get(j, 0, "meshes");
+    let ents_tok = json.get(j, 0, "entities");
+
+    if (assets_tok != json.NONE && !json.is(j, assets_tok, .array))
+    {
+        return (.bad_schema, describe_io_error(.bad_schema));
+    }
+    if (mats_tok != json.NONE && !json.is(j, mats_tok, .array))
+    {
+        return (.bad_schema, describe_io_error(.bad_schema));
+    }
+    if (meshes_tok != json.NONE && !json.is(j, meshes_tok, .array))
+    {
+        return (.bad_schema, describe_io_error(.bad_schema));
+    }
+    if (ents_tok != json.NONE && !json.is(j, ents_tok, .array))
+    {
+        return (.bad_schema, describe_io_error(.bad_schema));
+    }
+
+    let n_assets = select(assets_tok == json.NONE, u32(0), json.length(j, assets_tok));
+    let n_mats = select(mats_tok == json.NONE, u32(0), json.length(j, mats_tok));
+    let n_meshes = select(meshes_tok == json.NONE, u32(0), json.length(j, meshes_tok));
+    let n_ents = select(ents_tok == json.NONE, u32(0), json.length(j, ents_tok));
+
+    if (n_assets > w.asset_cap
+        || n_mats > w.material_cap
+        || n_meshes > w.mesh_cap
+        || n_ents > w.cap)
+    {
+        return (.capacity, describe_io_error(.capacity));
+    }
+
+    clear(w);
+
+    // 1. Assets
+    var path_buf: [260]u8 = undefined;
+    if (n_assets > 0)
+    {
+        var elem = json.first(j, assets_tok);
+        for (i in 0..n_assets)
+        {
+            if (!json.is(j, elem, .object))
+            {
+                return (.bad_schema, describe_io_error(.bad_schema));
+            }
+            let kind_tok = json.get(j, elem, "kind");
+            let kind: AssetKind = select(json.string_is(j, kind_tok, "builtin"), .builtin, .file);
+            let path_tok = json.get(j, elem, "path");
+            var plen: u32 = 0;
+            if (json.is(j, path_tok, .string))
+            {
+                plen = unescape_json_string(path_buf[..], json.text_of(j, path_tok));
+            }
+            let bounds = read_f32x4(j, json.get(j, elem, "bounds"), f32x4(0.0, 0.0, 0.0, 1.0));
+            let (_, a_ok) = add_asset_record(w, kind, path_buf[0..plen], bounds);
+            if (!a_ok) { return (.capacity, describe_io_error(.capacity)); }
+            elem = json.next(j, elem);
+        }
+    }
+
+    // 2. Materials
+    var name_buf: [64]u8 = undefined;
+    if (n_mats > 0)
+    {
+        var elem = json.first(j, mats_tok);
+        for (i in 0..n_mats)
+        {
+            if (!json.is(j, elem, .object))
+            {
+                return (.bad_schema, describe_io_error(.bad_schema));
+            }
+            let name_tok = json.get(j, elem, "name");
+            var nlen: u32 = 0;
+            if (json.is(j, name_tok, .string))
+            {
+                nlen = unescape_json_string(name_buf[..], json.text_of(j, name_tok));
+            }
+            let color = read_f32x4(j, json.get(j, elem, "base_color"), f32x4(0.8, 0.8, 0.8, 1.0));
+            let rough = json.float_or(j, json.get(j, elem, "roughness"), 0.5);
+            let metal = json.float_or(j, json.get(j, elem, "metallic"), 0.0);
+            let (_, m_ok) = add_material(w, name_buf[0..nlen], color, rough, metal);
+            if (!m_ok) { return (.capacity, describe_io_error(.capacity)); }
+            elem = json.next(j, elem);
+        }
+    }
+
+    // 3. Meshes
+    if (n_meshes > 0)
+    {
+        var elem = json.first(j, meshes_tok);
+        for (i in 0..n_meshes)
+        {
+            if (!json.is(j, elem, .object))
+            {
+                return (.bad_schema, describe_io_error(.bad_schema));
+            }
+            let asset_i = int_or(j, json.get(j, elem, "asset"), -1);
+            var aid: u32 = NONE;
+            if (asset_i >= 0)
+            {
+                aid = bitcast(u32, asset_i);
+                if (aid >= w.asset_count) { return (.bad_ref, describe_io_error(.bad_ref)); }
+            }
+            let amesh = json.uint_or(j, json.get(j, elem, "asset_mesh"), 0);
+            let bounds = read_f32x4(j, json.get(j, elem, "bounds"), f32x4(0.0, 0.0, 0.0, 1.0));
+            let (_, mesh_ok) = add_mesh_record(w, aid, amesh, NONE, bounds);
+            if (!mesh_ok) { return (.capacity, describe_io_error(.capacity)); }
+            elem = json.next(j, elem);
+        }
+    }
+
+    // 4. Entities (pass 1: spawn + properties; pass 2: parent links)
+    if (n_ents > 0)
+    {
+        let spawned = mem.alloc(scratch, Entity, u64(n_ents));
+        let parents = mem.alloc(scratch, i32, u64(n_ents));
+
+        var elem = json.first(j, ents_tok);
+        for (i in 0..n_ents)
+        {
+            if (!json.is(j, elem, .object))
+            {
+                return (.bad_schema, describe_io_error(.bad_schema));
+            }
+            let name_tok = json.get(j, elem, "name");
+            var nlen: u32 = 0;
+            if (json.is(j, name_tok, .string))
+            {
+                nlen = unescape_json_string(name_buf[..], json.text_of(j, name_tok));
+            }
+            let (e, s_ok) = spawn(w, name_buf[0..nlen]);
+            if (!s_ok) { return (.capacity, describe_io_error(.capacity)); }
+            spawned[i] = e;
+            parents[i] = int_or(j, json.get(j, elem, "parent"), -1);
+
+            set_visible(w, e, json.bool_or(j, json.get(j, elem, "visible"), true));
+            set_transform(
+                w,
+                e,
+                {
+                    position = read_f32x3(j, json.get(j, elem, "position"), f32x3(0.0, 0.0, 0.0)),
+                    rotation = read_f32x4(j, json.get(j, elem, "rotation"), QUAT_IDENTITY),
+                    scale = json.float_or(j, json.get(j, elem, "scale"), 1.0),
+                },
+            );
+
+            let mesh_tok = json.get(j, elem, "mesh");
+            if (mesh_tok != json.NONE)
+            {
+                let mid = json.uint_or(j, mesh_tok, NONE);
+                let mat_tok = json.get(j, elem, "material");
+                let mat_id = json.uint_or(j, mat_tok, 0);
+                if (mid >= w.mesh_count || mat_id >= w.material_count)
+                {
+                    return (.bad_ref, describe_io_error(.bad_ref));
+                }
+                set_mesh(w, e, mid, mat_id);
+            }
+            elem = json.next(j, elem);
+        }
+
+        for (i in 0..n_ents)
+        {
+            let p = parents[i];
+            if (p == -1) { continue; }
+            if (p < 0 || bitcast(u32, p) >= n_ents)
+            {
+                return (.bad_hierarchy, describe_io_error(.bad_hierarchy));
+            }
+            if (!set_parent(w, spawned[i], spawned[bitcast(u32, p)]))
+            {
+                return (.bad_hierarchy, describe_io_error(.bad_hierarchy));
+            }
+        }
+    }
+
+    update_transforms(w);
+    return (.ok, describe_io_error(.ok));
+}
+
+// ---------------------------------------------------------------------------
+// File convenience wrappers
+
+pub fn save_file(scratch: *mem.Arena, w: *const World, path: []const u8) -> (IoError, []const u8)
+{
+    let text = write_json(scratch, w);
+    let fe = fs.write_file(path, text);
+    if (fe != fs.Error.ok) { return (.fs_error, fs.describe(fe)); }
+    return (.ok, describe_io_error(.ok));
+}
+
+pub fn load_file(scratch: *mem.Arena, w: *World, path: []const u8) -> (IoError, []const u8)
+{
+    let (bytes, fe) = fs.read_file(scratch, path);
+    if (fe != fs.Error.ok) { return (.fs_error, fs.describe(fe)); }
+    return read_json(scratch, w, bytes);
+}

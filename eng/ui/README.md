@@ -44,9 +44,7 @@ GUI with no window or GPU and times it.
 
 ![the light style](../../docs/ui/after-ui-light.jpg)
 
-The editor "after" uses docked panels, a toolbar, a status bar, tree rows and
-icon buttons (a local try-out of `editor/`); the same editor code unchanged also
-picks up the new look.
+The editor uses docked panels, a toolbar, a status bar, tree rows and icon buttons.
 
 ## Pieces
 

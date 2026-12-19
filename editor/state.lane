@@ -1,0 +1,312 @@
+// editor/state.lane: editor runtime state, selection, CPU ray picking and PIE toggle.
+
+import std.mem;
+import std.str;
+import std.bits;
+import eng.scene;
+
+pub const MAX_STATUS: u32 = 128;
+
+pub struct Editor
+{
+    world: scene.World,
+    snap: scene.Snapshot,
+    playing: bool,
+    play_time: f32,
+
+    selected: scene.Entity,
+    cam: EditorCamera,
+    gizmo: Gizmo,
+    history: History,
+    prev_mouse: i32x2,
+    cam_dragging: bool,
+
+    // Builtin starter meshes & material palette.
+    cube_mesh: u32,
+    sphere_mesh: u32,
+    default_mat: u32,
+    palette_first: u32,
+    palette_count: u32,
+    spawn_seq: u32,
+
+    // Active .lscene file path and status line.
+    scene_path: [260]u8,
+    scene_path_len: u32,
+    status: [128]u8,
+    status_len: u32,
+
+    // Viewport & renderer toggles.
+    show_grid: bool,
+    show_axes: bool,
+    cull_frustum: bool,
+    cull_lod: bool,
+    lod_error_px: f32,
+
+    // Live frame stats.
+    frame_ms: [120]f32,
+    fps: f64,
+    cpu_us: f64,
+    ui_us: f64,
+    sync_stats: scene.SyncStats,
+}
+
+pub fn create_editor(arena: *mem.Arena) -> Editor
+{
+    let world = scene.create(arena, { .. });
+    let snap = scene.alloc_snapshot(arena, &world);
+    var ed = Editor{
+        world = world,
+        snap = snap,
+        playing = false,
+        play_time = 0.0,
+        selected = scene.NO_ENTITY,
+        cam = default_camera(),
+        gizmo = default_gizmo(),
+        history = create_history(arena),
+        prev_mouse = i32x2(0, 0),
+        cam_dragging = false,
+        cube_mesh = scene.NONE,
+        sphere_mesh = scene.NONE,
+        default_mat = 0,
+        palette_first = 0,
+        palette_count = 0,
+        spawn_seq = 1,
+        scene_path_len = 0,
+        status_len = 0,
+        show_grid = true,
+        show_axes = true,
+        cull_frustum = true,
+        cull_lod = true,
+        lod_error_px = 1.0,
+        fps = 0.0,
+        cpu_us = 0.0,
+        ui_us = 0.0,
+        ..
+    };
+    for (i in 0..120) { ed.frame_ms[i] = 0.0; }
+    set_scene_path(&ed, "scene.lscene");
+    set_status(&ed, "Ready (W/E/R gizmo, Ctrl+Z/Y undo, RMB+WASD fly)");
+    return ed;
+}
+
+pub fn set_status(ed: *Editor, msg: []const u8)
+{
+    let n = trunc(u32, min(len(msg), u64(MAX_STATUS)));
+    for (i in 0..n) { ed.status[i] = msg[i]; }
+    ed.status_len = n;
+}
+
+pub fn status_text(ed: *const Editor) -> []const u8
+{
+    return ed.status[0..ed.status_len];
+}
+
+pub fn set_scene_path(ed: *Editor, path: []const u8)
+{
+    let n = trunc(u32, min(len(path), u64(scene.PATH_CAP)));
+    for (i in 0..n) { ed.scene_path[i] = path[i]; }
+    ed.scene_path_len = n;
+}
+
+pub fn scene_path_text(ed: *const Editor) -> []const u8
+{
+    return ed.scene_path[0..ed.scene_path_len];
+}
+
+// Writes "<prefix> <n>" into `out` and returns the byte count.
+pub fn make_numbered_name(out: []u8, prefix: []const u8, n: u32) -> u32
+{
+    var at: u32 = 0;
+    let cap = trunc(u32, len(out));
+    for (i in 0..len(prefix))
+    {
+        if (at >= cap) { return at; }
+        out[at] = prefix[i];
+        at += 1;
+    }
+    var digits: [10]u8 = undefined;
+    var d: u32 = 0;
+    var v = n;
+    if (v == 0)
+    {
+        digits[0] = '0';
+        d = 1;
+    }
+    else
+    {
+        while (v > 0)
+        {
+            digits[d] = trunc(u8, '0' + (v % 10));
+            v /= 10;
+            d += 1;
+        }
+    }
+    while (d > 0 && at < cap)
+    {
+        d -= 1;
+        out[at] = digits[d];
+        at += 1;
+    }
+    return at;
+}
+
+// CPU ray-sphere picking across all visible renderable entities (nearest hit wins).
+pub fn pick_entity(w: *const scene.World, origin: f32x3, dir: f32x3) -> scene.Entity
+{
+    var best = scene.NO_ENTITY;
+    var best_t: f32 = 1.0e30;
+    var it = bits.iter_and3(&w.alive, &w.world_visible, &w.has_mesh);
+    while (bits.next(&it))
+    {
+        let i = it.index;
+        if (i >= w.high_water) { break; }
+        let e = scene.entity_at(w, i);
+        let (sphere, ok) = scene.world_bounds(w, e);
+        if (!ok || sphere.w <= 0.0) { continue; }
+        let oc = origin - sphere.xyz;
+        let b = dot(oc, dir);
+        let c = dot(oc, oc) - sphere.w * sphere.w;
+        let disc = b * b - c;
+        if (disc < 0.0) { continue; }
+        let sq = sqrt(disc);
+        var t = -b - sq;
+        if (t < 0.0) { t = -b + sq; }
+        if (t > 0.0 && t < best_t)
+        {
+            best_t = t;
+            best = e;
+        }
+    }
+    return best;
+}
+
+pub fn spawn_empty(ed: *Editor) -> scene.Entity
+{
+    var buf: [32]u8 = undefined;
+    let n = make_numbered_name(buf[..], "Entity ", ed.spawn_seq);
+    ed.spawn_seq += 1;
+    let (e, ok) = scene.spawn(&ed.world, buf[0..n]);
+    if (!ok)
+    {
+        set_status(ed, "World full: cannot spawn entity");
+        return scene.NO_ENTITY;
+    }
+    scene.set_position(&ed.world, e, ed.cam.target);
+    ed.selected = e;
+    set_status(ed, "Spawned empty entity");
+    return e;
+}
+
+pub fn spawn_builtin(ed: *Editor, mesh_id: u32, prefix: []const u8) -> scene.Entity
+{
+    if (mesh_id == scene.NONE || mesh_id >= ed.world.mesh_count || ed.world.material_count == 0)
+    {
+        set_status(ed, "Builtin mesh not available");
+        return scene.NO_ENTITY;
+    }
+    var buf: [32]u8 = undefined;
+    let n = make_numbered_name(buf[..], prefix, ed.spawn_seq);
+    let mat = ed.palette_first
+        + select(ed.palette_count > 0, ed.spawn_seq % ed.palette_count, u32(0));
+    ed.spawn_seq += 1;
+
+    let (e, ok) = scene.spawn(&ed.world, buf[0..n]);
+    if (!ok)
+    {
+        set_status(ed, "World full: cannot spawn entity");
+        return scene.NO_ENTITY;
+    }
+    scene.set_position(&ed.world, e, ed.cam.target);
+    scene.set_mesh(&ed.world, e, mesh_id, mat);
+    ed.selected = e;
+    set_status(ed, "Spawned primitive");
+    return e;
+}
+
+pub fn duplicate_selected(ed: *Editor) -> scene.Entity
+{
+    if (!scene.is_alive(&ed.world, ed.selected)) { return scene.NO_ENTITY; }
+    let src = ed.selected;
+    var buf: [64]u8 = undefined;
+    let orig = scene.name_of(&ed.world, src);
+    var n = trunc(u32, min(len(orig), u64(58)));
+    for (i in 0..n) { buf[i] = orig[i]; }
+    let suffix = " copy";
+    for (i in 0..len(suffix))
+    {
+        if (n < 64)
+        {
+            buf[n] = suffix[i];
+            n += 1;
+        }
+    }
+    let (dup, ok) = scene.spawn(&ed.world, buf[0..n]);
+    if (!ok) { return scene.NO_ENTITY; }
+    let p = scene.parent_of(&ed.world, src);
+    if (scene.is_valid(p)) { scene.set_parent(&ed.world, dup, p); }
+    var t = scene.get_transform(&ed.world, src);
+    t.position += f32x3(1.5, 0.0, 0.0);
+    scene.set_transform(&ed.world, dup, t);
+    scene.set_visible(&ed.world, dup, scene.get_visible(&ed.world, src));
+    if (scene.has_mesh_of(&ed.world, src))
+    {
+        scene.set_mesh(&ed.world, dup, ed.world.mesh[src.index], ed.world.material[src.index]);
+    }
+    ed.selected = dup;
+    set_status(ed, "Duplicated entity");
+    return dup;
+}
+
+pub fn delete_selected(ed: *Editor)
+{
+    if (!scene.is_alive(&ed.world, ed.selected)) { return; }
+    scene.destroy(&ed.world, ed.selected);
+    ed.selected = scene.NO_ENTITY;
+    set_status(ed, "Deleted entity");
+}
+
+pub fn focus_camera(ed: *Editor)
+{
+    if (scene.is_alive(&ed.world, ed.selected))
+    {
+        let (b, ok) = scene.world_bounds(&ed.world, ed.selected);
+        if (ok)
+        {
+            camera_frame(&ed.cam, b);
+            return;
+        }
+        let wt = scene.world_transform(&ed.world, ed.selected);
+        camera_frame(&ed.cam, f32x4(wt.position, 1.5));
+        return;
+    }
+    let (sb, ok_s) = scene.scene_bounds(&ed.world);
+    if (ok_s)
+    {
+        camera_frame(&ed.cam, sb);
+    }
+    else
+    {
+        ed.cam = default_camera();
+    }
+}
+
+pub fn toggle_play(ed: *Editor)
+{
+    if (!ed.playing)
+    {
+        if (scene.capture_snapshot(&ed.snap, &ed.world))
+        {
+            ed.playing = true;
+            ed.play_time = 0.0;
+            set_status(ed, "Play mode (snapshot captured)");
+        }
+    }
+    else
+    {
+        scene.restore_snapshot(&ed.world, &ed.snap);
+        scene.update_transforms(&ed.world);
+        ed.playing = false;
+        if (!scene.is_alive(&ed.world, ed.selected)) { ed.selected = scene.NO_ENTITY; }
+        set_status(ed, "Edit mode (snapshot restored)");
+    }
+}

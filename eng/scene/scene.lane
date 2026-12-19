@@ -1,0 +1,898 @@
+// eng.scene: CPU-side scene tables, hierarchy, assets, materials and GPU sync.
+//
+// eng.render keeps every draw table on the GPU and remembers only counts on the
+// CPU. eng.scene is the shared world layer for games and the editor: flat
+// arena-backed tables with generational Entity handles (index + generation),
+// packed u64 bitsets (1 bit per entity) for flags and dirty tracking,
+// parent-child transform propagation, snapshots (for Play-in-Editor), and
+// .lscene JSON load/save.
+
+import std.mem;
+import std.str;
+import std.bits;
+import eng.render.data;
+
+pub const NONE: u32 = 0xFFFFFFFF;
+pub const NAME_CAP: u32 = 64;
+pub const PATH_CAP: u32 = 260;
+
+pub const DEFAULT_MAX_ENTITIES: u32 = 16384;
+pub const DEFAULT_MAX_MESHES: u32 = data.MAX_MESHES;
+pub const DEFAULT_MAX_MATERIALS: u32 = data.MAX_MATERIALS;
+pub const DEFAULT_MAX_ASSETS: u32 = 512;
+
+pub struct Desc
+{
+    max_entities: u32 = DEFAULT_MAX_ENTITIES,
+    max_meshes: u32 = DEFAULT_MAX_MESHES,
+    max_materials: u32 = DEFAULT_MAX_MATERIALS,
+    max_assets: u32 = DEFAULT_MAX_ASSETS,
+}
+
+// Generational handle to an entity slot. Stale handles fail is_alive().
+pub struct Entity
+{
+    index: u32,
+    generation: u32,
+}
+
+pub const NO_ENTITY = Entity{ index = NONE, generation = 0 };
+
+pub fn is_valid(e: Entity) -> bool
+{
+    return e.index != NONE && e.generation != 0;
+}
+
+pub fn same(a: Entity, b: Entity) -> bool
+{
+    return a.index == b.index && a.generation == b.generation;
+}
+
+// Local or world TRS transform. Uniform scale matches data.Object.pos_scale.w.
+pub struct Transform
+{
+    position: f32x3,
+    rotation: f32x4,
+    scale: f32 = 1.0,
+}
+
+pub const IDENTITY_TRANSFORM = Transform{
+    position = f32x3(0.0, 0.0, 0.0),
+    rotation = f32x4(0.0, 0.0, 0.0, 1.0),
+    scale = 1.0,
+};
+
+pub enum AssetKind : u8
+{
+    file,      // .glb or .lasset on disk
+    builtin,   // procedural mesh (e.g. "cube", "sphere")
+}
+
+pub struct AssetRecord
+{
+    kind: AssetKind = .file,
+    path_len: u32 = 0,
+    first_mesh: u32 = 0,       // index in World.meshes
+    mesh_count: u32 = 0,
+    first_material: u32 = 0,   // index in World.materials
+    material_count: u32 = 0,
+    bounds: f32x4,
+    mounted: bool = false,     // true once uploaded to eng.render
+}
+
+pub struct MeshRecord
+{
+    asset: u32 = NONE,      // index in World.assets, or NONE
+    asset_mesh: u32 = 0,    // mesh index inside the asset
+    gpu_mesh: u32 = NONE,   // renderer mesh id (NONE until mounted)
+    bounds: f32x4,          // object-space bounding sphere (center, radius)
+}
+
+pub struct MaterialRecord
+{
+    name_len: u32 = 0,
+    base_color: f32x4,   // linear RGBA (0..1)
+    roughness: f32 = 0.5,
+    metallic: f32 = 0.0,
+    // bindless texture indices (0: none) and sampler, carried through edits
+    base_color_map: u16 = 0,
+    normal_map: u16 = 0,
+    metal_rough_map: u16 = 0,
+    sampler: u8 = 0,
+    gpu_material: u32 = NONE,
+    dirty: bool = true,
+}
+
+// Flat, fixed-capacity tables allocated once from an arena.
+pub struct World
+{
+    cap: u32,
+    count: u32,        // live entities
+    high_water: u32,   // highest slot index ever used + 1
+
+    // Packed per-entity bitsets (std.bits: 1 bit per entity).
+    alive: bits.Bitset,
+    visible: bits.Bitset,
+    world_visible: bits.Bitset,
+    has_mesh: bits.Bitset,
+    transform_dirty: bits.Bitset,
+    render_dirty: bits.Bitset,
+
+    // Entity metadata & hierarchy (length = cap).
+    generation: []u32,
+    parent: []u32,
+    first_child: []u32,
+    next_sibling: []u32,
+    name_bytes: []u8,   // cap * NAME_CAP
+    name_len: []u32,
+
+    // Local & world transforms (length = cap).
+    local_pos: []f32x3,
+    local_rot: []f32x4,
+    local_scale: []f32,
+    world_pos: []f32x3,
+    world_rot: []f32x4,
+    world_scale: []f32,
+
+    // Renderable binding (length = cap).
+    mesh: []u32,       // index in World.meshes
+    material: []u32,   // index in World.materials
+    gpu_row: []u32,    // row in eng.render's object table, or NONE
+
+    any_transform_dirty: bool,
+    any_render_dirty: bool,
+
+    // Free lists & traversal scratch.
+    free_slots: []u32,
+    free_count: u32,
+    free_gpu_rows: []u32,
+    free_gpu_count: u32,
+    retired_gpu_rows: []u32,
+    retired_gpu_count: u32,
+    walk_stack: []u32,
+    walk_dirty: bits.Bitset,
+
+    // Meshes, materials and assets.
+    mesh_cap: u32,
+    mesh_count: u32,
+    meshes: []MeshRecord,
+
+    material_cap: u32,
+    material_count: u32,
+    materials: []MaterialRecord,
+    material_names: []u8,   // material_cap * NAME_CAP
+
+    asset_cap: u32,
+    asset_count: u32,
+    assets: []AssetRecord,
+    asset_paths: []u8,   // asset_cap * PATH_CAP
+}
+
+// Snapshot of entity, transform, hierarchy and material state for Play-in-Editor
+// restore without re-uploading GPU meshes or re-allocating.
+pub struct Snapshot
+{
+    cap: u32,
+    count: u32,
+    high_water: u32,
+    alive: bits.Bitset,
+    visible: bits.Bitset,
+    has_mesh: bits.Bitset,
+    generation: []u32,
+    parent: []u32,
+    first_child: []u32,
+    next_sibling: []u32,
+    name_bytes: []u8,
+    name_len: []u32,
+    local_pos: []f32x3,
+    local_rot: []f32x4,
+    local_scale: []f32,
+    mesh: []u32,
+    material: []u32,
+    free_slots: []u32,
+    free_count: u32,
+    material_cap: u32,
+    material_count: u32,
+    materials: []MaterialRecord,
+    material_names: []u8,
+}
+
+pub fn create(arena: *mem.Arena, desc: Desc) -> World
+{
+    let cap = clamp(desc.max_entities, 1, data.MAX_OBJECTS);
+    let mcap = clamp(desc.max_meshes, 1, data.MAX_MESHES);
+    let mat_cap = clamp(desc.max_materials, 1, data.MAX_MATERIALS);
+    let acap = max(desc.max_assets, 1);
+
+    var w = World{
+        cap = cap,
+        count = 0,
+        high_water = 0,
+        alive = bits.create(arena, cap),
+        visible = bits.create(arena, cap),
+        world_visible = bits.create(arena, cap),
+        has_mesh = bits.create(arena, cap),
+        transform_dirty = bits.create(arena, cap),
+        render_dirty = bits.create(arena, cap),
+        generation = mem.alloc(arena, u32, u64(cap)),
+        parent = mem.alloc(arena, u32, u64(cap)),
+        first_child = mem.alloc(arena, u32, u64(cap)),
+        next_sibling = mem.alloc(arena, u32, u64(cap)),
+        name_bytes = mem.alloc(arena, u8, u64(cap) * u64(NAME_CAP)),
+        name_len = mem.alloc(arena, u32, u64(cap)),
+        local_pos = mem.alloc(arena, f32x3, u64(cap)),
+        local_rot = mem.alloc(arena, f32x4, u64(cap)),
+        local_scale = mem.alloc(arena, f32, u64(cap)),
+        world_pos = mem.alloc(arena, f32x3, u64(cap)),
+        world_rot = mem.alloc(arena, f32x4, u64(cap)),
+        world_scale = mem.alloc(arena, f32, u64(cap)),
+        mesh = mem.alloc(arena, u32, u64(cap)),
+        material = mem.alloc(arena, u32, u64(cap)),
+        gpu_row = mem.alloc(arena, u32, u64(cap)),
+        any_transform_dirty = false,
+        any_render_dirty = false,
+        free_slots = mem.alloc(arena, u32, u64(cap)),
+        free_count = 0,
+        free_gpu_rows = mem.alloc(arena, u32, u64(cap)),
+        free_gpu_count = 0,
+        retired_gpu_rows = mem.alloc(arena, u32, u64(cap)),
+        retired_gpu_count = 0,
+        walk_stack = mem.alloc(arena, u32, u64(cap)),
+        walk_dirty = bits.create(arena, cap),
+        mesh_cap = mcap,
+        mesh_count = 0,
+        meshes = mem.alloc(arena, MeshRecord, u64(mcap)),
+        material_cap = mat_cap,
+        material_count = 0,
+        materials = mem.alloc(arena, MaterialRecord, u64(mat_cap)),
+        material_names = mem.alloc(arena, u8, u64(mat_cap) * u64(NAME_CAP)),
+        asset_cap = acap,
+        asset_count = 0,
+        assets = mem.alloc(arena, AssetRecord, u64(acap)),
+        asset_paths = mem.alloc(arena, u8, u64(acap) * u64(PATH_CAP)),
+    };
+
+    for (i in 0..cap)
+    {
+        w.generation[i] = 1;
+        w.parent[i] = NONE;
+        w.first_child[i] = NONE;
+        w.next_sibling[i] = NONE;
+        w.name_len[i] = 0;
+        w.local_pos[i] = f32x3(0.0, 0.0, 0.0);
+        w.local_rot[i] = QUAT_IDENTITY;
+        w.local_scale[i] = 1.0;
+        w.world_pos[i] = f32x3(0.0, 0.0, 0.0);
+        w.world_rot[i] = QUAT_IDENTITY;
+        w.world_scale[i] = 1.0;
+        w.mesh[i] = NONE;
+        w.material[i] = NONE;
+        w.gpu_row[i] = NONE;
+    }
+    return w;
+}
+
+// Retires a GPU row so sync_render hides it (visible = 0) before recycling it.
+fn retire_gpu_row(w: *World, row: u32)
+{
+    if (row == NONE) { return; }
+    if (w.retired_gpu_count < w.cap)
+    {
+        w.retired_gpu_rows[w.retired_gpu_count] = row;
+        w.retired_gpu_count += 1;
+        w.any_render_dirty = true;
+    }
+}
+
+// Clears all entities, meshes, materials and assets. Active GPU rows are retired
+// so the next sync_render hides them.
+pub fn clear(w: *World)
+{
+    for (i in 0..w.high_water)
+    {
+        if (bits.get(&w.alive, i))
+        {
+            w.generation[i] += 1;
+            if (w.generation[i] == 0) { w.generation[i] = 1; }
+        }
+        if (w.gpu_row[i] != NONE)
+        {
+            retire_gpu_row(w, w.gpu_row[i]);
+            w.gpu_row[i] = NONE;
+        }
+        w.parent[i] = NONE;
+        w.first_child[i] = NONE;
+        w.next_sibling[i] = NONE;
+        w.name_len[i] = 0;
+        w.mesh[i] = NONE;
+        w.material[i] = NONE;
+    }
+    bits.clear_all(&w.alive);
+    bits.clear_all(&w.visible);
+    bits.clear_all(&w.world_visible);
+    bits.clear_all(&w.has_mesh);
+    bits.clear_all(&w.transform_dirty);
+    bits.clear_all(&w.render_dirty);
+    w.count = 0;
+    w.high_water = 0;
+    w.free_count = 0;
+    w.any_transform_dirty = false;
+    w.mesh_count = 0;
+    w.material_count = 0;
+    w.asset_count = 0;
+}
+
+pub fn is_alive(w: *const World, e: Entity) -> bool
+{
+    return e.index < w.cap
+        && e.generation != 0
+        && bits.get(&w.alive, e.index)
+        && w.generation[e.index] == e.generation;
+}
+
+// Returns the live Entity at slot `index`, or NO_ENTITY if empty.
+pub fn entity_at(w: *const World, index: u32) -> Entity
+{
+    if (index >= w.high_water || !bits.get(&w.alive, index)) { return NO_ENTITY; }
+    return { index = index, generation = w.generation[index] };
+}
+
+fn copy_text(dst: []u8, text: []const u8, cap: u32) -> u32
+{
+    let n = trunc(u32, min(len(text), u64(cap)));
+    for (i in 0..n) { dst[i] = text[i]; }
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// Entities
+
+pub fn spawn(w: *World, name: []const u8) -> (Entity, bool)
+{
+    var idx: u32 = NONE;
+    if (w.free_count > 0)
+    {
+        w.free_count -= 1;
+        idx = w.free_slots[w.free_count];
+    }
+    else if (w.high_water < w.cap)
+    {
+        idx = w.high_water;
+        w.high_water += 1;
+    }
+    else
+    {
+        return (NO_ENTITY, false);
+    }
+
+    bits.set(&w.alive, idx);
+    bits.set(&w.visible, idx);
+    bits.set(&w.world_visible, idx);
+    bits.clear(&w.has_mesh, idx);
+    bits.set(&w.transform_dirty, idx);
+    bits.clear(&w.render_dirty, idx);
+    w.parent[idx] = NONE;
+    w.first_child[idx] = NONE;
+    w.next_sibling[idx] = NONE;
+    let base = u64(idx) * u64(NAME_CAP);
+    w.name_len[idx] = copy_text(w.name_bytes[base..base + u64(NAME_CAP)], name, NAME_CAP);
+    w.local_pos[idx] = f32x3(0.0, 0.0, 0.0);
+    w.local_rot[idx] = QUAT_IDENTITY;
+    w.local_scale[idx] = 1.0;
+    w.world_pos[idx] = f32x3(0.0, 0.0, 0.0);
+    w.world_rot[idx] = QUAT_IDENTITY;
+    w.world_scale[idx] = 1.0;
+    w.mesh[idx] = NONE;
+    w.material[idx] = NONE;
+    w.gpu_row[idx] = NONE;
+    w.any_transform_dirty = true;
+    w.count += 1;
+
+    return ({ index = idx, generation = w.generation[idx] }, true);
+}
+
+fn unlink_from_parent(w: *World, idx: u32)
+{
+    let p = w.parent[idx];
+    if (p == NONE) { return; }
+    var cur = w.first_child[p];
+    var prev: u32 = NONE;
+    while (cur != NONE)
+    {
+        if (cur == idx)
+        {
+            if (prev == NONE)
+            {
+                w.first_child[p] = w.next_sibling[idx];
+            }
+            else
+            {
+                w.next_sibling[prev] = w.next_sibling[idx];
+            }
+            break;
+        }
+        prev = cur;
+        cur = w.next_sibling[cur];
+    }
+    w.parent[idx] = NONE;
+    w.next_sibling[idx] = NONE;
+}
+
+// Destroys `e` and its entire child subtree. Existing handles to any destroyed
+// entity immediately fail is_alive(), and their GPU rows are retired.
+pub fn destroy(w: *World, e: Entity) -> bool
+{
+    if (!is_alive(w, e)) { return false; }
+    unlink_from_parent(w, e.index);
+
+    var top: u32 = 0;
+    w.walk_stack[top] = e.index;
+    top += 1;
+    while (top > 0)
+    {
+        top -= 1;
+        let idx = w.walk_stack[top];
+        var child = w.first_child[idx];
+        while (child != NONE)
+        {
+            let next = w.next_sibling[child];
+            w.parent[child] = NONE;
+            w.next_sibling[child] = NONE;
+            w.walk_stack[top] = child;
+            top += 1;
+            child = next;
+        }
+        w.first_child[idx] = NONE;
+        bits.clear(&w.alive, idx);
+        bits.clear(&w.visible, idx);
+        bits.clear(&w.world_visible, idx);
+        bits.clear(&w.has_mesh, idx);
+        bits.clear(&w.transform_dirty, idx);
+        bits.clear(&w.render_dirty, idx);
+        w.name_len[idx] = 0;
+        w.mesh[idx] = NONE;
+        w.material[idx] = NONE;
+        if (w.gpu_row[idx] != NONE)
+        {
+            retire_gpu_row(w, w.gpu_row[idx]);
+            w.gpu_row[idx] = NONE;
+        }
+        w.generation[idx] += 1;
+        if (w.generation[idx] == 0) { w.generation[idx] = 1; }
+        w.free_slots[w.free_count] = idx;
+        w.free_count += 1;
+        w.count -= 1;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Names & visibility
+
+pub fn name_of(w: *const World, e: Entity) -> []const u8
+{
+    if (!is_alive(w, e)) { return ""; }
+    let base = u64(e.index) * u64(NAME_CAP);
+    return w.name_bytes[base..base + u64(w.name_len[e.index])];
+}
+
+pub fn set_name(w: *World, e: Entity, name: []const u8) -> bool
+{
+    if (!is_alive(w, e)) { return false; }
+    let base = u64(e.index) * u64(NAME_CAP);
+    w.name_len[e.index] = copy_text(w.name_bytes[base..base + u64(NAME_CAP)], name, NAME_CAP);
+    return true;
+}
+
+// Mutable slice and length pointer for editing an entity's name in place
+// (matches eng.ui.input_text).
+pub fn name_buf(w: *World, e: Entity) -> ([]u8, *u32, bool)
+{
+    if (!is_alive(w, e)) { return (w.name_bytes[0..0], &w.name_len[0], false); }
+    let base = u64(e.index) * u64(NAME_CAP);
+    return (w.name_bytes[base..base + u64(NAME_CAP)], &w.name_len[e.index], true);
+}
+
+pub fn get_visible(w: *const World, e: Entity) -> bool
+{
+    if (!is_alive(w, e)) { return false; }
+    return bits.get(&w.visible, e.index);
+}
+
+pub fn is_world_visible(w: *const World, e: Entity) -> bool
+{
+    if (!is_alive(w, e)) { return false; }
+    return bits.get(&w.world_visible, e.index);
+}
+
+pub fn set_visible(w: *World, e: Entity, vis: bool) -> bool
+{
+    if (!is_alive(w, e)) { return false; }
+    if (bits.get(&w.visible, e.index) == vis) { return true; }
+    bits.put(&w.visible, e.index, vis);
+    bits.set(&w.transform_dirty, e.index);
+    w.any_transform_dirty = true;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Hierarchy
+
+pub fn parent_of(w: *const World, e: Entity) -> Entity
+{
+    if (!is_alive(w, e)) { return NO_ENTITY; }
+    let p = w.parent[e.index];
+    if (p == NONE) { return NO_ENTITY; }
+    return entity_at(w, p);
+}
+
+pub fn first_child_of(w: *const World, e: Entity) -> Entity
+{
+    if (!is_alive(w, e)) { return NO_ENTITY; }
+    let c = w.first_child[e.index];
+    if (c == NONE) { return NO_ENTITY; }
+    return entity_at(w, c);
+}
+
+pub fn next_sibling_of(w: *const World, e: Entity) -> Entity
+{
+    if (!is_alive(w, e)) { return NO_ENTITY; }
+    let s = w.next_sibling[e.index];
+    if (s == NONE) { return NO_ENTITY; }
+    return entity_at(w, s);
+}
+
+// True when `node` equals `ancestor` or sits somewhere under `ancestor`.
+pub fn is_descendant(w: *const World, node: Entity, ancestor: Entity) -> bool
+{
+    if (!is_alive(w, node) || !is_alive(w, ancestor)) { return false; }
+    var cur = node.index;
+    var steps: u32 = 0;
+    while (cur != NONE && steps <= w.cap)
+    {
+        if (cur == ancestor.index) { return true; }
+        cur = w.parent[cur];
+        steps += 1;
+    }
+    return false;
+}
+
+// Reparents `child` under `new_parent` (or detaches to root when `new_parent`
+// is NO_ENTITY). Preserves local transform and rejects cycles.
+pub fn set_parent(w: *World, child: Entity, new_parent: Entity) -> bool
+{
+    if (!is_alive(w, child)) { return false; }
+    if (is_valid(new_parent))
+    {
+        if (!is_alive(w, new_parent)) { return false; }
+        if (is_descendant(w, new_parent, child)) { return false; }
+        if (w.parent[child.index] == new_parent.index) { return true; }
+    }
+    else if (w.parent[child.index] == NONE)
+    {
+        return true;
+    }
+
+    unlink_from_parent(w, child.index);
+    if (is_valid(new_parent))
+    {
+        let p = new_parent.index;
+        w.parent[child.index] = p;
+        // Append at the tail so child order stays deterministic (matches spawn/load order).
+        if (w.first_child[p] == NONE)
+        {
+            w.first_child[p] = child.index;
+        }
+        else
+        {
+            var tail = w.first_child[p];
+            while (w.next_sibling[tail] != NONE) { tail = w.next_sibling[tail]; }
+            w.next_sibling[tail] = child.index;
+        }
+        w.next_sibling[child.index] = NONE;
+    }
+    bits.set(&w.transform_dirty, child.index);
+    w.any_transform_dirty = true;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Renderables, meshes, materials and assets
+
+pub fn has_mesh_of(w: *const World, e: Entity) -> bool
+{
+    if (!is_alive(w, e)) { return false; }
+    return bits.get(&w.has_mesh, e.index);
+}
+
+pub fn set_mesh(w: *World, e: Entity, mesh_id: u32, material_id: u32) -> bool
+{
+    if (!is_alive(w, e)) { return false; }
+    if (mesh_id >= w.mesh_count || material_id >= w.material_count) { return false; }
+    bits.set(&w.has_mesh, e.index);
+    w.mesh[e.index] = mesh_id;
+    w.material[e.index] = material_id;
+    bits.set(&w.render_dirty, e.index);
+    w.any_render_dirty = true;
+    return true;
+}
+
+pub fn set_entity_material(w: *World, e: Entity, material_id: u32) -> bool
+{
+    if (!is_alive(w, e) || !bits.get(&w.has_mesh, e.index)) { return false; }
+    if (material_id >= w.material_count) { return false; }
+    w.material[e.index] = material_id;
+    bits.set(&w.render_dirty, e.index);
+    w.any_render_dirty = true;
+    return true;
+}
+
+pub fn clear_mesh(w: *World, e: Entity) -> bool
+{
+    if (!is_alive(w, e)) { return false; }
+    if (w.gpu_row[e.index] != NONE)
+    {
+        retire_gpu_row(w, w.gpu_row[e.index]);
+        w.gpu_row[e.index] = NONE;
+    }
+    bits.clear(&w.has_mesh, e.index);
+    w.mesh[e.index] = NONE;
+    w.material[e.index] = NONE;
+    bits.clear(&w.render_dirty, e.index);
+    return true;
+}
+
+pub fn add_mesh_record(
+    w: *World,
+    asset_id: u32,
+    asset_mesh: u32,
+    gpu_mesh: u32,
+    bounds: f32x4,
+) -> (u32, bool)
+{
+    if (w.mesh_count >= w.mesh_cap) { return (NONE, false); }
+    let id = w.mesh_count;
+    w.meshes[id] = {
+        asset = asset_id,
+        asset_mesh = asset_mesh,
+        gpu_mesh = gpu_mesh,
+        bounds = bounds,
+    };
+    w.mesh_count += 1;
+    return (id, true);
+}
+
+pub fn add_material(
+    w: *World,
+    name: []const u8,
+    base_color: f32x4,
+    roughness: f32,
+    metallic: f32,
+) -> (u32, bool)
+{
+    if (w.material_count >= w.material_cap) { return (NONE, false); }
+    let id = w.material_count;
+    let base = u64(id) * u64(NAME_CAP);
+    let nlen = copy_text(w.material_names[base..base + u64(NAME_CAP)], name, NAME_CAP);
+    w.materials[id] = {
+        name_len = nlen,
+        base_color = base_color,
+        roughness = clamp(roughness, 0.0, 1.0),
+        metallic = clamp(metallic, 0.0, 1.0),
+        gpu_material = NONE,
+        dirty = true,
+    };
+    w.material_count += 1;
+    return (id, true);
+}
+
+pub fn material_name(w: *const World, id: u32) -> []const u8
+{
+    if (id >= w.material_count) { return ""; }
+    let base = u64(id) * u64(NAME_CAP);
+    return w.material_names[base..base + u64(w.materials[id].name_len)];
+}
+
+pub fn set_material_name(w: *World, id: u32, name: []const u8) -> bool
+{
+    if (id >= w.material_count) { return false; }
+    let base = u64(id) * u64(NAME_CAP);
+    w.materials[id].name_len = copy_text(
+        w.material_names[base..base + u64(NAME_CAP)],
+        name,
+        NAME_CAP,
+    );
+    return true;
+}
+
+pub fn set_material_props(
+    w: *World,
+    id: u32,
+    base_color: f32x4,
+    roughness: f32,
+    metallic: f32,
+) -> bool
+{
+    if (id >= w.material_count) { return false; }
+    w.materials[id].base_color = base_color;
+    w.materials[id].roughness = clamp(roughness, 0.0, 1.0);
+    w.materials[id].metallic = clamp(metallic, 0.0, 1.0);
+    w.materials[id].dirty = true;
+    return true;
+}
+
+pub fn add_asset_record(w: *World, kind: AssetKind, path: []const u8, bounds: f32x4) -> (u32, bool)
+{
+    if (w.asset_count >= w.asset_cap) { return (NONE, false); }
+    let id = w.asset_count;
+    let base = u64(id) * u64(PATH_CAP);
+    let plen = copy_text(w.asset_paths[base..base + u64(PATH_CAP)], path, PATH_CAP);
+    w.assets[id] = {
+        kind = kind,
+        path_len = plen,
+        first_mesh = w.mesh_count,
+        mesh_count = 0,
+        first_material = w.material_count,
+        material_count = 0,
+        bounds = bounds,
+        mounted = false,
+    };
+    w.asset_count += 1;
+    return (id, true);
+}
+
+pub fn asset_path(w: *const World, id: u32) -> []const u8
+{
+    if (id >= w.asset_count) { return ""; }
+    let base = u64(id) * u64(PATH_CAP);
+    return w.asset_paths[base..base + u64(w.assets[id].path_len)];
+}
+
+pub fn find_asset(w: *const World, kind: AssetKind, path: []const u8) -> u32
+{
+    for (i in 0..w.asset_count)
+    {
+        if (w.assets[i].kind == kind && str.equal(asset_path(w, i), path)) { return i; }
+    }
+    return NONE;
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots (Play-in-Editor restore)
+
+pub fn alloc_snapshot(arena: *mem.Arena, w: *const World) -> Snapshot
+{
+    let cap = u64(w.cap);
+    let mat_cap = u64(w.material_cap);
+    return {
+        cap = w.cap,
+        count = 0,
+        high_water = 0,
+        alive = bits.create(arena, w.cap),
+        visible = bits.create(arena, w.cap),
+        has_mesh = bits.create(arena, w.cap),
+        generation = mem.alloc(arena, u32, cap),
+        parent = mem.alloc(arena, u32, cap),
+        first_child = mem.alloc(arena, u32, cap),
+        next_sibling = mem.alloc(arena, u32, cap),
+        name_bytes = mem.alloc(arena, u8, cap * u64(NAME_CAP)),
+        name_len = mem.alloc(arena, u32, cap),
+        local_pos = mem.alloc(arena, f32x3, cap),
+        local_rot = mem.alloc(arena, f32x4, cap),
+        local_scale = mem.alloc(arena, f32, cap),
+        mesh = mem.alloc(arena, u32, cap),
+        material = mem.alloc(arena, u32, cap),
+        free_slots = mem.alloc(arena, u32, cap),
+        free_count = 0,
+        material_cap = w.material_cap,
+        material_count = 0,
+        materials = mem.alloc(arena, MaterialRecord, mat_cap),
+        material_names = mem.alloc(arena, u8, mat_cap * u64(NAME_CAP)),
+    };
+}
+
+pub fn capture_snapshot(snap: *Snapshot, w: *const World) -> bool
+{
+    if (snap.cap < w.high_water || snap.material_cap < w.material_count) { return false; }
+    snap.count = w.count;
+    snap.high_water = w.high_water;
+    snap.free_count = w.free_count;
+    bits.copy_from(&snap.alive, &w.alive);
+    bits.copy_from(&snap.visible, &w.visible);
+    bits.copy_from(&snap.has_mesh, &w.has_mesh);
+    for (i in 0..w.high_water)
+    {
+        snap.generation[i] = w.generation[i];
+        snap.parent[i] = w.parent[i];
+        snap.first_child[i] = w.first_child[i];
+        snap.next_sibling[i] = w.next_sibling[i];
+        snap.name_len[i] = w.name_len[i];
+        snap.local_pos[i] = w.local_pos[i];
+        snap.local_rot[i] = w.local_rot[i];
+        snap.local_scale[i] = w.local_scale[i];
+        snap.mesh[i] = w.mesh[i];
+        snap.material[i] = w.material[i];
+    }
+    let name_total = u64(w.high_water) * u64(NAME_CAP);
+    for (i in 0..name_total) { snap.name_bytes[i] = w.name_bytes[i]; }
+    for (i in 0..w.free_count) { snap.free_slots[i] = w.free_slots[i]; }
+    snap.material_count = w.material_count;
+    for (i in 0..w.material_count) { snap.materials[i] = w.materials[i]; }
+    let mat_name_total = u64(w.material_count) * u64(NAME_CAP);
+    for (i in 0..mat_name_total) { snap.material_names[i] = w.material_names[i]; }
+    return true;
+}
+
+// Restores entity, hierarchy, transform and material tables from `snap`.
+// Retires any GPU rows on slots that are no longer rendered and marks all live
+// entities dirty so the next sync_render brings the GPU back into lockstep.
+pub fn restore_snapshot(w: *World, snap: *const Snapshot) -> bool
+{
+    if (w.cap < snap.high_water || w.material_cap < snap.material_count) { return false; }
+
+    let limit = max(w.high_water, snap.high_water);
+    for (i in 0..limit)
+    {
+        if (i < snap.high_water)
+        {
+            let keep_render = bits.get(&snap.alive, i) && bits.get(&snap.has_mesh, i);
+            if (!keep_render && w.gpu_row[i] != NONE)
+            {
+                retire_gpu_row(w, w.gpu_row[i]);
+                w.gpu_row[i] = NONE;
+            }
+            w.generation[i] = snap.generation[i];
+            w.parent[i] = snap.parent[i];
+            w.first_child[i] = snap.first_child[i];
+            w.next_sibling[i] = snap.next_sibling[i];
+            w.name_len[i] = snap.name_len[i];
+            w.local_pos[i] = snap.local_pos[i];
+            w.local_rot[i] = snap.local_rot[i];
+            w.local_scale[i] = snap.local_scale[i];
+            w.mesh[i] = snap.mesh[i];
+            w.material[i] = snap.material[i];
+        }
+        else
+        {
+            if (w.gpu_row[i] != NONE)
+            {
+                retire_gpu_row(w, w.gpu_row[i]);
+                w.gpu_row[i] = NONE;
+            }
+            w.parent[i] = NONE;
+            w.first_child[i] = NONE;
+            w.next_sibling[i] = NONE;
+            w.name_len[i] = 0;
+            w.mesh[i] = NONE;
+            w.material[i] = NONE;
+        }
+    }
+
+    bits.copy_from(&w.alive, &snap.alive);
+    bits.copy_from(&w.visible, &snap.visible);
+    bits.clear_all(&w.world_visible);
+    bits.copy_from(&w.has_mesh, &snap.has_mesh);
+    bits.copy_from(&w.transform_dirty, &snap.alive);
+    bits.copy_from(&w.render_dirty, &snap.alive);
+    bits.and_into(&w.render_dirty, &snap.has_mesh);
+
+    let name_total = u64(snap.high_water) * u64(NAME_CAP);
+    for (i in 0..name_total) { w.name_bytes[i] = snap.name_bytes[i]; }
+    w.count = snap.count;
+    w.high_water = snap.high_water;
+    w.free_count = snap.free_count;
+    for (i in 0..snap.free_count) { w.free_slots[i] = snap.free_slots[i]; }
+
+    w.material_count = snap.material_count;
+    for (i in 0..snap.material_count)
+    {
+        w.materials[i] = snap.materials[i];
+        w.materials[i].dirty = true;
+    }
+    let mat_name_total = u64(snap.material_count) * u64(NAME_CAP);
+    for (i in 0..mat_name_total) { w.material_names[i] = snap.material_names[i]; }
+
+    w.any_transform_dirty = snap.count > 0;
+    w.any_render_dirty = snap.count > 0 || w.retired_gpu_count > 0;
+    return true;
+}

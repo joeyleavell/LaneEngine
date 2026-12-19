@@ -1,0 +1,415 @@
+// eng.scene: GPU sync and asset mounting against eng.render and eng.asset.
+
+import std.mem;
+import std.str;
+import std.bits;
+import eng.render;
+import eng.render.data;
+import eng.asset;
+
+// ---------------------------------------------------------------------------
+// Packing helpers (CPU <-> eng.render.data, usable with no GPU device)
+
+pub fn pack_material(m: *const MaterialRecord) -> data.Material
+{
+    let rough = u32(round(clamp(m.roughness, 0.0, 1.0) * 255.0));
+    let metal = u32(round(clamp(m.metallic, 0.0, 1.0) * 255.0));
+    return {
+        base_color = data.pack_rgba8(m.base_color),
+        params = {
+            roughness = trunc(u8, rough),
+            metalness = trunc(u8, metal),
+            sampler = m.sampler,
+            _ = 0,
+        },
+        base_color_map = m.base_color_map,
+        normal_map = m.normal_map,
+        metal_rough_map = m.metal_rough_map,
+        _pad = 0,
+    };
+}
+
+pub fn unpack_material(m: data.Material) -> MaterialRecord
+{
+    let c = m.base_color;
+    let base_color = f32x4(
+        f32(c & 0xFF) / 255.0,
+        f32((c >> 8) & 0xFF) / 255.0,
+        f32((c >> 16) & 0xFF) / 255.0,
+        f32((c >> 24) & 0xFF) / 255.0,
+    );
+    let roughness = f32(m.params.roughness) / 255.0;
+    let metallic = f32(m.params.metalness) / 255.0;
+    return {
+        name_len = 0,
+        base_color = base_color,
+        roughness = roughness,
+        metallic = metallic,
+        base_color_map = m.base_color_map,
+        normal_map = m.normal_map,
+        metal_rough_map = m.metal_rough_map,
+        sampler = m.params.sampler,
+        gpu_material = NONE,
+        dirty = false,
+    };
+}
+
+// Host decoder for snorm16x4 packed quaternions (matches data.unpack_quat).
+fn unpack_snorm16(bits: u32) -> f32
+{
+    let s = bitcast(i32, bits << 16) >> 16;
+    return max(f32(s) / 32767.0, -1.0);
+}
+
+pub fn unpack_quat_host(v: u32x2) -> f32x4
+{
+    return quat_normalize(
+        f32x4(
+            unpack_snorm16(v.x & 0xFFFF),
+            unpack_snorm16(v.x >> 16),
+            unpack_snorm16(v.y & 0xFFFF),
+            unpack_snorm16(v.y >> 16),
+        ),
+    );
+}
+
+pub fn hidden_object() -> data.Object
+{
+    var o = data.Object{
+        pos_scale = f32x4(0.0, 0.0, 0.0, 0.0),
+        rotation = data.pack_quat(QUAT_IDENTITY),
+        _pad = 0,
+        ..
+    };
+    o.refs.visible = 0;
+    return o;
+}
+
+// Builds the eng.render.data.Object for entity slot `index`.
+// Returns an invisible object if the entity is dead, hidden, or has unmounted
+// mesh/material handles.
+pub fn object_of(w: *const World, index: u32) -> data.Object
+{
+    if (index >= w.high_water || !bits.get(&w.alive, index) || !bits.get(&w.has_mesh, index))
+    {
+        return hidden_object();
+    }
+    let mesh_id = w.mesh[index];
+    let mat_id = w.material[index];
+    if (mesh_id >= w.mesh_count || mat_id >= w.material_count) { return hidden_object(); }
+    let gpu_mesh = w.meshes[mesh_id].gpu_mesh;
+    let gpu_mat = w.materials[mat_id].gpu_material;
+    if (gpu_mesh == NONE || gpu_mat == NONE) { return hidden_object(); }
+
+    var o = data.Object{
+        pos_scale = f32x4(w.world_pos[index], w.world_scale[index]),
+        rotation = data.pack_quat(w.world_rot[index]),
+        _pad = 0,
+        ..
+    };
+    o.refs.mesh = trunc(u12, gpu_mesh);
+    o.refs.material = trunc(u12, gpu_mat);
+    o.refs.visible = u1(bits.get(&w.world_visible, index));
+    return o;
+}
+
+// ---------------------------------------------------------------------------
+// Renderer sync
+
+pub struct SyncStats
+{
+    transforms_updated: u32,
+    objects_added: u32,
+    objects_updated: u32,
+    objects_retired: u32,
+    materials_updated: u32,
+    remaining: u32,   // updates deferred to a later frame (hit data.MAX_UPDATES)
+}
+
+// Uploads any World materials that do not yet have a GPU material id.
+// Load time (calls render.add_materials, which waits for the GPU).
+pub fn upload_materials(w: *World, scratch: *mem.Arena, r: *render.Renderer) -> bool
+{
+    var pending: u32 = 0;
+    for (i in 0..w.material_count)
+    {
+        if (w.materials[i].gpu_material == NONE) { pending += 1; }
+    }
+    if (pending == 0) { return true; }
+
+    let encoded = mem.alloc(scratch, data.Material, u64(pending));
+    let ids = mem.alloc(scratch, u32, u64(pending));
+    var k: u32 = 0;
+    for (i in 0..w.material_count)
+    {
+        if (w.materials[i].gpu_material == NONE)
+        {
+            encoded[k] = pack_material(&w.materials[i]);
+            ids[k] = i;
+            k += 1;
+        }
+    }
+    let (first, ok) = render.add_materials(r, encoded);
+    if (!ok) { return false; }
+    for (i in 0..pending)
+    {
+        let id = ids[i];
+        w.materials[id].gpu_material = first + i;
+        w.materials[id].dirty = false;
+    }
+    return true;
+}
+
+// Uploads a loaded eng.asset.Asset into `r` and registers its AssetRecord,
+// MeshRecords and MaterialRecords in `w`. Returns (asset_id, ok).
+pub fn mount_asset(
+    w: *World,
+    r: *render.Renderer,
+    path: []const u8,
+    a: *const asset.Asset,
+) -> (u32, bool)
+{
+    let h = a.header;
+    if (w.asset_count >= w.asset_cap
+        || w.mesh_count + h.mesh_count > w.mesh_cap
+        || w.material_count + h.material_count > w.material_cap)
+    {
+        return (NONE, false);
+    }
+
+    let (first_gpu_mesh, first_gpu_mat, ok) = render.add_asset(r, a);
+    if (!ok) { return (NONE, false); }
+
+    let (aid, a_ok) = add_asset_record(w, .file, path, h.bounds);
+    if (!a_ok) { return (NONE, false); }
+    let first_mesh = w.mesh_count;
+    let first_mat = w.material_count;
+
+    for (m in 0..h.mesh_count)
+    {
+        let (_, m_ok) = add_mesh_record(w, aid, m, first_gpu_mesh + m, a.meshes[m].bounds);
+        if (!m_ok) { return (NONE, false); }
+    }
+
+    var name_buf: [32]u8 = undefined;
+    for (m in 0..h.material_count)
+    {
+        let rec = unpack_material(a.materials[m]);
+        // Default name "mat_<m>"
+        let n = format_indexed_name(name_buf[..], "mat_", m);
+        let (mid, mat_ok) = add_material(
+            w,
+            name_buf[0..n],
+            rec.base_color,
+            rec.roughness,
+            rec.metallic,
+        );
+        if (!mat_ok) { return (NONE, false); }
+        w.materials[mid].gpu_material = first_gpu_mat + m;
+        w.materials[mid].dirty = false;
+    }
+
+    w.assets[aid].first_mesh = first_mesh;
+    w.assets[aid].mesh_count = h.mesh_count;
+    w.assets[aid].first_material = first_mat;
+    w.assets[aid].material_count = h.material_count;
+    w.assets[aid].mounted = true;
+    return (aid, true);
+}
+
+// Writes "<prefix><n>" into `out` and returns the byte length.
+fn format_indexed_name(out: []u8, prefix: []const u8, n: u32) -> u32
+{
+    var at: u32 = 0;
+    let cap = trunc(u32, len(out));
+    for (i in 0..len(prefix))
+    {
+        if (at >= cap) { return at; }
+        out[at] = prefix[i];
+        at += 1;
+    }
+    var digits: [10]u8 = undefined;
+    var d: u32 = 0;
+    var v = n;
+    if (v == 0)
+    {
+        digits[0] = '0';
+        d = 1;
+    }
+    else
+    {
+        while (v > 0)
+        {
+            digits[d] = trunc(u8, '0' + (v % 10));
+            v /= 10;
+            d += 1;
+        }
+    }
+    while (d > 0 && at < cap)
+    {
+        d -= 1;
+        out[at] = digits[d];
+        at += 1;
+    }
+    return at;
+}
+
+// Spawns a root entity with one child entity per instance in `a` (under `place`).
+// Returns the root entity.
+pub fn spawn_asset_instances(
+    w: *World,
+    a: *const asset.Asset,
+    asset_id: u32,
+    root_name: []const u8,
+    place: Transform,
+) -> (Entity, bool)
+{
+    if (asset_id >= w.asset_count) { return (NO_ENTITY, false); }
+    let ar = w.assets[asset_id];
+    let (root, ok) = spawn(w, root_name);
+    if (!ok) { return (NO_ENTITY, false); }
+    set_transform(w, root, place);
+
+    var buf: [32]u8 = undefined;
+    for (i in 0..len(a.instances))
+    {
+        let inst = a.instances[i];
+        let nlen = format_indexed_name(buf[..], "inst_", trunc(u32, i));
+        let (child, c_ok) = spawn(w, buf[0..nlen]);
+        if (!c_ok)
+        {
+            destroy(w, root);
+            return (NO_ENTITY, false);
+        }
+        set_parent(w, child, root);
+        set_transform(
+            w,
+            child,
+            {
+                position = inst.pos_scale.xyz,
+                rotation = unpack_quat_host(inst.rotation),
+                scale = inst.pos_scale.w,
+            },
+        );
+        set_mesh(w, child, ar.first_mesh + inst.mesh, ar.first_material + inst.material);
+    }
+    return (root, true);
+}
+
+// Updates dirty transforms and pushes changed/retired entities into `r`
+// between render.begin_frame and render.end_frame.
+// If a frame exceeds data.MAX_UPDATES, remaining dirty entities stay marked
+// and flush on the following frame.
+pub fn sync_render(w: *World, r: *render.Renderer) -> SyncStats
+{
+    var stats = SyncStats{ .. };
+    stats.transforms_updated = update_transforms(w);
+
+    // 0. Push dirty materials (base_color / roughness / metallic edits).
+    for (m in 0..w.material_count)
+    {
+        let mat = &w.materials[m];
+        if (!mat.dirty || mat.gpu_material == NONE) { continue; }
+        if (!render.set_material(r, mat.gpu_material, pack_material(mat)))
+        {
+            stats.remaining += 1;
+            break;
+        }
+        mat.dirty = false;
+        stats.materials_updated += 1;
+    }
+
+    if (!w.any_render_dirty && w.retired_gpu_count == 0) { return stats; }
+
+    // 1. Hide retired GPU rows and recycle them.
+    let hidden = hidden_object();
+    while (w.retired_gpu_count > 0)
+    {
+        let row = w.retired_gpu_rows[w.retired_gpu_count - 1];
+        if (!render.set_object(r, row, hidden))
+        {
+            stats.remaining += w.retired_gpu_count;
+            break;
+        }
+        w.retired_gpu_count -= 1;
+        if (w.free_gpu_count < w.cap)
+        {
+            w.free_gpu_rows[w.free_gpu_count] = row;
+            w.free_gpu_count += 1;
+        }
+        stats.objects_retired += 1;
+    }
+
+    // 2. Push dirty live renderables (iterates only set bits via std.bits).
+    var budget_full = w.retired_gpu_count > 0;
+    var it = bits.iter(&w.render_dirty);
+    while (bits.next(&it))
+    {
+        let i = it.index;
+        if (i >= w.high_water) { break; }
+        if (!bits.get(&w.alive, i) || !bits.get(&w.has_mesh, i))
+        {
+            bits.clear(&w.render_dirty, i);
+            continue;
+        }
+        let mesh_id = w.mesh[i];
+        let mat_id = w.material[i];
+        if (mesh_id >= w.mesh_count
+            || mat_id >= w.material_count
+            || w.meshes[mesh_id].gpu_mesh == NONE
+            || w.materials[mat_id].gpu_material == NONE)
+        {
+            stats.remaining += 1;
+            continue;
+        }
+        if (budget_full)
+        {
+            stats.remaining += 1;
+            continue;
+        }
+
+        let obj = object_of(w, i);
+        if (w.gpu_row[i] == NONE)
+        {
+            if (w.free_gpu_count > 0)
+            {
+                let row = w.free_gpu_rows[w.free_gpu_count - 1];
+                if (!render.set_object(r, row, obj))
+                {
+                    budget_full = true;
+                    stats.remaining += 1;
+                    continue;
+                }
+                w.free_gpu_count -= 1;
+                w.gpu_row[i] = row;
+                stats.objects_added += 1;
+            }
+            else
+            {
+                let (row, ok) = render.add_object(r, obj);
+                if (!ok)
+                {
+                    budget_full = true;
+                    stats.remaining += 1;
+                    continue;
+                }
+                w.gpu_row[i] = row;
+                stats.objects_added += 1;
+            }
+        }
+        else
+        {
+            if (!render.set_object(r, w.gpu_row[i], obj))
+            {
+                budget_full = true;
+                stats.remaining += 1;
+                continue;
+            }
+            stats.objects_updated += 1;
+        }
+        bits.clear(&w.render_dirty, i);
+    }
+
+    w.any_render_dirty = stats.remaining > 0 || w.retired_gpu_count > 0;
+    return stats;
+}
