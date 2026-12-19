@@ -25,6 +25,10 @@ import eng.asset;
 import eng.render;
 import eng.render.data;
 import eng.render.camera;
+import eng.render.shapes;
+import eng.asset.bc;
+import eng.scene;
+import eng.audio;
 
 pub const THUMB_SIZE: u32 = 128;
 pub const RENDER_SIZE: u32 = 256;
@@ -48,6 +52,8 @@ pub struct ThumbHeader
 pub struct Thumbs
 {
     quit: u32,
+    cache_dir: Root,        // where texture references' caches are
+    cwd: Root,              // the project's folder (relative references)
     wake: u64,
     validation: bool,
     per_second: u32,
@@ -375,75 +381,6 @@ fn make_painter(t: *Thumbs, p: *Painter, arena: *mem.Arena) -> bool
     return true;
 }
 
-// Renders the job's asset into a pixel buffer and its file.
-fn paint(t: *Thumbs, p: *Painter, job: *const ThumbJob)
-{
-    let t0 = time.now_ns();
-    var d = done_of(job);
-    d.rendered = true;
-    var arena = mem.arena_reserve(16 << 30);
-    defer mem.arena_release(&arena);
-    let (a, e, msg) = asset.load(&arena, job_path(job));
-    if (e != asset.Error.ok)
-    {
-        set_message(&d.message_len, &d.message, msg);
-        t.failed += 1;
-        send_done(t, &d);
-        return;
-    }
-    var ok = render.clear_scene(&p.r);
-    if (ok)
-    {
-        let (first_mesh, first_material, added) = render.add_asset(&p.r, &a);
-        ok = added;
-        if (ok)
-        {
-            let (_, placed) = render.add_instances(
-                &p.r,
-                &arena,
-                &a,
-                first_mesh,
-                first_material,
-                f32x4(0.0, 0.0, 0.0, 1.0),
-            );
-            ok = placed;
-        }
-    }
-    if (!ok)
-    {
-        set_message(&d.message_len, &d.message, "too large for the thumbnail renderer");
-        t.failed += 1;
-        send_done(t, &d);
-        return;
-    }
-    let radius = max(a.header.bounds.w, 0.0001);
-    let view = thumb_view(a.header.bounds);
-    let eye_distance = length(view.camera_pos.xyz - a.header.bounds.xyz);
-    render.set_lighting(
-        &p.r,
-        { shadows = true, shadow_distance = eye_distance + radius, shadow_back = radius * 4.0, .. },
-    );
-    if (!render.begin_frame(&p.r) || !render.end_frame(&p.r, view) || !render.wait_idle(&p.r))
-    {
-        set_message(&d.message_len, &d.message, "the thumbnail renderer failed");
-        t.failed += 1;
-        send_done(t, &d);
-        return;
-    }
-    let (b, got) = take_buffer(t);
-    if (!got) { return; }
-    let out = thumb_pixels(t, b);
-    downsample(&p.color, render.lit_pixels(&p.r), p.sky, out);
-    thumb_file_write(&arena, job_thumb(job), job.key, out);
-    d.ok = true;
-    d.buffer = b;
-    d.ns = time.now_ns() - t0;
-    t.rendered += 1;
-    t.last_render_ns = d.ns;
-    t.render_ns += d.ns;
-    send_done(t, &d);
-}
-
 fn thumbs_loop(t: *Thumbs)
 {
     var arena = mem.arena_reserve(1 << 30);      // the renderer's
@@ -470,16 +407,21 @@ fn thumbs_loop(t: *Thumbs)
         if (t.deferred_count > 0 && now >= next_render)
         {
             let job = &t.deferred[t.deferred_at];
-            if (!p.made && !p.failed)
+            let gpu_kind = job.kind == .model || job.kind == .material || job.kind == .scene;
+            if (!gpu_kind)
+            {
+                paint_cpu(t, job);
+            }
+            else if (!p.made && !p.failed)
             {
                 p.made = make_painter(t, p, &arena);
                 p.failed = !p.made;
             }
-            if (p.made)
+            if (gpu_kind && p.made)
             {
                 paint(t, p, job);
             }
-            else
+            else if (gpu_kind)
             {
                 var d = done_of(job);
                 set_message(&d.message_len, &d.message, "no GPU for thumbnails");
@@ -500,4 +442,405 @@ fn thumbs_loop(t: *Thumbs)
         render.wait_idle(&p.r);
         render.destroy(&p.r);
     }
+}
+
+fn fail_thumb(t: *Thumbs, d: *ThumbDone, text: []const u8)
+{
+    set_message(&d.message_len, &d.message, text);
+    t.failed += 1;
+    send_done(t, d);
+}
+
+// Renders the job's asset (a model, a material on a sphere, a scene) into a
+// pixel buffer and its file.
+fn paint(t: *Thumbs, p: *Painter, job: *const ThumbJob)
+{
+    let t0 = time.now_ns();
+    var d = done_of(job);
+    d.rendered = true;
+    var arena = mem.arena_reserve(16 << 30);
+    defer mem.arena_release(&arena);
+    if (!render.clear_scene(&p.r))
+    {
+        fail_thumb(t, &d, "the thumbnail renderer failed");
+        return;
+    }
+    var bounds = f32x4(0.0, 0.0, 0.0, 1.0);
+    var scene_world: *scene.World = null;
+    var message: []const u8 = "";
+    var ok = false;
+    switch (job.kind)
+    {
+        case .model:
+        {
+            let (b, good, m) = stage_model(&p.r, &arena, job_path(job));
+            bounds = b;
+            ok = good;
+            message = m;
+        }
+        case .material:
+        {
+            let (good, m) = stage_material(t, &p.r, &arena, job_path(job));
+            ok = good;
+            message = m;
+        }
+        case .scene:
+        {
+            let (w, b, good, m) = stage_scene(t, &p.r, &arena, job_path(job));
+            scene_world = w;
+            bounds = b;
+            ok = good;
+            message = m;
+        }
+        default: { message = "not drawn by the renderer"; }
+    }
+    if (!ok)
+    {
+        fail_thumb(t, &d, message);
+        return;
+    }
+    let radius = max(bounds.w, 0.0001);
+    let view = thumb_view(bounds);
+    let eye_distance = length(view.camera_pos.xyz - bounds.xyz);
+    render.set_lighting(
+        &p.r,
+        { shadows = true, shadow_distance = eye_distance + radius, shadow_back = radius * 4.0, .. },
+    );
+    // A scene's rows arrive as row updates, a frame's worth at a time.
+    var frames: u32 = 1;
+    if (scene_world != null) { frames = 16; }
+    for (f in 0..frames)
+    {
+        if (!render.begin_frame(&p.r))
+        {
+            fail_thumb(t, &d, "the thumbnail renderer failed");
+            return;
+        }
+        var remaining: u32 = 0;
+        if (scene_world != null) { remaining = scene.sync_render(scene_world, &p.r).remaining; }
+        if (!render.end_frame(&p.r, view))
+        {
+            fail_thumb(t, &d, "the thumbnail renderer failed");
+            return;
+        }
+        if (remaining == 0 && f + 1 >= data.FRAMES) { break; }
+    }
+    if (!render.wait_idle(&p.r))
+    {
+        fail_thumb(t, &d, "the thumbnail renderer failed");
+        return;
+    }
+    let (b, got) = take_buffer(t);
+    if (!got) { return; }
+    let out = thumb_pixels(t, b);
+    downsample(&p.color, render.lit_pixels(&p.r), p.sky, out);
+    thumb_file_write(&arena, job_thumb(job), job.key, out);
+    d.ok = true;
+    d.buffer = b;
+    d.ns = time.now_ns() - t0;
+    t.rendered += 1;
+    t.last_render_ns = d.ns;
+    t.render_ns += d.ns;
+    send_done(t, &d);
+}
+
+// A model's cache, its instances placed as they are.
+fn stage_model(
+    r: *render.Renderer,
+    arena: *mem.Arena,
+    path: []const u8,
+) -> (f32x4, bool, []const u8)
+{
+    let (a, e, msg) = asset.load(arena, path);
+    if (e != asset.Error.ok) { return (f32x4(0.0), false, msg); }
+    let (first_mesh, first_material, added) = render.add_asset(r, &a);
+    if (!added) { return (f32x4(0.0), false, "too large for the thumbnail renderer"); }
+    let (_, placed) = render.add_instances(
+        r,
+        arena,
+        &a,
+        first_mesh,
+        first_material,
+        f32x4(0.0, 0.0, 0.0, 1.0),
+    );
+    if (!placed) { return (f32x4(0.0), false, "too large for the thumbnail renderer"); }
+    return (a.header.bounds, true, "");
+}
+
+// A texture reference's bindless index in the thumbnail renderer (0: none).
+fn stage_texture(t: *Thumbs, r: *render.Renderer, arena: *mem.Arena, ref: []const u8) -> u16
+{
+    if (len(ref) == 0) { return 0; }
+    var full: [PATH_CAP]u8 = undefined;
+    let n = resolve_path(root_path(&t.cwd), ref, full[..]);
+    if (n == 0) { return 0; }
+    var file: [PATH_CAP]u8 = undefined;
+    let fn_len = texture_file_of(root_path(&t.cache_dir), full[0..n], file[..]);
+    let (a, e, _) = asset.load(arena, file[0..fn_len]);
+    if (e != asset.Error.ok || len(a.textures) == 0) { return 0; }
+    let before = r.texture_count;
+    let (_, _, added) = render.add_asset(r, &a);
+    if (!added || r.texture_count == before) { return 0; }
+    return trunc(u16, r.texture_index[before]);
+}
+
+// A material on a sphere of radius 1.
+fn stage_material(
+    t: *Thumbs,
+    r: *render.Renderer,
+    arena: *mem.Arena,
+    path: []const u8,
+) -> (bool, []const u8)
+{
+    let m = new_lmat(arena);
+    let (read, msg) = load_lmat(arena, path, m);
+    if (!read) { return (false, msg); }
+    var row = data.material(m.base_color, m.roughness, m.metalness);
+    row.base_color_map = stage_texture(t, r, arena, texture_of(m, .base_color));
+    row.normal_map = stage_texture(t, r, arena, texture_of(m, .normal));
+    row.metal_rough_map = stage_texture(t, r, arena, texture_of(m, .metal_rough));
+    let (smp, sok) = render.sampler_for(r, m.sampler);
+    if (sok) { row.params.sampler = trunc(u8, smp); }
+    let rows: [1]data.Material = [row];
+    let (material, mok) = render.add_materials(r, rows[..]);
+    if (!mok) { return (false, "the thumbnail renderer failed"); }
+    let sphere = shapes.sphere(arena, 48, 96);
+    let (mesh, sp) = render.add_mesh(r, sphere.positions, sphere.attrs, sphere.indices);
+    if (!sp) { return (false, "the thumbnail renderer failed"); }
+    var o = data.Object{
+        pos_scale = f32x4(0.0, 0.0, 0.0, 1.0),
+        rotation = data.pack_quat(f32x4(0.0, 0.0, 0.0, 1.0)),
+        _pad = 0,
+        ..
+    };
+    o.refs.mesh = trunc(u12, mesh);
+    o.refs.material = trunc(u12, material);
+    o.refs.visible = 1;
+    let objects: [1]data.Object = [o];
+    let (_, placed) = render.add_objects(r, objects[..]);
+    if (!placed) { return (false, "the thumbnail renderer failed"); }
+    return (true, "");
+}
+
+// A scene (eng.scene): its file assets' caches and the builtin shapes
+// mounted, its materials uploaded, its entities bound to rows (their rows
+// arrive in the frames paint draws).
+fn stage_scene(
+    t: *Thumbs,
+    r: *render.Renderer,
+    arena: *mem.Arena,
+    path: []const u8,
+) -> (*scene.World, f32x4, bool, []const u8)
+{
+    let w = &mem.alloc(arena, scene.World, 1)[0];
+    slice(w, 1)[0] = scene.create(arena, { max_entities = 4096, .. });
+    let (err, msg) = scene.load_file(arena, w, path);
+    if (err != .ok) { return (w, f32x4(0.0), false, msg); }
+    var full: [PATH_CAP]u8 = undefined;
+    var file: [PATH_CAP]u8 = undefined;
+    var cube_mesh = scene.NONE;
+    var sphere_mesh = scene.NONE;
+    for (ai in 0..w.asset_count)
+    {
+        let ap = scene.asset_path(w, ai);
+        var first = scene.NONE;
+        if (w.assets[ai].kind == .builtin)
+        {
+            let sphere = ends_with_nocase(ap, "sphere");
+            var shape = shapes.cube(arena);
+            if (sphere) { shape = shapes.sphere(arena, 24, 48); }
+            if (sphere && sphere_mesh == scene.NONE)
+            {
+                let (m, ok) = render.add_mesh(r, shape.positions, shape.attrs, shape.indices);
+                if (ok) { sphere_mesh = m; }
+            }
+            if (!sphere && cube_mesh == scene.NONE)
+            {
+                let (m, ok) = render.add_mesh(r, shape.positions, shape.attrs, shape.indices);
+                if (ok) { cube_mesh = m; }
+            }
+            first = select(sphere, sphere_mesh, cube_mesh);
+        }
+        else
+        {
+            let n = resolve_path(root_path(&t.cwd), ap, full[..]);
+            if (n == 0) { continue; }
+            var fl = copy_text(file[..], full[0..n]);
+            if (!ends_with_nocase(full[0..n], ".lasset"))
+            {
+                fl = cache_path_into(file[..], root_path(&t.cache_dir), full[0..n]);
+            }
+            let (a, e, _) = asset.load(arena, file[0..fl]);
+            if (e != asset.Error.ok) { continue; }   // not converted yet: its entities stay undrawn
+            let (fm, _, added) = render.add_asset(r, &a);
+            if (!added) { continue; }
+            first = fm;
+        }
+        if (first == scene.NONE) { continue; }
+        for (mi in 0..w.mesh_count)
+        {
+            if (w.meshes[mi].asset == ai)
+            {
+                w.meshes[mi].gpu_mesh = first + w.meshes[mi].asset_mesh;
+            }
+        }
+        w.assets[ai].mounted = true;
+    }
+    if (!scene.upload_materials(w, arena, r) || !scene.bind_render(w, r, arena))
+    {
+        return (w, f32x4(0.0), false, "the scene does not fit the thumbnail renderer");
+    }
+    scene.update_transforms(w);
+    let (bounds, any) = scene.scene_bounds(w);
+    if (!any) { return (w, f32x4(0.0), false, "nothing in the scene is drawn"); }
+    return (w, bounds, true, "");
+}
+
+// Textures and audio are pictures made on the CPU, with no renderer.
+fn paint_cpu(t: *Thumbs, job: *const ThumbJob)
+{
+    let t0 = time.now_ns();
+    var d = done_of(job);
+    d.rendered = true;
+    let (b, got) = take_buffer(t);
+    if (!got) { return; }
+    let out = thumb_pixels(t, b);
+    var arena = mem.arena_reserve(16 << 30);
+    defer mem.arena_release(&arena);
+    var ok = false;
+    var message: []const u8 = "";
+    if (job.kind == .texture)
+    {
+        let (good, m) = picture_texture(&arena, job_path(job), job.usage, out);
+        ok = good;
+        message = m;
+    }
+    else
+    {
+        let (good, m) = picture_audio(&arena, job_path(job), out);
+        ok = good;
+        message = m;
+    }
+    if (!ok)
+    {
+        t.spare = b;
+        t.has_spare = true;
+        fail_thumb(t, &d, message);
+        return;
+    }
+    thumb_file_write(&arena, job_thumb(job), job.key, out);
+    d.ok = true;
+    d.buffer = b;
+    d.ns = time.now_ns() - t0;
+    t.rendered += 1;
+    t.last_render_ns = d.ns;
+    t.render_ns += d.ns;
+    send_done(t, &d);
+}
+
+// The texture's level nearest 128 (or above), decoded and fitted into the
+// square, keeping its shape (the rest is clear). A normal map shows as its
+// normals' colors, a metallic-roughness map as glTF shows it (roughness in
+// green, metalness in blue).
+fn picture_texture(
+    arena: *mem.Arena,
+    path: []const u8,
+    usage: Usage,
+    out: []u32,
+) -> (bool, []const u8)
+{
+    for (i in 0..len(out)) { out[i] = 0; }
+    let (a, e, msg) = asset.load(arena, path);
+    if (e != asset.Error.ok) { return (false, msg); }
+    if (len(a.textures) == 0) { return (false, "no texture in the file"); }
+    let tex = &a.textures[0];
+    var m: u32 = 0;
+    while (m + 1 < tex.mip_count)
+    {
+        let next = asset.mip_extent(tex, m + 1);
+        if (max(next.x, next.y) < THUMB_SIZE) { break; }
+        m += 1;
+    }
+    let size = asset.mip_extent(tex, m);
+    let level = asset.mip_data(a.bytes, tex, m);
+    let blocks = slice(ptr_cast(u32x4, level.ptr), len(level) / 16);
+    let texels = mem.alloc(arena, u32, u64(size.x) * u64(size.y));
+    let codec = select(tex.format == .bc5_unorm, bc.Codec.bc5_rg, bc.Codec.bc7);
+    bc.decode_level(codec, blocks, size.x, size.y, texels);
+    let scale = f32(THUMB_SIZE) / f32(max(size.x, size.y));
+    let ow = max(u32(f32(size.x) * scale), 1);
+    let oh = max(u32(f32(size.y) * scale), 1);
+    let ox = (THUMB_SIZE - ow) / 2;
+    let oy = (THUMB_SIZE - oh) / 2;
+    for (y in 0..oh)
+    {
+        for (x in 0..ow)
+        {
+            // the source texels under this pixel, averaged (a box)
+            let x0 = x * size.x / ow;
+            let x1 = max((x + 1) * size.x / ow, x0 + 1);
+            let y0 = y * size.y / oh;
+            let y1 = max((y + 1) * size.y / oh, y0 + 1);
+            var sum = u32x4(0, 0, 0, 0);
+            for (sy in y0..y1)
+            {
+                for (sx in x0..x1)
+                {
+                    let c = texels[u64(sy) * u64(size.x) + u64(sx)];
+                    sum += u32x4(c & 255, (c >> 8) & 255, (c >> 16) & 255, c >> 24);
+                }
+            }
+            let n = (x1 - x0) * (y1 - y0);
+            var c = sum / n;
+            if (tex.format == .bc5_unorm && usage == .data)
+            {
+                c = u32x4(0, c.x, c.y, 255);
+            }
+            else if (tex.format == .bc5_unorm)
+            {
+                let nx = f32(c.x) / 127.5 - 1.0;
+                let ny = f32(c.y) / 127.5 - 1.0;
+                let nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.0));
+                c = u32x4(c.x, c.y, u32(clamp(nz * 127.5 + 127.5, 0.0, 255.0)), 255);
+            }
+            out[u64((oy + y) * THUMB_SIZE + ox + x)] = c.x | (c.y << 8) | (c.z << 16) | (c.w << 24);
+        }
+    }
+    return (true, "");
+}
+
+// A waveform: per column, the lowest and highest sample (channels mixed).
+fn picture_audio(arena: *mem.Arena, path: []const u8, out: []u32) -> (bool, []const u8)
+{
+    for (i in 0..len(out)) { out[i] = 0; }
+    let (bytes, fe) = fs.read_file(arena, path);
+    if (fe != fs.Error.ok) { return (false, fs.describe(fe)); }
+    let (info, e) = audio.parse_wav(bytes);
+    if (e != audio.WavError.ok) { return (false, audio.wav_error_text(e)); }
+    let samples = mem.alloc(arena, f32, u64(info.frames) * u64(info.channels));
+    audio.decode_wav(bytes, info, samples);
+    let mid = f32(THUMB_SIZE) * 0.5;
+    let half = f32(THUMB_SIZE) * 0.42;
+    let wave: u32 = 0xFFFFA34E;   // the accent, opaque (RGBA: R in the low byte)
+    let line: u32 = 0x60FFFFFF;
+    for (x in 0..THUMB_SIZE)
+    {
+        let f0 = u64(x) * u64(info.frames) / u64(THUMB_SIZE);
+        let f1 = max(u64(x + 1) * u64(info.frames) / u64(THUMB_SIZE), f0 + 1);
+        var lo: f32 = 0.0;
+        var hi: f32 = 0.0;
+        for (f in f0..min(f1, u64(info.frames)))
+        {
+            var v: f32 = 0.0;
+            for (c in 0..u64(info.channels)) { v += samples[f * u64(info.channels) + c]; }
+            v /= f32(info.channels);
+            lo = min(lo, v);
+            hi = max(hi, v);
+        }
+        let top = u32(clamp(mid - hi * half, 0.0, f32(THUMB_SIZE - 1)));
+        let bottom = u32(clamp(mid - lo * half, 0.0, f32(THUMB_SIZE - 1)));
+        out[u64(u32(mid) * THUMB_SIZE + x)] = line;
+        for (y in top..bottom + 1) { out[u64(y * THUMB_SIZE + x)] = wave; }
+    }
+    return (true, "");
 }

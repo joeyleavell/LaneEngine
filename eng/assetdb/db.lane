@@ -30,6 +30,9 @@ const DIR_STACK: u32 = 256;
 const INDEX_MAGIC: u32 = 0x4244414C;   // "LADB"
 const INDEX_VERSION: u32 = 1;
 const FILTER_CAP: u32 = 64;
+const DEP_RING: u32 = 4096;
+pub const MAX_DEPS: u32 = 32768;       // dependency edges
+pub const GENERATED: u32 = 255;        // the root of a record a model's conversion wrote
 
 pub struct Desc
 {
@@ -42,7 +45,7 @@ pub struct Desc
     thumbs_per_second: u32 = 8,   // thumbnails rendered (cached ones load at once)
     // thumbnails copied into the atlas per poll (atlas.MAX_UPLOADS at most)
     uploads_per_poll: u32 = 4,
-    validation: bool = false,     // the thumbnail renderer's Vulkan validation
+    validation: bool = false,   // the thumbnail renderer's Vulkan validation
 }
 
 pub struct Stats
@@ -53,7 +56,8 @@ pub struct Stats
     poll_ns: u64,           // the last poll
     poll_max_ns: u64,
     worst_poll: u64,        // which poll was poll_max_ns
-    worst_parts: u64x4,     // its time in events, results, thumbnails, counting (ns)
+    // its time in events and results, thumbnails, textures and materials, counting (ns)
+    worst_parts: u64x4,
     poll_total_ns: u64,
     polls: u64,
     events: u64,            // from the watcher
@@ -87,13 +91,15 @@ pub struct Db
     frame: u64,   // polls
 
     // The records, by slot.
-    count: u32,          // slots used, up to here
+    count: u32,             // slots used, up to here
     live: u32,
     alive: []bool,
     id: []u32,
     kind: []Kind,
-    root: []u8,
-    path: []u8,          // PATH_CAP per slot
+    format: []Format,
+    root: []u8,   // the root it was found under; GENERATED for a model's materials and textures
+    parent: []u32,          // the model a generated record came from (an id), NONE
+    path: []u8,             // PATH_CAP per slot
     path_len: []u16,
     size: []u64,
     mtime: []u64,
@@ -102,21 +108,35 @@ pub struct Db
     cache: []Cache,
     info: []Info,
     info_valid: []bool,
+    meta_valid: []bool,     // the kind's table below holds this record's metadata
+    texture: []TextureInfo,
+    material: []MaterialInfo,
+    audio_info: []AudioInfo,
+    scene_info: []SceneInfo,
+    revision: []u32,        // goes up with the generation, and when something it uses changes
+    ready_before: []bool,   // it has been ready (a change since is worth telling its users)
     state: []State,
-    message: []u8,       // MESSAGE_CAP per slot
+    message: []u8,          // MESSAGE_CAP per slot
     message_len: []u32,
-    generation: []u32,   // goes up when the source changes or is converted again
-    changed_ns: []u64,   // when its pending change began (the watcher's first event), 0: none
-    latency_ns: []u64,   // the last change: first event -> ready
-    convert_ns: []u64,   // its last conversion
-    want_job: []bool,    // a job that did not fit in the ring yet
+    generation: []u32,      // goes up when the source changes or is converted again
+    changed_ns: []u64,      // when its pending change began (the watcher's first event), 0: none
+    latency_ns: []u64,      // the last change: first event -> ready
+    convert_ns: []u64,      // its last conversion
+    want_job: []bool,       // a job that did not fit in the ring yet
     job_force: []bool,
-    seen: []bool,        // scratch for scans
+    seen: []bool,           // scratch for scans
     thumb: []ThumbState,
-    thumb_slot: []u32,   // in the atlas (0: none)
-    thumb_gen: []u32,    // the generation the shown thumbnail is of
-    thumb_req: []u32,    // the generation last asked for (NONE: none)
-    wanting: u32,        // records with want_job
+    thumb_slot: []u32,      // in the atlas (0: none)
+    thumb_gen: []u32,       // the revision the shown thumbnail is of
+    thumb_req: []u32,       // the revision last asked for (NONE: none)
+    wanting: u32,           // records with want_job
+
+    // Dependencies: record dep_from (a slot) uses the file whose path hashes to
+    // dep_to (path_hash of its full path; the file may not exist).
+    dep_from: []u32,
+    dep_to: []u32,
+    dep_count: u32,
+    dep_gen: []u32,   // per slot: the generation its edges are of (NONE: none yet)
 
     by_id: []u32,   // LOOKUP: slot + 1, 0 empty
     by_path: []u32,
@@ -129,6 +149,7 @@ pub struct Db
     prior_mtime: []u64,
     prior_hash: []u32x2,
     prior_flags: []u32,   // 1: hash valid, 2: taken by a record this run
+    prior_psnr: []f32,
     prior_path: []u8,     // PATH_CAP each
     prior_path_len: []u16,
 
@@ -154,6 +175,9 @@ pub struct Db
     events: Ring,        // Event: watcher -> main
     jobs: Ring,          // Job: main -> converter
     results: Ring,       // JobResult: converter -> main
+    deps: Ring,          // Dep: converter -> main
+    loads: Ring,         // LoadJob: main -> loader
+    loaded: Ring,        // LoadDone: loader -> main
     thumb_jobs: Ring,    // ThumbJob: main -> thumbnails
     thumb_done: Ring,    // ThumbDone: thumbnails -> main
     free_pixels: Ring,   // u32: main -> thumbnails
@@ -163,11 +187,17 @@ pub struct Db
     watch_thread: cpu.Thread,
     work_thread: cpu.Thread,
     thumb_thread: cpu.Thread,
+    loader: Loader,
+    load_thread: cpu.Thread,
+    loading: bool,
     watching: bool,
     working: bool,
     thumbing: bool,
 
     atlas: Atlas,
+    gpu: Gpu,
+    sounds: Sounds,
+    cwd: Root,
     scratch_pixels: []u32,
     stats: Stats,
 }
@@ -278,9 +308,10 @@ fn root_of(db: *const Db, p: []const u8) -> u32
     return NONE;
 }
 
-fn kind_of_path(p: []const u8) -> Kind
+fn format_of_path(p: []const u8) -> Format
 {
-    return select(ends_with_nocase(p, ".lasset"), Kind.lasset, Kind.glb);
+    let (f, _) = format_of(p);
+    return f;
 }
 
 // A new record (no id yet), or NONE when the tables are full.
@@ -303,8 +334,14 @@ fn add_record(db: *Db, root: u32, p: []const u8, size: u64, mtime: u64) -> u32
     }
     db.alive[slot] = true;
     db.id[slot] = NONE;
-    db.kind[slot] = kind_of_path(p);
+    db.format[slot] = format_of_path(p);
+    db.kind[slot] = kind_of_format(db.format[slot]);
     db.root[slot] = trunc(u8, root);
+    db.parent[slot] = NONE;
+    db.meta_valid[slot] = false;
+    db.revision[slot] = 1;
+    db.ready_before[slot] = false;
+    db.dep_gen[slot] = NONE;
     set_path(db, slot, p);
     db.size[slot] = size;
     db.mtime[slot] = mtime;
@@ -348,21 +385,43 @@ fn drop_record(db: *Db, slot: u32)
     }
     free_slot(&db.atlas, db.thumb_slot[slot]);
     db.thumb_slot[slot] = 0;
+    drop_edges(db, slot);
+    gpu_forget(db, slot);
     db.alive[slot] = false;
     db.live -= 1;
     db.layout_version += 1;
 }
 
-// The cache of a .glb, named as eng.asset.cache_path names it, so games that
-// call asset.load_or_convert find it: <cache>\<stem>-<FNV-1a of the full path>.lasset.
-// A .lasset is its own data. The bytes written.
+// Gone: the record, and what its conversion generated (a model's materials and textures).
+fn remove_record(db: *Db, slot: u32)
+{
+    note(db, .removed, slot, false);
+    let id = db.id[slot];
+    drop_record(db, slot);
+    if (id == NONE) { return; }
+    for (c in 0..db.count)
+    {
+        if (db.alive[c] && db.parent[c] == id)
+        {
+            note(db, .removed, c, false);
+            drop_record(db, c);
+        }
+    }
+}
+
+// The file a record's data is read from: a source's cache (.glb, .png, .jpg),
+// else the file itself (.lasset, .lmat, .wav, .lscene). The bytes written.
 fn cache_of(db: *const Db, slot: u32, out: []u8) -> u64
 {
     let p = path_at(db, slot);
-    if (db.kind[slot] == .lasset) { return copy_text(out, p); }
+    if (!is_source(db.format[slot])) { return copy_text(out, p); }
     return cache_path_into(out, root_path(&db.cache_dir), p);
 }
 
+// The cache of a source in `dir`: <stem>-<FNV-1a of the full path>.lasset. A
+// .glb's is named as eng.asset.cache_path names it (so games calling
+// asset.load_or_convert find it): ".glb" or ".GLB" stripped. Other sources
+// lose their extension, whatever its case.
 pub fn cache_path_into(out: []u8, dir: []const u8, glb: []const u8) -> u64
 {
     var h: u64 = 0xcbf29ce484222325;
@@ -373,15 +432,18 @@ pub fn cache_path_into(out: []u8, dir: []const u8, glb: []const u8) -> u64
         if (c == '/') { c = '\\'; }
         h = (h ^ u64(c)) * 0x100000001b3;
     }
-    // asset.cache_path strips ".glb" or ".GLB" (not other cases)
-    var stem = file_name(glb);
-    if (ends_with_exact(stem, ".glb") || ends_with_exact(stem, ".GLB"))
+    var base = file_name(glb);
+    if (ends_with_exact(base, ".glb") || ends_with_exact(base, ".GLB"))
     {
-        stem = stem[0..len(stem) - 4];
+        base = base[0..len(base) - 4];
+    }
+    else if (!ends_with_nocase(base, ".glb"))
+    {
+        base = stem(glb);
     }
     var name: [PATH_CAP]u8 = undefined;
-    if (len(stem) + 24 >= u64(PATH_CAP)) { return 0; }
-    var n = copy_text(name[..], stem);
+    if (len(base) + 24 >= u64(PATH_CAP)) { return 0; }
+    var n = copy_text(name[..], base);
     name[n] = '-';
     n += 1;
     for (k in 0..u64(16))
@@ -400,14 +462,34 @@ pub fn cache_path_into(out: []u8, dir: []const u8, glb: []const u8) -> u64
 }
 
 // The thumbnail's name: the source's hash (a .lasset's header says its source's).
+// A material's and a scene's also mix in what they use, and every kind its
+// own salt, so a texture and the .lasset made from it differ.
 fn thumb_key(db: *const Db, slot: u32) -> u32x2
 {
-    let h = db.hash[slot];
-    if (h.x != 0 || h.y != 0) { return h; }
-    return u32x2(
-        path_hash(path_at(db, slot)),
-        trunc(u32, db.size[slot]) ^ trunc(u32, db.mtime[slot]),
-    );
+    var h = db.hash[slot];
+    if (h.x == 0 && h.y == 0)
+    {
+        h = u32x2(
+            path_hash(path_at(db, slot)),
+            trunc(u32, db.size[slot]) ^ trunc(u32, db.mtime[slot]),
+        );
+    }
+    h.x ^= u32(bitcast(u8, db.kind[slot])) * 0x85EBCA6B;
+    if (db.kind[slot] == .material || db.kind[slot] == .scene)
+    {
+        for (e in 0..db.dep_count)
+        {
+            if (db.dep_from[e] != slot) { continue; }
+            let t = find_hash_slot(db, db.dep_to[e]);
+            let th = select(
+                t != NONE,
+                db.hash[select(t != NONE, t, u32(0))],
+                u32x2(db.dep_to[e], 0),
+            );
+            h = u32x2((h.x ^ th.x) * 0x9E3779B1 + th.y, (h.y + th.x) * 0x85EBCA6B ^ th.y);
+        }
+    }
+    return h;
 }
 
 // ---------------------------------------------------------------------------
@@ -435,7 +517,7 @@ fn queue_job_moved(db: *Db, slot: u32, force: bool, old_cache: []const u8) -> bo
         db.job_force[slot] = db.job_force[slot] || force;
         return false;
     }
-    j.kind = db.kind[slot];
+    j.format = db.format[slot];
     j.convert = db.desc.auto_convert || force;
     j.force = force;
     j.hint_valid = db.hash_valid[slot];
@@ -477,6 +559,7 @@ fn modified(db: *Db, slot: u32, size: u64, mtime: u64, first_ns: u64)
     db.hash_valid[slot] = false;
     db.cache[slot] = .unknown;
     db.generation[slot] += 1;
+    db.revision[slot] += 1;
     db.changed_ns[slot] = first_ns;
     db.layout_version += 1;
     note(db, .modified, slot, false);
@@ -502,7 +585,7 @@ struct IndexEntry
     mtime: u64,
     hash: u32x2,
     path_len: u32,
-    _pad: u32,
+    psnr: f32,    // a texture's, from its last conversion (0: unknown)
 }
 
 fn index_path(db: *const Db, out: []u8) -> u64
@@ -541,6 +624,7 @@ fn load_index(db: *Db)
         db.prior_mtime[i] = e2.mtime;
         db.prior_hash[i] = e2.hash;
         db.prior_flags[i] = e2.flags & 1;
+        db.prior_psnr[i] = e2.psnr;
         let base = u64(i) * u64(PATH_CAP);
         for (c in 0..plen) { db.prior_path[base + c] = bytes[at + c]; }
         db.prior_path_len[i] = trunc(u16, plen);
@@ -573,6 +657,7 @@ pub fn save_index(db: *Db) -> bool
             db.size[s],
             db.mtime[s],
             db.hash[s],
+            select(db.kind[s] == .texture, db.texture[s].psnr, f32(0.0)),
             path_at(db, s),
         );
         count += 1;
@@ -589,6 +674,7 @@ pub fn save_index(db: *Db) -> bool
             db.prior_size[i],
             db.prior_mtime[i],
             db.prior_hash[i],
+            db.prior_psnr[i],
             p,
         );
         count += 1;
@@ -615,6 +701,7 @@ fn put_entry(
     size: u64,
     mtime: u64,
     hash: u32x2,
+    psnr: f32,
     p: []const u8,
 ) -> u64
 {
@@ -625,7 +712,7 @@ fn put_entry(
         mtime = mtime,
         hash = hash,
         path_len = trunc(u32, len(p)),
-        _pad = 0,
+        psnr = psnr,
     };
     let body = at + size_of(IndexEntry);
     for (i in 0..len(p)) { bytes[body + i] = p[i]; }
@@ -680,7 +767,8 @@ fn walk_root(db: *Db, r: u32, fresh_in: u32) -> (u32, u32)
                 }
                 continue;
             }
-            if (!is_asset_path(p)) { continue; }
+            let (_, is_asset) = format_of(p);
+            if (!is_asset) { continue; }
             files += 1;
             let size = found_size(&f);
             let mtime = found_mtime(&f);
@@ -738,8 +826,7 @@ fn settle(db: *Db, mask: u32, fresh: u32)
     {
         if (db.alive[s] && !db.seen[s] && ((mask >> u32(db.root[s])) & 1) != 0)
         {
-            note(db, .removed, s, false);
-            drop_record(db, s);
+            remove_record(db, s);
         }
     }
     // New: the index's id for the path, a renamed file's from the index, or a new id.
@@ -782,6 +869,7 @@ fn settle(db: *Db, mask: u32, fresh: u32)
             {
                 db.hash[f] = db.prior_hash[match];
                 db.hash_valid[f] = true;
+                db.texture[f].psnr = db.prior_psnr[match];
             }
         }
         set_id(db, f, id);
@@ -800,11 +888,20 @@ fn adopt(db: *Db, f: u32, s: u32)
     db.hash_valid[f] = db.hash_valid[s];
     db.info[f] = db.info[s];
     db.info_valid[f] = db.info_valid[s];
+    db.kind[f] = db.kind[s];
+    db.meta_valid[f] = db.meta_valid[s];
+    db.texture[f] = db.texture[s];
+    db.material[f] = db.material[s];
+    db.audio_info[f] = db.audio_info[s];
+    db.scene_info[f] = db.scene_info[s];
+    db.ready_before[f] = db.ready_before[s];
     db.generation[f] = db.generation[s] + 1;
+    db.revision[f] = db.revision[s] + 1;
     db.thumb[f] = db.thumb[s];
     db.thumb_slot[f] = db.thumb_slot[s];
-    db.thumb_gen[f] = db.generation[f];   // the same picture
-    db.thumb_req[f] = db.generation[f];
+    db.thumb_gen[f] = db.revision[f];   // the same picture
+    db.thumb_req[f] = db.revision[f];
+    gpu_move(db, s, f);
     if (db.thumb_slot[f] != 0) { db.atlas.owner[db.thumb_slot[f]] = f; }
     db.thumb_slot[s] = 0;
     drop_record(db, s);
@@ -889,7 +986,19 @@ pub fn open_with(arena: *mem.Arena, roots: []const []const u8, desc: Desc) -> (*
     db.alive = mem.alloc(arena, bool, n);
     db.id = mem.alloc(arena, u32, n);
     db.kind = mem.alloc(arena, Kind, n);
+    db.format = mem.alloc(arena, Format, n);
     db.root = mem.alloc(arena, u8, n);
+    db.parent = mem.alloc(arena, u32, n);
+    db.meta_valid = mem.alloc(arena, bool, n);
+    db.texture = mem.alloc(arena, TextureInfo, n);
+    db.material = mem.alloc(arena, MaterialInfo, n);
+    db.audio_info = mem.alloc(arena, AudioInfo, n);
+    db.scene_info = mem.alloc(arena, SceneInfo, n);
+    db.revision = mem.alloc(arena, u32, n);
+    db.ready_before = mem.alloc(arena, bool, n);
+    db.dep_gen = mem.alloc(arena, u32, n);
+    db.dep_from = mem.alloc(arena, u32, u64(MAX_DEPS));
+    db.dep_to = mem.alloc(arena, u32, u64(MAX_DEPS));
     db.path = mem.alloc(arena, u8, n * u64(PATH_CAP));
     db.path_len = mem.alloc(arena, u16, n);
     db.size = mem.alloc(arena, u64, n);
@@ -920,6 +1029,7 @@ pub fn open_with(arena: *mem.Arena, roots: []const []const u8, desc: Desc) -> (*
     db.prior_mtime = mem.alloc(arena, u64, n);
     db.prior_hash = mem.alloc(arena, u32x2, n);
     db.prior_flags = mem.alloc(arena, u32, n);
+    db.prior_psnr = mem.alloc(arena, f32, n);
     db.prior_path = mem.alloc(arena, u8, n * u64(PATH_CAP));
     db.prior_path_len = mem.alloc(arena, u16, n);
     db.changes = mem.alloc(arena, Change, u64(MAX_CHANGES));
@@ -934,6 +1044,11 @@ pub fn open_with(arena: *mem.Arena, roots: []const []const u8, desc: Desc) -> (*
     db.events = make_ring(arena, Event, EVENT_RING);
     db.jobs = make_ring(arena, Job, JOB_RING);
     db.results = make_ring(arena, JobResult, RESULT_RING);
+    db.deps = make_ring(arena, Dep, DEP_RING);
+    db.loads = make_ring(arena, LoadJob, LOAD_RING);
+    db.loaded = make_ring(arena, LoadDone, LOAD_RING);
+    make_sounds(arena, &db.sounds);
+    if (!make_root(&db.cwd, ".")) { ok = false; }
     db.thumb_jobs = make_ring(arena, ThumbJob, THUMB_RING);
     db.thumb_done = make_ring(arena, ThumbDone, THUMB_DONE_RING);
     db.free_pixels = make_ring(arena, u32, PIXEL_BUFFERS * 2);
@@ -949,6 +1064,9 @@ pub fn open_with(arena: *mem.Arena, roots: []const []const u8, desc: Desc) -> (*
     // The converter.
     db.worker.jobs = &db.jobs;
     db.worker.results = &db.results;
+    db.worker.deps = &db.deps;
+    db.worker.cache_dir = db.cache_dir;
+    db.worker.cwd = db.cwd;
     db.worker.threads = select(
         desc.convert_threads > 0,
         desc.convert_threads,
@@ -972,10 +1090,19 @@ pub fn open_with(arena: *mem.Arena, roots: []const []const u8, desc: Desc) -> (*
         db.watching = true;
     }
 
+    // The loader (texture files into the GPU's staging memory).
+    db.loader.wake = make_event(false);
+    db.loader.jobs = &db.loads;
+    db.loader.done = &db.loaded;
+    db.load_thread = cpu.spawn(arena, loader_loop, &db.loader);
+    db.loading = true;
+
     // The thumbnails.
     if (desc.thumbnails)
     {
         let t = &db.thumbs;
+        t.cache_dir = db.cache_dir;
+        t.cwd = db.cwd;
         t.wake = make_event(false);
         t.validation = desc.validation;
         t.per_second = max(desc.thumbs_per_second, 1);
@@ -1016,6 +1143,14 @@ pub fn close(db: *Db)
         close_handle(db.worker.wake);
         db.working = false;
     }
+    if (db.loading)
+    {
+        cpu.atomic_store(&db.loader.quit, 1, .release);
+        signal(db.loader.wake);
+        cpu.join(db.load_thread);
+        close_handle(db.loader.wake);
+        db.loading = false;
+    }
     if (db.thumbing)
     {
         cpu.atomic_store(&db.thumbs.quit, 1, .release);
@@ -1027,6 +1162,7 @@ pub fn close(db: *Db)
     // Results that came in meanwhile (hashes for the index).
     drain_results(db);
     save_index(db);
+    destroy_gpu(db);
     destroy_atlas(&db.atlas);
 }
 
@@ -1034,7 +1170,7 @@ pub fn close(db: *Db)
 // after open; close() frees it (before render.destroy).
 pub fn attach(db: *Db, r: *render.Renderer) -> bool
 {
-    return make_atlas(&db.atlas, r, db.scratch_pixels);
+    return make_atlas(&db.atlas, r, db.scratch_pixels) && make_gpu(db, r);
 }
 
 // ---------------------------------------------------------------------------
@@ -1058,12 +1194,14 @@ pub fn poll(db: *Db) -> []const Change
     let t2 = time.now_ns();
     drain_thumbs(db);
     let t3 = time.now_ns();
+    gpu_poll(db);
+    let t4 = time.now_ns();
     if (db.change_count > 0) { update_counts(db); }
     let ns = time.now_ns() - t0;
     if (ns > db.stats.poll_max_ns)
     {
         db.stats.worst_poll = db.frame;
-        db.stats.worst_parts = u64x4(t1 - t0, t2 - t1, t3 - t2, time.now_ns() - t3);
+        db.stats.worst_parts = u64x4(t2 - t0, t3 - t2, t4 - t3, time.now_ns() - t4);
     }
     db.stats.poll_ns = ns;
     db.stats.poll_max_ns = max(db.stats.poll_max_ns, ns);
@@ -1109,6 +1247,22 @@ fn drain_events(db: *Db)
 fn handle_event(db: *Db, e: *const Event)
 {
     let p = e.path[0..u64(e.path_len)];
+    // A texture's sidecar (<texture>.ltex): check the texture again (its usage may differ).
+    let side_from = e.from[0..u64(e.from_len)];
+    if (ends_with_nocase(p, ".ltex") || ends_with_nocase(side_from, ".ltex"))
+    {
+        let q = select(ends_with_nocase(p, ".ltex"), p, side_from);
+        let t = find_path_slot(db, q[0..len(q) - 5]);
+        if (t != NONE)
+        {
+            db.generation[t] += 1;
+            db.revision[t] += 1;
+            db.changed_ns[t] = e.first_ns;
+            note(db, .modified, t, false);
+            queue_job(db, t, false);
+        }
+        return;
+    }
     switch (e.kind)
     {
         case .rescan:
@@ -1121,8 +1275,7 @@ fn handle_event(db: *Db, e: *const Event)
             let s = find_path_slot(db, p);
             if (s != NONE)
             {
-                note(db, .removed, s, false);
-                drop_record(db, s);
+                remove_record(db, s);
                 rebuild_lookups(db);
             }
         }
@@ -1138,21 +1291,20 @@ fn handle_event(db: *Db, e: *const Event)
             let to_root = root_of(db, p);
             if (to_root == NONE)                 // moved out of every root
             {
-                note(db, .removed, s, false);
-                drop_record(db, s);
+                remove_record(db, s);
                 rebuild_lookups(db);
                 return;
             }
             let there = find_path_slot(db, p);   // renamed over another record's file
             if (there != NONE && there != s)
             {
-                note(db, .removed, there, false);
-                drop_record(db, there);
+                remove_record(db, there);
             }
             var old: [PATH_CAP]u8 = undefined;
             let on = cache_of(db, s, old[..]);
             set_path(db, s, p);
-            db.kind[s] = kind_of_path(p);
+            db.format[s] = format_of_path(p);
+            db.kind[s] = kind_of_format(db.format[s]);
             db.root[s] = trunc(u8, to_root);
             db.generation[s] += 1;
             db.changed_ns[s] = e.first_ns;
@@ -1210,6 +1362,7 @@ fn settle_new(db: *Db, f: u32)
 
 fn drain_results(db: *Db)
 {
+    drain_deps(db);
     while (true)
     {
         let (r, got) = peek(JobResult, &db.results);
@@ -1221,10 +1374,19 @@ fn drain_results(db: *Db)
 
 fn handle_result(db: *Db, r: *const JobResult)
 {
+    drain_deps(db);   // the converter sends a result's dependencies before it
     let s = r.slot;
     if (s >= db.count || !db.alive[s] || db.id[s] != r.id || db.generation[s] != r.generation)
     {
         return;   // for a version of the file that has changed since
+    }
+    let old_hash = db.hash[s];
+    let had_hash = db.hash_valid[s];
+    if (db.root[s] == trunc(u8, GENERATED) && db.size[s] == 0 && db.mtime[s] == 0 && r.mtime != 0)
+    {
+        db.size[s] = r.size;   // registered without a stat: the converter's says
+        db.mtime[s] = r.mtime;
+        db.layout_version += 1;
     }
     if (r.hash_valid && r.size == db.size[s] && r.mtime == db.mtime[s])
     {
@@ -1236,6 +1398,36 @@ fn handle_result(db: *Db, r: *const JobResult)
     {
         db.info[s] = r.info;
         db.info_valid[s] = true;
+    }
+    if (r.outcome == .ready || r.outcome == .failed)
+    {
+        if (db.kind[s] != r.kind)
+        {
+            db.kind[s] = r.kind;   // a .lasset that holds only textures
+            db.layout_version += 1;
+        }
+        if (r.meta_valid)
+        {
+            db.meta_valid[s] = true;
+            switch (r.kind)
+            {
+                case .texture:
+                {
+                    let psnr = db.texture[s].psnr;
+                    db.texture[s] = r.texture;
+                    if (r.texture.psnr == 0.0) { db.texture[s].psnr = psnr; }   // from the index
+                }
+                case .material: { db.material[s] = r.material; }
+                case .audio: { db.audio_info[s] = r.audio; }
+                case .scene: { db.scene_info[s] = r.scene; }
+                case .model: {}
+            }
+        }
+        if (db.dep_gen[s] != r.generation)   // it sent no dependencies: it uses nothing
+        {
+            drop_edges(db, s);
+            db.dep_gen[s] = r.generation;
+        }
     }
     switch (r.outcome)
     {
@@ -1261,6 +1453,17 @@ fn handle_result(db: *Db, r: *const JobResult)
                 db.changed_ns[s] = 0;
             }
             note(db, .ready, s, r.converted);
+            if (db.kind[s] == .model && db.format[s] == .glb)
+            {
+                register_generated(db, s, r.converted);
+            }
+            let changed_content = r.converted
+                || !had_hash
+                || old_hash.x != db.hash[s].x
+                || old_hash.y != db.hash[s].y;
+            if (changed_content || !db.ready_before[s]) { tell_users(db, s, db.ready_before[s]); }
+            db.ready_before[s] = true;
+            gpu_changed(db, s);
         }
         case .stale:
         {
@@ -1274,6 +1477,195 @@ fn handle_result(db: *Db, r: *const JobResult)
             note(db, .failed, s, false);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Dependencies
+
+fn drain_deps(db: *Db)
+{
+    while (true)
+    {
+        let (d, got) = peek(Dep, &db.deps);
+        if (!got) { return; }
+        let s = d.slot;
+        if (s < db.count && db.alive[s] && db.id[s] == d.id && db.generation[s] == d.generation)
+        {
+            if (db.dep_gen[s] != d.generation)   // the first of a new set: the old edges go
+            {
+                drop_edges(db, s);
+                db.dep_gen[s] = d.generation;
+            }
+            add_edge(db, s, d.hash);
+        }
+        release(&db.deps);
+    }
+}
+
+fn add_edge(db: *Db, from: u32, to: u32)
+{
+    for (e in 0..db.dep_count)
+    {
+        if (db.dep_from[e] == from && db.dep_to[e] == to) { return; }
+    }
+    if (db.dep_count >= MAX_DEPS) { return; }
+    db.dep_from[db.dep_count] = from;
+    db.dep_to[db.dep_count] = to;
+    db.dep_count += 1;
+}
+
+fn drop_edges(db: *Db, from: u32)
+{
+    var k: u32 = 0;
+    for (e in 0..db.dep_count)
+    {
+        if (db.dep_from[e] == from) { continue; }
+        db.dep_from[k] = db.dep_from[e];
+        db.dep_to[k] = db.dep_to[e];
+        k += 1;
+    }
+    db.dep_count = k;
+}
+
+// The record whose path hashes to `h` (path_hash of its full path), or NONE.
+fn find_hash_slot(db: *const Db, h: u32) -> u32
+{
+    var at = mix(h) & (LOOKUP - 1);
+    while (true)
+    {
+        let e = db.by_path[at];
+        if (e == 0) { return NONE; }
+        let s = e - 1;
+        if (db.alive[s] && path_hash(path_at(db, s)) == h) { return s; }
+        at = (at + 1) & (LOOKUP - 1);
+    }
+    return NONE;
+}
+
+// Record s's contents changed (or it appeared): what uses it learns. A
+// material rewrites its GPU row and redraws its thumbnail; a scene redraws
+// its thumbnail, and is told (Change.dependency: the editor decides what to
+// do). A file appearing for the first time (the database starting, a texture
+// converted after its material was read) only refreshes: nothing is told.
+fn tell_users(db: *Db, s: u32, tell: bool)
+{
+    let h = path_hash(path_at(db, s));
+    for (e in 0..db.dep_count)
+    {
+        if (db.dep_to[e] != h) { continue; }
+        let u = db.dep_from[e];
+        if (!db.alive[u] || u == s) { continue; }
+        if (db.kind[u] == .material || db.kind[u] == .scene)
+        {
+            db.revision[u] += 1;
+            if (tell) { note(db, .dependency, u, false); }
+            if (db.kind[u] == .material) { material_dirty(db, u); }
+        }
+    }
+}
+
+// A model's generated materials and textures as records of their own (made
+// the first time; checked again when the model was converted again).
+fn register_generated(db: *Db, s: u32, converted: bool)
+{
+    var cache: [PATH_CAP]u8 = undefined;
+    let cn = cache_of(db, s, cache[..]);
+    var name: [PATH_CAP]u8 = undefined;
+    let counts: [2]u32 = [db.info[s].textures, db.info[s].materials];
+    let what: [2]u8 = ['t', 'm'];
+    // Records it generated before under other names (it was renamed, or has fewer now) go.
+    let base_len = cn - 7;   // the cache without ".lasset": every generated name starts with it
+    for (c in 0..db.count)
+    {
+        if (!db.alive[c] || db.parent[c] != db.id[s]) { continue; }
+        let gp = path_at(db, c);
+        var keep = len(gp) > base_len
+            && same_path(gp[0..base_len], cache[0..base_len])
+            && gp[base_len] == '-';
+        if (keep)
+        {
+            let (k, kind_ok) = generated_index(gp[base_len + 1..]);
+            let w = select(gp[base_len + 1] == 't', u32(0), u32(1));
+            keep = kind_ok && k < counts[w];
+        }
+        if (!keep) { remove_record(db, c); }
+    }
+    for (w in 0..2)
+    {
+        for (k in 0..counts[w])
+        {
+            // (no stat here: the converter wrote these files, and its result for each gives its
+            // size and time)
+            let p = generated_path(cache[0..cn], what[w], k, name[..]);
+            let g = find_path_slot(db, p);
+            if (g != NONE)
+            {
+                if (converted) { modified(db, g, 0, 0, db.changed_ns[s]); }
+                continue;
+            }
+            let made = add_record(db, GENERATED, p, 0, 0);
+            if (made == NONE) { continue; }
+            db.parent[made] = db.id[s];
+            settle_new(db, made);
+        }
+    }
+}
+
+// "t12.lasset" or "m3.lmat": the number, and whether it is one of those.
+fn generated_index(tail: []const u8) -> (u32, bool)
+{
+    if (len(tail) < 2 || (tail[0] != 't' && tail[0] != 'm')) { return (0, false); }
+    var k: u32 = 0;
+    var i: u64 = 1;
+    while (i < len(tail) && tail[i] >= '0' && tail[i] <= '9')
+    {
+        k = k * 10 + u32(tail[i] - '0');
+        i += 1;
+    }
+    let ext = select(tail[0] == 't', ".lasset", ".lmat");
+    return (k, i > 1 && i + len(ext) == len(tail) && ends_with_nocase(tail, ext));
+}
+
+// The records `id` uses (their ids, into `out`; missing files are left out),
+// and how many files it names in all.
+pub fn dependencies(db: *const Db, id: u32, out: []u32) -> (u32, u32)
+{
+    let s = find_slot(db, id);
+    if (s == NONE) { return (0, 0); }
+    var n: u32 = 0;
+    var all: u32 = 0;
+    for (e in 0..db.dep_count)
+    {
+        if (db.dep_from[e] != s) { continue; }
+        all += 1;
+        let t = find_hash_slot(db, db.dep_to[e]);
+        if (t != NONE && u64(n) < len(out))
+        {
+            out[n] = db.id[t];
+            n += 1;
+        }
+    }
+    return (n, all);
+}
+
+// The records that use `id` (their ids, into `out`).
+pub fn used_by(db: *const Db, id: u32, out: []u32) -> u32
+{
+    let s = find_slot(db, id);
+    if (s == NONE) { return 0; }
+    let h = path_hash(path_at(db, s));
+    var n: u32 = 0;
+    for (e in 0..db.dep_count)
+    {
+        if (db.dep_to[e] != h || u64(n) >= len(out)) { continue; }
+        let u = db.dep_from[e];
+        if (db.alive[u])
+        {
+            out[n] = db.id[u];
+            n += 1;
+        }
+    }
+    return n;
 }
 
 fn drain_thumbs(db: *Db)
@@ -1290,7 +1682,7 @@ fn drain_thumbs(db: *Db)
         let current = s < db.count
             && db.alive[s]
             && db.id[s] == d.id
-            && db.generation[s] == d.generation;
+            && db.revision[s] == d.generation;
         if (current && d.ok && db.atlas.ready)
         {
             if (uploaded >= budget || !batch_room(&db.atlas)) { break; }   // next poll
@@ -1360,6 +1752,9 @@ pub struct Record
 {
     id: u32,
     kind: Kind,
+    format: Format,
+    generated: bool,    // written by a model's conversion (its materials, its textures)
+    parent: u32,        // that model's id (NONE)
     state: State,
     cache: Cache,
     thumb: ThumbState,
@@ -1371,8 +1766,14 @@ pub struct Record
     mtime: u64,         // FILETIME (100 ns units since 1601)
     hash: u32x2,
     hash_valid: bool,
-    info: Info,
+    info: Info,         // models (and a texture asset's header)
     info_valid: bool,
+    meta_valid: bool,   // the kind's metadata below
+    texture: TextureInfo,
+    material: MaterialInfo,
+    audio: AudioInfo,
+    scene: SceneInfo,
+    revision: u32,      // the generation, plus changes of what it uses
     message: []const u8,
     latency_ns: u64,    // its last change, first file event -> ready
     convert_ns: u64,    // its last conversion
@@ -1388,6 +1789,9 @@ pub fn get(db: *const Db, id: u32) -> (Record, bool)
         {
             id = id,
             kind = db.kind[s],
+            format = db.format[s],
+            generated = db.root[s] == trunc(u8, GENERATED),
+            parent = db.parent[s],
             state = db.state[s],
             cache = db.cache[s],
             thumb = db.thumb[s],
@@ -1401,6 +1805,12 @@ pub fn get(db: *const Db, id: u32) -> (Record, bool)
             hash_valid = db.hash_valid[s],
             info = db.info[s],
             info_valid = db.info_valid[s],
+            meta_valid = db.meta_valid[s],
+            texture = db.texture[s],
+            material = db.material[s],
+            audio = db.audio_info[s],
+            scene = db.scene_info[s],
+            revision = db.revision[s],
             message = db.message[at..at + u64(db.message_len[s])],
             latency_ns = db.latency_ns[s],
             convert_ns = db.convert_ns[s],
@@ -1420,7 +1830,13 @@ pub fn find(db: *const Db, path: []const u8) -> u32
     return db.id[s];
 }
 
-pub fn record_count(db: *const Db) -> u32 { return db.live; }
+// The records of files found in the roots (not counting what models' conversions generated).
+pub fn record_count(db: *const Db) -> u32
+{
+    var n: u32 = 0;
+    for (s in 0..db.count) { n += u32(u1(db.alive[s] && db.root[s] != trunc(u8, GENERATED))); }
+    return n;
+}
 
 // The cache (a .lasset) a ready record loads from; the bytes written into out.
 pub fn cache_path(db: *const Db, id: u32, out: []u8) -> u64
@@ -1432,14 +1848,15 @@ pub fn cache_path(db: *const Db, id: u32, out: []u8) -> u64
 
 pub enum Sort : u8 { name, size, date }
 
-pub enum KindFilter : u8 { any, glb, lasset }
+pub enum KindFilter : u8 { any, model, texture, material, audio, scene }
 
 pub struct Filter
 {
-    text: []const u8,   // the name contains it (ASCII case ignored); empty: any
+    text: []const u8,          // the name contains it (ASCII case ignored); empty: any
     kind: KindFilter = .any,
     sort: Sort = .name,
     descending: bool = false,
+    generated: bool = false,   // also what models' conversions wrote (their materials and textures)
 }
 
 fn contains_nocase(hay: []const u8, needle: []const u8) -> bool
@@ -1509,6 +1926,7 @@ fn same_filter(db: *const Db, f: *const Filter) -> bool
         && v.kind == f.kind
         && v.sort == f.sort
         && v.descending == f.descending
+        && v.generated == f.generated
         && str_equal(v.text, f.text);
 }
 
@@ -1542,6 +1960,7 @@ pub fn view(db: *Db, f: *const Filter) -> []const u32
         kind = f.kind,
         sort = f.sort,
         descending = f.descending,
+        generated = f.generated,
     };
     db.view_valid = true;
     db.view_version = db.layout_version;
@@ -1549,8 +1968,11 @@ pub fn view(db: *Db, f: *const Filter) -> []const u32
     for (s in 0..db.count)
     {
         if (!db.alive[s] || db.id[s] == NONE) { continue; }
-        if (f.kind == .glb && db.kind[s] != .glb) { continue; }
-        if (f.kind == .lasset && db.kind[s] != .lasset) { continue; }
+        if (f.kind != .any && u32(bitcast(u8, f.kind)) != u32(bitcast(u8, db.kind[s])) + 1)
+        {
+            continue;
+        }
+        if (!f.generated && db.root[s] == trunc(u8, GENERATED)) { continue; }
         if (!contains_nocase(file_name(path_at(db, s)), f.text)) { continue; }
         db.view_slots[n] = s;
         n += 1;
@@ -1613,19 +2035,22 @@ pub fn request_thumbnail(db: *Db, id: u32) -> bool
 {
     let s = find_slot(db, id);
     if (s == NONE || !db.thumbing || db.state[s] != .ready) { return false; }
-    if (db.thumb_req[s] == db.generation[s]) { return true; }   // asked already
+    if (db.thumb_req[s] == db.revision[s]) { return true; }   // asked already
     let (j, room) = reserve(ThumbJob, &db.thumb_jobs);
     if (!room) { return false; }
+    j.kind = db.kind[s];
+    j.format = db.format[s];
+    j.usage = db.texture[s].usage;
     j.slot = s;
     j.id = id;
-    j.generation = db.generation[s];
+    j.generation = db.revision[s];
     j.key = thumb_key(db, s);
     j.path_len = trunc(u16, cache_of(db, s, j.path[..]));
     j.thumb_len = trunc(u16, thumb_path_into(j.thumb[..], root_path(&db.thumb_dir), j.key));
     commit(&db.thumb_jobs);
     signal(db.thumbs.wake);
-    db.thumb_req[s] = db.generation[s];
-    if (db.thumb[s] != .ready || db.thumb_gen[s] != db.generation[s]) { db.thumb[s] = .loading; }
+    db.thumb_req[s] = db.revision[s];
+    if (db.thumb[s] != .ready || db.thumb_gen[s] != db.revision[s]) { db.thumb[s] = .loading; }
     return true;
 }
 
@@ -1646,7 +2071,7 @@ pub fn thumbnail(db: *Db, id: u32) -> Thumb
     t.state = db.thumb[s];
     let k = db.thumb_slot[s];
     if (k != 0) { db.atlas.used[k] = db.frame; }
-    if (db.atlas.ready && db.state[s] == .ready && db.thumb_req[s] != db.generation[s])
+    if (db.atlas.ready && db.state[s] == .ready && db.thumb_req[s] != db.revision[s])
     {
         request_thumbnail(db, id);
         t.state = db.thumb[s];
@@ -1670,8 +2095,12 @@ pub fn thumbnail(db: *Db, id: u32) -> Thumb
 pub fn convert(db: *Db, id: u32, force: bool) -> bool
 {
     let s = find_slot(db, id);
-    if (s == NONE || db.kind[s] != .glb) { return false; }
-    if (force) { db.generation[s] += 1; }
+    if (s == NONE || !is_source(db.format[s])) { return false; }
+    if (force)
+    {
+        db.generation[s] += 1;
+        db.revision[s] += 1;
+    }
     queue_job(db, s, force);
     return true;
 }

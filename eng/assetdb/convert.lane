@@ -1,20 +1,33 @@
 // eng.assetdb: the converter thread.
 //
-// Takes Jobs from the main thread (a ring), checks each source's cache and
-// converts it when asked, and sends JobResults back (another ring). It has a
-// cpu.Pool of its own for eng.asset's converter (half the cores by default, so
-// a conversion leaves the main thread's frames some room), and a fresh arena
-// per job (released after: a 70 MB model's memory does not stay).
+// Takes Jobs from the main thread (a ring) and sends JobResults back
+// (another ring), with the asset's dependencies (Dep, a third ring) before
+// each result. What a job does depends on the file:
 //
-// A cache is written to a temporary file and moved over the old one, so a
-// reader (the thumbnail thread, a game loading it) sees the old cache or the
-// new one, never part of one.
+//   .glb        the cache checked, converted when stale (eng.asset.convert);
+//               its materials written out as .lmat files and its textures as
+//               texture .lasset files beside the cache (<cache stem>-m<k>.lmat,
+//               -t<k>.lasset), which it depends on
+//   .png .jpg   the cache checked, converted when stale (asset.convert_image),
+//               with the usage its name or its .ltex sidecar gives
+//   .lasset     its header read: a model, or a texture when it holds only textures
+//   .lmat       read (lmat.lane): its constants and textures (dependencies)
+//   .wav        its header read (eng.audio's parser): length, rate, channels
+//   .lscene     read: its entity count, and the files it uses (dependencies)
+//
+// It has a cpu.Pool of its own for the converters (half the cores by
+// default, so a conversion leaves the main thread's frames some room), and a
+// fresh arena per job. Caches and generated files are written to a temporary
+// file and moved over the old one, so a reader sees the old file or the new
+// one, never part of one.
 
 import std.cpu;
 import std.mem;
 import std.fs;
 import std.time;
 import eng.asset;
+import eng.asset.json;
+import eng.audio;
 
 pub struct Worker
 {
@@ -24,6 +37,9 @@ pub struct Worker
     threads: u32,     // the pool's
     jobs: *Ring,      // Job
     results: *Ring,   // JobResult
+    deps: *Ring,      // Dep
+    cache_dir: Root,
+    cwd: Root,        // the project's folder: relative paths in .lmat and .lscene files start here
     done: u32,        // jobs finished
     converted: u32,
 }
@@ -31,6 +47,17 @@ pub struct Worker
 fn send(w: *Worker, r: *const JobResult)
 {
     while (!push(JobResult, w.results, r))   // the main thread drains it every poll
+    {
+        if (cpu.atomic_load(&w.quit, .acquire) != 0) { return; }
+        sleep_ms(1);
+    }
+}
+
+// That the job's asset uses the file at `full` (a full path).
+fn send_dep(w: *Worker, r: *const JobResult, full: []const u8)
+{
+    let d = Dep{ slot = r.slot, id = r.id, generation = r.generation, hash = path_hash(full) };
+    while (!push(Dep, w.deps, &d))
     {
         if (cpu.atomic_load(&w.quit, .acquire) != 0) { return; }
         sleep_ms(1);
@@ -45,12 +72,52 @@ fn fail(w: *Worker, r: *JobResult, text: []const u8, t0: u64)
     send(w, r);
 }
 
+fn done(w: *Worker, r: *JobResult, t0: u64)
+{
+    r.outcome = .ready;
+    r.total_ns = time.now_ns() - t0;
+    send(w, r);
+}
+
 // Reads a .lasset's header; false when it is missing or not of this format.
 fn read_header(path: []const u8, h: *asset.Header) -> bool
 {
     let bytes = slice(ptr_cast(u8, h), size_of(asset.Header));
     let (n, ok) = read_prefix(path, bytes);
     return ok && u64(n) == size_of(asset.Header) && header_current(h);
+}
+
+// The first texture record of a .lasset (after reading its header and section table).
+fn read_first_texture(path: []const u8, t: *asset.Texture) -> bool
+{
+    var head: [512]u8 = undefined;
+    let (n, ok) = read_prefix(path, head[..]);
+    if (!ok || u64(n) < size_of(asset.Header)) { return false; }
+    let h = slice(ptr_cast(asset.Header, &head[0]), 1)[0];
+    let table_end = size_of(asset.Header) + u64(h.section_count) * size_of(asset.Section);
+    if (h.section_count > 16 || table_end > u64(n)) { return false; }
+    let table = slice(ptr_cast(asset.Section, &head[size_of(asset.Header)]), u64(h.section_count));
+    for (i in 0..u64(h.section_count))
+    {
+        if (table[i].kind == .textures && table[i].count > 0)
+        {
+            let at = u64(table[i].offset);
+            if (at + size_of(asset.Texture) <= u64(n))
+            {
+                slice(t, 1)[0] = slice(ptr_cast(asset.Texture, &head[at]), 1)[0];
+                return true;
+            }
+            // a model's textures section is far into the file: read up to it
+            var arena = mem.arena_reserve(1 << 30);
+            defer mem.arena_release(&arena);
+            let big = mem.alloc(&arena, u8, at + size_of(asset.Texture));
+            let (m, ok2) = read_prefix(path, big);
+            if (!ok2 || u64(m) < len(big)) { return false; }
+            slice(t, 1)[0] = slice(ptr_cast(asset.Texture, &big[at]), 1)[0];
+            return true;
+        }
+    }
+    return false;
 }
 
 fn matches(h: *const asset.Header, hash: u32x2, size: u64) -> bool
@@ -60,6 +127,89 @@ fn matches(h: *const asset.Header, hash: u32x2, size: u64) -> bool
         && h.source_size.x == trunc(u32, size)
         && h.source_size.y == trunc(u32, size >> 32);
 }
+
+fn texture_info(t: *const asset.Texture, usage: Usage, source_bytes: u64) -> TextureInfo
+{
+    var bytes: u64 = 0;
+    for (m in 0..min(t.mip_count, asset.MAX_MIPS)) { bytes += asset.mip_bytes(t, m); }
+    return {
+        width = t.width,
+        height = t.height,
+        mips = t.mip_count,
+        format = t.format,
+        usage = usage,
+        source_bytes = source_bytes,
+        gpu_bytes = bytes,
+        psnr = 0.0,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+
+// `p` (relative to the project's folder, or absolute) as a full path, in `out`.
+pub fn resolve_path(cwd: []const u8, p: []const u8, out: []u8) -> u64
+{
+    var joined: [PATH_CAP]u8 = undefined;
+    var src = p;
+    let absolute = (len(p) > 1 && p[1] == ':') || (len(p) > 0 && (p[0] == '\\' || p[0] == '/'));
+    if (!absolute)
+    {
+        let n = join(joined[..], cwd, p);
+        if (n == 0) { return 0; }
+        src = joined[0..n];
+    }
+    return u64(full_path(src, out));
+}
+
+// `full` relative to the project's folder when it is under it (else as it is), in `out`.
+pub fn project_relative(cwd: []const u8, full: []const u8, out: []u8) -> u64
+{
+    if (is_under(full, cwd) && len(full) > len(cwd) + 1)
+    {
+        return copy_text(out, full[len(cwd) + 1..]);
+    }
+    return copy_text(out, full);
+}
+
+// The file a texture reference loads: a .lasset as it is, a .png or .jpg's cache.
+pub fn texture_file_of(cache_dir: []const u8, full: []const u8, out: []u8) -> u64
+{
+    if (ends_with_nocase(full, ".lasset")) { return copy_text(out, full); }
+    return cache_path_into(out, cache_dir, full);
+}
+
+// A texture's usage: its .ltex sidecar's, else its name's.
+fn usage_of(path: []const u8) -> Usage
+{
+    var side: [PATH_CAP]u8 = undefined;
+    let n = copy_text(side[..], path);
+    let ext = ".ltex";
+    if (n + len(ext) >= u64(PATH_CAP)) { return usage_by_name(path); }
+    for (i in 0..len(ext)) { side[n + i] = ext[i]; }
+    let sp = side[0..n + len(ext)];
+    if (!stat(sp).exists) { return usage_by_name(path); }
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    let (bytes, e) = fs.read_file(&arena, sp);
+    if (e != fs.Error.ok) { return usage_by_name(path); }
+    let (parsed, ok) = json.parse(&arena, bytes);
+    if (!ok) { return usage_by_name(path); }
+    let u = json.get(&parsed, 0, "usage");
+    if (json.string_is(&parsed, u, "normal")) { return .normal; }
+    if (json.string_is(&parsed, u, "data")) { return .data; }
+    if (json.string_is(&parsed, u, "color")) { return .color; }
+    return usage_by_name(path);
+}
+
+// The usage salts a texture's source hash: changing it makes the cache stale.
+fn salted(h: u32x2, f: Format, usage: Usage) -> u32x2
+{
+    if (f != .png && f != .jpg) { return h; }
+    return u32x2(h.x ^ (u32(bitcast(u8, usage)) * 0x9E3779B9), h.y);
+}
+
+// ---------------------------------------------------------------------------
 
 fn worker_loop(w: *Worker)
 {
@@ -91,31 +241,10 @@ fn run_job(w: *Worker, pool: *cpu.Pool, job: *const Job)
         generation = job.generation,
         size = job.size,
         mtime = job.mtime,
+        kind = kind_of_format(job.format),
         ..
     };
     let path = job.path[0..u64(job.path_len)];
-    let cache = job.cache[0..u64(job.cache_len)];
-    var h = asset.Header{ .. };
-
-    // A .lasset is its own data: its header is all there is to check.
-    if (job.kind == .lasset)
-    {
-        if (!read_header(path, &h))
-        {
-            fail(w, &r, "not a .lasset file of this version", t0);
-            return;
-        }
-        r.info = info_of(&h);
-        r.info_valid = true;
-        r.hash = h.source_hash;
-        r.hash_valid = true;
-        r.cache = .current;
-        r.outcome = .ready;
-        r.total_ns = time.now_ns() - t0;
-        send(w, &r);
-        return;
-    }
-
     let st = stat(path);
     if (!st.exists || st.directory)
     {
@@ -124,6 +253,205 @@ fn run_job(w: *Worker, pool: *cpu.Pool, job: *const Job)
     }
     r.size = st.size;
     r.mtime = st.mtime;
+    switch (job.format)
+    {
+        case .lasset: { inspect_lasset(w, &r, path, t0); }
+        case .lmat: { inspect_lmat(w, pool, &r, path, t0); }
+        case .wav: { inspect_wav(w, pool, &r, path, t0); }
+        case .lscene: { inspect_scene(w, pool, &r, path, t0); }
+        case .glb, .png, .jpg: { convert_source(w, pool, job, &r, path, t0); }
+    }
+}
+
+// A .lasset is its own data: its header is all there is to check.
+fn inspect_lasset(w: *Worker, r: *JobResult, path: []const u8, t0: u64)
+{
+    var h = asset.Header{ .. };
+    if (!read_header(path, &h))
+    {
+        fail(w, r, "not a .lasset file of this version", t0);
+        return;
+    }
+    r.info = info_of(&h);
+    r.info_valid = true;
+    r.hash = h.source_hash;
+    r.hash_valid = true;
+    r.cache = .current;
+    if (h.mesh_count == 0 && h.texture_count > 0)
+    {
+        r.kind = .texture;
+        var t = asset.Texture{ .. };
+        if (read_first_texture(path, &t))
+        {
+            // BC5 is a normal map, or metallic-roughness when the name says so
+            var usage = Usage.color;
+            if (t.format == .bc5_unorm)
+            {
+                usage = select(usage_by_name(path) == .data, Usage.data, Usage.normal);
+            }
+            r.texture = texture_info(&t, usage, 0);
+            r.meta_valid = true;
+        }
+    }
+    done(w, r, t0);
+}
+
+fn read_whole(
+    w: *Worker,
+    pool: *cpu.Pool,
+    r: *JobResult,
+    arena: *mem.Arena,
+    path: []const u8,
+    t0: u64,
+) -> ([]u8, bool)
+{
+    let t1 = time.now_ns();
+    let (bytes, fe) = fs.read_file(arena, path);
+    if (fe != fs.Error.ok)
+    {
+        fail(w, r, fs.describe(fe), t0);
+        return (bytes, false);
+    }
+    let t2 = time.now_ns();
+    r.read_ns = t2 - t1;
+    r.hash = asset.hash(pool, arena, bytes);
+    r.hash_ns = time.now_ns() - t2;
+    r.hash_valid = true;
+    r.size = len(bytes);
+    r.cache = .current;
+    return (bytes, true);
+}
+
+fn inspect_lmat(w: *Worker, pool: *cpu.Pool, r: *JobResult, path: []const u8, t0: u64)
+{
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    let (bytes, ok) = read_whole(w, pool, r, &arena, path, t0);
+    if (!ok) { return; }
+    let m = new_lmat(&arena);
+    let (read, message) = read_lmat(&arena, bytes, m);
+    if (!read)
+    {
+        fail(w, r, message, t0);
+        return;
+    }
+    var info = MaterialInfo{
+        base_color = m.base_color,
+        roughness = m.roughness,
+        metalness = m.metalness,
+        sampler = m.sampler,
+        alpha = m.alpha,
+        double_sided = m.double_sided,
+        ..
+    };
+    var full: [PATH_CAP]u8 = undefined;
+    for (s in 0..SLOTS)
+    {
+        let t = &m.textures[s];
+        info.textures[s] = 0;
+        if (t.len == 0) { continue; }
+        let n = resolve_path(root_path(&w.cwd), t.path[0..u64(t.len)], full[..]);
+        if (n == 0)
+        {
+            info.missing += 1;
+            continue;
+        }
+        info.textures[s] = path_hash(full[0..n]);
+        if (!stat(full[0..n]).exists) { info.missing += 1; }
+        send_dep(w, r, full[0..n]);
+    }
+    r.material = info;
+    r.meta_valid = true;
+    done(w, r, t0);
+}
+
+fn inspect_wav(w: *Worker, pool: *cpu.Pool, r: *JobResult, path: []const u8, t0: u64)
+{
+    var arena = mem.arena_reserve(4 << 30);
+    defer mem.arena_release(&arena);
+    let (bytes, ok) = read_whole(w, pool, r, &arena, path, t0);
+    if (!ok) { return; }
+    let (info, e) = audio.parse_wav(bytes);
+    if (e != audio.WavError.ok)
+    {
+        fail(w, r, audio.wav_error_text(e), t0);
+        return;
+    }
+    r.audio = {
+        frames = info.frames,
+        rate = info.rate,
+        channels = info.channels,
+        bits = info.bits,
+        float = info.float,
+        seconds = f32(info.frames) / f32(max(info.rate, 1)),
+    };
+    r.meta_valid = true;
+    done(w, r, t0);
+}
+
+fn inspect_scene(w: *Worker, pool: *cpu.Pool, r: *JobResult, path: []const u8, t0: u64)
+{
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    let (bytes, ok) = read_whole(w, pool, r, &arena, path, t0);
+    if (!ok) { return; }
+    let (parsed, pok) = json.parse(&arena, bytes);
+    if (!pok || !json.is(&parsed, 0, .object))
+    {
+        fail(w, r, "not a .lscene file (not JSON)", t0);
+        return;
+    }
+    let j = &parsed;
+    if (json.uint_or(j, json.get(j, 0, "version"), 0) != 1)
+    {
+        fail(w, r, "not .lscene version 1", t0);
+        return;
+    }
+    let assets = json.get(j, 0, "assets");
+    let ents = json.get(j, 0, "entities");
+    let meshes = json.get(j, 0, "meshes");
+    let mats = json.get(j, 0, "materials");
+    r.scene = {
+        entities = select(json.is(j, ents, .array), json.length(j, ents), u32(0)),
+        assets = select(json.is(j, assets, .array), json.length(j, assets), u32(0)),
+        meshes = select(json.is(j, meshes, .array), json.length(j, meshes), u32(0)),
+        materials = select(json.is(j, mats, .array), json.length(j, mats), u32(0)),
+    };
+    r.meta_valid = true;
+    if (json.is(j, assets, .array))
+    {
+        var e = json.first(j, assets);
+        var raw: [PATH_CAP]u8 = undefined;
+        var full: [PATH_CAP]u8 = undefined;
+        for (i in 0..r.scene.assets)
+        {
+            let p = json.get(j, e, "path");
+            if (!json.string_is(j, json.get(j, e, "kind"), "builtin") && json.is(j, p, .string))
+            {
+                let rn = unescape(json.text_of(j, p), raw[..]);
+                let n = resolve_path(root_path(&w.cwd), raw[0..rn], full[..]);
+                if (n > 0) { send_dep(w, r, full[0..n]); }
+            }
+            e = json.next(j, e);
+        }
+    }
+    done(w, r, t0);
+}
+
+// .glb, .png and .jpg: the cache checked, and converted when stale.
+fn convert_source(
+    w: *Worker,
+    pool: *cpu.Pool,
+    job: *const Job,
+    r: *JobResult,
+    path: []const u8,
+    t0: u64,
+)
+{
+    let cache = job.cache[0..u64(job.cache_len)];
+    let texture = job.format != .glb;
+    let usage = select(texture, usage_of(path), Usage.color);
+    var h = asset.Header{ .. };
 
     // A renamed source: its old cache is still good for it (same bytes).
     if (job.old_cache_len > 0)
@@ -132,21 +460,17 @@ fn run_job(w: *Worker, pool: *cpu.Pool, job: *const Job)
         if (!stat(cache).exists && stat(old).exists) { replace_file(old, cache); }
     }
 
-    var cache_ok = read_header(cache, &h);
+    let cache_ok = read_header(cache, &h);
     r.cache = select(cache_ok, Cache.stale, Cache.missing);
     // The hash from the index, while the file has not changed since: no read.
-    if (!job.force && job.hint_valid && job.size == st.size && job.mtime == st.mtime)
+    if (!job.force && job.hint_valid && job.size == r.size && job.mtime == r.mtime)
     {
         r.hash = job.hint;
         r.hash_valid = true;
-        if (cache_ok && matches(&h, job.hint, st.size))
+        if (cache_ok && matches(&h, salted(job.hint, job.format, usage), r.size))
         {
             r.cache = .current;
-            r.info = info_of(&h);
-            r.info_valid = true;
-            r.outcome = .ready;
-            r.total_ns = time.now_ns() - t0;
-            send(w, &r);
+            finish_current(w, r, &h, cache, usage, t0);
             return;
         }
     }
@@ -154,81 +478,281 @@ fn run_job(w: *Worker, pool: *cpu.Pool, job: *const Job)
     var arena = mem.arena_reserve(16 << 30);   // address space; pages as used
     defer mem.arena_release(&arena);
     let t1 = time.now_ns();
-    let (glb, fe) = fs.read_file(&arena, path);
+    let (src, fe) = fs.read_file(&arena, path);
     if (fe != fs.Error.ok)
     {
-        fail(w, &r, fs.describe(fe), t0);
+        fail(w, r, fs.describe(fe), t0);
         return;
     }
     let t2 = time.now_ns();
-    let hash = asset.hash(pool, &arena, glb);
+    let hash = asset.hash(pool, &arena, src);
     r.read_ns = t2 - t1;
     r.hash_ns = time.now_ns() - t2;
     r.hash = hash;
     r.hash_valid = true;
-    r.size = len(glb);
-    if (!job.force && cache_ok && matches(&h, hash, len(glb)))
+    r.size = len(src);
+    let key = salted(hash, job.format, usage);
+    if (!job.force && cache_ok && matches(&h, key, len(src)))
     {
         r.cache = .current;
-        r.info = info_of(&h);
-        r.info_valid = true;
-        r.outcome = .ready;
-        r.total_ns = time.now_ns() - t0;
-        send(w, &r);
+        finish_current(w, r, &h, cache, usage, t0);
         return;
     }
     if (!job.convert && !job.force)
     {
         r.outcome = .stale;
         r.total_ns = time.now_ns() - t0;
-        send(w, &r);
+        send(w, r);
         return;
     }
 
-    var started = r;
+    var started = slice(r, 1)[0];
     started.outcome = .started;
     send(w, &started);
 
     let t3 = time.now_ns();
-    let converted = asset.convert(&arena, pool, glb);
-    if (!converted.ok)
+    var bytes: []u8 = mem.alloc(&arena, u8, 0);
+    var psnr: f64 = 0.0;
+    if (texture)
     {
-        fail(w, &r, converted.message, t0);
-        return;
+        let role = select(
+            usage == .normal,
+            asset.Role.normal,
+            select(usage == .data, asset.Role.metal_rough, asset.Role.color),
+        );
+        let c = asset.convert_image(&arena, pool, src, role);
+        if (!c.ok)
+        {
+            fail(w, r, c.message, t0);
+            return;
+        }
+        bytes = c.bytes;
+        psnr = c.psnr;
     }
-    asset.set_source_hash(converted.bytes, hash);
-    let (a, e) = asset.open(converted.bytes);
+    else
+    {
+        let c = asset.convert(&arena, pool, src);
+        if (!c.ok)
+        {
+            fail(w, r, c.message, t0);
+            return;
+        }
+        bytes = c.bytes;
+    }
+    asset.set_source_hash(bytes, key);
+    let (a, e) = asset.open(bytes);
     if (e != asset.Error.ok)
     {
-        fail(w, &r, asset.describe(e), t0);
+        fail(w, r, asset.describe(e), t0);
         return;
     }
     r.convert_ns = time.now_ns() - t3;
-
-    // Written beside the cache, then moved over it.
-    var tmp: [PATH_CAP]u8 = undefined;
-    let n = copy_text(tmp[..], cache);
-    let suffix = ".partial";
-    if (n + len(suffix) >= u64(PATH_CAP))
+    if (!write_replacing(cache, bytes))
     {
-        fail(w, &r, "the cache path is too long", t0);
-        return;
-    }
-    for (i in 0..len(suffix)) { tmp[n + i] = suffix[i]; }
-    let tmp_path = tmp[0..n + len(suffix)];
-    if (fs.write_file(tmp_path, converted.bytes) != fs.Error.ok || !replace_file(tmp_path, cache))
-    {
-        delete_file(tmp_path);
-        fail(w, &r, "cannot write the cache", t0);
+        fail(w, r, "cannot write the cache", t0);
         return;
     }
     r.converted = true;
     r.cache = .current;
     r.info = info_of(&a.header);
-    r.info.bytes = len(converted.bytes);
+    r.info.bytes = len(bytes);
     r.info_valid = true;
-    r.outcome = .ready;
-    r.total_ns = time.now_ns() - t0;
+    if (texture && len(a.textures) > 0)
+    {
+        r.texture = texture_info(&a.textures[0], usage, len(src));
+        r.texture.psnr = f32(psnr);
+        r.meta_valid = true;
+    }
+    else
+    {
+        write_generated(w, r, &arena, cache, &a, true);
+    }
     w.converted += 1;
-    send(w, &r);
+    done(w, r, t0);
+}
+
+// A current cache: the header's stats, and a model's generated files (made if missing).
+fn finish_current(
+    w: *Worker,
+    r: *JobResult,
+    h: *const asset.Header,
+    cache: []const u8,
+    usage: Usage,
+    t0: u64,
+)
+{
+    r.info = info_of(h);
+    r.info_valid = true;
+    if (r.kind == .texture)
+    {
+        var t = asset.Texture{ .. };
+        if (read_first_texture(cache, &t))
+        {
+            r.texture = texture_info(&t, usage, r.size);
+            r.meta_valid = true;
+        }
+        done(w, r, t0);
+        return;
+    }
+    var name: [PATH_CAP]u8 = undefined;
+    var missing = false;
+    for (k in 0..h.texture_count)
+    {
+        if (!stat(generated_path(cache, 't', k, name[..])).exists) { missing = true; }
+    }
+    for (k in 0..h.material_count)
+    {
+        if (!stat(generated_path(cache, 'm', k, name[..])).exists) { missing = true; }
+    }
+    if (missing)
+    {
+        var arena = mem.arena_reserve(16 << 30);
+        defer mem.arena_release(&arena);
+        let (a, e, _) = asset.load(&arena, cache);
+        if (e == asset.Error.ok) { write_generated(w, r, &arena, cache, &a, false); }
+    }
+    else
+    {
+        for (k in 0..h.texture_count) { send_dep(w, r, generated_path(cache, 't', k, name[..])); }
+        for (k in 0..h.material_count) { send_dep(w, r, generated_path(cache, 'm', k, name[..])); }
+    }
+    done(w, r, t0);
+}
+
+fn write_replacing(path: []const u8, bytes: []const u8) -> bool
+{
+    var tmp: [PATH_CAP]u8 = undefined;
+    let n = copy_text(tmp[..], path);
+    let suffix = ".partial";
+    if (n + len(suffix) >= u64(PATH_CAP)) { return false; }
+    for (i in 0..len(suffix)) { tmp[n + i] = suffix[i]; }
+    let tp = tmp[0..n + len(suffix)];
+    if (fs.write_file(tp, bytes) != fs.Error.ok || !replace_file(tp, path))
+    {
+        delete_file(tp);
+        return false;
+    }
+    return true;
+}
+
+// A model's generated file: <cache without .lasset>-t<k>.lasset (a texture)
+// or -m<k>.lmat (a material), into `out`.
+pub fn generated_path(cache: []const u8, what: u8, k: u32, out: []u8) -> []const u8
+{
+    var base = cache;
+    if (ends_with_nocase(base, ".lasset")) { base = base[0..len(base) - 7]; }
+    var n = copy_text(out, base);
+    if (n + 24 >= len(out)) { return out[0..0]; }
+    out[n] = '-';
+    out[n + 1] = what;
+    n += 2;
+    var digits: [10]u8 = undefined;
+    var d: u32 = 0;
+    var v = k;
+    while (true)
+    {
+        digits[d] = trunc(u8, '0' + v % 10);
+        d += 1;
+        v /= 10;
+        if (v == 0) { break; }
+    }
+    while (d > 0)
+    {
+        d -= 1;
+        out[n] = digits[d];
+        n += 1;
+    }
+    let ext = select(what == 't', ".lasset", ".lmat");
+    for (i in 0..len(ext))
+    {
+        out[n] = ext[i];
+        n += 1;
+    }
+    return out[0..n];
+}
+
+fn unpack8(v: u32, shift: u32) -> f32 { return f32((v >> shift) & 255) / 255.0; }
+
+// The model's textures as texture assets and its materials as .lmat files
+// referring to them; the model depends on each.
+fn write_generated(
+    w: *Worker,
+    r: *const JobResult,
+    arena: *mem.Arena,
+    cache: []const u8,
+    a: *const asset.Asset,
+    force: bool,
+)
+{
+    var name: [PATH_CAP]u8 = undefined;
+    var rel: [PATH_CAP]u8 = undefined;
+    for (k in 0..trunc(u32, len(a.textures)))
+    {
+        let p = generated_path(cache, 't', k, name[..]);
+        if (force || !stat(p).exists)
+        {
+            let (bytes, ok) = asset.extract_texture(arena, a, k);
+            if (ok) { write_replacing(p, bytes); }
+        }
+        send_dep(w, r, p);
+    }
+    let m = new_lmat(arena);
+    for (k in 0..trunc(u32, len(a.materials)))
+    {
+        let p = generated_path(cache, 'm', k, name[..]);
+        if (force || !stat(p).exists)
+        {
+            let src = a.materials[k];
+            default_lmat(m);
+            m.base_color = f32x4(
+                unpack8(src.base_color, 0),
+                unpack8(src.base_color, 8),
+                unpack8(src.base_color, 16),
+                unpack8(src.base_color, 24),
+            );
+            m.roughness = f32(src.params.roughness) / 255.0;
+            m.metalness = f32(src.params.metalness) / 255.0;
+            m.sampler = bitcast(asset.SamplerMode, src.params.sampler);
+            let maps: [3]u16 = [src.base_color_map, src.normal_map, src.metal_rough_map];
+            let slots: [3]Slot = [.base_color, .normal, .metal_rough];
+            for (s in 0..3)
+            {
+                if (maps[s] == 0) { continue; }
+                let tp = generated_path(cache, 't', u32(maps[s]) - 1, rel[..]);
+                var shown: [PATH_CAP]u8 = undefined;
+                let sn = project_relative(root_path(&w.cwd), tp, shown[..]);
+                set_texture(m, slots[s], shown[0..sn]);
+            }
+            save_lmat(arena, p, m);
+        }
+        send_dep(w, r, p);
+    }
+}
+
+// JSON string text with its escapes undone (\\, \", \n, \t; \u as '?'); the bytes written.
+pub fn unescape(raw: []const u8, out: []u8) -> u64
+{
+    var n: u64 = 0;
+    var i: u64 = 0;
+    while (i < len(raw) && n < len(out))
+    {
+        var c = raw[i];
+        if (c == '\\' && i + 1 < len(raw))
+        {
+            i += 1;
+            let e = raw[i];
+            c = e;
+            if (e == 'n') { c = '\n'; }
+            if (e == 't') { c = '\t'; }
+            if (e == 'u')
+            {
+                c = '?';
+                i += 4;
+            }
+        }
+        out[n] = c;
+        n += 1;
+        i += 1;
+    }
+    return n;
 }

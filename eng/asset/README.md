@@ -15,6 +15,7 @@ let (first_row, placed) = render.add_instances(&r, &arena, &loaded.asset, first_
 | `format.lane` | The header, section table and records; `layout`; `open`, which validates a file's bytes and returns views into them (`Asset`) |
 | `convert.lane` | `.glb` → `.lasset` in memory: `convert(arena, pool, glb_bytes) -> Result` (bytes, stats) |
 | `textures.lane` | The converter's textures: which images the materials use, decoded, mip-mapped and compressed into the textures section |
+| `image_asset.lane` | Texture assets, a `.lasset` holding only a textures section: `convert_image(arena, pool, png_or_jpeg, role)` (BC7 sRGB for color, BC5 for normal and metallic-roughness maps, the full mip chain, PSNR of level 0 from sampled blocks) and `extract_texture(arena, asset, k)` (one texture of an asset, its blocks copied). `eng.assetdb` uses both |
 | `cache.lane` | `load(arena, path)` for a `.lasset`; `load_or_convert(arena, pool, glb_path)`, `load_or_convert_in(..., dir)`, `load_or_convert_to(..., cache_path)`; `cache_path`, `make_dirs` |
 | `hash.lane` | The source hash a cache is checked with |
 | `verify.lane` | `verify(arena, pool, glb, asset)`: every triangle decoded (with the vertex stage's functions) against the source |

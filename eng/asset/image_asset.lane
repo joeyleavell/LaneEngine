@@ -1,0 +1,246 @@
+// Texture assets: a .lasset holding textures and nothing else.
+//
+// convert_image turns one PNG or JPEG into a .lasset whose only data is a
+// textures section with one texture: the image decoded (eng.asset.image),
+// its full mip chain and BC7 (color) or BC5 (normal maps; metallic-roughness)
+// blocks, as the .glb converter makes them (eng.asset.bc). The other
+// sections are present and empty, so asset.open, asset.load and
+// render.add_asset take it as they take any asset. extract_texture copies
+// one texture of an asset (a model's embedded textures) into such a file.
+
+import std.mem;
+import std.cpu;
+import std.time;
+import eng.asset.image;
+import eng.asset.bc;
+
+pub struct ImageAsset
+{
+    ok: bool,
+    message: []const u8,
+    bytes: []u8,        // the .lasset (source hash left 0: set_source_hash)
+    width: u32,
+    height: u32,
+    mips: u32,
+    format: TextureFormat,
+    source_bytes: u64,
+    block_bytes: u64,   // every level's blocks
+    psnr: f64,          // level 0 against the source, from up to 4096 blocks spread over it (dB)
+    decode_ns: u64,
+    mips_ns: u64,
+    encode_ns: u64,
+}
+
+fn texture_file(arena: *mem.Arena, block_bytes: u64, source_size: u64) -> ([]u8, Layout)
+{
+    let lay = layout(0, 0, 0, 0, 0, 1, block_bytes);
+    let file = mem.alloc(arena, u8, lay.size);
+    let table = slice(ptr_cast(Section, file[size_of(Header)..].ptr), u64(lay.section_count));
+    for (i in 0..lay.section_count) { table[i] = lay.sections[i]; }
+    slice(ptr_cast(Header, file.ptr), 1)[0] = {
+        magic = MAGIC,
+        version = VERSION,
+        converter = CONVERTER,
+        section_count = lay.section_count,
+        source_hash = u32x2(0, 0),
+        source_size = u32x2(trunc(u32, source_size), trunc(u32, source_size >> 32)),
+        file_size = trunc(u32, lay.size),
+        vertex_count = 0,
+        index_count = 0,
+        mesh_count = 0,
+        material_count = 0,
+        instance_count = 0,
+        flags = 0,
+        texture_count = 1,
+        bounds = f32x4(0.0, 0.0, 0.0, 1.0),
+    };
+    return (file, lay);
+}
+
+// A PNG or JPEG as a texture asset: BC7 sRGB for `.color`, BC5 of X and Y
+// for `.normal`, BC5 of glTF's G and B (roughness, metalness) for `.metal_rough`.
+pub fn convert_image(arena: *mem.Arena, pool: *cpu.Pool, src: []const u8, role: Role) -> ImageAsset
+{
+    var r = ImageAsset{ message = "", source_bytes = len(src), .. };
+    let t0 = time.now_ns();
+    let (img, e) = image.decode(arena, pool, src);
+    if (e != .ok)
+    {
+        r.message = image.describe(e);
+        return r;
+    }
+    if (img.width == 0
+        || img.height == 0
+        || img.width > MAX_TEXTURE_SIDE
+        || img.height > MAX_TEXTURE_SIDE)
+    {
+        r.message = "the image is empty or larger than 16384 texels";
+        return r;
+    }
+    let t1 = time.now_ns();
+    r.decode_ns = t1 - t0;
+    let w0 = img.width;
+    let h0 = img.height;
+    let mips = min(bc.mip_count(w0, h0), MAX_MIPS);
+    var texel_count: u64 = 0;
+    var block_count: u64 = 0;
+    var w = w0;
+    var h = h0;
+    for (m in 0..mips)
+    {
+        texel_count += u64(w) * u64(h);
+        block_count += bc.level_blocks(w, h);
+        w = max(w / 2, 1);
+        h = max(h / 2, 1);
+    }
+    let texels = mem.alloc(arena, u32, texel_count);
+    for (i in 0..len(img.texels)) { texels[i] = img.texels[i]; }
+    let (file, lay) = texture_file(arena, block_count * 16, len(src));
+    let section = lay.sections[6];
+    let format = select(role == .color, TextureFormat.bc7_srgb, TextureFormat.bc5_unorm);
+    let codec = select(
+        role == .color,
+        bc.Codec.bc7,
+        select(role == .normal, bc.Codec.bc5_rg, bc.Codec.bc5_gb),
+    );
+    let filter = select(
+        role == .color,
+        bc.Filter.srgb,
+        select(role == .normal, bc.Filter.normal, bc.Filter.linear),
+    );
+    let blocks_start = u64(section.offset) + size_of(Texture);
+    var rec = Texture{ format = format, width = w0, height = h0, mip_count = mips, .. };
+    let levels = mem.alloc(arena, bc.Level, u64(mips));
+    var at: u32 = 0;
+    var block: u64 = 0;
+    w = w0;
+    h = h0;
+    for (m in 0..mips)
+    {
+        if (m > 0)
+        {
+            let up = levels[m - 1];
+            let from = texels[up.texels_at..u64(up.texels_at) + u64(up.width) * u64(up.height)];
+            bc.make_mip(
+                pool,
+                from,
+                up.width,
+                up.height,
+                texels[at..u64(at) + u64(w) * u64(h)],
+                filter,
+            );
+        }
+        levels[m] = { texels_at = at, width = w, height = h, codec = codec, blocks_at = block };
+        rec.mips[m] = trunc(u32, blocks_start + block * 16);
+        block += bc.level_blocks(w, h);
+        at += w * h;
+        w = max(w / 2, 1);
+        h = max(h / 2, 1);
+    }
+    slice(ptr_cast(Texture, file[section.offset..].ptr), 1)[0] = rec;
+    let t2 = time.now_ns();
+    r.mips_ns = t2 - t1;
+    let work = mem.alloc(arena, bc.Work, bc.work_count(levels));
+    bc.make_work(levels, work);
+    let out = slice(ptr_cast(u32x4, file[blocks_start..].ptr), block);
+    bc.encode(pool, work, levels, texels, out, true);
+    r.encode_ns = time.now_ns() - t2;
+    r.psnr = sampled_psnr(codec, out, texels, w0, h0);
+    r.ok = true;
+    r.bytes = file;
+    r.width = w0;
+    r.height = h0;
+    r.mips = mips;
+    r.format = format;
+    r.block_bytes = block * 16;
+    return r;
+}
+
+// PSNR of level 0's blocks against the texels, over up to 4096 blocks spread
+// evenly (decoding every block of a 4096-squared map would cost more than encoding it).
+fn sampled_psnr(codec: bc.Codec, blocks: []const u32x4, texels: []const u32, w: u32, h: u32) -> f64
+{
+    let bw = bc.blocks_across(w);
+    let total = bc.level_blocks(w, h);
+    let step = max(total / 4096, u64(1));
+    var se: f64 = 0.0;
+    var n: f64 = 0.0;
+    var t: [16]u32 = undefined;
+    var b: u64 = 0;
+    while (b < total)
+    {
+        if (codec == .bc7)
+        {
+            bc.decode_bc7(blocks[b], t[..]);
+        }
+        else
+        {
+            bc.decode_bc5(blocks[b], t[..]);
+        }
+        let bx = trunc(u32, b % u64(bw));
+        let by = trunc(u32, b / u64(bw));
+        for (i in u32(0)..16)
+        {
+            let x = bx * 4 + (i & 3);
+            let y = by * 4 + (i >> 2);
+            if (x >= w || y >= h) { continue; }
+            let want = texels[u64(y) * u64(w) + u64(x)];
+            let got = t[i];
+            // the channels each codec keeps, as (decoded channel, source channel)
+            var pairs: u32 = 4;
+            var a: u32x4 = u32x4(0, 1, 2, 3);
+            var s: u32x4 = u32x4(0, 1, 2, 3);
+            if (codec == .bc5_rg) { pairs = 2; }
+            if (codec == .bc5_gb)
+            {
+                pairs = 2;
+                s = u32x4(1, 2, 0, 0);
+            }
+            for (c in u32(0)..pairs)
+            {
+                let x0 = f64((got >> (8 * a[c])) & 0xFF);
+                let x1 = f64((want >> (8 * s[c])) & 0xFF);
+                se += (x0 - x1) * (x0 - x1);
+                n += 1.0;
+            }
+        }
+        b += step;
+    }
+    let mse = se / max(n, 1.0);
+    if (mse == 0.0) { return 99.0; }
+    return 10.0 * log(255.0 * 255.0 / mse) / log(f64(10.0));
+}
+
+// Texture `k` of `a` alone, as a texture asset (its blocks copied as they are).
+pub fn extract_texture(arena: *mem.Arena, a: *const Asset, k: u32) -> ([]u8, bool)
+{
+    if (u64(k) >= len(a.textures)) { return (mem.alloc(arena, u8, 0), false); }
+    let src = &a.textures[k];
+    var bytes: u64 = 0;
+    for (m in 0..src.mip_count) { bytes += mip_bytes(src, m); }
+    let (file, lay) = texture_file(
+        arena,
+        bytes,
+        u64(a.header.source_size.x) | (u64(a.header.source_size.y) << 32),
+    );
+    let section = lay.sections[6];
+    let blocks_start = u64(section.offset) + size_of(Texture);
+    var rec = Texture{
+        format = src.format,
+        width = src.width,
+        height = src.height,
+        mip_count = src.mip_count,
+        ..
+    };
+    var at = blocks_start;
+    for (m in 0..src.mip_count)
+    {
+        let level = mip_data(a.bytes, src, m);
+        for (i in 0..len(level)) { file[at + i] = level[i]; }
+        rec.mips[m] = trunc(u32, at);
+        at += len(level);
+    }
+    slice(ptr_cast(Texture, file[section.offset..].ptr), 1)[0] = rec;
+    slice(ptr_cast(Header, file.ptr), 1)[0].source_hash = a.header.source_hash;
+    return (file, true);
+}

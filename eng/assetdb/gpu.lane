@@ -1,0 +1,755 @@
+// eng.assetdb: textures and materials on the main renderer's GPU.
+//
+// After attach(), a texture record can be made resident (texture_handle) and
+// a material record can have a material row (material_row), for the browser's
+// viewers and for whatever draws with them.
+//
+// Textures stream without the main thread waiting: the main thread makes a
+// staging buffer the size of the texture's .lasset, the loader thread reads
+// the file straight into that mapped memory, and the next poll makes the
+// image, records the copies (every mip level) and submits them with a
+// timeline value of this module's own. The image is usable at once (the
+// frame is submitted after the copies, on the same queue; the barrier makes
+// the copies finish before any fragment stage reads). The staging buffer goes
+// when its timeline value is reached. A texture loaded again (its file
+// changed) replaces the image: the old one is destroyed once the renderer
+// has finished every frame that could have used it.
+//
+// Materials share rows: MATERIAL_ROWS rows are made at attach (render.add_
+// materials, once) and handed out, one per material record, so every object
+// drawn with a material uses its one row. A row is (re)written with
+// render.set_material (a row update in the current frame, so poll must run
+// between render.begin_frame and render.end_frame) whenever the material
+// changes: its .lmat file, an edit in code (edit_material), or one of its
+// textures arriving or changing. A texture not resident yet is the
+// renderer's default (white, a flat normal) until it is.
+
+import std.gpu;
+import std.cpu;
+import std.mem;
+import std.io;
+import std.time;
+import eng.asset;
+import eng.render;
+import eng.render.data;
+
+pub const MATERIAL_ROWS: u32 = 512;   // materials with GPU rows at once
+pub const LOAD_RING: u32 = 64;
+const UPLOADS: u32 = 32;              // textures on their way at once
+const RETIRE: u32 = 256;
+const TEX_NONE: u8 = 0;
+const TEX_READY: u8 = 2;
+const TEX_FAILED: u8 = 3;
+// shared by the uploads in flight; a larger texture gets a buffer of its own
+const STAGING_BYTES: u64 = 64 << 20;
+const STARTS_PER_POLL: u32 = 2;       // uploads begun (a staging buffer made) per poll
+// uploads made images and submitted per poll (gpu.create_image allocates: ≈0.5–1 ms)
+const FINISHES_PER_POLL: u32 = 1;
+
+// Main -> loader: read the file into `dst` (a mapped staging buffer).
+pub struct LoadJob
+{
+    slot: u32,
+    id: u32,
+    generation: u32,
+    upload: u32,
+    dst: []u8,
+    path_len: u32,
+    path: [PATH_CAP]u8,
+}
+
+pub struct LoadDone
+{
+    ok: bool,
+    slot: u32,
+    id: u32,
+    generation: u32,
+    upload: u32,
+    ns: u64,
+}
+
+pub struct Loader
+{
+    quit: u32,
+    wake: u64,
+    jobs: *Ring,   // LoadJob
+    done: *Ring,   // LoadDone
+}
+
+fn loader_loop(l: *Loader)
+{
+    while (cpu.atomic_load(&l.quit, .acquire) == 0)
+    {
+        let (job, got) = peek(LoadJob, l.jobs);
+        if (!got)
+        {
+            wait_event(l.wake, 50);
+            continue;
+        }
+        let t0 = time.now_ns();
+        let (n, ok) = read_prefix(job.path[0..u64(job.path_len)], job.dst);
+        var d = LoadDone{
+            ok = ok && u64(n) == len(job.dst),
+            slot = job.slot,
+            id = job.id,
+            generation = job.generation,
+            upload = job.upload,
+            ns = 0,
+        };
+        d.ns = time.now_ns() - t0;
+        release(l.jobs);
+        while (!push(LoadDone, l.done, &d))
+        {
+            if (cpu.atomic_load(&l.quit, .acquire) != 0) { return; }
+            sleep_ms(1);
+        }
+    }
+}
+
+struct Upload
+{
+    used: bool,
+    submitted: bool,
+    pooled: bool,   // in the shared staging buffer (else a buffer of its own)
+    slot: u32,
+    id: u32,
+    generation: u32,
+    buffer: gpu.Buffer,
+    cmd: gpu.CommandBuffer,
+    value: u64,
+    started_ns: u64,
+}
+
+pub struct GpuStats
+{
+    textures: u32,        // resident
+    uploads: u32,         // done in all
+    upload_bytes: u64,
+    // the last texture: request to resident (read, copy recorded and submitted)
+    last_upload_ns: u64,
+    rows: u32,            // material rows in use
+    row_writes: u32,
+    start_ns_max: u64,    // the longest: beginning an upload (a staging buffer made)
+    finish_ns_max: u64,   //              finishing one (an image made, copies recorded, submitted)
+    rows_ns_max: u64,     //              writing a poll's material rows
+}
+
+pub struct Gpu
+{
+    ready: bool,
+    r: *render.Renderer,
+    timeline: gpu.Semaphore,
+    submitted: u64,
+    first_row: u32,
+    row_owner: []u32,   // MATERIAL_ROWS: the record slot (NONE: free)
+    // per record slot
+    tex_state: []u8,
+    tex_image: []u32,                   // the image's handle
+    tex_index: []u32,                   // gpu.texture of it
+    tex_gen: []u32,                     // the generation resident
+    tex_want: []u32,                    // the generation on its way (NONE: none)
+    mat_row: []u32,                     // NONE: none
+    mat_dirty: []bool,
+    dirty: u32,
+    started: u32,                       // uploads begun since the last poll
+    in_flight: u32,                     // uploads submitted and not known to be done
+    staging: gpu.Buffer,                // STAGING_BYTES, made at attach
+    staging_used: u64,   // bump-allocated; back to 0 when no pooled upload is in flight
+    staging_live: u32,
+    cmds: [UPLOADS]gpu.CommandBuffer,   // one per upload slot, made at attach
+    uploads: [UPLOADS]Upload,
+    retire_image: [RETIRE]u32,
+    retire_value: [RETIRE]u64,          // on the renderer's timeline
+    retire_count: u32,
+    stats: GpuStats,
+}
+
+fn gpu_fail(dev: *gpu.Device, e: gpu.Error, what: []const u8) -> bool
+{
+    if (e == gpu.Error.ok) { return false; }
+    io.print(f"assetdb: {what}: {gpu.describe(e)} ({gpu.message(dev)})\n");
+    return true;
+}
+
+// At attach: the timeline, the per-slot tables and the material rows (waits for the GPU once).
+fn make_gpu(db: *Db, r: *render.Renderer) -> bool
+{
+    let g = &db.gpu;
+    g.r = r;
+    let (tl, e) = gpu.create_timeline(r.dev, 0);
+    if (gpu_fail(r.dev, e, "texture timeline")) { return false; }
+    g.timeline = tl;
+    let (staging, se) = gpu.create_buffer(
+        r.dev,
+        {
+            size = STAGING_BYTES,
+            usage = { copy_src = 1, .. },
+            memory = .upload,
+            name = "assetdb texture staging",
+        },
+    );
+    if (gpu_fail(r.dev, se, "texture staging")) { return false; }
+    g.staging = staging;
+    for (u in 0..UPLOADS)
+    {
+        let (cmd, ce) = gpu.create_command_buffer(r.dev);
+        if (gpu_fail(r.dev, ce, "texture command buffer")) { return false; }
+        g.cmds[u] = cmd;
+    }
+    let n = u64(MAX_ASSETS);
+    g.tex_state = mem.alloc(db.arena, u8, n);
+    g.tex_image = mem.alloc(db.arena, u32, n);
+    g.tex_index = mem.alloc(db.arena, u32, n);
+    g.tex_gen = mem.alloc(db.arena, u32, n);
+    g.tex_want = mem.alloc(db.arena, u32, n);
+    g.mat_row = mem.alloc(db.arena, u32, n);
+    g.mat_dirty = mem.alloc(db.arena, bool, n);
+    for (i in 0..n)
+    {
+        g.tex_want[i] = NONE;
+        g.mat_row[i] = NONE;
+    }
+    g.row_owner = mem.alloc(db.arena, u32, u64(MATERIAL_ROWS));
+    for (k in 0..MATERIAL_ROWS) { g.row_owner[k] = NONE; }
+    let rows = mem.alloc(db.arena, data.Material, u64(MATERIAL_ROWS));
+    for (k in 0..MATERIAL_ROWS) { rows[k] = data.material(f32x4(1.0), 1.0, 0.0); }
+    let (first, ok) = render.add_materials(r, rows);
+    if (!ok) { return false; }
+    g.first_row = first;
+    g.ready = true;
+    return true;
+}
+
+fn retire(g: *Gpu, handle: u32)
+{
+    if (handle == 0) { return; }
+    // full: wait for the oldest (rare: 256 reloads within a frame or two)
+    if (g.retire_count >= RETIRE)
+    {
+        render.wait_idle(g.r);
+        collect_retired(g, true);
+    }
+    g.retire_image[g.retire_count] = handle;
+    g.retire_value[g.retire_count] = g.r.submitted + 1;   // every frame up to the one being built
+    g.retire_count += 1;
+}
+
+fn collect_retired(g: *Gpu, all: bool)
+{
+    let done = gpu.value(g.r.dev, g.r.timeline);
+    var k: u32 = 0;
+    for (i in 0..g.retire_count)
+    {
+        if (all || g.retire_image[i] == 0 || g.retire_value[i] <= done)
+        {
+            if (g.retire_image[i] != 0)
+            {
+                gpu.destroy_image(g.r.dev, { handle = g.retire_image[i] });
+            }
+            continue;
+        }
+        g.retire_image[k] = g.retire_image[i];
+        g.retire_value[k] = g.retire_value[i];
+        k += 1;
+    }
+    g.retire_count = k;
+}
+
+fn destroy_gpu(db: *Db)
+{
+    let g = &db.gpu;
+    if (!g.ready) { return; }
+    let dev = g.r.dev;
+    render.wait_idle(g.r);
+    gpu.wait(dev, g.timeline, g.submitted, 0xFFFFFFFFFFFFFFFF);
+    for (u in 0..UPLOADS)
+    {
+        let up = &g.uploads[u];
+        if (up.used) { free_upload(g, up); }
+    }
+    for (u in 0..UPLOADS) { gpu.destroy_command_buffer(dev, g.cmds[u]); }
+    gpu.destroy_buffer(dev, g.staging);
+    collect_retired(g, true);
+    for (s in 0..db.count)
+    {
+        if (g.tex_state[s] == TEX_READY) { gpu.destroy_image(dev, { handle = g.tex_image[s] }); }
+        g.tex_state[s] = TEX_NONE;
+    }
+    gpu.destroy_semaphore(dev, g.timeline);
+    g.ready = false;
+}
+
+// ---------------------------------------------------------------------------
+// Textures
+
+// Starts loading record s's texture (its current version), unless it is
+// resident or on its way already.
+fn request_texture(db: *Db, s: u32)
+{
+    let g = &db.gpu;
+    if (!g.ready || db.kind[s] != .texture || db.state[s] != .ready || !db.info_valid[s])
+    {
+        return;
+    }
+    if (g.tex_state[s] == TEX_READY && g.tex_gen[s] == db.generation[s]) { return; }
+    if (g.tex_want[s] == db.generation[s]) { return; }
+    if (g.tex_state[s] == TEX_FAILED && g.tex_gen[s] == db.generation[s]) { return; }
+    var u = UPLOADS;
+    for (k in 0..UPLOADS)
+    {
+        if (!g.uploads[k].used)
+        {
+            u = k;
+            break;
+        }
+    }
+    // asked again later
+    if (u == UPLOADS || !has_room(&db.loads) || g.started >= STARTS_PER_POLL) { return; }
+    g.started += 1;
+    let dev = g.r.dev;
+    let ts = time.now_ns();
+    defer g.stats.start_ns_max = max(g.stats.start_ns_max, time.now_ns() - ts);
+    let bytes = db.info[s].bytes;
+    var buffer = gpu.Buffer{ address = 0, size = 0 };
+    let size = (bytes + 255) & ~u64(255);
+    let pooled = size <= STAGING_BYTES;
+    if (pooled)
+    {
+        if (g.staging_used + size > STAGING_BYTES)
+        {
+            if (g.staging_live > 0) { return; }   // the uploads in flight finish first
+            g.staging_used = 0;
+        }
+        buffer = gpu.range(g.staging, g.staging_used, bytes);
+        g.staging_used += size;
+        g.staging_live += 1;
+    }
+    else
+    {
+        let (own, e) = gpu.create_buffer(
+            dev,
+            {
+                size = bytes,
+                usage = { copy_src = 1, .. },
+                memory = .upload,
+                name = "assetdb texture staging",
+            },
+        );
+        if (gpu_fail(dev, e, "texture staging")) { return; }
+        buffer = own;
+    }
+    let (j, _) = reserve(LoadJob, &db.loads);
+    j.slot = s;
+    j.id = db.id[s];
+    j.generation = db.generation[s];
+    j.upload = u;
+    j.dst = gpu.bytes(dev, buffer)[0..bytes];
+    j.path_len = trunc(u32, cache_of(db, s, j.path[..]));
+    commit(&db.loads);
+    signal(db.loader.wake);
+    g.uploads[u] = {
+        used = true,
+        submitted = false,
+        pooled = pooled,
+        slot = s,
+        id = db.id[s],
+        generation = db.generation[s],
+        buffer = buffer,
+        cmd = g.cmds[u],
+        value = 0,
+        started_ns = time.now_ns(),
+    };
+    g.tex_want[s] = db.generation[s];
+}
+
+// An upload's staging goes back (the shared buffer's, or its own buffer).
+fn free_upload(g: *Gpu, up: *Upload)
+{
+    if (up.pooled)
+    {
+        g.staging_live -= 1;
+        if (g.staging_live == 0) { g.staging_used = 0; }
+    }
+    else
+    {
+        gpu.destroy_buffer(g.r.dev, up.buffer);
+    }
+    up.used = false;
+}
+
+fn gpu_format(f: asset.TextureFormat) -> gpu.Format
+{
+    switch (f)
+    {
+        case .bc7_srgb: { return .bc7_srgb; }
+        case .bc7_unorm: { return .bc7_unorm; }
+        default: { return .bc5_unorm; }
+    }
+}
+
+// A loaded file in staging: the image made, the copies recorded and submitted.
+fn finish_load(db: *Db, d: *const LoadDone)
+{
+    let g = &db.gpu;
+    let up = &g.uploads[d.upload];
+    let s = d.slot;
+    let dev = g.r.dev;
+    let current = s < db.count
+        && db.alive[s]
+        && db.id[s] == d.id
+        && db.generation[s] == d.generation;
+    if (current && g.tex_want[s] == d.generation) { g.tex_want[s] = NONE; }
+    var a = asset.Asset{ .. };
+    var e = asset.Error.truncated;
+    if (d.ok)
+    {
+        let (opened, oe) = asset.open(gpu.bytes(dev, up.buffer)[0..up.buffer.size]);
+        a = opened;
+        e = oe;
+    }
+    if (!current || e != asset.Error.ok || len(a.textures) == 0)
+    {
+        if (current)
+        {
+            g.tex_state[s] = select(g.tex_state[s] == TEX_READY, TEX_READY, TEX_FAILED);
+            if (g.tex_state[s] == TEX_FAILED) { g.tex_gen[s] = d.generation; }
+        }
+        free_upload(g, up);
+        return;
+    }
+    let t = &a.textures[0];
+    let format = gpu_format(t.format);
+    let (img, ie) = gpu.create_image(
+        dev,
+        {
+            format = format,
+            usage = { sampled = 1, copy_dst = 1, .. },
+            width = t.width,
+            height = t.height,
+            mips = t.mip_count,
+            name = "assetdb texture",
+            ..
+        },
+    );
+    let cmd = up.cmd;
+    if (gpu_fail(dev, ie, "texture image"))
+    {
+        free_upload(g, up);
+        return;
+    }
+    gpu.begin(dev, cmd, .once);
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            {
+                image = img,
+                dst_stages = { copy = 1, .. },
+                dst_access = { copy_write = 1, .. },
+                old_layout = .discard,
+                new_layout = .copy_dst,
+                ..
+            },
+        ],
+    );
+    for (m in 0..t.mip_count)
+    {
+        let size = asset.mip_extent(t, m);
+        gpu.copy_buffer_to_image(
+            dev,
+            cmd,
+            gpu.range(up.buffer, u64(t.mips[m]), asset.mip_bytes(t, m)),
+            img,
+            { mip = m, width = size.x, height = size.y, depth = 1, .. },
+        );
+    }
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            {
+                image = img,
+                src_stages = { copy = 1, .. },
+                src_access = { copy_write = 1, .. },
+                dst_stages = { fragment_shader = 1, .. },
+                dst_access = { sampled_read = 1, .. },
+                old_layout = .copy_dst,
+                new_layout = .read,
+                ..
+            },
+        ],
+    );
+    gpu.end(dev, cmd);
+    g.submitted += 1;
+    let signal_values: [1]gpu.Signal = [{ semaphore = g.timeline, value = g.submitted }];
+    if (gpu_fail(dev, gpu.submit(dev, cmd, [], signal_values[..]), "texture submit")) { return; }
+    up.submitted = true;
+    g.in_flight += 1;
+    up.value = g.submitted;
+    if (g.tex_state[s] == TEX_READY) { retire(g, g.tex_image[s]); } else { g.stats.textures += 1; }
+    g.tex_image[s] = img.handle;
+    g.tex_index[s] = gpu.texture(img);
+    g.tex_gen[s] = d.generation;
+    g.tex_state[s] = TEX_READY;
+    g.stats.uploads += 1;
+    g.stats.upload_bytes += up.buffer.size;
+    g.stats.last_upload_ns = time.now_ns() - up.started_ns;
+    note(db, .gpu, s, false);
+    // Every material using it: its row again.
+    let h = path_hash(path_at(db, s));
+    for (k in 0..db.dep_count)
+    {
+        if (db.dep_to[k] == h && db.kind[db.dep_from[k]] == .material)
+        {
+            material_dirty(db, db.dep_from[k]);
+        }
+    }
+}
+
+// The bindless index of the texture record `id` on the attached renderer (for
+// draw2d images, material rows or a viewer's own drawing), and whether it is
+// resident; asking starts loading it. An older version stays resident (and
+// returned) until the new one is.
+pub fn texture_handle(db: *Db, id: u32) -> (u32, bool)
+{
+    let s = find_slot(db, id);
+    if (s == NONE || !db.gpu.ready) { return (0, false); }
+    request_texture(db, s);
+    let g = &db.gpu;
+    return (g.tex_index[s], g.tex_state[s] == TEX_READY);
+}
+
+// ---------------------------------------------------------------------------
+// Materials
+
+fn material_dirty(db: *Db, s: u32)
+{
+    let g = &db.gpu;
+    if (!g.ready || g.mat_row[s] == NONE || g.mat_dirty[s]) { return; }
+    g.mat_dirty[s] = true;
+    g.dirty += 1;
+}
+
+// The material record `id`'s row in the renderer's material table (for
+// data.Object.refs.material), made the first time it is asked for; false
+// when it is not a material, or every row is taken.
+pub fn material_row(db: *Db, id: u32) -> (u32, bool)
+{
+    let s = find_slot(db, id);
+    let g = &db.gpu;
+    if (s == NONE || !g.ready || db.kind[s] != .material) { return (0, false); }
+    if (g.mat_row[s] != NONE) { return (g.mat_row[s], true); }
+    for (k in 0..MATERIAL_ROWS)
+    {
+        if (g.row_owner[k] == NONE)
+        {
+            g.row_owner[k] = s;
+            g.mat_row[s] = g.first_row + k;
+            g.stats.rows += 1;
+            material_dirty(db, s);
+            return (g.mat_row[s], true);
+        }
+    }
+    return (0, false);
+}
+
+// The texture slot's bindless index: the texture's, when it is resident (else
+// asked for), or `fallback`.
+fn map_of(db: *Db, h: u32, fallback: u32) -> u32
+{
+    if (h == 0) { return fallback; }
+    let t = find_hash_slot(db, h);
+    if (t == NONE) { return fallback; }
+    request_texture(db, t);
+    if (db.gpu.tex_state[t] != TEX_READY) { return fallback; }
+    return db.gpu.tex_index[t];
+}
+
+// The material's GPU row now.
+pub fn material_gpu_row(db: *Db, s: u32) -> data.Material
+{
+    let r = db.gpu.r;
+    let info = &db.material[s];
+    var m = data.material(info.base_color, info.roughness, info.metalness);
+    let white = gpu.texture(r.white);
+    m.base_color_map = trunc(u16, map_of(db, info.textures[0], white));
+    m.normal_map = trunc(u16, map_of(db, info.textures[1], gpu.texture(r.flat_normal)));
+    m.metal_rough_map = trunc(u16, map_of(db, info.textures[2], white));
+    let (smp, ok) = render.sampler_for(r, info.sampler);
+    m.params.sampler = trunc(u8, select(ok, smp, r.samplers[0]));
+    return m;
+}
+
+// Writes the rows that changed (row updates in the current frame).
+fn write_rows(db: *Db)
+{
+    let g = &db.gpu;
+    if (g.dirty == 0) { return; }
+    for (s in 0..db.count)
+    {
+        if (!g.mat_dirty[s]) { continue; }
+        if (!db.alive[s] || g.mat_row[s] == NONE)
+        {
+            g.mat_dirty[s] = false;
+            g.dirty -= 1;
+            continue;
+        }
+        // full: next frame
+        if (!render.set_material(g.r, g.mat_row[s], material_gpu_row(db, s))) { return; }
+        g.mat_dirty[s] = false;
+        g.dirty -= 1;
+        g.stats.row_writes += 1;
+        if (g.dirty == 0) { return; }
+    }
+}
+
+// Sets the material's slots from `m` (as if its file said so): its row is
+// written in this frame's poll, and every object drawn with it changes with
+// it. `save`: the file is written too (the watcher then reads it back).
+pub fn edit_material(db: *Db, id: u32, m: *const Lmat, save: bool) -> bool
+{
+    let s = find_slot(db, id);
+    if (s == NONE || db.kind[s] != .material) { return false; }
+    var info = MaterialInfo{
+        base_color = m.base_color,
+        roughness = m.roughness,
+        metalness = m.metalness,
+        sampler = m.sampler,
+        alpha = m.alpha,
+        double_sided = m.double_sided,
+        ..
+    };
+    var full: [PATH_CAP]u8 = undefined;
+    drop_edges(db, s);
+    for (k in 0..SLOTS)
+    {
+        let t = &m.textures[k];
+        info.textures[k] = 0;
+        if (t.len == 0) { continue; }
+        let n = resolve_path(root_path(&db.cwd), t.path[0..u64(t.len)], full[..]);
+        if (n == 0)
+        {
+            info.missing += 1;
+            continue;
+        }
+        info.textures[k] = path_hash(full[0..n]);
+        add_edge(db, s, info.textures[k]);
+        if (find_hash_slot(db, info.textures[k]) == NONE && !stat(full[0..n]).exists)
+        {
+            info.missing += 1;
+        }
+    }
+    db.material[s] = info;
+    db.meta_valid[s] = true;
+    db.revision[s] += 1;
+    material_dirty(db, s);
+    note(db, .gpu, s, false);
+    if (save)
+    {
+        var arena = mem.arena_reserve(1 << 20);
+        defer mem.arena_release(&arena);
+        return save_lmat(&arena, path_at(db, s), m);
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Each poll
+
+fn gpu_poll(db: *Db)
+{
+    let g = &db.gpu;
+    if (!g.ready) { return; }
+    g.started = 0;
+    var finished: u32 = 0;
+    while (finished < FINISHES_PER_POLL)
+    {
+        let (d, got) = peek(LoadDone, &db.loaded);
+        if (!got) { break; }
+        let tf = time.now_ns();
+        finish_load(db, d);
+        g.stats.finish_ns_max = max(g.stats.finish_ns_max, time.now_ns() - tf);
+        release(&db.loaded);
+        finished += 1;
+    }
+    if (g.in_flight > 0)
+    {
+        let done = gpu.value(g.r.dev, g.timeline);
+        for (u in 0..UPLOADS)
+        {
+            let up = &g.uploads[u];
+            if (up.used && up.submitted && up.value <= done)
+            {
+                free_upload(g, up);
+                g.in_flight -= 1;
+            }
+        }
+    }
+    if (g.retire_count > 0) { collect_retired(g, false); }
+    let tr = time.now_ns();
+    write_rows(db);
+    g.stats.rows_ns_max = max(g.stats.rows_ns_max, time.now_ns() - tr);
+}
+
+// Record s is ready with new contents: a resident texture loads again, a
+// material with a row writes it again.
+fn gpu_changed(db: *Db, s: u32)
+{
+    let g = &db.gpu;
+    if (db.kind[s] == .audio) { sound_changed(db, s); }
+    if (!g.ready) { return; }
+    if (db.kind[s] == .texture && g.tex_state[s] != TEX_NONE) { request_texture(db, s); }
+    if (db.kind[s] == .material) { material_dirty(db, s); }
+}
+
+// Record s goes: its image and its row.
+fn gpu_forget(db: *Db, s: u32)
+{
+    sound_forget(db, s);
+    let g = &db.gpu;
+    if (!g.ready) { return; }
+    if (g.tex_state[s] == TEX_READY)
+    {
+        retire(g, g.tex_image[s]);
+        g.stats.textures -= 1;
+    }
+    g.tex_state[s] = TEX_NONE;
+    g.tex_want[s] = NONE;
+    if (g.mat_row[s] != NONE)
+    {
+        g.row_owner[g.mat_row[s] - g.first_row] = NONE;
+        g.stats.rows -= 1;
+    }
+    g.mat_row[s] = NONE;
+    if (g.mat_dirty[s])
+    {
+        g.mat_dirty[s] = false;
+        g.dirty -= 1;
+    }
+}
+
+// Record `from`'s GPU data now belongs to record `to` (a rename).
+fn gpu_move(db: *Db, from: u32, to: u32)
+{
+    sound_move(db, from, to);
+    let g = &db.gpu;
+    if (!g.ready) { return; }
+    g.tex_state[to] = g.tex_state[from];
+    g.tex_image[to] = g.tex_image[from];
+    g.tex_index[to] = g.tex_index[from];
+    g.tex_gen[to] = g.tex_gen[from];
+    g.tex_want[to] = NONE;
+    g.mat_row[to] = g.mat_row[from];
+    if (g.mat_row[to] != NONE) { g.row_owner[g.mat_row[to] - g.first_row] = to; }
+    g.mat_dirty[to] = false;
+    g.tex_state[from] = TEX_NONE;
+    g.mat_row[from] = NONE;
+    if (g.mat_dirty[from])
+    {
+        g.mat_dirty[from] = false;
+        g.dirty -= 1;
+    }
+    material_dirty(db, to);
+}

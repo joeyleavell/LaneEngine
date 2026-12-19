@@ -2,14 +2,17 @@
 // editor's panel.
 //
 // A grid of thumbnails with names and stats (left), the selected asset's
-// details and actions (right), a toolbar to search, filter and sort, and a
-// status bar; all live: copy a .glb into a watched folder, or save over one,
-// and it is converted again, its thumbnail redrawn and its stats updated.
+// details and actions (right: a texture drawn from its GPU image, a
+// material's GPU row, a sound's Play button, what it uses and what uses it),
+// a toolbar to search, filter by kind and sort, and a status bar; all live: copy a .glb into a
+// watched folder, or save over one, and it is converted again, its thumbnail redrawn and its stats
+// updated.
 //
 //   lane-out\assets\assets.exe [folder ...] [--cache dir] [--validation] [--frames N]
 //                              [--light] [--bench] [--hot dir] [--rate N] [--select name]
 //
-// Folders default to samples/model/data. --select shows the first asset whose
+// Folders default to samples/model/data and samples/assets/data (one asset of
+// every kind: models, textures, materials, a sound, a scene). --select shows the first asset whose
 // name contains `name` in the details panel. --bench prints what the database
 // costs (open, conversion, thumbnails, the main thread's poll) and exits when
 // every thumbnail is in (or after --frames). --hot dir watches `dir` (made
@@ -29,6 +32,7 @@ import eng.render;
 import eng.draw2d;
 import eng.ui;
 import eng.assetdb;
+import eng.audio;
 
 @link("kernel32") extern "C" fn GetSystemTimeAsFileTime(t: *assetdb.FileTime);
 
@@ -42,7 +46,10 @@ struct Browser
     search: [64]u8,
     search_len: u32,
     sort: u32,       // 0 name, 1 size, 2 date
-    kind: u32,       // 0 any, 1 .glb, 2 .lasset
+    kind: u32,       // an assetdb.KindFilter
+    generated: bool,
+    audio: audio.Audio,
+    has_audio: bool,
     descending: bool,
     selected: u32,   // an id
     tile: f32,
@@ -67,10 +74,10 @@ struct Browser
     hot_len: u64,
     hot_next: u64,
     hot_count: u32,
-    hot_id: u32,
-    hot_saved: u64,
-    hot_latency: [64]f64,
-    hot_latency_count: u32,
+    hot_ids: [4]u32,
+    hot_saved: [4]u64,
+    hot_latency: [64]f64,   // 16 per kind
+    hot_counts: [4]u32,
 }
 
 fn now_filetime() -> u64
@@ -111,7 +118,14 @@ fn append_ago(b: *str.Builder, then: u64, now: u64)
 
 fn kind_text(k: assetdb.Kind) -> []const u8
 {
-    return select(k == .glb, "glb", "lasset");
+    switch (k)
+    {
+        case .model: { return "model"; }
+        case .texture: { return "texture"; }
+        case .material: { return "material"; }
+        case .audio: { return "audio"; }
+        case .scene: { return "scene"; }
+    }
 }
 
 fn state_text(s: assetdb.State) -> []const u8
@@ -149,6 +163,8 @@ fn change_text(k: assetdb.ChangeKind) -> []const u8
         case .ready: { return "ready"; }
         case .failed: { return "failed"; }
         case .thumbnail: { return "thumbnail"; }
+        case .dependency: { return "something it uses changed"; }
+        case .gpu: { return "updated on the GPU"; }
     }
 }
 
@@ -173,7 +189,7 @@ fn note_changes(s: *Browser, changes: []const assetdb.Change)
     for (i in 0..len(changes))
     {
         let c = changes[i];
-        if (c.kind == .thumbnail || c.kind == .converting) { continue; }
+        if (c.kind == .thumbnail || c.kind == .converting || c.kind == .gpu) { continue; }
         if (c.kind == .ready && !c.converted) { continue; }   // a cache found current
         let (r, ok) = assetdb.get(s.db, c.id);
         str.clear(&s.sb);
@@ -196,14 +212,103 @@ fn note_changes(s: *Browser, changes: []const assetdb.Change)
     }
 }
 
+fn usage_text(u: assetdb.Usage) -> []const u8
+{
+    switch (u)
+    {
+        case .color: { return "color (BC7 sRGB)"; }
+        case .normal: { return "normal map (BC5)"; }
+        case .data: { return "metal / rough (BC5)"; }
+    }
+}
+
+// The second line of a tile: the kind, then what matters about it.
+fn tile_line(b: *str.Builder, r: *const assetdb.Record)
+{
+    str.clear(b);
+    str.append(b, kind_text(r.kind));
+    str.append(b, "  |  ");
+    if (r.state != .ready || (!r.meta_valid && r.kind != .model))
+    {
+        str.append(b, state_text(r.state));
+        return;
+    }
+    switch (r.kind)
+    {
+        case .model:
+        {
+            append_bytes(b, r.size);
+            str.append(b, "  |  ");
+            str.append_uint(b, u64(r.info.indices / 3));
+            str.append(b, " tris");
+        }
+        case .texture:
+        {
+            str.append_uint(b, u64(r.texture.width));
+            str.append_byte(b, 'x');
+            str.append_uint(b, u64(r.texture.height));
+            str.append(b, select(r.texture.format == .bc5_unorm, "  |  BC5", "  |  BC7"));
+        }
+        case .material:
+        {
+            var maps: u32 = 0;
+            for (k in 0..3) { maps += u32(u1(r.material.textures[k] != 0)); }
+            str.append_uint(b, u64(maps));
+            str.append(b, " maps");
+            if (r.material.missing > 0) { str.append(b, ", one missing"); }
+        }
+        case .audio:
+        {
+            str.append_fixed(b, f64(r.audio.seconds), 1);
+            str.append(b, " s  |  ");
+            str.append_uint(b, u64(r.audio.rate / 1000));
+            str.append(b, " kHz");
+        }
+        case .scene:
+        {
+            str.append_uint(b, u64(r.scene.entities));
+            str.append(b, " entities");
+        }
+    }
+}
+
+// Records as rows that select them: what `r` uses, or what uses it.
+fn record_list(s: *Browser, gui: *ui.Context, ids: []const u32, tag: u32)
+{
+    for (i in 0..len(ids))
+    {
+        let (d, ok) = assetdb.get(s.db, ids[i]);
+        if (!ok) { continue; }
+        ui.push_id_u32(gui, tag * 65536 + ids[i]);
+        str.clear(&s.sb);
+        str.append(&s.sb, d.stem);
+        str.append(&s.sb, "  (");
+        str.append(&s.sb, kind_text(d.kind));
+        str.append(&s.sb, select(d.generated, ", generated)", ")"));
+        if (ui.selectable(gui, str.text(&s.sb), false)) { s.selected = d.id; }
+        ui.tooltip(gui, d.path);
+        ui.pop_id(gui);
+    }
+}
+
 fn details(s: *Browser, gui: *ui.Context, r: *const assetdb.Record)
 {
+    let db = s.db;
     let w = ui.content_width(gui);
-    let t = assetdb.thumbnail(s.db, r.id);
-    str.clear(&s.sb);
-    str.append(&s.sb, kind_text(r.kind));
-    str.append(&s.sb, "  |  ");
-    str.append(&s.sb, state_text(r.state));
+    var t = assetdb.thumbnail(db, r.id);
+    // A texture shows itself (its image on the GPU, every level resident) once it is.
+    var texture_ready = false;
+    if (r.kind == .texture)
+    {
+        let (handle, resident) = assetdb.texture_handle(db, r.id);
+        if (resident)
+        {
+            t.texture = handle;
+            t.uv = f32x4(0.0, 0.0, 1.0, 1.0);
+            texture_ready = true;
+        }
+    }
+    tile_line(&s.sb, r);
     ui.image_tile(gui, "##preview", t.texture, t.uv, w, r.stem, str.text(&s.sb), false);
     ui.label_small(gui, r.path);
     if (ui.header(gui, "File", true))
@@ -216,19 +321,23 @@ fn details(s: *Browser, gui: *ui.Context, r: *const assetdb.Record)
         str.clear(&s.sb);
         str.append(&s.sb, "modified ");
         append_ago(&s.sb, r.mtime, s.now_ft);
+        if (r.generated) { str.append(&s.sb, ", written by a model's conversion"); }
         ui.label_dim(gui, str.text(&s.sb));
-        str.clear(&s.sb);
-        str.append(&s.sb, "cache ");
-        str.append(&s.sb, cache_text(r.cache));
-        if (r.info_valid)
+        if (r.format == .glb || r.format == .png || r.format == .jpg)
         {
-            str.append(&s.sb, ", ");
-            append_bytes(&s.sb, r.info.bytes);
+            str.clear(&s.sb);
+            str.append(&s.sb, "cache ");
+            str.append(&s.sb, cache_text(r.cache));
+            if (r.info_valid)
+            {
+                str.append(&s.sb, ", ");
+                append_bytes(&s.sb, r.info.bytes);
+            }
+            ui.label_dim(gui, str.text(&s.sb));
         }
-        ui.label_dim(gui, str.text(&s.sb));
         if (r.state == .failed) { ui.label(gui, r.message); }
     }
-    if (r.info_valid && ui.header(gui, "Contents", true))
+    if (r.kind == .model && r.info_valid && ui.header(gui, "Contents", true))
     {
         ui.value(gui, "meshes", f64(r.info.meshes), 0);
         ui.value(gui, "vertices", f64(r.info.vertices), 0);
@@ -238,18 +347,93 @@ fn details(s: *Browser, gui: *ui.Context, r: *const assetdb.Record)
         ui.value(gui, "instances", f64(r.info.instances), 0);
         ui.value(gui, "radius", f64(r.info.bounds.w), 3);
     }
-    if (ui.header(gui, "Conversion", true))
+    if (r.kind == .texture && r.meta_valid && ui.header(gui, "Texture", true))
     {
-        ui.value(gui, "last conversion (ms)", f64(r.convert_ns) / 1000000.0, 1);
-        ui.value(gui, "save to ready (ms)", f64(r.latency_ns) / 1000000.0, 0);
-        ui.value(gui, "generation", f64(r.generation), 0);
+        ui.value(gui, "width", f64(r.texture.width), 0);
+        ui.value(gui, "height", f64(r.texture.height), 0);
+        ui.value(gui, "mip levels", f64(r.texture.mips), 0);
+        ui.label(gui, usage_text(r.texture.usage));
+        ui.value(gui, "source (KB)", f64(r.texture.source_bytes) / 1024.0, 0);
+        ui.value(gui, "on the GPU (KB)", f64(r.texture.gpu_bytes) / 1024.0, 0);
+        if (r.texture.psnr > 0.0) { ui.value(gui, "PSNR (dB)", f64(r.texture.psnr), 1); }
+        ui.label_dim(
+            gui,
+            select(texture_ready, "shown from its GPU image", "loading onto the GPU"),
+        );
     }
-    let source = r.kind == .glb;
-    if (!source) { ui.begin_disabled(gui); }
-    if (ui.button(gui, "Convert again")) { assetdb.convert(s.db, r.id, true); }
-    if (!source) { ui.end_disabled(gui); }
-    ui.same_line(gui);
-    if (ui.button(gui, "Show in Explorer")) { assetdb.reveal(s.db, r.id); }
+    if (r.kind == .material && r.meta_valid && ui.header(gui, "Material", true))
+    {
+        let m = &r.material;
+        ui.value(gui, "base color R", f64(m.base_color.x), 2);
+        ui.value(gui, "base color G", f64(m.base_color.y), 2);
+        ui.value(gui, "base color B", f64(m.base_color.z), 2);
+        ui.value(gui, "roughness", f64(m.roughness), 2);
+        ui.value(gui, "metalness", f64(m.metalness), 2);
+        ui.label_dim(gui, select(m.sampler.nearest == 1, "nearest", "linear filtering"));
+        if (m.missing > 0) { ui.label(gui, "a texture it names is missing: its constant is used"); }
+        let (row, has_row) = assetdb.material_row(db, r.id);
+        str.clear(&s.sb);
+        if (has_row)
+        {
+            str.append(&s.sb, "GPU material row ");
+            str.append_uint(&s.sb, u64(row));
+        }
+        else
+        {
+            str.append(&s.sb, "no GPU row");
+        }
+        ui.label_dim(gui, str.text(&s.sb));
+    }
+    if (r.kind == .audio && r.meta_valid && ui.header(gui, "Sound", true))
+    {
+        ui.value(gui, "seconds", f64(r.audio.seconds), 2);
+        ui.value(gui, "rate (Hz)", f64(r.audio.rate), 0);
+        ui.value(gui, "channels", f64(r.audio.channels), 0);
+        ui.value(gui, "bits", f64(r.audio.bits), 0);
+        if (s.has_audio)
+        {
+            if (assetdb.sound_playing(db, &s.audio, r.id))
+            {
+                if (ui.icon_button(gui, "Stop", .stop, true)) { assetdb.stop_sound(db, &s.audio); }
+            }
+            else if (ui.icon_button(gui, "Play", .play, false))
+            {
+                assetdb.play_sound(db, &s.audio, r.id, { .. });
+            }
+        }
+        else
+        {
+            ui.label_dim(gui, "no audio device");
+        }
+    }
+    if (r.kind == .scene && r.meta_valid && ui.header(gui, "Scene", true))
+    {
+        ui.value(gui, "entities", f64(r.scene.entities), 0);
+        ui.value(gui, "assets", f64(r.scene.assets), 0);
+        ui.value(gui, "meshes", f64(r.scene.meshes), 0);
+        ui.value(gui, "materials", f64(r.scene.materials), 0);
+    }
+    var ids: [64]u32 = undefined;
+    let (n, all) = assetdb.dependencies(db, r.id, ids[..]);
+    if (all > 0 && ui.header(gui, "Uses", true))
+    {
+        record_list(s, gui, ids[0..u64(n)], 1);
+        if (all > n) { ui.label_dim(gui, "and files that are missing"); }
+    }
+    let un = assetdb.used_by(db, r.id, ids[..]);
+    if (un > 0 && ui.header(gui, "Used by", true)) { record_list(s, gui, ids[0..u64(un)], 2); }
+    if (r.format == .glb || r.format == .png || r.format == .jpg)
+    {
+        if (ui.header(gui, "Conversion", false))
+        {
+            ui.value(gui, "last conversion (ms)", f64(r.convert_ns) / 1000000.0, 1);
+            ui.value(gui, "save to ready (ms)", f64(r.latency_ns) / 1000000.0, 0);
+            ui.value(gui, "generation", f64(r.generation), 0);
+        }
+        if (ui.button(gui, "Convert again")) { assetdb.convert(db, r.id, true); }
+        ui.same_line(gui);
+    }
+    if (ui.button(gui, "Show in Explorer")) { assetdb.reveal(db, r.id); }
 }
 
 fn draw_gui(s: *Browser, a: *app.App)
@@ -268,9 +452,13 @@ fn draw_gui(s: *Browser, a: *app.App)
     ui.input_text(gui, "##search", s.search[..], &s.search_len);
     ui.tooltip(gui, "Find by name");
     ui.separator(gui);
-    if (ui.button_active(gui, "All", s.kind == 0)) { s.kind = 0; }
-    if (ui.button_active(gui, ".glb", s.kind == 1)) { s.kind = 1; }
-    if (ui.button_active(gui, ".lasset", s.kind == 2)) { s.kind = 2; }
+    let kinds: [6][]const u8 = ["All", "Models", "Textures", "Materials", "Audio", "Scenes"];
+    for (k in u32(0)..6)
+    {
+        if (ui.button_active(gui, kinds[k], s.kind == k)) { s.kind = k; }
+    }
+    if (ui.button_active(gui, "Generated", s.generated)) { s.generated = !s.generated; }
+    ui.tooltip(gui, "Also the materials and textures that models' conversions wrote");
     ui.separator(gui);
     if (ui.button_active(gui, "Name", s.sort == 0)) { s.sort = 0; }
     if (ui.button_active(gui, "Size", s.sort == 1)) { s.sort = 1; }
@@ -294,11 +482,8 @@ fn draw_gui(s: *Browser, a: *app.App)
     let top: f32 = 39.0;
     let bottom = fh - 28.0;
     var f = assetdb.Filter{ text = s.search[0..u64(s.search_len)], .. };
-    f.kind = select(
-        s.kind == 1,
-        assetdb.KindFilter.glb,
-        select(s.kind == 2, assetdb.KindFilter.lasset, assetdb.KindFilter.any),
-    );
+    f.kind = bitcast(assetdb.KindFilter, trunc(u8, s.kind));
+    f.generated = s.generated;
     f.sort = select(
         s.sort == 1,
         assetdb.Sort.size,
@@ -325,21 +510,7 @@ fn draw_gui(s: *Browser, a: *app.App)
             if (!ok) { continue; }
             if (i % u64(columns) != 0) { ui.same_line(gui); }
             let t = assetdb.thumbnail(db, id);
-            // The kind, then the size and triangles (or where conversion is).
-            str.clear(&s.sb);
-            str.append(&s.sb, kind_text(r.kind));
-            str.append(&s.sb, "  |  ");
-            if (r.state == .ready && r.info_valid)
-            {
-                append_bytes(&s.sb, r.size);
-                str.append(&s.sb, "  |  ");
-                str.append_uint(&s.sb, u64(r.info.indices / 3));
-                str.append(&s.sb, " tris");
-            }
-            else
-            {
-                str.append(&s.sb, state_text(r.state));
-            }
+            tile_line(&s.sb, &r);
             ui.push_id_u32(gui, id);
             if (ui.image_tile(
                 gui,
@@ -443,7 +614,17 @@ fn draw_gui(s: *Browser, a: *app.App)
     ui.end(gui);
 }
 
-// --hot: every second, the next of two models copied over the watched file.
+fn hot_name(k: u32) -> []const u8
+{
+    if (k == 0) { return "hot.glb"; }
+    if (k == 1) { return "hot.png"; }
+    if (k == 2) { return "hot.lmat"; }
+    return "hot.wav";
+}
+
+// --hot: every second the next of four files in the watched folder is saved
+// again with other contents (a model, a texture, a material, a sound), in
+// turn; each save's time to its record's `ready` is kept per kind.
 fn hot_step(s: *Browser, changes: []const assetdb.Change)
 {
     if (s.hot_len == 0) { return; }
@@ -451,38 +632,88 @@ fn hot_step(s: *Browser, changes: []const assetdb.Change)
     for (i in 0..len(changes))
     {
         let c = changes[i];
-        if (c.kind == .ready && c.converted && c.id == s.hot_id && s.hot_saved != 0)
+        for (k in u32(0)..4)
         {
-            let ms = f64(now - s.hot_saved) / 1000000.0;
+            if (c.kind != .ready || c.id != s.hot_ids[k] || s.hot_saved[k] == 0) { continue; }
+            let ms = f64(now - s.hot_saved[k]) / 1000000.0;
             let (r, _) = assetdb.get(s.db, c.id);
             io.print(
-                f"hot: save {s.hot_count} ready after {ms:.1} ms (watcher's first event to ready: {f64(r.latency_ns) / 1000000.0:.1} ms; conversion {f64(r.convert_ns) / 1000000.0:.2} ms)\n",
+                f"hot: {hot_name(k)} ready {ms:.1} ms after its save (conversion {f64(r.convert_ns) / 1000000.0:.2} ms)\n",
             );
-            if (s.hot_latency_count < 64)
+            let n = s.hot_counts[k];
+            if (n < 16)
             {
-                s.hot_latency[s.hot_latency_count] = ms;
-                s.hot_latency_count += 1;
+                s.hot_latency[k * 16 + n] = ms;
+                s.hot_counts[k] = n + 1;
             }
-            s.hot_saved = 0;
+            s.hot_saved[k] = 0;
+            if (k == 2) { assetdb.material_row(s.db, c.id); }   // a row to rewrite on each save
         }
     }
     if (now < s.hot_next) { return; }
     s.hot_next = now + 1000000000;
+    let k = s.hot_count % 4;
+    let turn = (s.hot_count / 4) % 2;
     var arena = mem.arena_reserve(1 << 28);
     defer mem.arena_release(&arena);
-    let src = select(
-        s.hot_count % 2 == 0,
-        "samples/model/data/cases.glb",
-        "samples/model/data/textures.glb",
-    );
-    let (bytes, e) = fs.read_file(&arena, src);
-    if (e != fs.Error.ok) { return; }
+    var bytes: []const u8 = "";
+    if (k == 0 || k == 1 || k == 3)
+    {
+        let sources: [6][]const u8 = [
+            "samples/model/data/cases.glb",
+            "samples/model/data/textures.glb",
+            "samples/assets/data/bricks.png",
+            "samples/assets/data/bricks_mr.png",
+            "samples/assets/data/chime.wav",
+            "samples/assets/data/chime.wav",
+        ];
+        let (read, e) = fs.read_file(
+            &arena,
+            sources[select(k == 0, u32(0), select(k == 1, u32(2), u32(4))) + turn],
+        );
+        if (e != fs.Error.ok) { return; }
+        if (k == 3 && turn == 1) { read[200] ^= 0x10; }         // the same length, another sound
+        bytes = read;
+    }
+    else
+    {
+        var b = str.builder(&arena, 1024);
+        str.append(&b, "{ \"version\": 1, \"base_color\": { \"factor\": [");
+        str.append(&b, select(turn == 0, "1, 0.5, 0.3, 1", "0.3, 0.6, 1, 1"));
+        str.append(&b, "], \"texture\": \"");
+        for (i in 0..s.hot_len)
+        {
+            if (s.hot_dir[i] == '\\')
+            {
+                str.append(&b, "\\\\");
+            }
+            else
+            {
+                str.append_byte(&b, s.hot_dir[i]);
+            }
+        }
+        str.append(&b, "\\\\hot.png\" } }\n");
+        bytes = str.text(&b);
+    }
     var p: [assetdb.PATH_CAP]u8 = undefined;
-    let n = assetdb.join(p[..], s.hot_dir[0..s.hot_len], "hot.glb");
-    s.hot_saved = time.now_ns();
+    let n = assetdb.join(p[..], s.hot_dir[0..s.hot_len], hot_name(k));
+    s.hot_saved[k] = time.now_ns();
     fs.write_file(p[0..n], bytes);
     s.hot_count += 1;
-    if (s.hot_id == assetdb.NONE) { s.hot_id = assetdb.find(s.db, p[0..n]); }
+    if (s.hot_ids[k] == assetdb.NONE) { s.hot_ids[k] = assetdb.find(s.db, p[0..n]); }
+}
+
+// Every record shown (not generated ones) that is ready has its thumbnail, or failed one.
+fn thumbs_in(db: *assetdb.Db) -> bool
+{
+    var f = assetdb.Filter{ text = "", .. };
+    let ids = assetdb.view(db, &f);
+    for (i in 0..len(ids))
+    {
+        let (r, _) = assetdb.get(db, ids[i]);
+        if (r.state == .ready && r.thumb != .ready && r.thumb != .failed) { return false; }
+    }
+    return true;
 }
 
 fn median(v: []f64) -> f64
@@ -565,7 +796,8 @@ pub fn main() -> i32
     if (root_count == 0)
     {
         roots[0] = "samples/model/data";
-        root_count = 1;
+        roots[1] = "samples/assets/data";
+        root_count = 2;
     }
     if (len(hot) > 0)
     {
@@ -605,7 +837,11 @@ pub fn main() -> i32
     s.gui = ui.create_fonts(&arena, fonts);
     s.db = db;
     s.selected = assetdb.NONE;
-    s.hot_id = assetdb.NONE;
+    for (k in 0..4) { s.hot_ids[k] = assetdb.NONE; }
+    // for previews; none: the Play button says so
+    let (mixer, mixing) = audio.create(&arena, { .. });
+    s.audio = mixer;
+    s.has_audio = mixing;
     s.tile = 148.0;
     s.light = light;
     if (light) { s.gui.style = ui.light_style(); }
@@ -623,6 +859,7 @@ pub fn main() -> i32
         while (app.tick(a)) {}
         if (!app.begin_render(a)) { break; }
         s.now_ft = now_filetime();
+        if (s.has_audio) { audio.update(&s.audio); }
         if (s.selected == assetdb.NONE && len(select_name) > 0)
         {
             // --select: the first asset whose name starts with it
@@ -672,7 +909,7 @@ pub fn main() -> i32
         if (measure
             && thumbs_ms == 0.0
             && all_ready_ms > 0.0
-            && st.thumbs_rendered + st.thumbs_loaded + st.thumbs_failed >= st.ready
+            && thumbs_in(db)
             && db.thumbs.deferred_count == 0)
         {
             thumbs_ms = f64(time.now_ns() - t_start) / 1000000.0;
@@ -695,7 +932,7 @@ pub fn main() -> i32
         );
         let wp = st.worst_parts;
         io.print(
-            f"assets: worst poll {st.worst_poll}: {f64(st.poll_max_ns) / 1000.0:.1} us (events {f64(wp.x) / 1000.0:.1}, results {f64(wp.y) / 1000.0:.1}, thumbnails {f64(wp.z) / 1000.0:.1}, counts {f64(wp.w) / 1000.0:.1})\n",
+            f"assets: worst poll {st.worst_poll}: {f64(st.poll_max_ns) / 1000.0:.1} us (events and results {f64(wp.x) / 1000.0:.1}, thumbnails {f64(wp.y) / 1000.0:.1}, textures and materials {f64(wp.z) / 1000.0:.1}, counts {f64(wp.w) / 1000.0:.1})\n",
         );
         let pm = median(polls[0..poll_n]);
         var worst: f64 = 0.0;
@@ -709,13 +946,29 @@ pub fn main() -> i32
                 f"assets: a thumbnail render: {f64(db.thumbs.render_ns) / f64(st.thumbs_rendered) / 1000000.0:.1} ms on average (renderer startup {f64(db.thumbs.create_ns) / 1000000.0:.0} ms)\n",
             );
         }
-        if (s.hot_latency_count > 0)
+        let gs = &db.gpu.stats;
+        if (gs.uploads > 0)
         {
             io.print(
-                f"assets: hot reload, save to ready: median {median(s.hot_latency[0..u64(s.hot_latency_count)]):.1} ms over {s.hot_latency_count} saves\n",
+                f"assets: textures on the GPU: {gs.uploads} uploads, {f64(gs.upload_bytes) / 1024.0:.0} KB, the last {f64(gs.last_upload_ns) / 1000000.0:.2} ms from request to resident; {gs.rows} material rows, {gs.row_writes} writes; longest: an upload begun {f64(gs.start_ns_max) / 1000.0:.0} us, finished {f64(gs.finish_ns_max) / 1000.0:.0} us, a poll's rows {f64(gs.rows_ns_max) / 1000.0:.0} us\n",
+            );
+        }
+        if (db.sounds.loads > 0)
+        {
+            io.print(
+                f"assets: a sound loaded for preview in {f64(db.sounds.last_load_ns) / 1000000.0:.2} ms\n",
+            );
+        }
+        for (k in u32(0)..4)
+        {
+            let n = s.hot_counts[k];
+            if (n == 0) { continue; }
+            io.print(
+                f"assets: hot reload of {hot_name(k)}: save to ready, median {median(s.hot_latency[u64(k) * 16..u64(k) * 16 + u64(n)]):.1} ms over {n} saves\n",
             );
         }
     }
     assetdb.close(db);
+    if (s.has_audio) { audio.destroy(&s.audio); }
     return 0;
 }
