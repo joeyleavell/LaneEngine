@@ -1,0 +1,1142 @@
+// eng.assetdb: live previews for an editor's viewers.
+//
+// What thumbnails do once per asset, a preview does while a viewer looks:
+// a model turned and lit (or its normals, or its wireframe), a material on
+// a sphere, cube or plane as it is being edited, a texture's mip level and
+// channels decoded. It reuses the thumbnail thread's way of drawing (an
+// eng.render renderer of its own, without a window: Desc{ lit, readback };
+// stage_model, stage_texture, the sky's color as the key for alpha) on a
+// thread of its own, so a viewer never waits for thumbnails, nor they for
+// it, and the main renderer's frame graph is untouched: no change to
+// eng.render.
+//
+// The main thread publishes a PreviewRequest (preview_request: a copy under
+// a short lock, only when it differs from the last). The preview thread takes
+// the latest, draws it into PREVIEW_IMAGE squared RGBA8 pixels written
+// straight into one of two slots of a staging buffer on the main renderer's
+// device (mapped memory: no copy on the main thread), and marks the slot
+// written. A poll records one copy from that slot into the preview image
+// (rgba8_srgb, sampled by draw2d) and submits it with a timeline value; the
+// slot is free again once the GPU passed it. A request that changes while
+// one is drawn is drawn next; requests in between are skipped.
+//
+// 3D previews render at PREVIEW_RENDER squared and are averaged 2 x 2 into
+// the image's top-left PREVIEW_RENDER / 2 square (like thumbnails: alpha is
+// the share of pixels that are not sky). Textures are decoded on the CPU
+// (eng.asset.bc), at the level asked for, fitted into the whole image.
+
+import std.cpu;
+import std.mem;
+import std.gpu;
+import std.fs;
+import std.time;
+import eng.asset;
+import eng.asset.bc;
+import eng.asset.image;
+import eng.render;
+import eng.render.data;
+import eng.render.camera;
+import eng.render.shapes;
+import eng.world;
+
+pub const PREVIEW_IMAGE: u32 = 1024;    // the image's side, texels
+pub const PREVIEW_RENDER: u32 = 1024;   // a 3D preview's render; shown at half
+pub const PREVIEW_MESHES: u32 = 32;     // meshes listed in PreviewInfo
+pub const PREVIEW_MATERIALS: u32 = 16;
+const PREVIEW_BYTES: u64 = u64(PREVIEW_IMAGE) * u64(PREVIEW_IMAGE) * 4;
+const WIRE_TRIANGLES: u32 = 400000;     // more are not drawn as wires
+
+const SLOT_FREE: u32 = 0;      // the preview thread may write it
+const SLOT_WRITTEN: u32 = 1;   // written: the main thread uploads it
+const SLOT_COPYING: u32 = 2;   // the GPU copies it (until the slot's timeline value)
+
+pub enum PreviewMode : u8 { lit, normals, wire }
+
+pub enum PreviewShape : u8 { sphere, cube, plane }
+
+pub enum Channel : u8 { rgba, r, g, b, a }
+
+// What a viewer wants drawn. Fill one from new_request and pass it to
+// preview_request every frame: only a change is sent.
+pub struct PreviewRequest
+{
+    id: u32,               // the record (NONE: nothing)
+    kind: Kind,
+    revision: u32,         // its revision: a change on disk draws it again
+    path: Root,            // models: the cache; textures: the texture .lasset; materials: the .lmat
+    source: Root,          // textures: the .png or .jpg, for `show_source`
+    mode: PreviewMode,
+    shape: PreviewShape,   // materials
+    channel: Channel,      // textures
+    mip: u32,
+    linear: bool,          // textures: show the values as linear (encoded to sRGB for the screen)
+    show_source: bool,     // textures: the source image instead of the compressed one
+    // textures: metallic-roughness (BC5 shown as glTF's G and B), not a normal map
+    data_usage: bool,
+    yaw: f32,              // the orbit camera (models, materials): radians
+    pitch: f32,
+    zoom: f32,             // distance, in the asset's framed distance (1: fits)
+    material: Lmat,        // materials: as edited (not necessarily saved)
+}
+
+pub struct PreviewMesh
+{
+    vertices: u32,
+    triangles: u32,
+    lods: u32,
+    material: u32,
+}
+
+// What the shown image is of, from the preview thread.
+pub struct PreviewInfo
+{
+    seq: u32,                              // the request it answers
+    id: u32,
+    ok: bool,
+    message_len: u32,
+    message: [MESSAGE_CAP]u8,
+    width: u32,                            // the content, in the image's top-left corner
+    height: u32,
+    bounds: f32x4,
+    mesh_count: u32,                       // a model's (the first PREVIEW_MESHES listed)
+    meshes: [PREVIEW_MESHES]PreviewMesh,
+    material_count: u32,
+    materials: [PREVIEW_MATERIALS]f32x4,   // base colors
+    instances: u32,
+    triangles: u32,
+    wire_capped: bool,
+    level_width: u32,                      // a texture's level, as decoded (before fitting)
+    level_height: u32,
+    render_ns: u64,
+}
+
+// Shared by the main thread and the preview thread.
+pub struct PreviewShared
+{
+    quit: u32,
+    lock: u32,
+    seq: u32,                // requests published
+    req: PreviewRequest,     // the latest (under lock)
+    wake: u64,
+    cache_dir: Root,
+    cwd: Root,
+    validation: bool,
+    slot_state: [2]u32,
+    slot_pixels: [2][]u32,   // PREVIEW_IMAGE squared, in the main device's staging memory
+    slot_info: [2]PreviewInfo,
+    renders: u32,
+    create_ns: u64,
+}
+
+pub struct Preview
+{
+    made: bool,
+    failed: bool,
+    r: *render.Renderer,
+    shared: *PreviewShared,
+    thread: cpu.Thread,
+    image: gpu.Image,
+    texture: u32,
+    staging: gpu.Buffer,
+    cmds: [2]gpu.CommandBuffer,
+    timeline: gpu.Semaphore,
+    submitted: u64,
+    slot_value: [2]u64,
+    has_image: bool,           // an upload has finished: the image may be sampled
+    image_initialized: bool,   // the image left its first layout
+    shown: PreviewInfo,
+    last: PreviewRequest,
+    published: bool,
+    uploads: u64,
+}
+
+// What a viewer draws: the preview image and the part of it with content.
+pub struct PreviewImage
+{
+    texture: u32,
+    uv: f32x4,
+    ready: bool,     // there is an image (perhaps of an older request)
+    current: bool,   // it answers the latest request
+    info: *const PreviewInfo,
+}
+
+// A request for record `id`, with the defaults: lit, a sphere, every
+// channel, level 0, the framed distance; the paths and (for materials) the
+// .lmat filled in from the database.
+pub fn new_request(db: *Db, arena: *mem.Arena, id: u32) -> *PreviewRequest
+{
+    let q = &mem.alloc(arena, PreviewRequest, 1)[0];
+    q.id = NONE;
+    q.zoom = 1.0;
+    q.yaw = 0.6;
+    q.pitch = 0.35;
+    default_lmat(&q.material);
+    set_request_record(db, q, id);
+    return q;
+}
+
+// Points `q` at record `id`: its kind, revision and files; a material's .lmat
+// is read again from its file. The camera and modes stay.
+pub fn set_request_record(db: *Db, q: *PreviewRequest, id: u32)
+{
+    let s = find_slot(db, id);
+    q.id = NONE;
+    q.path.len = 0;
+    q.source.len = 0;
+    if (s == NONE) { return; }
+    q.id = id;
+    q.kind = db.kind[s];
+    q.revision = db.revision[s];
+    q.path.len = trunc(u32, cache_of(db, s, q.path.path[..]));
+    let f = db.format[s];
+    if (f == .png || f == .jpg)
+    {
+        q.source.len = trunc(u32, copy_text(q.source.path[..], path_at(db, s)));
+    }
+    q.data_usage = q.kind == .texture && db.texture[s].usage == .data;
+    if (q.kind == .material)
+    {
+        q.path.len = trunc(u32, copy_text(q.path.path[..], path_at(db, s)));
+        var scratch = mem.arena_reserve(u64(4) << 20);
+        defer mem.arena_release(&scratch);
+        load_lmat(&scratch, path_at(db, s), &q.material);
+    }
+}
+
+fn lock(s: *PreviewShared)
+{
+    while (true)
+    {
+        let (_, got) = cpu.atomic_cas(&s.lock, 0, 1, .acquire);
+        if (got) { return; }
+    }
+}
+
+fn unlock(s: *PreviewShared) { cpu.atomic_store(&s.lock, 0, .release); }
+
+fn bytes_of(q: *const PreviewRequest) -> []const u8
+{
+    return slice(ptr_cast(u8, q), size_of(PreviewRequest));
+}
+
+fn same_request(a: *const PreviewRequest, b: *const PreviewRequest) -> bool
+{
+    let x = bytes_of(a);
+    let y = bytes_of(b);
+    for (i in 0..len(x))
+    {
+        if (x[i] != y[i]) { return false; }
+    }
+    return true;
+}
+
+// Makes the preview's image, staging and thread on the attached renderer
+// (the first request does this).
+fn make_preview(db: *Db) -> bool
+{
+    let pv = db.preview;
+    if (pv.made) { return true; }
+    if (pv.failed || !db.atlas.ready) { return false; }
+    pv.failed = true;
+    let r = db.atlas.r;
+    let dev = r.dev;
+    pv.r = r;
+    let (image, e1) = gpu.create_image(
+        dev,
+        {
+            format = .rgba8_srgb,
+            usage = { sampled = 1, copy_dst = 1, .. },
+            width = PREVIEW_IMAGE,
+            height = PREVIEW_IMAGE,
+            name = "assetdb preview",
+            ..
+        },
+    );
+    if (!gpu_ok(dev, e1, "preview image")) { return false; }
+    pv.image = image;
+    pv.texture = gpu.texture(image);
+    let (staging, e2) = gpu.create_buffer(
+        dev,
+        {
+            size = PREVIEW_BYTES * 2,
+            usage = { copy_src = 1, .. },
+            memory = .upload,
+            name = "assetdb preview staging",
+        },
+    );
+    if (!gpu_ok(dev, e2, "preview staging")) { return false; }
+    pv.staging = staging;
+    let (timeline, e3) = gpu.create_timeline(dev, 0);
+    if (!gpu_ok(dev, e3, "preview timeline")) { return false; }
+    pv.timeline = timeline;
+    for (k in 0..2)
+    {
+        let (cmd, e) = gpu.create_command_buffer(dev);
+        if (!gpu_ok(dev, e, "preview command buffer")) { return false; }
+        pv.cmds[k] = cmd;
+        pv.slot_value[k] = 0;
+    }
+    let sh = &mem.alloc(db.arena, PreviewShared, 1)[0];
+    pv.shared = sh;
+    sh.cache_dir = db.cache_dir;
+    sh.cwd = db.cwd;
+    sh.validation = db.desc.validation;
+    sh.wake = make_event(false);
+    let words = u64(PREVIEW_IMAGE) * u64(PREVIEW_IMAGE);
+    for (k in 0..u64(2))
+    {
+        sh.slot_pixels[k] = gpu.values(
+            dev,
+            gpu.range(staging, k * PREVIEW_BYTES, PREVIEW_BYTES),
+            u32,
+        )[0..words];
+        sh.slot_state[k] = SLOT_FREE;
+    }
+    pv.thread = cpu.spawn(db.arena, preview_loop, sh);
+    pv.made = true;
+    pv.failed = false;
+    return true;
+}
+
+// Sends `q` to the preview thread when it differs from what was sent last.
+// Cheap when nothing changed (a comparison). Needs attach.
+pub fn preview_request(db: *Db, q: *const PreviewRequest)
+{
+    if (db.preview.published && same_request(&db.preview.last, q)) { return; }
+    if (!make_preview(db)) { return; }
+    let pv = db.preview;
+    let sh = pv.shared;
+    lock(sh);
+    slice(&sh.req, 1)[0] = slice(q, 1)[0];
+    let seq = sh.seq + 1;
+    cpu.atomic_store(&sh.seq, seq, .release);
+    unlock(sh);
+    slice(&pv.last, 1)[0] = slice(q, 1)[0];
+    pv.published = true;
+    signal(sh.wake);
+}
+
+// The image to draw (the newest the GPU has), and what it is of.
+pub fn preview_image(db: *const Db) -> PreviewImage
+{
+    let pv = db.preview;
+    var out = PreviewImage{
+        texture = 0,
+        uv = f32x4(0.0),
+        ready = false,
+        current = false,
+        info = &pv.shown,
+    };
+    if (!pv.made || !pv.has_image) { return out; }
+    let s = f32(PREVIEW_IMAGE);
+    out.texture = pv.texture;
+    out.uv = f32x4(0.0, 0.0, f32(pv.shown.width) / s, f32(pv.shown.height) / s);
+    out.ready = true;
+    out.current = pv.shown.seq == pv.shared.seq && pv.shown.id == pv.last.id;
+    return out;
+}
+
+// In poll: frees slots the GPU has copied, uploads the newest written one.
+fn preview_poll(db: *Db)
+{
+    let pv = db.preview;
+    if (!pv.made) { return; }
+    let sh = pv.shared;
+    let dev = pv.r.dev;
+    let done = gpu.value(dev, pv.timeline);
+    var newest: u32 = NONE;
+    for (k in 0..u32(2))
+    {
+        let st = cpu.atomic_load(&sh.slot_state[k], .acquire);
+        if (st == SLOT_COPYING && done >= pv.slot_value[k])
+        {
+            cpu.atomic_store(&sh.slot_state[k], SLOT_FREE, .release);
+        }
+        if (st == SLOT_WRITTEN)
+        {
+            if (newest == NONE || sh.slot_info[k].seq > sh.slot_info[newest].seq) { newest = k; }
+        }
+    }
+    if (newest == NONE) { return; }
+    let other = 1 - newest;
+    if (cpu.atomic_load(&sh.slot_state[other], .acquire) == SLOT_WRITTEN)
+    {
+        cpu.atomic_store(&sh.slot_state[other], SLOT_FREE, .release);   // older: dropped
+    }
+    let info = &sh.slot_info[newest];
+    if (!info.ok || info.width == 0)
+    {
+        slice(&pv.shown, 1)[0] = slice(info, 1)[0];
+        cpu.atomic_store(&sh.slot_state[newest], SLOT_FREE, .release);
+        return;
+    }
+    let cmd = pv.cmds[newest];
+    gpu.begin(dev, cmd, .once);
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            {
+                image = pv.image,
+                src_stages = { fragment_shader = 1, .. },
+                src_access = { sampled_read = 1, .. },
+                dst_stages = { copy = 1, .. },
+                dst_access = { copy_write = 1, .. },
+                old_layout = select(pv.image_initialized, gpu.Layout.read, gpu.Layout.discard),
+                new_layout = .copy_dst,
+                ..
+            },
+        ],
+    );
+    gpu.copy_buffer_to_image(
+        dev,
+        cmd,
+        gpu.range(pv.staging, u64(newest) * PREVIEW_BYTES, PREVIEW_BYTES),
+        pv.image,
+        { x = 0, y = 0, width = PREVIEW_IMAGE, height = PREVIEW_IMAGE, depth = 1, .. },
+    );
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            {
+                image = pv.image,
+                src_stages = { copy = 1, .. },
+                src_access = { copy_write = 1, .. },
+                dst_stages = { fragment_shader = 1, .. },
+                dst_access = { sampled_read = 1, .. },
+                old_layout = .copy_dst,
+                new_layout = .read,
+                ..
+            },
+        ],
+    );
+    gpu.end(dev, cmd);
+    pv.submitted += 1;
+    pv.slot_value[newest] = pv.submitted;
+    let signal_values: [1]gpu.Signal = [{ semaphore = pv.timeline, value = pv.submitted }];
+    if (!gpu_ok(dev, gpu.submit(dev, cmd, [], signal_values[..]), "preview submit")) { return; }
+    pv.image_initialized = true;
+    pv.has_image = true;
+    pv.uploads += 1;
+    slice(&pv.shown, 1)[0] = slice(info, 1)[0];
+    cpu.atomic_store(&sh.slot_state[newest], SLOT_COPYING, .release);
+}
+
+// In close: stops the thread, waits for the copies, frees the GPU objects
+// (the main renderer must be idle: close waits for it).
+fn destroy_preview(db: *Db)
+{
+    let pv = db.preview;
+    if (!pv.made) { return; }
+    let sh = pv.shared;
+    cpu.atomic_store(&sh.quit, 1, .release);
+    signal(sh.wake);
+    cpu.join(pv.thread);
+    close_handle(sh.wake);
+    let dev = pv.r.dev;
+    render.wait_idle(pv.r);
+    gpu.wait(dev, pv.timeline, pv.submitted, 0xFFFFFFFFFFFFFFFF);
+    for (k in 0..2) { gpu.destroy_command_buffer(dev, pv.cmds[k]); }
+    gpu.destroy_semaphore(dev, pv.timeline);
+    gpu.destroy_buffer(dev, pv.staging);
+    gpu.destroy_image(dev, pv.image);
+    pv.made = false;
+}
+
+// ---------------------------------------------------------------------------
+// The preview thread
+
+struct Stage
+{
+    made: bool,
+    failed: bool,
+    r: render.Renderer,
+    sky: u32,
+    color: Color,
+    // what is staged in r
+    kind: Kind,
+    id: u32,
+    revision: u32,
+    shape: PreviewShape,
+    staged: bool,
+    material_row: u32,
+    textures: [3]Root,        // a material's texture paths as staged
+    maps: [3]u16,
+    bounds: f32x4,
+    asset_arena: mem.Arena,   // the staged model (for wireframes and its list)
+    model: asset.Asset,
+    has_model: bool,
+    pool: cpu.Pool,
+    has_pool: bool,
+}
+
+fn make_stage(sh: *PreviewShared, st: *Stage, arena: *mem.Arena) -> bool
+{
+    let t0 = time.now_ns();
+    let (r, ok) = render.create(
+        arena,
+        {
+            width = PREVIEW_RENDER,
+            height = PREVIEW_RENDER,
+            readback = true,
+            lit = true,
+            validation = sh.validation,
+            timestamps = false,
+            shadow_size = 1024,
+            ..
+        },
+    );
+    st.r = r;
+    if (!ok) { return false; }
+    render.set_sun(&st.r, normalize(f32x3(-0.45, 0.85, 0.5)), f32x3(1.0, 0.97, 0.92), 2.9);
+    if (!render.begin_frame(&st.r)
+        || !render.end_frame(&st.r, orbit_view(f32x4(0.0, 0.0, 0.0, 1.0), 0.0, 0.0, 1.0))
+        || !render.wait_idle(&st.r))
+    {
+        return false;
+    }
+    st.sky = render.lit_pixels(&st.r)[0] & 0xFFFFFF;
+    make_color(&st.color);
+    st.asset_arena = mem.arena_reserve(u64(4) << 30);
+    sh.create_ns = time.now_ns() - t0;
+    return true;
+}
+
+// The orbit camera around `bounds`: yaw and pitch in radians, zoom in framed distances.
+fn orbit_view(bounds: f32x4, yaw: f32, pitch: f32, zoom: f32) -> data.View
+{
+    let center = bounds.xyz;
+    let radius = max(bounds.w, 0.0001);
+    let fov: f32 = 0.55;
+    let d = radius / sin(fov * 0.5) * 1.04 * clamp(zoom, 0.05, 20.0);
+    let p = clamp(pitch, -1.5, 1.5);
+    let dir = f32x3(sin(yaw) * cos(p), sin(p), cos(yaw) * cos(p));
+    let eye = center + dir * d;
+    return {
+        view_proj = camera.perspective(fov, 1.0, max(d - radius, radius * 0.01) * 0.5)
+            * camera.look_at(eye, center, f32x3(0.0, 1.0, 0.0)),
+        camera_pos = f32x4(eye, 1.0),
+        size = u32x2(PREVIEW_RENDER, PREVIEW_RENDER),
+        frame = 0,
+        _pad = 0,
+    };
+}
+
+fn preview_loop(sh: *PreviewShared)
+{
+    var arena = mem.arena_reserve(u64(1) << 30);   // the renderer's
+    defer mem.arena_release(&arena);
+    let st = &mem.alloc(&arena, Stage, 1)[0];      // zeroed
+    let q = &mem.alloc(&arena, PreviewRequest, 1)[0];
+    var drawn: u32 = 0;
+    while (cpu.atomic_load(&sh.quit, .acquire) == 0)
+    {
+        let seq = cpu.atomic_load(&sh.seq, .acquire);
+        if (seq == drawn)
+        {
+            wait_event(sh.wake, 50);
+            continue;
+        }
+        var slot: u32 = NONE;
+        for (k in 0..u32(2))
+        {
+            if (slot == NONE && cpu.atomic_load(&sh.slot_state[k], .acquire) == SLOT_FREE)
+            {
+                slot = k;
+            }
+        }
+        if (slot == NONE)
+        {
+            sleep_ms(1);
+            continue;
+        }
+        lock(sh);
+        slice(q, 1)[0] = slice(&sh.req, 1)[0];
+        let at = sh.seq;
+        unlock(sh);
+        let info = &sh.slot_info[slot];
+        let t0 = time.now_ns();
+        draw_request(sh, st, &arena, q, sh.slot_pixels[slot], info);
+        info.seq = at;
+        info.id = q.id;
+        info.render_ns = time.now_ns() - t0;
+        sh.renders += 1;
+        drawn = at;
+        cpu.atomic_store(&sh.slot_state[slot], SLOT_WRITTEN, .release);
+    }
+    if (st.made)
+    {
+        render.wait_idle(&st.r);
+        render.destroy(&st.r);
+        mem.arena_release(&st.asset_arena);
+    }
+}
+
+fn fail_info(info: *PreviewInfo, text: []const u8)
+{
+    info.ok = false;
+    info.width = 0;
+    info.height = 0;
+    set_message(&info.message_len, &info.message, text);
+}
+
+fn draw_request(
+    sh: *PreviewShared,
+    st: *Stage,
+    arena: *mem.Arena,
+    q: *const PreviewRequest,
+    out: []u32,
+    info: *PreviewInfo,
+)
+{
+    info.ok = true;
+    info.message_len = 0;
+    info.mesh_count = 0;
+    info.material_count = 0;
+    info.wire_capped = false;
+    info.level_width = 0;
+    info.level_height = 0;
+    if (q.id == NONE)
+    {
+        fail_info(info, "nothing to show");
+        return;
+    }
+    if (q.kind == .texture)
+    {
+        draw_texture(sh, st, q, out, info);
+        return;
+    }
+    if (q.kind != .model && q.kind != .material)
+    {
+        fail_info(info, "no preview for this kind");
+        return;
+    }
+    if (!st.made && !st.failed)
+    {
+        st.made = make_stage(sh, st, arena);
+        st.failed = !st.made;
+    }
+    if (!st.made)
+    {
+        fail_info(info, "no GPU for previews");
+        return;
+    }
+    let restage = !st.staged
+        || st.kind != q.kind
+        || st.id != q.id
+        || st.revision != q.revision
+        || (q.kind == .material && st.shape != q.shape)
+        || (q.kind == .material && !same_textures(st, q));
+    if (restage)
+    {
+        st.staged = false;
+        if (!render.clear_scene(&st.r))
+        {
+            fail_info(info, "the preview renderer failed");
+            return;
+        }
+        st.has_model = false;
+        st.asset_arena.used = 0;
+        var ok = false;
+        var msg: []const u8 = "";
+        if (q.kind == .model)
+        {
+            let (a, e, m) = asset.load(&st.asset_arena, root_path(&q.path));
+            msg = m;
+            if (e == asset.Error.ok)
+            {
+                let (first_mesh, first_material, added) = render.add_asset(&st.r, &a);
+                let (_, placed) = render.add_instances(
+                    &st.r,
+                    arena,
+                    &a,
+                    first_mesh,
+                    first_material,
+                    f32x4(0.0, 0.0, 0.0, 1.0),
+                );
+                ok = added && placed;
+                if (!ok) { msg = "too large for the preview renderer"; }
+                st.model = a;
+                st.has_model = ok;
+                st.bounds = a.header.bounds;
+            }
+        }
+        else
+        {
+            let (good, m) = stage_preview_material(sh, st, arena, q);
+            ok = good;
+            msg = m;
+            st.bounds = f32x4(0.0, 0.0, 0.0, select(q.shape == .plane, 1.2, 1.0));
+        }
+        if (!ok)
+        {
+            fail_info(info, msg);
+            return;
+        }
+        st.kind = q.kind;
+        st.id = q.id;
+        st.revision = q.revision;
+        st.shape = q.shape;
+        st.staged = true;
+    }
+    if (st.has_model) { model_info(&st.model, info); }
+    let bounds = st.bounds;
+    let view = orbit_view(bounds, q.yaw, q.pitch, q.zoom);
+    let radius = max(bounds.w, 0.0001);
+    let eye_distance = length(view.camera_pos.xyz - bounds.xyz);
+    render.set_lighting(
+        &st.r,
+        { shadows = true, shadow_distance = eye_distance + radius, shadow_back = radius * 4.0, .. },
+    );
+    // A material's constants change without restaging: its row is written in this frame.
+    for (f in 0..data.FRAMES)
+    {
+        if (!render.begin_frame(&st.r))
+        {
+            fail_info(info, "the preview renderer failed");
+            return;
+        }
+        if (q.kind == .material)
+        {
+            render.set_material(&st.r, st.material_row, material_row_of(st, q));
+        }
+        if (!render.end_frame(&st.r, view))
+        {
+            fail_info(info, "the preview renderer failed");
+            return;
+        }
+        if (q.kind != .material) { break; }   // row updates take a frame slot's turn
+    }
+    if (!render.wait_idle(&st.r))
+    {
+        fail_info(info, "the preview renderer failed");
+        return;
+    }
+    let half = PREVIEW_RENDER / 2;
+    let lit = render.lit_pixels(&st.r);
+    if (q.mode == .normals)
+    {
+        shrink(&st.color, render.normal_pixels(&st.r), lit, st.sky, out, true);
+    }
+    else
+    {
+        shrink(&st.color, lit, lit, st.sky, out, false);
+    }
+    if (q.mode == .wire && st.has_model) { draw_wire(&st.model, view.view_proj, out, info); }
+    info.width = half;
+    info.height = half;
+    info.bounds = bounds;
+}
+
+fn same_textures(st: *const Stage, q: *const PreviewRequest) -> bool
+{
+    for (k in 0..u32(3))
+    {
+        let want = q.material.textures[k];
+        let have = &st.textures[k];
+        if (want.len != have.len) { return false; }
+        for (i in 0..u64(want.len))
+        {
+            if (want.path[i] != have.path[i]) { return false; }
+        }
+    }
+    return true;
+}
+
+fn material_row_of(st: *Stage, q: *const PreviewRequest) -> data.Material
+{
+    let m = &q.material;
+    var row = data.material(m.base_color, m.roughness, m.metalness);
+    // A missing texture is the renderer's default (set_material takes the
+    // row as it is: add_materials fills these in, set_material does not).
+    let white = trunc(u16, gpu.texture(st.r.white));
+    row.base_color_map = select(st.maps[0] != 0, st.maps[0], white);
+    row.normal_map = select(st.maps[1] != 0, st.maps[1], trunc(u16, gpu.texture(st.r.flat_normal)));
+    row.metal_rough_map = select(st.maps[2] != 0, st.maps[2], white);
+    let (smp, sok) = render.sampler_for(&st.r, m.sampler);
+    row.params.sampler = trunc(u8, select(sok, smp, st.r.samplers[0]));
+    return row;
+}
+
+// The material's textures, its row and a sphere, cube or plane drawn with it.
+fn stage_preview_material(
+    sh: *PreviewShared,
+    st: *Stage,
+    arena: *mem.Arena,
+    q: *const PreviewRequest,
+) -> (bool, []const u8)
+{
+    let m = &q.material;
+    let slots: [3]Slot = [.base_color, .normal, .metal_rough];
+    for (k in 0..3)
+    {
+        st.maps[k] = stage_texture_in(
+            root_path(&sh.cwd),
+            root_path(&sh.cache_dir),
+            &st.r,
+            arena,
+            texture_of(m, slots[k]),
+        );
+        st.textures[k].len = m.textures[k].len;
+        for (i in 0..u64(m.textures[k].len)) { st.textures[k].path[i] = m.textures[k].path[i]; }
+    }
+    let rows: [1]data.Material = [material_row_of(st, q)];
+    let (row, mok) = render.add_materials(&st.r, rows[..]);
+    if (!mok) { return (false, "the preview renderer failed"); }
+    st.material_row = row;
+    var shape = shapes.sphere(arena, 48, 96);
+    if (q.shape == .cube) { shape = shapes.cube(arena); }
+    if (q.shape == .plane) { shape = plane_of(arena); }
+    let (mesh, sp) = render.add_mesh(&st.r, shape.positions, shape.attrs, shape.indices);
+    if (!sp) { return (false, "the preview renderer failed"); }
+    var o = data.Object{
+        pos_scale = f32x4(0.0, 0.0, 0.0, select(q.shape == .cube, 0.62, 1.0)),
+        rotation = data.pack_quat(f32x4(0.0, 0.0, 0.0, 1.0)),
+        _pad = 0,
+        ..
+    };
+    o.refs.mesh = trunc(u12, mesh);
+    o.refs.material = trunc(u12, row);
+    o.refs.visible = 1;
+    let objects: [1]data.Object = [o];
+    let (_, placed) = render.add_objects(&st.r, objects[..]);
+    if (!placed) { return (false, "the preview renderer failed"); }
+    return (true, "");
+}
+
+// The cube's top face, moved down to y = 0: a 2 x 2 plane facing up.
+fn plane_of(arena: *mem.Arena) -> shapes.MeshData
+{
+    let c = shapes.cube(arena);
+    let m = shapes.MeshData{
+        positions = mem.alloc(arena, f32x3, 4),
+        attrs = mem.alloc(arena, data.VertexAttr, 4),
+        indices = mem.alloc(arena, u32, 6),
+    };
+    for (k in 0..u64(4))
+    {
+        m.positions[k] = c.positions[8 + k] - f32x3(0.0, 1.0, 0.0);
+        m.attrs[k] = c.attrs[8 + k];
+    }
+    for (k in 0..u64(6)) { m.indices[k] = c.indices[12 + k] - 8; }
+    return m;
+}
+
+fn model_info(a: *const asset.Asset, info: *PreviewInfo)
+{
+    let h = a.header;
+    info.mesh_count = h.mesh_count;
+    var tris: u32 = 0;
+    for (m in 0..h.mesh_count)
+    {
+        let mesh = &a.meshes[m];
+        tris += mesh.index_count / 3;
+        if (m < PREVIEW_MESHES)
+        {
+            info.meshes[m] = {
+                vertices = mesh.vertex_count,
+                triangles = mesh.lods[0].index_count / 3,
+                lods = mesh.lod_count,
+                material = mesh.material,
+            };
+        }
+    }
+    info.triangles = tris;
+    info.instances = trunc(u32, len(a.instances));
+    info.material_count = h.material_count;
+    for (m in 0..min(h.material_count, PREVIEW_MATERIALS))
+    {
+        info.materials[m] = scene_color(a.materials[m]);
+    }
+}
+
+fn scene_color(m: data.Material) -> f32x4
+{
+    let c = m.base_color;
+    return f32x4(
+        f32(c & 0xFF) / 255.0,
+        f32((c >> 8) & 0xFF) / 255.0,
+        f32((c >> 16) & 0xFF) / 255.0,
+        f32((c >> 24) & 0xFF) / 255.0,
+    );
+}
+
+// PREVIEW_RENDER squared pixels averaged 2 x 2 into the image's top-left
+// half square (RGBA8 sRGB, straight alpha: the share of pixels that are not
+// sky in `key`). `normals`: `src` holds octahedral normals, shown as colors.
+fn shrink(c: *const Color, src: []const u32, key: []const u32, sky: u32, out: []u32, normals: bool)
+{
+    let s = PREVIEW_RENDER;
+    let half = s / 2;
+    for (y in 0..half)
+    {
+        for (x in 0..half)
+        {
+            var sum = f32x3(0.0);
+            var n: u32 = 0;
+            for (k in u32(0)..4)
+            {
+                let i = u64((y * 2 + (k >> 1)) * s + x * 2 + (k & 1));
+                if ((key[i] & 0xFFFFFF) == (sky & 0xFFFFFF)) { continue; }
+                let p = src[i];
+                if (normals)
+                {
+                    let ox = f32(bitcast(i32, p << 16) >> 16) / 32767.0;
+                    let oy = f32(bitcast(i32, p) >> 16) / 32767.0;
+                    var nv = f32x3(ox, oy, 1.0 - abs(ox) - abs(oy));
+                    if (nv.z < 0.0)
+                    {
+                        let fx = (1.0 - abs(oy)) * select(ox >= 0.0, 1.0, -1.0);
+                        let fy = (1.0 - abs(ox)) * select(oy >= 0.0, 1.0, -1.0);
+                        nv = f32x3(fx, fy, nv.z);
+                    }
+                    let u = normalize(nv) * 0.5 + 0.5;
+                    sum += u * u;   // shown as sRGB: square, roughly linear
+                }
+                else
+                {
+                    sum += f32x3(
+                        c.to_linear[(p >> 16) & 255],
+                        c.to_linear[(p >> 8) & 255],
+                        c.to_linear[p & 255],
+                    );
+                }
+                n += 1;
+            }
+            var px: u32 = 0;
+            if (n > 0)
+            {
+                let avg = sum / f32(n);
+                px = encode(c, avg.x)
+                    | (encode(c, avg.y) << 8)
+                    | (encode(c, avg.z) << 16)
+                    | ((n * 255 / 4) << 24);
+            }
+            out[u64(y * PREVIEW_IMAGE + x)] = px;
+        }
+    }
+}
+
+// The model's triangles (LOD 0, every instance) as lines over the image.
+fn draw_wire(a: *const asset.Asset, vp: f32x4x4, out: []u32, info: *PreviewInfo)
+{
+    let half = f32(PREVIEW_RENDER / 2);
+    var drawn: u32 = 0;
+    let ink: u32 = 0xFFFFC266;   // RGBA: a light blue, opaque
+    for (k in 0..len(a.instances))
+    {
+        let inst = a.instances[k];
+        let rot = world.unpack_quat(inst.rotation);
+        let mesh = &a.meshes[inst.mesh];
+        let lod = mesh.lods[0];
+        let positions = a.positions[u64(mesh.vertex_offset)..u64(mesh.vertex_offset)
+            + u64(mesh.vertex_count)];
+        let ids = a.indices[u64(lod.first_index)..u64(lod.first_index) + u64(lod.index_count)];
+        var t: u64 = 0;
+        while (t + 3 <= len(ids))
+        {
+            if (drawn >= WIRE_TRIANGLES)
+            {
+                info.wire_capped = true;
+                return;
+            }
+            var pts: [3]f32x3 = undefined;
+            var visible = true;
+            for (j in 0..u64(3))
+            {
+                let p = decode_host(positions[u64(ids[t + j])], mesh.bounds);
+                let wp = world.quat_rotate(rot, p * inst.pos_scale.w) + inst.pos_scale.xyz;
+                let clip = vp * f32x4(wp, 1.0);
+                if (clip.w <= 0.0001) { visible = false; }
+                let ndc = clip.xyz / max(clip.w, 0.0001);
+                pts[j] = f32x3((ndc.x * 0.5 + 0.5) * half, (0.5 - ndc.y * 0.5) * half, ndc.z);
+            }
+            if (visible)
+            {
+                line(out, pts[0].xy, pts[1].xy, ink);
+                line(out, pts[1].xy, pts[2].xy, ink);
+                line(out, pts[2].xy, pts[0].xy, ink);
+            }
+            drawn += 1;
+            t += 3;
+        }
+    }
+}
+
+// decode_position on the host: 21-bit cube coordinates in the mesh's bounds.
+fn decode_host(q: u32x2, bounds: f32x4) -> f32x3
+{
+    let x = q.x & 0x1FFFFF;
+    let y = (q.x >> 21) | ((q.y & 0x3FF) << 11);
+    let z = (q.y >> 10) & 0x1FFFFF;
+    let t = f32x3(f32(x), f32(y), f32(z)) * (2.0 / 2097151.0) - 1.0;
+    return bounds.xyz + t * bounds.w;
+}
+
+// A line in the image's top-left half square (DDA), clipped to it.
+fn line(out: []u32, a: f32x2, b: f32x2, ink: u32)
+{
+    let size = f32(PREVIEW_RENDER / 2);
+    let d = b - a;
+    let steps = u32(clamp(max(abs(d.x), abs(d.y)), 1.0, 4096.0));
+    for (i in 0..steps + 1)
+    {
+        let p = a + d * (f32(i) / f32(steps));
+        if (p.x < 0.0 || p.y < 0.0 || p.x >= size || p.y >= size) { continue; }
+        out[u64(u32(p.y) * PREVIEW_IMAGE + u32(p.x))] = ink;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Textures, on the CPU
+
+fn draw_texture(
+    sh: *PreviewShared,
+    st: *Stage,
+    q: *const PreviewRequest,
+    out: []u32,
+    info: *PreviewInfo,
+)
+{
+    var arena = mem.arena_reserve(u64(16) << 30);
+    defer mem.arena_release(&arena);
+    let (a, e, msg) = asset.load(&arena, root_path(&q.path));
+    if (e != asset.Error.ok)
+    {
+        fail_info(info, msg);
+        return;
+    }
+    if (len(a.textures) == 0)
+    {
+        fail_info(info, "no texture in the file");
+        return;
+    }
+    let tex = &a.textures[0];
+    let m = min(q.mip, tex.mip_count - 1);
+    var size = asset.mip_extent(tex, m);
+    var texels: []u32 = mem.alloc(&arena, u32, u64(size.x) * u64(size.y));
+    let bc5 = tex.format == .bc5_unorm;
+    if (q.show_source && q.source.len > 0)
+    {
+        // The source image, box-filtered down to the level's size.
+        let (bytes, fe) = fs.read_file(&arena, root_path(&q.source));
+        if (fe != fs.Error.ok)
+        {
+            fail_info(info, fs.describe(fe));
+            return;
+        }
+        if (!st.has_pool)
+        {
+            st.pool = cpu.create_pool(&st.asset_arena, { threads = 2 });
+            st.has_pool = true;
+        }
+        let (img, ie) = image.decode(&arena, &st.pool, bytes);
+        if (ie != image.Error.ok)
+        {
+            fail_info(info, image.describe(ie));
+            return;
+        }
+        box_fit(img.texels, u32x2(img.width, img.height), size, texels);
+        if (bc5)
+        {
+            // what the converter kept: two channels
+            for (i in 0..len(texels)) { texels[i] = texels[i] & 0x0000FFFF; }
+        }
+    }
+    else
+    {
+        let level = asset.mip_data(a.bytes, tex, m);
+        let blocks = slice(ptr_cast(u32x4, level.ptr), len(level) / 16);
+        bc.decode_level(select(bc5, bc.Codec.bc5_rg, bc.Codec.bc7), blocks, size.x, size.y, texels);
+    }
+    info.level_width = size.x;
+    info.level_height = size.y;
+    // Fitted into the image (a level larger than it is shown smaller).
+    var fit = size;
+    if (max(size.x, size.y) > PREVIEW_IMAGE)
+    {
+        let scale = f32(PREVIEW_IMAGE) / f32(max(size.x, size.y));
+        fit = u32x2(max(u32(f32(size.x) * scale), 1), max(u32(f32(size.y) * scale), 1));
+        let smaller = mem.alloc(&arena, u32, u64(fit.x) * u64(fit.y));
+        box_fit(texels, size, fit, smaller);
+        texels = smaller;
+    }
+    if (!st.made) { make_color(&st.color); }
+    for (y in 0..fit.y)
+    {
+        for (x in 0..fit.x)
+        {
+            var c = texels[u64(y) * u64(fit.x) + u64(x)];
+            var r = c & 255;
+            var g = (c >> 8) & 255;
+            var b = (c >> 16) & 255;
+            var al = c >> 24;
+            if (bc5)
+            {
+                if (q.channel == .rgba && q.data_usage)
+                {
+                    // metallic-roughness as glTF has it: roughness in G, metalness in B
+                    b = g;
+                    g = r;
+                    r = 0;
+                }
+                else
+                {
+                    let nx = f32(r) / 127.5 - 1.0;
+                    let ny = f32(g) / 127.5 - 1.0;
+                    b = u32(
+                        clamp(sqrt(max(1.0 - nx * nx - ny * ny, 0.0)) * 127.5 + 127.5, 0.0, 255.0),
+                    );
+                }
+                al = 255;
+            }
+            switch (q.channel)
+            {
+                case .rgba: {}
+                case .r: { g = r; b = r; al = 255; }
+                case .g: { r = g; b = g; al = 255; }
+                case .b: { r = b; g = b; al = 255; }
+                case .a: { r = al; g = al; b = al; al = 255; }
+            }
+            if (q.linear)
+            {
+                r = encode(&st.color, f32(r) / 255.0);
+                g = encode(&st.color, f32(g) / 255.0);
+                b = encode(&st.color, f32(b) / 255.0);
+            }
+            out[u64(y * PREVIEW_IMAGE + x)] = r | (g << 8) | (b << 16) | (al << 24);
+        }
+    }
+    info.width = fit.x;
+    info.height = fit.y;
+    info.bounds = f32x4(0.0);
+}
+
+// `src` (size `from`) box-filtered into `dst` (size `to`, not larger).
+fn box_fit(src: []const u32, from: u32x2, to: u32x2, dst: []u32)
+{
+    for (y in 0..to.y)
+    {
+        for (x in 0..to.x)
+        {
+            let x0 = x * from.x / to.x;
+            let x1 = max((x + 1) * from.x / to.x, x0 + 1);
+            let y0 = y * from.y / to.y;
+            let y1 = max((y + 1) * from.y / to.y, y0 + 1);
+            var sum = u32x4(0, 0, 0, 0);
+            for (sy in y0..y1)
+            {
+                for (sx in x0..x1)
+                {
+                    let c = src[u64(sy) * u64(from.x) + u64(sx)];
+                    sum += u32x4(c & 255, (c >> 8) & 255, (c >> 16) & 255, c >> 24);
+                }
+            }
+            let c = sum / ((x1 - x0) * (y1 - y0));
+            dst[u64(y) * u64(to.x) + u64(x)] = c.x | (c.y << 8) | (c.z << 16) | (c.w << 24);
+        }
+    }
+}
