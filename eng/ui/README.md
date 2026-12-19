@@ -19,7 +19,8 @@ if (ui.begin_panel(&gui, "Inspector", width - 320.0, 39.0, 320.0, height - 39.0)
 {
     if (ui.header(&gui, "Transform", true))
     {
-        ui.drag_f32(&gui, "pos x", &x, 0.04, 0.0, 0.0);
+        ui.drag_f32x3(&gui, "Position", &pos, 0.04, 0.0, 0.0);
+        ui.color_edit3(&gui, "color", &color, .linear);
         ui.slider(&gui, "speed", &speed, 0.0, 4.0);
     }
 }
@@ -162,9 +163,11 @@ driven by the mouse frame by frame (`lane test eng/ui`).
     `selectable` (a list row), `tree_item` (a row with an icon, indented by
     depth);
   - toggles: `checkbox(*bool)`, `radio(*u32, option)`;
-  - values, labelled on the left (`style.label_col` of the width):
+  - values, labelled on the left (`style.label_col` of the width, at most
+    `style.label_max` pixels; longer labels are cut with "..."):
     `slider(*f32, lo, hi)` (a filled track), `drag_f32(*f32, speed, lo, hi)`
-    (drag across to scrub), `input_text(buf, *length)`;
+    (drag across to scrub), `input_text(buf, *length)`, and the vector and
+    colour rows (see Value fields);
   - display: `progress`, `plot` (a line of values over a grid);
   - sections: `header` (a collapsible section, open or shut at first).
   - grids: `image_tile(label, texture, uv, w, caption, detail, selected)`, a
@@ -206,6 +209,73 @@ driven by the mouse frame by frame (`lane test eng/ui`).
   `create(arena, &font)` still works with one font; without an icon font the
   few icons the widgets need are drawn as shapes.
 
+## Value fields
+
+`values.lane`: one row per value, the label on the left and a box per
+component, every box the same width, the numbers right-aligned.
+
+![vector rows, colour rows and the picker](../../docs/ui/values-picker.png)
+![the editor's Inspector](../../docs/ui/inspector-picker.png)
+
+```lane
+ui.next_default(&gui, f32x4(0.0, 0.0, 0.0, 0.0));        // right-click: back to this
+if (ui.drag_f32x3(&gui, "Position", &pos, 0.04, 0.0, 0.0)) { moved = true; }
+if (ui.item_deactivated(&gui)) { commit_undo(); }         // ended first...
+if (ui.item_activated(&gui)) { begin_undo(); }            // ...then started
+ui.drag_f32x3_linked(&gui, "Scale", &scale, &linked, 0.02, 0.01, 100.0);
+ui.next_axes(&gui, "AE");                                 // tags A and E, not X and Y
+ui.drag_f32x2(&gui, "sun", &angles, 0.5, 0.0, 0.0);
+ui.color_edit3(&gui, "base color", &color, .linear);      // f32x3 in linear light
+ui.color_edit4(&gui, "overlay", &rgba, .srgb);            // f32x4, sRGB-encoded, alpha
+ui.color_edit_rgba8(&gui, "sky", &packed, false);         // u32 0xAABBGGRR, sRGB
+```
+
+- **Vector rows**: `drag_f32x2`, `drag_f32x3`, `drag_f32x4` and
+  `slider_f32x2`, `slider_f32x3`. Each box has a coloured tag: X red, Y green,
+  Z blue, W grey (`next_axes("AE")` gives the next row's boxes other letters,
+  in grey). `drag_f32x3_linked(..., *linked, ...)` adds a link toggle at the
+  end of the row: while it is on, changing one component scales the others
+  by the same factor (uniform scale). `slider` and `drag_f32` are one-box
+  rows of the same kind, so everything below holds for them too.
+- **In a box**: drag across it to scrub by `speed` a pixel, Shift for a
+  tenth of that, Alt for ten times (a 2-pixel dead zone first, so a click
+  changes nothing; the pointer turns to a left-right arrow). Double-click or
+  Ctrl+click to type: the number is selected, typing replaces it, Enter or a
+  click elsewhere sets it (clamped), Escape leaves it. Right-click resets it
+  to `next_default`'s value, when the program gave one for the row.
+- **Colour rows**: a swatch (a checkerboard behind the right half when the
+  colour has alpha) and an R, G, B (and A) box holding the stored values,
+  0..1. How the floats are stored is explicit: `ColorSpace.linear` (linear
+  light, as `eng.render`'s colours are) or `.srgb`; `color_edit_rgba8` edits
+  a packed RGBA8 sRGB `u32` and keeps its alpha byte unless asked to edit it.
+  An HDR intensity is a separate field (`drag_f32`) next to the colour.
+- **The picker**: click the swatch. A saturation/value square, a hue bar, an
+  alpha bar (`color_edit4`), the colour now over the colour before (click
+  "before" to go back), R G B (A) boxes in 0..255 and H S V boxes as the
+  screen shows the colour (sRGB), a hex field (`#RRGGBB`, `#RGB` or
+  `#RRGGBBAA`) and up to eight recent colours. Its hue and saturation are
+  kept through greys and black. A click outside it, Escape, or the swatch
+  again shuts it; `wants_keyboard` is true while it is open, so Escape is
+  the picker's. It is one pop-up for every colour row (`begin_popup`'s
+  machinery, built inside the row's container), so it costs one container
+  slot however many colour rows there are.
+- **Undo**: `item_activated` / `item_deactivated` after a row bracket one
+  edit, whatever it was: a drag (pressed, released; the value holds still on
+  the release frame), a typed value or a reset (a change in one frame:
+  activated that frame, deactivated the next, so the program has applied it
+  before it takes the "after"), or the picker's whole session (opened, shut).
+  Check `item_deactivated` before `item_activated`: one can end and another
+  begin in the same frame. The editor's `track_*` helpers do this.
+- **Conversions** (public, tested): `rgb_to_hsv`, `hsv_to_rgb`,
+  `srgb_to_linear`, `linear_to_srgb` (and the `3` forms), `pack_rgba8`,
+  `unpack_rgba8`, `format_hex`, `parse_hex`; and the drag math, `drag_step`
+  and `linked_change`.
+- **draw2d** gained `ramp(x, y, w, h, radius, from, to, across)`: a gradient
+  across or down, interpolated in sRGB encoding (two new `Style` bits,
+  `across` and `encoded`; the canvas fragment stage decodes such a ramp per
+  pixel). The picker's square is one ramp a pixel high per row (grey to the
+  hue at that value), exact both ways; the hue bar is six ramps.
+
 ## Cost
 
 Measured on this machine while other work was running, so medians:
@@ -223,6 +293,22 @@ With docking (the same machine, quieter, medians of 8 runs; minimums for uibench
 | `samples/uibench`: the three windows | ≈ 9.6 µs | ≈ 9.2 µs (unchanged) |
 | `samples/uibench`: the editor's layout in a dock space (toolbar, three panels, status bar) | | ≈ 9.4 µs, 358 shapes |
 | the editor's GUI | ≈ 40 µs | ≈ 44.5 µs |
+
+With the value fields (the same machine, minimums of 4 interleaved runs of
+60000 frames; `uibench`'s first two scenes are unchanged):
+
+| what | before | after |
+|------|--------|-------|
+| `samples/uibench`: the three windows | ≈ 9.4 µs, 390 shapes | ≈ 8.9 µs, 390 shapes |
+| `samples/uibench`: the docked editor layout | ≈ 9.7 µs, 358 shapes | ≈ 9.5 µs, 358 shapes |
+| `samples/uibench`: an Inspector of vector and colour rows (3 vector rows, 3 colour rows, a slider, a drag, 3 headers) | | ≈ 11.7 µs, 243 shapes |
+| ... with the colour picker open | | ≈ 23.4 µs, 472 shapes |
+
+`slider` and `drag_f32` now do more (typing, reset, the dead zone) for the
+same shapes. What paid for it: draw2d built every glyph's packed `Style` bit
+field by bit field, and two more bits made that cost about 1 µs a frame;
+glyphs now take one constant. The open picker is about 230 shapes, most of
+them the square's 160 one-pixel ramps.
 
 The dock space costs one shape buffer, a walk of at most 40 nodes to lay it
 out, and a frame and a tab strip per leaf.
@@ -245,5 +331,11 @@ Two rules keep this low, and the code follows both:
 - The fonts are ASCII only, with one size per `Font`, and no hinting.
 - There is no keyboard navigation between widgets, and `input_text` edits at
   the end only (no caret movement, no partial selection, no clipboard).
+- Value fields: no expressions in typed values; Ctrl+click needs Ctrl held
+  across the click's frame; typing into a box while another box keeps an
+  unfinished typed value drops the first. The picker has no eyedropper and
+  no HDR range (an intensity is a separate field); its recent colours live
+  in the `Context`, not on disk. A picker left open on a row that stops
+  being drawn shuts without that row's `item_deactivated`.
 - One floating dock panel per window: tabs only stack in leaves of the dock
   space. Menus are one level deep (no submenus), and pop-ups do not scroll.

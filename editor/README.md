@@ -74,6 +74,15 @@ no directional light, sky and ambient colors, exposure, shadows and cascades,
 clusters and the debug views. All of it is saved in the `.lscene` (see
 `eng/scene/README.md`) and undoable.
 
+The Inspector and Render Settings use `eng.ui`'s value fields: Position,
+Rotation (degrees) and Scale are one row each of X/Y/Z boxes (Scale's link
+stays on: an object has one scale); colors are a swatch with R/G/B boxes and
+a picker (material base color and light color in linear light, the sky and
+ambient as packed sRGB), the sun's direction is one row of azimuth and
+elevation. Drag a box, double-click or Ctrl+click to type, right-click to
+reset (position and rotation to 0, scale to 1, a light to white). One drag,
+typed value, reset or picker session is one undo step.
+
 The toolbar controls playback, scene files, gizmos, undo and redo, and entity creation.
 Use its sun button to switch themes or start with --light. The panels dock around the
 3D viewport (`eng.ui`'s dock space): at first Hierarchy over View & Stats on the left
@@ -118,7 +127,7 @@ and the gizmo work. The status bar shows scene messages, frame timings and entit
 - `history.lane`: fixed-capacity POD undo/redo ring buffer with drag coalescing; light, environment and Add > Light (`spawn_light`) steps; a dropped-in model (`spawn`): undo keeps its subtree (names, parents, transforms, meshes, materials, lights) and redo makes it again, pointing the history at the new handles.
 - `panel_light.lane`: the Inspector's Light section and the Render Settings panel.
 - `panel_hierarchy.lane`: toolbar (with the Window menu) and hierarchy tree (`ui.tree_item`), Play/Stop, Move/Rot/Scale, Undo/Redo, Save/Load `.lscene`, primitive spawning.
-- `panel_inspector.lane`: in-place entity name editing (`scene.name_buf`), visibility, scrubbable `ui.drag_f32` TRS, live GPU material RGB/roughness/metallic editing, parent & world bounds readout.
+- `panel_inspector.lane`: in-place entity name editing (`scene.name_buf`), visibility, vector rows for position/rotation/scale (`ui.drag_f32x3`, uniform scale behind the link), live material base color (`ui.color_edit3`, linear), roughness and metallic, parent & world bounds readout.
 - `panel_stats.lane`: FPS, CPU/GUI/GPU pass timings (`render.pass_ns`), `DrawStats`, and culling/overlay toggles.
 - `workspace.lane`: the open project and its asset database (`Assets`), opening a project, scene assets loaded from the database's cache, `.lmat` materials bound to shared rows, drop handling (`ground_point`, `place_spawned`, `assign_file_material`) and hot reload (`follow_changes`).
 - `panel_assets.lane`: the Folders, Assets, Details and Viewer panels, the drag ghost and the save prompt.
