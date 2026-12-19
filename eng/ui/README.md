@@ -49,6 +49,8 @@ rows and icon buttons.
 
 ## Docking
 
+![dragging Inspector onto the Hierarchy leaf's lower target](../../docs/ui/docking.jpg)
+
 A dock space fills a rectangle with panels the user arranges: drag the edges
 between them, switch and reorder their tabs, drag a tab out to float it, drag
 a floating panel back in. In the middle is the document, the area the
@@ -209,6 +211,17 @@ Measured on this machine while other work was running, so medians:
 | `samples/uibench`: the three windows, into ordinary memory | ≈ 11.2 µs, 408 shapes | ≈ 11.2 µs, 389 shapes |
 | `samples/ui`: the GUI writing into the mapped upload buffer | ≈ 27 µs | ≈ 31 µs (now also a toolbar, a status bar and more widgets) |
 | the editor's GUI (hierarchy, inspector, stats) | ≈ 48 µs (floating windows) | ≈ 44 µs (docked panels, toolbar, status bar) |
+
+With docking (the same machine, quieter, medians of 8 runs; minimums for uibench):
+
+| what | fixed panels | dock space |
+|------|--------------|------------|
+| `samples/uibench`: the three windows | ≈ 9.6 µs | ≈ 9.2 µs (unchanged) |
+| `samples/uibench`: the editor's layout in a dock space (toolbar, three panels, status bar) | | ≈ 9.4 µs, 358 shapes |
+| the editor's GUI | ≈ 40 µs | ≈ 44.5 µs |
+
+The dock space costs one shape buffer, a walk of at most 40 nodes to lay it
+out, and a frame and a tab strip per leaf.
 
 The new look costs no more shapes: a field or button with its border is one
 `framed` shape, an icon is one glyph, a shadow is one blurred rectangle.
