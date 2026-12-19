@@ -1,0 +1,861 @@
+// editor.viewers: a viewer per asset kind, as reusable widgets.
+//
+// A Viewer shows one eng.assetdb record in the current eng.ui container (a
+// docked panel's preview area, or a larger viewer tab: the same widget at
+// another height):
+//
+//   model     an orbit view lit like the scene (eng.assetdb's live preview:
+//             a renderer of its own), lit / normals / wireframe, the meshes
+//             with their LODs, the materials it uses
+//   texture   zoom (wheel) and pan (drag), the mip level, a channel, sRGB or
+//             linear, the source image or the compressed one, its PSNR
+//   material  a lit sphere, cube or plane; each slot a constant or a texture
+//             (picked from the database) times it; edits go to the
+//             material's one GPU row at once (every user of the material
+//             changes), Save writes the .lmat
+//   audio     its waveform, Play / Stop / Loop through eng.audio, its
+//             length, rate and channels
+//   scene     its thumbnail and counts, Open
+//
+//   var v = new_viewer(&arena, db);
+//   viewer_set(v, db, id);
+//   let act = viewer_draw(v, &env, &gui, height);   // in a container
+//   if (act.open_scene) { ... }
+//
+// Drawing costs the widgets and one comparison of the preview request; the
+// preview thread does the rest.
+
+import std.mem;
+import std.str;
+import std.fs;
+import std.time;
+import eng.ui;
+import eng.draw2d;
+import eng.audio;
+import eng.assetdb;
+import eng.project;
+
+const WAVE_COLUMNS: u32 = 512;
+
+pub struct Viewer
+{
+    id: u32,         // the record (assetdb.NONE: none)
+    kind: assetdb.Kind,
+    revision: u32,   // the record's, when it was set or reloaded
+    req: *assetdb.PreviewRequest,
+    // textures
+    tex_zoom: f32,
+    tex_center: f32x2,   // in the content's texels
+    // materials
+    mat_dirty: bool,
+    picking: u32,      // the slot whose texture is being picked (NONE: none)
+    pick_text: [64]u8,
+    pick_len: u32,
+    saved_note: f64,   // when it was last saved (seconds, the GUI's clock)
+    // audio
+    looping: bool,
+    played_at: f32,
+    wave_id: u32,
+    wave_rev: u32,
+    wave_lo: [WAVE_COLUMNS]f32,
+    wave_hi: [WAVE_COLUMNS]f32,
+    wave_ok: bool,
+    sb: str.Builder,
+}
+
+// What a viewer needs from its program.
+pub struct Env
+{
+    db: *assetdb.Db,
+    audio: *audio.Audio,
+    has_audio: bool,
+    project: *const project.Project,   // null: paths stay as they are
+    time: f32,                         // the GUI's clock
+}
+
+// What the user asked for in a viewer.
+pub struct Action
+{
+    open_scene: bool,   // the scene shown
+    select: u32,        // another record (a material a model uses), assetdb.NONE
+    edited: bool,       // a material changed (its row is written in the next poll)
+    saved: bool,
+}
+
+pub fn new_viewer(arena: *mem.Arena, db: *assetdb.Db) -> *Viewer
+{
+    let v = &mem.alloc(arena, Viewer, 1)[0];
+    v.id = assetdb.NONE;
+    v.picking = assetdb.NONE;
+    v.wave_id = assetdb.NONE;
+    v.tex_zoom = 1.0;
+    v.req = assetdb.new_request(db, arena, assetdb.NONE);
+    v.sb = str.builder(arena, 512);
+    return v;
+}
+
+// Shows record `id` (the same one: nothing changes, edits stay).
+pub fn viewer_set(v: *Viewer, db: *assetdb.Db, id: u32)
+{
+    if (id == v.id) { return; }
+    v.id = id;
+    v.mat_dirty = false;
+    v.picking = assetdb.NONE;
+    v.tex_zoom = 1.0;
+    v.tex_center = f32x2(-1.0, -1.0);
+    v.req.mip = 0;
+    v.req.zoom = 1.0;
+    let (r, ok) = assetdb.get(db, id);
+    if (!ok)
+    {
+        v.id = assetdb.NONE;
+        return;
+    }
+    v.kind = r.kind;
+    v.revision = r.revision;
+    assetdb.set_request_record(db, v.req, id);
+    v.req.linear = r.kind == .texture && r.texture.usage != .color;
+}
+
+// Keeps up with the record: a change on disk is shown (a material's edits
+// that are not saved stay, until Revert).
+fn follow(v: *Viewer, db: *assetdb.Db, r: *const assetdb.Record)
+{
+    if (r.revision == v.revision) { return; }
+    v.revision = r.revision;
+    if (v.kind == .material && v.mat_dirty)
+    {
+        v.req.revision = r.revision;
+        return;
+    }
+    let keep = v.req.material;
+    assetdb.set_request_record(db, v.req, v.id);
+    if (v.kind != .material) { v.req.material = keep; }
+}
+
+pub fn viewer_draw(v: *Viewer, env: *const Env, gui: *ui.Context, height: f32) -> Action
+{
+    var act = Action{ select = assetdb.NONE, .. };
+    let db = env.db;
+    let (r, ok) = assetdb.get(db, v.id);
+    if (v.id == assetdb.NONE || !ok)
+    {
+        ui.label_dim(gui, "Select an asset to view it.");
+        return act;
+    }
+    follow(v, db, &r);
+    switch (r.kind)
+    {
+        case .model: { draw_model(v, env, gui, &r, height, &act); }
+        case .texture: { draw_texture(v, env, gui, &r, height); }
+        case .material: { draw_material(v, env, gui, &r, height, &act); }
+        case .audio: { draw_audio(v, env, gui, &r, height); }
+        case .scene: { draw_scene(v, env, gui, &r, height, &act); }
+    }
+    return act;
+}
+
+// ---------------------------------------------------------------------------
+// Shared pieces
+
+// The preview image in a square `side` area that orbits (drag) and zooms (wheel).
+fn orbit_area(v: *Viewer, env: *const Env, gui: *ui.Context, side: f32)
+{
+    let db = env.db;
+    if (v.req.revision != v.revision) { v.req.revision = v.revision; }
+    assetdb.preview_request(db, v.req);
+    let a = ui.area(gui, "##preview", side, side);
+    if (a.held)
+    {
+        v.req.yaw -= a.drag.x * 0.01;
+        v.req.pitch = clamp(v.req.pitch + a.drag.y * 0.01, -1.45, 1.45);
+    }
+    if (a.wheel != 0.0) { v.req.zoom = clamp(v.req.zoom * pow(0.88, a.wheel), 0.15, 8.0); }
+    let b = &gui.batch;
+    let rc = a.rect;
+    draw2d.fill_round_rect(
+        b,
+        rc.x,
+        rc.y,
+        rc.z - rc.x,
+        rc.w - rc.y,
+        gui.style.rounding,
+        gui.style.field,
+    );
+    let img = assetdb.preview_image(db);
+    if (img.ready && img.info.id == v.id)
+    {
+        draw2d.image(
+            b,
+            img.texture,
+            rc.x,
+            rc.y,
+            rc.z - rc.x,
+            rc.w - rc.y,
+            img.uv,
+            0xFFFFFFFF,
+            false,
+        );
+    }
+    else
+    {
+        let t = assetdb.thumbnail(db, v.id);
+        draw2d.image(b, t.texture, rc.x, rc.y, rc.z - rc.x, rc.w - rc.y, t.uv, 0x80FFFFFF, false);
+    }
+    if (img.ready && img.info.id == v.id && !img.info.ok)
+    {
+        ui.label_dim(gui, img.info.message[0..u64(img.info.message_len)]);
+    }
+    else if (a.hovered)
+    {
+        ui.tooltip(gui, "Drag to turn, wheel to zoom");
+    }
+}
+
+fn mode_buttons(v: *Viewer, gui: *ui.Context)
+{
+    if (ui.button_active(gui, "Lit", v.req.mode == .lit)) { v.req.mode = .lit; }
+    ui.same_line(gui);
+    if (ui.button_active(gui, "Normals", v.req.mode == .normals)) { v.req.mode = .normals; }
+    ui.same_line(gui);
+    if (ui.button_active(gui, "Wireframe", v.req.mode == .wire)) { v.req.mode = .wire; }
+    ui.same_line(gui);
+    if (ui.icon_button(gui, "##reset_view", .frame, false))
+    {
+        v.req.yaw = 0.6;
+        v.req.pitch = 0.35;
+        v.req.zoom = 1.0;
+    }
+    ui.tooltip(gui, "Frame the asset");
+}
+
+fn side_of(gui: *ui.Context, height: f32) -> f32
+{
+    return max(floor(min(ui.content_width(gui), height)), 64.0);
+}
+
+// ---------------------------------------------------------------------------
+// Models
+
+fn draw_model(
+    v: *Viewer,
+    env: *const Env,
+    gui: *ui.Context,
+    r: *const assetdb.Record,
+    height: f32,
+    act: *Action,
+)
+{
+    mode_buttons(v, gui);
+    orbit_area(v, env, gui, side_of(gui, height));
+    let img = assetdb.preview_image(env.db);
+    let sb = &v.sb;
+    if (img.ready && img.info.id == v.id && img.info.ok)
+    {
+        let info = img.info;
+        str.clear(sb);
+        str.append_uint(sb, u64(info.mesh_count));
+        str.append(sb, " meshes, ");
+        str.append_uint(sb, u64(info.triangles));
+        str.append(sb, " triangles, ");
+        str.append_uint(sb, u64(info.instances));
+        str.append(sb, " instances");
+        if (info.wire_capped) { str.append(sb, " (wireframe cut short)"); }
+        ui.label_small(gui, str.text(sb));
+        if (ui.header(gui, "Meshes and LODs", true))
+        {
+            for (m in 0..min(info.mesh_count, assetdb.PREVIEW_MESHES))
+            {
+                let mesh = info.meshes[m];
+                str.clear(sb);
+                str.append(sb, "mesh ");
+                str.append_uint(sb, u64(m));
+                str.append(sb, ": ");
+                str.append_uint(sb, u64(mesh.vertices));
+                str.append(sb, " vertices, ");
+                str.append_uint(sb, u64(mesh.triangles));
+                str.append(sb, " triangles, ");
+                str.append_uint(sb, u64(mesh.lods));
+                str.append(sb, select(mesh.lods == 1, " LOD, material ", " LODs, material "));
+                str.append_uint(sb, u64(mesh.material));
+                ui.label_small(gui, str.text(sb));
+            }
+            if (info.mesh_count > assetdb.PREVIEW_MESHES) { ui.label_dim(gui, "and more"); }
+        }
+    }
+    else if (r.info_valid)
+    {
+        ui.value(gui, "meshes", f64(r.info.meshes), 0);
+        ui.value(gui, "triangles", f64(r.info.indices / 3), 0);
+    }
+    // The materials it uses: its conversion's .lmat files (and textures).
+    var ids: [64]u32 = undefined;
+    let (n, _) = assetdb.dependencies(env.db, v.id, ids[..]);
+    if (n > 0 && ui.header(gui, "Materials used", true))
+    {
+        for (k in 0..u64(n))
+        {
+            let (d, dok) = assetdb.get(env.db, ids[k]);
+            if (!dok || d.kind != .material) { continue; }
+            ui.push_id_u32(gui, d.id);
+            str.clear(sb);
+            str.append(sb, d.stem);
+            if (d.meta_valid)
+            {
+                str.append(sb, "  (rough ");
+                str.append_fixed(sb, f64(d.material.roughness), 2);
+                str.append(sb, ", metal ");
+                str.append_fixed(sb, f64(d.material.metalness), 2);
+                str.append(sb, ")");
+            }
+            if (ui.selectable(gui, str.text(sb), false)) { act.select = d.id; }
+            ui.tooltip(gui, d.path);
+            ui.pop_id(gui);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Textures
+
+fn draw_texture(
+    v: *Viewer,
+    env: *const Env,
+    gui: *ui.Context,
+    r: *const assetdb.Record,
+    height: f32,
+)
+{
+    let q = v.req;
+    let t = &r.texture;
+    let sb = &v.sb;
+    let mips = max(t.mips, u32(1));
+    // Level, channel, encoding, source.
+    if (ui.icon_button(gui, "##mip_down", .remove, false) && q.mip > 0) { q.mip -= 1; }
+    ui.same_line(gui);
+    str.clear(sb);
+    str.append(sb, "mip ");
+    str.append_uint(sb, u64(q.mip));
+    str.append(sb, " / ");
+    str.append_uint(sb, u64(mips - 1));
+    ui.label(gui, str.text(sb));
+    ui.same_line(gui);
+    if (ui.icon_button(gui, "##mip_up", .add, false) && q.mip + 1 < mips) { q.mip += 1; }
+    // Channels, then encoding and source on a row of their own (narrow panels).
+    let names: [5][]const u8 = ["RGBA", "R", "G", "B", "A"];
+    for (k in 0..u32(5))
+    {
+        if (k > 0) { ui.same_line(gui); }
+        if (ui.button_active(gui, names[k], u32(bitcast(u8, q.channel)) == k))
+        {
+            q.channel = bitcast(assetdb.Channel, trunc(u8, k));
+        }
+    }
+    if (ui.button_active(gui, "sRGB", !q.linear)) { q.linear = false; }
+    ui.same_line(gui);
+    if (ui.button_active(gui, "Linear", q.linear)) { q.linear = true; }
+    if (q.source.len > 0)
+    {
+        ui.same_line(gui);
+        ui.label_dim(gui, "|");
+        ui.same_line(gui);
+        if (ui.button_active(gui, "Compressed", !q.show_source)) { q.show_source = false; }
+        ui.same_line(gui);
+        if (ui.button_active(gui, "Source", q.show_source)) { q.show_source = true; }
+    }
+    if (v.req.revision != v.revision) { v.req.revision = v.revision; }
+    assetdb.preview_request(env.db, q);
+
+    let w = max(ui.content_width(gui), 64.0);
+    let h = max(height, 64.0);
+    let a = ui.area(gui, "##texture", w, h);
+    let rc = a.rect;
+    let b = &gui.batch;
+    draw2d.fill_round_rect(
+        b,
+        rc.x,
+        rc.y,
+        rc.z - rc.x,
+        rc.w - rc.y,
+        gui.style.rounding,
+        gui.style.field,
+    );
+    let img = assetdb.preview_image(env.db);
+    if (img.ready && img.info.id == v.id && img.info.ok)
+    {
+        let cw = f32(img.info.width);
+        let ch = f32(img.info.height);
+        if (v.tex_center.x < 0.0) { v.tex_center = f32x2(cw, ch) * 0.5; }
+        let aw = rc.z - rc.x;
+        let ah = rc.w - rc.y;
+        let fit = min(aw / cw, ah / ch);
+        var scale = fit * v.tex_zoom;
+        if (a.wheel != 0.0)
+        {
+            // zoom about the mouse: the texel under it stays under it
+            let mid = f32x2(rc.x + aw * 0.5, rc.y + ah * 0.5);
+            let under = v.tex_center + (a.mouse - mid) / scale;
+            v.tex_zoom = clamp(v.tex_zoom * pow(1.25, a.wheel), 0.25, 64.0);
+            scale = fit * v.tex_zoom;
+            v.tex_center = under - (a.mouse - mid) / scale;
+        }
+        if (a.held) { v.tex_center -= a.drag / scale; }
+        let x0 = rc.x + aw * 0.5 - v.tex_center.x * scale;
+        let y0 = rc.y + ah * 0.5 - v.tex_center.y * scale;
+        draw2d.push_clip(b, rc.x, rc.y, aw, ah);
+        draw2d.image(
+            b,
+            img.texture,
+            x0,
+            y0,
+            cw * scale,
+            ch * scale,
+            img.uv,
+            0xFFFFFFFF,
+            scale > 1.5,
+        );
+        draw2d.pop_clip(b);
+        if (a.hovered) { ui.tooltip(gui, "Wheel to zoom, drag to pan"); }
+        str.clear(sb);
+        str.append_uint(sb, u64(img.info.level_width));
+        str.append_byte(sb, 'x');
+        str.append_uint(sb, u64(img.info.level_height));
+        if (img.info.level_width != img.info.width)
+        {
+            str.append(sb, " (shown at ");
+            str.append_uint(sb, u64(img.info.width));
+            str.append(sb, ")");
+        }
+        str.append(sb, ", zoom ");
+        str.append_fixed(sb, f64(scale * f32(img.info.level_width) / cw), 2);
+        str.append(sb, "x");
+        ui.label_small(gui, str.text(sb));
+    }
+    else if (img.ready && img.info.id == v.id)
+    {
+        ui.label_dim(gui, img.info.message[0..u64(img.info.message_len)]);
+    }
+    str.clear(sb);
+    str.append_uint(sb, u64(t.width));
+    str.append_byte(sb, 'x');
+    str.append_uint(sb, u64(t.height));
+    str.append(sb, select(t.format == .bc5_unorm, ", BC5", ", BC7 sRGB"));
+    str.append(
+        sb,
+        select(
+            t.usage == .normal,
+            " (normal map)",
+            select(t.usage == .data, " (metal / rough)", " (color)"),
+        ),
+    );
+    if (t.psnr > 0.0)
+    {
+        str.append(sb, ", PSNR ");
+        str.append_fixed(sb, f64(t.psnr), 1);
+        str.append(sb, " dB");
+    }
+    ui.label_small(gui, str.text(sb));
+}
+
+// ---------------------------------------------------------------------------
+// Materials
+
+fn edited(v: *Viewer, env: *const Env, act: *Action)
+{
+    v.mat_dirty = true;
+    act.edited = true;
+    assetdb.edit_material(env.db, v.id, &v.req.material, false);
+}
+
+fn slot_name(k: u32) -> []const u8
+{
+    if (k == 0) { return "base color"; }
+    if (k == 1) { return "normal map"; }
+    return "metal / rough";
+}
+
+// A slot's texture: its name, Pick and Clear; the picker's list when open.
+fn texture_row(v: *Viewer, env: *const Env, gui: *ui.Context, k: u32, act: *Action)
+{
+    let slots: [3]assetdb.Slot = [.base_color, .normal, .metal_rough];
+    let m = &v.req.material;
+    let path = assetdb.texture_of(m, slots[k]);
+    ui.push_id_u32(gui, 7000 + k);
+    ui.icon(gui, .link);
+    ui.same_line(gui);
+    if (len(path) == 0)
+    {
+        ui.label_dim(gui, "no texture: the constant");
+    }
+    else
+    {
+        let found = assetdb.find(env.db, path) != assetdb.NONE || resolved_exists(env, path);
+        ui.label(gui, project.file_name(path));
+        ui.tooltip(gui, path);
+        if (!found)
+        {
+            ui.same_line(gui);
+            ui.label_dim(gui, "(missing)");
+        }
+    }
+    ui.same_line(gui);
+    if (ui.button_active(gui, "Pick", v.picking == k))
+    {
+        v.picking = select(v.picking == k, assetdb.NONE, k);
+        v.pick_len = 0;
+    }
+    if (len(path) > 0)
+    {
+        ui.same_line(gui);
+        if (ui.button(gui, "Clear"))
+        {
+            assetdb.set_texture(m, slots[k], "");
+            edited(v, env, act);
+        }
+    }
+    if (v.picking == k) { picker(v, env, gui, slots[k], act); }
+    ui.pop_id(gui);
+}
+
+fn resolved_exists(env: *const Env, path: []const u8) -> bool
+{
+    if (env.project == null) { return false; }
+    var full: [520]u8 = undefined;
+    let n = project.absolute(env.project, path, full[..]);
+    return n > 0 && assetdb.find(env.db, full[0..n]) != assetdb.NONE;
+}
+
+// The database's textures, by name: a click puts it in the slot (project-relative).
+fn picker(v: *Viewer, env: *const Env, gui: *ui.Context, slot: assetdb.Slot, act: *Action)
+{
+    ui.indent(gui);
+    ui.icon(gui, .search);
+    ui.same_line(gui);
+    ui.input_text(gui, "##pick_search", v.pick_text[..], &v.pick_len);
+    var f = assetdb.Filter{ text = v.pick_text[0..u64(v.pick_len)], kind = .texture, .. };
+    let ids = assetdb.view(env.db, &f);
+    if (len(ids) == 0) { ui.label_dim(gui, "no textures match"); }
+    for (i in 0..min(len(ids), u64(24)))
+    {
+        let (t, ok) = assetdb.get(env.db, ids[i]);
+        if (!ok) { continue; }
+        ui.push_id_u32(gui, t.id);
+        let thumb = assetdb.thumbnail(env.db, t.id);
+        let a = ui.area(gui, "##pick_thumb", 22.0, 22.0);
+        draw2d.image(
+            &gui.batch,
+            thumb.texture,
+            a.rect.x,
+            a.rect.y,
+            22.0,
+            22.0,
+            thumb.uv,
+            0xFFFFFFFF,
+            false,
+        );
+        ui.same_line(gui);
+        if (ui.selectable(gui, t.stem, false) || a.clicked)
+        {
+            var rel: [520]u8 = undefined;
+            var n = u64(0);
+            if (env.project != null) { n = project.relative(env.project, t.path, rel[..]); }
+            if (n == 0) { n = assetdb.copy_text(rel[..], t.path); }
+            assetdb.set_texture(&v.req.material, slot, rel[0..n]);
+            v.picking = assetdb.NONE;
+            edited(v, env, act);
+        }
+        ui.tooltip(gui, t.path);
+        ui.pop_id(gui);
+    }
+    ui.unindent(gui);
+}
+
+fn draw_material(
+    v: *Viewer,
+    env: *const Env,
+    gui: *ui.Context,
+    r: *const assetdb.Record,
+    height: f32,
+    act: *Action,
+)
+{
+    let q = v.req;
+    let m = &q.material;
+    if (ui.button_active(gui, "Sphere", q.shape == .sphere)) { q.shape = .sphere; }
+    ui.same_line(gui);
+    if (ui.button_active(gui, "Cube", q.shape == .cube)) { q.shape = .cube; }
+    ui.same_line(gui);
+    if (ui.button_active(gui, "Plane", q.shape == .plane)) { q.shape = .plane; }
+    orbit_area(v, env, gui, side_of(gui, height));
+
+    // Save / Revert, and what state the file is in.
+    ui.begin_disabled(gui);
+    if (v.mat_dirty) { ui.end_disabled(gui); }
+    if (ui.icon_button(gui, "Save", .save, false))
+    {
+        if (assetdb.edit_material(env.db, v.id, m, true))
+        {
+            v.mat_dirty = false;
+            act.saved = true;
+            v.saved_note = f64(env.time);
+        }
+    }
+    ui.tooltip(gui, "Write the .lmat (every scene using it changes with it)");
+    ui.same_line(gui);
+    if (ui.icon_button(gui, "Revert", .undo, false))
+    {
+        assetdb.set_request_record(env.db, q, v.id);
+        assetdb.edit_material(env.db, v.id, m, false);
+        v.mat_dirty = false;
+        act.edited = true;
+    }
+    if (!v.mat_dirty) { ui.end_disabled(gui); }
+    ui.same_line(gui);
+    if (v.mat_dirty)
+    {
+        ui.label_dim(gui, "edited: every user shows it; not saved");
+    }
+    else if (v.saved_note > 0.0 && f64(env.time) - v.saved_note < 3.0)
+    {
+        ui.label_dim(gui, "saved");
+    }
+    else
+    {
+        ui.label_dim(gui, r.name);
+    }
+
+    if (ui.header(gui, "Base color", true))
+    {
+        var cr = m.base_color.x;
+        var cg = m.base_color.y;
+        var cb = m.base_color.z;
+        var ca = m.base_color.w;
+        var changed = false;
+        changed = ui.slider(gui, "R##bc", &cr, 0.0, 1.0) || changed;
+        changed = ui.slider(gui, "G##bc", &cg, 0.0, 1.0) || changed;
+        changed = ui.slider(gui, "B##bc", &cb, 0.0, 1.0) || changed;
+        changed = ui.slider(gui, "A##bc", &ca, 0.0, 1.0) || changed;
+        if (changed)
+        {
+            m.base_color = f32x4(cr, cg, cb, ca);
+            edited(v, env, act);
+        }
+        texture_row(v, env, gui, 0, act);
+    }
+    if (ui.header(gui, "Normal", true))
+    {
+        if (ui.slider(gui, "scale##nm", &m.normal_scale, 0.0, 2.0)) { edited(v, env, act); }
+        texture_row(v, env, gui, 1, act);
+    }
+    if (ui.header(gui, "Roughness and metalness", true))
+    {
+        if (ui.slider(gui, "roughness##mr", &m.roughness, 0.0, 1.0)) { edited(v, env, act); }
+        if (ui.slider(gui, "metalness##mr", &m.metalness, 0.0, 1.0)) { edited(v, env, act); }
+        texture_row(v, env, gui, 2, act);
+    }
+    if (ui.header(gui, "Sampling", false))
+    {
+        if (ui.button_active(gui, "Linear##f", m.sampler.nearest == 0))
+        {
+            m.sampler.nearest = 0;
+            edited(v, env, act);
+        }
+        ui.same_line(gui);
+        if (ui.button_active(gui, "Nearest##f", m.sampler.nearest == 1))
+        {
+            m.sampler.nearest = 1;
+            edited(v, env, act);
+        }
+        let wraps: [3][]const u8 = ["Repeat", "Clamp", "Mirror"];
+        ui.label_small(gui, "wrap u, v");
+        for (k in 0..u32(3))
+        {
+            ui.push_id_u32(gui, 800 + k);
+            if (ui.button_active(gui, wraps[k], u32(m.sampler.wrap_u) == k))
+            {
+                m.sampler.wrap_u = trunc(u2, k);
+                edited(v, env, act);
+            }
+            ui.same_line(gui);
+            ui.pop_id(gui);
+        }
+        ui.label_dim(gui, "|");
+        for (k in 0..u32(3))
+        {
+            ui.same_line(gui);
+            ui.push_id_u32(gui, 900 + k);
+            if (ui.button_active(gui, wraps[k], u32(m.sampler.wrap_v) == k))
+            {
+                m.sampler.wrap_v = trunc(u2, k);
+                edited(v, env, act);
+            }
+            ui.pop_id(gui);
+        }
+    }
+    let (row, has_row) = assetdb.material_row(env.db, v.id);
+    let sb = &v.sb;
+    str.clear(sb);
+    if (has_row)
+    {
+        str.append(sb, "GPU row ");
+        str.append_uint(sb, u64(row));
+        str.append(sb, ", shared by every user");
+    }
+    else
+    {
+        str.append(sb, "no GPU row yet");
+    }
+    ui.label_small(gui, str.text(sb));
+}
+
+// ---------------------------------------------------------------------------
+// Audio
+
+// The waveform's columns: lowest and highest sample (channels mixed), read
+// once per version of the file.
+fn load_wave(v: *Viewer, r: *const assetdb.Record)
+{
+    if (v.wave_id == r.id && v.wave_rev == r.revision) { return; }
+    v.wave_id = r.id;
+    v.wave_rev = r.revision;
+    v.wave_ok = false;
+    var arena = mem.arena_reserve(u64(4) << 30);
+    defer mem.arena_release(&arena);
+    let (bytes, fe) = fs.read_file(&arena, r.path);
+    if (fe != fs.Error.ok) { return; }
+    let (info, e) = audio.parse_wav(bytes);
+    if (e != audio.WavError.ok || info.frames == 0) { return; }
+    let samples = mem.alloc(&arena, f32, u64(info.frames) * u64(info.channels));
+    audio.decode_wav(bytes, info, samples);
+    let ch = u64(info.channels);
+    for (x in 0..WAVE_COLUMNS)
+    {
+        let f0 = u64(x) * u64(info.frames) / u64(WAVE_COLUMNS);
+        let f1 = max(u64(x + 1) * u64(info.frames) / u64(WAVE_COLUMNS), f0 + 1);
+        var lo: f32 = 0.0;
+        var hi: f32 = 0.0;
+        for (f in f0..min(f1, u64(info.frames)))
+        {
+            var s: f32 = 0.0;
+            for (c in 0..ch) { s += samples[f * ch + c]; }
+            s /= f32(ch);
+            lo = min(lo, s);
+            hi = max(hi, s);
+        }
+        v.wave_lo[x] = lo;
+        v.wave_hi[x] = hi;
+    }
+    v.wave_ok = true;
+}
+
+fn draw_audio(v: *Viewer, env: *const Env, gui: *ui.Context, r: *const assetdb.Record, height: f32)
+{
+    let db = env.db;
+    load_wave(v, r);
+    let playing = env.has_audio && assetdb.sound_playing(db, env.audio, v.id);
+    if (env.has_audio)
+    {
+        if (playing)
+        {
+            if (ui.icon_button(gui, "Stop", .stop, true)) { assetdb.stop_sound(db, env.audio); }
+        }
+        else if (ui.icon_button(gui, "Play", .play, false))
+        {
+            assetdb.play_sound(db, env.audio, v.id, { looping = v.looping, .. });
+            v.played_at = env.time;
+        }
+        ui.same_line(gui);
+        if (ui.button_active(gui, "Loop", v.looping))
+        {
+            v.looping = !v.looping;
+            if (playing)
+            {
+                assetdb.play_sound(db, env.audio, v.id, { looping = v.looping, .. });
+                v.played_at = env.time;
+            }
+        }
+    }
+    else
+    {
+        ui.label_dim(gui, "no audio device");
+    }
+    let w = max(ui.content_width(gui), 64.0);
+    let h = clamp(height * 0.5, 48.0, 220.0);
+    let a = ui.area(gui, "##wave", w, h);
+    let rc = a.rect;
+    let b = &gui.batch;
+    let st = &gui.style;
+    draw2d.fill_round_rect(b, rc.x, rc.y, rc.z - rc.x, rc.w - rc.y, st.rounding, st.field);
+    let mid = (rc.y + rc.w) * 0.5;
+    let half = (rc.w - rc.y) * 0.45;
+    draw2d.fill_rect(b, rc.x, floor(mid), rc.z - rc.x, 1.0, st.outline);
+    if (v.wave_ok)
+    {
+        // A bar per pixel column (at most the waveform's columns).
+        let cols = u32(min(rc.z - rc.x, f32(WAVE_COLUMNS)));
+        let cw = (rc.z - rc.x) / f32(cols);
+        for (x in 0..cols)
+        {
+            let k = x * WAVE_COLUMNS / max(cols, 1);
+            let top = mid - v.wave_hi[k] * half;
+            let bottom = mid - v.wave_lo[k] * half;
+            draw2d.fill_rect(
+                b,
+                rc.x + f32(x) * cw,
+                top,
+                max(cw, 1.0),
+                max(bottom - top, 1.0),
+                st.accent,
+            );
+        }
+    }
+    let secs = max(r.audio.seconds, 0.001);
+    if (playing)
+    {
+        var t = env.time - v.played_at;
+        if (v.looping) { t = t - floor(t / secs) * secs; }
+        let x = rc.x + clamp(t / secs, 0.0, 1.0) * (rc.z - rc.x);
+        draw2d.fill_rect(b, floor(x), rc.y, 2.0, rc.w - rc.y, st.text);
+    }
+    let sb = &v.sb;
+    str.clear(sb);
+    str.append_fixed(sb, f64(r.audio.seconds), 2);
+    str.append(sb, " s, ");
+    str.append_uint(sb, u64(r.audio.rate));
+    str.append(sb, " Hz, ");
+    str.append_uint(sb, u64(r.audio.channels));
+    str.append(sb, select(r.audio.channels == 1, " channel, ", " channels, "));
+    str.append_uint(sb, u64(r.audio.bits));
+    str.append(sb, " bit");
+    ui.label_small(gui, str.text(sb));
+}
+
+// ---------------------------------------------------------------------------
+// Scenes
+
+fn draw_scene(
+    v: *Viewer,
+    env: *const Env,
+    gui: *ui.Context,
+    r: *const assetdb.Record,
+    height: f32,
+    act: *Action,
+)
+{
+    let side = side_of(gui, height);
+    let t = assetdb.thumbnail(env.db, v.id);
+    let a = ui.area(gui, "##scene", side, side);
+    let rc = a.rect;
+    draw2d.fill_round_rect(&gui.batch, rc.x, rc.y, side, side, gui.style.rounding, gui.style.field);
+    draw2d.image(&gui.batch, t.texture, rc.x, rc.y, side, side, t.uv, 0xFFFFFFFF, false);
+    if (r.meta_valid)
+    {
+        ui.value(gui, "entities", f64(r.scene.entities), 0);
+        ui.value(gui, "assets", f64(r.scene.assets), 0);
+        ui.value(gui, "materials", f64(r.scene.materials), 0);
+    }
+    if (ui.icon_button(gui, "Open in the editor", .open, false))
+    {
+        act.open_scene = true;
+    }
+}

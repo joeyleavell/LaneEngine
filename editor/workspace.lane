@@ -1,0 +1,432 @@
+// editor/workspace.lane: the open project, its asset database, and what the
+// Assets panel does to the scene (drops, file materials, hot reload).
+//
+// A project (eng.project) gives the asset database its roots, its cache and
+// the folder relative paths start from; the editor's dock layout lives in
+// the project's layout file. Opening another project closes the database and
+// opens one on the new project's folders. Scenes name their assets relative
+// to the project (eng.project.relativize_scene on load).
+
+import std.mem;
+import std.str;
+import std.cpu;
+import std.io;
+import eng.platform.window;
+import eng.render;
+import eng.asset;
+import eng.scene;
+import eng.assetdb;
+import eng.audio;
+import eng.project;
+import eng.ui;
+import editor.viewers;
+
+pub const MAX_FOLDERS: u32 = 256;
+// The project opened when none is named (from the repository's root).
+pub fn sample_project() -> []const u8 { return "samples\\project\\Sample.lproject"; }
+
+pub struct Folder
+{
+    len: u32,
+    path: [260]u8,   // relative to the project, with /
+    depth: u32,
+    files: u32,      // assets right in it
+}
+
+pub struct Assets
+{
+    proj: *project.Project,
+    has_project: bool,
+    project_arena: mem.Arena,
+    db: *assetdb.Db,
+    has_db: bool,
+    db_arena: mem.Arena,
+    validation: bool,
+    recent: *project.Recent,
+    recent_file: [520]u8,
+    recent_len: u32,
+    // the panel
+    search: [64]u8,
+    search_len: u32,
+    kind: u32,                 // an assetdb.KindFilter
+    sort: u32,                 // 0 name, 1 size, 2 date
+    descending: bool,
+    generated: bool,
+    folder: u32,               // the folder shown (NONE: every one)
+    folders: []Folder,
+    folder_count: u32,
+    folders_stale: bool,
+    selected: u32,
+    tile: f32,
+    viewer: *viewers.Viewer,   // the Details panel's
+    big: *viewers.Viewer,      // the Viewer tab's
+    has_viewers: bool,
+    // clicks and drags from the grid
+    click_id: u32,
+    click_time: f32,
+    press_id: u32,
+    press_pos: f32x2,
+    dragging: bool,
+    // file materials in the scene still waiting for their GPU row
+    unbound_materials: bool,
+    // models changed on disk since the project opened, waiting to be ready
+    // again (a first conversion is not a change: nothing to reload)
+    changed: [32]u32,
+    changed_count: u32,
+    // audio previews
+    audio: audio.Audio,
+    has_audio: bool,
+    sb: str.Builder,
+    // costs
+    poll_us: f64,
+    panel_us: f64,
+}
+
+pub fn new_assets(arena: *mem.Arena) -> *Assets
+{
+    let a = &mem.alloc(arena, Assets, 1)[0];
+    a.project_arena = mem.arena_reserve(u64(16) << 20);
+    a.db_arena = mem.arena_reserve(u64(1) << 30);
+    a.recent = &mem.alloc(arena, project.Recent, 1)[0];
+    a.folders = mem.alloc(arena, Folder, u64(MAX_FOLDERS));
+    a.folder = assetdb.NONE;
+    a.selected = assetdb.NONE;
+    a.click_id = assetdb.NONE;
+    a.press_id = assetdb.NONE;
+    a.tile = 112.0;
+    a.sb = str.builder(arena, 1024);
+    a.recent_len = trunc(u32, project.recent_file(a.recent_file[..]));
+    project.load_recent(a.recent, a.recent_file[0..u64(a.recent_len)]);
+    let (mixer, mixing) = audio.create(arena, { .. });
+    a.audio = mixer;
+    a.has_audio = mixing;
+    return a;
+}
+
+pub fn close_assets(a: *Assets)
+{
+    if (a.has_db)
+    {
+        assetdb.close(a.db);
+        a.has_db = false;
+    }
+    if (a.has_audio) { audio.destroy(&a.audio); }
+}
+
+// The recent list, written back.
+fn note_recent(a: *Assets, file: []const u8)
+{
+    project.add_recent(a.recent, file);
+    project.save_recent(a.recent, a.recent_file[0..u64(a.recent_len)]);
+}
+
+// Opens the project at `path` and a database on its folders (closing the
+// last one). False with a message when the project is refused; the open
+// one stays then.
+pub fn open_project_db(a: *Assets, r: *render.Renderer, path: []const u8) -> (bool, []const u8)
+{
+    var probe = mem.arena_reserve(u64(1) << 20);
+    defer mem.arena_release(&probe);
+    let (check, ok, msg) = project.open(&probe, path);
+    if (!ok) { return (false, msg); }
+    if (a.has_db)
+    {
+        if (a.has_audio) { assetdb.stop_sound(a.db, &a.audio); }
+        assetdb.close(a.db);
+        a.has_db = false;
+        mem.arena_release(&a.db_arena);
+        a.db_arena = mem.arena_reserve(u64(1) << 30);
+    }
+    a.project_arena.used = 0;
+    let (p, _, _) = project.open(&a.project_arena, project.file_of(check));
+    a.proj = p;
+    a.has_project = true;
+
+    // Roots, cache and folder from the project.
+    var bufs = mem.alloc(&a.project_arena, u8, u64(project.MAX_ROOTS) * 520);
+    var roots: [8][]const u8 = undefined;
+    var n: u64 = 0;
+    for (k in 0..p.root_count)
+    {
+        let out = bufs[u64(k) * 520..u64(k + 1) * 520];
+        let len_k = project.root_path(p, k, out);
+        if (len_k == 0) { continue; }
+        project.make_folders(out[0..len_k]);
+        roots[n] = out[0..len_k];
+        n += 1;
+    }
+    let cache = mem.alloc(&a.project_arena, u8, 520);
+    let cl = project.cache_path(p, cache);
+    let (db, opened) = assetdb.open_with(
+        &a.db_arena,
+        roots[0..n],
+        {
+            cache_dir = cache[0..cl],
+            project_dir = project.dir_of(p),
+            validation = a.validation,
+            ..
+        },
+    );
+    a.db = db;
+    a.has_db = true;
+    if (!assetdb.attach(db, r)) { io.print("editor: no thumbnail atlas\n"); }
+    if (!a.has_viewers)
+    {
+        a.viewer = viewers.new_viewer(&a.db_arena, db);
+        a.big = viewers.new_viewer(&a.db_arena, db);
+        a.has_viewers = true;
+    }
+    else
+    {
+        // the requests live in the old database's arena: made again
+        a.viewer = viewers.new_viewer(&a.db_arena, db);
+        a.big = viewers.new_viewer(&a.db_arena, db);
+    }
+    a.selected = assetdb.NONE;
+    a.folder = assetdb.NONE;
+    a.folders_stale = true;
+    a.changed_count = 0;
+    note_recent(a, project.file_of(p));
+    if (!opened) { return (true, "a folder of the project is missing"); }
+    return (true, "");
+}
+
+// A path from a file (absolute, or relative to the project) as an absolute one.
+pub fn resolve(a: *const Assets, path: []const u8, out: []u8) -> u64
+{
+    if (!a.has_project) { return assetdb.copy_text(out, path); }
+    return project.absolute(a.proj, path, out);
+}
+
+// ---------------------------------------------------------------------------
+// The scene and the database
+
+// Loads a model asset for a scene: the database's cache when it has a current
+// one, else eng.asset's own (converting when needed).
+pub fn load_scene_asset(
+    a: *Assets,
+    arena: *mem.Arena,
+    pool: *cpu.Pool,
+    path: []const u8,
+) -> asset.Loaded
+{
+    var full: [520]u8 = undefined;
+    let n = resolve(a, path, full[..]);
+    let file = full[0..n];
+    var loaded = asset.Loaded{ .. };
+    if (a.has_db)
+    {
+        let id = assetdb.find(a.db, file);
+        let (rec, ok) = assetdb.get(a.db, id);
+        if (ok && rec.state == .ready && rec.kind == .model)
+        {
+            var cache: [520]u8 = undefined;
+            let cn = assetdb.cache_path(a.db, id, cache[..]);
+            let (la, e, why) = asset.load(arena, cache[0..cn]);
+            if (e == .ok)
+            {
+                loaded.asset = la;
+                loaded.ok = true;
+                return loaded;
+            }
+            loaded.message = why;
+        }
+    }
+    if (str.ends_with(file, ".lasset"))
+    {
+        let (la, e, why) = asset.load(arena, file);
+        loaded.asset = la;
+        loaded.ok = e == .ok;
+        loaded.message = why;
+        return loaded;
+    }
+    return asset.load_or_convert(arena, pool, file);
+}
+
+// File materials of the scene without a GPU row yet get their row from the
+// database (one row per .lmat, shared). Run while `unbound_materials`.
+pub fn bind_file_materials(a: *Assets, w: *scene.World)
+{
+    if (!a.unbound_materials) { return; }
+    var waiting = false;
+    var full: [520]u8 = undefined;
+    for (mi in 0..w.material_count)
+    {
+        let file = scene.material_file(w, mi);
+        if (len(file) == 0 || w.materials[mi].gpu_material != scene.NONE) { continue; }
+        if (!a.has_db)
+        {
+            waiting = true;
+            continue;
+        }
+        let n = resolve(a, file, full[..]);
+        let id = assetdb.find(a.db, full[0..n]);
+        if (id == assetdb.NONE) { continue; }   // not in the project: drawn with nothing
+        let (row, ok) = assetdb.material_row(a.db, id);
+        if (ok) { scene.set_material_row(w, mi, row); } else { waiting = true; }
+    }
+    a.unbound_materials = waiting;
+}
+
+// Where a ray from the viewport meets the ground (y = 0); in front of the
+// camera at `fallback` along the ray when it does not.
+pub fn ground_point(orig: f32x3, dir: f32x3, fallback: f32) -> f32x3
+{
+    if (dir.y < -1.0e-4)
+    {
+        let t = -orig.y / dir.y;
+        if (t > 0.0 && t < 10000.0) { return orig + dir * t; }
+    }
+    return orig + dir * fallback;
+}
+
+// A spawned subtree placed at `point` and selected, as one undo step.
+pub fn place_spawned(ed: *Editor, root: scene.Entity, point: f32x3)
+{
+    scene.set_position(&ed.world, root, point);
+    scene.update_transforms(&ed.world);
+    push_spawn_action(&ed.history, root, scene.NO_ENTITY);
+    ed.selected = root;
+}
+
+// Entity `e` drawn with the .lmat at `path` (project-relative), as one undo
+// step. False when `e` draws nothing or the scene has no room.
+pub fn assign_file_material(
+    ed: *Editor,
+    e: scene.Entity,
+    path: []const u8,
+    name: []const u8,
+) -> bool
+{
+    if (!scene.has_mesh_of(&ed.world, e)) { return false; }
+    let (m, ok) = scene.add_file_material(&ed.world, path, name);
+    if (!ok) { return false; }
+    let before = ed.world.material[e.index];
+    if (before == m) { return true; }
+    scene.set_entity_material(&ed.world, e, m);
+    push_entity_material_action(&ed.history, e, before, m);
+    return true;
+}
+
+// A model or a material dropped on the viewport at `mouse`.
+pub fn drop_asset(
+    ed: *Editor,
+    a: *Assets,
+    scratch: *mem.Arena,
+    r: *render.Renderer,
+    id: u32,
+    mouse: f32x2,
+)
+{
+    let (rec, ok) = assetdb.get(a.db, id);
+    if (!ok) { return; }
+    let (orig, dir) = camera_ray_rect(&ed.cam, ed.viewport, mouse);
+    if (rec.kind == .model)
+    {
+        if (rec.state != .ready)
+        {
+            set_status(ed, "That model is not converted yet");
+            return;
+        }
+        let point = ground_point(orig, dir, ed.cam.distance);
+        let mark = scratch.used;
+        let (root, spawned) = assetdb.spawn(
+            a.db,
+            scratch,
+            &ed.world,
+            r,
+            id,
+            scene.IDENTITY_TRANSFORM,
+        );
+        scratch.used = mark;
+        if (!spawned)
+        {
+            set_status(ed, "The model could not be added to the scene");
+            return;
+        }
+        place_spawned(ed, root, point);
+        set_status(ed, "Added the model where it was dropped (Ctrl+Z takes it away)");
+        return;
+    }
+    if (rec.kind == .material)
+    {
+        let e = pick_entity(&ed.world, orig, dir);
+        var rel: [520]u8 = undefined;
+        var n = u64(0);
+        if (a.has_project) { n = project.relative(a.proj, rec.path, rel[..]); }
+        if (n == 0) { n = assetdb.copy_text(rel[..], rec.path); }
+        if (!scene.is_valid(e) || !assign_file_material(ed, e, rel[0..n], rec.stem))
+        {
+            set_status(ed, "Drop a material on something drawn");
+            return;
+        }
+        a.unbound_materials = true;
+        bind_file_materials(a, &ed.world);
+        ed.selected = e;
+        set_status(ed, "Material assigned (Ctrl+Z puts the old one back)");
+        return;
+    }
+    set_status(ed, "Drag models or materials into the viewport");
+}
+
+// Hot reload: a model the scene uses that was converted again is mounted
+// again; file materials and textures follow by themselves (their rows).
+pub fn follow_changes(
+    ed: *Editor,
+    a: *Assets,
+    scratch: *mem.Arena,
+    r: *render.Renderer,
+    changes: []const assetdb.Change,
+) -> u32
+{
+    var reloaded: u32 = 0;
+    for (i in 0..len(changes))
+    {
+        let c = changes[i];
+        if (c.kind == .added || c.kind == .removed || c.kind == .renamed)
+        {
+            a.folders_stale = true;
+        }
+        if (c.kind == .ready || c.kind == .added) { a.unbound_materials = true; }
+        if (c.kind == .modified && a.changed_count < 32)
+        {
+            var known = false;
+            for (k in 0..a.changed_count) { known = known || a.changed[k] == c.id; }
+            if (!known)
+            {
+                a.changed[a.changed_count] = c.id;
+                a.changed_count += 1;
+            }
+        }
+        if (c.kind != .ready) { continue; }
+        // Only a model that changed on disk since it was loaded.
+        var at: u32 = a.changed_count;
+        for (k in 0..a.changed_count)
+        {
+            if (a.changed[k] == c.id) { at = k; }
+        }
+        if (at == a.changed_count) { continue; }
+        a.changed_count -= 1;
+        a.changed[at] = a.changed[a.changed_count];
+        let (rec, ok) = assetdb.get(a.db, c.id);
+        if (!ok || rec.kind != .model) { continue; }
+        var full: [520]u8 = undefined;
+        for (ai in 0..ed.world.asset_count)
+        {
+            if (ed.world.assets[ai].kind != .file) { continue; }
+            let n = resolve(a, scene.asset_path(&ed.world, ai), full[..]);
+            if (!project.same_path(full[0..n], rec.path)) { continue; }
+            var cache: [520]u8 = undefined;
+            let cn = assetdb.cache_path(a.db, c.id, cache[..]);
+            let mark = scratch.used;
+            let (la, e, _) = asset.load(scratch, cache[0..cn]);
+            if (e == .ok && scene.remount_asset(&ed.world, r, ai, &la) > 0) { reloaded += 1; }
+            scratch.used = mark;
+        }
+    }
+    if (reloaded > 0)
+    {
+        set_status(ed, "A model changed on disk: the scene shows the new version");
+    }
+    return reloaded;
+}
