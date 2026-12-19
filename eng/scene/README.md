@@ -51,6 +51,44 @@ scene.sync_render(&w, &r);   // world.update, material edits, world.sync
   brings back the same handles (the editor's undo history and selection keep theirs), writes
   every restored render row again and clears the rows of entities made during Play.
 
+## Lights and the environment
+
+```lane
+let (lamp, _) = scene.spawn(&w, "Lamp");
+scene.set_position(&w, lamp, f32x3(0.0, 2.0, 0.0));
+scene.set_light(&w, lamp, scene.default_light(.point));      // .spot, .directional
+scene.set_rotation(&w, lamp, scene.light_rotation_toward(dir)); // spots and suns shine along local -Y
+...
+scene.sync_render(&w, &r);         // light rows (and the sun's choice) with the rest
+scene.apply_environment(&w, &r);   // render.set_sun + render.set_lighting
+```
+
+- **The component** (`light.lane`): `Light{ kind, color (linear), intensity, range, inner, outer,
+  shadows }` by slot (`has_light`, `lights`). `set_light` clamps it (`clamp_light`) and marks it
+  dirty; `clear_light` takes it off; destroying the entity takes it too. The entity's world
+  transform places it: point and spot lights sit at its position, spots and directional lights
+  shine along its local -Y (down at the identity rotation; `light_direction`,
+  `light_rotation_toward`).
+- **Sync.** `sync_render` gives each point and spot light a renderer light row
+  (`render.add_light`, or a row the scene freed earlier: `light_free`), and rewrites it when
+  the light was edited, its world position or rotation changed, or it was shown or hidden (a
+  hidden light's row is dark). Rows of lights that are gone or became directional are hidden
+  and freed. Unchanged lights cost a compare of their world transform. `SyncStats.lights_updated`
+  counts the rows written.
+- **The sun.** A directional light takes no row. The visible one is the sun
+  (`active_sun`); with two or more, the first in hierarchy order (the hierarchy panel's and
+  the file's order) is the sun and the others light nothing (`sun_count` says how many there
+  are). With none, the environment's own sun is used. Its `shadows` flag gates the
+  environment's.
+- **The environment** (`Environment`): the sun to use when no directional light is visible
+  (`sun_toward`, `sun_color`, `sun_intensity`) and a `render.Lighting` (sky, ambient,
+  exposure, shadows, cascades, clusters, debug views). `apply_environment` pushes it; it is not
+  part of `sync_render`, so a host that frames its own lighting (eng.assetdb's thumbnails) keeps
+  it. `clear` (and so every load) resets it to `default_environment()`, the renderer's defaults.
+- **Limits.** The renderer shadows only the sun: point and spot lights keep and save their
+  `shadows` flag but cast no shadow yet.
+- **Snapshots** copy the lights and the environment; a restore writes every restored light again.
+
 ## `.lscene` format
 
 Human-readable JSON (`SCENE_VERSION = 1`) parsed with `eng.asset.json` and
@@ -59,6 +97,13 @@ written with `std.str.Builder`:
 ```json
 {
   "version": 1,
+  "environment": {
+    "sun_toward": [0.37, 0.74, 0.56], "sun_color": [1.0, 0.97, 0.92], "sun_intensity": 2.7,
+    "sky": [0.463, 0.51, 0.584], "ambient": [1, 1, 1], "ambient_intensity": 1.0, "exposure": 1.0,
+    "shadows": true, "shadow_distance": 120, "split_lambda": 0.75, "shadow_back": 200,
+    "shadow_lod_px": 1, "cluster_near": 0.5, "cluster_far": 500,
+    "debug_cascades": false, "debug_clusters": false
+  },
   "assets": [{ "kind": "file", "path": "samples/model/data/cases.glb", "bounds": [0, 0, 0, 1] }],
   "materials": [{ "name": "Mat", "base_color": [0.8, 0.8, 0.8, 1.0], "roughness": 0.5, "metallic": 0.0 }],
   "meshes": [{ "asset": 0, "asset_mesh": 0, "bounds": [0, 0, 0, 1] }],
@@ -72,10 +117,25 @@ written with `std.str.Builder`:
       "scale": 1.0,
       "mesh": 0,
       "material": 0
+    },
+    {
+      "name": "Lamp",
+      "parent": 0,
+      "visible": true,
+      "position": [0, 2, 0],
+      "rotation": [0, 0, 0, 1],
+      "scale": 1.0,
+      "light": { "kind": "spot", "color": [1, 1, 1], "intensity": 10, "range": 8, "inner": 0.35, "outer": 0.6, "shadows": true }
     }
   ]
 }
 ```
+
+`environment` and `light` are optional (files from before lights load with the defaults and
+no lights; the version is still 1). `sky` and `ambient` are sRGB in 0..1 (stored as RGBA8:
+they round trip exactly); light colors are linear. `range` is written for point and spot
+lights, `inner`/`outer` (radians) for spots; `kind` is `point`, `spot` or `directional` (an
+unknown kind loads as a point light).
 
 Entities are written depth first (parents before children, children and roots in
 their order), and `parent` is the parent's position in the `entities` array (`-1`
@@ -89,5 +149,6 @@ first, then parented).
 - `scene.lane`: `World`, `Entity`, side tables, ordered hierarchy, visibility, meshes, materials, assets, snapshots.
 - `transform.lane`: quaternion wrappers, YXZ Euler conversion, transform access, world/scene bounds.
 - `sync.lane`: `pack_material`, `object_of`, `bind_render`, `mount_asset`, `spawn_asset_instances`, `sync_render`.
+- `light.lane`: `Light`, `Environment`, `set_light`/`clear_light`/`light_of`, `active_sun`, the light sync, `apply_environment`.
 - `io.lane`: `.lscene` JSON `write_json` / `read_json` and `save_file` / `load_file`.
-- `tests.lane`: `lane test eng/scene` and `lane test --native eng/scene`.
+- `tests.lane`, `tests_lights.lane`: `lane test eng/scene` and `lane test --native eng/scene` (the light sync test makes a headless lit renderer and reads a frame back).

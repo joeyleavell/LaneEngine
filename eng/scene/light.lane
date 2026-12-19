@@ -1,0 +1,374 @@
+// eng.scene: lights on entities, and the scene's environment.
+//
+// A light is a component of an entity: its kind, color and intensity, a
+// range and cone for point and spot lights, and whether it casts shadows.
+// The entity's world transform places it: point and spot lights sit at its
+// position, and spot and directional lights shine along its local -Y axis
+// (straight down at the identity rotation; light_rotation_toward aims one).
+//
+// sync_render gives each point and spot light a row of the renderer's light
+// table (render.add_light, reused through a free list) and rewrites it when the
+// light, its world transform or its visibility changed; a hidden entity's light
+// is dark. Directional lights take no row: one of them is the sun
+// (active_sun), and apply_environment hands it to render.set_sun. With two or
+// more visible directional lights, the first in hierarchy order (the order the
+// hierarchy panel shows and files keep) is the sun and the others light
+// nothing. With none, the environment's own sun lights the scene.
+//
+// The environment is the scene's: the sun when no directional light exists,
+// and every render.Lighting setting (sky and ambient colors, exposure,
+// shadows, cascades, clusters, debug views). apply_environment pushes it; it
+// is separate from sync_render so a host that frames its own lighting (the
+// asset thumbnails) keeps it.
+
+import std.bits;
+import eng.render;
+import eng.render.data;
+import eng.world;
+
+pub enum LightKind : u8
+{
+    point,
+    spot,
+    directional,
+}
+
+pub const LIGHT_KIND_COUNT: u32 = 3;
+
+pub struct Light
+{
+    kind: LightKind = .point,
+    color: f32x3,   // linear
+    // Point and spot: the light's color at 1 unit, falling off with the square
+    // of the distance (render.data.point_light). Directional: like the sun's,
+    // about pi makes a white surface facing it white.
+    intensity: f32 = 10.0,
+    range: f32 = 8.0,    // point and spot: the light reaches zero here
+    inner: f32 = 0.35,   // spot: full within this angle of its axis (radians)...
+    outer: f32 = 0.6,    // ...fading to zero at this one
+    // Directional (the sun) only: the renderer shadows only the sun, so point
+    // and spot lights keep the flag (and save it) but cast no shadow yet.
+    shadows: bool = true,
+}
+
+pub const SPOT_MAX_ANGLE: f32 = 1.5;   // radians: the widest cone a spot keeps
+pub const MIN_RANGE: f32 = 0.01;
+
+// A light of `kind` as the editor adds one: white, a range of 8 and a cone of
+// 20 to 34 degrees; a directional light at the renderer's sun intensity.
+pub fn default_light(kind: LightKind) -> Light
+{
+    var l = Light{ kind = kind, color = f32x3(1.0, 1.0, 1.0), .. };
+    if (kind == .directional)
+    {
+        l.color = f32x3(1.0, 0.97, 0.92);
+        l.intensity = 2.7;
+    }
+    return l;
+}
+
+// The light with its numbers in range: color and intensity not negative, a
+// range of at least MIN_RANGE, 0 <= inner <= outer <= SPOT_MAX_ANGLE.
+pub fn clamp_light(l: Light) -> Light
+{
+    var c = l;
+    c.color = max(l.color, f32x3(0.0));
+    c.intensity = max(l.intensity, 0.0);
+    c.range = max(l.range, MIN_RANGE);
+    c.outer = clamp(l.outer, 0.0, SPOT_MAX_ANGLE);
+    c.inner = clamp(l.inner, 0.0, c.outer);
+    return c;
+}
+
+fn same_light(a: Light, b: Light) -> bool
+{
+    return a.kind == b.kind
+        && a.color.x == b.color.x
+        && a.color.y == b.color.y
+        && a.color.z == b.color.z
+        && a.intensity == b.intensity
+        && a.range == b.range
+        && a.inner == b.inner
+        && a.outer == b.outer
+        && a.shadows == b.shadows;
+}
+
+// The scene's environment: its sun when no directional light is in it, and
+// how the renderer lights the frame.
+pub struct Environment
+{
+    sun_toward: f32x3,   // points at the sun (unit)
+    sun_color: f32x3,    // linear
+    sun_intensity: f32 = 2.7,
+    lighting: render.Lighting,
+}
+
+// The renderer's own defaults: its startup sun and render.Lighting{ .. }.
+pub fn default_environment() -> Environment
+{
+    return {
+        sun_toward = normalize(f32x3(0.4, 0.8, 0.45)),
+        sun_color = f32x3(1.0, 0.97, 0.92),
+        sun_intensity = 2.7,
+        lighting = { .. },
+    };
+}
+
+// The direction a light at rotation `q` shines along (its local -Y).
+pub fn light_direction(q: f32x4) -> f32x3 { return quat_rotate(q, f32x3(0.0, -1.0, 0.0)); }
+
+// The rotation that makes a light shine along `dir` (the shortest turn from -Y).
+pub fn light_rotation_toward(dir: f32x3) -> f32x4
+{
+    let len2 = dot(dir, dir);
+    if (len2 < 1.0e-12) { return QUAT_IDENTITY; }
+    let b = dir / sqrt(len2);
+    let a = f32x3(0.0, -1.0, 0.0);
+    let d = dot(a, b);
+    if (d < -0.999999) { return f32x4(1.0, 0.0, 0.0, 0.0); }   // straight up: half a turn about X
+    return quat_normalize(f32x4(cross(a, b), 1.0 + d));
+}
+
+// A direction toward the sun as (azimuth, elevation) in radians: azimuth about
+// +Y from +X toward +Z, elevation above the XZ plane (samples/lights' angles).
+pub fn sun_angles(toward: f32x3) -> f32x2
+{
+    let d = normalize(toward);
+    return f32x2(atan2_f32(d.z, d.x), asin_f32(d.y));
+}
+
+pub fn sun_toward_from(azimuth: f32, elevation: f32) -> f32x3
+{
+    return f32x3(cos(azimuth) * cos(elevation), sin(elevation), sin(azimuth) * cos(elevation));
+}
+
+// ---------------------------------------------------------------------------
+// The component
+
+pub fn has_light_of(w: *const World, e: Entity) -> bool
+{
+    if (!is_alive(w, e)) { return false; }
+    return bits.get(&w.has_light, e.index);
+}
+
+// e's light (a default point light when it has none).
+pub fn light_of(w: *const World, e: Entity) -> Light
+{
+    if (!has_light_of(w, e)) { return default_light(.point); }
+    return w.lights[e.index];
+}
+
+// Gives e light `l` (clamped), or changes the one it has. It reaches the
+// renderer at the next sync_render.
+pub fn set_light(w: *World, e: Entity, l: Light) -> bool
+{
+    if (!is_alive(w, e)) { return false; }
+    let s = u32(e.index);
+    let c = clamp_light(l);
+    if (bits.get(&w.has_light, s) && same_light(w.lights[s], c)) { return true; }
+    w.lights[s] = c;
+    bits.set(&w.has_light, s);
+    bits.set(&w.light_dirty, s);
+    return true;
+}
+
+// Takes e's light away (its renderer row goes dark at the next sync_render).
+pub fn clear_light(w: *World, e: Entity) -> bool
+{
+    if (!is_alive(w, e)) { return false; }
+    bits.clear(&w.has_light, e.index);
+    bits.clear(&w.light_dirty, e.index);
+    return true;
+}
+
+// The directional light that is the sun as of the last sync_render, or NO_ENTITY.
+pub fn active_sun(w: *const World) -> Entity
+{
+    if (!is_alive(w, w.sun)) { return NO_ENTITY; }
+    return w.sun;
+}
+
+// How many visible directional lights the last sync_render saw (more than one:
+// only active_sun lights the scene).
+pub fn sun_count(w: *const World) -> u32 { return w.sun_count; }
+
+pub fn environment(w: *const World) -> Environment { return w.environment; }
+
+pub fn set_environment(w: *World, env: Environment)
+{
+    var e = env;
+    let len2 = dot(env.sun_toward, env.sun_toward);
+    e.sun_toward = select(len2 > 1.0e-12, env.sun_toward / sqrt(len2), f32x3(0.0, 1.0, 0.0));
+    e.sun_color = max(env.sun_color, f32x3(0.0));
+    e.sun_intensity = max(env.sun_intensity, 0.0);
+    e.lighting.exposure = max(env.lighting.exposure, 0.0);
+    e.lighting.ambient_intensity = max(env.lighting.ambient_intensity, 0.0);
+    e.lighting.shadow_distance = max(env.lighting.shadow_distance, 1.0);
+    e.lighting.split_lambda = clamp(env.lighting.split_lambda, 0.0, 1.0);
+    e.lighting.shadow_back = max(env.lighting.shadow_back, 0.0);
+    e.lighting.shadow_lod_px = max(env.lighting.shadow_lod_px, 0.0);
+    e.lighting.cluster_near = max(env.lighting.cluster_near, 0.01);
+    e.lighting.cluster_far = max(env.lighting.cluster_far, e.lighting.cluster_near + 0.01);
+    w.environment = e;
+}
+
+// ---------------------------------------------------------------------------
+// Renderer rows
+
+// The renderer row of a point or spot light (data.point_light /
+// data.spot_light) at world transform `t`, dark when hidden.
+pub fn pack_light(l: Light, t: Transform, shown: bool) -> data.Light
+{
+    if (!shown || l.kind == .directional) { return { .. }; }
+    if (l.kind == .spot)
+    {
+        return data.spot_light(
+            t.position,
+            l.range,
+            light_direction(t.rotation),
+            l.color,
+            l.intensity,
+            l.inner,
+            l.outer,
+        );
+    }
+    return data.point_light(t.position, l.range, l.color, l.intensity);
+}
+
+// Between begin_frame and end_frame, after world.update: frees the rows of
+// lights that are gone or became directional, writes the rows of lights that
+// changed, moved or were shown or hidden, and picks the sun. Returns the rows
+// written and the ones left for the next frame (out of light updates or rows).
+fn sync_lights(w: *World, r: *render.Renderer) -> (u32, u32)
+{
+    var left: u32 = 0;
+    // Rows whose light is gone.
+    var gone = bits.iter(&w.has_light_row);
+    while (bits.next(&gone))
+    {
+        let s = gone.index;
+        if (bits.get(&w.has_light, s) && w.lights[s].kind != .directional) { continue; }
+        if (!render.remove_light(r, w.light_row[s]))
+        {
+            left += 1;
+            continue;
+        }
+        w.light_free[w.light_free_count] = w.light_row[s];
+        w.light_free_count += 1;
+        w.light_row[s] = NONE;
+        bits.clear(&w.has_light_row, s);
+    }
+
+    var written: u32 = 0;
+    var suns: u32 = 0;
+    var first_sun = NONE;
+    var it = bits.iter(&w.has_light);
+    while (bits.next(&it))
+    {
+        let s = it.index;
+        let l = w.lights[s];
+        let shown = bits.get(&w.world_visible, s);
+        if (l.kind == .directional)
+        {
+            if (shown)
+            {
+                suns += 1;
+                if (first_sun == NONE) { first_sun = s; }
+            }
+            continue;
+        }
+        let e = entity_at(w, s);
+        let t = world.world_of(&w.core, e);
+        let seen = f32x4(t.position, select(shown, 1.0, 0.0));
+        let has_row = bits.get(&w.has_light_row, s);
+        if (has_row && !bits.get(&w.light_dirty, s))
+        {
+            let dp = w.light_seen[s] - seen;
+            let dq = w.light_seen_rot[s] - t.rotation;
+            if (dot(dp, dp) == 0.0 && dot(dq, dq) == 0.0) { continue; }
+        }
+        let row_data = pack_light(l, t, shown);
+        var ok = false;
+        if (has_row)
+        {
+            ok = render.set_light(r, w.light_row[s], row_data);
+        }
+        else if (w.light_free_count > 0)
+        {
+            let row = w.light_free[w.light_free_count - 1];
+            ok = render.set_light(r, row, row_data);
+            if (ok)
+            {
+                w.light_free_count -= 1;
+                w.light_row[s] = row;
+                bits.set(&w.has_light_row, s);
+            }
+        }
+        else
+        {
+            let (row, added) = render.add_light(r, row_data);
+            ok = added;
+            if (ok)
+            {
+                w.light_row[s] = row;
+                bits.set(&w.has_light_row, s);
+            }
+        }
+        if (!ok)
+        {
+            left += 1;
+            continue;
+        }
+        w.light_seen[s] = seen;
+        w.light_seen_rot[s] = t.rotation;
+        bits.clear(&w.light_dirty, s);
+        written += 1;
+    }
+
+    // The sun: the only visible directional light, or the first in hierarchy order.
+    w.sun_count = suns;
+    w.sun = NO_ENTITY;
+    if (suns == 1)
+    {
+        w.sun = entity_at(w, first_sun);
+    }
+    else if (suns > 1)
+    {
+        var q = w.first_root;
+        while (q != NONE)
+        {
+            if (bits.get(&w.has_light, q)
+                && w.lights[q].kind == .directional
+                && bits.get(&w.world_visible, q))
+            {
+                w.sun = entity_at(w, q);
+                break;
+            }
+            q = next_slot(w, q);
+        }
+    }
+    return (written, left);
+}
+
+// Hands the renderer the environment's lighting and the sun: the active
+// directional light (its shadows flag gates the environment's), else the
+// environment's own sun. Between frames or between begin_frame and end_frame;
+// after sync_render to see this frame's sun.
+pub fn apply_environment(w: *const World, r: *render.Renderer)
+{
+    let env = w.environment;
+    var lighting = env.lighting;
+    let sun = active_sun(w);
+    if (is_valid(sun))
+    {
+        let l = w.lights[sun.index];
+        let t = world.world_of(&w.core, sun);
+        render.set_sun(r, -light_direction(t.rotation), l.color, l.intensity);
+        lighting.shadows = env.lighting.shadows && l.shadows;
+    }
+    else
+    {
+        render.set_sun(r, env.sun_toward, env.sun_color, env.sun_intensity);
+    }
+    render.set_lighting(r, lighting);
+}
