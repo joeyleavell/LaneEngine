@@ -71,8 +71,8 @@ material rewrites the shared rows.
 
 ![Lights in the editor: a point light, a spot light (selected: its cone) and the sun](../docs/editor-lights.jpg)
 
-**Lights.** The toolbar's Add menu adds a point light, a spot light or a sun
-(the Light button a point light), above the camera's target and undoably. Every
+**Lights.** The Add menu adds a point light, a spot light or a sun, above the
+camera's target (or under the Hierarchy's selection) and undoably. Every
 light has an icon in the viewport, in its color (a click selects it); the
 selected one shows its reach: a point light's range as three circles, a spot's
 cone, a sun's direction as rays. The Inspector's Light section edits the
@@ -94,12 +94,28 @@ elevation. Drag a box, double-click or Ctrl+click to type, right-click to
 reset (position and rotation to 0, scale to 1, a light to white). One drag,
 typed value, reset or picker session is one undo step.
 
-The top row is the editor's own title bar (`titlebar.lane`): the File, Add and Window
-menus, the project and scene, Play/Stop, and minimize, maximize and close. Its empty
-part moves the window like Windows' caption (double-click maximizes, Aero Snap works,
-the maximize button offers Windows 11's snap layouts). `--native-frame` keeps Windows'
-title bar instead. The tool row under it holds scene files, gizmos, undo and redo, and
-entity creation. Use its sun button to switch themes or start with --light. The panels dock around the
+The top row is the editor's own title bar (`titlebar.lane`): the File (projects,
+Open Scene, recent scenes, Save, Save As, Revert), Edit (Undo, Redo, Duplicate,
+Delete, Frame Selection, with their keys), Add and Window menus, the project and
+scene in the middle (`Sample > main`, a dot while there are unsaved changes), and
+minimize, maximize and close. Its empty part moves the window like Windows' caption
+(double-click maximizes, Aero Snap works, the maximize button offers Windows 11's
+snap layouts). `--native-frame` keeps Windows' title bar instead.
+
+The tool row under it (`toolbar.lane`) is one row: Save on the left (its dot: unsaved
+changes), Play in the middle (green; while playing, Pause and a red Stop: Pause
+freezes play mode's updates without restoring, Stop restores the scene), + Add and
+the settings (theme, grid, gizmo, layout) on the right. + Add opens the Add menu: a
+search field, the common things (empty, cube, sphere, the three lights), then the
+project's models, filtered as you type (Up/Down, Enter). The Hierarchy's + and its
+right-click open the same menu, and from there what it adds goes under the selected
+entity (a sun stays at the root). A floating bar in the viewport's top left holds
+Move/Rotate/Scale (W/E/R, Space for the next), World/Local, snapping (0.5 units, 15
+degrees, 0.1 scale) and the fly speed; the keys are the viewport's while the mouse is
+over it or it was clicked last, and not while typing or flying. In play mode the
+viewport is framed in orange and editing waits: saving, adding, undo, duplicate,
+delete, the gizmo, drops and the Inspector (`--play` starts in play mode). Start
+with --light for the light theme. The panels dock around the
 3D viewport (`eng.ui`'s dock space): at first Hierarchy over View & Stats on the left
 Content and Details under the viewport, and Inspector
 (with Render Settings and the Viewer behind it) on the right. Drag the edges between them (double-click one to put it
@@ -141,8 +157,9 @@ and the gizmo work. The status bar shows scene messages, frame timings and entit
 - `overlay_lights.lane`: light icons, the selected light's range / cone / direction, picking by icon (`pick_light_icon`).
 - `history.lane`: fixed-capacity POD undo/redo ring buffer with drag coalescing; light, environment and Add > Light (`spawn_light`) steps; a dropped-in model (`spawn`): undo keeps its subtree (names, parents, transforms, meshes, materials, lights) and redo makes it again, pointing the history at the new handles.
 - `panel_light.lane`: the Inspector's Light section and the Render Settings panel.
-- `titlebar.lane`: the title bar (menus, scene name, Play/Stop, caption buttons) and what it tells the window for hit-testing (`window.set_title_bar`).
-- `panel_hierarchy.lane`: the tool row, the menus' pop-ups and hierarchy tree (`ui.tree_item`), Play/Stop, Move/Rot/Scale, Undo/Redo, Save/Load `.lscene`, primitive spawning.
+- `titlebar.lane`: the title bar (menus, project and scene name, caption buttons) and what it tells the window for hit-testing (`window.set_title_bar`).
+- `toolbar.lane`: the tool row (Save, Play/Pause/Stop, + Add, settings), the Add menu, the viewport's floating tool bar and play mode's frame, the W/E/R/Space keys, recent scenes.
+- `panel_hierarchy.lane`: `draw_toolbar` (title bar, tool row, viewport bar), the File/Edit/Window menus' pop-ups, and the hierarchy tree (`ui.tree_item`) with its filter, + and right-click Add menu.
 - `panel_inspector.lane`: in-place entity name editing (`scene.name_buf`), visibility, vector rows for position/rotation/scale (`ui.drag_f32x3`, uniform scale behind the link), live material base color (`ui.color_edit3`, linear), roughness and metallic, parent & world bounds readout.
 - `panel_stats.lane`: FPS, CPU/GUI/GPU pass timings (`render.pass_ns`), `DrawStats`, and culling/overlay toggles.
 - `workspace.lane`: the open project and its asset database (`Assets`), opening a project, scene assets loaded from the database's cache, `.lmat` materials bound to shared rows, drop handling (`ground_point`, `place_spawned`, `assign_file_material`) and hot reload (`follow_changes`).

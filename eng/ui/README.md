@@ -115,8 +115,23 @@ window.set_cursor(&w, ui.cursor(&gui));                 // resize arrows over th
   same name under it; `begin_popup(label)` draws it in front of everything
   (`menu_item(text, checked)` rows, `separator`, any widget) until a click
   elsewhere or on an item; `end_popup` sizes its background to what it held.
+  `menus.lane` adds `menu_item_key(text, key, enabled)` (a shortcut on the right),
+  `menu_caption`, `open_popup_at(label, anchor)` / `toggle_popup` (a pop-up opened
+  by any button or a right-click at the mouse) and `popup_is_open`.
+- **Searchable lists**: `begin_search_popup(label, &list, w)` is a pop-up with a
+  search field that has the keyboard while it is open; `search_item(&list, text,
+  icon, hint)` rows hide unless the text or the hint holds what is typed (case
+  aside); Up/Down move the highlight, Enter picks it, Escape shuts it;
+  `search_filtering` says when to hide pinned rows. `end_search_popup` after them.
+- **Floating bars and tools**: `begin_float_bar(name, x, y)` / `end_float_bar` is a
+  rounded one-row bar over a 3D view, as wide as what it held; `tool_button(label,
+  icon, on, color)` is filled with the accent while on (a segmented tool choice) or
+  tints its icon (`color`); `bar_goto(x)` places a bar's next widget (centred
+  groups, right-aligned ones); `badge`, `dot`, `icon_small`, `overlay_hint`.
+  `axis_rgb(k)` is the vector rows' X/Y/Z colour, for gizmos to match.
 
-`eng/ui/tests.lane` covers the tree (splits, tabs, moves, collapsing), drops,
+`eng/ui/tests_menus.lane` drives the search pop-up (typing, arrows, Enter, a
+click, Escape) and the floating bar. `eng/ui/tests.lane` covers the tree (splits, tabs, moves, collapsing), drops,
 layout and its minimums, the text round trip and bad input, and the dock
 driven by the mouse frame by frame (`lane test eng/ui`).
 
