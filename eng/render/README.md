@@ -2,7 +2,7 @@
 
 A GPU-driven renderer with a fixed frame, on Lane's GPU library (`std.gpu`, Lane's spec §9.3): no Vulkan in the engine. It draws a G-buffer (albedo + roughness, octahedral normals, metalness, reverse-Z depth) from textured materials (BC7 / BC5, bindless), and lights it: a sun with four cascaded shadow maps, and up to 65,536 point and spot lights, culled into clusters. Each frame the GPU culls every object against the view frustum (and against each shadow cascade), picks its level of detail from its size on screen, and compacts the visible ones into one indirect multi-draw; it lists the lights that touch each cluster of the view and shades every pixel with the lights of its cluster. The CPU does the same few steps whatever the scene holds.
 
-`samples/lights`: 40,000 objects on a ground, 10,000 moving point lights (2,900 in view), a low sun through four shadow cascades, 1.5 ms of GPU time a frame at 1080p:
+`samples/lights`: 40,000 objects on a ground, 10,000 moving point lights (2,900 in view), a low sun through four shadow cascades, shown here before HDR and GTAO:
 
 ![lights](lights.png)
 
@@ -100,7 +100,14 @@ clusters        compute    cluster counts and lists  ← visible lights × each 
 gbuffer         graphics   albedo, normal, material, depth ← one indirect multi-draw, `count` draws
 depth_range     compute    per 64² tile, the nearest and farthest covered depth → stats (the split range)
 shadow × 4      graphics   the shadow atlas, one quarter per cascade ← the cascade's draws, positions only
-compose         graphics   albedo, normal, (material), depth, atlas, lights, clusters → swapchain image (or the lit image)
+gtao            graphics   depth, normals and STBN -> visibility and view depth
+temporal_ao     graphics   current AO, depth and previous AO -> resolved AO and current depth
+compose         graphics   G-buffer, atlas, lights, clusters, AO, environment -> linear HDR
+taa             graphics   raw HDR pair, motion and depth -> resolved HDR at native resolution
+bloom_down x5   graphics   HDR -> half through 1/32 resolution
+bloom_up x4     graphics   tent reconstruction with detail from each finer level
+tonemap         graphics   HDR and bloom -> sRGB swapchain or lit image
+[overlay]       graphics   UI on the same attachment, timed separately (LIT_PRESENT)
 [present]       -          swapchain image → presentation    (LIT_PRESENT)
 [readback]      transfer   the lit image → host-visible buffer  (LIT_READBACK)
 stats / host    -          stats (and readback) → the CPU, after the frame's semaphore
@@ -127,7 +134,7 @@ The frame decides what to draw in three compute passes, over the object table's 
 
 Lane has no atomics yet, so the compaction is a prefix sum rather than an atomic counter. It costs one extra small dispatch, and the draw list comes out in object order every frame, which an atomic counter would not give.
 
-`render.set_culling(&r, render.Culling{ frustum, lod, lod_error_px })` changes it between frames (a header field, nothing re-recorded). `r.stats` is the `DrawStats` of the last finished frame of this slot (two frames late), and `r.pass_ns` / `render.pass_ns(&r, frame.Pass.cull)` / `r.gpu_ns` its GPU time per pass, from timestamps written after every pass (`Desc.timestamps`, on by default).
+`render.set_culling(&r, render.Culling{ frustum, lod, lod_error_px })` changes it between frames (a header field, nothing re-recorded). `r.stats` is the `DrawStats` of the last finished frame of this slot (two frames late), and `r.pass_ns` / `render.pass_ns(&r, frame.Pass.cull)` / `r.gpu_ns` its GPU time per pass, from timestamps written after every pass (`Desc.timestamps`, on by default). The editor and lights sample both expose the GPU profiler. It reads individual timestamps in graph order, including the overlay that continues the tone mapping rendering scope. Pass times include the barriers before each pass. The present and host rows cover GPU barriers only.
 
 ### Measured
 
@@ -163,7 +170,18 @@ At a million objects the LOD split is about 44,600 / 300 / 2,200 / 266,500 draws
 
 Lane has no GPU atomics yet, so a cluster's list is a fixed slot of its own rather than a range of one shared pool: 1.7 MB for every cluster at 256 lights. A cluster with more lights keeps its first 256.
 
-**Shading** (`compose`, one fragment per pixel): the world position from the depth (the inverse view-projection), the cluster from the pixel and the view depth (`near / depth`), then GGX specular (height-correlated Smith visibility, Schlick Fresnel) and Lambert diffuse, with roughness and metalness from the G-buffer. Lights fall off as the inverse square, windowed to zero at their radius; spots by their cone. The sky and the hemispheric ambient are as before, and a soft shoulder above 0.8 keeps bright overlaps from clipping (no HDR target: the result goes straight to the sRGB image).
+**Shading** (`compose`, one fragment per pixel): the world position from the depth (the inverse view-projection), the cluster from the pixel and the view depth (`near / depth`), then GGX specular (height-correlated Smith visibility, Schlick Fresnel) and Lambert diffuse, with roughness and metalness from the G-buffer. Lights fall off as the inverse square, windowed to zero at their radius; spots by their cone. The lighting pass and bloom use linear R11G11B10F by default. Set `Desc.rgba16f` to use RGBA16F for both. The probe also uses packed RGB by default. Set `Desc.float_probe` to retain RGBA32F for the probe. Only the indirect term receives ambient occlusion.
+
+### Environment and post-processing
+
+- **Image-based lighting.** Set `Desc.environment` to a square octahedral image of linear RGB floats, in row order with +Z at the center and the same axes as `data.fold_normal`. The source only needs to live through `create`. An empty image selects the built-in daylight sky. At startup the CPU bakes a 256-square probe with GGX specular levels 0 through 4 and cosine-weighted diffuse at level 5. The shader uses a split-sum BRDF fit and samples level 0 for the sky. The probe stays fixed when the direct sun moves.
+- **GTAO.** Three slices, two quadratic steps per side, distance falloff toward the normal horizon and fast inverse cosine, following [XeGTAO](https://github.com/GameTechDev/XeGTAO). The inverse view-projection maps a pixel step along each slice to world space at the center depth. Dividing `Lighting.ao_radius` (default 1.5 world units) by that step gives the search radius in pixels, with no fixed screen-space cap. Samples outside the viewport are skipped. The falloff uses 3D distance.
+- **Temporal GTAO.** The renderer embeds a scalar 32 x 32 x 32 [spatiotemporal blue noise](https://developer.nvidia.com/blog/rendering-in-real-time-with-spatiotemporal-blue-noise-textures-part-1/) tile for rotation and step jitter. Regenerate it with `python tools/stbn.py`. Each frame a 3x3 depth-aware resolve reprojects the current world point into the last submitted camera, rejects mismatched depths per bilinear tap, clamps history to the local visibility range and retains up to 87.5% history. The two RG16F images alternate with the frame slots and store visibility and current view depth. Camera and rigid object motion come from the G-buffer. Depth rejection estimates the previous distance from camera motion, so fast movement along the view axis can discard history. Resize, scene clear, AO radius/strength changes and temporal toggles invalidate history. Call `render.camera_cut` on camera cuts (it also restarts the shadow split range). Set `Lighting.temporal_ao = false` for spatial filtering with fixed noise. Use `debug_ao` to view visibility and `ao_strength` (default 1) to scale the effect.
+- **Temporal AA.** At native resolution, alternate two opposite quarter-pixel offsets. The G-buffer writes RG16F motion in pixels, excluding jitter. The two raw lighting images alternate. The resolve blends at most 50% of the previous raw frame, clips in YCoCg and fades to zero history by four pixels of motion per frame. The resolved image goes to bloom and tone mapping. UI stays outside the resolve. A cut, resize, debug view or disabled frame invalidates color history. Set `Lighting.taa = false` or use `--no-taa` in the lights sample for unjittered output. GTAO keeps its own history. GGX roughness filtering uses shaded normal derivatives independently of AA.
+- **Bloom.** Five threshold-free 13-tap reductions with Karis weighting on the first level, then four normalized 3x3 tent reconstructions. The display pass mixes half-resolution bloom into the original at `Lighting.bloom` (0.055). See [Physically Based Bloom](https://learnopengl.com/Guest-Articles/2022/Phys.-Based-Bloom).
+- **Display.** `Lighting.exposure` and `environment_intensity` are linear multipliers defaulting to 1. Set `tone_map` to `.aces` (default, Narkowicz filmic fit) or `.reinhard`. The sRGB target handles encoding. The UI draws after tone mapping. Zero bloom or AO strength disables the contribution but keeps the fixed graph.
+
+The lights sample accepts `--rgba16f` and `--float-probe` independently. Use `--4k` for headless 3840x2160 output. Use `--shot FILE` with `--ao`, `--no-ao`, `--no-ibl`, `--no-bloom` or `--reinhard` for comparisons. Add `--no-temporal` for spatial AO or `--fly-shot --frames 32` for a moving camera ending at the same pose. Before temporal AO, with the original RGBA16F targets on an RX 7900 XTX at 1080p with 10,000 lights and shadows, `--bench` measured 1.97 ms median GPU time including 0.193 ms for GTAO, 0.041 ms for bloom and 0.011 ms for tone mapping. The AO resolve now has its own pass.
 
 **Cascaded shadows.** Four cascades of 2048² texels in one `d32_float` atlas (4096², `Desc.shadow_size`), reverse-Z (1 nearest the sun):
 
@@ -179,7 +197,7 @@ Shadows off (`Lighting.shadows = false`) keeps the same passes: the cascades' he
 |---|---|
 | ![cascades](lights-cascades.png) | ![clusters](lights-clusters.png) |
 
-### Measured
+### Measured before HDR, IBL and GTAO
 
 `samples/lights --bench`: headless at 1920×1080 (the `LIT` frame), 40,000 objects (6 in 7 a sphere with four LODs) and the ground, the camera flying low over the field, the sun at 26° elevation; every light moves every frame (a row update each). Medians of 150 frames after 40 of warm-up, from timestamps, in ms; AMD Radeon RX 7900 XTX.
 
@@ -209,6 +227,6 @@ Found while writing this, most important first:
 4. **One function for both uniformities**: an `spmd fn` with varying parameters can't be called from `fn` code, so every pack/unpack pair is written twice (host encode, GPU decode).
 5. **The SPIR-V backend** cannot index an array value at run time, or with a constant (so `Mesh` holds `lod0`..`lod3`, the same bytes as a `[4]Lod`, and `kernels.Frustum` six named planes), nor load a struct that holds a matrix (so `frustum_of` takes `view_proj` alone). A matrix's columns cannot be indexed (`m[c]`, in the spec): `m * e_c` stands in.
 6. **The x86 backend** lost the `f32` field of a small struct local (`bool, bool, f32`) kept live across a loop full of calls in `samples/culling`: it read as ~1e-9 from the second iteration on, and adding prints made it go away. The sample keeps the settings in the renderer instead. (Very likely the bug fixed in Lane 898055d, values not kept across a call that starts a block, which also corrupted an `asset.Asset` returned by `asset.load_or_convert`; the sample's workaround has not been retried.)
-7. **Debug information:** with `graph.MAX_BARRIERS` at 128 instead of 64, `lld-link` crashed writing the PDB of every executable that uses the renderer: CodeView field lists have a 16-bit length, and the field list of `create`'s `(Renderer, bool)` passed 64 KB. Fixed in Lane `main` (8d4fe5c: long field lists continue through `LF_INDEX`); until LaneEngine's compiler has it, the limit stays 64 (the lit frame needs 47).
+7. **Debug information:** with `graph.MAX_BARRIERS` at 128 instead of 64, `lld-link` crashed writing the PDB of every executable that uses the renderer: CodeView field lists have a 16-bit length, and the field list of `create`'s `(Renderer, bool)` passed 64 KB. Fixed in Lane `main` (8d4fe5c: long field lists continue through `LF_INDEX`); the graph now reserves 80 barriers for the extended lit frame.
 8. **`select` evaluates both arms**, also when one is a call with an `expect` (`gpu.swapchain_format` without a swapchain): an `if` stands in.
 9. Small things: `static_assert` only inside functions; no `unreachable` or `tan`; `all()` doesn't work on vector compares in `fn` code; `resources` is a keyword, so it can't be a field name. (Exhaustive switches, `offset_of` and `var (a, b) = f();` are done.)

@@ -1,8 +1,8 @@
 // Pass compose (common.lane describes the lighting passes): the G-buffer, lit,
-// into the swapchain image. One triangle covers the screen; each fragment
+// into a linear HDR target. One triangle covers the screen; each fragment
 // reads its own G-buffer texel and depth, rebuilds its world position, and
 // adds up the sun (through its shadow cascades) and the lights its cluster
-// lists, then the sky's ambient.
+// lists, then the occluded environment term.
 
 import eng.render.data;
 
@@ -13,10 +13,10 @@ pub struct ComposeVaryings
 
 pub struct ComposeTargets
 {
-    @target(0) color: f32x4,   // the target's sRGB format encodes it
+    @target(0) color: f32x4,
 }
 
-// Every parameter is uniform: one push-constant block (92 bytes).
+// Every parameter is uniform: one push-constant block.
 pub vertex compose_vs(
     lighting: *const data.LightingHeader,
     lights: []const data.Light,
@@ -28,19 +28,45 @@ pub vertex compose_vs(
     material: tex2d<f32>,   // metalness
     depth: tex2d<f32>,
     shadow_map: tex2d<f32>,
+    ao: tex2d<f32x2>,
+    env: tex2d<f32x4>,
+    smp: sampler,
 ) -> ComposeVaryings
 {
     let corner = f32x2(f32((vertex_id << 1) & 2), f32(vertex_id & 2));
     return { clip = f32x4(corner * 2.0 - 1.0, 0.0, 1.0) };
 }
 
-// A soft shoulder above 0.8, so bright overlapping lights roll off instead of
-// clipping; below it, the color is untouched.
-spmd fn shoulder(c: varying f32x3) -> varying f32x3
+// Octahedral probe: GGX levels 0..4, cosine-weighted diffuse at 5.
+spmd fn probe(
+    env: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    dir: varying f32x3,
+    lod: varying f32,
+) -> varying f32x3
 {
-    let over = max(c - 0.8, f32x3(0.0));
-    let rolled = f32x3(0.8) + f32x3(0.2) * (f32x3(1.0) - exp(-over * 5.0));
-    return select(c > 0.8, rolled, c);
+    return sample_lod(env, smp, data.fold_normal(dir) * 0.5 + 0.5, lod).xyz;
+}
+
+// Split-sum image-based lighting with the Karis analytic DFG fit.
+spmd fn indirect(
+    env: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    n: varying f32x3,
+    v: varying f32x3,
+    base: varying f32x3,
+    rough: varying f32,
+    metal: varying f32,
+) -> varying f32x3
+{
+    let nv = max(dot(n, v), 0.0);
+    let refl = n * (2.0 * dot(n, v)) - v;
+    let diffuse = probe(env, smp, n, 5.0) * base * (1.0 - metal);
+    let specular = probe(env, smp, refl, rough * 4.0);
+    let f0 = f32x3(0.04) + (base - 0.04) * metal;
+    let r = f32x4(-1.0, -0.0275, -0.572, 0.022) * rough + f32x4(1.0, 0.0425, 1.04, -0.04);
+    let a = min(r.x * r.x, exp(-6.4204 * nv)) * r.x + r.y;
+    return diffuse + specular * max(f0 * (r.z - 1.04 * a) + (r.w + 1.04 * a), f32x3(0.0));
 }
 
 spmd fn heat(t: varying f32) -> varying f32x3
@@ -64,6 +90,9 @@ pub fragment compose_fs(
     material: tex2d<f32>,   // metalness
     depth: tex2d<f32>,
     shadow_map: tex2d<f32>,
+    ao: tex2d<f32x2>,
+    env: tex2d<f32x4>,
+    smp: sampler,
     input: ComposeVaryings,
 ) -> ComposeTargets
 {
@@ -71,7 +100,19 @@ pub fragment compose_fs(
     // the fragment's position: its pixel's center
     let p = u32x2(u32(input.clip.x), u32(input.clip.y));
     let d = load(depth, p);
-    if (d <= 0.0) { return { color = l.sky }; }   // reverse-Z: nothing drawn here
+    if (d <= 0.0)
+    {
+        if (l.ao.w > 0.0) { return { color = f32x4(1.0) }; }
+        return {
+            color = f32x4(
+                min(
+                    probe(env, smp, normalize(ray(l, input.clip.xy)), 0.0) * l.post.z,
+                    f32x3(65024.0, 65024.0, 64512.0),
+                ),
+                1.0,
+            ),
+        };
+    }   // reverse-Z: nothing drawn here
     let a = load(albedo, p);
     let n = data.unfold_normal(load(normal, p));
     let base = a.xyz;
@@ -111,9 +152,15 @@ pub fragment compose_fs(
         i += 1;
     }
 
-    // The ambient, a little brighter from above (white at 1: as before lights).
-    color += base * data.unpack_rgb9e5(l.ambient) * (0.2 + 0.15 * (n.y * 0.5 + 0.5));
-    color = shoulder(color * l.exposure);
+    let visibility = load(ao, p).x;
+    if (l.ao.w > 0.0) { return { color = f32x4(f32x3(visibility), 1.0) }; }
+    // The environment, tinted by the ambient color (white at 1: unchanged).
+    let ambient = data.unpack_rgb9e5(l.ambient);
+    color += indirect(env, smp, n, v, base, roughness, metalness)
+        * ambient
+        * (visibility * l.post.z);
+    // Largest finite R11, G11 and B10 values. Avoid infinities in the bloom chain.
+    color = min(max(color, f32x3(0.0)), f32x3(65024.0, 65024.0, 64512.0));
 
     if (l.flags.debug_cascades == 1 && sun_in_range(l, view_depth))
     {

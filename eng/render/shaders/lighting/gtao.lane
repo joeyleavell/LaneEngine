@@ -1,0 +1,124 @@
+import eng.render.data;
+
+pub vertex ao_vs(
+    l: *const data.LightingHeader,
+    depth: tex2d<f32>,
+    normal: tex2d<f32x2>,
+    stbn: tex2d<f32>,
+) -> ComposeVaryings
+{
+    let corner = f32x2(f32((vertex_id << 1) & 2), f32(vertex_id & 2));
+    return { clip = f32x4(corner * 2.0 - 1.0, 0.0, 1.0) };
+}
+
+// Camera-relative ray scaled to unit view depth (infinite reverse Z).
+spmd fn ray(l: uniform *const data.LightingHeader, pixel: varying f32x2) -> varying f32x3
+{
+    let ndc = pixel * 2.0 / f32x2(f32(l.size.x), f32(l.size.y)) - 1.0;
+    return (l.inv_view_proj * f32x4(ndc, 0.0, 1.0)).xyz;
+}
+
+// One pixel along the slice at the center depth, in world space.
+// W is the number of these steps that fit the requested radius.
+spmd fn ao_step(
+    l: uniform *const data.LightingHeader,
+    dir: varying f32x2,
+    z: varying f32,
+) -> varying f32x4
+{
+    let pixel_ndc = f32x2(2.0 / f32(l.size.x), 2.0 / f32(l.size.y));
+    let delta = (l.inv_view_proj * f32x4(dir * pixel_ndc, 0.0, 0.0)).xyz * z;
+    return f32x4(delta, l.ao.x / max(length(delta), 1.0e-8));
+}
+
+spmd fn angle(c: varying f32) -> varying f32
+{
+    let x = min(abs(c), 1.0);
+    let a = (1.5707963 - 0.156583 * x) * sqrt(1.0 - x);
+    return select(c < 0.0, 3.14159265 - a, a);
+}
+
+// Two quadratic steps on one side of a slice. Fade distant samples
+// toward the tangent horizon, so a depth discontinuity can't fill a slice.
+spmd fn horizon(
+    l: uniform *const data.LightingHeader,
+    depth: uniform tex2d<f32>,
+    p: varying f32x2,
+    pos: varying f32x3,
+    v: varying f32x3,
+    dir: varying f32x2,
+    radius: varying f32,
+    jitter: varying f32,
+    tangent: varying f32,
+) -> varying f32
+{
+    var best = tangent;
+    for (i in 0..2)
+    {
+        let t = (f32(i) + jitter) * 0.5;
+        let q = floor(p + dir * (1.0 + (radius - 1.0) * t * t));
+        let edge = f32x2(f32(l.size.x), f32(l.size.y)) - 1.0;
+        if (q.x < 0.0 || q.y < 0.0 || q.x > edge.x || q.y > edge.y) { continue; }
+        let xy = q;
+        let d = load(depth, u32x2(u32(xy.x), u32(xy.y)));
+        if (d <= 0.0) { continue; }
+        let delta = ray(l, xy + 0.5) * (l.camera.w / max(d, 1.0e-8)) - pos;
+        let dist = max(length(delta), 1.0e-5);
+        let weight = clamp((1.0 - dist / l.ao.x) * 2.5, 0.0, 1.0);
+        let c = dot(delta, v) / dist;
+        best = max(best, tangent + (c - tangent) * weight);
+    }
+    return angle(best);
+}
+
+pub fragment ao_fs(
+    l: *const data.LightingHeader,
+    depth: tex2d<f32>,
+    normal: tex2d<f32x2>,
+    stbn: tex2d<f32>,
+    input: ComposeVaryings,
+) -> ComposeTargets
+{
+    let p = input.clip.xy;
+    let xy = u32x2(u32(p.x), u32(p.y));
+    let d = load(depth, xy);
+    let z = l.camera.w / max(d, 1.0e-8);
+
+    if (d <= 0.0 || l.ao.x <= 0.0 || l.ao.y <= 0.0)
+    {
+        return { color = f32x4(1.0, min(z, 65504.0), 0.0, 1.0) };
+    }
+    let n = data.unfold_normal(load(normal, xy));
+    let r = ray(l, p);
+    let v = -normalize(r);
+    // A second, spatially shifted stream jitters the radial steps.
+    let row = (l.noise_frame & 31) * 32;
+    let rot = load(stbn, u32x2(xy.x & 31, row + (xy.y & 31)));
+    let seed = load(stbn, u32x2((xy.x + 13) & 31, row + ((xy.y + 19) & 31)));
+    var sum = 0.0;
+    for (i in 0..3)
+    {
+        let phi = (f32(i) + rot) * 1.04719755;
+        let dir = f32x2(cos(phi), sin(phi));
+        let step = ao_step(l, dir, z);
+        let radius = step.w;
+        if (radius < 1.0) { sum += 1.0; continue; }
+        let axis = normalize(cross(v, step.xyz));
+        let side = cross(axis, v);
+        let projected = n - axis * dot(axis, n);
+        let scale = max(length(projected), 1.0e-5);
+        let sn = dot(side, projected) / scale;
+        let cn = dot(v, projected) / scale;
+        let a = angle(cn) * select(sn < 0.0, -1.0, 1.0);
+        let s = seed + f32(i) * 0.333333;
+        let j = s - floor(s);
+        let h0 = -horizon(l, depth, p, r * z, v, -dir, radius, j, sn);
+        let h1 = horizon(l, depth, p, r * z, v, dir, radius, j, -sn);
+        // Analytic cosine-weighted integral between the two horizons.
+        sum += scale
+            * 0.25
+            * (2.0 * cn + 2.0 * (h0 + h1) * sn - cos(2.0 * h0 - a) - cos(2.0 * h1 - a));
+    }
+    let visibility = clamp(1.0 - (1.0 - clamp(sum / 3.0, 0.0, 1.0)) * l.ao.y, 0.0, 1.0);
+    return { color = f32x4(visibility, min(z, 65504.0), 0.0, 1.0) };
+}

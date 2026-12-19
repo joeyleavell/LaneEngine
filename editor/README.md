@@ -7,8 +7,10 @@ runtime uses.
 
 ```text
 ..\Lane\bin\lane.exe build
-lane-out\editor\editor.exe [game.lproject | scene.lscene | model.glb | model.lasset] [--validation] [--frames N] [--light] [--select name]
+lane-out\editor\editor.exe [game.lproject | scene.lscene | model.glb | model.lasset] [--validation] [--frames N] [--light] [--select name] [--secondary] [--gpu-profiler]
 ```
+
+Use `--secondary` to open on the first non-primary display only. If no secondary display is available the editor exits before creating a window.
 
 **Projects.** The editor works in a project (`eng/project/README.md`): a
 `.lproject` named on the command line, else the sample project
@@ -126,6 +128,14 @@ kept in the project's `editor.layout` file (`.cache\editor_layout.txt`);
 without one, in `lane-out\editor_layout.txt` (or `editor_layout.txt` where there
 is no `lane-out\`). It is read at startup and when a project opens. The viewport's rectangle is the camera's aspect and where picking
 and the gizmo work. The status bar shows scene messages, frame timings and entity count.
+
+### GPU profiler
+
+Click **GPU profiler** in View & Stats or launch with `--gpu-profiler`. Scroll the window for the full frame in execution order. Each row shows microseconds and the fraction of GPU frame time. **Freeze frame** holds a single completed frame while rendering continues. The UI overlay has its own timestamp after tone mapping. Present and host barrier rows measure GPU synchronization only. They exclude display latency and CPU work.
+
+### Rendering
+
+Open **Render Settings** beside the Inspector. In **Environment & Exposure**, toggle **Temporal AA** for native-resolution two-sample AA. This panel also controls exposure, bloom, the tone curve and environment intensity. **Ambient Occlusion** has independent temporal filtering, strength and world-space radius. **AO only** shows visibility without scene AA. Scene files and undo history include the AA setting.
 
 ## Controls
 

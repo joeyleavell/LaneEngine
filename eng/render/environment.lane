@@ -1,0 +1,170 @@
+// Static environment bake, once at load time. The source is a square,
+// linear HDR octahedral image (+Z at the center), or a built-in daylight sky.
+import std.gpu;
+import eng.render.data;
+
+pub struct Environment
+{
+    side: u32 = 0,
+    pixels: []const f32x3,
+}
+
+fn direction(x: u32, y: u32, side: u32) -> f32x3
+{
+    let p = (f32x2(f32(x), f32(y)) + 0.5) * (2.0 / f32(side)) - 1.0;
+    let z = 1.0 - abs(p.x) - abs(p.y);
+    let t = max(-z, 0.0);
+    return normalize(f32x3(p.x + select(p.x >= 0.0, -t, t), p.y + select(p.y >= 0.0, -t, t), z));
+}
+
+fn radiance(env: Environment, n: f32x3) -> f32x3
+{
+    if (env.side == 0)
+    {
+        let ground = f32x3(0.13, 0.105, 0.085);
+        let horizon = f32x3(0.55, 0.63, 0.78);
+        let zenith = f32x3(0.075, 0.19, 0.47);
+        let sky = horizon + (zenith - horizon) * sqrt(max(n.y, 0.0));
+        return (ground + (sky - ground) * clamp(n.y * 10.0 + 1.0, 0.0, 1.0)) * 0.4;
+    }
+    let bits = data.pack_normal(n);
+    let u = f32(bitcast(i16, trunc(u16, bits))) / 32767.0;
+    let v = f32(bitcast(i16, trunc(u16, bits >> 16))) / 32767.0;
+    let x = min(u32((u * 0.5 + 0.5) * f32(env.side)), env.side - 1);
+    let y = min(u32((v * 0.5 + 0.5) * f32(env.side)), env.side - 1);
+    return env.pixels[u64(y) * u64(env.side) + u64(x)];
+}
+
+// For specular, importance sample GGX with V=N. The last level instead
+// samples a cosine hemisphere (irradiance divided by pi).
+fn filter_probe(env: Environment, n: f32x3, level: u32) -> f32x3
+{
+    if (level == 0) { return radiance(env, n); }
+    let up = select(abs(n.y) < 0.99, f32x3(0.0, 1.0, 0.0), f32x3(1.0, 0.0, 0.0));
+    let t = normalize(cross(up, n));
+    let b = cross(n, t);
+    let rough = f32(level) * 0.25;
+    let alpha = rough * rough;
+    var total = f32x3(0.0);
+    var weight = 0.0;
+    let count = u32(16) << level;
+    for (i in 0..count)
+    {
+        let u = (f32(i) + 0.5) / f32(count);
+        let phi = f32(i) * 2.39996323;
+        let cos2 = (1.0 - u) / (1.0 + (alpha * alpha - 1.0) * u);
+        let z = select(level == 5, sqrt(1.0 - u), 2.0 * cos2 - 1.0);
+        if (z > 0.0)
+        {
+            let dir = n * z + (t * cos(phi) + b * sin(phi)) * sqrt(max(1.0 - z * z, 0.0));
+            let w = select(level == 5, 1.0, z);
+            total += radiance(env, dir) * w;
+            weight += w;
+        }
+    }
+    return total / weight;
+}
+
+// Five exponent bits, bias 15. Rebase normals and shift the implicit
+// leading one into the mantissa for subnormals. Round once, ties to even.
+fn ufloat(x: f32, mantissa: u32) -> u32
+{
+    if (!(x > 0.0)) { return 0; }
+    let b = bitcast(u32, x);
+    let limit = (u32(31) << mantissa) - 1;
+    if (b >= 0x47800000) { return limit; }
+    var shift = 23 - mantissa;
+    var bits = b;
+    if (b < 0x38800000)
+    {
+        let e = b >> 23;
+        if (e < 112 - mantissa) { return 0; }
+        shift += 113 - e;
+        bits = (b & 0x7fffff) | 0x800000;
+    }
+    else
+    {
+        bits -= 0x38000000;
+    }
+    let half = u32(1) << (shift - 1);
+    return min(limit, (bits + half - 1 + ((bits >> shift) & 1)) >> shift);
+}
+
+fn pack_hdr(rgb: f32x3) -> u32
+{
+    return ufloat(rgb.x, 6) | (ufloat(rgb.y, 6) << 11) | (ufloat(rgb.z, 5) << 22);
+}
+
+test "R11G11B10 layout, saturation and ties"
+{
+    expect(pack_hdr(f32x3(1.0)) == (960 | (960 << 11) | (480 << 22)));
+    expect(ufloat(-1.0, 6) == 0 && ufloat(70000.0, 6) == 1983 && ufloat(65504.0, 5) == 991);
+    expect(ufloat(1.0078125, 6) == 960 && ufloat(1.0234375, 6) == 962);
+    expect(ufloat(1.0 / 1048576.0, 6) == 1 && ufloat(1.0 / 1048576.0, 5) == 0);
+}
+
+fn make_environment(r: *Renderer, env: Environment, full: bool) -> bool
+{
+    if (len(env.pixels) != u64(env.side) * u64(env.side)) { return false; }
+    let format = select(full, gpu.Format.rgba32_float, gpu.Format.b10g11r11_float);
+    let stride = u64(gpu.format_bytes(format));
+    let (img, e) = gpu.create_image(
+        r.dev,
+        {
+            format = format,
+            usage = { sampled = 1, copy_dst = 1, .. },
+            width = 256,
+            height = 256,
+            mips = 6,
+            name = "environment",
+            ..
+        },
+    );
+    if (!ok(r.dev, e, "environment") || !begin_load(r)) { return false; }
+    r.environment = img;
+    to_copy_dst(r, img);
+    let bytes = gpu.bytes(r.dev, r.staging);
+    var at: u64 = 0;
+    for (level in u32(0)..6)
+    {
+        let side = u32(256) >> level;
+        let count = u64(side) * u64(side);
+        let dst = slice(ptr_cast(u32, bytes[at..].ptr), count);
+        for (i in 0..count)
+        {
+            let k = trunc(u32, i);
+            let n = direction(k % side, k / side, side);
+            let rgb = filter_probe(env, n, level);
+            if (full)
+            {
+                let wide = slice(ptr_cast(f32x4, bytes[at..].ptr), count);
+                wide[i] = f32x4(clamp(rgb, f32x3(0.0), f32x3(65504.0)), 1.0);
+            }
+            else
+            {
+                dst[i] = pack_hdr(rgb);
+            }
+        }
+        gpu.copy_buffer_to_image(
+            r.dev,
+            r.load_cmd,
+            gpu.range(r.staging, at, count * stride),
+            img,
+            { mip = level, width = side, height = side, depth = 1, .. },
+        );
+        at += count * stride;
+    }
+    to_read(r, img);
+    return end_load(r);
+}
+
+test "constant HDR radiance survives GGX and cosine prefiltering"
+{
+    let pixels: [1]f32x3 = [f32x3(5.0, 0.75, 2.0)];
+    let env = Environment{ side = 1, pixels = pixels[..] };
+    for (level in u32(0)..6)
+    {
+        let rgb = filter_probe(env, normalize(f32x3(-1.0, 2.0, -3.0)), level);
+        expect(length(rgb - pixels[0]) < 0.001);
+    }
+}

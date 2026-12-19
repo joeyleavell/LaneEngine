@@ -1,0 +1,298 @@
+// The GPU profiler window: the frame's passes in groups (scene updates, view
+// culling, shadows, G-buffer, lighting, post, present), each a header with its
+// total and share of the frame. Repeated passes (shadow cascades, bloom levels)
+// fold into one row that opens to its instances. Times are smoothed over about
+// ten frames; "Sort by time" orders the groups, and the rows in each, by them
+// (otherwise the graph's order, which is the order the GPU runs them in).
+import std.str;
+import eng.ui;
+import eng.render;
+import eng.render.frame;
+import eng.render.graph;
+
+const GROUPS: u32 = 7;
+const SMOOTHING: f64 = 0.1;   // each frame's share of the running average
+
+pub struct State
+{
+    visible: bool,
+    frozen: bool,
+    ready: bool,
+    by_time: bool,                  // sort by time, not the graph's order
+    total: f64,                     // the GPU frame, smoothed (ns)
+    times: [graph.MAX_PASSES]f64,   // each pass, smoothed (ns)
+    passes: u32,                    // the pass count the times are for (0: start over)
+}
+
+fn pass_name(pass: frame.Pass) -> []const u8
+{
+    switch (pass)
+    {
+        case .apply_updates: { return "Object updates"; }
+        case .cull: { return "View cull"; }
+        case .scan: { return "View scan"; }
+        case .build_draws: { return "Build draws"; }
+        case .gbuffer: { return "G-buffer"; }
+        case .depth_range: { return "Depth range (SDSM)"; }
+        case .readback: { return "Readback"; }
+        case .host: { return "Host barrier"; }
+        case .gtao: { return "GTAO"; }
+        case .temporal_ao: { return "Temporal AO resolve"; }
+        case .taa: { return "Temporal AA"; }
+        case .compose: { return "HDR lighting"; }
+        case .bloom_down: { return "Bloom down"; }
+        case .bloom_up: { return "Bloom up"; }
+        case .tonemap: { return "Tone mapping"; }
+        case .overlay: { return "UI overlay"; }
+        case .present: { return "Present barrier"; }
+        case .canvas: { return "2D canvas"; }
+        case .apply_lights: { return "Light updates"; }
+        case .shadow_cull: { return "Shadow cull"; }
+        case .shadow_scan: { return "Shadow scan"; }
+        case .shadow_build: { return "Build shadow draws"; }
+        case .light_cull: { return "Light cull"; }
+        case .clusters: { return "Light clusters"; }
+        case .shadow: { return "Shadow cascades"; }
+    }
+}
+
+// The group a pass is shown in (0..GROUPS).
+fn group_of(pass: frame.Pass) -> u32
+{
+    switch (pass)
+    {
+        case .apply_updates: { return 0; }
+        case .apply_lights: { return 0; }
+        case .cull: { return 1; }
+        case .scan: { return 1; }
+        case .build_draws: { return 1; }
+        case .shadow_cull: { return 2; }
+        case .shadow_scan: { return 2; }
+        case .shadow_build: { return 2; }
+        case .depth_range: { return 2; }
+        case .shadow: { return 2; }
+        case .gbuffer: { return 3; }
+        case .light_cull: { return 4; }
+        case .clusters: { return 4; }
+        case .gtao: { return 4; }
+        case .temporal_ao: { return 4; }
+        case .taa: { return 5; }
+        case .compose: { return 4; }
+        case .bloom_down: { return 5; }
+        case .bloom_up: { return 5; }
+        case .tonemap: { return 5; }
+        case .overlay: { return 6; }
+        case .canvas: { return 6; }
+        case .present: { return 6; }
+        case .readback: { return 6; }
+        case .host: { return 6; }
+    }
+}
+
+// Header labels: the text before "##" shows, the whole is the header's identity.
+fn group_label(g: u32) -> []const u8
+{
+    switch (g)
+    {
+        case 0: { return "Scene updates##gpu-group"; }
+        case 1: { return "View culling##gpu-group"; }
+        case 2: { return "Shadows##gpu-group"; }
+        case 3: { return "G-buffer##gpu-group"; }
+        case 4: { return "Lighting & AO##gpu-group"; }
+        case 5: { return "Post-processing##gpu-group"; }
+        default: { return "UI & present##gpu-group"; }
+    }
+}
+
+// Passes that repeat with an argument (a cascade, a bloom level) fold into one row.
+fn repeats(pass: frame.Pass) -> bool
+{
+    return pass == frame.Pass.shadow
+        || pass == frame.Pass.bloom_down
+        || pass == frame.Pass.bloom_up;
+}
+
+// One row: a pass, or a run of one repeated pass.
+struct Item
+{
+    first: u32,
+    count: u32,
+    group: u32,
+    ns: f64,
+}
+
+// An outline row (a group, or a run of a repeated pass) laid out as a pass's
+// row: its name and total in microseconds, then a bar of its share. Returns
+// whether it is open.
+fn node(gui: *ui.Context, label: []const u8, ns: f64, total: f64, open_at_first: bool) -> bool
+{
+    str.clear(&gui.words);
+    str.append_fixed(&gui.words, ns / 1.0e3, 2);
+    ui.next_width(gui, ui.content_width(gui) * 0.68);
+    let open = ui.tree_node(gui, label, str.text(&gui.words), open_at_first);
+    ui.same_line(gui);
+    ui.progress(gui, f32(ns / max(total, 1.0)), "");
+    return open;
+}
+
+// A pass's row: its name, its time in microseconds and a bar of its share.
+fn row(gui: *ui.Context, name: []const u8, arg: i64, ns: f64, total: f64)
+{
+    str.clear(&gui.words);
+    str.append(&gui.words, name);
+    if (arg >= 0)
+    {
+        str.append(&gui.words, " ");
+        str.append_uint(&gui.words, bitcast(u64, arg));
+    }
+    ui.next_width(gui, ui.content_width(gui) * 0.68);
+    ui.value(gui, str.text(&gui.words), ns / 1.0e3, 2);
+    ui.same_line(gui);
+    ui.progress(gui, f32(ns / max(total, 1.0)), "");
+}
+
+// The order to show `n` values in: largest first when `by_time`, else as given.
+fn order_of(values: []const f64, order: []u32, n: u32, by_time: bool)
+{
+    for (i in 0..n) { order[i] = i; }
+    if (!by_time || n < 2) { return; }
+    // insertion sort: a handful of values, and equal ones keep the graph's order
+    for (i in 1..n)
+    {
+        let k = order[i];
+        var j = i;
+        while (j > 0 && values[order[j - 1]] < values[k])
+        {
+            order[j] = order[j - 1];
+            j -= 1;
+        }
+        order[j] = k;
+    }
+}
+
+// Folds this frame's timings into the running averages (or starts them over).
+fn take(state: *State, r: *render.Renderer)
+{
+    let n = r.graph.pass_count;
+    let fresh = state.passes != n || !state.ready;
+    state.ready = r.timings_ready;
+    if (!state.ready) { return; }
+    let a = select(fresh, 1.0, SMOOTHING);
+    state.total += (r.gpu_ns - state.total) * a;
+    for (i in 0..n) { state.times[i] += (render.pass_ns_at(r, i) - state.times[i]) * a; }
+    state.passes = n;
+}
+
+pub fn draw(state: *State, gui: *ui.Context, r: *render.Renderer, x: f32, y: f32)
+{
+    if (!state.visible) { return; }
+    let width = min(370.0, f32(r.width));
+    let height = clamp(f32(r.height) - y - 36.0, 140.0, 1010.0);
+    let left = min(x, f32(r.width) - width);
+    if (ui.begin_closable_window(gui, "GPU profiler", &state.visible, left, y, width, height))
+    {
+        ui.checkbox(gui, "Freeze", &state.frozen);
+        ui.same_line(gui);
+        ui.checkbox(gui, "Sort by time", &state.by_time);
+        if (!state.frozen || !state.ready) { take(state, r); }
+        if (!r.timing)
+        {
+            ui.label_dim(gui, "GPU timestamps disabled");
+        }
+        else if (!state.ready)
+        {
+            ui.label_dim(gui, "Waiting for GPU timestamps");
+        }
+        else
+        {
+            draw_groups(state, gui, r);
+        }
+    }
+    ui.end_window(gui);
+}
+
+fn draw_groups(state: *const State, gui: *ui.Context, r: *const render.Renderer)
+{
+    let total = state.total;
+    ui.value(gui, "GPU frame (ms, smoothed)", total / 1.0e6, 3);
+    ui.label_dim(gui, "Each pass: microseconds and share of the frame");
+    ui.separator(gui);
+
+    // The rows, in the graph's order: each pass, or a run of a repeated one.
+    var items: [graph.MAX_PASSES]Item = undefined;
+    var item_ns: [graph.MAX_PASSES]f64 = undefined;
+    var n: u32 = 0;
+    var group_ns: [GROUPS]f64 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    var group_rows: [GROUPS]u32 = [0, 0, 0, 0, 0, 0, 0];
+    var first_item: [GROUPS]u32 = [0, 0, 0, 0, 0, 0, 0];
+    let count = min(state.passes, r.graph.pass_count);
+    var i: u32 = 0;
+    while (i < count)
+    {
+        let pass = bitcast(frame.Pass, r.graph.passes[i]);
+        var run: u32 = 1;
+        if (repeats(pass))
+        {
+            while (i + run < count && r.graph.passes[i + run] == r.graph.passes[i]) { run += 1; }
+        }
+        var ns: f64 = 0.0;
+        for (k in i..i + run) { ns += state.times[k]; }
+        let g = group_of(pass);
+        items[n] = { first = i, count = run, group = g, ns = ns };
+        item_ns[n] = ns;
+        group_ns[g] += ns;
+        if (group_rows[g] == 0) { first_item[g] = n; }
+        group_rows[g] += 1;
+        n += 1;
+        i += run;
+    }
+
+    var group_order: [GROUPS]u32 = undefined;
+    order_of(group_ns[..], group_order[..], GROUPS, state.by_time);
+    var item_order: [graph.MAX_PASSES]u32 = undefined;
+    order_of(item_ns[..], item_order[..], n, state.by_time);
+
+    for (gi in 0..GROUPS)
+    {
+        let g = group_order[gi];
+        if (group_rows[g] == 0) { continue; }
+        // A group of one pass (the G-buffer) is a row of its own, level with the groups' names.
+        if (group_rows[g] == 1 && items[first_item[g]].count == 1)
+        {
+            ui.indent(gui);
+            let only = bitcast(frame.Pass, r.graph.passes[items[first_item[g]].first]);
+            row(gui, pass_name(only), -1, group_ns[g], total);
+            ui.unindent(gui);
+            continue;
+        }
+        if (!node(gui, group_label(g), group_ns[g], total, true)) { continue; }
+        ui.indent(gui);
+        for (oi in 0..n)
+        {
+            let it = items[item_order[oi]];
+            if (it.group != g) { continue; }
+            let pass = bitcast(frame.Pass, r.graph.passes[it.first]);
+            if (it.count == 1)
+            {
+                let arg = select(repeats(pass), i64(r.graph.args[it.first]), i64(-1));
+                row(gui, pass_name(pass), arg, it.ns, total);
+                continue;
+            }
+            // A run: its total, opening to each instance in the graph's order.
+            ui.push_id_u32(gui, it.first);
+            if (node(gui, pass_name(pass), it.ns, total, false))
+            {
+                ui.indent(gui);
+                var label: []const u8 = "Level";
+                if (pass == frame.Pass.shadow) { label = "Cascade"; }
+                for (k in it.first..it.first + it.count)
+                {
+                    row(gui, label, i64(r.graph.args[k]), state.times[k], total);
+                }
+                ui.unindent(gui);
+            }
+            ui.pop_id(gui);
+        }
+        ui.unindent(gui);
+    }
+}

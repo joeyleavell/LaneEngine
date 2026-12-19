@@ -90,7 +90,7 @@ fn scene_layout() -> SceneLayout
     l.meshes = at;
     at = align_up(at + u64(data.MAX_MESHES) * size_of(data.Mesh), 256);
     l.objects = at;
-    at = align_up(at + u64(data.MAX_OBJECTS) * size_of(data.Object), 256);
+    at = align_up(at + u64(data.MAX_OBJECTS + data.MAX_UPDATES) * size_of(data.Object), 256);
     l.materials = at;
     at = align_up(at + u64(data.MAX_MATERIALS) * size_of(data.Material), 256);
     l.drawn = at;
@@ -167,7 +167,10 @@ pub struct Desc
     // Without a window: light the frame into an image of its own (LIT, or with
     // readback LIT_READBACK: lit_pixels). In a window a 3D frame is always lit.
     lit: bool = false,
-    shadow_size: u32 = 2048,   // texels on a side of each shadow cascade (the atlas: twice that)
+    environment: Environment,
+    rgba16f: bool = false,       // use half-float scene and bloom targets instead of packed RGB
+    float_probe: bool = false,   // retain the RGBA32F probe for comparisons
+    shadow_size: u32 = 2048,     // texels on a side of each shadow cascade (the atlas: twice that)
 }
 
 // How the GPU culls; change it between frames with set_culling.
@@ -178,13 +181,24 @@ pub struct Culling
     lod_error_px: f32 = 1.0,   // the coarsest LOD whose error projects to at most this many pixels
 }
 
+pub enum ToneMap : u8 { aces, reinhard, }
+
 // How the frame is lit; change it between frames with set_lighting.
 pub struct Lighting
 {
-    sky: u32 = 0xFF958276,          // where nothing was drawn (RGBA8, sRGB; alpha unused)
-    ambient: u32 = 0xFFFFFFFF,      // the ambient light's color (RGBA8, sRGB; alpha unused)...
-    ambient_intensity: f32 = 1.0,   // ...times this (1: the ambient the lit frame always had)
-    exposure: f32 = 1.0,            // scales the lit color before its shoulder (not the sky)
+    // Not drawn by lit frames: the environment is their sky. Kept for scenes and unlit uses.
+    sky: u32 = 0xFF958276,          // RGBA8, sRGB; alpha unused
+    ambient: u32 = 0xFFFFFFFF,      // tints the environment light (RGBA8, sRGB; alpha unused)...
+    ambient_intensity: f32 = 1.0,   // ...times this (white at 1: the environment unchanged)
+    exposure: f32 = 1.0,            // linear multiplier before the tone map
+    bloom: f32 = 0.055,             // fraction of the blurred image
+    tone_map: ToneMap = .aces,
+    environment_intensity: f32 = 1.0,
+    ao_radius: f32 = 1.5,
+    taa: bool = true,
+    temporal_ao: bool = true,
+    ao_strength: f32 = 1.0,
+    debug_ao: bool = false,
     shadows: bool = true,           // the sun casts shadows (off: the cascades draw nothing)
     shadow_distance: f32 = 120.0,   // the view depth the last cascade reaches
     split_lambda: f32 = 0.9,        // cascade splits: 1 logarithmic, 0 uniform
@@ -272,6 +286,7 @@ pub struct Renderer
 
     // GPU time: per frame slot, a timestamp before the frame and after each pass.
     timing: bool,
+    timings_ready: bool,
     timestamps: [data.FRAMES]gpu.Timestamps,
     tick_ns: f64,
     // the GPU's time in each pass of the graph, from the last finished frame of this slot
@@ -283,6 +298,7 @@ pub struct Renderer
     stats: data.DrawStats,   // from the last finished frame of this slot (for display)
 
     // Lighting (lit frames)
+    hdr_format: gpu.Format,
     lit: bool,                                     // the graph lights the frame
     lighting: Lighting,
     sun_toward: f32x3,                             // unit, toward the sun
@@ -307,6 +323,21 @@ pub struct Renderer
     swapchain: gpu.Swapchain,
     image_count: u32,
     compose: gpu.Pipeline,
+    gtao: gpu.Pipeline,
+    taa: gpu.Pipeline,
+    taa_valid: bool,
+    prev_jitter: f32x2,
+    prev_count: u32,
+    temporal_ao: gpu.Pipeline,
+    stbn: gpu.Image,
+    prev_view_proj: f32x4x4,
+    ao_valid: bool,
+    prev_radius: f32,
+    prev_strength: f32,
+    bloom: gpu.Pipeline,
+    tonemap: gpu.Pipeline,
+    environment: gpu.Image,
+    linear_clamp: u32,
     present_cmds: [data.FRAMES * MAX_IMAGES]gpu.CommandBuffer,
     acquired: [data.FRAMES]gpu.Semaphore,   // binary: the slot's swapchain image can be written
     rendered: [MAX_IMAGES]gpu.Semaphore,    // binary: the image's frame is done, present it
@@ -386,7 +417,7 @@ fn record_barriers(r: *Renderer, cmd: gpu.CommandBuffer, barriers: []const graph
 {
     if (len(barriers) == 0) { return; }
     var memory: [16]gpu.MemoryBarrier = undefined;
-    var images: [16]gpu.ImageBarrier = undefined;
+    var images: [graph.MAX_RESOURCES]gpu.ImageBarrier = undefined;
     var m: u32 = 0;
     var n: u32 = 0;
     for (i in 0..len(barriers))
@@ -502,10 +533,11 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
         }
         case .gbuffer:
         {
-            let colors: [3]gpu.Attachment = [
+            let colors: [4]gpu.Attachment = [
                 { image = target(r, .albedo), .. },   // cleared to zero
                 { image = target(r, .normal), .. },
                 { image = target(r, .material), .. },
+                { image = target(r, .velocity), .. },
             ];
             gpu.begin_rendering(
                 dev,
@@ -593,18 +625,15 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
         {
             // Only the barrier: the CPU reads after waiting on the timeline.
         }
+        case .bloom_down:
+        {
+            record_post(r, cmd, lights_header, arg, select(arg == 0, u32(0), u32(1)));
+        }
+        case .bloom_up: { record_post(r, cmd, lights_header, arg, 2); }
+        case .tonemap: { record_post(r, cmd, lights_header, 0, 3); }
         case .compose:
         {
-            let out = select(r.presenting, target(r, .swapchain), target(r, .lit));
-            let colors: [1]gpu.Attachment = [{ image = out, load = .dont_care, .. }];
-            gpu.begin_rendering(
-                dev,
-                cmd,
-                { width = r.width, height = r.height, colors = colors[..], .. },
-            );
-            gpu.set_viewport(dev, cmd, { width = f32(r.width), height = f32(r.height), .. });
-            gpu.set_scissor(dev, cmd, 0, 0, r.width, r.height);
-            gpu.bind_pipeline(dev, cmd, r.compose);
+            begin_screen(r, cmd, r.compose, target(r, .raw_hdr), u32x2(r.width, r.height));
             var push = gpu.push_constants(
                 lighting.compose_vs,
                 lights_header,
@@ -621,11 +650,57 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                 bitcast(tex2d<f32>, gpu.texture(target(r, .material))),
                 bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
                 bitcast(tex2d<f32>, gpu.texture(target(r, .shadow_map))),
+                bitcast(tex2d<f32x2>, gpu.texture(target(r, .ao_history))),
+                bitcast(tex2d<f32x4>, gpu.texture(r.environment)),
+                bitcast(sampler, r.linear_clamp),
             );
             gpu.push(dev, cmd, push[..]);
             gpu.draw(dev, cmd, 3, 1, 0, 0);
-            // the 2D overlay, in the same rendering
-            if (r.presenting) { draw2d.record(&r.canvas, cmd, s); }
+            gpu.end_rendering(dev, cmd);
+        }
+        case .gtao:
+        {
+            begin_screen(r, cmd, r.gtao, target(r, .ao), u32x2(r.width, r.height));
+            var push = gpu.push_constants(
+                lighting.ao_vs,
+                lights_header,
+                bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+                bitcast(tex2d<f32x2>, gpu.texture(target(r, .normal))),
+                bitcast(tex2d<f32>, gpu.texture(r.stbn)),
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.draw(dev, cmd, 3, 1, 0, 0);
+            gpu.end_rendering(dev, cmd);
+        }
+        case .taa:
+        {
+            begin_screen(r, cmd, r.taa, target(r, .hdr), u32x2(r.width, r.height));
+            var push = gpu.push_constants(
+                lighting.taa_vs,
+                lights_header,
+                bitcast(tex2d<f32x4>, gpu.texture(target(r, .raw_hdr))),
+                bitcast(tex2d<f32x4>, gpu.texture(target(r, .taa_previous))),
+                bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+                bitcast(tex2d<f32x2>, gpu.texture(target(r, .ao_previous))),
+                bitcast(tex2d<f32x2>, gpu.texture(target(r, .velocity))),
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.draw(dev, cmd, 3, 1, 0, 0);
+            gpu.end_rendering(dev, cmd);
+        }
+        case .temporal_ao:
+        {
+            begin_screen(r, cmd, r.temporal_ao, target(r, .ao_history), u32x2(r.width, r.height));
+            var push = gpu.push_constants(
+                lighting.temporal_vs,
+                lights_header,
+                bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+                bitcast(tex2d<f32x2>, gpu.texture(target(r, .ao))),
+                bitcast(tex2d<f32x2>, gpu.texture(target(r, .ao_previous))),
+                bitcast(tex2d<f32x2>, gpu.texture(target(r, .velocity))),
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.draw(dev, cmd, 3, 1, 0, 0);
             gpu.end_rendering(dev, cmd);
         }
         case .apply_lights:
@@ -800,6 +875,12 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             gpu.push(dev, cmd, push[..]);
             gpu.dispatch(dev, cmd, shadows.depth_tiles_for(size), 1, 1);
         }
+        case .overlay:
+        {
+            // The tone map draw opened the swapchain attachment.
+            draw2d.record(&r.canvas, cmd, s);
+            gpu.end_rendering(dev, cmd);
+        }
         case .canvas:
         {
             let bg = r.background;
@@ -866,8 +947,21 @@ fn record_frame(r: *Renderer, cmd: gpu.CommandBuffer, s: u32) -> bool
 // swapchain image, each with that image as the swapchain resource.
 fn record_all(r: *Renderer) -> bool
 {
+    // Both history images finish in fragment-read layout. Reverse their
+    // roles for the second slot, including the graph's write barriers.
+    static_assert(data.FRAMES == 2, "AO history alternates between two slots");
+    // Only the raw lighting alternates. Feeding the resolved output back
+    // would recursively accumulate older frames, even at a 50% blend.
+    let raw = target(r, .raw_hdr);
+    let history = target(r, .taa_previous);
+    let current = target(r, .ao_history);
+    let previous = target(r, .ao_previous);
     for (s in 0..data.FRAMES)
     {
+        r.targets[bitcast(u8, frame.Res.raw_hdr)] = select(s == 0, raw, history);
+        r.targets[bitcast(u8, frame.Res.taa_previous)] = select(s == 0, history, raw);
+        r.targets[bitcast(u8, frame.Res.ao_history)] = select(s == 0, current, previous);
+        r.targets[bitcast(u8, frame.Res.ao_previous)] = select(s == 0, previous, current);
         if (!r.presenting)
         {
             if (!record_frame(r, r.frame_cmds[s], s)) { return false; }
@@ -880,6 +974,10 @@ fn record_all(r: *Renderer) -> bool
             if (!record_frame(r, r.present_cmds[s * MAX_IMAGES + i], s)) { return false; }
         }
     }
+    r.targets[bitcast(u8, frame.Res.raw_hdr)] = raw;
+    r.targets[bitcast(u8, frame.Res.taa_previous)] = history;
+    r.targets[bitcast(u8, frame.Res.ao_history)] = current;
+    r.targets[bitcast(u8, frame.Res.ao_previous)] = previous;
     return true;
 }
 
@@ -974,6 +1072,7 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     r.texture_images = mem.alloc(arena, u32, u64(MAX_TEXTURES));
     r.culling = { .. };
     r.has_scene = !presenting || desc.scene;
+    r.hdr_format = select(desc.rgba16f, gpu.Format.rgba16_float, gpu.Format.b10g11r11_float);
     r.lit = desc.lit || (presenting && desc.scene);
     r.lighting = { .. };
     r.shadow_size = max(desc.shadow_size, 64);
@@ -1073,7 +1172,7 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         objects = gpu.range(
             scene_buffer,
             SCENE.objects,
-            u64(data.MAX_OBJECTS) * size_of(data.Object),
+            u64(data.MAX_OBJECTS + data.MAX_UPDATES) * size_of(data.Object),
         ),
         materials = gpu.range(
             scene_buffer,
@@ -1128,10 +1227,11 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         dev,
         { code = gpu.spirv(culling.build_draws), info = gpu.kernel_info(culling.build_draws), .. },
     );
-    let targets: [3]gpu.ColorTarget = [
+    let targets: [4]gpu.ColorTarget = [
         { format = ALBEDO_FORMAT, .. },
         { format = NORMAL_FORMAT, .. },
         { format = MATERIAL_FORMAT, .. },
+        { format = gpu.Format.rg16_float, .. },
     ];
     let (gbuffer, p3) = gpu.create_graphics_pipeline(
         dev,
@@ -1252,26 +1352,76 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         var format = LIT_FORMAT;
         // (select evaluates both)
         if (presenting) { format = gpu.swapchain_format(dev, r.swapchain); }
-        let out: [1]gpu.ColorTarget = [{ format = format, .. }];
-        let (compose, p4) = gpu.create_graphics_pipeline(
-            dev,
-            {
-                vs = {
-                    code = gpu.spirv(lighting.compose_vs),
-                    entry = gpu.stage_info(lighting.compose_vs).name,
-                },
-                fs = {
-                    code = gpu.spirv(lighting.compose_fs),
-                    entry = gpu.stage_info(lighting.compose_fs).name,
-                },
-                colors = out[..],
-                cull = .none,
-                name = "compose",
-                ..
-            },
-        );
+        let compose_fs = gpu.StageCode{
+            code = gpu.spirv(lighting.compose_fs),
+            entry = gpu.stage_info(lighting.compose_fs).name,
+        };
+        let compose_vs = gpu.StageCode{
+            code = gpu.spirv(lighting.compose_vs),
+            entry = gpu.stage_info(lighting.compose_vs).name,
+        };
+        let (compose, p4) = screen_pipeline(dev, "compose", r.hdr_format, compose_vs, compose_fs);
         if (!ok(dev, p4, "compose pipeline")) { return (r, false); }
         r.compose = compose;
+        gpu.check_pipeline(lighting.taa_vs, lighting.taa_fs);
+        let (taa, taa_error) = screen_pipeline(
+            dev,
+            "taa",
+            r.hdr_format,
+            { code = gpu.spirv(lighting.taa_vs), entry = gpu.stage_info(lighting.taa_vs).name },
+            { code = gpu.spirv(lighting.taa_fs), entry = gpu.stage_info(lighting.taa_fs).name },
+        );
+        if (!ok(dev, taa_error, "taa pipeline")) { return (r, false); }
+        r.taa = taa;
+        gpu.check_pipeline(lighting.ao_vs, lighting.ao_fs);
+        gpu.check_pipeline(lighting.post_vs, lighting.post_fs);
+        let (smp, se) = gpu.create_sampler(dev, { wrap_u = .clamp, wrap_v = .clamp, .. });
+        if (!ok(dev, se, "linear clamp")) { return (r, false); }
+        r.linear_clamp = gpu.sampler_index(smp);
+
+        let ao_fs = gpu.StageCode{
+            code = gpu.spirv(lighting.ao_fs),
+            entry = gpu.stage_info(lighting.ao_fs).name,
+        };
+        let ao_vs = gpu.StageCode{
+            code = gpu.spirv(lighting.ao_vs),
+            entry = gpu.stage_info(lighting.ao_vs).name,
+        };
+        let (gtao, gtao_error) = screen_pipeline(dev, "gtao", .rg16_float, ao_vs, ao_fs);
+        if (!ok(dev, gtao_error, "gtao pipeline")) { return (r, false); }
+        r.gtao = gtao;
+        gpu.check_pipeline(lighting.temporal_vs, lighting.temporal_fs);
+        let temporal_fs = gpu.StageCode{
+            code = gpu.spirv(lighting.temporal_fs),
+            entry = gpu.stage_info(lighting.temporal_fs).name,
+        };
+        let temporal_vs = gpu.StageCode{
+            code = gpu.spirv(lighting.temporal_vs),
+            entry = gpu.stage_info(lighting.temporal_vs).name,
+        };
+        let (temporal_ao, temporal_ao_error) = screen_pipeline(
+            dev,
+            "temporal_ao",
+            .rg16_float,
+            temporal_vs,
+            temporal_fs,
+        );
+        if (!ok(dev, temporal_ao_error, "temporal_ao pipeline")) { return (r, false); }
+        r.temporal_ao = temporal_ao;
+        let post_fs = gpu.StageCode{
+            code = gpu.spirv(lighting.post_fs),
+            entry = gpu.stage_info(lighting.post_fs).name,
+        };
+        let post_vs = gpu.StageCode{
+            code = gpu.spirv(lighting.post_vs),
+            entry = gpu.stage_info(lighting.post_vs).name,
+        };
+        let (bloom, bloom_error) = screen_pipeline(dev, "bloom", r.hdr_format, post_vs, post_fs);
+        if (!ok(dev, bloom_error, "bloom pipeline")) { return (r, false); }
+        r.bloom = bloom;
+        let (tonemap, tonemap_error) = screen_pipeline(dev, "tonemap", format, post_vs, post_fs);
+        if (!ok(dev, tonemap_error, "tonemap pipeline")) { return (r, false); }
+        r.tonemap = tonemap;
     }
     if (presenting)
     {
@@ -1326,6 +1476,8 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     r.timeline = timeline;
 
     if (!make_targets(&r) || !make_defaults(&r)) { return (r, false); }
+    if (r.lit && !make_stbn(&r)) { return (r, false); }
+    if (r.lit && !make_environment(&r, desc.environment, desc.float_probe)) { return (r, false); }
     return (r, record_all(&r));
 }
 
@@ -1354,6 +1506,9 @@ fn make_swapchain(r: *Renderer) -> bool
 // The G-buffer targets at the current size, in the layouts a frame starts in.
 fn make_targets(r: *Renderer) -> bool
 {
+    r.taa_valid = false;
+    r.prev_count = 0;
+    r.ao_valid = false;
     let dev = r.dev;
     let color_usage = gpu.ImageUsage{ color_target = 1, sampled = 1, copy_src = 1, .. };
     let (albedo, i1) = gpu.create_image(
@@ -1378,6 +1533,19 @@ fn make_targets(r: *Renderer) -> bool
             ..
         },
     );
+    let (velocity, iv) = gpu.create_image(
+        dev,
+        {
+            format = gpu.Format.rg16_float,
+            usage = color_usage,
+            width = r.width,
+            height = r.height,
+            name = "velocity",
+            ..
+        },
+    );
+    if (!ok(dev, iv, "velocity")) { return false; }
+    r.targets[bitcast(u8, frame.Res.velocity)] = velocity;
     let (material, i4) = gpu.create_image(
         dev,
         {
@@ -1406,6 +1574,32 @@ fn make_targets(r: *Renderer) -> bool
         || !ok(dev, i3, "depth"))
     {
         return false;
+    }
+    if (r.lit)
+    {
+        for (i in u32(bitcast(u8, frame.Res.taa_previous))..u32(bitcast(u8, frame.Res.lit)))
+        {
+            let size = screen_size(r, i);
+            let format = select(
+                i >= u32(bitcast(u8, frame.Res.ao_previous))
+                    && i <= u32(bitcast(u8, frame.Res.ao_history)),
+                gpu.Format.rg16_float,
+                r.hdr_format,
+            );
+            let (img, e) = gpu.create_image(
+                dev,
+                {
+                    format = format,
+                    usage = color_usage,
+                    width = size.x,
+                    height = size.y,
+                    name = "screen pass",
+                    ..
+                },
+            );
+            if (!ok(dev, e, "screen target")) { return false; }
+            r.targets[i] = img;
+        }
     }
     if (r.lit && !r.presenting)
     {
@@ -1442,7 +1636,15 @@ pub fn resize(r: *Renderer) -> bool
     gpu.destroy_image(r.dev, target(r, .albedo));
     gpu.destroy_image(r.dev, target(r, .normal));
     gpu.destroy_image(r.dev, target(r, .material));
+    gpu.destroy_image(r.dev, target(r, .velocity));
     gpu.destroy_image(r.dev, target(r, .depth));
+    if (r.lit)
+    {
+        for (i in u32(bitcast(u8, frame.Res.taa_previous))..u32(bitcast(u8, frame.Res.lit)))
+        {
+            gpu.destroy_image(r.dev, r.targets[i]);
+        }
+    }
     if (!make_swapchain(r) || !make_targets(r)) { return false; }
     camera_cut(r);   // the frames in flight covered another size
     return record_all(r);
@@ -1872,6 +2074,7 @@ pub fn begin_frame(r: *Renderer) -> bool
 // Its submit is done (begin_frame waited for it).
 fn read_back_stats(r: *Renderer, s: u32)
 {
+    r.timings_ready = false;
     if (r.slot_done[s] == 0) { return; }
     if (r.has_scene)
     {
@@ -1920,6 +2123,7 @@ fn read_back_stats(r: *Renderer, s: u32)
     if (!gpu.read_timestamps(r.dev, r.timestamps[s], ticks[0..n + 1])) { return; }
     for (p in 0..n) { r.pass_ns[p] = f64(ticks[p + 1] - ticks[p]) * r.tick_ns; }
     r.gpu_ns = f64(ticks[n] - ticks[0]) * r.tick_ns;
+    r.timings_ready = true;
 }
 
 // The GPU's time in pass `p` (all of the graph's passes of that kind), in the
@@ -1953,13 +2157,16 @@ pub fn pass_ns_at(r: *Renderer, index: u32) -> f64
 // applied by the GPU at the start of the frame, as objects do.
 
 // A camera cut (a jump, not a move), or the scene replaced: the cascades' split
-// range starts over from all of [near, shadow_distance], and the depths the
-// frames in flight saw are not used.
+// range starts over from all of [near, shadow_distance], the depths the
+// frames in flight saw are not used, and the AO history is dropped.
 pub fn camera_cut(r: *Renderer)
 {
     r.split_range = { .. };
     r.seen_valid = false;
     r.range_since = r.frame;
+    r.taa_valid = false;
+    r.prev_count = 0;
+    r.ao_valid = false;
 }
 
 // How the frame is lit from the next end_frame on.
@@ -2059,12 +2266,45 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
     flags.shadows = u1(l.shadows);
     flags.debug_cascades = u1(l.debug_cascades);
     flags.debug_clusters = u1(l.debug_clusters);
+    let reuse = r.ao_valid
+        && l.temporal_ao
+        && l.ao_radius == r.prev_radius
+        && l.ao_strength == r.prev_strength;
+    // Only rasterization and reconstruction jitter. Culling, clusters and
+    // shadow fitting keep the stable camera.
+    let enabled = l.taa && !l.debug_ao && !l.debug_cascades && !l.debug_clusters;
+    flags.taa_history = u1(r.taa_valid && enabled);
+    flags.taa_enabled = u1(enabled);
+    let jitter = select(enabled, taa_jitter(trunc(u32, r.frame)), f32x2(0.0));
+    up.header.jitter = jitter;
+    up.header.motion = select(enabled || l.temporal_ao, u32(1), u32(0));
+    up.header.previous_count = r.prev_count;
+    up.header.prev_vp = r.prev_view_proj;
+    let shift = f32x4x4(
+        f32x4(1.0, 0.0, 0.0, 0.0),
+        f32x4(0.0, 1.0, 0.0, 0.0),
+        f32x4(0.0, 0.0, 1.0, 0.0),
+        f32x4(2.0 * jitter.x / f32(r.width), 2.0 * jitter.y / f32(r.height), 0.0, 1.0),
+    );
     up.lighting = {
-        inv_view_proj = camera.inverse(view.view_proj),
+        jitter = f32x4(jitter, r.prev_jitter),
+        prev_view_proj = r.prev_view_proj,
+        inv_view_proj = camera.inverse(shift * view.view_proj),
         camera = f32x4(view.camera_pos.xyz, shape.near),
         sun_dir = f32x4(r.sun_toward, 0.0),
         sun_color = f32x4(r.sun_color, 0.0),
-        sky = f32x4(srgb_to_linear(l.sky), 1.0),
+        post = f32x4(
+            max(l.exposure, 0.0),
+            clamp(l.bloom, 0.0, 1.0),
+            max(l.environment_intensity, 0.0),
+            select(l.tone_map == ToneMap.reinhard, 1.0, 0.0),
+        ),
+        ao = f32x4(
+            max(l.ao_radius, 0.0),
+            max(l.ao_strength, 0.0),
+            select(reuse, 0.875, 0.0),
+            select(l.debug_ao, 1.0, 0.0),
+        ),
         splits = splits,
         cluster = lighting.cluster_params(l.cluster_near, l.cluster_far),
         size = u32x2(r.width, r.height),
@@ -2072,8 +2312,8 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
         light_count = r.light_count,
         light_update_count = r.light_pending,
         flags = flags,
+        noise_frame = select(l.temporal_ao, trunc(u32, r.frame), u32(0)),
         ambient = data.pack_rgb9e5(srgb_to_linear(l.ambient) * max(l.ambient_intensity, 0.0)),
-        exposure = max(l.exposure, 0.0),
     };
     var cull = data.CullFlags{ .. };
     cull.frustum = 1;
@@ -2208,10 +2448,11 @@ pub fn end_frame(r: *Renderer, view: data.View) -> bool
         _pad0 = 0,
         _pad1 = 0,
         _pad2 = 0,
+        ..
     };
-    if (r.lit) { write_lighting(r, up, view); }
     if (!r.presenting)
     {
+        if (r.lit) { write_lighting(r, up, view); }
         if (!submit(r, r.frame_cmds[s])) { return false; }
     }
     else
@@ -2236,6 +2477,8 @@ pub fn end_frame(r: *Renderer, view: data.View) -> bool
             return false;
         }
         r.resize_needed = got == gpu.Acquire.suboptimal;
+        // Acquisition may have recreated the history images.
+        if (r.lit) { write_lighting(r, up, view); }
         r.submitted += 1;
         let waits: [1]gpu.Wait = [{ semaphore = r.acquired[s], stages = { color_output = 1, .. } }];
         let signals: [2]gpu.Signal = [
@@ -2254,6 +2497,16 @@ pub fn end_frame(r: *Renderer, view: data.View) -> bool
             io.print("render: present failed\n");
             return false;
         }
+    }
+    if (r.lit)
+    {
+        r.prev_view_proj = view.view_proj;
+        r.prev_jitter = up.header.jitter;
+        r.prev_count = r.object_count;
+        r.taa_valid = up.lighting.flags.taa_enabled == 1;
+        r.prev_radius = r.lighting.ao_radius;
+        r.prev_strength = r.lighting.ao_strength;
+        r.ao_valid = r.lighting.temporal_ao;
     }
     r.slot_done[s] = r.submitted;
     r.frame += 1;
