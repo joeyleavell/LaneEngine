@@ -1,0 +1,510 @@
+// Tests: the debouncer, the ring under two threads, cache names as
+// eng.asset's, a scan of a fixture folder (ids across rescans, renames and
+// runs; caches current, stale and corrupt), the watcher converting a file
+// again when it changes, the browser's view, and a thumbnail's pixels.
+//
+//   lane test --lanes 8 eng/assetdb      (from the repository's root)
+//
+// Files go under lane-out\assetdb-tests, made and removed by the tests.
+
+import std.mem;
+import std.cpu;
+import std.fs;
+import std.str;
+import std.time;
+import eng.asset;
+
+@link("kernel32") extern "C" fn RemoveDirectoryW(name: *const u16) -> i32;
+
+// ---------------------------------------------------------------------------
+// Helpers
+
+fn remove_tree(dir: []const u8)
+{
+    var f = Finder{ handle = INVALID, .. };
+    var name: [PATH_CAP]u8 = undefined;
+    var full: [PATH_CAP]u8 = undefined;
+    if (find_first(dir, &f))
+    {
+        while (find_next(&f))
+        {
+            let nn = found_name(&f, name[..]);
+            let n = join(full[..], dir, name[0..u64(nn)]);
+            if (found_is_dir(&f)) { remove_tree(full[0..n]); } else { delete_file(full[0..n]); }
+        }
+        find_close(&f);
+    }
+    var w: [520]u16 = undefined;
+    if (wide(dir, &w)) { RemoveDirectoryW(&w[0]); }
+}
+
+// A folder of its own for one test: lane-out\assetdb-tests\<name>-<time>.
+fn test_dir(arena: *mem.Arena, name: []const u8) -> []const u8
+{
+    var b = str.builder(arena, 256);
+    str.append(&b, "lane-out\\assetdb-tests\\");
+    str.append(&b, name);
+    str.append_byte(&b, '-');
+    str.append_uint(&b, time.now_ns());
+    let p = str.text(&b);
+    make_dirs(p);
+    return p;
+}
+
+fn path_in(arena: *mem.Arena, dir: []const u8, name: []const u8) -> []const u8
+{
+    let out = mem.alloc(arena, u8, u64(PATH_CAP));
+    return out[0..join(out, dir, name)];
+}
+
+fn copy_file(arena: *mem.Arena, from: []const u8, to: []const u8)
+{
+    let (bytes, e) = fs.read_file(arena, from);
+    expect(e == fs.Error.ok);
+    expect(fs.write_file(to, bytes) == fs.Error.ok);
+}
+
+// Polls until nothing is queued or converting (or `ms` pass); the changes seen.
+fn settle_db(db: *Db, ms: u64, kinds: *[8]u32) -> bool
+{
+    let t0 = time.now_ns();
+    while (time.now_ns() - t0 < ms * 1000000)
+    {
+        let changes = poll(db);
+        for (i in 0..len(changes)) { kinds[bitcast(u8, changes[i].kind)] += 1; }
+        if (db.stats.queued == 0
+            && db.stats.converting == 0
+            && pending(&db.jobs) == 0
+            && cpu.atomic_load(&db.worker.busy, .acquire) == 0
+            && pending(&db.results) == 0)
+        {
+            return true;
+        }
+        sleep_ms(5);
+    }
+    return false;
+}
+
+fn wait_for(db: *Db, kind: ChangeKind, ms: u64, kinds: *[8]u32) -> bool
+{
+    let t0 = time.now_ns();
+    while (time.now_ns() - t0 < ms * 1000000)
+    {
+        let changes = poll(db);
+        var hit = false;
+        for (i in 0..len(changes))
+        {
+            kinds[bitcast(u8, changes[i].kind)] += 1;
+            if (changes[i].kind == kind) { hit = true; }
+        }
+        if (hit) { return true; }
+        sleep_ms(5);
+    }
+    return false;
+}
+
+fn quiet_desc(cache: []const u8) -> Desc
+{
+    return { cache_dir = cache, watch = false, thumbnails = false, convert_threads = 2, .. };
+}
+
+// ---------------------------------------------------------------------------
+
+test "debounce: events for a path coalesce, and are due after it has been quiet"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var d = make_debouncer(mem.alloc(&arena, Pending, 8), 100);
+    touch(&d, 0, "C:\\a\\x.glb", 1000, false);
+    touch(&d, 0, "c:/A/X.GLB", 1050, false);   // the same path as Windows sees it
+    touch(&d, 0, "C:\\a\\y.glb", 1060, false);
+    expect(d.count == 2);
+    let (_, due0) = next_due(&d, 1149);
+    expect(!due0);                             // x's last event was at 1050
+    expect(wait_ms(&d, 1100, 7777) == 1);      // 50 ns left: at least a millisecond
+    let (i, due) = next_due(&d, 1150);
+    expect(due && same_path(pending_path(&d.entries[i]), "C:\\a\\x.glb"));
+    expect(d.entries[i].first_ns == 1000);
+    // still open for writing: waits another quiet period
+    retry(&d, i, 1150);
+    let (j, due2) = next_due(&d, 1165);
+    expect(due2 && same_path(pending_path(&d.entries[j]), "C:\\a\\y.glb"));
+    forget(&d, j);
+    let (_, due3) = next_due(&d, 1249);
+    expect(!due3);
+    let (k, due4) = next_due(&d, 1250);
+    expect(due4 && k == i);
+    forget(&d, k);
+    expect(d.count == 0 && wait_ms(&d, 2000, 7777) == 7777);
+
+    // removed then written again (a save through delete and create): a change
+    touch(&d, 0, "C:\\a\\z.glb", 3000, true);
+    touch(&d, 0, "C:\\a\\z.glb", 3010, false);
+    let (z, zd) = next_due(&d, 3110);
+    expect(zd && !d.entries[z].removed);
+    forget(&d, z);
+
+    // written as a temporary, renamed into place, renamed again: one rename from the first name
+    touch(&d, 0, "C:\\a\\t.glb", 4000, false);
+    rename(&d, 0, "C:\\a\\t.glb", "C:\\a\\u.glb", 4010);
+    rename(&d, 0, "C:\\a\\u.glb", "C:\\a\\v.glb", 4020);
+    expect(d.count == 1);
+    let (v, vd) = next_due(&d, 4120);
+    expect(vd);
+    expect(same_path(pending_path(&d.entries[v]), "C:\\a\\v.glb"));
+    expect(same_path(pending_from(&d.entries[v]), "C:\\a\\t.glb"));
+    expect(d.entries[v].first_ns == 4000);
+    forget(&d, v);
+
+    // a full table drops (and counts) what does not fit
+    for (n in 0..u32(10))
+    {
+        var name: [16]u8 = ['C', ':', '\\', 'f', '0', '.', 'g', 'l', 'b', 0, 0, 0, 0, 0, 0, 0];
+        name[4] = trunc(u8, '0' + n);
+        touch(&d, 0, name[0..9], 5000, false);
+    }
+    expect(d.count == 8 && d.dropped == 2);
+}
+
+struct RingTest
+{
+    ring: Ring,
+    n: u32,
+}
+
+fn produce(t: *RingTest)
+{
+    var i: u32 = 0;
+    while (i < t.n)
+    {
+        let v = i * 7 + 3;
+        if (push(u32, &t.ring, &v)) { i += 1; }
+    }
+}
+
+test "ring: one producer thread, one consumer, every value once and in order"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    let t = &mem.alloc(&arena, RingTest, 1)[0];
+    t.ring = make_ring(&arena, u32, 8);   // small: it wraps and fills many times
+    t.n = 5000;
+    // a full ring refuses, an empty one has nothing
+    var x: u32 = 0;
+    expect(!pop(u32, &t.ring, &x));
+    for (k in 0..u32(8))
+    {
+        var v = k;
+        expect(push(u32, &t.ring, &v));
+    }
+    expect(!push(u32, &t.ring, &x) && !has_room(&t.ring) && pending(&t.ring) == 8);
+    for (k in 0..u32(8))
+    {
+        expect(pop(u32, &t.ring, &x) && x == k);
+    }
+    let th = cpu.spawn(&arena, produce, t);
+    var next: u32 = 0;
+    while (next < t.n)
+    {
+        var v: u32 = 0;
+        if (pop(u32, &t.ring, &v))
+        {
+            expect(v == next * 7 + 3);
+            next += 1;
+        }
+    }
+    cpu.join(th);
+    expect(pending(&t.ring) == 0);
+}
+
+test "cache names are eng.asset's"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    let paths: [4][]const u8 = [
+        "C:\\Models\\Plaza.glb",
+        "C:\\Models\\sub dir\\ship.GLB",
+        "D:\\x\\y\\weird.Glb",
+        "C:\\a.lasset.glb",
+    ];
+    var out: [PATH_CAP]u8 = undefined;
+    for (i in 0..4)
+    {
+        let n = cache_path_into(out[..], "lane-out\\cache", paths[i]);
+        expect(str.equal(out[0..n], asset.cache_path(&arena, paths[i], "lane-out\\cache")));
+    }
+}
+
+test "scan: records, stable ids across rescans, renames and runs; caches current, stale and corrupt"
+{
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    let dir = test_dir(&arena, "scan");
+    defer remove_tree(dir);
+    let models = path_in(&arena, dir, "models");
+    let sub = path_in(&arena, models, "sub");
+    let cache = path_in(&arena, dir, "cache");
+    make_dirs(sub);
+    make_dirs(path_in(&arena, models, ".hidden"));
+    copy_file(&arena, "samples/model/data/cases.glb", path_in(&arena, models, "cases.glb"));
+    copy_file(&arena, "samples/model/data/textures.glb", path_in(&arena, sub, "Textures.glb"));
+    copy_file(&arena, "samples/model/data/cases.glb", path_in(&arena, models, ".hidden\\skip.glb"));
+    fs.write_file(path_in(&arena, models, "notes.txt"), "not an asset");
+
+    let roots: [1][]const u8 = [models];
+    let (db, ok) = open_with(&arena, roots[..], quiet_desc(cache));
+    expect(ok);
+    expect(record_count(db) == 2 && db.stats.scanned == 2);
+    var kinds: [8]u32 = [0, 0, 0, 0, 0, 0, 0, 0];
+    expect(settle_db(db, 30000, &kinds));
+    expect(db.stats.ready == 2 && db.stats.converted == 2);
+    let id_cases = find(db, path_in(&arena, models, "cases.glb"));
+    let id_tex = find(db, path_in(&arena, sub, "textures.glb"));   // case does not matter
+    expect(id_cases != NONE && id_tex != NONE && id_cases != id_tex);
+    let (rc, got) = get(db, id_cases);
+    expect(got && rc.state == .ready && rc.cache == .current && rc.kind == .glb);
+    expect(rc.info_valid && rc.info.meshes > 0 && rc.info.instances > 0 && rc.info.bounds.w > 0.0);
+    expect(rc.hash_valid && str.equal(rc.name, "cases.glb"));
+    let (rt, _) = get(db, id_tex);
+    expect(rt.info.textures == 4);
+    // the cache is where eng.asset looks, and is of the source
+    var cp: [PATH_CAP]u8 = undefined;
+    let cn = cache_path(db, id_cases, cp[..]);
+    let (loaded, le, _) = asset.load(&arena, cp[0..cn]);
+    expect(le == asset.Error.ok);
+    expect(loaded.header.source_hash.x == rc.hash.x && loaded.header.source_hash.y == rc.hash.y);
+    expect(loaded.header.mesh_count == rc.info.meshes);
+
+    // A rescan changes nothing.
+    rescan(db);
+    expect(len(poll(db)) == 0 && find(db, path_in(&arena, models, "cases.glb")) == id_cases);
+
+    // Renamed while nobody watched: the same id (same size and time).
+    expect(replace_file(path_in(&arena, models, "cases.glb"), path_in(&arena, sub, "moved.glb")));
+    rescan(db);
+    expect(find(db, path_in(&arena, sub, "moved.glb")) == id_cases);
+    expect(find(db, path_in(&arena, models, "cases.glb")) == NONE);
+    kinds = [0, 0, 0, 0, 0, 0, 0, 0];
+    let moved = poll(db);
+    for (i in 0..len(moved)) { kinds[bitcast(u8, moved[i].kind)] += 1; }
+    expect(len(moved) >= 1 && moved[0].kind == .renamed && moved[0].id == id_cases);
+    expect(settle_db(db, 30000, &kinds));
+    // its cache moved with it
+    expect(kinds[bitcast(u8, ChangeKind.ready)] == 1 && db.stats.converted == 2);
+    close(db);
+
+    // Another run: the index gives the same ids and hashes; nothing is converted or read whole.
+    let (db2, ok2) = open_with(&arena, roots[..], quiet_desc(cache));
+    expect(ok2);
+    expect(find(db2, path_in(&arena, sub, "moved.glb")) == id_cases);
+    expect(find(db2, path_in(&arena, sub, "textures.glb")) == id_tex);
+    kinds = [0, 0, 0, 0, 0, 0, 0, 0];
+    expect(settle_db(db2, 30000, &kinds));
+    expect(db2.stats.ready == 2 && db2.stats.converted == 0);
+
+    // A corrupt cache is converted again.
+    let n2 = cache_path(db2, id_tex, cp[..]);
+    fs.write_file(cp[0..n2], "garbage");
+    convert(db2, id_tex, false);
+    expect(settle_db(db2, 30000, &kinds));
+    expect(db2.stats.converted == 1);
+    let (rt2, _) = get(db2, id_tex);
+    expect(rt2.state == .ready && rt2.cache == .current);
+
+    // The source changes: another id? no, the same; a new hash and cache.
+    copy_file(&arena, "samples/model/data/cases.glb", path_in(&arena, sub, "textures.glb"));
+    rescan(db2);
+    let changed = poll(db2);
+    expect(len(changed) >= 1 && changed[0].kind == .modified && changed[0].id == id_tex);
+    expect(settle_db(db2, 30000, &kinds));
+    let (rt3, _) = get(db2, id_tex);
+    expect(rt3.state == .ready && rt3.info.textures == 0 && db2.stats.converted == 2);
+
+    // A file that is not a model fails, with a message.
+    fs.write_file(path_in(&arena, models, "broken.glb"), "glTF but not really");
+    rescan(db2);
+    expect(settle_db(db2, 30000, &kinds));
+    let (rb, _) = get(db2, find(db2, path_in(&arena, models, "broken.glb")));
+    expect(rb.state == .failed && len(rb.message) > 0);
+
+    // Removed.
+    delete_file(path_in(&arena, models, "broken.glb"));
+    rescan(db2);
+    let gone = poll(db2);
+    expect(len(gone) == 1 && gone[0].kind == .removed && record_count(db2) == 2);
+    close(db2);
+}
+
+test "view: a name filter, a kind filter, sorted by name, size and date"
+{
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    let dir = test_dir(&arena, "view");
+    defer remove_tree(dir);
+    let cache = path_in(&arena, dir, "cache");
+    let models = path_in(&arena, dir, "m");
+    make_dirs(models);
+    copy_file(&arena, "samples/model/data/cases.glb", path_in(&arena, models, "Bravo.glb"));
+    copy_file(&arena, "samples/model/data/textures.glb", path_in(&arena, models, "alpha.glb"));
+    copy_file(&arena, "samples/model/data/cases.glb", path_in(&arena, models, "charlie.glb"));
+    let roots: [1][]const u8 = [models];
+    let (db, _) = open_with(&arena, roots[..], quiet_desc(cache));
+    var kinds: [8]u32 = [0, 0, 0, 0, 0, 0, 0, 0];
+    expect(settle_db(db, 30000, &kinds));
+    // a .lasset in the folder: the cache of alpha, copied
+    var cp: [PATH_CAP]u8 = undefined;
+    let cn = cache_path(db, find(db, path_in(&arena, models, "alpha.glb")), cp[..]);
+    copy_file(&arena, cp[0..cn], path_in(&arena, models, "delta.lasset"));
+    rescan(db);
+    expect(settle_db(db, 30000, &kinds));
+    expect(record_count(db) == 4);
+
+    var f = Filter{ text = "", .. };
+    let all = view(db, &f);
+    expect(len(all) == 4);
+    let (r0, _) = get(db, all[0]);
+    let (r3, _) = get(db, all[3]);
+    expect(str.equal(r0.name, "alpha.glb") && str.equal(r3.name, "delta.lasset"));
+    let (r1, _) = get(db, all[1]);
+    expect(str.equal(r1.name, "Bravo.glb"));   // case ignored
+    let (rd, _) = get(db, all[3]);
+    expect(rd.kind == .lasset && rd.state == .ready && rd.info_valid && rd.info.textures == 4);
+
+    f.text = "AR";
+    expect(len(view(db, &f)) == 1);   // charlie
+    f.text = "";
+    f.kind = .lasset;
+    expect(len(view(db, &f)) == 1);
+    f.kind = .glb;
+    f.sort = .size;
+    let by_size = view(db, &f);
+    expect(len(by_size) == 3);
+    let (s0, _) = get(db, by_size[0]);
+    let (s2, _) = get(db, by_size[2]);
+    expect(s0.size <= s2.size);
+    f.descending = true;
+    let down = view(db, &f);
+    let (d0, _) = get(db, down[0]);
+    expect(d0.size >= s2.size);
+    f.sort = .date;
+    expect(len(view(db, &f)) == 3);
+    close(db);
+}
+
+test "watching: a file copied in is converted; written again, converted again"
+{
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    let dir = test_dir(&arena, "watch");
+    defer remove_tree(dir);
+    let cache = path_in(&arena, dir, "cache");
+    let models = path_in(&arena, dir, "live");
+    make_dirs(models);
+    let roots: [1][]const u8 = [models];
+    var desc = quiet_desc(cache);
+    desc.watch = true;
+    desc.quiet_ms = 50;
+    let (db, _) = open_with(&arena, roots[..], desc);
+    expect(record_count(db) == 0);
+    sleep_ms(50);   // the watch is up
+
+    var kinds: [8]u32 = [0, 0, 0, 0, 0, 0, 0, 0];
+    let target = path_in(&arena, models, "hot.glb");
+    copy_file(&arena, "samples/model/data/cases.glb", target);
+    expect(wait_for(db, .ready, 20000, &kinds));
+    expect(kinds[bitcast(u8, ChangeKind.added)] == 1);
+    let id = find(db, target);
+    let (r, _) = get(db, id);
+    expect(r.state == .ready && r.latency_ns > 0 && r.info.textures == 0);
+    let generation = r.generation;
+
+    // Hot reload: the same path, other contents.
+    sleep_ms(20);
+    kinds = [0, 0, 0, 0, 0, 0, 0, 0];
+    copy_file(&arena, "samples/model/data/textures.glb", target);
+    expect(wait_for(db, .ready, 20000, &kinds));
+    expect(kinds[bitcast(u8, ChangeKind.modified)] >= 1);
+    let (r2, _) = get(db, id);
+    expect(r2.state == .ready && r2.generation > generation && r2.info.textures == 4);
+    expect(find(db, target) == id);
+
+    // Renamed while watched.
+    kinds = [0, 0, 0, 0, 0, 0, 0, 0];
+    let moved = path_in(&arena, models, "renamed.glb");
+    expect(replace_file(target, moved));
+    expect(wait_for(db, .renamed, 20000, &kinds));
+    expect(find(db, moved) == id && find(db, target) == NONE);
+
+    // Removed while watched.
+    delete_file(moved);
+    expect(wait_for(db, .removed, 20000, &kinds));
+    expect(record_count(db) == 0);
+    close(db);
+}
+
+test "a thumbnail of a known model: drawn in the middle, clear in the corners"
+{
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    let dir = test_dir(&arena, "thumbs");
+    defer remove_tree(dir);
+    let cache = path_in(&arena, dir, "cache");
+    let models = path_in(&arena, dir, "m");
+    make_dirs(models);
+    copy_file(&arena, "samples/model/data/textures.glb", path_in(&arena, models, "textures.glb"));
+    let roots: [1][]const u8 = [models];
+    var desc = quiet_desc(cache);
+    desc.thumbnails = true;
+    let (db, _) = open_with(&arena, roots[..], desc);
+    var kinds: [8]u32 = [0, 0, 0, 0, 0, 0, 0, 0];
+    expect(settle_db(db, 30000, &kinds));
+    let id = find(db, path_in(&arena, models, "textures.glb"));
+    expect(request_thumbnail(db, id));
+    expect(wait_for(db, .thumbnail, 60000, &kinds));
+    let (r, _) = get(db, id);
+    expect(r.thumb == .ready && db.stats.thumbs_rendered == 1);
+
+    var tp: [PATH_CAP]u8 = undefined;
+    let tn = thumb_path_into(tp[..], root_path(&db.thumb_dir), r.hash);
+    let px = mem.alloc(&arena, u32, u64(THUMB_SIZE) * u64(THUMB_SIZE));
+    expect(thumb_file_read(&arena, tp[0..tn], r.hash, px));
+    let s = THUMB_SIZE;
+    // the corners are sky: clear
+    expect((px[0] >> 24) == 0 && (px[u64(s - 1)] >> 24) == 0 && (px[u64(s * s - 1)] >> 24) == 0);
+    // the model (a cube and three spheres in a row) across the middle: opaque,
+    // lit (not black), and not one flat color
+    var opaque: u32 = 0;
+    var bright: u32 = 0;
+    var lo: u32 = 255;
+    var hi: u32 = 0;
+    for (y in s * 3 / 8..s * 5 / 8)
+    {
+        for (x in s / 4..s * 3 / 4)
+        {
+            let p = px[u64(y * s + x)];
+            if ((p >> 24) == 255)
+            {
+                opaque += 1;
+                let g = (p >> 8) & 255;
+                lo = min(lo, g);
+                hi = max(hi, g);
+                if (g > 24) { bright += 1; }
+            }
+        }
+    }
+    let band = (s / 4) * (s / 2);
+    expect(opaque * 3 > band && bright * 2 > opaque && hi - lo > 64);
+    // and nothing above or below it
+    for (x in 0..s)
+    {
+        expect((px[u64(s * 8 + x)] >> 24) == 0 && (px[u64(s * (s - 8) + x)] >> 24) == 0);
+    }
+
+    // Asked again for a newer version of the file with the same bytes: it loads, not renders.
+    convert(db, id, true);
+    expect(settle_db(db, 30000, &kinds));
+    expect(request_thumbnail(db, id));
+    expect(wait_for(db, .thumbnail, 30000, &kinds));
+    expect(db.stats.thumbs_loaded == 1 && db.stats.thumbs_rendered == 1);
+    close(db);
+}

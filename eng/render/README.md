@@ -80,6 +80,7 @@ A material row (`data.Material`, 16 bytes) holds factors and **bindless indices*
 - **`render.add_materials`** takes rows with bindless indices of images the caller made (and 0 for none); `data.material(color, roughness, metalness)` makes a row with factors only.
 - **Normal maps** use a tangent frame from screen-space derivatives of the world position and the UV (Schüler's cotangent frame, `perturb` in `shaders/gbuffer`): the vertex streams carry no tangents (glTF's `TANGENT` is not stored). The map's X and Y are BC5; Z is rebuilt. glTF's +Y is up in the image, toward decreasing v. Without UV derivatives (no UVs, a degenerate triangle) the surface normal is kept.
 - `samples/model --capture prefix` renders an asset once without a window and writes these targets as PNGs (albedo, normal, metalness, roughness).
+- **`render.clear_scene`** empties the scene (every vertex, index, mesh, material and object row is free again, and `add_asset`'s images are destroyed; lights and settings stay), waiting for the GPU. It is for a renderer that draws one thing at a time: `eng.assetdb`'s thumbnail thread renders each asset with a headless renderer of its own (`lit`, `readback`, 256 × 256), so the main renderer's fixed frame graph is untouched. `add_asset` keeps the images' handles for it (`texture_images`, a slice in the renderer's arena).
 
 ## The frame
 

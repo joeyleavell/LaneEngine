@@ -1,0 +1,349 @@
+// eng.assetdb: the thumbnail atlas, on the main renderer's device.
+//
+// One 2048 x 2048 rgba8_srgb image holds 256 thumbnails of 128 x 128 (slot
+// k at column k % 16, row k / 16), so the browser draws every thumbnail from
+// one bindless texture with draw2d.image and a uv rectangle. Slot 0 is the
+// placeholder for a thumbnail on its way, slot 1 the one for a failure.
+//
+// Uploads never wait: each poll's thumbnails go into a staging area of their
+// own (one of UPLOAD_BATCHES), recorded into one command buffer (the atlas to
+// copy_dst, a copy per thumbnail, back to read) and submitted with a timeline
+// value. The barriers order the copies after earlier frames' sampling and
+// before later frames'. A batch whose last submit the GPU has not finished
+// is skipped, and its thumbnails wait for the next poll.
+
+import std.gpu;
+import std.io;
+import std.time;
+import eng.render;
+
+pub const ATLAS_SIZE: u32 = 2048;
+pub const ATLAS_COLUMNS: u32 = ATLAS_SIZE / THUMB_SIZE;
+pub const ATLAS_SLOTS: u32 = ATLAS_COLUMNS * ATLAS_COLUMNS;
+pub const SLOT_PENDING: u32 = 0;
+pub const SLOT_FAILED: u32 = 1;
+const FIRST_SLOT: u32 = 2;
+const UPLOAD_BATCHES: u32 = 4;
+pub const MAX_UPLOADS: u32 = 16;   // per poll
+const THUMB_BYTES: u64 = u64(THUMB_SIZE) * u64(THUMB_SIZE) * 4;
+
+pub struct Atlas
+{
+    ready: bool,
+    r: *render.Renderer,
+    image: gpu.Image,
+    texture: u32,                       // gpu.texture(image), for draw2d.image
+    staging: gpu.Buffer,                // UPLOAD_BATCHES x MAX_UPLOADS thumbnails
+    cmds: [UPLOAD_BATCHES]gpu.CommandBuffer,
+    batch_value: [UPLOAD_BATCHES]u64,   // the timeline value the batch's last submit signals
+    timeline: gpu.Semaphore,
+    submitted: u64,
+    batch: u32,                         // the batch this poll records into
+    batch_count: u32,                   // thumbnails in it so far
+    batch_open: bool,
+    owner: [ATLAS_SLOTS]u32,            // the record slot shown there (NONE: free)
+    used: [ATLAS_SLOTS]u64,             // the frame it was last asked for
+    uploads: u64,
+    copy_ns: u64,                       // copying thumbnails into staging, all polls
+    record_ns: u64,                     // recording and submitting, all polls
+}
+
+fn gpu_ok(dev: *gpu.Device, e: gpu.Error, what: []const u8) -> bool
+{
+    if (e == gpu.Error.ok) { return true; }
+    io.print(f"assetdb: {what}: {gpu.describe(e)} ({gpu.message(dev)})\n");
+    return false;
+}
+
+// The uv rectangle of slot k (half a texel in from its edges: no bleeding).
+pub fn slot_uv(k: u32) -> f32x4
+{
+    let s = f32(THUMB_SIZE) / f32(ATLAS_SIZE);
+    let half = 0.5 / f32(ATLAS_SIZE);
+    let u = f32(k % ATLAS_COLUMNS) * s;
+    let v = f32(k / ATLAS_COLUMNS) * s;
+    return f32x4(u + half, v + half, u + s - half, v + s - half);
+}
+
+// A cube, drawn into a THUMB_SIZE squared image: the placeholder's picture.
+// `tint` is RGB (the failure's is red).
+pub fn placeholder(out: []u32, tint: u32)
+{
+    let size = f32(THUMB_SIZE);
+    let c = f32x2(size * 0.5, size * 0.52);
+    let r = size * 0.24;
+    let tr = f32(tint & 255);
+    let tg = f32((tint >> 8) & 255);
+    let tb = f32((tint >> 16) & 255);
+    for (y in 0..THUMB_SIZE)
+    {
+        for (x in 0..THUMB_SIZE)
+        {
+            let p = f32x2(f32(x) + 0.5, f32(y) + 0.5) - c;
+            // an isometric cube: a hexagon split into top, left and right faces
+            let a = abs(p.x) / (r * 0.866);
+            let inside = a <= 1.0 && abs(p.y) <= r * (1.0 - a * 0.5);
+            // the top face above the lines from the centre to the side corners
+            let shade = select(p.y < -0.5 * r * a, 1.0, select(p.x < 0.0, 0.72, 0.5));
+            var px: u32 = 0;
+            if (inside)
+            {
+                px = u32(tr * shade)
+                    | (u32(tg * shade) << 8)
+                    | (u32(tb * shade) << 16)
+                    | (u32(150) << 24);
+            }
+            out[u64(y * THUMB_SIZE + x)] = px;
+        }
+    }
+}
+
+// Makes the atlas on r's device, with the two placeholders in it. Waits for
+// that one upload (load time).
+pub fn make_atlas(a: *Atlas, r: *render.Renderer, scratch: []u32) -> bool
+{
+    let dev = r.dev;
+    a.r = r;
+    let (image, e1) = gpu.create_image(
+        dev,
+        {
+            format = .rgba8_srgb,
+            usage = { sampled = 1, copy_dst = 1, .. },
+            width = ATLAS_SIZE,
+            height = ATLAS_SIZE,
+            name = "assetdb thumbnails",
+            ..
+        },
+    );
+    if (!gpu_ok(dev, e1, "atlas image")) { return false; }
+    a.image = image;
+    a.texture = gpu.texture(image);
+    let (staging, e2) = gpu.create_buffer(
+        dev,
+        {
+            size = u64(UPLOAD_BATCHES) * u64(MAX_UPLOADS) * THUMB_BYTES,
+            usage = { copy_src = 1, .. },
+            memory = .upload,
+            name = "assetdb thumbnail staging",
+        },
+    );
+    if (!gpu_ok(dev, e2, "atlas staging")) { return false; }
+    a.staging = staging;
+    let (timeline, e3) = gpu.create_timeline(dev, 0);
+    if (!gpu_ok(dev, e3, "atlas timeline")) { return false; }
+    a.timeline = timeline;
+    for (b in 0..UPLOAD_BATCHES)
+    {
+        let (cmd, e) = gpu.create_command_buffer(dev);
+        if (!gpu_ok(dev, e, "atlas command buffer")) { return false; }
+        a.cmds[b] = cmd;
+        a.batch_value[b] = 0;
+    }
+    for (k in 0..ATLAS_SLOTS)
+    {
+        a.owner[k] = NONE;
+        a.used[k] = 0;
+    }
+    a.owner[SLOT_PENDING] = NONE - 1;   // never handed out
+    a.owner[SLOT_FAILED] = NONE - 1;
+
+    // The first upload: from undefined, the placeholders only.
+    let cmd = a.cmds[0];
+    gpu.begin(dev, cmd, .once);
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            {
+                image = image,
+                dst_stages = { copy = 1, .. },
+                dst_access = { copy_write = 1, .. },
+                old_layout = .discard,
+                new_layout = .copy_dst,
+                ..
+            },
+        ],
+    );
+    let bytes = gpu.values(dev, gpu.range(staging, 0, THUMB_BYTES * 2), u32);
+    let n = u64(THUMB_SIZE) * u64(THUMB_SIZE);
+    placeholder(scratch, 0x8C8278);
+    for (i in 0..n) { bytes[i] = scratch[i]; }
+    placeholder(scratch, 0x4050D8);
+    for (i in 0..n) { bytes[n + i] = scratch[i]; }
+    for (k in 0..u32(2))
+    {
+        copy_into(a, cmd, u64(k) * THUMB_BYTES, k);
+    }
+    to_read(a, cmd);
+    gpu.end(dev, cmd);
+    a.submitted = 1;
+    a.batch_value[0] = 1;
+    let signal: [1]gpu.Signal = [{ semaphore = timeline, value = 1 }];
+    if (!gpu_ok(dev, gpu.submit(dev, cmd, [], signal[..]), "atlas submit")) { return false; }
+    if (!gpu_ok(dev, gpu.wait(dev, timeline, 1, 0xFFFFFFFFFFFFFFFF), "atlas wait"))
+    {
+        return false;
+    }
+    a.batch = 1;
+    a.ready = true;
+    return true;
+}
+
+fn copy_into(a: *Atlas, cmd: gpu.CommandBuffer, offset: u64, k: u32)
+{
+    gpu.copy_buffer_to_image(
+        a.r.dev,
+        cmd,
+        gpu.range(a.staging, offset, THUMB_BYTES),
+        a.image,
+        {
+            x = (k % ATLAS_COLUMNS) * THUMB_SIZE,
+            y = (k / ATLAS_COLUMNS) * THUMB_SIZE,
+            width = THUMB_SIZE,
+            height = THUMB_SIZE,
+            depth = 1,
+            ..
+        },
+    );
+}
+
+fn to_read(a: *Atlas, cmd: gpu.CommandBuffer)
+{
+    gpu.barrier(
+        a.r.dev,
+        cmd,
+        [],
+        [
+            {
+                image = a.image,
+                src_stages = { copy = 1, .. },
+                src_access = { copy_write = 1, .. },
+                dst_stages = { fragment_shader = 1, .. },
+                dst_access = { sampled_read = 1, .. },
+                old_layout = .copy_dst,
+                new_layout = .read,
+                ..
+            },
+        ],
+    );
+}
+
+// Room for one more thumbnail in this poll's batch: starts the batch when it
+// is the first, false when the batch's last use is still on the GPU or full.
+fn batch_room(a: *Atlas) -> bool
+{
+    if (!a.ready) { return false; }
+    if (a.batch_open) { return a.batch_count < MAX_UPLOADS; }
+    let dev = a.r.dev;
+    if (gpu.value(dev, a.timeline) < a.batch_value[a.batch]) { return false; }
+    let t0 = time.now_ns();
+    defer a.record_ns += time.now_ns() - t0;
+    let cmd = a.cmds[a.batch];
+    gpu.begin(dev, cmd, .once);
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            {
+                image = a.image,
+                src_stages = { fragment_shader = 1, .. },
+                src_access = { sampled_read = 1, .. },
+                dst_stages = { copy = 1, .. },
+                dst_access = { copy_write = 1, .. },
+                old_layout = .read,
+                new_layout = .copy_dst,
+                ..
+            },
+        ],
+    );
+    a.batch_open = true;
+    a.batch_count = 0;
+    return true;
+}
+
+// A gang at a time: whole vectors into write-combined upload memory.
+spmd fn copy_words(dst: uniform []u32, src: uniform []const u32)
+{
+    foreach (i in 0..len(dst)) { dst[i] = src[i]; }
+}
+
+// Copies `pixels` (THUMB_SIZE squared RGBA8) into slot k in this poll's batch.
+// batch_room must have said yes.
+fn upload(a: *Atlas, k: u32, pixels: []const u32)
+{
+    let offset = (u64(a.batch) * u64(MAX_UPLOADS) + u64(a.batch_count)) * THUMB_BYTES;
+    let dst = gpu.values(a.r.dev, gpu.range(a.staging, offset, THUMB_BYTES), u32);
+    let t0 = time.now_ns();
+    copy_words(dst, pixels);
+    let t1 = time.now_ns();
+    copy_into(a, a.cmds[a.batch], offset, k);
+    a.copy_ns += t1 - t0;
+    a.record_ns += time.now_ns() - t1;
+    a.batch_count += 1;
+    a.uploads += 1;
+}
+
+// Submits this poll's batch, if any.
+fn flush_batch(a: *Atlas) -> bool
+{
+    if (!a.batch_open) { return true; }
+    let t0 = time.now_ns();
+    defer a.record_ns += time.now_ns() - t0;
+    let dev = a.r.dev;
+    let cmd = a.cmds[a.batch];
+    to_read(a, cmd);
+    gpu.end(dev, cmd);
+    a.submitted += 1;
+    a.batch_value[a.batch] = a.submitted;
+    let signal: [1]gpu.Signal = [{ semaphore = a.timeline, value = a.submitted }];
+    a.batch_open = false;
+    a.batch = (a.batch + 1) % UPLOAD_BATCHES;
+    return gpu_ok(dev, gpu.submit(dev, cmd, [], signal[..]), "atlas submit");
+}
+
+// A slot for record `owner`: a free one, else the least recently used one not
+// asked for this frame (`evicted` is its previous owner, NONE if none).
+fn take_slot(a: *Atlas, owner: u32, frame: u64) -> (u32, u32, bool)
+{
+    var best: u32 = NONE;
+    var best_used: u64 = 0xFFFFFFFFFFFFFFFF;
+    for (k in FIRST_SLOT..ATLAS_SLOTS)
+    {
+        if (a.owner[k] == NONE)
+        {
+            best = k;
+            break;
+        }
+        if (a.used[k] < frame && a.used[k] < best_used)
+        {
+            best = k;
+            best_used = a.used[k];
+        }
+    }
+    if (best == NONE) { return (0, NONE, false); }
+    let evicted = a.owner[best];
+    a.owner[best] = owner;
+    a.used[best] = frame;
+    return (best, evicted, true);
+}
+
+fn free_slot(a: *Atlas, k: u32)
+{
+    if (k >= FIRST_SLOT && k < ATLAS_SLOTS) { a.owner[k] = NONE; }
+}
+
+// Waits for the uploads and frees the atlas (the renderer's frames must be done with it).
+fn destroy_atlas(a: *Atlas)
+{
+    if (!a.ready) { return; }
+    let dev = a.r.dev;
+    render.wait_idle(a.r);
+    gpu.wait(dev, a.timeline, a.submitted, 0xFFFFFFFFFFFFFFFF);
+    for (b in 0..UPLOAD_BATCHES) { gpu.destroy_command_buffer(dev, a.cmds[b]); }
+    gpu.destroy_semaphore(dev, a.timeline);
+    gpu.destroy_buffer(dev, a.staging);
+    gpu.destroy_image(dev, a.image);
+    a.ready = false;
+}

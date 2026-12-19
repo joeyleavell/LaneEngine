@@ -1,0 +1,168 @@
+// eng.assetdb: coalescing and debouncing file events.
+//
+// A save is many events: a .glb written in pieces is a dozen "modified"s, an
+// editor that saves through a temporary file is "removed" then "renamed",
+// and a copy is "added" then "modified" until it is done. The watcher keeps
+// one entry per path: every event for the path updates it (the last one says
+// whether the file is there), and the entry is due when the path has been
+// quiet for `quiet_ns` (100 ms). Then the watcher checks that nobody still has
+// the file open for writing (win32.probe) before it reports it; a busy file
+// goes back to waiting. Pure data: tested without a file system.
+
+pub const DEFAULT_QUIET_NS: u64 = 100000000;   // 100 ms
+pub const MAX_PENDING: u32 = 256;
+
+pub struct Pending
+{
+    used: bool,
+    removed: bool,   // the last event said the path is gone
+    root: u8,
+    path_len: u16,
+    from_len: u16,   // renamed from this path (0: not a rename)
+    first_ns: u64,   // the first event: when the change began (latency is measured from here)
+    last_ns: u64,    // the latest event: due quiet_ns after it
+    path: [PATH_CAP]u8,
+    from: [PATH_CAP]u8,
+}
+
+pub struct Debouncer
+{
+    quiet_ns: u64,
+    entries: []Pending,   // MAX_PENDING
+    count: u32,           // used entries
+    dropped: u32,         // events lost because every entry was taken
+}
+
+pub fn make_debouncer(entries: []Pending, quiet_ns: u64) -> Debouncer
+{
+    for (i in 0..len(entries)) { entries[i].used = false; }
+    return { quiet_ns = quiet_ns, entries = entries, count = 0, dropped = 0 };
+}
+
+fn path_of(p: *const Pending) -> []const u8 { return p.path[0..u64(p.path_len)]; }
+
+pub fn pending_path(p: *const Pending) -> []const u8 { return path_of(p); }
+
+pub fn pending_from(p: *const Pending) -> []const u8 { return p.from[0..u64(p.from_len)]; }
+
+fn find_pending(d: *const Debouncer, path: []const u8) -> u32
+{
+    for (i in 0..trunc(u32, len(d.entries)))
+    {
+        let e = &d.entries[i];
+        if (e.used && same_path(path_of(e), path)) { return i; }
+    }
+    return 0xFFFFFFFF;
+}
+
+fn claim(d: *Debouncer, root: u8, path: []const u8, now: u64) -> u32
+{
+    let at = find_pending(d, path);
+    if (at != 0xFFFFFFFF) { return at; }
+    if (len(path) >= u64(PATH_CAP)) { return 0xFFFFFFFF; }
+    for (i in 0..trunc(u32, len(d.entries)))
+    {
+        let e = &d.entries[i];
+        if (!e.used)
+        {
+            e.used = true;
+            e.removed = false;
+            e.root = root;
+            e.from_len = 0;
+            e.first_ns = now;
+            e.last_ns = now;
+            e.path_len = trunc(u16, len(path));
+            for (k in 0..len(path)) { e.path[k] = path[k]; }
+            d.count += 1;
+            return i;
+        }
+    }
+    d.dropped += 1;
+    return 0xFFFFFFFF;
+}
+
+// An event for `path`: it changed (or appeared), or it went away.
+pub fn touch(d: *Debouncer, root: u8, path: []const u8, now: u64, removed: bool)
+{
+    let i = claim(d, root, path, now);
+    if (i == 0xFFFFFFFF) { return; }
+    let e = &d.entries[i];
+    e.removed = removed;
+    e.last_ns = now;
+}
+
+// `from` was renamed to `to` (both paths the database tracks). What was
+// pending for `from` moves to `to`.
+pub fn rename(d: *Debouncer, root: u8, from: []const u8, to: []const u8, now: u64)
+{
+    if (len(from) >= u64(PATH_CAP)) { return; }
+    let old = find_pending(d, from);
+    var first = now;
+    var origin_len: u64 = len(from);
+    var origin: [PATH_CAP]u8 = undefined;
+    for (k in 0..len(from)) { origin[k] = from[k]; }
+    if (old != 0xFFFFFFFF)
+    {
+        let o = &d.entries[old];
+        first = o.first_ns;
+        if (o.from_len > 0)   // renamed twice: keep where it started
+        {
+            origin_len = u64(o.from_len);
+            for (k in 0..origin_len) { origin[k] = o.from[k]; }
+        }
+        o.used = false;
+        d.count -= 1;
+    }
+    let i = claim(d, root, to, now);
+    if (i == 0xFFFFFFFF) { return; }
+    let e = &d.entries[i];
+    e.removed = false;
+    e.first_ns = min(e.first_ns, first);
+    e.last_ns = now;
+    if (!same_path(origin[0..origin_len], to))
+    {
+        e.from_len = trunc(u16, origin_len);
+        for (k in 0..origin_len) { e.from[k] = origin[k]; }
+    }
+}
+
+// The entry that has been quiet longest, if it has been quiet for quiet_ns.
+pub fn next_due(d: *const Debouncer, now: u64) -> (u32, bool)
+{
+    var best: u32 = 0xFFFFFFFF;
+    var best_ns: u64 = 0xFFFFFFFFFFFFFFFF;
+    for (i in 0..trunc(u32, len(d.entries)))
+    {
+        let e = &d.entries[i];
+        if (e.used && e.last_ns < best_ns)
+        {
+            best = i;
+            best_ns = e.last_ns;
+        }
+    }
+    if (best == 0xFFFFFFFF || now < best_ns + d.quiet_ns) { return (best, false); }
+    return (best, true);
+}
+
+// Done with a due entry.
+pub fn forget(d: *Debouncer, i: u32)
+{
+    if (d.entries[i].used)
+    {
+        d.entries[i].used = false;
+        d.count -= 1;
+    }
+}
+
+// A due entry whose file is still being written: wait another quiet_ns.
+pub fn retry(d: *Debouncer, i: u32, now: u64) { d.entries[i].last_ns = now; }
+
+// Milliseconds until the next entry is due (at least 1); `none` with none pending.
+pub fn wait_ms(d: *const Debouncer, now: u64, none: u32) -> u32
+{
+    let (i, due) = next_due(d, now);
+    if (i == 0xFFFFFFFF) { return none; }
+    if (due) { return 0; }
+    let left = d.entries[i].last_ns + d.quiet_ns - now;
+    return trunc(u32, left / 1000000) + 1;
+}

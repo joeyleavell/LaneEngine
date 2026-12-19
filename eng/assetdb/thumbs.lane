@@ -1,0 +1,503 @@
+// eng.assetdb: the thumbnail thread.
+//
+// Each thumbnail is a 128 x 128 RGBA8 image (sRGB, straight alpha) of an
+// asset, kept in `<cache>\thumbs\<source hash>.thumb` (thumb_file_*: a
+// 32-byte header and the pixels). A job whose file exists and matches loads
+// at once; otherwise the asset is rendered, at most `per_second` a second, by
+// a renderer of this thread's own: an eng.render.Renderer without a window
+// (Desc{ lit, readback }, 256 x 256), so the main renderer's frame graph and
+// frames are untouched. Its device is separate, so nothing here waits on or
+// for the main thread's frames.
+//
+// Rendering: render.clear_scene, add_asset, add_instances; a 3/4 view from
+// the front right, framed from the header's bounds, the sun from the upper
+// left; one lit frame read back. The sky's color (found once, by rendering
+// nothing) is the key: each output pixel averages 2 x 2 rendered pixels in
+// linear light, and its alpha is the share of them that are not sky. Fully
+// clear pixels take their neighbours' color, so filtering does not darken
+// the edges.
+
+import std.cpu;
+import std.mem;
+import std.fs;
+import std.time;
+import eng.asset;
+import eng.render;
+import eng.render.data;
+import eng.render.camera;
+
+pub const THUMB_SIZE: u32 = 128;
+pub const RENDER_SIZE: u32 = 256;
+pub const PIXEL_BUFFERS: u32 = 16;
+const THUMB_PIXELS: u32 = THUMB_SIZE * THUMB_SIZE;
+const THUMB_MAGIC: u32 = 0x4248544C;   // "LTHB"
+const THUMB_VERSION: u32 = 1;
+const DEFERRED: u32 = 64;              // render jobs waiting for the budget
+
+pub struct ThumbHeader
+{
+    magic: u32,
+    version: u32,
+    width: u32,
+    height: u32,
+    key: u32x2,   // the source's hash
+    converter: u32,
+    _pad: u32,
+}
+
+pub struct Thumbs
+{
+    quit: u32,
+    wake: u64,
+    validation: bool,
+    per_second: u32,
+    jobs: *Ring,            // ThumbJob
+    done: *Ring,            // ThumbDone
+    free: *Ring,            // u32: pixel buffers the main thread gave back
+    pixels: []u32,          // PIXEL_BUFFERS x THUMB_PIXELS
+    deferred: []ThumbJob,   // DEFERRED, a ring of renders waiting for the budget
+    deferred_at: u32,
+    deferred_count: u32,
+    spare: u32,             // a buffer taken and not used (this thread's to use next)
+    has_spare: bool,
+    rendered: u32,
+    loaded: u32,
+    failed: u32,
+    render_ns: u64,         // all renders
+    last_render_ns: u64,
+    create_ns: u64,         // the renderer's creation
+}
+
+pub fn thumb_pixels(t: *Thumbs, buffer: u32) -> []u32
+{
+    let at = u64(buffer) * u64(THUMB_PIXELS);
+    return t.pixels[at..at + u64(THUMB_PIXELS)];
+}
+
+// ---------------------------------------------------------------------------
+// The thumbnail file
+
+// `<dir>\<key as 16 hex digits>.thumb`; the bytes written.
+pub fn thumb_path_into(out: []u8, dir: []const u8, key: u32x2) -> u64
+{
+    var name: [32]u8 = undefined;
+    let v = (u64(key.y) << 32) | u64(key.x);
+    for (k in 0..u64(16))
+    {
+        let nibble = trunc(u8, (v >> (60 - 4 * k)) & 15);
+        name[k] = select(nibble < 10, '0' + nibble, 'a' + nibble - 10);
+    }
+    let ext = ".thumb";
+    for (i in 0..len(ext)) { name[16 + i] = ext[i]; }
+    return join(out, dir, name[0..16 + len(ext)]);
+}
+
+// The file of `pixels` (THUMB_SIZE squared, RGBA8) for `key`, written whole.
+pub fn thumb_file_write(
+    arena: *mem.Arena,
+    path: []const u8,
+    key: u32x2,
+    pixels: []const u32,
+) -> bool
+{
+    let bytes = mem.alloc(arena, u8, size_of(ThumbHeader) + u64(THUMB_PIXELS) * 4);
+    let h = ptr_cast(ThumbHeader, bytes.ptr);
+    slice(h, 1)[0] = {
+        magic = THUMB_MAGIC,
+        version = THUMB_VERSION,
+        width = THUMB_SIZE,
+        height = THUMB_SIZE,
+        key = key,
+        converter = asset.CONVERTER,
+        _pad = 0,
+    };
+    let body = slice(ptr_cast(u32, bytes[size_of(ThumbHeader)..].ptr), u64(THUMB_PIXELS));
+    for (i in 0..u64(THUMB_PIXELS)) { body[i] = pixels[i]; }
+    var tmp: [PATH_CAP]u8 = undefined;
+    let n = copy_text(tmp[..], path);
+    let suffix = ".partial";
+    if (n + len(suffix) >= u64(PATH_CAP)) { return false; }
+    for (i in 0..len(suffix)) { tmp[n + i] = suffix[i]; }
+    let tmp_path = tmp[0..n + len(suffix)];
+    if (fs.write_file(tmp_path, bytes) != fs.Error.ok) { return false; }
+    return replace_file(tmp_path, path);
+}
+
+// The thumbnail in `path` into `out`, when it is there and is of `key`.
+pub fn thumb_file_read(arena: *mem.Arena, path: []const u8, key: u32x2, out: []u32) -> bool
+{
+    let (bytes, e) = fs.read_file(arena, path);
+    if (e != fs.Error.ok || len(bytes) != size_of(ThumbHeader) + u64(THUMB_PIXELS) * 4)
+    {
+        return false;
+    }
+    let h = slice(ptr_cast(ThumbHeader, bytes.ptr), 1)[0];
+    if (h.magic != THUMB_MAGIC
+        || h.version != THUMB_VERSION
+        || h.width != THUMB_SIZE
+        || h.height != THUMB_SIZE
+        || h.key.x != key.x
+        || h.key.y != key.y
+        || h.converter != asset.CONVERTER)
+    {
+        return false;
+    }
+    let body = slice(ptr_cast(u32, bytes[size_of(ThumbHeader)..].ptr), u64(THUMB_PIXELS));
+    for (i in 0..u64(THUMB_PIXELS)) { out[i] = body[i]; }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// From the rendered image to a thumbnail
+
+pub struct Color
+{
+    to_linear: [256]f32,
+    to_srgb: [4096]u8,   // linear in 1/4095 steps
+}
+
+pub fn make_color(c: *Color)
+{
+    for (i in 0..256)
+    {
+        let v = f32(i) / 255.0;
+        c.to_linear[i] = select(v <= 0.04045, v / 12.92, pow((v + 0.055) / 1.055, 2.4));
+    }
+    for (i in 0..4096)
+    {
+        let v = f32(i) / 4095.0;
+        let s = select(v <= 0.0031308, v * 12.92, 1.055 * pow(v, 1.0 / 2.4) - 0.055);
+        c.to_srgb[i] = trunc(u8, u32(clamp(s * 255.0 + 0.5, 0.0, 255.0)));
+    }
+}
+
+fn encode(c: *const Color, v: f32) -> u32
+{
+    return u32(c.to_srgb[u32(clamp(v, 0.0, 1.0) * 4095.0 + 0.5)]);
+}
+
+// RENDER_SIZE squared BGRA8 sRGB pixels (render.lit_pixels) to THUMB_SIZE
+// squared RGBA8 with alpha: `sky` (its low 24 bits) is clear.
+pub fn downsample(c: *const Color, src: []const u32, sky: u32, out: []u32)
+{
+    let s = RENDER_SIZE;
+    var lin: [THUMB_PIXELS]u32 = undefined;
+    for (y in 0..THUMB_SIZE)
+    {
+        for (x in 0..THUMB_SIZE)
+        {
+            var sum = f32x3(0.0);
+            var n: u32 = 0;
+            for (k in u32(0)..4)
+            {
+                let sx = x * 2 + (k & 1);
+                let sy = y * 2 + (k >> 1);
+                let p = src[u64(sy * s + sx)];
+                if ((p & 0xFFFFFF) != (sky & 0xFFFFFF))
+                {
+                    sum += f32x3(
+                        c.to_linear[(p >> 16) & 255],
+                        c.to_linear[(p >> 8) & 255],
+                        c.to_linear[p & 255],
+                    );
+                    n += 1;
+                }
+            }
+            var px: u32 = 0;
+            if (n > 0)
+            {
+                let avg = sum / f32(n);
+                px = encode(c, avg.x)
+                    | (encode(c, avg.y) << 8)
+                    | (encode(c, avg.z) << 16)
+                    | ((n * 255 / 4) << 24);
+            }
+            lin[y * THUMB_SIZE + x] = px;
+        }
+    }
+    // Clear pixels next to drawn ones take their color (alpha stays 0).
+    for (y in 0..THUMB_SIZE)
+    {
+        for (x in 0..THUMB_SIZE)
+        {
+            let i = y * THUMB_SIZE + x;
+            var px = lin[i];
+            if ((px >> 24) == 0)
+            {
+                var sum = u32x3(0, 0, 0);
+                var n: u32 = 0;
+                for (dy in u32(0)..3)
+                {
+                    for (dx in u32(0)..3)
+                    {
+                        // x + dx - 1, with -1 wrapping past the edge
+                        let nx = x + dx - 1;
+                        let ny = y + dy - 1;
+                        if (nx < THUMB_SIZE && ny < THUMB_SIZE)
+                        {
+                            let q = lin[ny * THUMB_SIZE + nx];
+                            if ((q >> 24) != 0)
+                            {
+                                sum += u32x3(q & 255, (q >> 8) & 255, (q >> 16) & 255);
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+                if (n > 0)
+                {
+                    px = (sum.x / n) | ((sum.y / n) << 8) | ((sum.z / n) << 16);
+                }
+            }
+            out[u64(i)] = px;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The thread
+
+// The camera for an asset of these bounds: 3/4 from the front right, above.
+pub fn thumb_view(bounds: f32x4) -> data.View
+{
+    let center = bounds.xyz;
+    let radius = max(bounds.w, 0.0001);
+    let fov: f32 = 0.55;
+    let d = radius / sin(fov * 0.5) * 1.04;
+    let eye = center + normalize(f32x3(0.62, 0.48, 1.0)) * d;
+    return {
+        view_proj = camera.perspective(fov, 1.0, max(d - radius, radius * 0.01) * 0.5)
+            * camera.look_at(eye, center, f32x3(0.0, 1.0, 0.0)),
+        camera_pos = f32x4(eye, 1.0),
+        size = u32x2(RENDER_SIZE, RENDER_SIZE),
+        frame = 0,
+        _pad = 0,
+    };
+}
+
+fn send_done(t: *Thumbs, d: *const ThumbDone)
+{
+    while (!push(ThumbDone, t.done, d))
+    {
+        if (cpu.atomic_load(&t.quit, .acquire) != 0) { return; }
+        sleep_ms(1);
+    }
+}
+
+// A pixel buffer the main thread is not using; waits for one.
+fn take_buffer(t: *Thumbs) -> (u32, bool)
+{
+    if (t.has_spare)
+    {
+        t.has_spare = false;
+        return (t.spare, true);
+    }
+    var b: u32 = 0;
+    while (!pop(u32, t.free, &b))
+    {
+        if (cpu.atomic_load(&t.quit, .acquire) != 0) { return (0, false); }
+        sleep_ms(1);
+    }
+    return (b, true);
+}
+
+fn done_of(job: *const ThumbJob) -> ThumbDone
+{
+    return { slot = job.slot, id = job.id, generation = job.generation, buffer = NONE, .. };
+}
+
+fn job_path(job: *const ThumbJob) -> []const u8 { return job.path[0..u64(job.path_len)]; }
+
+fn job_thumb(job: *const ThumbJob) -> []const u8 { return job.thumb[0..u64(job.thumb_len)]; }
+
+// From the thumbnail file, when it is there: true when it was (and was sent).
+fn try_load(t: *Thumbs, job: *const ThumbJob) -> bool
+{
+    let t0 = time.now_ns();
+    if (!stat(job_thumb(job)).exists) { return false; }
+    let (b, got) = take_buffer(t);
+    if (!got) { return true; }
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    if (!thumb_file_read(&arena, job_thumb(job), job.key, thumb_pixels(t, b)))
+    {
+        t.spare = b;   // kept for the next thumbnail
+        t.has_spare = true;
+        return false;
+    }
+    var d = done_of(job);
+    d.ok = true;
+    d.buffer = b;
+    d.ns = time.now_ns() - t0;
+    t.loaded += 1;
+    send_done(t, &d);
+    return true;
+}
+
+struct Painter
+{
+    made: bool,
+    failed: bool,
+    r: render.Renderer,
+    sky: u32,
+    color: Color,
+}
+
+fn make_painter(t: *Thumbs, p: *Painter, arena: *mem.Arena) -> bool
+{
+    let t0 = time.now_ns();
+    let (r, ok) = render.create(
+        arena,
+        {
+            width = RENDER_SIZE,
+            height = RENDER_SIZE,
+            readback = true,
+            lit = true,
+            validation = t.validation,
+            timestamps = false,
+            shadow_size = 512,
+            ..
+        },
+    );
+    p.r = r;
+    if (!ok) { return false; }
+    render.set_sun(&p.r, normalize(f32x3(-0.45, 0.85, 0.5)), f32x3(1.0, 0.97, 0.92), 2.9);
+    // The sky's color: a frame with nothing in it.
+    if (!render.begin_frame(&p.r)
+        || !render.end_frame(&p.r, thumb_view(f32x4(0.0, 0.0, 0.0, 1.0)))
+        || !render.wait_idle(&p.r))
+    {
+        return false;
+    }
+    p.sky = render.lit_pixels(&p.r)[0] & 0xFFFFFF;
+    make_color(&p.color);
+    t.create_ns = time.now_ns() - t0;
+    return true;
+}
+
+// Renders the job's asset into a pixel buffer and its file.
+fn paint(t: *Thumbs, p: *Painter, job: *const ThumbJob)
+{
+    let t0 = time.now_ns();
+    var d = done_of(job);
+    d.rendered = true;
+    var arena = mem.arena_reserve(16 << 30);
+    defer mem.arena_release(&arena);
+    let (a, e, msg) = asset.load(&arena, job_path(job));
+    if (e != asset.Error.ok)
+    {
+        set_message(&d.message_len, &d.message, msg);
+        t.failed += 1;
+        send_done(t, &d);
+        return;
+    }
+    var ok = render.clear_scene(&p.r);
+    if (ok)
+    {
+        let (first_mesh, first_material, added) = render.add_asset(&p.r, &a);
+        ok = added;
+        if (ok)
+        {
+            let (_, placed) = render.add_instances(
+                &p.r,
+                &arena,
+                &a,
+                first_mesh,
+                first_material,
+                f32x4(0.0, 0.0, 0.0, 1.0),
+            );
+            ok = placed;
+        }
+    }
+    if (!ok)
+    {
+        set_message(&d.message_len, &d.message, "too large for the thumbnail renderer");
+        t.failed += 1;
+        send_done(t, &d);
+        return;
+    }
+    let radius = max(a.header.bounds.w, 0.0001);
+    let view = thumb_view(a.header.bounds);
+    let eye_distance = length(view.camera_pos.xyz - a.header.bounds.xyz);
+    render.set_lighting(
+        &p.r,
+        { shadows = true, shadow_distance = eye_distance + radius, shadow_back = radius * 4.0, .. },
+    );
+    if (!render.begin_frame(&p.r) || !render.end_frame(&p.r, view) || !render.wait_idle(&p.r))
+    {
+        set_message(&d.message_len, &d.message, "the thumbnail renderer failed");
+        t.failed += 1;
+        send_done(t, &d);
+        return;
+    }
+    let (b, got) = take_buffer(t);
+    if (!got) { return; }
+    let out = thumb_pixels(t, b);
+    downsample(&p.color, render.lit_pixels(&p.r), p.sky, out);
+    thumb_file_write(&arena, job_thumb(job), job.key, out);
+    d.ok = true;
+    d.buffer = b;
+    d.ns = time.now_ns() - t0;
+    t.rendered += 1;
+    t.last_render_ns = d.ns;
+    t.render_ns += d.ns;
+    send_done(t, &d);
+}
+
+fn thumbs_loop(t: *Thumbs)
+{
+    var arena = mem.arena_reserve(1 << 30);      // the renderer's
+    defer mem.arena_release(&arena);
+    let p = &mem.alloc(&arena, Painter, 1)[0];   // zeroed; holds the renderer
+    let interval = 1000000000 / u64(max(t.per_second, 1));
+    var next_render: u64 = 0;
+    while (cpu.atomic_load(&t.quit, .acquire) == 0)
+    {
+        // New jobs: thumbnails already in files go back at once; the rest wait for the budget.
+        while (t.deferred_count < DEFERRED)
+        {
+            let (job, got) = peek(ThumbJob, t.jobs);
+            if (!got) { break; }
+            if (!try_load(t, job))
+            {
+                let at = (t.deferred_at + t.deferred_count) % DEFERRED;
+                slice(&t.deferred[at], 1)[0] = slice(job, 1)[0];
+                t.deferred_count += 1;
+            }
+            release(t.jobs);
+        }
+        let now = time.now_ns();
+        if (t.deferred_count > 0 && now >= next_render)
+        {
+            let job = &t.deferred[t.deferred_at];
+            if (!p.made && !p.failed)
+            {
+                p.made = make_painter(t, p, &arena);
+                p.failed = !p.made;
+            }
+            if (p.made)
+            {
+                paint(t, p, job);
+            }
+            else
+            {
+                var d = done_of(job);
+                set_message(&d.message_len, &d.message, "no GPU for thumbnails");
+                t.failed += 1;
+                send_done(t, &d);
+            }
+            t.deferred_at = (t.deferred_at + 1) % DEFERRED;
+            t.deferred_count -= 1;
+            next_render = now + interval;
+            continue;
+        }
+        var ms: u32 = 100;
+        if (t.deferred_count > 0) { ms = trunc(u32, (next_render - now) / 1000000) + 1; }
+        wait_event(t.wake, ms);
+    }
+    if (p.made)
+    {
+        render.wait_idle(&p.r);
+        render.destroy(&p.r);
+    }
+}

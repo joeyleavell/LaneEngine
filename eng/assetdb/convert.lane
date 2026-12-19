@@ -1,0 +1,234 @@
+// eng.assetdb: the converter thread.
+//
+// Takes Jobs from the main thread (a ring), checks each source's cache and
+// converts it when asked, and sends JobResults back (another ring). It has a
+// cpu.Pool of its own for eng.asset's converter (half the cores by default, so
+// a conversion leaves the main thread's frames some room), and a fresh arena
+// per job (released after: a 70 MB model's memory does not stay).
+//
+// A cache is written to a temporary file and moved over the old one, so a
+// reader (the thumbnail thread, a game loading it) sees the old cache or the
+// new one, never part of one.
+
+import std.cpu;
+import std.mem;
+import std.fs;
+import std.time;
+import eng.asset;
+
+pub struct Worker
+{
+    quit: u32,
+    busy: u32,        // a job is running
+    wake: u64,        // an event: the main thread pushed a job
+    threads: u32,     // the pool's
+    jobs: *Ring,      // Job
+    results: *Ring,   // JobResult
+    done: u32,        // jobs finished
+    converted: u32,
+}
+
+fn send(w: *Worker, r: *const JobResult)
+{
+    while (!push(JobResult, w.results, r))   // the main thread drains it every poll
+    {
+        if (cpu.atomic_load(&w.quit, .acquire) != 0) { return; }
+        sleep_ms(1);
+    }
+}
+
+fn fail(w: *Worker, r: *JobResult, text: []const u8, t0: u64)
+{
+    r.outcome = .failed;
+    set_message(&r.message_len, &r.message, text);
+    r.total_ns = time.now_ns() - t0;
+    send(w, r);
+}
+
+// Reads a .lasset's header; false when it is missing or not of this format.
+fn read_header(path: []const u8, h: *asset.Header) -> bool
+{
+    let bytes = slice(ptr_cast(u8, h), size_of(asset.Header));
+    let (n, ok) = read_prefix(path, bytes);
+    return ok && u64(n) == size_of(asset.Header) && header_current(h);
+}
+
+fn matches(h: *const asset.Header, hash: u32x2, size: u64) -> bool
+{
+    return h.source_hash.x == hash.x
+        && h.source_hash.y == hash.y
+        && h.source_size.x == trunc(u32, size)
+        && h.source_size.y == trunc(u32, size >> 32);
+}
+
+fn worker_loop(w: *Worker)
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = w.threads });
+    while (cpu.atomic_load(&w.quit, .acquire) == 0)
+    {
+        let (job, got) = peek(Job, w.jobs);
+        if (!got)
+        {
+            wait_event(w.wake, 50);
+            continue;
+        }
+        cpu.atomic_store(&w.busy, 1, .release);
+        run_job(w, &pool, job);
+        release(w.jobs);
+        cpu.atomic_store(&w.busy, 0, .release);
+        w.done += 1;
+    }
+}
+
+fn run_job(w: *Worker, pool: *cpu.Pool, job: *const Job)
+{
+    let t0 = time.now_ns();
+    var r = JobResult{
+        slot = job.slot,
+        id = job.id,
+        generation = job.generation,
+        size = job.size,
+        mtime = job.mtime,
+        ..
+    };
+    let path = job.path[0..u64(job.path_len)];
+    let cache = job.cache[0..u64(job.cache_len)];
+    var h = asset.Header{ .. };
+
+    // A .lasset is its own data: its header is all there is to check.
+    if (job.kind == .lasset)
+    {
+        if (!read_header(path, &h))
+        {
+            fail(w, &r, "not a .lasset file of this version", t0);
+            return;
+        }
+        r.info = info_of(&h);
+        r.info_valid = true;
+        r.hash = h.source_hash;
+        r.hash_valid = true;
+        r.cache = .current;
+        r.outcome = .ready;
+        r.total_ns = time.now_ns() - t0;
+        send(w, &r);
+        return;
+    }
+
+    let st = stat(path);
+    if (!st.exists || st.directory)
+    {
+        fail(w, &r, "the file is gone", t0);
+        return;
+    }
+    r.size = st.size;
+    r.mtime = st.mtime;
+
+    // A renamed source: its old cache is still good for it (same bytes).
+    if (job.old_cache_len > 0)
+    {
+        let old = job.old_cache[0..u64(job.old_cache_len)];
+        if (!stat(cache).exists && stat(old).exists) { replace_file(old, cache); }
+    }
+
+    var cache_ok = read_header(cache, &h);
+    r.cache = select(cache_ok, Cache.stale, Cache.missing);
+    // The hash from the index, while the file has not changed since: no read.
+    if (!job.force && job.hint_valid && job.size == st.size && job.mtime == st.mtime)
+    {
+        r.hash = job.hint;
+        r.hash_valid = true;
+        if (cache_ok && matches(&h, job.hint, st.size))
+        {
+            r.cache = .current;
+            r.info = info_of(&h);
+            r.info_valid = true;
+            r.outcome = .ready;
+            r.total_ns = time.now_ns() - t0;
+            send(w, &r);
+            return;
+        }
+    }
+
+    var arena = mem.arena_reserve(16 << 30);   // address space; pages as used
+    defer mem.arena_release(&arena);
+    let t1 = time.now_ns();
+    let (glb, fe) = fs.read_file(&arena, path);
+    if (fe != fs.Error.ok)
+    {
+        fail(w, &r, fs.describe(fe), t0);
+        return;
+    }
+    let t2 = time.now_ns();
+    let hash = asset.hash(pool, &arena, glb);
+    r.read_ns = t2 - t1;
+    r.hash_ns = time.now_ns() - t2;
+    r.hash = hash;
+    r.hash_valid = true;
+    r.size = len(glb);
+    if (!job.force && cache_ok && matches(&h, hash, len(glb)))
+    {
+        r.cache = .current;
+        r.info = info_of(&h);
+        r.info_valid = true;
+        r.outcome = .ready;
+        r.total_ns = time.now_ns() - t0;
+        send(w, &r);
+        return;
+    }
+    if (!job.convert && !job.force)
+    {
+        r.outcome = .stale;
+        r.total_ns = time.now_ns() - t0;
+        send(w, &r);
+        return;
+    }
+
+    var started = r;
+    started.outcome = .started;
+    send(w, &started);
+
+    let t3 = time.now_ns();
+    let converted = asset.convert(&arena, pool, glb);
+    if (!converted.ok)
+    {
+        fail(w, &r, converted.message, t0);
+        return;
+    }
+    asset.set_source_hash(converted.bytes, hash);
+    let (a, e) = asset.open(converted.bytes);
+    if (e != asset.Error.ok)
+    {
+        fail(w, &r, asset.describe(e), t0);
+        return;
+    }
+    r.convert_ns = time.now_ns() - t3;
+
+    // Written beside the cache, then moved over it.
+    var tmp: [PATH_CAP]u8 = undefined;
+    let n = copy_text(tmp[..], cache);
+    let suffix = ".partial";
+    if (n + len(suffix) >= u64(PATH_CAP))
+    {
+        fail(w, &r, "the cache path is too long", t0);
+        return;
+    }
+    for (i in 0..len(suffix)) { tmp[n + i] = suffix[i]; }
+    let tmp_path = tmp[0..n + len(suffix)];
+    if (fs.write_file(tmp_path, converted.bytes) != fs.Error.ok || !replace_file(tmp_path, cache))
+    {
+        delete_file(tmp_path);
+        fail(w, &r, "cannot write the cache", t0);
+        return;
+    }
+    r.converted = true;
+    r.cache = .current;
+    r.info = info_of(&a.header);
+    r.info.bytes = len(converted.bytes);
+    r.info_valid = true;
+    r.outcome = .ready;
+    r.total_ns = time.now_ns() - t0;
+    w.converted += 1;
+    send(w, &r);
+}

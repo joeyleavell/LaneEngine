@@ -1,0 +1,1723 @@
+// eng.assetdb: the engine side of an asset browser.
+//
+// An index of the .glb and .lasset files under a few folders (the roots),
+// kept current by a watcher thread, with conversion on a converter thread and
+// thumbnails on a thumbnail thread. The main thread only coordinates: poll()
+// drains what the threads sent (lock-free rings), updates the tables, queues
+// work and uploads finished thumbnails, and says what changed. See README.md.
+//
+// Records are rows of fixed-capacity tables (MAX_ASSETS), indexed by slot;
+// the outside world names them by id, which stays the same across rescans,
+// renames (detected by name, or by size and write time where the name
+// changed) and runs of the program (lane-out\cache\assetdb.index keeps ids
+// and source hashes by path).
+
+import std.cpu;
+import std.mem;
+import std.fs;
+import std.time;
+import eng.asset;
+import eng.render;
+import eng.scene;
+
+const LOOKUP: u32 = MAX_ASSETS * 2;    // hash table slots (a power of two)
+const JOB_RING: u32 = 1024;
+const RESULT_RING: u32 = 256;
+const EVENT_RING: u32 = 256;
+const THUMB_RING: u32 = 256;
+const THUMB_DONE_RING: u32 = 32;
+const DIR_STACK: u32 = 256;
+const INDEX_MAGIC: u32 = 0x4244414C;   // "LADB"
+const INDEX_VERSION: u32 = 1;
+const FILTER_CAP: u32 = 64;
+
+pub struct Desc
+{
+    cache_dir: []const u8,        // empty: lane-out\cache under the working folder
+    auto_convert: bool = true,    // convert .glb files whose cache is missing or stale
+    watch: bool = true,           // a watcher thread on the roots
+    quiet_ms: u32 = 100,          // a file is handled this long after its last event
+    convert_threads: u32 = 0,     // the converter's pool; 0: half the cores
+    thumbnails: bool = true,      // a thumbnail thread
+    thumbs_per_second: u32 = 8,   // thumbnails rendered (cached ones load at once)
+    // thumbnails copied into the atlas per poll (atlas.MAX_UPLOADS at most)
+    uploads_per_poll: u32 = 4,
+    validation: bool = false,     // the thumbnail renderer's Vulkan validation
+}
+
+pub struct Stats
+{
+    open_ns: u64,           // open(): reading the index and listing every root
+    scan_ns: u64,           // the last listing of every root
+    scanned: u32,           // files it saw
+    poll_ns: u64,           // the last poll
+    poll_max_ns: u64,
+    worst_poll: u64,        // which poll was poll_max_ns
+    worst_parts: u64x4,     // its time in events, results, thumbnails, counting (ns)
+    poll_total_ns: u64,
+    polls: u64,
+    events: u64,            // from the watcher
+    rescans: u32,
+    jobs: u32,              // sent to the converter
+    converted: u32,
+    failed: u32,
+    queued: u32,            // records in each state now
+    converting: u32,
+    ready: u32,
+    errors: u32,
+    last_latency_ns: u64,   // the last change: its first file event -> its cache ready
+    last_convert_ns: u64,
+    thumbs_loaded: u32,
+    thumbs_rendered: u32,
+    thumbs_failed: u32,
+    last_thumb_ns: u64,
+    uploads: u64,
+    upload_ns: u64,         // the last poll's uploads: copies into staging and the submit
+    changes_dropped: u32,
+}
+
+pub struct Db
+{
+    desc: Desc,
+    arena: *mem.Arena,
+    root_count: u32,
+    roots: [MAX_ROOTS]Root,
+    cache_dir: Root,
+    thumb_dir: Root,
+    frame: u64,   // polls
+
+    // The records, by slot.
+    count: u32,          // slots used, up to here
+    live: u32,
+    alive: []bool,
+    id: []u32,
+    kind: []Kind,
+    root: []u8,
+    path: []u8,          // PATH_CAP per slot
+    path_len: []u16,
+    size: []u64,
+    mtime: []u64,
+    hash: []u32x2,
+    hash_valid: []bool,
+    cache: []Cache,
+    info: []Info,
+    info_valid: []bool,
+    state: []State,
+    message: []u8,       // MESSAGE_CAP per slot
+    message_len: []u32,
+    generation: []u32,   // goes up when the source changes or is converted again
+    changed_ns: []u64,   // when its pending change began (the watcher's first event), 0: none
+    latency_ns: []u64,   // the last change: first event -> ready
+    convert_ns: []u64,   // its last conversion
+    want_job: []bool,    // a job that did not fit in the ring yet
+    job_force: []bool,
+    seen: []bool,        // scratch for scans
+    thumb: []ThumbState,
+    thumb_slot: []u32,   // in the atlas (0: none)
+    thumb_gen: []u32,    // the generation the shown thumbnail is of
+    thumb_req: []u32,    // the generation last asked for (NONE: none)
+    wanting: u32,        // records with want_job
+
+    by_id: []u32,   // LOOKUP: slot + 1, 0 empty
+    by_path: []u32,
+    next_id: u32,
+
+    // The index file as read at open: ids and hashes of files seen before.
+    prior_count: u32,
+    prior_id: []u32,
+    prior_size: []u64,
+    prior_mtime: []u64,
+    prior_hash: []u32x2,
+    prior_flags: []u32,   // 1: hash valid, 2: taken by a record this run
+    prior_path: []u8,     // PATH_CAP each
+    prior_path_len: []u16,
+
+    changes: []Change,
+    change_count: u32,
+    change_base: u32,   // changes poll returned last time (dropped at the next poll)
+    fresh: []u32,       // scratch: slots a scan made
+    dirs: []u8,         // scratch: a scan's folders, PATH_CAP each
+    dir_len: []u32,
+
+    // The view
+    layout_version: u64,   // goes up when records come, go, move or change size or time
+    view_version: u64,
+    view_ids: []u32,
+    view_slots: []u32,
+    view_tmp: []u32,
+    view_count: u32,
+    view_filter: Filter,
+    view_text: [FILTER_CAP]u8,
+    view_valid: bool,
+
+    // The threads and what goes between them
+    events: Ring,        // Event: watcher -> main
+    jobs: Ring,          // Job: main -> converter
+    results: Ring,       // JobResult: converter -> main
+    thumb_jobs: Ring,    // ThumbJob: main -> thumbnails
+    thumb_done: Ring,    // ThumbDone: thumbnails -> main
+    free_pixels: Ring,   // u32: main -> thumbnails
+    watcher: Watcher,
+    worker: Worker,
+    thumbs: Thumbs,
+    watch_thread: cpu.Thread,
+    work_thread: cpu.Thread,
+    thumb_thread: cpu.Thread,
+    watching: bool,
+    working: bool,
+    thumbing: bool,
+
+    atlas: Atlas,
+    scratch_pixels: []u32,
+    stats: Stats,
+}
+
+// ---------------------------------------------------------------------------
+// Lookups: open addressing, slot + 1 per entry, rebuilt when records go.
+
+fn mix(h: u32) -> u32
+{
+    var x = h * 0x9E3779B1;
+    x ^= x >> 15;
+    return x;
+}
+
+fn path_at(db: *const Db, slot: u32) -> []const u8
+{
+    let at = u64(slot) * u64(PATH_CAP);
+    return db.path[at..at + u64(db.path_len[slot])];
+}
+
+fn set_path(db: *Db, slot: u32, p: []const u8)
+{
+    let at = u64(slot) * u64(PATH_CAP);
+    db.path_len[slot] = trunc(u16, copy_text(db.path[at..at + u64(PATH_CAP)], p));
+}
+
+fn find_slot(db: *const Db, id: u32) -> u32
+{
+    var h = mix(id) & (LOOKUP - 1);
+    while (true)
+    {
+        let e = db.by_id[h];
+        if (e == 0) { return NONE; }
+        let s = e - 1;
+        if (db.alive[s] && db.id[s] == id) { return s; }
+        h = (h + 1) & (LOOKUP - 1);
+    }
+    return NONE;
+}
+
+fn find_path_slot(db: *const Db, p: []const u8) -> u32
+{
+    var h = mix(path_hash(p)) & (LOOKUP - 1);
+    while (true)
+    {
+        let e = db.by_path[h];
+        if (e == 0) { return NONE; }
+        let s = e - 1;
+        if (db.alive[s] && same_path(path_at(db, s), p)) { return s; }
+        h = (h + 1) & (LOOKUP - 1);
+    }
+    return NONE;
+}
+
+fn insert_lookup(table: []u32, key: u32, slot: u32)
+{
+    var h = mix(key) & (LOOKUP - 1);
+    while (table[h] != 0) { h = (h + 1) & (LOOKUP - 1); }
+    table[h] = slot + 1;
+}
+
+fn rebuild_lookups(db: *Db)
+{
+    for (i in 0..LOOKUP)
+    {
+        db.by_id[i] = 0;
+        db.by_path[i] = 0;
+    }
+    for (s in 0..db.count)
+    {
+        if (!db.alive[s]) { continue; }
+        insert_lookup(db.by_path, path_hash(path_at(db, s)), s);
+        if (db.id[s] != NONE) { insert_lookup(db.by_id, db.id[s], s); }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Records
+
+fn note(db: *Db, kind: ChangeKind, slot: u32, converted: bool)
+{
+    if (db.change_count >= MAX_CHANGES)
+    {
+        db.stats.changes_dropped += 1;
+        return;
+    }
+    db.changes[db.change_count] = {
+        kind = kind,
+        converted = converted,
+        id = db.id[slot],
+        generation = db.generation[slot],
+    };
+    db.change_count += 1;
+}
+
+fn set_record_message(db: *Db, slot: u32, text: []const u8)
+{
+    let at = u64(slot) * u64(MESSAGE_CAP);
+    db.message_len[slot] = trunc(u32, copy_text(db.message[at..at + u64(MESSAGE_CAP)], text));
+}
+
+fn root_of(db: *const Db, p: []const u8) -> u32
+{
+    for (r in 0..db.root_count)
+    {
+        if (is_under(p, root_path(&db.roots[r]))) { return r; }
+    }
+    return NONE;
+}
+
+fn kind_of_path(p: []const u8) -> Kind
+{
+    return select(ends_with_nocase(p, ".lasset"), Kind.lasset, Kind.glb);
+}
+
+// A new record (no id yet), or NONE when the tables are full.
+fn add_record(db: *Db, root: u32, p: []const u8, size: u64, mtime: u64) -> u32
+{
+    var slot = NONE;
+    for (s in 0..db.count)
+    {
+        if (!db.alive[s])
+        {
+            slot = s;
+            break;
+        }
+    }
+    if (slot == NONE)
+    {
+        if (db.count >= MAX_ASSETS || len(p) >= u64(PATH_CAP)) { return NONE; }
+        slot = db.count;
+        db.count += 1;
+    }
+    db.alive[slot] = true;
+    db.id[slot] = NONE;
+    db.kind[slot] = kind_of_path(p);
+    db.root[slot] = trunc(u8, root);
+    set_path(db, slot, p);
+    db.size[slot] = size;
+    db.mtime[slot] = mtime;
+    db.hash[slot] = u32x2(0, 0);
+    db.hash_valid[slot] = false;
+    db.cache[slot] = .unknown;
+    db.info[slot] = { .. };
+    db.info_valid[slot] = false;
+    db.state[slot] = .none;
+    db.message_len[slot] = 0;
+    db.generation[slot] = 1;
+    db.changed_ns[slot] = 0;
+    db.latency_ns[slot] = 0;
+    db.convert_ns[slot] = 0;
+    db.want_job[slot] = false;
+    db.job_force[slot] = false;
+    db.seen[slot] = true;
+    db.thumb[slot] = .none;
+    db.thumb_slot[slot] = 0;
+    db.thumb_gen[slot] = 0;
+    db.thumb_req[slot] = NONE;
+    db.live += 1;
+    db.layout_version += 1;
+    insert_lookup(db.by_path, path_hash(p), slot);
+    return slot;
+}
+
+fn set_id(db: *Db, slot: u32, id: u32)
+{
+    db.id[slot] = id;
+    insert_lookup(db.by_id, id, slot);
+    db.next_id = max(db.next_id, id + 1);
+}
+
+fn drop_record(db: *Db, slot: u32)
+{
+    if (db.want_job[slot])
+    {
+        db.want_job[slot] = false;
+        db.wanting -= 1;
+    }
+    free_slot(&db.atlas, db.thumb_slot[slot]);
+    db.thumb_slot[slot] = 0;
+    db.alive[slot] = false;
+    db.live -= 1;
+    db.layout_version += 1;
+}
+
+// The cache of a .glb, named as eng.asset.cache_path names it, so games that
+// call asset.load_or_convert find it: <cache>\<stem>-<FNV-1a of the full path>.lasset.
+// A .lasset is its own data. The bytes written.
+fn cache_of(db: *const Db, slot: u32, out: []u8) -> u64
+{
+    let p = path_at(db, slot);
+    if (db.kind[slot] == .lasset) { return copy_text(out, p); }
+    return cache_path_into(out, root_path(&db.cache_dir), p);
+}
+
+pub fn cache_path_into(out: []u8, dir: []const u8, glb: []const u8) -> u64
+{
+    var h: u64 = 0xcbf29ce484222325;
+    for (i in 0..len(glb))
+    {
+        var c = glb[i];
+        if (c >= 'A' && c <= 'Z') { c += 32; }
+        if (c == '/') { c = '\\'; }
+        h = (h ^ u64(c)) * 0x100000001b3;
+    }
+    // asset.cache_path strips ".glb" or ".GLB" (not other cases)
+    var stem = file_name(glb);
+    if (ends_with_exact(stem, ".glb") || ends_with_exact(stem, ".GLB"))
+    {
+        stem = stem[0..len(stem) - 4];
+    }
+    var name: [PATH_CAP]u8 = undefined;
+    if (len(stem) + 24 >= u64(PATH_CAP)) { return 0; }
+    var n = copy_text(name[..], stem);
+    name[n] = '-';
+    n += 1;
+    for (k in 0..u64(16))
+    {
+        let nibble = trunc(u8, (h >> (60 - 4 * k)) & 15);
+        name[n] = select(nibble < 10, '0' + nibble, 'a' + nibble - 10);
+        n += 1;
+    }
+    let ext = ".lasset";
+    for (i in 0..len(ext))
+    {
+        name[n] = ext[i];
+        n += 1;
+    }
+    return join(out, dir, name[0..n]);
+}
+
+// The thumbnail's name: the source's hash (a .lasset's header says its source's).
+fn thumb_key(db: *const Db, slot: u32) -> u32x2
+{
+    let h = db.hash[slot];
+    if (h.x != 0 || h.y != 0) { return h; }
+    return u32x2(
+        path_hash(path_at(db, slot)),
+        trunc(u32, db.size[slot]) ^ trunc(u32, db.mtime[slot]),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Jobs
+
+fn queue_job(db: *Db, slot: u32, force: bool) -> bool
+{
+    return queue_job_moved(db, slot, force, "");
+}
+
+// A job for the converter; `old_cache`: the cache the source had under its
+// previous name (renames).
+fn queue_job_moved(db: *Db, slot: u32, force: bool, old_cache: []const u8) -> bool
+{
+    db.state[slot] = .queued;
+    db.message_len[slot] = 0;
+    let (j, room) = reserve(Job, &db.jobs);
+    if (!room)
+    {
+        if (!db.want_job[slot])
+        {
+            db.want_job[slot] = true;
+            db.wanting += 1;
+        }
+        db.job_force[slot] = db.job_force[slot] || force;
+        return false;
+    }
+    j.kind = db.kind[slot];
+    j.convert = db.desc.auto_convert || force;
+    j.force = force;
+    j.hint_valid = db.hash_valid[slot];
+    j.slot = slot;
+    j.id = db.id[slot];
+    j.generation = db.generation[slot];
+    j.hint = db.hash[slot];
+    j.size = db.size[slot];
+    j.mtime = db.mtime[slot];
+    j.path_len = trunc(u16, copy_text(j.path[..], path_at(db, slot)));
+    j.cache_len = trunc(u16, cache_of(db, slot, j.cache[..]));
+    j.old_cache_len = trunc(u16, copy_text(j.old_cache[..], old_cache));
+    commit(&db.jobs);
+    signal(db.worker.wake);
+    db.stats.jobs += 1;
+    return true;
+}
+
+fn retry_jobs(db: *Db)
+{
+    for (s in 0..db.count)
+    {
+        if (db.wanting == 0 || !has_room(&db.jobs)) { return; }
+        if (db.alive[s] && db.want_job[s])
+        {
+            db.want_job[s] = false;
+            db.wanting -= 1;
+            queue_job(db, s, db.job_force[s]);
+            db.job_force[s] = false;
+        }
+    }
+}
+
+// The source changed: its hash, cache and thumbnail are of the old one.
+fn modified(db: *Db, slot: u32, size: u64, mtime: u64, first_ns: u64)
+{
+    db.size[slot] = size;
+    db.mtime[slot] = mtime;
+    db.hash_valid[slot] = false;
+    db.cache[slot] = .unknown;
+    db.generation[slot] += 1;
+    db.changed_ns[slot] = first_ns;
+    db.layout_version += 1;
+    note(db, .modified, slot, false);
+    queue_job(db, slot, false);
+}
+
+// ---------------------------------------------------------------------------
+// The index file: ids and source hashes by path, between runs.
+
+struct IndexHeader
+{
+    magic: u32,
+    version: u32,
+    count: u32,
+    next_id: u32,
+}
+
+struct IndexEntry
+{
+    id: u32,
+    flags: u32,   // 1: hash valid
+    size: u64,
+    mtime: u64,
+    hash: u32x2,
+    path_len: u32,
+    _pad: u32,
+}
+
+fn index_path(db: *const Db, out: []u8) -> u64
+{
+    return join(out, root_path(&db.cache_dir), "assetdb.index");
+}
+
+fn prior_path_at(db: *const Db, i: u32) -> []const u8
+{
+    let at = u64(i) * u64(PATH_CAP);
+    return db.prior_path[at..at + u64(db.prior_path_len[i])];
+}
+
+fn load_index(db: *Db)
+{
+    var file: [PATH_CAP]u8 = undefined;
+    let n = index_path(db, file[..]);
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    let (bytes, e) = fs.read_file(&arena, file[0..n]);
+    if (e != fs.Error.ok || len(bytes) < size_of(IndexHeader)) { return; }
+    let h = slice(ptr_cast(IndexHeader, bytes.ptr), 1)[0];
+    if (h.magic != INDEX_MAGIC || h.version != INDEX_VERSION) { return; }
+    db.next_id = max(db.next_id, h.next_id);
+    var at = size_of(IndexHeader);
+    for (k in 0..h.count)
+    {
+        if (at + size_of(IndexEntry) > len(bytes) || db.prior_count >= MAX_ASSETS) { return; }
+        let e2 = slice(ptr_cast(IndexEntry, bytes[at..].ptr), 1)[0];
+        at += size_of(IndexEntry);
+        let plen = u64(e2.path_len);
+        if (plen >= u64(PATH_CAP) || at + plen > len(bytes)) { return; }
+        let i = db.prior_count;
+        db.prior_id[i] = e2.id;
+        db.prior_size[i] = e2.size;
+        db.prior_mtime[i] = e2.mtime;
+        db.prior_hash[i] = e2.hash;
+        db.prior_flags[i] = e2.flags & 1;
+        let base = u64(i) * u64(PATH_CAP);
+        for (c in 0..plen) { db.prior_path[base + c] = bytes[at + c]; }
+        db.prior_path_len[i] = trunc(u16, plen);
+        db.prior_count += 1;
+        db.next_id = max(db.next_id, e2.id + 1);
+        at += (plen + 7) & ~u64(7);
+    }
+}
+
+fn under_any_root(db: *const Db, p: []const u8) -> bool { return root_of(db, p) != NONE; }
+
+// Writes the live records, and what the index knew of files outside our
+// roots (other programs' assets), to a temporary file moved over the index.
+pub fn save_index(db: *Db) -> bool
+{
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    let most = u64(db.count + db.prior_count) * (size_of(IndexEntry) + u64(PATH_CAP) + 8);
+    let bytes = mem.alloc(&arena, u8, size_of(IndexHeader) + most);
+    var at = size_of(IndexHeader);
+    var count: u32 = 0;
+    for (s in 0..db.count)
+    {
+        if (!db.alive[s] || db.id[s] == NONE) { continue; }
+        at = put_entry(
+            bytes,
+            at,
+            db.id[s],
+            u32(u1(db.hash_valid[s])),
+            db.size[s],
+            db.mtime[s],
+            db.hash[s],
+            path_at(db, s),
+        );
+        count += 1;
+    }
+    for (i in 0..db.prior_count)
+    {
+        let p = prior_path_at(db, i);
+        if ((db.prior_flags[i] & 2) != 0 || under_any_root(db, p)) { continue; }
+        at = put_entry(
+            bytes,
+            at,
+            db.prior_id[i],
+            db.prior_flags[i] & 1,
+            db.prior_size[i],
+            db.prior_mtime[i],
+            db.prior_hash[i],
+            p,
+        );
+        count += 1;
+    }
+    slice(ptr_cast(IndexHeader, bytes.ptr), 1)[0] = {
+        magic = INDEX_MAGIC,
+        version = INDEX_VERSION,
+        count = count,
+        next_id = db.next_id,
+    };
+    var file: [PATH_CAP]u8 = undefined;
+    let n = index_path(db, file[..]);
+    var tmp: [PATH_CAP]u8 = undefined;
+    let m = join(tmp[..], root_path(&db.cache_dir), "assetdb.index.partial");
+    if (fs.write_file(tmp[0..m], bytes[0..at]) != fs.Error.ok) { return false; }
+    return replace_file(tmp[0..m], file[0..n]);
+}
+
+fn put_entry(
+    bytes: []u8,
+    at: u64,
+    id: u32,
+    flags: u32,
+    size: u64,
+    mtime: u64,
+    hash: u32x2,
+    p: []const u8,
+) -> u64
+{
+    slice(ptr_cast(IndexEntry, bytes[at..].ptr), 1)[0] = {
+        id = id,
+        flags = flags,
+        size = size,
+        mtime = mtime,
+        hash = hash,
+        path_len = trunc(u32, len(p)),
+        _pad = 0,
+    };
+    let body = at + size_of(IndexEntry);
+    for (i in 0..len(p)) { bytes[body + i] = p[i]; }
+    for (i in len(p)..((len(p) + 7) & ~u64(7))) { bytes[body + i] = 0; }
+    return body + ((len(p) + 7) & ~u64(7));
+}
+
+// ---------------------------------------------------------------------------
+// Scanning
+
+// Lists root `r`'s tree: records for new files go into db.fresh, records
+// whose file changed size or time are marked modified, and every record
+// found is marked seen.
+fn walk_root(db: *Db, r: u32, fresh_in: u32) -> (u32, u32)
+{
+    var files: u32 = 0;
+    var fresh = fresh_in;
+    var depth: u32 = 0;
+    let root = root_path(&db.roots[r]);
+    db.dir_len[0] = trunc(u32, copy_text(db.dirs[0..u64(PATH_CAP)], root));
+    depth = 1;
+    var name: [PATH_CAP]u8 = undefined;
+    var full: [PATH_CAP]u8 = undefined;
+    var f = Finder{ handle = INVALID, .. };
+    while (depth > 0)
+    {
+        depth -= 1;
+        let base = u64(depth) * u64(PATH_CAP);
+        var dir: [PATH_CAP]u8 = undefined;
+        let dn = copy_text(dir[..], db.dirs[base..base + u64(db.dir_len[depth])]);
+        if (!find_first(dir[0..dn], &f)) { continue; }
+        while (find_next(&f))
+        {
+            let nn = found_name(&f, name[..]);
+            let n = join(full[..], dir[0..dn], name[0..u64(nn)]);
+            if (nn == 0 || n == 0) { continue; }
+            let p = full[0..n];
+            if (found_is_dir(&f))
+            {
+                // hidden folders, ".git" and the like, and build output stay out
+                if (found_is_hidden(&f)
+                    || name[0] == '.'
+                    || same_path(name[0..u64(nn)], "lane-out"))
+                {
+                    continue;
+                }
+                if (depth < DIR_STACK)
+                {
+                    let at = u64(depth) * u64(PATH_CAP);
+                    db.dir_len[depth] = trunc(u32, copy_text(db.dirs[at..at + u64(PATH_CAP)], p));
+                    depth += 1;
+                }
+                continue;
+            }
+            if (!is_asset_path(p)) { continue; }
+            files += 1;
+            let size = found_size(&f);
+            let mtime = found_mtime(&f);
+            let s = find_path_slot(db, p);
+            if (s != NONE)
+            {
+                db.seen[s] = true;
+                if (db.size[s] != size || db.mtime[s] != mtime) { modified(db, s, size, mtime, 0); }
+                continue;
+            }
+            let made = add_record(db, r, p, size, mtime);
+            if (made != NONE && fresh < MAX_ASSETS)
+            {
+                db.fresh[fresh] = made;
+                fresh += 1;
+            }
+        }
+        find_close(&f);
+    }
+    return (files, fresh);
+}
+
+// After walking the roots in `mask`: new files take the ids of records that
+// went with the same size and write time (renamed outside the watcher, or
+// between runs), or the index's id for their path, or a new one. Records not
+// seen are gone.
+fn settle(db: *Db, mask: u32, fresh: u32)
+{
+    // Renamed: a record not seen, of the same kind, size and time.
+    for (k in 0..fresh)
+    {
+        let f = db.fresh[k];
+        for (s in 0..db.count)
+        {
+            if (!db.alive[s]
+                || db.seen[s]
+                || db.id[s] == NONE
+                || ((mask >> u32(db.root[s])) & 1) == 0)
+            {
+                continue;
+            }
+            if (db.kind[s] == db.kind[f] && db.size[s] == db.size[f] && db.mtime[s] == db.mtime[f])
+            {
+                var old: [PATH_CAP]u8 = undefined;
+                let on = cache_of(db, s, old[..]);
+                adopt(db, f, s);
+                note(db, .renamed, f, false);
+                queue_job_moved(db, f, false, old[0..on]);
+                break;
+            }
+        }
+    }
+    // Gone.
+    for (s in 0..db.count)
+    {
+        if (db.alive[s] && !db.seen[s] && ((mask >> u32(db.root[s])) & 1) != 0)
+        {
+            note(db, .removed, s, false);
+            drop_record(db, s);
+        }
+    }
+    // New: the index's id for the path, a renamed file's from the index, or a new id.
+    for (k in 0..fresh)
+    {
+        let f = db.fresh[k];
+        if (!db.alive[f] || db.id[f] != NONE) { continue; }
+        var match = NONE;
+        for (i in 0..db.prior_count)
+        {
+            if ((db.prior_flags[i] & 2) == 0 && same_path(prior_path_at(db, i), path_at(db, f)))
+            {
+                match = i;
+                break;
+            }
+        }
+        if (match == NONE)
+        {
+            for (i in 0..db.prior_count)
+            {
+                if ((db.prior_flags[i] & 2) == 0
+                    && db.prior_size[i] == db.size[f]
+                    && db.prior_mtime[i] == db.mtime[f]
+                    && !stat(prior_path_at(db, i)).exists)
+                {
+                    match = i;
+                    break;
+                }
+            }
+        }
+        var id = db.next_id;
+        if (match != NONE)
+        {
+            db.prior_flags[match] |= 2;
+            id = db.prior_id[match];
+            if (find_slot(db, id) != NONE) { id = db.next_id; }   // taken already
+            if ((db.prior_flags[match] & 1) != 0
+                && db.prior_size[match] == db.size[f]
+                && db.prior_mtime[match] == db.mtime[f])
+            {
+                db.hash[f] = db.prior_hash[match];
+                db.hash_valid[f] = true;
+            }
+        }
+        set_id(db, f, id);
+        note(db, .added, f, false);
+        queue_job(db, f, false);
+    }
+    rebuild_lookups(db);
+}
+
+// Record f (new, no id) takes over record s (gone): its id and what is known
+// of its contents, which have not changed.
+fn adopt(db: *Db, f: u32, s: u32)
+{
+    db.id[f] = db.id[s];
+    db.hash[f] = db.hash[s];
+    db.hash_valid[f] = db.hash_valid[s];
+    db.info[f] = db.info[s];
+    db.info_valid[f] = db.info_valid[s];
+    db.generation[f] = db.generation[s] + 1;
+    db.thumb[f] = db.thumb[s];
+    db.thumb_slot[f] = db.thumb_slot[s];
+    db.thumb_gen[f] = db.generation[f];   // the same picture
+    db.thumb_req[f] = db.generation[f];
+    if (db.thumb_slot[f] != 0) { db.atlas.owner[db.thumb_slot[f]] = f; }
+    db.thumb_slot[s] = 0;
+    drop_record(db, s);
+    rebuild_lookups(db);
+}
+
+fn scan(db: *Db, mask: u32)
+{
+    let t0 = time.now_ns();
+    for (s in 0..db.count)
+    {
+        db.seen[s] = !db.alive[s] || ((mask >> u32(db.root[s])) & 1) == 0;
+    }
+    var fresh: u32 = 0;
+    var files: u32 = 0;
+    for (r in 0..db.root_count)
+    {
+        if (((mask >> r) & 1) != 0)
+        {
+            let (seen_files, now_fresh) = walk_root(db, r, fresh);
+            files += seen_files;
+            fresh = now_fresh;
+        }
+    }
+    settle(db, mask, fresh);
+    db.stats.scanned = files;
+    db.stats.scan_ns = time.now_ns() - t0;
+}
+
+// ---------------------------------------------------------------------------
+// Opening and closing
+
+fn make_root(out: *Root, p: []const u8) -> bool
+{
+    out.len = full_path(p, out.path[..]);
+    // no trailing separator (C:\ keeps its own)
+    while (out.len > 3 && (out.path[out.len - 1] == '\\' || out.path[out.len - 1] == '/'))
+    {
+        out.len -= 1;
+    }
+    return out.len > 0;
+}
+
+// Opens the database on `roots` (folders; relative to the working folder or
+// absolute), with Desc's defaults. See open_with.
+pub fn open(arena: *mem.Arena, roots: []const []const u8) -> (*Db, bool)
+{
+    return open_with(arena, roots, { .. });
+}
+
+// Reads the index, lists every root (the records' ids, sizes and times), and
+// starts the threads: the converter checks every cache (converting the stale
+// ones when desc.auto_convert), the watcher watches the roots, and the
+// thumbnail thread waits for requests. Everything lives in `arena`, which
+// must outlive close(). False when a root cannot be resolved.
+pub fn open_with(arena: *mem.Arena, roots: []const []const u8, desc: Desc) -> (*Db, bool)
+{
+    let t0 = time.now_ns();
+    let db = &mem.alloc(arena, Db, 1)[0];
+    db.desc = desc;
+    db.arena = arena;
+    db.next_id = 1;
+    var ok = len(roots) <= u64(MAX_ROOTS);
+    for (r in 0..min(len(roots), u64(MAX_ROOTS)))
+    {
+        if (make_root(&db.roots[db.root_count], roots[r]))
+        {
+            db.root_count += 1;
+        }
+        else
+        {
+            ok = false;
+        }
+    }
+    let dir = select(len(desc.cache_dir) > 0, desc.cache_dir, asset.default_cache_dir());
+    if (!make_root(&db.cache_dir, dir)) { ok = false; }
+    make_dirs(root_path(&db.cache_dir));
+    db.thumb_dir.len = trunc(u32, join(db.thumb_dir.path[..], root_path(&db.cache_dir), "thumbs"));
+    make_dirs(root_path(&db.thumb_dir));
+
+    let n = u64(MAX_ASSETS);
+    db.alive = mem.alloc(arena, bool, n);
+    db.id = mem.alloc(arena, u32, n);
+    db.kind = mem.alloc(arena, Kind, n);
+    db.root = mem.alloc(arena, u8, n);
+    db.path = mem.alloc(arena, u8, n * u64(PATH_CAP));
+    db.path_len = mem.alloc(arena, u16, n);
+    db.size = mem.alloc(arena, u64, n);
+    db.mtime = mem.alloc(arena, u64, n);
+    db.hash = mem.alloc(arena, u32x2, n);
+    db.hash_valid = mem.alloc(arena, bool, n);
+    db.cache = mem.alloc(arena, Cache, n);
+    db.info = mem.alloc(arena, Info, n);
+    db.info_valid = mem.alloc(arena, bool, n);
+    db.state = mem.alloc(arena, State, n);
+    db.message = mem.alloc(arena, u8, n * u64(MESSAGE_CAP));
+    db.message_len = mem.alloc(arena, u32, n);
+    db.generation = mem.alloc(arena, u32, n);
+    db.changed_ns = mem.alloc(arena, u64, n);
+    db.latency_ns = mem.alloc(arena, u64, n);
+    db.convert_ns = mem.alloc(arena, u64, n);
+    db.want_job = mem.alloc(arena, bool, n);
+    db.job_force = mem.alloc(arena, bool, n);
+    db.seen = mem.alloc(arena, bool, n);
+    db.thumb = mem.alloc(arena, ThumbState, n);
+    db.thumb_slot = mem.alloc(arena, u32, n);
+    db.thumb_gen = mem.alloc(arena, u32, n);
+    db.thumb_req = mem.alloc(arena, u32, n);
+    db.by_id = mem.alloc(arena, u32, u64(LOOKUP));
+    db.by_path = mem.alloc(arena, u32, u64(LOOKUP));
+    db.prior_id = mem.alloc(arena, u32, n);
+    db.prior_size = mem.alloc(arena, u64, n);
+    db.prior_mtime = mem.alloc(arena, u64, n);
+    db.prior_hash = mem.alloc(arena, u32x2, n);
+    db.prior_flags = mem.alloc(arena, u32, n);
+    db.prior_path = mem.alloc(arena, u8, n * u64(PATH_CAP));
+    db.prior_path_len = mem.alloc(arena, u16, n);
+    db.changes = mem.alloc(arena, Change, u64(MAX_CHANGES));
+    db.fresh = mem.alloc(arena, u32, n);
+    db.dirs = mem.alloc(arena, u8, u64(DIR_STACK) * u64(PATH_CAP));
+    db.dir_len = mem.alloc(arena, u32, u64(DIR_STACK));
+    db.view_ids = mem.alloc(arena, u32, n);
+    db.view_slots = mem.alloc(arena, u32, n);
+    db.view_tmp = mem.alloc(arena, u32, n);
+    db.scratch_pixels = mem.alloc(arena, u32, u64(THUMB_SIZE) * u64(THUMB_SIZE));
+
+    db.events = make_ring(arena, Event, EVENT_RING);
+    db.jobs = make_ring(arena, Job, JOB_RING);
+    db.results = make_ring(arena, JobResult, RESULT_RING);
+    db.thumb_jobs = make_ring(arena, ThumbJob, THUMB_RING);
+    db.thumb_done = make_ring(arena, ThumbDone, THUMB_DONE_RING);
+    db.free_pixels = make_ring(arena, u32, PIXEL_BUFFERS * 2);
+
+    load_index(db);
+    let all = (u32(1) << db.root_count) - 1;
+    // Jobs go into the ring before the converter starts: nothing waits.
+    db.worker.wake = make_event(false);
+    scan(db, all);
+    save_index(db);
+    db.stats.open_ns = time.now_ns() - t0;
+
+    // The converter.
+    db.worker.jobs = &db.jobs;
+    db.worker.results = &db.results;
+    db.worker.threads = select(
+        desc.convert_threads > 0,
+        desc.convert_threads,
+        max(processor_count() / 2, 1),
+    );
+    db.work_thread = cpu.spawn(arena, worker_loop, &db.worker);
+    db.working = true;
+
+    // The watcher.
+    if (desc.watch && db.root_count > 0)
+    {
+        let w = &db.watcher;
+        w.stop = make_event(true);
+        w.quiet_ns = u64(max(desc.quiet_ms, 1)) * 1000000;
+        w.root_count = db.root_count;
+        for (r in 0..db.root_count) { w.roots[r] = db.roots[r]; }
+        w.events = &db.events;
+        w.pending = mem.alloc(arena, Pending, u64(MAX_PENDING));
+        w.buffers = mem.alloc(arena, u8, u64(db.root_count) * u64(NOTIFY_BYTES));
+        db.watch_thread = cpu.spawn(arena, watch_loop, w);
+        db.watching = true;
+    }
+
+    // The thumbnails.
+    if (desc.thumbnails)
+    {
+        let t = &db.thumbs;
+        t.wake = make_event(false);
+        t.validation = desc.validation;
+        t.per_second = max(desc.thumbs_per_second, 1);
+        t.jobs = &db.thumb_jobs;
+        t.done = &db.thumb_done;
+        t.free = &db.free_pixels;
+        t.pixels = mem.alloc(arena, u32, u64(PIXEL_BUFFERS) * u64(THUMB_SIZE) * u64(THUMB_SIZE));
+        t.deferred = mem.alloc(arena, ThumbJob, u64(DEFERRED));
+        for (b in 0..PIXEL_BUFFERS)
+        {
+            var index = b;   // (the address of a loop variable is not usable in the interpreter)
+            push(u32, &db.free_pixels, &index);
+        }
+        db.thumb_thread = cpu.spawn(arena, thumbs_loop, t);
+        db.thumbing = true;
+    }
+    update_counts(db);
+    return (db, ok);
+}
+
+// Stops the threads (a conversion under way finishes first), saves the index
+// and frees the atlas (waiting for the renderer). The arena stays the caller's.
+pub fn close(db: *Db)
+{
+    if (db.watching)
+    {
+        cpu.atomic_store(&db.watcher.quit, 1, .release);
+        signal(db.watcher.stop);
+        cpu.join(db.watch_thread);
+        close_handle(db.watcher.stop);
+        db.watching = false;
+    }
+    if (db.working)
+    {
+        cpu.atomic_store(&db.worker.quit, 1, .release);
+        signal(db.worker.wake);
+        cpu.join(db.work_thread);
+        close_handle(db.worker.wake);
+        db.working = false;
+    }
+    if (db.thumbing)
+    {
+        cpu.atomic_store(&db.thumbs.quit, 1, .release);
+        signal(db.thumbs.wake);
+        cpu.join(db.thumb_thread);
+        close_handle(db.thumbs.wake);
+        db.thumbing = false;
+    }
+    // Results that came in meanwhile (hashes for the index).
+    drain_results(db);
+    save_index(db);
+    destroy_atlas(&db.atlas);
+}
+
+// Thumbnails go into an atlas on r's device, for draw2d (thumbnail()). Once,
+// after open; close() frees it (before render.destroy).
+pub fn attach(db: *Db, r: *render.Renderer) -> bool
+{
+    return make_atlas(&db.atlas, r, db.scratch_pixels);
+}
+
+// ---------------------------------------------------------------------------
+// Polling
+
+// Once a frame: takes what the threads sent, queues work, uploads finished
+// thumbnails (desc.uploads_per_poll at most), and returns what changed since
+// the last poll. Never waits.
+pub fn poll(db: *Db) -> []const Change
+{
+    let t0 = time.now_ns();
+    // What the last poll returned goes; what came since (rescan, convert) stays.
+    let kept = db.change_count - db.change_base;
+    for (i in 0..kept) { db.changes[i] = db.changes[db.change_base + i]; }
+    db.change_count = kept;
+    db.frame += 1;
+    drain_events(db);
+    if (db.wanting > 0) { retry_jobs(db); }
+    let t1 = time.now_ns();
+    drain_results(db);
+    let t2 = time.now_ns();
+    drain_thumbs(db);
+    let t3 = time.now_ns();
+    if (db.change_count > 0) { update_counts(db); }
+    let ns = time.now_ns() - t0;
+    if (ns > db.stats.poll_max_ns)
+    {
+        db.stats.worst_poll = db.frame;
+        db.stats.worst_parts = u64x4(t1 - t0, t2 - t1, t3 - t2, time.now_ns() - t3);
+    }
+    db.stats.poll_ns = ns;
+    db.stats.poll_max_ns = max(db.stats.poll_max_ns, ns);
+    db.stats.poll_total_ns += ns;
+    db.stats.polls += 1;
+    db.change_base = db.change_count;
+    return db.changes[0..u64(db.change_count)];
+}
+
+fn update_counts(db: *Db)
+{
+    var q: u32 = 0;
+    var c: u32 = 0;
+    var r: u32 = 0;
+    var f: u32 = 0;
+    for (s in 0..db.count)
+    {
+        if (!db.alive[s]) { continue; }
+        let st = db.state[s];
+        q += u32(u1(st == .queued));
+        c += u32(u1(st == .converting));
+        r += u32(u1(st == .ready));
+        f += u32(u1(st == .failed));
+    }
+    db.stats.queued = q;
+    db.stats.converting = c;
+    db.stats.ready = r;
+    db.stats.errors = f;
+}
+
+fn drain_events(db: *Db)
+{
+    while (true)
+    {
+        let (e, got) = peek(Event, &db.events);
+        if (!got) { return; }
+        db.stats.events += 1;
+        handle_event(db, e);
+        release(&db.events);
+    }
+}
+
+fn handle_event(db: *Db, e: *const Event)
+{
+    let p = e.path[0..u64(e.path_len)];
+    switch (e.kind)
+    {
+        case .rescan:
+        {
+            db.stats.rescans += 1;
+            if (u32(e.root) < db.root_count) { scan(db, u32(1) << u32(e.root)); }
+        }
+        case .removed:
+        {
+            let s = find_path_slot(db, p);
+            if (s != NONE)
+            {
+                note(db, .removed, s, false);
+                drop_record(db, s);
+                rebuild_lookups(db);
+            }
+        }
+        case .renamed:
+        {
+            let from = e.from[0..u64(e.from_len)];
+            let s = find_path_slot(db, from);
+            if (s == NONE)
+            {
+                changed(db, e, p);
+                return;
+            }
+            let to_root = root_of(db, p);
+            if (to_root == NONE)                 // moved out of every root
+            {
+                note(db, .removed, s, false);
+                drop_record(db, s);
+                rebuild_lookups(db);
+                return;
+            }
+            let there = find_path_slot(db, p);   // renamed over another record's file
+            if (there != NONE && there != s)
+            {
+                note(db, .removed, there, false);
+                drop_record(db, there);
+            }
+            var old: [PATH_CAP]u8 = undefined;
+            let on = cache_of(db, s, old[..]);
+            set_path(db, s, p);
+            db.kind[s] = kind_of_path(p);
+            db.root[s] = trunc(u8, to_root);
+            db.generation[s] += 1;
+            db.changed_ns[s] = e.first_ns;
+            db.layout_version += 1;
+            rebuild_lookups(db);
+            note(db, .renamed, s, false);
+            if (db.size[s] != e.size || db.mtime[s] != e.mtime)
+            {
+                db.size[s] = e.size;
+                db.mtime[s] = e.mtime;
+                db.hash_valid[s] = false;
+            }
+            queue_job_moved(db, s, false, old[0..on]);
+        }
+        case .changed: { changed(db, e, p); }
+    }
+}
+
+fn changed(db: *Db, e: *const Event, p: []const u8)
+{
+    let s = find_path_slot(db, p);
+    if (s != NONE)
+    {
+        // An event that changed nothing we keep (attributes, a touch of the folder).
+        if (db.size[s] == e.size && db.mtime[s] == e.mtime && db.state[s] == .ready) { return; }
+        modified(db, s, e.size, e.mtime, e.first_ns);
+        return;
+    }
+    let r = root_of(db, p);
+    if (r == NONE) { return; }
+    let made = add_record(db, r, p, e.size, e.mtime);
+    if (made == NONE) { return; }
+    db.fresh[0] = made;
+    db.changed_ns[made] = e.first_ns;
+    settle_new(db, made);
+}
+
+// A file the watcher found: an id as settle gives one (without a rescan).
+fn settle_new(db: *Db, f: u32)
+{
+    var id = db.next_id;
+    for (i in 0..db.prior_count)
+    {
+        if ((db.prior_flags[i] & 2) == 0 && same_path(prior_path_at(db, i), path_at(db, f)))
+        {
+            db.prior_flags[i] |= 2;
+            if (find_slot(db, db.prior_id[i]) == NONE) { id = db.prior_id[i]; }
+            break;
+        }
+    }
+    set_id(db, f, id);
+    note(db, .added, f, false);
+    queue_job(db, f, false);
+}
+
+fn drain_results(db: *Db)
+{
+    while (true)
+    {
+        let (r, got) = peek(JobResult, &db.results);
+        if (!got) { return; }
+        handle_result(db, r);
+        release(&db.results);
+    }
+}
+
+fn handle_result(db: *Db, r: *const JobResult)
+{
+    let s = r.slot;
+    if (s >= db.count || !db.alive[s] || db.id[s] != r.id || db.generation[s] != r.generation)
+    {
+        return;   // for a version of the file that has changed since
+    }
+    if (r.hash_valid && r.size == db.size[s] && r.mtime == db.mtime[s])
+    {
+        db.hash[s] = r.hash;
+        db.hash_valid[s] = true;
+    }
+    db.cache[s] = r.cache;
+    if (r.info_valid)
+    {
+        db.info[s] = r.info;
+        db.info_valid[s] = true;
+    }
+    switch (r.outcome)
+    {
+        case .started:
+        {
+            db.state[s] = .converting;
+            note(db, .converting, s, false);
+        }
+        case .ready:
+        {
+            db.state[s] = .ready;
+            let now = time.now_ns();
+            if (r.converted)
+            {
+                db.convert_ns[s] = r.convert_ns;
+                db.stats.converted += 1;
+                db.stats.last_convert_ns = r.convert_ns;
+            }
+            if (db.changed_ns[s] != 0)
+            {
+                db.latency_ns[s] = now - db.changed_ns[s];
+                db.stats.last_latency_ns = db.latency_ns[s];
+                db.changed_ns[s] = 0;
+            }
+            note(db, .ready, s, r.converted);
+        }
+        case .stale:
+        {
+            db.state[s] = .none;
+        }
+        case .failed:
+        {
+            db.state[s] = .failed;
+            set_record_message(db, s, r.message[0..u64(r.message_len)]);
+            db.stats.failed += 1;
+            note(db, .failed, s, false);
+        }
+    }
+}
+
+fn drain_thumbs(db: *Db)
+{
+    if (!db.thumbing) { return; }
+    let budget = min(db.desc.uploads_per_poll, MAX_UPLOADS);
+    var uploaded: u32 = 0;
+    let t0 = time.now_ns();
+    while (true)
+    {
+        let (d, got) = peek(ThumbDone, &db.thumb_done);
+        if (!got) { break; }
+        let s = d.slot;
+        let current = s < db.count
+            && db.alive[s]
+            && db.id[s] == d.id
+            && db.generation[s] == d.generation;
+        if (current && d.ok && db.atlas.ready)
+        {
+            if (uploaded >= budget || !batch_room(&db.atlas)) { break; }   // next poll
+            var k = db.thumb_slot[s];
+            var placed = k != 0;
+            if (!placed)
+            {
+                let (got_k, evicted, ok) = take_slot(&db.atlas, s, db.frame);
+                if (ok)
+                {
+                    k = got_k;
+                    placed = true;
+                    if (evicted != NONE && evicted < db.count)
+                    {
+                        db.thumb_slot[evicted] = 0;
+                        db.thumb[evicted] = .none;
+                        db.thumb_req[evicted] = NONE;
+                    }
+                }
+            }
+            if (placed)
+            {
+                upload(&db.atlas, k, thumb_pixels(&db.thumbs, d.buffer));
+                uploaded += 1;
+                db.thumb_slot[s] = k;
+                db.thumb[s] = .ready;
+                db.thumb_gen[s] = d.generation;
+                note(db, .thumbnail, s, false);
+            }
+            else
+            {
+                // more thumbnails asked for in one frame than the atlas holds
+                db.thumb[s] = .none;
+            }
+        }
+        else if (current && d.ok)
+        {
+            db.thumb[s] = .ready;   // no atlas: the file is written, nothing to show
+            db.thumb_gen[s] = d.generation;
+            note(db, .thumbnail, s, false);
+        }
+        else if (current)
+        {
+            db.thumb[s] = .failed;
+        }
+        if (d.ok)
+        {
+            db.stats.last_thumb_ns = d.ns;
+            if (d.rendered) { db.stats.thumbs_rendered += 1; } else { db.stats.thumbs_loaded += 1; }
+        }
+        else
+        {
+            db.stats.thumbs_failed += 1;
+        }
+        if (d.buffer != NONE) { push(u32, &db.free_pixels, &d.buffer); }
+        release(&db.thumb_done);
+    }
+    flush_batch(&db.atlas);
+    db.stats.uploads = db.atlas.uploads;
+    if (uploaded > 0) { db.stats.upload_ns = time.now_ns() - t0; }
+}
+
+// ---------------------------------------------------------------------------
+// Queries
+
+pub struct Record
+{
+    id: u32,
+    kind: Kind,
+    state: State,
+    cache: Cache,
+    thumb: ThumbState,
+    generation: u32,
+    path: []const u8,
+    name: []const u8,   // the file name
+    stem: []const u8,   // the file name without its extension: what a browser shows
+    size: u64,
+    mtime: u64,         // FILETIME (100 ns units since 1601)
+    hash: u32x2,
+    hash_valid: bool,
+    info: Info,
+    info_valid: bool,
+    message: []const u8,
+    latency_ns: u64,    // its last change, first file event -> ready
+    convert_ns: u64,    // its last conversion
+}
+
+pub fn get(db: *const Db, id: u32) -> (Record, bool)
+{
+    let s = find_slot(db, id);
+    if (s == NONE) { return ({ .. }, false); }
+    let p = path_at(db, s);
+    let at = u64(s) * u64(MESSAGE_CAP);
+    return (
+        {
+            id = id,
+            kind = db.kind[s],
+            state = db.state[s],
+            cache = db.cache[s],
+            thumb = db.thumb[s],
+            generation = db.generation[s],
+            path = p,
+            name = file_name(p),
+            stem = stem(p),
+            size = db.size[s],
+            mtime = db.mtime[s],
+            hash = db.hash[s],
+            hash_valid = db.hash_valid[s],
+            info = db.info[s],
+            info_valid = db.info_valid[s],
+            message = db.message[at..at + u64(db.message_len[s])],
+            latency_ns = db.latency_ns[s],
+            convert_ns = db.convert_ns[s],
+        },
+        true,
+    );
+}
+
+// The record of the file at `path` (absolute, or relative to the working folder).
+pub fn find(db: *const Db, path: []const u8) -> u32
+{
+    var full: [PATH_CAP]u8 = undefined;
+    let n = full_path(path, full[..]);
+    var s = find_path_slot(db, path);
+    if (n > 0) { s = find_path_slot(db, full[0..u64(n)]); }
+    if (s == NONE) { return NONE; }
+    return db.id[s];
+}
+
+pub fn record_count(db: *const Db) -> u32 { return db.live; }
+
+// The cache (a .lasset) a ready record loads from; the bytes written into out.
+pub fn cache_path(db: *const Db, id: u32, out: []u8) -> u64
+{
+    let s = find_slot(db, id);
+    if (s == NONE) { return 0; }
+    return cache_of(db, s, out);
+}
+
+pub enum Sort : u8 { name, size, date }
+
+pub enum KindFilter : u8 { any, glb, lasset }
+
+pub struct Filter
+{
+    text: []const u8,   // the name contains it (ASCII case ignored); empty: any
+    kind: KindFilter = .any,
+    sort: Sort = .name,
+    descending: bool = false,
+}
+
+fn contains_nocase(hay: []const u8, needle: []const u8) -> bool
+{
+    if (len(needle) == 0) { return true; }
+    if (len(needle) > len(hay)) { return false; }
+    for (i in 0..len(hay) - len(needle) + 1)
+    {
+        var same = true;
+        for (k in 0..len(needle))
+        {
+            var a = hay[i + k];
+            var b = needle[k];
+            if (a >= 'A' && a <= 'Z') { a += 32; }
+            if (b >= 'A' && b <= 'Z') { b += 32; }
+            if (a != b)
+            {
+                same = false;
+                break;
+            }
+        }
+        if (same) { return true; }
+    }
+    return false;
+}
+
+fn name_less(a: []const u8, b: []const u8) -> i32
+{
+    let n = min(len(a), len(b));
+    for (i in 0..n)
+    {
+        var x = a[i];
+        var y = b[i];
+        if (x >= 'A' && x <= 'Z') { x += 32; }
+        if (y >= 'A' && y <= 'Z') { y += 32; }
+        if (x != y) { return select(x < y, -1, 1); }
+    }
+    if (len(a) == len(b)) { return 0; }
+    return select(len(a) < len(b), -1, 1);
+}
+
+// Slot a before slot b in the view's order (ties by id, so the order is total).
+fn before(db: *const Db, f: *const Filter, a: u32, b: u32) -> bool
+{
+    var c: i32 = 0;
+    switch (f.sort)
+    {
+        case .name: { c = name_less(file_name(path_at(db, a)), file_name(path_at(db, b))); }
+        case .size:
+        {
+            c = select(db.size[a] < db.size[b], -1, select(db.size[a] > db.size[b], 1, 0));
+        }
+        case .date:
+        {
+            c = select(db.mtime[a] < db.mtime[b], -1, select(db.mtime[a] > db.mtime[b], 1, 0));
+        }
+    }
+    if (f.descending) { c = -c; }
+    if (c == 0) { return db.id[a] < db.id[b]; }
+    return c < 0;
+}
+
+fn same_filter(db: *const Db, f: *const Filter) -> bool
+{
+    let v = &db.view_filter;
+    return db.view_valid
+        && v.kind == f.kind
+        && v.sort == f.sort
+        && v.descending == f.descending
+        && str_equal(v.text, f.text);
+}
+
+fn ends_with_exact(s: []const u8, suffix: []const u8) -> bool
+{
+    if (len(suffix) > len(s)) { return false; }
+    return str_equal(s[len(s) - len(suffix)..], suffix);
+}
+
+fn str_equal(a: []const u8, b: []const u8) -> bool
+{
+    if (len(a) != len(b)) { return false; }
+    for (i in 0..len(a))
+    {
+        if (a[i] != b[i]) { return false; }
+    }
+    return true;
+}
+
+// The ids of the records `f` lets through, in its order. Kept between calls:
+// rebuilt only when the filter changes or records come, go, move or change.
+pub fn view(db: *Db, f: *const Filter) -> []const u32
+{
+    if (same_filter(db, f) && db.view_version == db.layout_version)
+    {
+        return db.view_ids[0..u64(db.view_count)];
+    }
+    let tn = copy_text(db.view_text[..], f.text);
+    db.view_filter = {
+        text = db.view_text[0..tn],
+        kind = f.kind,
+        sort = f.sort,
+        descending = f.descending,
+    };
+    db.view_valid = true;
+    db.view_version = db.layout_version;
+    var n: u32 = 0;
+    for (s in 0..db.count)
+    {
+        if (!db.alive[s] || db.id[s] == NONE) { continue; }
+        if (f.kind == .glb && db.kind[s] != .glb) { continue; }
+        if (f.kind == .lasset && db.kind[s] != .lasset) { continue; }
+        if (!contains_nocase(file_name(path_at(db, s)), f.text)) { continue; }
+        db.view_slots[n] = s;
+        n += 1;
+    }
+    // A bottom-up merge sort (stable).
+    var src = db.view_slots;
+    var dst = db.view_tmp;
+    var width: u32 = 1;
+    let vf = &db.view_filter;
+    while (width < n)
+    {
+        var lo: u32 = 0;
+        while (lo < n)
+        {
+            let mid = min(lo + width, n);
+            let hi = min(lo + width * 2, n);
+            var i = lo;
+            var j = mid;
+            var k = lo;
+            while (k < hi)
+            {
+                if (i < mid && (j >= hi || !before(db, vf, src[j], src[i])))
+                {
+                    dst[k] = src[i];
+                    i += 1;
+                }
+                else
+                {
+                    dst[k] = src[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            lo = hi;
+        }
+        let t = src;
+        src = dst;
+        dst = t;
+        width *= 2;
+    }
+    for (k in 0..n) { db.view_ids[k] = db.id[src[k]]; }
+    db.view_count = n;
+    return db.view_ids[0..u64(n)];
+}
+
+// ---------------------------------------------------------------------------
+// Thumbnails
+
+pub struct Thumb
+{
+    texture: u32,   // a draw2d texture (gpu.texture of the atlas); 0 without attach()
+    uv: f32x4,      // the part of it to draw: draw2d.image(b, texture, x, y, w, h, uv, ...)
+    shown: bool,    // the asset's own picture (else a placeholder)
+    state: ThumbState,
+}
+
+// Asks the thumbnail thread for the record's thumbnail (its file, or a render).
+// thumbnail() does this for records shown; without attach() it writes the file only.
+pub fn request_thumbnail(db: *Db, id: u32) -> bool
+{
+    let s = find_slot(db, id);
+    if (s == NONE || !db.thumbing || db.state[s] != .ready) { return false; }
+    if (db.thumb_req[s] == db.generation[s]) { return true; }   // asked already
+    let (j, room) = reserve(ThumbJob, &db.thumb_jobs);
+    if (!room) { return false; }
+    j.slot = s;
+    j.id = id;
+    j.generation = db.generation[s];
+    j.key = thumb_key(db, s);
+    j.path_len = trunc(u16, cache_of(db, s, j.path[..]));
+    j.thumb_len = trunc(u16, thumb_path_into(j.thumb[..], root_path(&db.thumb_dir), j.key));
+    commit(&db.thumb_jobs);
+    signal(db.thumbs.wake);
+    db.thumb_req[s] = db.generation[s];
+    if (db.thumb[s] != .ready || db.thumb_gen[s] != db.generation[s]) { db.thumb[s] = .loading; }
+    return true;
+}
+
+// The record's thumbnail for this frame: its picture in the atlas, or a
+// placeholder while it is on its way (or failed). Asking keeps it in the
+// atlas (least recently asked-for thumbnails make room for new ones) and asks
+// for it when it is missing or of an older version of the file.
+pub fn thumbnail(db: *Db, id: u32) -> Thumb
+{
+    var t = Thumb{
+        texture = db.atlas.texture,
+        uv = slot_uv(SLOT_PENDING),
+        shown = false,
+        state = .none,
+    };
+    let s = find_slot(db, id);
+    if (s == NONE) { return t; }
+    t.state = db.thumb[s];
+    let k = db.thumb_slot[s];
+    if (k != 0) { db.atlas.used[k] = db.frame; }
+    if (db.atlas.ready && db.state[s] == .ready && db.thumb_req[s] != db.generation[s])
+    {
+        request_thumbnail(db, id);
+        t.state = db.thumb[s];
+    }
+    if (k != 0)
+    {
+        t.uv = slot_uv(k);
+        t.shown = true;
+    }
+    else if (db.thumb[s] == .failed || db.state[s] == .failed)
+    {
+        t.uv = slot_uv(SLOT_FAILED);
+    }
+    return t;
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+
+// Converts the record again (force: even when its cache is current).
+pub fn convert(db: *Db, id: u32, force: bool) -> bool
+{
+    let s = find_slot(db, id);
+    if (s == NONE || db.kind[s] != .glb) { return false; }
+    if (force) { db.generation[s] += 1; }
+    queue_job(db, s, force);
+    return true;
+}
+
+// Lists every root again (what the watcher does by itself when a folder
+// changes). What changed comes from the next poll.
+pub fn rescan(db: *Db)
+{
+    scan(db, (u32(1) << db.root_count) - 1);
+    if (db.change_count > 0) { update_counts(db); }
+}
+
+// Opens Explorer with the record's file selected.
+pub fn reveal(db: *const Db, id: u32) -> bool
+{
+    let s = find_slot(db, id);
+    if (s == NONE) { return false; }
+    return reveal_in_explorer(path_at(db, s));
+}
+
+// The record's asset as entities in `w` (eng.scene): its cache is loaded
+// (into `arena`), mounted on `r` the first time its path is spawned (an
+// eng.scene asset record, so .lscene files name the source), and one entity
+// per instance is made under a root named for the file, placed at `place`.
+pub fn spawn(
+    db: *const Db,
+    arena: *mem.Arena,
+    w: *scene.World,
+    r: *render.Renderer,
+    id: u32,
+    place: scene.Transform,
+) -> (scene.Entity, bool)
+{
+    let s = find_slot(db, id);
+    if (s == NONE || db.state[s] != .ready) { return (scene.NO_ENTITY, false); }
+    var cache: [PATH_CAP]u8 = undefined;
+    let n = cache_of(db, s, cache[..]);
+    let (a, e, _) = asset.load(arena, cache[0..n]);
+    if (e != asset.Error.ok) { return (scene.NO_ENTITY, false); }
+    let p = path_at(db, s);
+    var aid = scene.find_asset(w, .file, p);
+    if (aid == scene.NONE)
+    {
+        let (mounted, ok) = scene.mount_asset(w, r, p, &a);
+        if (!ok) { return (scene.NO_ENTITY, false); }
+        aid = mounted;
+    }
+    return scene.spawn_asset_instances(w, &a, aid, stem(p), place);
+}

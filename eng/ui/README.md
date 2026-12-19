@@ -92,6 +92,11 @@ The editor uses docked panels, a toolbar, a status bar, tree rows and icon butto
     (drag across to scrub), `input_text(buf, *length)`;
   - display: `progress`, `plot` (a line of values over a grid);
   - sections: `header` (a collapsible section, open or shut at first).
+  - grids: `image_tile(label, texture, uv, w, caption, detail, selected)`, a
+    square picture (a draw2d texture and a uv rectangle) over a caption and a
+    dim second line, text cut with "..."; `content_width` and `tile_height`
+    lay out columns, and tiles outside the view are placed but not drawn
+    (`samples/assets`' thumbnail grid).
 
   Controls return true when they changed the value (or, for a button, when it
   was clicked). After any widget, `item_activated`, `item_deactivated` and

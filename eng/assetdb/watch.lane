@@ -1,0 +1,304 @@
+// eng.assetdb: the watcher thread.
+//
+// ReadDirectoryChangesW on every root (its whole tree), overlapped, one
+// event per root plus one to quit, all waited on together. Each change to a
+// .glb or .lasset goes into the debouncer (debounce.lane); a path that has
+// been quiet for 100 ms and that nobody has open for writing any more is
+// sent to the main thread (an Event in a ring). A folder appearing, going or
+// being renamed, or the system's buffer overflowing, asks for a rescan of
+// the root instead.
+
+import std.cpu;
+import std.time;
+
+const NOTIFY_BYTES: u32 = 65536;   // per root (ReadDirectoryChangesW's limit for network shares)
+// file name, dir name, size, last write, creation
+const FILTER: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x40;
+const ADDED: u32 = 1;
+const REMOVED: u32 = 2;
+const MODIFIED: u32 = 3;
+const RENAMED_OLD: u32 = 4;
+const RENAMED_NEW: u32 = 5;
+
+pub struct Root
+{
+    len: u32,
+    path: [PATH_CAP]u8,
+}
+
+pub fn root_path(r: *const Root) -> []const u8 { return r.path[0..u64(r.len)]; }
+
+pub struct Watcher
+{
+    quit: u32,
+    stop: u64,                   // an event: set to end the thread at once
+    quiet_ns: u64,
+    root_count: u32,
+    roots: [MAX_ROOTS]Root,
+    events: *Ring,               // Event, to the main thread
+    pending: []Pending,          // the debouncer's entries
+    buffers: []u8,               // NOTIFY_BYTES per root, DWORD aligned
+    rescan_at: [MAX_ROOTS]u64,   // a rescan is due then (0: none)
+    watching: u32,               // roots with a live watch
+    notifications: u64,          // records read
+    sent: u64,
+    busy_retries: u64,           // due files still open for writing
+}
+
+pub fn is_asset_path(p: []const u8) -> bool
+{
+    return ends_with_nocase(p, ".glb") || ends_with_nocase(p, ".lasset");
+}
+
+fn has_extension(p: []const u8) -> bool
+{
+    let name = file_name(p);
+    for (i in 0..len(name))
+    {
+        if (name[i] == '.') { return true; }
+    }
+    return false;
+}
+
+fn emit(
+    w: *Watcher,
+    kind: EventKind,
+    root: u8,
+    path: []const u8,
+    from: []const u8,
+    first: u64,
+) -> bool
+{
+    let (e, room) = reserve(Event, w.events);
+    if (!room) { return false; }
+    e.kind = kind;
+    e.root = root;
+    e.first_ns = first;
+    e.path_len = trunc(u16, copy_text(e.path[..], path));
+    e.from_len = trunc(u16, copy_text(e.from[..], from));
+    e.size = 0;
+    e.mtime = 0;
+    if (kind == .changed || kind == .renamed)
+    {
+        let st = stat(path);
+        e.size = st.size;
+        e.mtime = st.mtime;
+    }
+    commit(w.events);
+    w.sent += 1;
+    return true;
+}
+
+fn rescan_soon(w: *Watcher, root: u32, now: u64)
+{
+    w.rescan_at[root] = now + w.quiet_ns;
+}
+
+// One FILE_NOTIFY_INFORMATION buffer of root `ri`.
+fn parse(w: *Watcher, d: *Debouncer, ri: u32, bytes: []const u8, now: u64)
+{
+    let root = root_path(&w.roots[ri]);
+    var at: u64 = 0;
+    var old: [PATH_CAP]u8 = undefined;
+    var old_len: u64 = 0;
+    var full: [PATH_CAP]u8 = undefined;
+    var rel: [PATH_CAP]u8 = undefined;
+    while (at + 12 <= len(bytes))
+    {
+        let words = slice(ptr_cast(u32, bytes[at..].ptr), 3);
+        let next = words[0];
+        let action = words[1];
+        let name_bytes = words[2];
+        if (at + 12 + u64(name_bytes) > len(bytes)) { return; }
+        let units = ptr_cast(u16, bytes[at + 12..].ptr);
+        let rn = narrow(units, name_bytes / 2, rel[..]);
+        let n = join(full[..], root, rel[0..u64(rn)]);
+        w.notifications += 1;
+        if (n > 0)
+        {
+            let path = full[0..n];
+            let relevant = is_asset_path(path);
+            if (action == RENAMED_OLD)
+            {
+                old_len = copy_text(old[..], path);
+            }
+            else if (action == RENAMED_NEW)
+            {
+                let from = old[0..old_len];
+                let from_relevant = old_len > 0 && is_asset_path(from);
+                if (from_relevant && relevant)
+                {
+                    rename(d, trunc(u8, ri), from, path, now);
+                }
+                else if (from_relevant)
+                {
+                    touch(d, trunc(u8, ri), from, now, true);
+                }
+                else if (relevant)
+                {
+                    touch(d, trunc(u8, ri), path, now, false);
+                }
+                else if (stat(path).directory || (old_len > 0 && !has_extension(from)))
+                {
+                    rescan_soon(w, ri, now);
+                }
+                old_len = 0;
+            }
+            else if (relevant)
+            {
+                touch(d, trunc(u8, ri), path, now, action == REMOVED);
+            }
+            else if (action == ADDED && stat(path).directory)
+            {
+                rescan_soon(w, ri, now);   // a folder of models copied in at once
+            }
+            else if (action == REMOVED && !has_extension(path))
+            {
+                rescan_soon(w, ri, now);   // perhaps a folder
+            }
+        }
+        if (next == 0) { return; }
+        at += u64(next);
+    }
+}
+
+// Entries that are due: sent, or put back while their file is still open for writing.
+fn flush(w: *Watcher, d: *Debouncer, now: u64)
+{
+    for (r in 0..w.root_count)
+    {
+        if (w.rescan_at[r] != 0 && now >= w.rescan_at[r])
+        {
+            if (emit(w, .rescan, trunc(u8, r), root_path(&w.roots[r]), "", now))
+            {
+                w.rescan_at[r] = 0;
+            }
+        }
+    }
+    while (true)
+    {
+        let (i, due) = next_due(d, now);
+        if (!due) { return; }
+        let p = &d.entries[i];
+        let path = pending_path(p);
+        let from = pending_from(p);
+        var sent = true;
+        if (p.removed && !stat(path).exists)
+        {
+            sent = emit(w, .removed, p.root, path, "", p.first_ns);
+        }
+        else
+        {
+            let pr = probe(path);
+            if (pr == .busy)
+            {
+                w.busy_retries += 1;
+                retry(d, i, now);
+                continue;
+            }
+            if (pr == .missing)
+            {
+                sent = emit(w, .removed, p.root, path, "", p.first_ns);
+                if (sent && len(from) > 0)
+                {
+                    sent = emit(w, .removed, p.root, from, "", p.first_ns);
+                }
+            }
+            else if (len(from) > 0)
+            {
+                sent = emit(w, .renamed, p.root, path, from, p.first_ns);
+            }
+            else
+            {
+                sent = emit(w, .changed, p.root, path, "", p.first_ns);
+            }
+        }
+        if (!sent)   // the main thread has not drained the ring: try again shortly
+        {
+            retry(d, i, now);
+            return;
+        }
+        forget(d, i);
+    }
+}
+
+fn watch_loop(w: *Watcher)
+{
+    var d = make_debouncer(w.pending, w.quiet_ns);
+    var dirs: [MAX_ROOTS]u64 = undefined;
+    var ovs: [MAX_ROOTS]Overlapped = undefined;
+    var waits: [MAX_ROOTS + 1]u64 = undefined;
+    var wide_path: [520]u16 = undefined;
+    waits[0] = w.stop;
+    for (r in 0..w.root_count)
+    {
+        dirs[r] = INVALID;
+        ovs[r] = { .. };
+        ovs[r].event = make_event(true);
+        waits[r + 1] = ovs[r].event;
+        if (wide(root_path(&w.roots[r]), &wide_path))
+        {
+            dirs[r] = CreateFileW(
+                &wide_path[0],
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                0,
+            );
+        }
+        if (dirs[r] != INVALID && issue(w, dirs[r], &ovs[r], r)) { w.watching += 1; }
+    }
+    while (cpu.atomic_load(&w.quit, .acquire) == 0)
+    {
+        var ms = wait_ms(&d, time.now_ns(), INFINITE);
+        let now0 = time.now_ns();
+        for (r in 0..w.root_count)
+        {
+            if (w.rescan_at[r] != 0)
+            {
+                let left = select(w.rescan_at[r] > now0, w.rescan_at[r] - now0, u64(0));
+                ms = min(ms, trunc(u32, left / 1000000) + 1);
+            }
+        }
+        let hit = WaitForMultipleObjects(w.root_count + 1, &waits[0], 0, ms);
+        if (hit == 0 || cpu.atomic_load(&w.quit, .acquire) != 0) { break; }
+        let now = time.now_ns();
+        if (hit >= 1 && hit <= w.root_count)
+        {
+            let r = hit - 1;
+            var got: u32 = 0;
+            let ok = GetOverlappedResult(dirs[r], &ovs[r], &got, 0) != 0;
+            ResetEvent(ovs[r].event);
+            let buffer = w.buffers[u64(r) * u64(NOTIFY_BYTES)..u64(r + 1) * u64(NOTIFY_BYTES)];
+            if (ok && got > 0)
+            {
+                parse(w, &d, r, buffer[0..u64(got)], now);
+            }
+            else
+            {
+                rescan_soon(w, r, now);   // the system's buffer overflowed: events were lost
+            }
+            if (!issue(w, dirs[r], &ovs[r], r)) { w.watching -= 1; }
+        }
+        flush(w, &d, now);
+    }
+    for (r in 0..w.root_count)
+    {
+        if (dirs[r] != INVALID)
+        {
+            CancelIoEx(dirs[r], &ovs[r]);
+            var got: u32 = 0;
+            GetOverlappedResult(dirs[r], &ovs[r], &got, 1);
+            CloseHandle(dirs[r]);
+        }
+        close_handle(ovs[r].event);
+    }
+}
+
+fn issue(w: *Watcher, dir: u64, ov: *Overlapped, r: u32) -> bool
+{
+    let buffer = w.buffers[u64(r) * u64(NOTIFY_BYTES)..];
+    return ReadDirectoryChangesW(dir, buffer.ptr, NOTIFY_BYTES, 1, FILTER, null, ov, 0) != 0;
+}

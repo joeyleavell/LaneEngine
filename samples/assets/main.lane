@@ -1,0 +1,721 @@
+// samples/assets: an asset browser on eng.assetdb, the prototype of the
+// editor's panel.
+//
+// A grid of thumbnails with names and stats (left), the selected asset's
+// details and actions (right), a toolbar to search, filter and sort, and a
+// status bar; all live: copy a .glb into a watched folder, or save over one,
+// and it is converted again, its thumbnail redrawn and its stats updated.
+//
+//   lane-out\assets\assets.exe [folder ...] [--cache dir] [--validation] [--frames N]
+//                              [--light] [--bench] [--hot dir] [--rate N] [--select name]
+//
+// Folders default to samples/model/data. --select shows the first asset whose
+// name contains `name` in the details panel. --bench prints what the database
+// costs (open, conversion, thumbnails, the main thread's poll) and exits when
+// every thumbnail is in (or after --frames). --hot dir watches `dir` (made
+// under lane-out) too, copies samples/model/data/cases.glb and textures.glb
+// into it in turn every second, and prints the save-to-ready latency of
+// each: hot reload, measured.
+
+import std.mem;
+import std.io;
+import std.os;
+import std.str;
+import std.fs;
+import std.time;
+import eng.app;
+import eng.platform.window;
+import eng.render;
+import eng.draw2d;
+import eng.ui;
+import eng.assetdb;
+
+@link("kernel32") extern "C" fn GetSystemTimeAsFileTime(t: *assetdb.FileTime);
+
+const LOG: u32 = 10;
+const LINE: u32 = 120;
+
+struct Browser
+{
+    gui: ui.Context,
+    db: *assetdb.Db,
+    search: [64]u8,
+    search_len: u32,
+    sort: u32,       // 0 name, 1 size, 2 date
+    kind: u32,       // 0 any, 1 .glb, 2 .lasset
+    descending: bool,
+    selected: u32,   // an id
+    tile: f32,
+    light: bool,
+    sb: str.Builder,
+    // activity: the latest changes, newest first
+    log: [LOG][LINE]u8,
+    log_len: [LOG]u32,
+    log_count: u32,
+    // costs, averaged every half second
+    poll_ns: u64,
+    gui_ns: u64,
+    frames: u64,
+    poll_us: f64,
+    gui_us: f64,
+    poll_worst_us: f64,
+    poll_worst_window: u64,
+    last_shown: u64,
+    now_ft: u64,
+    // --hot
+    hot_dir: [assetdb.PATH_CAP]u8,
+    hot_len: u64,
+    hot_next: u64,
+    hot_count: u32,
+    hot_id: u32,
+    hot_saved: u64,
+    hot_latency: [64]f64,
+    hot_latency_count: u32,
+}
+
+fn now_filetime() -> u64
+{
+    var t = assetdb.FileTime{ lo = 0, hi = 0 };
+    GetSystemTimeAsFileTime(&t);
+    return assetdb.file_time(t);
+}
+
+fn append_bytes(b: *str.Builder, n: u64)
+{
+    if (n >= 1048576)
+    {
+        str.append_fixed(b, f64(n) / 1048576.0, 1);
+        str.append(b, " MB");
+    }
+    else if (n >= 1024)
+    {
+        str.append_fixed(b, f64(n) / 1024.0, 0);
+        str.append(b, " KB");
+    }
+    else
+    {
+        str.append_uint(b, n);
+        str.append(b, " B");
+    }
+}
+
+fn append_ago(b: *str.Builder, then: u64, now: u64)
+{
+    let s = select(now > then, (now - then) / 10000000, u64(0));
+    if (s < 60) { str.append(b, "just now"); return; }
+    if (s < 3600) { str.append_uint(b, s / 60); str.append(b, " min ago"); return; }
+    if (s < 86400) { str.append_uint(b, s / 3600); str.append(b, " h ago"); return; }
+    str.append_uint(b, s / 86400);
+    str.append(b, " days ago");
+}
+
+fn kind_text(k: assetdb.Kind) -> []const u8
+{
+    return select(k == .glb, "glb", "lasset");
+}
+
+fn state_text(s: assetdb.State) -> []const u8
+{
+    switch (s)
+    {
+        case .none: { return "not converted"; }
+        case .queued: { return "queued"; }
+        case .converting: { return "converting"; }
+        case .ready: { return "ready"; }
+        case .failed: { return "failed"; }
+    }
+}
+
+fn cache_text(c: assetdb.Cache) -> []const u8
+{
+    switch (c)
+    {
+        case .unknown: { return "checking"; }
+        case .missing: { return "missing"; }
+        case .stale: { return "stale"; }
+        case .current: { return "current"; }
+    }
+}
+
+fn change_text(k: assetdb.ChangeKind) -> []const u8
+{
+    switch (k)
+    {
+        case .added: { return "added"; }
+        case .removed: { return "removed"; }
+        case .renamed: { return "renamed"; }
+        case .modified: { return "changed on disk"; }
+        case .converting: { return "converting"; }
+        case .ready: { return "ready"; }
+        case .failed: { return "failed"; }
+        case .thumbnail: { return "thumbnail"; }
+    }
+}
+
+fn log_line(s: *Browser, text: []const u8)
+{
+    var i = min(s.log_count, LOG - 1);
+    while (i > 0)
+    {
+        s.log[i] = s.log[i - 1];
+        s.log_len[i] = s.log_len[i - 1];
+        i -= 1;
+    }
+    let n = min(len(text), u64(LINE));
+    for (k in 0..n) { s.log[0][k] = text[k]; }
+    s.log_len[0] = trunc(u32, n);
+    s.log_count = min(s.log_count + 1, LOG);
+}
+
+// What changed, as lines of the activity log (thumbnails are too many to list).
+fn note_changes(s: *Browser, changes: []const assetdb.Change)
+{
+    for (i in 0..len(changes))
+    {
+        let c = changes[i];
+        if (c.kind == .thumbnail || c.kind == .converting) { continue; }
+        if (c.kind == .ready && !c.converted) { continue; }   // a cache found current
+        let (r, ok) = assetdb.get(s.db, c.id);
+        str.clear(&s.sb);
+        if (ok) { str.append(&s.sb, r.stem); } else { str.append(&s.sb, "an asset"); }
+        str.append(&s.sb, ": ");
+        str.append(&s.sb, change_text(c.kind));
+        if (c.kind == .ready && ok && r.convert_ns > 0)
+        {
+            str.append(&s.sb, ", converted in ");
+            str.append_fixed(&s.sb, f64(r.convert_ns) / 1000000.0, 1);
+            str.append(&s.sb, " ms");
+            if (r.latency_ns > 0)
+            {
+                str.append(&s.sb, " (");
+                str.append_fixed(&s.sb, f64(r.latency_ns) / 1000000.0, 0);
+                str.append(&s.sb, " ms after the save)");
+            }
+        }
+        log_line(s, str.text(&s.sb));
+    }
+}
+
+fn details(s: *Browser, gui: *ui.Context, r: *const assetdb.Record)
+{
+    let w = ui.content_width(gui);
+    let t = assetdb.thumbnail(s.db, r.id);
+    str.clear(&s.sb);
+    str.append(&s.sb, kind_text(r.kind));
+    str.append(&s.sb, "  |  ");
+    str.append(&s.sb, state_text(r.state));
+    ui.image_tile(gui, "##preview", t.texture, t.uv, w, r.stem, str.text(&s.sb), false);
+    ui.label_small(gui, r.path);
+    if (ui.header(gui, "File", true))
+    {
+        str.clear(&s.sb);
+        append_bytes(&s.sb, r.size);
+        str.append(&s.sb, "  |  ");
+        str.append(&s.sb, r.name);
+        ui.label(gui, str.text(&s.sb));
+        str.clear(&s.sb);
+        str.append(&s.sb, "modified ");
+        append_ago(&s.sb, r.mtime, s.now_ft);
+        ui.label_dim(gui, str.text(&s.sb));
+        str.clear(&s.sb);
+        str.append(&s.sb, "cache ");
+        str.append(&s.sb, cache_text(r.cache));
+        if (r.info_valid)
+        {
+            str.append(&s.sb, ", ");
+            append_bytes(&s.sb, r.info.bytes);
+        }
+        ui.label_dim(gui, str.text(&s.sb));
+        if (r.state == .failed) { ui.label(gui, r.message); }
+    }
+    if (r.info_valid && ui.header(gui, "Contents", true))
+    {
+        ui.value(gui, "meshes", f64(r.info.meshes), 0);
+        ui.value(gui, "vertices", f64(r.info.vertices), 0);
+        ui.value(gui, "triangles", f64(r.info.indices / 3), 0);
+        ui.value(gui, "materials", f64(r.info.materials), 0);
+        ui.value(gui, "textures", f64(r.info.textures), 0);
+        ui.value(gui, "instances", f64(r.info.instances), 0);
+        ui.value(gui, "radius", f64(r.info.bounds.w), 3);
+    }
+    if (ui.header(gui, "Conversion", true))
+    {
+        ui.value(gui, "last conversion (ms)", f64(r.convert_ns) / 1000000.0, 1);
+        ui.value(gui, "save to ready (ms)", f64(r.latency_ns) / 1000000.0, 0);
+        ui.value(gui, "generation", f64(r.generation), 0);
+    }
+    let source = r.kind == .glb;
+    if (!source) { ui.begin_disabled(gui); }
+    if (ui.button(gui, "Convert again")) { assetdb.convert(s.db, r.id, true); }
+    if (!source) { ui.end_disabled(gui); }
+    ui.same_line(gui);
+    if (ui.button(gui, "Show in Explorer")) { assetdb.reveal(s.db, r.id); }
+}
+
+fn draw_gui(s: *Browser, a: *app.App)
+{
+    let gui = &s.gui;
+    let w = &a.window;
+    let db = s.db;
+    let fw = f32(w.width);
+    let fh = f32(w.height);
+    ui.begin(gui, render.canvas(&a.renderer), ui.input_of(w, f32(a.time)));
+
+    // Toolbar: search, kind, sort, rescan, style.
+    ui.begin_bar(gui, "toolbar", 0.0, 0.0, fw, 40.0);
+    ui.icon(gui, .search);
+    ui.next_width(gui, 220.0);
+    ui.input_text(gui, "##search", s.search[..], &s.search_len);
+    ui.tooltip(gui, "Find by name");
+    ui.separator(gui);
+    if (ui.button_active(gui, "All", s.kind == 0)) { s.kind = 0; }
+    if (ui.button_active(gui, ".glb", s.kind == 1)) { s.kind = 1; }
+    if (ui.button_active(gui, ".lasset", s.kind == 2)) { s.kind = 2; }
+    ui.separator(gui);
+    if (ui.button_active(gui, "Name", s.sort == 0)) { s.sort = 0; }
+    if (ui.button_active(gui, "Size", s.sort == 1)) { s.sort = 1; }
+    if (ui.button_active(gui, "Date", s.sort == 2)) { s.sort = 2; }
+    if (ui.icon_button(gui, select(s.descending, "##down", "##up"), .filter, s.descending))
+    {
+        s.descending = !s.descending;
+    }
+    ui.tooltip(gui, "Reverse the order");
+    ui.separator(gui);
+    if (ui.icon_button(gui, "Rescan", .refresh, false)) { assetdb.rescan(db); }
+    ui.tooltip(gui, "List the folders again (the watcher does this when folders change)");
+    if (ui.icon_button(gui, select(s.light, "##light", "##dark"), .light, false))
+    {
+        s.light = !s.light;
+        if (s.light) { gui.style = ui.light_style(); } else { gui.style = ui.dark_style(); }
+    }
+    ui.end_bar(gui);
+
+    let side: f32 = 340.0;
+    let top: f32 = 39.0;
+    let bottom = fh - 28.0;
+    var f = assetdb.Filter{ text = s.search[0..u64(s.search_len)], .. };
+    f.kind = select(
+        s.kind == 1,
+        assetdb.KindFilter.glb,
+        select(s.kind == 2, assetdb.KindFilter.lasset, assetdb.KindFilter.any),
+    );
+    f.sort = select(
+        s.sort == 1,
+        assetdb.Sort.size,
+        select(s.sort == 2, assetdb.Sort.date, assetdb.Sort.name),
+    );
+    f.descending = s.descending;
+    let ids = assetdb.view(db, &f);
+
+    // The grid.
+    if (ui.begin_panel(gui, "Library", 0.0, top, fw - side + 1.0, bottom - top + 1.0))
+    {
+        let cw = ui.content_width(gui);
+        let gap = gui.style.spacing_x;
+        let columns = max(u32((cw + gap) / (s.tile + gap)), 1);
+        let tw = floor((cw - gap * f32(columns - 1)) / f32(columns));
+        if (len(ids) == 0)
+        {
+            ui.label_dim(gui, "No assets here: put .glb or .lasset files in the folder.");
+        }
+        for (i in 0..len(ids))
+        {
+            let id = ids[i];
+            let (r, ok) = assetdb.get(db, id);
+            if (!ok) { continue; }
+            if (i % u64(columns) != 0) { ui.same_line(gui); }
+            let t = assetdb.thumbnail(db, id);
+            // The kind, then the size and triangles (or where conversion is).
+            str.clear(&s.sb);
+            str.append(&s.sb, kind_text(r.kind));
+            str.append(&s.sb, "  |  ");
+            if (r.state == .ready && r.info_valid)
+            {
+                append_bytes(&s.sb, r.size);
+                str.append(&s.sb, "  |  ");
+                str.append_uint(&s.sb, u64(r.info.indices / 3));
+                str.append(&s.sb, " tris");
+            }
+            else
+            {
+                str.append(&s.sb, state_text(r.state));
+            }
+            ui.push_id_u32(gui, id);
+            if (ui.image_tile(
+                gui,
+                "##tile",
+                t.texture,
+                t.uv,
+                tw,
+                r.stem,
+                str.text(&s.sb),
+                s.selected == id,
+            ))
+            {
+                s.selected = id;
+            }
+            ui.tooltip(gui, r.path);
+            ui.pop_id(gui);
+        }
+    }
+    ui.end_panel(gui);
+
+    // The selection, the activity and the database.
+    if (ui.begin_panel(gui, "Details", fw - side, top, side, bottom - top + 1.0))
+    {
+        let (r, ok) = assetdb.get(db, s.selected);
+        if (ok)
+        {
+            details(s, gui, &r);
+        }
+        else
+        {
+            ui.label_dim(gui, "Select an asset.");
+        }
+        if (ui.header(gui, "Activity", true))
+        {
+            if (s.log_count == 0)
+            {
+                ui.label_dim(gui, "Nothing yet: save a model in a watched folder.");
+            }
+            for (i in 0..s.log_count) { ui.label_small(gui, s.log[i][0..u64(s.log_len[i])]); }
+        }
+        if (ui.header(gui, "Database", false))
+        {
+            let st = &db.stats;
+            ui.value(gui, "poll, main thread (us)", s.poll_us, 1);
+            ui.value(gui, "worst poll (us)", s.poll_worst_us, 1);
+            ui.value(gui, "browser GUI (us)", s.gui_us, 1);
+            ui.value(gui, "open (ms)", f64(st.open_ns) / 1000000.0, 2);
+            ui.value(gui, "last scan (ms)", f64(st.scan_ns) / 1000000.0, 2);
+            ui.value(gui, "converted", f64(st.converted), 0);
+            ui.value(gui, "thumbnails rendered", f64(st.thumbs_rendered), 0);
+            ui.value(gui, "thumbnails from files", f64(st.thumbs_loaded), 0);
+            ui.value(gui, "last thumbnail (ms)", f64(st.last_thumb_ns) / 1000000.0, 1);
+            ui.value(gui, "watcher events", f64(st.events), 0);
+        }
+    }
+    ui.end_panel(gui);
+
+    // Status.
+    let st = &db.stats;
+    ui.begin_bar(gui, "status", 0.0, fh - 28.0, fw, 28.0);
+    str.clear(&s.sb);
+    str.append_uint(&s.sb, u64(assetdb.record_count(db)));
+    str.append(&s.sb, " assets, ");
+    str.append_uint(&s.sb, u64(len(ids)));
+    str.append(&s.sb, " shown");
+    ui.label_small(gui, str.text(&s.sb));
+    ui.separator(gui);
+    str.clear(&s.sb);
+    if (st.queued + st.converting > 0)
+    {
+        str.append_uint(&s.sb, u64(st.converting));
+        str.append(&s.sb, " converting, ");
+        str.append_uint(&s.sb, u64(st.queued));
+        str.append(&s.sb, " queued");
+    }
+    else
+    {
+        str.append(&s.sb, "Up to date");
+    }
+    if (st.errors > 0)
+    {
+        str.append(&s.sb, ", ");
+        str.append_uint(&s.sb, u64(st.errors));
+        str.append(&s.sb, " failed");
+    }
+    ui.label_small(gui, str.text(&s.sb));
+    ui.separator(gui);
+    str.clear(&s.sb);
+    str.append(&s.sb, "poll ");
+    str.append_fixed(&s.sb, s.poll_us, 1);
+    str.append(&s.sb, " us, ");
+    str.append_fixed(&s.sb, a.stats.fps, 0);
+    str.append(&s.sb, " fps");
+    ui.label_small(gui, str.text(&s.sb));
+    if (s.log_count > 0)
+    {
+        ui.separator(gui);
+        ui.label_small(gui, s.log[0][0..u64(s.log_len[0])]);
+    }
+    ui.end_bar(gui);
+    ui.end(gui);
+}
+
+// --hot: every second, the next of two models copied over the watched file.
+fn hot_step(s: *Browser, changes: []const assetdb.Change)
+{
+    if (s.hot_len == 0) { return; }
+    let now = time.now_ns();
+    for (i in 0..len(changes))
+    {
+        let c = changes[i];
+        if (c.kind == .ready && c.converted && c.id == s.hot_id && s.hot_saved != 0)
+        {
+            let ms = f64(now - s.hot_saved) / 1000000.0;
+            let (r, _) = assetdb.get(s.db, c.id);
+            io.print(
+                f"hot: save {s.hot_count} ready after {ms:.1} ms (watcher's first event to ready: {f64(r.latency_ns) / 1000000.0:.1} ms; conversion {f64(r.convert_ns) / 1000000.0:.2} ms)\n",
+            );
+            if (s.hot_latency_count < 64)
+            {
+                s.hot_latency[s.hot_latency_count] = ms;
+                s.hot_latency_count += 1;
+            }
+            s.hot_saved = 0;
+        }
+    }
+    if (now < s.hot_next) { return; }
+    s.hot_next = now + 1000000000;
+    var arena = mem.arena_reserve(1 << 28);
+    defer mem.arena_release(&arena);
+    let src = select(
+        s.hot_count % 2 == 0,
+        "samples/model/data/cases.glb",
+        "samples/model/data/textures.glb",
+    );
+    let (bytes, e) = fs.read_file(&arena, src);
+    if (e != fs.Error.ok) { return; }
+    var p: [assetdb.PATH_CAP]u8 = undefined;
+    let n = assetdb.join(p[..], s.hot_dir[0..s.hot_len], "hot.glb");
+    s.hot_saved = time.now_ns();
+    fs.write_file(p[0..n], bytes);
+    s.hot_count += 1;
+    if (s.hot_id == assetdb.NONE) { s.hot_id = assetdb.find(s.db, p[0..n]); }
+}
+
+fn median(v: []f64) -> f64
+{
+    if (len(v) == 0) { return 0.0; }
+    for (i in 1..len(v))   // insertion sort: a few values
+    {
+        var j = i;
+        while (j > 0 && v[j - 1] > v[j])
+        {
+            let t = v[j - 1];
+            v[j - 1] = v[j];
+            v[j] = t;
+            j -= 1;
+        }
+    }
+    return v[len(v) / 2];
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    var desc = app.Desc{
+        title = "Lane engine - assets",
+        scene = false,
+        width = 1440,
+        height = 860,
+        ..
+    };
+    app.parse_args(&arena, &desc);
+    let args = os.args(&arena);
+    var roots: [8][]const u8 = undefined;
+    var root_count: u64 = 0;
+    var cache_dir: []const u8 = "";
+    var light = false;
+    var measure = false;
+    var hot: []const u8 = "";
+    var rate: u32 = 8;
+    var select_name: []const u8 = "";
+    var i: u64 = 0;
+    while (i < len(args))
+    {
+        let a = args[i];
+        if (str.equal(a, "--frames")
+            || str.equal(a, "--cache")
+            || str.equal(a, "--hot")
+            || str.equal(a, "--rate")
+            || str.equal(a, "--select"))
+        {
+            if (i + 1 < len(args))
+            {
+                if (str.equal(a, "--cache")) { cache_dir = args[i + 1]; }
+                if (str.equal(a, "--hot")) { hot = args[i + 1]; }
+                if (str.equal(a, "--select")) { select_name = args[i + 1]; }
+                if (str.equal(a, "--rate"))
+                {
+                    let (n, ok) = str.parse_uint(args[i + 1]);
+                    if (ok) { rate = trunc(u32, n); }
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if (str.equal(a, "--light"))
+        {
+            light = true;
+        }
+        else if (str.equal(a, "--bench"))
+        {
+            measure = true;
+        }
+        else if (len(a) > 0 && a[0] != '-' && root_count < 7)
+        {
+            roots[root_count] = a;
+            root_count += 1;
+        }
+        i += 1;
+    }
+    if (root_count == 0)
+    {
+        roots[0] = "samples/model/data";
+        root_count = 1;
+    }
+    if (len(hot) > 0)
+    {
+        assetdb.make_dirs(hot);
+        roots[root_count] = hot;
+        root_count += 1;
+    }
+
+    let (a, ok) = app.create(&arena, desc);
+    if (!ok) { return 1; }
+    defer app.destroy(a);
+    let (fonts, fonts_ok) = ui.load_fonts(&a.renderer.canvas, &arena, 14.0);
+    if (!fonts_ok)
+    {
+        io.print("assets: no fonts\n");
+        return 1;
+    }
+
+    let t_open = time.now_ns();
+    let (db, opened) = assetdb.open_with(
+        &arena,
+        roots[0..root_count],
+        { cache_dir = cache_dir, validation = desc.validation, thumbs_per_second = rate, .. },
+    );
+    let open_ms = f64(time.now_ns() - t_open) / 1000000.0;
+    if (!opened) { io.print("assets: a folder could not be opened\n"); }
+    if (!assetdb.attach(db, &a.renderer))
+    {
+        io.print("assets: no thumbnail atlas\n");
+        return 1;
+    }
+    io.print(
+        f"assets: {assetdb.record_count(db)} assets in {root_count} folder(s); open {open_ms:.2} ms (listing {f64(db.stats.scan_ns) / 1000000.0:.2} ms)\n",
+    );
+
+    let s = &mem.alloc(&arena, Browser, 1)[0];
+    s.gui = ui.create_fonts(&arena, fonts);
+    s.db = db;
+    s.selected = assetdb.NONE;
+    s.hot_id = assetdb.NONE;
+    s.tile = 148.0;
+    s.light = light;
+    if (light) { s.gui.style = ui.light_style(); }
+    s.sb = str.builder(&arena, 512);
+    s.hot_len = assetdb.full_path(hot, s.hot_dir[..]);
+    if (len(hot) == 0) { s.hot_len = 0; }
+
+    let t_start = time.now_ns();
+    var all_ready_ms: f64 = 0.0;
+    var thumbs_ms: f64 = 0.0;
+    var polls: [4096]f64 = undefined;
+    var poll_n: u64 = 0;
+    while (app.next_frame(a))
+    {
+        while (app.tick(a)) {}
+        if (!app.begin_render(a)) { break; }
+        s.now_ft = now_filetime();
+        if (s.selected == assetdb.NONE && len(select_name) > 0)
+        {
+            // --select: the first asset whose name starts with it
+            var f = assetdb.Filter{ text = select_name, .. };
+            let ids = assetdb.view(db, &f);
+            if (len(ids) > 0) { s.selected = ids[0]; }
+        }
+        let p0 = time.now_ns();
+        let changes = assetdb.poll(db);
+        let p1 = time.now_ns();
+        // not the first poll's: every file is "added"
+        if (db.frame > 1) { note_changes(s, changes); }
+        hot_step(s, changes);
+        draw_gui(s, a);
+        let p2 = time.now_ns();
+        s.poll_ns += p1 - p0;
+        s.gui_ns += p2 - p1;
+        s.frames += 1;
+        s.poll_worst_window = max(s.poll_worst_window, p1 - p0);
+        if (poll_n < 4096)
+        {
+            polls[poll_n] = f64(p1 - p0) / 1000.0;
+            poll_n += 1;
+        }
+        if (p2 - s.last_shown > 500000000)
+        {
+            s.poll_us = f64(s.poll_ns) / f64(max(s.frames, 1)) / 1000.0;
+            s.gui_us = f64(s.gui_ns) / f64(max(s.frames, 1)) / 1000.0;
+            s.poll_worst_us = f64(s.poll_worst_window) / 1000.0;
+            s.poll_ns = 0;
+            s.gui_ns = 0;
+            s.frames = 0;
+            s.poll_worst_window = 0;
+            s.last_shown = p2;
+        }
+        let st = &db.stats;
+        if (all_ready_ms == 0.0 && st.queued == 0 && st.converting == 0)
+        {
+            all_ready_ms = f64(time.now_ns() - t_start) / 1000000.0;
+            if (measure)
+            {
+                io.print(
+                    f"assets: every cache checked or converted {all_ready_ms:.1} ms after open ({st.converted} converted, {st.errors} failed)\n",
+                );
+            }
+        }
+        if (measure
+            && thumbs_ms == 0.0
+            && all_ready_ms > 0.0
+            && st.thumbs_rendered + st.thumbs_loaded + st.thumbs_failed >= st.ready
+            && db.thumbs.deferred_count == 0)
+        {
+            thumbs_ms = f64(time.now_ns() - t_start) / 1000000.0;
+            io.print(
+                f"assets: every thumbnail in {thumbs_ms:.1} ms after open ({st.thumbs_rendered} rendered, {st.thumbs_loaded} from files, {st.thumbs_failed} failed)\n",
+            );
+            if (s.hot_len == 0 && desc.max_frames == 0) { a.quit = true; }
+        }
+        if (!app.end_render(a, render.flat_view(&a.renderer))) { break; }
+    }
+    let st = &db.stats;
+    if (measure || s.hot_len > 0)
+    {
+        io.print(
+            f"assets: the last poll with uploads: {f64(st.upload_ns) / 1000.0:.1} us of it uploading\n",
+        );
+        let up = f64(max(db.atlas.uploads, 1));
+        io.print(
+            f"assets: per thumbnail uploaded: copy {f64(db.atlas.copy_ns) / up / 1000.0:.1} us, recording and submit {f64(db.atlas.record_ns) / up / 1000.0:.1} us ({db.atlas.uploads} uploads)\n",
+        );
+        let wp = st.worst_parts;
+        io.print(
+            f"assets: worst poll {st.worst_poll}: {f64(st.poll_max_ns) / 1000.0:.1} us (events {f64(wp.x) / 1000.0:.1}, results {f64(wp.y) / 1000.0:.1}, thumbnails {f64(wp.z) / 1000.0:.1}, counts {f64(wp.w) / 1000.0:.1})\n",
+        );
+        let pm = median(polls[0..poll_n]);
+        var worst: f64 = 0.0;
+        for (k in 0..poll_n) { worst = max(worst, polls[k]); }
+        io.print(
+            f"assets: poll on the main thread: median {pm:.2} us, worst {worst:.1} us over {poll_n} frames\n",
+        );
+        if (st.thumbs_rendered > 0)
+        {
+            io.print(
+                f"assets: a thumbnail render: {f64(db.thumbs.render_ns) / f64(st.thumbs_rendered) / 1000000.0:.1} ms on average (renderer startup {f64(db.thumbs.create_ns) / 1000000.0:.0} ms)\n",
+            );
+        }
+        if (s.hot_latency_count > 0)
+        {
+            io.print(
+                f"assets: hot reload, save to ready: median {median(s.hot_latency[0..u64(s.hot_latency_count)]):.1} ms over {s.hot_latency_count} saves\n",
+            );
+        }
+    }
+    assetdb.close(db);
+    return 0;
+}
