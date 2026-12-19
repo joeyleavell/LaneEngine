@@ -1,43 +1,55 @@
 # eng.scene
 
-CPU-side scene tables, hierarchy, GPU sync and `.lscene` JSON persistence—shared
-by games and the editor so shipped builds never depend on editor code.
+The authoring layer over [`eng.world`](../world/README.md): names, ordered
+children, hierarchical visibility, mesh/material/asset records, Play-in-Editor
+snapshots and `.lscene` JSON persistence, shared by games and the editor so
+shipped builds never depend on editor code.
 
 ```lane
-var world = scene.create(&arena, { .. });
-let (aid, _) = scene.mount_asset(&world, &r, "level.glb", &loaded.asset);
-let (root, _) = scene.spawn_asset_instances(&world, &loaded.asset, aid, "Level", { .. });
+var w = scene.create(&arena, { .. });
+scene.bind_render(&w, &r, &scratch);   // reserves the render rows (load time)
+let (aid, _) = scene.mount_asset(&w, &r, "level.glb", &loaded.asset);
+let (root, _) = scene.spawn_asset_instances(&w, &loaded.asset, aid, "Level", scene.IDENTITY_TRANSFORM);
 ...
-scene.set_position(&world, root, f32x3(0.0, 1.0, 0.0));
-scene.sync_render(&world, &r);   // updates dirty transforms and pushes changed GPU rows
+scene.set_position(&w, root, f32x3(0.0, 1.0, 0.0));
+scene.sync_render(&w, &r);   // world.update, material edits, world.sync
 ```
 
-## Design
+## What is the world's, and what is the scene's
 
-- **Flat generational tables & 1-bit bitsets.** Entities are `Entity{ index, generation }`
-  handles into fixed-capacity SoA columns allocated once from an arena (same handle model
-  as `eng.audio.Voice`). All per-entity flags (`alive`, `visible`, `world_visible`,
-  `has_mesh`, `transform_dirty`, `render_dirty`) are `std.bits.Bitset` columns (1 bit per
-  entity, 64 entities per word), so `update_transforms`, `scene_bounds`, and `sync_render`
-  iterate only set bits via `bits.iter` / `bits.iter_and3` (`ctz`). Destroying an entity destroys its child
-  subtree, bumps its generation so stale handles fail `is_alive`, and queues its GPU row
-  for retirement.
-- **Zero-leak names.** Entity and material names live in fixed-stride buffers
-  (`NAME_CAP = 64`), so `name_buf(&w, e)` hands out a `([]u8, *u32)` directly
-  editable in place by `eng.ui.input_text`.
-- **Dirty-only propagation & sync.** `update_transforms` does an iterative
-  root-to-leaf walk over `first_child`/`next_sibling` (O(1) when clean) and
-  marks moved subtrees `render_dirty`. `sync_render` hides retired GPU rows
-  (`visible = 0`), recycles them, and pushes dirty entities via `render.set_object`
-  / `render.add_object`, gracefully deferring overflow across frames if a batch
-  exceeds `data.MAX_UPDATES`.
-- **Stable asset/mesh/material tables.** Entities reference scene-local
-  `MeshRecord` and `MaterialRecord` indices (each `MeshRecord` keeps its
-  object-space bounding sphere on the CPU for picking and framing). GPU ids are
-  bound at mount time and never written to `.lscene`.
-- **Play-in-Editor snapshots.** `alloc_snapshot`, `capture_snapshot` and
-  `restore_snapshot` copy entity, hierarchy, transform and material tables in
-  place with zero allocations, retiring any GPU rows created during Play.
+`scene.World` holds an `eng.world` World, `w.core`. The scene's `Entity` is
+`world.Entity` (a 20-bit slot and a 12-bit generation, `NO_ENTITY` is
+`world.NONE`) and its `Transform` is `world.Transform`.
+
+| `eng.world` (`w.core`) | `eng.scene` (side tables by slot, `e.index`) |
+|---|---|
+| handles, generations, the free list | names (`NAME_CAP` bytes each, editable in place with `name_buf`) |
+| the hierarchy: parent, depth, rows in depth order | children in the order they were added, and the roots in theirs (`first_root`, `first_child_of`, `next_sibling_of`, `next_in_tree`): the hierarchy panel and saved files keep that order |
+| local, world and previous world transforms; `update` | `visible` as authored and `world_visible` (hiding an entity hides its subtree), pushed into the render rows' visible bit |
+| render rows: `attach_mesh`, `set_visible`, `bind`, `sync` | the mesh and material record each entity draws with (`mesh[s]`, `material[s]`, `has_mesh`), and `unbound`: entities whose records have no GPU ids yet |
+| `world.Snapshot` | asset, mesh and material records, material uploads and edits (`render.set_material`), `.lscene` I/O, scene snapshots (a world snapshot plus the side tables) |
+
+- **Transforms.** `get_transform`/`set_transform`/`set_position`/`set_rotation`/`set_scale`
+  are `world.local_of`/`world.set_local`; `world_transform` is `world.world_of` (as of the last
+  `update_transforms`, which is `world.update`). `set_parent` keeps the local transform
+  (`world.set_parent` without `keep_world`) and refuses cycles and hierarchies deeper than
+  `world.MAX_DEPTH` (16).
+- **Render rows.** `set_mesh` attaches a render row (`world.attach_mesh`) as soon as the mesh's
+  `gpu_mesh` and the material's `gpu_material` exist; until then the entity is `unbound` and
+  `sync_render` tries again each frame (a loaded `.lscene` binds this way once its assets are
+  mounted and its materials uploaded). `sync_render` then runs `world.update`, pushes dirty
+  materials and runs `world.sync(&w.core, r, 1.0)`: the editor draws the latest transforms, no
+  interpolation. `bind_render` (`world.bind`) must run once first; it reserves one row per
+  entity the scene can hold.
+- **Visibility.** `set_visible` sets the authored flag and recomputes `world_visible` down the
+  subtree as far as it changes; `set_parent` does the same for the moved subtree.
+- **Quaternions.** `quat_mul`, `quat_rotate`, `quat_conjugate` and `quat_normalize` are
+  `eng.world`'s; `quat_from_euler`/`quat_to_euler` (YXZ) are the scene's.
+- **Play-in-Editor snapshots.** `alloc_snapshot` allocates once; `capture_snapshot` and
+  `restore_snapshot` copy a `world.Snapshot` (every column, the slot and generation tables, the
+  free list, level bounds) and the side tables and materials, with no allocation. A restore
+  brings back the same handles (the editor's undo history and selection keep theirs), writes
+  every restored render row again and clears the rows of entities made during Play.
 
 ## `.lscene` format
 
@@ -65,14 +77,17 @@ written with `std.str.Builder`:
 }
 ```
 
-Entity `parent` indices are compacted to dense `0..N-1` indices on save (`-1` for
-roots), so destroyed slots never leak into saved files and parent links survive
-arbitrary slot reuse.
+Entities are written depth first (parents before children, children and roots in
+their order), and `parent` is the parent's position in the `entities` array (`-1`
+for roots), so handles never reach a file and a load rebuilds the same order.
+Files saved before the move to `eng.world` list entities in slot order, with
+parents sometimes after their children; they load the same (entities are made
+first, then parented).
 
 ## Files
 
-- `scene.lane`: `World`, `Entity`, tables, hierarchy, materials, assets, snapshots.
-- `transform.lane`: quaternions, YXZ Euler conversion, iterative transform propagation, world/scene bounds.
-- `sync.lane`: `pack_material`, `object_of`, `mount_asset`, `spawn_asset_instances`, `sync_render`.
+- `scene.lane`: `World`, `Entity`, side tables, ordered hierarchy, visibility, meshes, materials, assets, snapshots.
+- `transform.lane`: quaternion wrappers, YXZ Euler conversion, transform access, world/scene bounds.
+- `sync.lane`: `pack_material`, `object_of`, `bind_render`, `mount_asset`, `spawn_asset_instances`, `sync_render`.
 - `io.lane`: `.lscene` JSON `write_json` / `read_json` and `save_file` / `load_file`.
 - `tests.lane`: `lane test eng/scene` and `lane test --native eng/scene`.

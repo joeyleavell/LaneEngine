@@ -1,7 +1,9 @@
 # editor
 
 Native in-process scene editor built in Lane on `eng.scene`, `eng.render`,
-`eng.draw2d`, `eng.ui`, and `eng.asset`.
+`eng.draw2d`, `eng.ui`, and `eng.asset`. Its entities are `eng.world` entities
+(`eng.scene` is the authoring layer over `eng.world`), the same model the
+runtime uses.
 
 ```text
 ..\Lane\bin\lane.exe build

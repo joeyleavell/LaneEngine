@@ -6,6 +6,7 @@ import std.bits;
 import eng.render;
 import eng.render.data;
 import eng.asset;
+import eng.world;
 
 // ---------------------------------------------------------------------------
 // Packing helpers (CPU <-> eng.render.data, usable with no GPU device)
@@ -54,24 +55,8 @@ pub fn unpack_material(m: data.Material) -> MaterialRecord
     };
 }
 
-// Host decoder for snorm16x4 packed quaternions (matches data.unpack_quat).
-fn unpack_snorm16(bits: u32) -> f32
-{
-    let s = bitcast(i32, bits << 16) >> 16;
-    return max(f32(s) / 32767.0, -1.0);
-}
-
-pub fn unpack_quat_host(v: u32x2) -> f32x4
-{
-    return quat_normalize(
-        f32x4(
-            unpack_snorm16(v.x & 0xFFFF),
-            unpack_snorm16(v.x >> 16),
-            unpack_snorm16(v.y & 0xFFFF),
-            unpack_snorm16(v.y >> 16),
-        ),
-    );
-}
+// A snorm16x4 packed quaternion (data.pack_quat) as f32x4.
+pub fn unpack_quat_host(v: u32x2) -> f32x4 { return world.unpack_quat(v); }
 
 pub fn hidden_object() -> data.Object
 {
@@ -85,32 +70,21 @@ pub fn hidden_object() -> data.Object
     return o;
 }
 
-// Builds the eng.render.data.Object for entity slot `index`.
-// Returns an invisible object if the entity is dead, hidden, or has unmounted
-// mesh/material handles.
-pub fn object_of(w: *const World, index: u32) -> data.Object
+// What e's render row holds after the next sync: its world transform and its
+// GPU mesh and material, visible unless it or an ancestor is hidden. An
+// invisible object when e has no render row (no mesh, or its records are not
+// on the GPU yet).
+pub fn object_of(w: *const World, e: Entity) -> data.Object
 {
-    if (index >= w.high_water || !bits.get(&w.alive, index) || !bits.get(&w.has_mesh, index))
-    {
-        return hidden_object();
-    }
-    let mesh_id = w.mesh[index];
-    let mat_id = w.material[index];
-    if (mesh_id >= w.mesh_count || mat_id >= w.material_count) { return hidden_object(); }
-    let gpu_mesh = w.meshes[mesh_id].gpu_mesh;
-    let gpu_mat = w.materials[mat_id].gpu_material;
-    if (gpu_mesh == NONE || gpu_mat == NONE) { return hidden_object(); }
-
-    var o = data.Object{
-        pos_scale = f32x4(w.world_pos[index], w.world_scale[index]),
-        rotation = data.pack_quat(w.world_rot[index]),
+    let r = world.row_of(&w.core, e);
+    if (r == world.NO_ROW || w.core.rows.render_row[r] == world.NO_ROW) { return hidden_object(); }
+    let t = world.world_of(&w.core, e);
+    return {
+        pos_scale = f32x4(t.position, t.scale),
+        rotation = data.pack_quat(t.rotation),
+        refs = bitcast(data.ObjectRefs, w.core.rows.refs[r]),
         _pad = 0,
-        ..
     };
-    o.refs.mesh = trunc(u12, gpu_mesh);
-    o.refs.material = trunc(u12, gpu_mat);
-    o.refs.visible = u1(bits.get(&w.world_visible, index));
-    return o;
 }
 
 // ---------------------------------------------------------------------------
@@ -118,12 +92,20 @@ pub fn object_of(w: *const World, index: u32) -> data.Object
 
 pub struct SyncStats
 {
-    transforms_updated: u32,
-    objects_added: u32,
-    objects_updated: u32,
-    objects_retired: u32,
+    transforms_updated: u32,   // entities the update moved
+    objects_added: u32,        // entities that got a render row (their records reached the GPU)
+    objects_updated: u32,      // render rows written
+    objects_retired: u32,      // render rows cleared (destroyed entities, meshes taken off)
     materials_updated: u32,
-    remaining: u32,   // updates deferred to a later frame (hit data.MAX_UPDATES)
+    remaining: u32,            // waiting for a later frame (data.MAX_UPDATES), or for their records
+}
+
+// Reserves the render rows (one per entity the scene can hold) at the end of
+// the renderer's object table, once, at load time (world.bind).
+pub fn bind_render(w: *World, r: *render.Renderer, scratch: *mem.Arena) -> bool
+{
+    if (w.core.bound) { return true; }
+    return world.bind(&w.core, r, scratch);
 }
 
 // Uploads any World materials that do not yet have a GPU material id.
@@ -266,46 +248,49 @@ pub fn spawn_asset_instances(
 {
     if (asset_id >= w.asset_count) { return (NO_ENTITY, false); }
     let ar = w.assets[asset_id];
-    let (root, ok) = spawn(w, root_name);
-    if (!ok) { return (NO_ENTITY, false); }
-    set_transform(w, root, place);
+    let root = make_entity(w, NO_ENTITY, root_name, place);
+    if (!is_valid(root)) { return (NO_ENTITY, false); }
 
     var buf: [32]u8 = undefined;
     for (i in 0..len(a.instances))
     {
         let inst = a.instances[i];
         let nlen = format_indexed_name(buf[..], "inst_", trunc(u32, i));
-        let (child, c_ok) = spawn(w, buf[0..nlen]);
-        if (!c_ok)
+        let local = Transform{
+            position = inst.pos_scale.xyz,
+            rotation = unpack_quat_host(inst.rotation),
+            scale = inst.pos_scale.w,
+        };
+        let child = make_entity(w, root, buf[0..nlen], local);
+        if (!is_valid(child))
         {
             destroy(w, root);
             return (NO_ENTITY, false);
         }
-        set_parent(w, child, root);
-        set_transform(
-            w,
-            child,
-            {
-                position = inst.pos_scale.xyz,
-                rotation = unpack_quat_host(inst.rotation),
-                scale = inst.pos_scale.w,
-            },
-        );
         set_mesh(w, child, ar.first_mesh + inst.mesh, ar.first_material + inst.material);
     }
     return (root, true);
 }
 
-// Updates dirty transforms and pushes changed/retired entities into `r`
-// between render.begin_frame and render.end_frame.
-// If a frame exceeds data.MAX_UPDATES, remaining dirty entities stay marked
-// and flush on the following frame.
+// Between render.begin_frame and render.end_frame: gives render rows to
+// entities whose mesh and material records reached the GPU, updates the
+// world transforms (world.update), pushes edited materials, and writes the
+// render rows that changed (world.sync). Rows over data.MAX_UPDATES are
+// written in the following frames. bind_render must have run.
 pub fn sync_render(w: *World, r: *render.Renderer) -> SyncStats
 {
     var stats = SyncStats{ .. };
-    stats.transforms_updated = update_transforms(w);
 
-    // 0. Push dirty materials (base_color / roughness / metallic edits).
+    // 0. Entities waiting for their records' GPU ids (or for a render row).
+    var it = bits.iter(&w.unbound);
+    while (bits.next(&it))
+    {
+        if (bind_mesh(w, it.index)) { stats.objects_added += 1; } else { stats.remaining += 1; }
+    }
+
+    stats.transforms_updated = world.update(&w.core);
+
+    // 1. Push dirty materials (base_color / roughness / metallic edits).
     for (m in 0..w.material_count)
     {
         let mat = &w.materials[m];
@@ -319,97 +304,10 @@ pub fn sync_render(w: *World, r: *render.Renderer) -> SyncStats
         stats.materials_updated += 1;
     }
 
-    if (!w.any_render_dirty && w.retired_gpu_count == 0) { return stats; }
-
-    // 1. Hide retired GPU rows and recycle them.
-    let hidden = hidden_object();
-    while (w.retired_gpu_count > 0)
-    {
-        let row = w.retired_gpu_rows[w.retired_gpu_count - 1];
-        if (!render.set_object(r, row, hidden))
-        {
-            stats.remaining += w.retired_gpu_count;
-            break;
-        }
-        w.retired_gpu_count -= 1;
-        if (w.free_gpu_count < w.cap)
-        {
-            w.free_gpu_rows[w.free_gpu_count] = row;
-            w.free_gpu_count += 1;
-        }
-        stats.objects_retired += 1;
-    }
-
-    // 2. Push dirty live renderables (iterates only set bits via std.bits).
-    var budget_full = w.retired_gpu_count > 0;
-    var it = bits.iter(&w.render_dirty);
-    while (bits.next(&it))
-    {
-        let i = it.index;
-        if (i >= w.high_water) { break; }
-        if (!bits.get(&w.alive, i) || !bits.get(&w.has_mesh, i))
-        {
-            bits.clear(&w.render_dirty, i);
-            continue;
-        }
-        let mesh_id = w.mesh[i];
-        let mat_id = w.material[i];
-        if (mesh_id >= w.mesh_count
-            || mat_id >= w.material_count
-            || w.meshes[mesh_id].gpu_mesh == NONE
-            || w.materials[mat_id].gpu_material == NONE)
-        {
-            stats.remaining += 1;
-            continue;
-        }
-        if (budget_full)
-        {
-            stats.remaining += 1;
-            continue;
-        }
-
-        let obj = object_of(w, i);
-        if (w.gpu_row[i] == NONE)
-        {
-            if (w.free_gpu_count > 0)
-            {
-                let row = w.free_gpu_rows[w.free_gpu_count - 1];
-                if (!render.set_object(r, row, obj))
-                {
-                    budget_full = true;
-                    stats.remaining += 1;
-                    continue;
-                }
-                w.free_gpu_count -= 1;
-                w.gpu_row[i] = row;
-                stats.objects_added += 1;
-            }
-            else
-            {
-                let (row, ok) = render.add_object(r, obj);
-                if (!ok)
-                {
-                    budget_full = true;
-                    stats.remaining += 1;
-                    continue;
-                }
-                w.gpu_row[i] = row;
-                stats.objects_added += 1;
-            }
-        }
-        else
-        {
-            if (!render.set_object(r, w.gpu_row[i], obj))
-            {
-                budget_full = true;
-                stats.remaining += 1;
-                continue;
-            }
-            stats.objects_updated += 1;
-        }
-        bits.clear(&w.render_dirty, i);
-    }
-
-    w.any_render_dirty = stats.remaining > 0 || w.retired_gpu_count > 0;
+    // 2. The render rows.
+    world.sync(&w.core, r, 1.0);
+    stats.objects_updated = w.core.stats.emitted;
+    stats.objects_retired = w.core.stats.hidden;
+    stats.remaining += w.core.stats.deferred + w.core.hide_count;
     return stats;
 }

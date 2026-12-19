@@ -39,6 +39,7 @@ world.sync(&w, &renderer, alpha);                          // moved rows, interp
 | `bind(w, &renderer, scratch)` | Reserves `render_rows` rows of the renderer's object table, cleared (load time) |
 | `sync(w, &renderer, alpha) -> bool` | Writes the render rows that changed, at `alpha` between the last two updates |
 | `collect(w, alpha, cap) -> u32` | What `sync` writes, without a renderer (`w.out_list`, `out_ps`, `out_rot`): for tests |
+| `make_snapshot(arena, w) -> Snapshot`, `capture(&s, w)`, `restore(w, &s)` | A copy of the world's entities, put back exactly (Play-in-Editor): see Snapshots |
 
 `Transform` is position, rotation (a unit quaternion) and a uniform scale: closed under composition, and what a render row (`data.Object`) holds. Host math: `compose`, `relative`, `quat_mul`, `quat_rotate`, `quat_axis_angle`, `nlerp`.
 
@@ -62,6 +63,8 @@ world.sync(&w, &renderer, alpha);                          // moved rows, interp
 **Sync.** The update sets `GPU` on every row with a mesh that moved or stopped moving. `sync` first clears released rows. It then picks rows with `GPU` set, scanning from where the last capped frame stopped and compacting with `prefix_add`, up to the frame's budget (`data.MAX_UPDATES`, 4,096, minus what the frame already used). It interpolates them at `alpha`, packs each rotation to snorm16, and writes them straight into the frame's upload slot with `render.reserve_updates` (one SPMD pass, no call per row). A written row that did not move in the last update is done; a moving one stays set, because the next frame's alpha differs.
 
 - **Over the cap,** the rest wait for the next frame, and the next frame starts after the last row written: round robin, so every row is written within ⌈rows / 4,096⌉ frames (tested). `w.stats.deferred` counts the rows left waiting. `samples/world --systems 40` (9,960 moving rows) runs this way. A row that waits a frame is drawn one frame late, so a world that moves more than 4,096 drawn entities every step should raise `data.MAX_UPDATES` (the upload slot is 48 bytes a row, per frame in flight).
+
+**Snapshots.** `make_snapshot` allocates buffers at the world's capacity once; `capture` and `restore` allocate nothing. A snapshot copies every column of the rows in use (`copy_rows`, the same reflection as `move_row`), the level bounds, the counts, and the slot tables (generation, row, depth, parent and sibling links) of the slots ever handed out: `slot_high` bounds them, since the free stack starts as every slot in order and a slot at or above it has never been popped, so only the part of the free stack above those untouched slots is copied too. After `restore`, every handle live at the capture is live with the same generation, every handle made since is stale, the next `create` returns the handle it returned after the capture, and every transform and flag is as it was (tested: create, destroy, reparent, move, restore, twice). Render rows stay the renderer's: a restored entity keeps its row and is written again at the next sync (`GPU`), and a row that only entities made since used goes on the hide list. Rows already cleared stay on the free list, so a restore clears only what was drawn. The editor's Play mode is `eng.scene`'s snapshot, which is this plus its side tables.
 
 **Isochronous.** Every per-frame and per-step pass is fixed work over the tables: the update visits every row, the sync scans every row and writes at most the cap, and nothing allocates. What varies with the scene is how many gangs run the transform math and how many rows are written, and both are bounded.
 
@@ -105,6 +108,7 @@ With `--systems 40` (19,921 entities, 9,960 rows with meshes, over the cap), `wo
 - interpolation: halfway between two updates, ends that meet after a quiet step, teleports, and what `collect` packs;
 - render rows: the 4,096 cap, the rest in the next frame, round robin, one more write when a row stops, then none;
 - destroy and render-row reuse; `spawn_asset`; `set_locals` against `set_local`; the pool's kernel against one thread, bit for bit.
+- snapshots: capture, then creates, destroys, a reparent, moves and render rows taken, then restore: the same handles, rows, parents and transforms bit for bit, rows to clear only where no restored entity draws, the same next handle; twice from one snapshot.
 
 ## What this needs from Lane
 
