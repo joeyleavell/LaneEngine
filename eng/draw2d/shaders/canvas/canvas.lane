@@ -1,18 +1,38 @@
 // eng.draw2d.shaders.canvas: the canvas's vertex and fragment stages.
 //
-// Pass canvas: the canvas stages: one quad (six vertices) per shape, in one instanced
-// draw. The vertex stage cuts the quad to the shape's clip rectangle; the
-// fragment stage computes every kind's coverage and picks one, without
-// branches, so lanes drawing different kinds never diverge.
+// Pass canvas: one quad (six vertices) per shape, in one instanced draw.
+// The vertex stage cuts axis-aligned shapes to their clip rectangle and
+// builds clipped oriented quads for lines (avoiding screen-filling bounding
+// boxes on diagonal lines), pre-unpacking colors and per-shape parameters
+// into flat varyings so the fragment stage does zero buffer reads and
+// branches cleanly per shape mode.
 
 import eng.draw2d.data;
+
+const MODE_SOLID_RECT: u32 = 0;     // integer-aligned unrounded unblurred rect (coverage = 1)
+const MODE_SHARP_FRAMED: u32 = 1;   // integer-aligned unrounded framed rect (coverage = 1, no sqrt)
+const MODE_FRAMED: u32 = 2;         // rounded or fractional framed rect
+const MODE_RECT: u32 = 3;           // rounded, fractional, or blurred rect
+const MODE_RING: u32 = 4;           // rounded rect outline
+const MODE_LINE: u32 = 5;           // oriented capsule segment
+const MODE_GLYPH: u32 = 6;          // alpha-coverage glyph atlas sample
+const MODE_IMAGE: u32 = 7;          // textured quad
+const MODE_ROUND_IMAGE: u32 = 8;    // textured quad with rounded corners
+const MODE_ROUND_GLYPH: u32 = 9;    // glyph with rounded corners
+const MODE_RAMP: u32 = 10;          // rect gradient in sRGB encoding (decoded per pixel)
 
 pub struct Varyings2D
 {
     @position clip: f32x4,
+    // image/glyph: texture uv; line: (along, perp) in pixels; rect/ring/framed: rel = p - center
     @noperspective uv: f32x2,
-    @noperspective color: f32x4,   // linear, straight alpha (a gradient interpolates)
-    @flat shape: u32,
+    // linear, straight alpha (a gradient interpolates; a ramp: encoded)
+    @noperspective color: f32x4,
+    @flat color2: f32x4,   // framed: premultiplied border; round textured: (center, half)
+    @flat extra: f32x4,    // box/ring/framed/round: 4 corner radii; line: clip rect
+    // box/ring/framed: (half.x, half.y, width, 0); line: (cap_lo, cap_hi, half_width, 0)
+    @flat dims: f32x4,
+    @flat meta: u32x2,   // x: mode | (sampler_index << 8); y: bindless texture index
 }
 
 pub struct Targets2D
@@ -45,6 +65,17 @@ spmd fn unpack_encoded(c: varying u32) -> varying f32x4
     );
 }
 
+spmd fn box_sdf(rel: varying f32x2, half: varying f32x2, radii: varying f32x4) -> varying f32
+{
+    let r = select(
+        rel.x < 0.0,
+        select(rel.y < 0.0, radii.x, radii.w),
+        select(rel.y < 0.0, radii.y, radii.z),
+    );
+    let q = abs(rel) - half + r;
+    return length(max(q, f32x2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
 pub vertex canvas_vs(
     header: *const data.Header,
     shapes: []const data.Shape,
@@ -58,36 +89,180 @@ pub vertex canvas_vs(
         select(c == 2 || c == 3 || c == 5, 1.0, 0.0),
     );
     let kind = s.style.kind;
-    let half_width = f32(s.style.width) * 0.0625;   // width / 2, from eighths
-
-    // The area the shape covers: a line's box grows by half its width, a blurred
-    // rectangle's by half its blur; distance fields get one more pixel for their
-    // anti-aliased edge.
-    let lo_rect = min(s.rect.xy, s.rect.zw);
-    let hi_rect = max(s.rect.xy, s.rect.zw);
-    let textured = kind == .image || kind == .glyph;
-    let grow = select(textured, 0.0, select(kind == .line || kind == .rect, half_width + 1.0, 1.0));
+    let radius = f32(s.style.radius) * 0.125;
+    let width = f32(s.style.width) * 0.125;
+    let half_width = width * 0.5;
     let clip = gather(clips, u32(s.refs.clip));
-    let lo = max(lo_rect - grow, clip.xy);
-    let hi = max(min(hi_rect + grow, clip.zw), lo);   // empty when clipped away
-    let p = lo + (hi - lo) * corner;
 
-    // Texture coordinates and the gradient follow the shape's own rectangle,
-    // so a clipped quad keeps them.
-    let span = s.rect.zw - s.rect.xy;
-    let t = (p - s.rect.xy) / select(abs(span) > f32x2(0.0001), span, f32x2(1.0));
-    let uv = s.uv.xy + (s.uv.zw - s.uv.xy) * t;
-    // A ramp (style.encoded) interpolates the encoded colours; the fragment
-    // stage decodes them.
+    let is_whole = s.rect.x == floor(s.rect.x)
+        && s.rect.y == floor(s.rect.y)
+        && s.rect.z == floor(s.rect.z)
+        && s.rect.w == floor(s.rect.w);
+    let sharp = s.style.radius == 0 && s.style.corners == 0;
+    let textured = kind == .image || kind == .glyph;
+
+    // Axis-aligned quad for non-lines; clipped oriented quad for lines.
+    var p = f32x2(0.0);
+    var out_uv = f32x2(0.0);
+    var extra = f32x4(0.0);
+    var dims = f32x4(0.0);
+
+    let center = (s.rect.xy + s.rect.zw) * 0.5;
+    let half = abs(s.rect.zw - s.rect.xy) * 0.5;
+    let max_r = min(half.x, half.y);
+    let radii = min(select(s.style.corners == 1, s.uv, f32x4(radius)), f32x4(max_r));
+
+    let is_line = kind == .line;
+    if (any(is_line))
+    {
+        if (is_line)
+        {
+            let p0 = s.rect.xy;
+            let p1 = s.rect.zw;
+            let seg = p1 - p0;
+            let seg_len = length(seg);
+            let dir = select(seg_len > 0.0001, seg / seg_len, f32x2(1.0, 0.0));
+            let perp = f32x2(-dir.y, dir.x);
+            let pad = half_width + 1.0;
+
+            // Liang-Barsky clip of segment [p0, p1] against [clip.xy - pad, clip.zw + pad].
+            let c_lo = clip.xy - pad;
+            let c_hi = clip.zw + pad;
+            let has_x = abs(seg.x) > 1.0e-6;
+            let safe_sx = select(has_x, seg.x, 1.0);
+            let txa = (c_lo.x - p0.x) / safe_sx;
+            let txb = (c_hi.x - p0.x) / safe_sx;
+            let x_in = p0.x >= c_lo.x && p0.x <= c_hi.x;
+            let tx0 = select(has_x, min(txa, txb), select(x_in, 0.0, 1.0));
+            let tx1 = select(has_x, max(txa, txb), select(x_in, 1.0, 0.0));
+
+            let has_y = abs(seg.y) > 1.0e-6;
+            let safe_sy = select(has_y, seg.y, 1.0);
+            let tya = (c_lo.y - p0.y) / safe_sy;
+            let tyb = (c_hi.y - p0.y) / safe_sy;
+            let y_in = p0.y >= c_lo.y && p0.y <= c_hi.y;
+            let ty0 = select(has_y, min(tya, tyb), select(y_in, 0.0, 1.0));
+            let ty1 = select(has_y, max(tya, tyb), select(y_in, 1.0, 0.0));
+
+            let t0 = max(0.0, max(tx0, ty0));
+            let t1 = min(1.0, min(tx1, ty1));
+            let clip_ok = clip.z > clip.x && clip.w > clip.y && t0 <= t1;
+
+            let q0 = p0 + seg * t0;
+            let q1 = p0 + seg * t1;
+            let along_p = select(corner.x > 0.5, q1 + dir * pad, q0 - dir * pad);
+            let perp_off = (corner.y * 2.0 - 1.0) * pad;
+            p = select(clip_ok, along_p + perp * perp_off, f32x2(0.0));
+
+            // Local coordinates shifted by t0 * seg_len so endpoints far offscreen keep full
+            // precision.
+            out_uv = f32x2(select(corner.x > 0.5, (t1 - t0) * seg_len + pad, -pad), perp_off);
+            extra = clip;
+            dims = f32x4(-t0 * seg_len, (1.0 - t0) * seg_len, half_width, 0.0);
+        }
+    }
+    if (any(!is_line))
+    {
+        if (!is_line)
+        {
+            let lo_rect = min(s.rect.xy, s.rect.zw);
+            let hi_rect = max(s.rect.xy, s.rect.zw);
+            let no_halo = (textured && sharp)
+                || (is_whole && sharp && ((kind == .rect && s.style.width == 0) || kind == .framed));
+            let grow = select(no_halo, 0.0, select(kind == .rect, half_width + 1.0, 1.0));
+            let lo = max(lo_rect - grow, clip.xy);
+            let hi = max(min(hi_rect + grow, clip.zw), lo);   // empty when clipped away
+            p = lo + (hi - lo) * corner;
+
+            if (textured)
+            {
+                let span = s.rect.zw - s.rect.xy;
+                let t = (p - s.rect.xy) / select(abs(span) > f32x2(0.0001), span, f32x2(1.0));
+                out_uv = s.uv.xy + (s.uv.zw - s.uv.xy) * t;
+            }
+            else
+            {
+                out_uv = p - center;
+            }
+            extra = radii;
+            dims = f32x4(half.x, half.y, width, 0.0);
+        }
+    }
+
+    // A ramp (style.encoded) interpolates the encoded colours, left to right
+    // with style.across; the fragment stage decodes them (MODE_RAMP).
     let encoded = s.style.encoded == 1;
-    let top = select(encoded, unpack_encoded(s.color), unpack_color(s.color));
-    let bottom = select(encoded, unpack_encoded(s.color2), unpack_color(s.color2));
-    let along = select(s.style.across == 1, t.x, t.y);
-    // A framed shape's color2 is its border, not a gradient.
-    let color = select(kind == .framed, top, top + (bottom - top) * clamp(along, 0.0, 1.0));
+    var top = unpack_color(s.color);
+    if (any(encoded))
+    {
+        if (encoded) { top = unpack_encoded(s.color); }
+    }
+    var bottom = top;
+    if (any(s.color2 != s.color))
+    {
+        if (s.color2 != s.color)
+        {
+            bottom = select(encoded, unpack_encoded(s.color2), unpack_color(s.color2));
+        }
+    }
+    var color = top;
+    if (any(kind != .framed && s.color2 != s.color))
+    {
+        if (kind != .framed && s.color2 != s.color)
+        {
+            let across = s.style.across == 1;
+            let from = select(across, s.rect.x, s.rect.y);
+            let span = select(across, s.rect.z - s.rect.x, s.rect.w - s.rect.y);
+            let at = select(across, p.x, p.y);
+            let ty = clamp((at - from) / select(abs(span) > 0.0001, span, 1.0), 0.0, 1.0);
+            color = top + (bottom - top) * ty;
+        }
+    }
 
+    let color2 = select(
+        kind == .framed,
+        f32x4(bottom.xyz * bottom.w, bottom.w),
+        f32x4(center.x, center.y, half.x, half.y),
+    );
+
+    var mode = MODE_RECT;
+    if (kind == .rect)
+    {
+        mode = select(is_whole && sharp && s.style.width == 0, MODE_SOLID_RECT, MODE_RECT);
+        mode = select(encoded && s.style.width == 0, MODE_RAMP, mode);
+    }
+    else if (kind == .framed)
+    {
+        mode = select(is_whole && sharp, MODE_SHARP_FRAMED, MODE_FRAMED);
+    }
+    else if (kind == .ring)
+    {
+        mode = MODE_RING;
+    }
+    else if (kind == .line)
+    {
+        mode = MODE_LINE;
+    }
+    else if (kind == .glyph)
+    {
+        mode = select(sharp, MODE_GLYPH, MODE_ROUND_GLYPH);
+    }
+    else
+    {
+        mode = select(sharp, MODE_IMAGE, MODE_ROUND_IMAGE);
+    }
+
+    let smp = select(s.style.nearest == 1, header.samplers.y, header.samplers.x);
     let ndc = p / header.screen * 2.0 - 1.0;
-    return { clip = f32x4(ndc, 0.0, 1.0), uv = uv, color = color, shape = instance_id };
+    return {
+        clip = f32x4(ndc, 0.0, 1.0),
+        uv = out_uv,
+        color = color,
+        color2 = color2,
+        extra = extra,
+        dims = dims,
+        meta = u32x2(mode | (smp << 8), u32(s.refs.texture)),
+    };
 }
 
 pub fragment canvas_fs(
@@ -97,62 +272,162 @@ pub fragment canvas_fs(
     input: Varyings2D,
 ) -> Targets2D
 {
-    let s = gather(shapes, input.shape);
-    let p = input.clip.xy;   // the pixel's center
-    let kind = s.style.kind;
-    let radius = f32(s.style.radius) * 0.125;
-    let width = f32(s.style.width) * 0.125;
+    var mode = input.meta.x & 0xFF;
+    var color = input.color;
+    if (any(mode == MODE_RAMP))
+    {
+        if (mode == MODE_RAMP)
+        {
+            color = f32x4(linear(color.x), linear(color.y), linear(color.z), color.w);
+            mode = MODE_RECT;
+        }
+    }
 
-    // Rounded rectangle: one radius, or (style.corners) the radius of the
-    // corner the pixel is nearest, from uv.
-    let center = (s.rect.xy + s.rect.zw) * 0.5;
-    let half = abs(s.rect.zw - s.rect.xy) * 0.5;
-    let rel = p - center;
-    let corner = select(
-        rel.x < 0.0,
-        select(rel.y < 0.0, s.uv.x, s.uv.w),
-        select(rel.y < 0.0, s.uv.y, s.uv.z),
+    // Uniform wave fast paths: almost every fragment wave covers a single shape,
+    // so `all(...)` compiles to a real branch that skips all other SDFs and
+    // skips NonUniform bindless texture sampling entirely for plain shapes.
+    if (all(mode == MODE_SOLID_RECT))
+    {
+        let a = color.w;
+        return { color = f32x4(color.xyz * a, a) };
+    }
+    if (all(mode == MODE_SHARP_FRAMED))
+    {
+        let q = abs(input.uv) - input.dims.xy;
+        let d_box = max(q.x, q.y);
+        let inner = clamp(0.5 - (d_box + input.dims.z), 0.0, 1.0);
+        let fill_pre = f32x4(color.xyz * color.w, color.w);
+        return { color = fill_pre * inner + input.color2 * (1.0 - inner) };
+    }
+    if (all(mode == MODE_FRAMED))
+    {
+        let d_box = box_sdf(input.uv, input.dims.xy, input.extra);
+        let coverage = clamp(0.5 - d_box, 0.0, 1.0);
+        let inner = clamp(0.5 - (d_box + input.dims.z), 0.0, 1.0);
+        let fill_pre = f32x4(color.xyz * color.w, color.w);
+        let mixed = fill_pre * inner + input.color2 * (1.0 - inner);
+        return { color = mixed * coverage };
+    }
+    if (all(mode == MODE_GLYPH))
+    {
+        let tex = bitcast(tex2d<f32x4>, input.meta.y);
+        let smp = bitcast(sampler, input.meta.x >> 8);
+        let cov = sample_lod(tex, smp, input.uv, 0.0).x;
+        let a = color.w * cov;
+        return { color = f32x4(color.xyz * a, a) };
+    }
+    if (all(mode == MODE_IMAGE))
+    {
+        let tex = bitcast(tex2d<f32x4>, input.meta.y);
+        let smp = bitcast(sampler, input.meta.x >> 8);
+        let tinted = color * sample(tex, smp, input.uv);
+        return { color = f32x4(tinted.xyz * tinted.w, tinted.w) };
+    }
+    if (all(mode == MODE_LINE))
+    {
+        let p = input.clip.xy;
+        let c = input.extra;
+        let in_clip = p.x >= c.x && p.y >= c.y && p.x < c.z && p.y < c.w;
+        let dx = input.uv.x - clamp(input.uv.x, input.dims.x, input.dims.y);
+        let d_line = length(f32x2(dx, input.uv.y)) - input.dims.z;
+        let coverage = select(in_clip, clamp(0.5 - d_line, 0.0, 1.0), 0.0);
+        let a = color.w * coverage;
+        return { color = f32x4(color.xyz * a, a) };
+    }
+    if (all(mode == MODE_RECT))
+    {
+        let d_box = box_sdf(input.uv, input.dims.xy, input.extra);
+        let blur = input.dims.z;
+        var coverage = clamp(0.5 - d_box, 0.0, 1.0);
+        if (any(blur > 0.0))
+        {
+            let f = clamp(0.5 - d_box / max(blur, 1.0), 0.0, 1.0);
+            let soft = f * f * (3.0 - 2.0 * f);
+            coverage = select(blur > 0.0, soft, coverage);
+        }
+        let a = color.w * coverage;
+        return { color = f32x4(color.xyz * a, a) };
+    }
+    if (all(mode == MODE_RING))
+    {
+        let d_box = box_sdf(input.uv, input.dims.xy, input.extra);
+        let hw = input.dims.z * 0.5;
+        let d_ring = abs(d_box + hw) - hw;
+        let coverage = clamp(0.5 - d_ring, 0.0, 1.0);
+        let a = color.w * coverage;
+        return { color = f32x4(color.xyz * a, a) };
+    }
+
+    // General path for mixed waves or rounded-textured shapes.
+    let is_framed = mode == MODE_SHARP_FRAMED || mode == MODE_FRAMED;
+    let needs_box = mode == MODE_RECT
+        || is_framed
+        || mode == MODE_RING
+        || mode == MODE_ROUND_IMAGE
+        || mode == MODE_ROUND_GLYPH;
+    var d_box: f32 = -1.0;
+    if (any(needs_box))
+    {
+        let round_tex = mode == MODE_ROUND_IMAGE || mode == MODE_ROUND_GLYPH;
+        let rel = select(round_tex, input.clip.xy - input.color2.xy, input.uv);
+        let half = select(round_tex, input.color2.zw, input.dims.xy);
+        d_box = box_sdf(rel, half, input.extra);
+    }
+
+    var d = d_box;
+    if (any(mode == MODE_RING))
+    {
+        let hw = input.dims.z * 0.5;
+        let d_ring = abs(d_box + hw) - hw;
+        d = select(mode == MODE_RING, d_ring, d);
+    }
+    var line_clip = true;
+    if (any(mode == MODE_LINE))
+    {
+        let p = input.clip.xy;
+        let c = input.extra;
+        let in_clip = p.x >= c.x && p.y >= c.y && p.x < c.z && p.y < c.w;
+        let dx = input.uv.x - clamp(input.uv.x, input.dims.x, input.dims.y);
+        let d_line = length(f32x2(dx, input.uv.y)) - input.dims.z;
+        d = select(mode == MODE_LINE, d_line, d);
+        line_clip = select(mode == MODE_LINE, in_clip, true);
+    }
+
+    var coverage = clamp(0.5 - d, 0.0, 1.0);
+    let blur = select(mode == MODE_RECT, input.dims.z, 0.0);
+    if (any(blur > 0.0))
+    {
+        let f = clamp(0.5 - d / max(blur, 1.0), 0.0, 1.0);
+        let soft = f * f * (3.0 - 2.0 * f);
+        coverage = select(blur > 0.0, soft, coverage);
+    }
+    coverage = select(
+        mode == MODE_SOLID_RECT
+            || mode == MODE_SHARP_FRAMED
+            || mode == MODE_GLYPH
+            || mode == MODE_IMAGE,
+        1.0,
+        select(line_clip, coverage, 0.0),
     );
-    let r = min(select(s.style.corners == 1, corner, radius), min(half.x, half.y));
-    let q = abs(rel) - half + r;
-    let d_box = length(max(q, f32x2(0.0))) + min(max(q.x, q.y), 0.0) - r;
-    // Its outline, inside it.
-    let d_ring = abs(d_box + width * 0.5) - width * 0.5;
-    // A segment with round caps.
-    let pa = p - s.rect.xy;
-    let ba = s.rect.zw - s.rect.xy;
-    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.000001), 0.0, 1.0);
-    let d_line = length(pa - ba * h) - width * 0.5;
 
-    let d = select(kind == .line, d_line, select(kind == .ring, d_ring, d_box));
-    let textured = kind == .image || kind == .glyph;
-    // One pixel of anti-aliasing; a blurred rectangle fades over `width` pixels
-    // (a smoothstep across its edge).
-    let blur = select(kind == .rect, width, 0.0);
-    let f = clamp(0.5 - d / max(blur, 1.0), 0.0, 1.0);
-    let soft = f * f * (3.0 - 2.0 * f);
-    let edge = select(blur > 0.0, soft, clamp(0.5 - d, 0.0, 1.0));
-    // Images keep hard quad edges unless rounded.
-    let coverage = select(textured && radius == 0.0, 1.0, edge);
+    var tinted = color;
+    let is_tex = mode >= MODE_GLYPH;
+    if (any(is_tex))
+    {
+        let tex = bitcast(tex2d<f32x4>, input.meta.y);
+        let smp = bitcast(sampler, input.meta.x >> 8);
+        let texel = sample_lod(tex, smp, input.uv, 0.0);
+        let is_glyph = mode == MODE_GLYPH || mode == MODE_ROUND_GLYPH;
+        let sampled = color * select(is_glyph, f32x4(1.0, 1.0, 1.0, texel.x), texel);
+        tinted = select(is_tex, sampled, tinted);
+    }
 
-    // Every shape samples: plain ones the white texture, so no lane branches.
-    let tex = bitcast(tex2d<f32x4>, u32(s.refs.texture));
-    let smp = bitcast(sampler, select(s.style.nearest == 1, header.samplers.y, header.samplers.x));
-    let texel = sample(tex, smp, input.uv);
-    let shade = select(
-        s.style.encoded == 1,
-        f32x4(linear(input.color.x), linear(input.color.y), linear(input.color.z), input.color.w),
-        input.color,
-    );
-    let tinted = shade * select(kind == .glyph, f32x4(1.0, 1.0, 1.0, texel.x), texel);
-
-    // A framed shape: its fill inside the border, the border (color2) around it,
-    // mixed premultiplied across the border's inner edge.
-    let border = unpack_color(s.color2);
-    let inner = clamp(0.5 - (d_box + width), 0.0, 1.0);
-    let framed_rgb = tinted.xyz * (tinted.w * inner) + border.xyz * (border.w * (1.0 - inner));
-    let framed_a = tinted.w * inner + border.w * (1.0 - inner);
-    let rgb = select(kind == .framed, framed_rgb, tinted.xyz * tinted.w);
-    let a = select(kind == .framed, framed_a, tinted.w);
-    return { color = f32x4(rgb * coverage, a * coverage) };
+    let fill_pre = f32x4(tinted.xyz * tinted.w, tinted.w);
+    if (any(is_framed))
+    {
+        let inner = clamp(0.5 - (d_box + input.dims.z), 0.0, 1.0);
+        let framed = fill_pre * inner + input.color2 * (1.0 - inner);
+        return { color = select(is_framed, framed, fill_pre) * coverage };
+    }
+    return { color = fill_pre * coverage };
 }
