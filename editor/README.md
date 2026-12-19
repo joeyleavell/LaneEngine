@@ -167,3 +167,6 @@ and the gizmo work. The status bar shows scene messages, frame timings and entit
 - `viewers/viewers.lane`: the viewer widget for each kind (`editor.viewers`).
 - `dialogs.lane`: the Windows open and save dialogs.
 - `tests.lane`, `tests_lights.lane`: `lane test editor`.
+
+The window's icon (taskbar, Alt+Tab) is `editor/icon.lane`, generated with the
+files in `docs/branding/` by `python tools/icon.py` (needs Pillow).
