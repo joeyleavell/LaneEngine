@@ -142,7 +142,10 @@ driven by the mouse frame by frame (`lane test eng/ui`).
   - `dock_space` and `begin_dock_panel(title)`: panels the user arranges
     (see Docking).
   - `begin_bar(name, x, y, w, h)`: one row of widgets, left to right, centred
-    down the bar: toolbars, menu rows, status bars. `separator` draws a
+    down the bar: toolbars, menu rows, status bars. A custom window title
+    bar is a bar too: `item_rect()` gives each widget's rectangle for
+    `window.set_title_bar`, and `caption_button(kind, r)` draws minimize,
+    maximize/restore and close (red under the mouse) at `r`. `separator` draws a
     vertical line in a bar, `spacing(px)` leaves a gap, `next_width(px)` sizes
     a field.
 
