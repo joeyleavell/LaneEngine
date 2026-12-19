@@ -319,14 +319,14 @@ What the converter works around today, found by profiling (`bench/tools/sample.c
 9. **`if (uniform && varying) { gather(...) }`** spent 7% of samples in the gather's check sequence with the uniform side false; nesting `if (uniform) { if (varying) { ... } }` removed it.
 10. Language/library: matrix column indexing `m[c]` (spec §3.2) is not implemented (L0200 "f32x4x4 cannot be indexed"; worked around with `m * f32x4(1, 0, 0, 0)`); `cpu.dispatch` gives a dispatch one helper thread per 1024 lanes, so a kernel whose items are big blocks gets too few threads (worked around with one workgroup per block, and `group(1024)` for the task kernel).
 
-Found while adding textures (reported, with minimal snippets, to the compiler's session; 11 and 13 are fixed, 12, 14 and 15 are compile errors with workarounds in place):
+Found while adding textures (reported, with minimal snippets, to the compiler's session; 11 to 15 are fixed by Lane adb076c, and their workarounds are gone):
 
 11. ~~**A local array in a kernel loses its lane masks**~~ (fixed in Lane b3bb1b2): in a kernel whose `if` body had a local array, masked-off lanes still stored (`if (i < n) { var t: [4]u32 = ...; out[i] = ... }` wrote past `n`), `select(global_id.x < n, global_id.x, n - 1)` returned the unselected value, and a local copy of a constant array broke a later masked store the same way. The workarounds are gone; the converter's output is byte-identical with the fix and without the workarounds.
-12. **A uniform 64-bit value flowing into a varying loop value** is refused (L0701), e.g. `var idx: u64 = 0; for (...) { idx |= u64(k) << ... }` in an `spmd fn`. `@unroll` does not help; `comptime for` does (the encoders' index packing).
+12. ~~**A uniform 64-bit value flowing into a varying loop value** was refused~~ (L0701), e.g. `var idx: u64 = 0; for (...) { idx |= u64(k) << ... }` in an `spmd fn` (fixed in Lane adb076c).
 13. ~~**A large struct local loses a field across calls**~~ (fixed in Lane 898055d: values not kept across a call that starts a block): `load_or_convert_to` returned an `Asset` whose `header.bounds.x` was pointer-like garbage. The re-open workaround is gone.
-14. **Zeroing a struct with a large array field** (`[2048]u32` in `render.Renderer`): L0900 "cannot lower a zero value of this type yet". The renderer's table is an arena slice.
-15. **Gathers in an `spmd fn` called from `fn` code**, outside a `foreach`: "a uniform mask on a vector access" (L0701). Worked around with a one-iteration `foreach (lid in 0..lane_count)`.
-16. `bitcast(u8x4, u32)` is not supported natively; vector `&&` is refused in `fn` code; module constants cannot be sliced (`gather(TABLE[..], i)`, L0214).
+14. ~~**Zeroing a struct with a large array field**~~ (`[2048]u32` in `render.Renderer`): L0900 "cannot lower a zero value of this type yet" (fixed in Lane adb076c).
+15. ~~**Gathers in an `spmd fn` called from `fn` code**, outside a `foreach`~~: "a uniform mask on a vector access" (L0701; fixed in Lane adb076c).
+16. ~~`bitcast(u8x4, u32)` was not supported natively~~ (fixed in Lane adb076c). Still so: vector `&&` is refused in `fn` code (`select(a <= min(b, c), ...)` instead), and module constants cannot be sliced (`gather(TABLE[..], i)`, L0214), so the converter's kernels take their tables (sRGB, BC7 partitions) as slice parameters, which also spares every workgroup a copy.
 
 
 ## Tests and tools
