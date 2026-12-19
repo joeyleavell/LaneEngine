@@ -137,6 +137,19 @@ they round trip exactly); light colors are linear. `range` is written for point 
 lights, `inner`/`outer` (radians) for spots; `kind` is `point`, `spot` or `directional` (an
 unknown kind loads as a point light).
 
+**Material files.** A material may come from a `.lmat` file: an asset of kind
+`"material"` (`{ "kind": "material", "path": "assets/materials/gold.lmat" }`) and a
+material with `"asset": k` naming it (its constants are kept as a fallback). The scene
+never uploads such a material or writes its row: whoever owns the shared row (the editor,
+through `eng.assetdb.material_row`) hands it in with `set_material_row`, so every entity
+using the file draws with the same row. `add_file_material`, `material_file`. In a project,
+file paths are written relative to the project's folder (`eng.project.relativize_scene`);
+absolute paths still load.
+
+**Hot reload.** `remount_asset(w, r, asset, mounted)` points the mesh records of an asset
+that was converted again at its new meshes (and its own materials, when their count is
+unchanged) and rebinds its entities.
+
 Entities are written depth first (parents before children, children and roots in
 their order), and `parent` is the parent's position in the `entities` array (`-1`
 for roots), so handles never reach a file and a load rebuilds the same order.

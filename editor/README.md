@@ -7,11 +7,56 @@ runtime uses.
 
 ```text
 ..\Lane\bin\lane.exe build
-lane-out\editor\editor.exe [scene.lscene | model.glb | model.lasset] [--validation] [--frames N] [--light]
+lane-out\editor\editor.exe [game.lproject | scene.lscene | model.glb | model.lasset] [--validation] [--frames N] [--light] [--select name]
 ```
 
-Launched with no arguments, the editor creates a starter scene with builtin
-cube/sphere primitives, an 8-color palette and a sun (a directional light).
+**Projects.** The editor works in a project (`eng/project/README.md`): a
+`.lproject` named on the command line, else the sample project
+(`samples\project\Sample.lproject`, from the repository's root), else the
+last one opened. File > New Project makes one (a folder, its `.lproject`,
+`assets\{models,textures,materials,audio}`, `scenes\` and a starter scene with a
+sun) and File > Open Project opens another; the File menu also lists the
+recent projects (`%APPDATA%\LaneEngine\recent.json`) and opens or saves a
+scene. The project's startup scene opens with it. The asset database's roots
+and cache come from the project, and so does the layout file. Scenes saved in
+a project write model and material paths relative to it; absolute paths in
+older scenes still load. With a scene or model argument, or with no project
+at all, the editor starts as before: that file, or the starter scene (builtin
+cube/sphere primitives, an 8-color palette and a sun).
+
+**Assets.** Under the viewport, Folders (the project's folder tree), Assets
+(the thumbnail grid: search, a filter per kind, generated assets on or off,
+sort by name, size or date, rescan; a status line with the counts and the
+panel's cost) and Details (the selected asset's viewer, then its file, what it
+uses and what uses it):
+- **drag a model** from the grid into the viewport: it is spawned where the
+  ray under the cursor meets the ground (y = 0), selected, one undo step;
+- **drag a material** (`.lmat`) onto an entity: it is assigned, one undo step.
+  All the entities using a `.lmat` share its GPU row, so an edit shows on all
+  of them at once;
+- **double-click a scene** to open it (asking to save the current one when it
+  has unsaved changes); double-click another asset to open the larger Viewer
+  tab beside the Inspector.
+
+**Viewers** (`editor/viewers`), the same widget in Details and in the Viewer
+tab, drawn from `eng.assetdb`'s live preview:
+- **model:** orbit (drag; wheel zooms), lit, normals or wireframe, its meshes
+  and their LODs, the materials it uses;
+- **texture:** zoom about the cursor and pan, mip level, channel (RGBA, R, G,
+  B, A), sRGB or linear, the compressed image or its source, the PSNR of the
+  compression;
+- **material:** a lit sphere, cube or plane; base color, normal scale,
+  roughness and metalness as constants, each texture slot picked from the
+  project's textures or cleared, the sampler; Save writes the `.lmat`, Revert
+  reads it again; edits reach the scene live through the shared row;
+- **audio:** the waveform, Play, Stop and Loop with a playhead, its length,
+  rate and channels;
+- **scene:** its thumbnail, entity and asset counts, Open.
+
+The Inspector shows an entity's `.lmat` material by its path, with Edit in
+Details. Models, textures and materials changed on disk reload into the open
+scene: a model's entities are remounted on its new meshes, a texture or
+material rewrites the shared rows.
 
 ![Lights in the editor: a point light, a spot light (selected: its cone) and the sun](../docs/editor-lights.jpg)
 
@@ -32,12 +77,14 @@ clusters and the debug views. All of it is saved in the `.lscene` (see
 The toolbar controls playback, scene files, gizmos, undo and redo, and entity creation.
 Use its sun button to switch themes or start with --light. The panels dock around the
 3D viewport (`eng.ui`'s dock space): at first Hierarchy over View & Stats on the left
-and Inspector (with Render Settings behind it) on the right. Drag the edges between them (double-click one to put it
+the Assets panels (Folders, Assets, Details) under the viewport, and Inspector
+(with Render Settings and the Viewer behind it) on the right. Drag the edges between them (double-click one to put it
 back), drag tabs to reorder them or out to float them, and drag a floating panel onto
 the targets that appear to dock it as a tab or beside a panel. The toolbar's Window
-menu opens closed panels and resets the layout. The layout is kept in
-`lane-out\editor_layout.txt` (or `editor_layout.txt` where there is no `lane-out\`),
-read at startup. The viewport's rectangle is the camera's aspect and where picking
+menu opens closed panels and resets the layout. In a project the layout is
+kept in the project's `editor.layout` file (`.cache\editor_layout.txt`);
+without one, in `lane-out\editor_layout.txt` (or `editor_layout.txt` where there
+is no `lane-out\`). It is read at startup and when a project opens. The viewport's rectangle is the camera's aspect and where picking
 and the gizmo work. The status bar shows scene messages, frame timings and entity count.
 
 ## Controls
@@ -55,19 +102,26 @@ and the gizmo work. The status bar shows scene messages, frame timings and entit
 | `F` | Frame selected entity (or whole scene) |
 | `Delete` | Delete selected entity |
 | `Ctrl + S` | Save current `.lscene` |
+| `LMB` drag (Assets grid) | Drag a model into the viewport, or a material onto an entity |
+| Double-click (Assets grid) | Open a scene; open the Viewer tab for any other asset |
+| `LMB` drag / wheel (a viewer) | Orbit a model or a material's shape / zoom; pan / zoom a texture |
 | `Esc` | Clear selection (or exit when nothing is selected) |
 
 ## Files
 
-- `main.lane`: window/renderer bootstrap, builtin shapes, `.glb`/`.lasset`/`.lscene` loading, the default dock layout and its file, main loop, Play-mode preview.
+- `main.lane`: window/renderer bootstrap, builtin shapes, `.glb`/`.lasset`/`.lscene` loading, projects (open, New Project, recent), the default dock layout and its file, main loop, Play-mode preview. `--select name` selects an asset at startup (for checks of a viewer under validation).
 - `state.lane`: `Editor` state, CPU ray-sphere picking (`pick_entity`), spawn/duplicate/delete, Play-in-Editor snapshot toggle (`toggle_play`).
 - `camera.lane`: unified fly/orbit/pan/zoom `EditorCamera`, `camera_frame`, `camera_ray`, and `camera_view_proj_rect`/`camera_ray_rect` for the docked viewport.
 - `overlay.lane`: near-plane-clipped 3D→2D projected ground grid and projection helpers via `eng.draw2d`.
 - `gizmo.lane`: interactive 3D→2D Translate / Rotate / Scale gizmo with hover highlight, parent-local delta conversion, and undo coalescing.
 - `overlay_lights.lane`: light icons, the selected light's range / cone / direction, picking by icon (`pick_light_icon`).
-- `history.lane`: fixed-capacity POD undo/redo ring buffer with drag coalescing; light, environment and Add > Light (`spawn_light`) steps.
+- `history.lane`: fixed-capacity POD undo/redo ring buffer with drag coalescing; light, environment and Add > Light (`spawn_light`) steps; a dropped-in model (`spawn`): undo keeps its subtree (names, parents, transforms, meshes, materials, lights) and redo makes it again, pointing the history at the new handles.
 - `panel_light.lane`: the Inspector's Light section and the Render Settings panel.
 - `panel_hierarchy.lane`: toolbar (with the Window menu) and hierarchy tree (`ui.tree_item`), Play/Stop, Move/Rot/Scale, Undo/Redo, Save/Load `.lscene`, primitive spawning.
 - `panel_inspector.lane`: in-place entity name editing (`scene.name_buf`), visibility, scrubbable `ui.drag_f32` TRS, live GPU material RGB/roughness/metallic editing, parent & world bounds readout.
 - `panel_stats.lane`: FPS, CPU/GUI/GPU pass timings (`render.pass_ns`), `DrawStats`, and culling/overlay toggles.
+- `workspace.lane`: the open project and its asset database (`Assets`), opening a project, scene assets loaded from the database's cache, `.lmat` materials bound to shared rows, drop handling (`ground_point`, `place_spawned`, `assign_file_material`) and hot reload (`follow_changes`).
+- `panel_assets.lane`: the Folders, Assets, Details and Viewer panels, the drag ghost and the save prompt.
+- `viewers/viewers.lane`: the viewer widget for each kind (`editor.viewers`).
+- `dialogs.lane`: the Windows open and save dialogs.
 - `tests.lane`, `tests_lights.lane`: `lane test editor`.

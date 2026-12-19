@@ -171,7 +171,11 @@ driven by the mouse frame by frame (`lane test eng/ui`).
     square picture (a draw2d texture and a uv rectangle) over a caption and a
     dim second line, text cut with "..."; `content_width` and `tile_height`
     lay out columns, and tiles outside the view are placed but not drawn
-    (`samples/assets`' thumbnail grid).
+    (`samples/assets`' thumbnail grid);
+  - views: `area(label, w, h) -> Area`, a rectangle that takes the mouse for
+    a view drawn by the caller: `hovered`, `held`, `pressed`, `clicked`, the
+    drag's delta (it holds the mouse while dragged) and the wheel (taken, so
+    the panel does not scroll). The editor's viewers orbit, pan and zoom with it.
 
   Controls return true when they changed the value (or, for a button, when it
   was clicked). After any widget, `item_activated`, `item_deactivated` and

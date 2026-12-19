@@ -57,10 +57,11 @@ while (frame)
 | `ring.lane` | `Ring`: a single-producer, single-consumer queue with atomics, slots filled and read in place |
 | `watch.lane`, `debounce.lane` | The watcher thread (`ReadDirectoryChangesW` on every root); coalescing a path's events, due after 100 ms of quiet |
 | `convert.lane` | The converter thread: per kind, cache checks, conversion, metadata, dependencies, a model's generated materials and textures |
-| `thumbs.lane` | The thumbnail thread: its headless renderer (models, materials on a sphere, scenes), CPU pictures (textures, waveforms), the `.thumb` format |
+| `thumbs.lane` | The thumbnail thread: its headless renderer (models, materials on a sphere, scenes, with their `.lmat` materials), CPU pictures (textures, waveforms), the `.thumb` format |
+| `preview.lane` | Live previews for viewers: the preview thread, its staging slots and image on the main renderer |
 | `atlas.lane` | The thumbnail atlas on the main renderer's device, uploads without waiting |
 | `win32.lane`, `paths.lane` | The Win32 calls (UTF-16 paths, listing, file times, partial reads, atomic replace, events, Explorer) and path helpers |
-| `tests.lane`, `tests_kinds.lane` | `lane test --lanes 8 eng/assetdb` from the repository's root (or every lane count) |
+| `tests.lane`, `tests_kinds.lane`, `tests_preview.lane` | `lane test --lanes 8 eng/assetdb` from the repository's root (or every lane count) |
 
 `eng.asset` gained `convert_image` (one PNG or JPEG to a texture `.lasset`) and `extract_texture` (one texture of an asset to its own file), in `eng/asset/image_asset.lane`.
 
@@ -142,7 +143,7 @@ Textures are paths to texture assets (a `.png`, `.jpg` or texture `.lasset`), re
 
 | Call | |
 |---|---|
-| `open(arena, roots) -> (*Db, bool)`, `open_with(arena, roots, Desc)` | Index the roots and start the threads. `Desc`: `cache_dir` (default `lane-out\cache`), `auto_convert`, `watch`, `quiet_ms` (100), `convert_threads` (half the cores), `thumbnails`, `thumbs_per_second` (8), `uploads_per_poll` (4), `validation` |
+| `open(arena, roots) -> (*Db, bool)`, `open_with(arena, roots, Desc)` | Index the roots and start the threads. `Desc`: `cache_dir` (default `lane-out\cache`; the editor passes its project's cache), `project_dir` (the folder relative roots, paths and spawned models' paths are relative to; default the current folder), `auto_convert`, `watch`, `quiet_ms` (100), `convert_threads` (half the cores), `thumbnails`, `thumbs_per_second` (8), `uploads_per_poll` (4), `validation` |
 | `attach(db, *render.Renderer) -> bool` | The thumbnail atlas, the texture staging and `MATERIAL_ROWS` (512) material rows on that renderer (once; `close` frees them) |
 | `poll(db) -> []const Change` | Once a frame, between `render.begin_frame` and `end_frame`. A `Change` is `{ kind, converted, id, generation }`: `added`, `removed`, `renamed`, `modified`, `converting`, `ready` (`converted`: a new cache), `failed`, `thumbnail`, `dependency` (something it uses changed), `gpu` (its image or row changed). Changes from `rescan`, `convert` and `edit_material` between polls come with the next poll |
 | `view(db, *Filter) -> []const u32` | The ids to show, in order. `Filter{ text, kind (.any, .model, .texture, .material, .audio, .scene), sort (.name, .size, .date), descending, generated }`. The name match ignores ASCII case; generated records are left out unless asked for. Kept between calls, so calling it every frame costs a comparison |
@@ -159,7 +160,8 @@ Textures are paths to texture assets (a `.png`, `.jpg` or texture `.lasset`), re
 | `convert(db, id, force)` | Convert a source again (`force`: even when its cache is current) |
 | `rescan(db)` | List every root again (the watcher does this by itself when folders change) |
 | `reveal(db, id)` | Explorer with the file selected (`explorer.exe /select,"path"` through `ShellExecuteW`) |
-| `spawn(db, arena, *scene.World, *render.Renderer, id, place) -> (scene.Entity, bool)` | A model as entities: its cache loaded, mounted on the renderer the first time its path is spawned (`scene.mount_asset`), one entity per instance under a root named for the file |
+| `spawn(db, arena, *scene.World, *render.Renderer, id, place) -> (scene.Entity, bool)` | A model as entities: its cache loaded, mounted on the renderer the first time its path is spawned (`scene.mount_asset`), one entity per instance under a root named for the file. The scene's asset record keeps the path relative to `project_dir` |
+| `new_request(db, arena, id) -> *PreviewRequest`, `set_request_record(db, q, id)`, `preview_request(db, q)`, `preview_image(db) -> PreviewImage` | A live preview for a viewer (see Previews below): fill a request (record, `mode` lit/normals/wire, `shape` sphere/cube/plane, `channel`, `mip`, `linear`, `show_source`, `yaw`/`pitch`/`zoom`, the material being edited) and send it every frame; only a change is drawn. `PreviewImage{ texture, uv, ready, current, info }`: the image to draw, whether it shows the current request, and what the drawing found (meshes, LODs, materials, triangles, a texture level's size) |
 | `close(db)` | Stops the threads (a conversion under way finishes), saves the index, frees the GPU resources |
 
 No delete or rename yet. `db.stats`, `db.gpu.stats` and `db.sounds` have the counters the sample shows.
@@ -287,17 +289,48 @@ Everything runs clean under the Khronos validation layer with synchronization va
   - a texture's change reaching its material as `Change.dependency`.
 - **On a headless renderer:** three textures streamed in; one row per material; the row holds the textures' bindless indices, and white where the texture is missing; an edit in code rewritten in the next frame; a texture changed on disk replaced, with its old image destroyed.
 - **Thumbnails of a texture, a material, a sound and a scene**, with pixel checks. A sound previewed through a mixer with no device: loaded once, mixed, stopped.
+- **Previews:** a model lit, as normals, as wires and turned (each image differs, the info lists its meshes); a material on a cube, then with a constant edited; a constants-only material is not black; a texture at mip 1 with channel R is grey; source and compressed images agree within 6 levels on average; no record draws nothing.
 
-## Next, for the editor's panel and viewers
+## Previews
 
-- **Model hot reload into a live scene.** `eng.scene` has no way yet to swap a mounted asset's meshes: re-mount, then point its `MeshRecord`s' `gpu_mesh` at the new rows and re-emit the entities' render rows. `spawn` mounts once per path. The generated `.lmat` files are there so scenes can override an entity's material with `material_row`; `eng.scene` does not read `.lmat` yet.
-- **Viewers.** The API has what each needs:
-  - model orbit: `spawn` or the cache path, and `info.bounds`;
-  - texture zoom, mips and channels: `texture_handle` (every level resident) and `texture`;
-  - material preview with a constant/texture toggle: `Lmat`, `edit_material` with `save = false`, `material_row`;
-  - audio waveform and play: the thumbnail, `play_sound`;
-  - scene, open in the editor: the path, `scene`, `dependencies`.
-- **Browser features:** drag a tile into the viewport (`spawn` at the ray's hit); a path label that cuts long paths; keyboard navigation; folders as a tree; thumbnails asked in view order (a priority for visible tiles would help large folders).
+The editor's viewers (`editor/viewers`) draw from one live preview: a model
+turned and lit (or its normals, or its wireframe), a material on a sphere,
+cube or plane while it is edited, a texture's level and channels. It reuses
+the thumbnail machinery rather than the main renderer:
+
+- **A thread and a renderer of its own**, made like the thumbnail thread's
+  (`eng.render` without a window, `Desc{ lit, readback }`), drawing with the
+  same staging code (`stage_model`, `stage_texture_in`, the sky's color as the
+  alpha key). The main frame graph is untouched, and a viewer never waits for
+  thumbnails nor they for it.
+- **One request at a time.** The main thread publishes a `PreviewRequest`
+  under a short lock, with a sequence number, only when it changed; the thread
+  draws the latest and skips any in between.
+- **No copy on the main thread.** The thread writes the 1024² RGBA8 result
+  straight into one of two mapped staging slots on the main renderer's device
+  (free, written, copying). `poll` records the slot's copy into the preview
+  image and submits it with a timeline value; the slot is free once the GPU
+  passed it.
+- 3D previews render at 1024² and are averaged 2×2 into a 512² square, like
+  thumbnails. Wireframes are CPU lines over the decoded positions (at most
+  400,000 triangles). Textures are decoded on the CPU (`eng.asset.bc`, or the
+  source image for the Source view) at the level asked for.
+- **The one renderer change:** the lit readback also copies the normal target
+  (`READBACK_LIT` in `eng/render/frame` uses it as a copy source), which the
+  Normals view shows. Nothing else in `eng.render` changed.
+
+Scene thumbnails draw a scene's `.lmat` materials too: `stage_scene` loads
+each material asset, stages its textures and hands the row to the scene
+(`scene.set_material_row`).
+
+## Next
+
+- **GPU meshes of a remounted model** (hot reload) and of a closed project's
+  scene are not freed yet.
+- **The texture viewer** fits levels larger than 1024 into the 1024² image.
+- **Browser features:** a path label that cuts long paths; keyboard
+  navigation; thumbnails asked in view order (a priority for visible tiles
+  would help large folders); delete and rename.
 
 ## What this needs from Lane
 
