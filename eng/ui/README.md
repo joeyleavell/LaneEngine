@@ -44,7 +44,78 @@ GUI with no window or GPU and times it.
 
 ![the light style](../../docs/ui/after-ui-light.jpg)
 
-The editor uses docked panels, a toolbar, a status bar, tree rows and icon buttons.
+The editor uses a dock space, a toolbar with a Window menu, a status bar, tree
+rows and icon buttons.
+
+## Docking
+
+A dock space fills a rectangle with panels the user arranges: drag the edges
+between them, switch and reorder their tabs, drag a tab out to float it, drag
+a floating panel back in. In the middle is the document, the area the
+program draws itself (the editor's 3D view).
+
+```lane
+// Once, or from Window > Reset layout: the layout to start with.
+let doc = ui.dock_clear(&gui);                          // the document alone
+let left = ui.dock_split(&gui, doc, .left, 0.2);        // a leaf left of it, 20% wide
+ui.dock_add(&gui, left, "Hierarchy");
+let stats = ui.dock_split(&gui, left, .bottom, 0.375);  // under Hierarchy
+ui.dock_add(&gui, stats, "View & Stats");
+ui.dock_add(&gui, ui.dock_split(&gui, doc, .right, 0.25), "Inspector");
+
+// Every frame, after begin:
+ui.dock_space(&gui, 0.0, 39.0, width, height - 64.0);
+if (ui.begin_dock_panel(&gui, "Inspector")) { ... }     // true when its tab is shown
+ui.end_dock_panel(&gui);                                // always
+...
+ui.end(&gui);
+let view = ui.dock_document(&gui);                      // corners: where to draw the 3D view
+window.set_cursor(&w, ui.cursor(&gui));                 // resize arrows over the edges
+```
+
+- **The layout** is a tree in a fixed table (`Dock.nodes`, `MAX_DOCK_NODES`):
+  a split node has two children side by side or one above the other and the
+  first one's share (`ratio`); a leaf holds up to `MAX_DOCK_TABS` panels as
+  tabs, one shown. One leaf is the document: it takes no tabs and is never
+  closed. Panels are named by their titles (their ids are begin_panel's).
+  Neighbouring nodes share their edge pixel, so outlines coincide.
+- **Splitters**: the edge between two nodes takes the mouse 3 pixels either
+  side, shows an accent line and a resize arrow, and drags; a double-click puts
+  back the ratio the split was made with. Each node keeps a minimum size (a
+  leaf 120 pixels wide and its tab strip plus 60 tall, the document 160 by
+  120): drags stop there, and a window too small for all of them shares the
+  room in proportion. A resized window keeps the ratios.
+- **Tabs**: a click shows a tab, a drag along the strip reorders it, and a
+  drag 18 pixels off the strip floats it under the mouse, the drag going on as
+  the window's. The shown tab (and the one under the mouse) has an x that
+  closes it. Tabs that do not fit are squeezed, their names cut with "...",
+  down to 72 pixels; past that a run of them around the shown one is drawn and
+  a chevron lists them all in a pop-up.
+- **Docking**: while a floating panel is dragged by its title, targets appear
+  over the leaf under the mouse (the middle: a tab there; the four sides: a
+  split of that leaf) and at the middles of the dock space's edges (a split of
+  the whole, the panel's own width). The one under the mouse shows a
+  translucent preview of where the panel would go; letting go there docks it
+  (at the next `dock_space`), anywhere else leaves it floating.
+- **Closing**: a closed panel's `begin_dock_panel` returns false.
+  `dock_is_open`, `dock_open` (back where it was: floating, its old leaf, or
+  else beside the document) and `dock_close` are what a Window menu needs.
+  Empty leaves collapse into their neighbours.
+- **Panels not in the layout** float, placed in the middle of the dock space
+  the first time.
+- **Saving**: `dock_save(&gui, &builder)` writes the layout as a few lines of
+  text (`lane-dock 1`, then the panels and the nodes); `dock_load(&gui, text)`
+  reads it back, or returns false and changes nothing when the text is not a
+  layout it can trust (a node twice, a cycle, no document, a bad number).
+  `dock_take_changed` says when the layout changed, to save it then.
+- **Pop-ups and menus**: `menu_button(label)` in a bar opens the pop-up of the
+  same name under it; `begin_popup(label)` draws it in front of everything
+  (`menu_item(text, checked)` rows, `separator`, any widget) until a click
+  elsewhere or on an item; `end_popup` sizes its background to what it held.
+
+`eng/ui/tests.lane` covers the tree (splits, tabs, moves, collapsing), drops,
+layout and its minimums, the text round trip and bad input, and the dock
+driven by the mouse frame by frame (`lane test eng/ui`).
 
 ## Pieces
 
@@ -65,6 +136,8 @@ The editor uses docked panels, a toolbar, a status bar, tree rows and icon butto
     on a header strip; `"##name"` has no header. Lay neighbouring panels one
     pixel over each other so their outlines coincide. Panels draw under every
     floating window.
+  - `dock_space` and `begin_dock_panel(title)`: panels the user arranges
+    (see Docking).
   - `begin_bar(name, x, y, w, h)`: one row of widgets, left to right, centred
     down the bar: toolbars, menu rows, status bars. `separator` draws a
     vertical line in a bar, `spacing(px)` leaves a gap, `next_width(px)` sizes
@@ -155,5 +228,5 @@ Two rules keep this low, and the code follows both:
 - The fonts are ASCII only, with one size per `Font`, and no hinting.
 - There is no keyboard navigation between widgets, and `input_text` edits at
   the end only (no caret movement, no partial selection, no clipboard).
-- Panels are placed by the program: no dragging panels into docks or tabs yet,
-  and no menus or pop-ups.
+- One floating dock panel per window: tabs only stack in leaves of the dock
+  space. Menus are one level deep (no submenus), and pop-ups do not scroll.

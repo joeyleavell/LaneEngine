@@ -14,9 +14,15 @@ Launched with no arguments, the editor creates a starter scene with builtin
 cube/sphere primitives and an 8-color palette.
 
 The toolbar controls playback, scene files, gizmos, undo and redo, and entity creation.
-Use its sun button to switch themes or start with --light. Hierarchy and View & Stats
-dock on the left, Inspector on the right. The status bar shows scene messages,
-frame timings and entity count.
+Use its sun button to switch themes or start with --light. The panels dock around the
+3D viewport (`eng.ui`'s dock space): at first Hierarchy over View & Stats on the left
+and Inspector on the right. Drag the edges between them (double-click one to put it
+back), drag tabs to reorder them or out to float them, and drag a floating panel onto
+the targets that appear to dock it as a tab or beside a panel. The toolbar's Window
+menu opens closed panels and resets the layout. The layout is kept in
+`lane-out\editor_layout.txt` (or `editor_layout.txt` where there is no `lane-out\`),
+read at startup. The viewport's rectangle is the camera's aspect and where picking
+and the gizmo work. The status bar shows scene messages, frame timings and entity count.
 
 ## Controls
 
@@ -37,13 +43,13 @@ frame timings and entity count.
 
 ## Files
 
-- `main.lane`: window/renderer bootstrap, builtin shapes, `.glb`/`.lasset`/`.lscene` loading, main loop, Play-mode preview.
+- `main.lane`: window/renderer bootstrap, builtin shapes, `.glb`/`.lasset`/`.lscene` loading, the default dock layout and its file, main loop, Play-mode preview.
 - `state.lane`: `Editor` state, CPU ray-sphere picking (`pick_entity`), spawn/duplicate/delete, Play-in-Editor snapshot toggle (`toggle_play`).
-- `camera.lane`: unified fly/orbit/pan/zoom `EditorCamera`, `camera_frame`, `camera_ray`.
+- `camera.lane`: unified fly/orbit/pan/zoom `EditorCamera`, `camera_frame`, `camera_ray`, and `camera_view_proj_rect`/`camera_ray_rect` for the docked viewport.
 - `overlay.lane`: near-plane-clipped 3D→2D projected ground grid and projection helpers via `eng.draw2d`.
 - `gizmo.lane`: interactive 3D→2D Translate / Rotate / Scale gizmo with hover highlight, parent-local delta conversion, and undo coalescing.
 - `history.lane`: fixed-capacity POD undo/redo ring buffer with drag coalescing.
-- `panel_hierarchy.lane`: toolbar and hierarchy tree (`ui.tree_item`), Play/Stop, Move/Rot/Scale, Undo/Redo, Save/Load `.lscene`, primitive spawning.
+- `panel_hierarchy.lane`: toolbar (with the Window menu) and hierarchy tree (`ui.tree_item`), Play/Stop, Move/Rot/Scale, Undo/Redo, Save/Load `.lscene`, primitive spawning.
 - `panel_inspector.lane`: in-place entity name editing (`scene.name_buf`), visibility, scrubbable `ui.drag_f32` TRS, live GPU material RGB/roughness/metallic editing, parent & world bounds readout.
 - `panel_stats.lane`: FPS, CPU/GUI/GPU pass timings (`render.pass_ns`), `DrawStats`, and culling/overlay toggles.
 - `tests.lane`: `lane test editor`.
