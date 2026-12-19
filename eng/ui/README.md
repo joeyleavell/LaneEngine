@@ -212,6 +212,26 @@ driven by the mouse frame by frame (`lane test eng/ui`).
   `create(arena, &font)` still works with one font; without an icon font the
   few icons the widgets need are drawn as shapes.
 
+## Browsers
+
+`browse.lane` has the pieces of an asset browser (the editor's Content panel):
+
+- **Regions**: `begin_region(&gui, &region, label, w, h)` .. `end_region`
+  place a rectangle like a widget and put the widgets between them in it,
+  clipped, scrolled by the wheel over it and a thin scrollbar. The program
+  keeps the `Region` (its scroll). Two regions with `same_line` between them
+  sit side by side, each scrolling itself.
+- **Splitter**: `splitter_v(label, w, h, &x, lo, hi)` is an edge to drag:
+  it moves `x` (the width of what is left of it) with the mouse.
+- **Breadcrumbs**: `crumb(label, first, current)` is a flat button with an
+  arrow before it; `crumb_width` measures one, to fit a path.
+- **Folders and rows**: `folder_tile` is the size of an `image_tile` with a
+  folder for a picture; `image_row` is a list row with a small picture
+  (texture 0: a folder), a caption and a dimmer column.
+- **Context menus**: `item_right_clicked()` after a widget, then
+  `open_popup_at_mouse(label)`; draw it with `begin_popup(label)` ..
+  `end_popup` after the panel.
+
 ## Value fields
 
 `values.lane`: one row per value, the label on the left and a box per

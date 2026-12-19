@@ -24,11 +24,22 @@ older scenes still load. With a scene or model argument, or with no project
 at all, the editor starts as before: that file, or the starter scene (builtin
 cube/sphere primitives, an 8-color palette and a sun).
 
-**Assets.** Under the viewport, Folders (the project's folder tree), Assets
-(the thumbnail grid: search, a filter per kind, generated assets on or off,
-sort by name, size or date, rescan; a status line with the counts and the
-panel's cost) and Details (the selected asset's viewer, then its file, what it
-uses and what uses it):
+**Content.** Under the viewport, Content (the asset browser) and Details (the
+selected asset's viewer, then its file, what it uses and what uses it).
+Content has the project's folder tree on the left and the folder shown on the
+right, with a splitter between them (its place is kept with the layout):
+- **the way:** back, forward and up buttons, and the folder's path
+  (`Sample > assets > textures`): click a segment to go there. When the panel
+  is too narrow for the tree, the tree folds away and the path is the way
+  (its first segments give way to `...`); the first button shows or hides it;
+- **the folder:** its folders first (double-click one to go in), then its
+  assets, as tiles (a size slider) or a list (name, kind, size). Searching or
+  choosing a kind looks in the folders under it too; the layers button does
+  that always;
+- search, a filter per kind, generated assets on or off, sort by name, size or
+  date, rescan; a status line with the counts and the panel's cost;
+- **right-click** an asset to open or view it, show it in Explorer or convert
+  it again; a folder to open it or show it in Explorer;
 - **drag a model** from the grid into the viewport: it is spawned where the
   ray under the cursor meets the ground (y = 0), selected, one undo step;
 - **drag a material** (`.lmat`) onto an entity: it is assigned, one undo step.
@@ -90,7 +101,7 @@ the maximize button offers Windows 11's snap layouts). `--native-frame` keeps Wi
 title bar instead. The tool row under it holds scene files, gizmos, undo and redo, and
 entity creation. Use its sun button to switch themes or start with --light. The panels dock around the
 3D viewport (`eng.ui`'s dock space): at first Hierarchy over View & Stats on the left
-the Assets panels (Folders, Assets, Details) under the viewport, and Inspector
+Content and Details under the viewport, and Inspector
 (with Render Settings and the Viewer behind it) on the right. Drag the edges between them (double-click one to put it
 back), drag tabs to reorder them or out to float them, and drag a floating panel onto
 the targets that appear to dock it as a tab or beside a panel. The toolbar's Window
@@ -135,7 +146,7 @@ and the gizmo work. The status bar shows scene messages, frame timings and entit
 - `panel_inspector.lane`: in-place entity name editing (`scene.name_buf`), visibility, vector rows for position/rotation/scale (`ui.drag_f32x3`, uniform scale behind the link), live material base color (`ui.color_edit3`, linear), roughness and metallic, parent & world bounds readout.
 - `panel_stats.lane`: FPS, CPU/GUI/GPU pass timings (`render.pass_ns`), `DrawStats`, and culling/overlay toggles.
 - `workspace.lane`: the open project and its asset database (`Assets`), opening a project, scene assets loaded from the database's cache, `.lmat` materials bound to shared rows, drop handling (`ground_point`, `place_spawned`, `assign_file_material`) and hot reload (`follow_changes`).
-- `panel_assets.lane`: the Folders, Assets, Details and Viewer panels, the drag ghost and the save prompt.
+- `panel_assets.lane`: the Content, Details and Viewer panels, the drag ghost and the save prompt.
 - `viewers/viewers.lane`: the viewer widget for each kind (`editor.viewers`).
 - `dialogs.lane`: the Windows open and save dialogs.
 - `tests.lane`, `tests_lights.lane`: `lane test editor`.
