@@ -1,5 +1,8 @@
-// Native two-phase AA. Reproject the last raw lighting sample, keeping
-// the opposite jitter phase intact. Only AO follows jitter between frames.
+// SMAA T2x temporal resolve in perceptual sRGB space.
+// Non-recursive 2-phase ping-pong: blends the current SMAA 1x frame with the
+// single previous SMAA 1x frame (max 50%), eliminating multi-frame ghosting
+// trails while resolving subpixel geometry and shimmer. Converts back to linear
+// on output for the sRGB swapchain / lit attachment.
 import eng.render.data;
 
 pub vertex taa_vs(
@@ -9,6 +12,7 @@ pub vertex taa_vs(
     depth: tex2d<f32>,
     old_depth: tex2d<f32x2>,
     velocity: tex2d<f32x2>,
+    smp: sampler,
 ) -> ComposeVaryings
 {
     let corner = f32x2(f32((vertex_id << 1) & 2), f32(vertex_id & 2));
@@ -32,6 +36,39 @@ spmd fn taa_coord(p: varying f32x2, edge: uniform f32x2) -> varying u32x2
     return u32x2(u32(q.x), u32(q.y));
 }
 
+// 5-tap Catmull-Rom bicubic history reconstruction (Filmic SMAA T2x / Jimenez):
+// avoids bilinear softening during camera or object motion.
+spmd fn sample_catmull_rom(
+    tex: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    pixel: varying f32x2,
+    inv_size: uniform f32x2,
+) -> varying f32x3
+{
+    let tc = floor(pixel - 0.5) + 0.5;
+    let f = pixel - tc;
+    let f2 = f * f;
+    let f3 = f2 * f;
+
+    let w0 = f2 - (f3 + f) * 0.5;
+    let w1 = f3 * 1.5 - f2 * 2.5 + 1.0;
+    let w3 = (f3 - f2) * 0.5;
+    let w2 = f32x2(1.0) - w0 - w1 - w3;
+
+    let w12 = w1 + w2;
+    let tc0 = (tc - 1.0) * inv_size;
+    let tc12 = (tc + w2 / max(w12, f32x2(1.0e-5))) * inv_size;
+    let tc3 = (tc + 2.0) * inv_size;
+
+    let s0 = sample_lod(tex, smp, f32x2(tc12.x, tc0.y), 0.0).xyz * (w12.x * w0.y);
+    let s1 = sample_lod(tex, smp, f32x2(tc0.x, tc12.y), 0.0).xyz * (w0.x * w12.y);
+    let s2 = sample_lod(tex, smp, f32x2(tc12.x, tc12.y), 0.0).xyz * (w12.x * w12.y);
+    let s3 = sample_lod(tex, smp, f32x2(tc3.x, tc12.y), 0.0).xyz * (w3.x * w12.y);
+    let s4 = sample_lod(tex, smp, f32x2(tc12.x, tc3.y), 0.0).xyz * (w12.x * w3.y);
+    let total = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return clamp((s0 + s1 + s2 + s3 + s4) / max(total, 1.0e-5), f32x3(0.0), f32x3(1.0));
+}
+
 pub fragment taa_fs(
     l: *const data.LightingHeader,
     current: tex2d<f32x4>,
@@ -39,61 +76,66 @@ pub fragment taa_fs(
     depth: tex2d<f32>,
     old_depth: tex2d<f32x2>,
     velocity: tex2d<f32x2>,
+    smp: sampler,
     input: ComposeVaryings,
 ) -> ComposeTargets
 {
     let p = input.clip.xy;
     let xy = u32x2(u32(p.x), u32(p.y));
     let rgb = load(current, xy).xyz;
-    if (l.flags.taa_history == 0) { return { color = f32x4(rgb, 1.0) }; }
+    if (l.flags.taa_history == 0) { return { color = f32x4(srgb_to_linear(rgb), 1.0) }; }
 
     let size = f32x2(f32(l.size.x), f32(l.size.y));
+    let inv_size = 1.0 / size;
     let edge = size - 1.0;
-    let d = load(depth, xy);
-    var motion = load(velocity, xy);
-    var expected = 65504.0;
-    if (d > 0.0)
+
+    // 3x3 closest-depth velocity dilation (reverse-Z: largest depth is closest)
+    // so moving foreground silhouettes carry their own motion vectors onto their AA fringe.
+    var best_d = load(depth, xy);
+    var best_xy = xy;
+    for (i in 0..9)
     {
-        expected = previous_clip(l, p, d).w;
+        let q = taa_coord(p + f32x2(f32(i % 3), f32(i / 3)) - 1.0, edge);
+        let td = load(depth, q);
+        if (td > best_d)
+        {
+            best_d = td;
+            best_xy = q;
+        }
+    }
+
+    var motion = load(velocity, best_xy);
+    var expected = 65504.0;
+    if (best_d > 0.0)
+    {
+        expected = previous_clip(l, p, best_d).w;
     }
     else
     {
         // The environment only rotates with the camera.
         let h = l.prev_view_proj * f32x4(ray(l, p), 0.0);
-        if (h.w <= 0.0) { return { color = f32x4(rgb, 1.0) }; }
+        if (h.w <= 0.0) { return { color = f32x4(srgb_to_linear(rgb), 1.0) }; }
         motion = (h.xy / h.w * 0.5 + 0.5) * size - p + l.jitter.xy;
     }
+
     let old = p + motion;
     if (expected <= 0.0 || old.x < 0.0 || old.y < 0.0 || old.x >= size.x || old.y >= size.y)
     {
-        return { color = f32x4(rgb, 1.0) };
+        return { color = f32x4(srgb_to_linear(rgb), 1.0) };
     }
-    let speed = length(motion);
-    if (speed >= 4.0) { return { color = f32x4(rgb, 1.0) }; }
 
-    // Opposite phases can cover different sides of a stationary edge.
-    // In motion, reject incompatible taps individually to avoid dragging
-    // foreground color onto a newly uncovered surface.
-    let base = floor(old - 0.5);
-    let frac = old - 0.5 - base;
-    var history = f32x3(0.0);
-    var confidence = 0.0;
-    var matched = 0.0;
-    for (i in 0..4)
+    let speed = length(motion);
+    if (speed >= 8.0) { return { color = f32x4(srgb_to_linear(rgb), 1.0) }; }
+
+    // Stationary: direct texel fetch avoids any resampling softness.
+    // Moving: 5-tap Catmull-Rom keeps textures crisp.
+    var history = load(previous, xy).xyz;
+    if (speed >= 0.02)
     {
-        let offset = f32x2(f32(i % 2), f32(i / 2));
-        let q = taa_coord(base + offset, edge);
-        let z = load(old_depth, q).y;
-        let valid = abs(z - expected) <= max(0.002, expected * 0.02);
-        let weights = f32x2(1.0) - abs(frac - offset);
-        let w = weights.x * weights.y;
-        let keep = select(valid, 1.0, max(0.0, 1.0 - speed * 4.0));
-        history += load(previous, q).xyz * (w * keep);
-        confidence += w * keep;
-        matched += select(valid, w, 0.0);
+        history = sample_catmull_rom(previous, smp, old, inv_size);
     }
-    if (confidence < 0.01) { return { color = f32x4(rgb, 1.0) }; }
-    history /= confidence;
+
+    // Perceptual sRGB -> YCoCg 3x3 neighborhood clamp (includes full chroma).
     let center = ycocg(rgb);
     var lo = center;
     var hi = center;
@@ -110,12 +152,35 @@ pub fragment taa_fs(
     }
     let mean = sum / 9.0;
     let sigma = sqrt(max(squares / 9.0 - mean * mean, f32x3(0.0)));
-    let past = min(max(ycocg(history), max(lo, mean - sigma * 1.5)), min(hi, mean + sigma * 1.5));
-    // At most one previous sample. Suppress a depth mismatch unless
-    // this pixel actually lies on a contrast edge in the current frame.
-    let contrast = (hi.x - lo.x) / max(hi.x, 0.01);
-    let coverage = max(matched, clamp(contrast * 2.0, 0.0, 1.0));
-    let weight = 0.5 * confidence * coverage * (1.0 - speed * 0.25) / (1.0 + speed);
-    let result = taa_rgb(center + (past - center) * weight);
-    return { color = f32x4(min(max(result, f32x3(0.0)), f32x3(65024.0, 65024.0, 64512.0)), 1.0) };
+    // Tighter variance box in motion crushes ghosting; relaxed when stationary
+    // so opposite jitter phases on sharp high-contrast edges converge cleanly.
+    let gamma = select(speed < 0.1, 2.0, 1.25);
+    let past = min(
+        max(ycocg(history), max(lo, mean - sigma * gamma)),
+        min(hi, mean + sigma * gamma),
+    );
+
+    // Depth disocclusion rejection in motion only: stationary opposite jitter phases
+    // legitimately sample different sides of a silhouette edge.
+    var disoccluded = 0.0;
+    if (speed >= 0.1 && best_d > 0.0)
+    {
+        let base = floor(old - 0.5);
+        var min_err = 1.0e9;
+        for (i in 0..4)
+        {
+            let q = taa_coord(base + f32x2(f32(i % 2), f32(i / 2)), edge);
+            let z = load(old_depth, q).y;
+            min_err = min(min_err, abs(z - expected));
+        }
+        let tol = max(0.02, expected * 0.05);
+        disoccluded = clamp((min_err - tol) / max(tol, 0.01), 0.0, 1.0);
+    }
+
+    // Non-recursive 2-phase weight: exact 0.5 when stationary (zero 60 Hz strobing),
+    // smoothly falling back to pure SMAA 1x under motion or disocclusion.
+    let motion_fade = clamp(1.0 - speed / 8.0, 0.0, 1.0);
+    let weight = 0.5 * (1.0 - disoccluded) * motion_fade * motion_fade;
+    let resolved = clamp(taa_rgb(center + (past - center) * weight), f32x3(0.0), f32x3(1.0));
+    return { color = f32x4(srgb_to_linear(resolved), 1.0) };
 }

@@ -1,0 +1,512 @@
+// SMAA 1x (color edge detection, blending weight calculation with orthogonal
+// and diagonal pattern search, and neighborhood blending) in perceptual sRGB
+// space, subsample-aware for SMAA T2x.
+import eng.render.data;
+
+const SMAA_THRESHOLD: f32 = 0.05;
+const SMAA_MAX_SEARCH_STEPS: u32 = 16;
+const SMAA_MAX_SEARCH_STEPS_DIAG: u32 = 8;
+const SMAA_CORNER_ROUNDING_FACTOR: f32 = 0.75;   // 1.0 - 25 / 100
+
+spmd fn smaa_max3(v: varying f32x3) -> varying f32
+{
+    return max(v.x, max(v.y, v.z));
+}
+
+spmd fn smaa_clamp_xy(p: varying f32x2, edge: uniform f32x2) -> varying u32x2
+{
+    let q = min(max(p, f32x2(0.0)), edge);
+    return u32x2(u32(q.x), u32(q.y));
+}
+
+spmd fn linear_to_srgb_ch(v: varying f32) -> varying f32
+{
+    let x = clamp(v, 0.0, 1.0);
+    return select(x <= 0.0031308, x * 12.92, 1.055 * pow(x, 1.0 / 2.4) - 0.055);
+}
+
+spmd fn linear_to_srgb(c: varying f32x3) -> varying f32x3
+{
+    return f32x3(linear_to_srgb_ch(c.x), linear_to_srgb_ch(c.y), linear_to_srgb_ch(c.z));
+}
+
+spmd fn srgb_to_linear_ch(v: varying f32) -> varying f32
+{
+    let x = clamp(v, 0.0, 1.0);
+    return select(x <= 0.04045, x / 12.92, pow((x + 0.055) / 1.055, 2.4));
+}
+
+spmd fn srgb_to_linear(c: varying f32x3) -> varying f32x3
+{
+    return f32x3(srgb_to_linear_ch(c.x), srgb_to_linear_ch(c.y), srgb_to_linear_ch(c.z));
+}
+
+// ---------------------------------------------------------------------------
+// Pass 1: Color edge detection in perceptual sRGB space.
+// R = edge on left border of pixel, G = edge on top border of pixel.
+
+pub vertex smaa_edges_vs(l: *const data.LightingHeader, color: tex2d<f32x4>) -> ComposeVaryings
+{
+    let corner = f32x2(f32((vertex_id << 1) & 2), f32(vertex_id & 2));
+    return { clip = f32x4(corner * 2.0 - 1.0, 0.0, 1.0) };
+}
+
+pub fragment smaa_edges_fs(
+    l: *const data.LightingHeader,
+    color: tex2d<f32x4>,
+    input: ComposeVaryings,
+) -> ComposeTargets
+{
+    if (l.flags.taa_enabled == 0) { return { color = f32x4(0.0) }; }
+    let p = input.clip.xy;
+    let edge = f32x2(f32(l.size.x), f32(l.size.y)) - 1.0;
+    let xy = u32x2(u32(p.x), u32(p.y));
+    let c = load(color, xy).xyz;
+    let c_left = load(color, smaa_clamp_xy(p + f32x2(-1.0, 0.0), edge)).xyz;
+    let c_top = load(color, smaa_clamp_xy(p + f32x2(0.0, -1.0), edge)).xyz;
+    let d_left = smaa_max3(abs(c - c_left));
+    let d_top = smaa_max3(abs(c - c_top));
+    if (d_left < SMAA_THRESHOLD && d_top < SMAA_THRESHOLD) { return { color = f32x4(0.0) }; }
+
+    let c_right = load(color, smaa_clamp_xy(p + f32x2(1.0, 0.0), edge)).xyz;
+    let c_bottom = load(color, smaa_clamp_xy(p + f32x2(0.0, 1.0), edge)).xyz;
+    let c_left2 = load(color, smaa_clamp_xy(p + f32x2(-2.0, 0.0), edge)).xyz;
+    let c_top2 = load(color, smaa_clamp_xy(p + f32x2(0.0, -2.0), edge)).xyz;
+
+    let d_right = smaa_max3(abs(c - c_right));
+    let d_bottom = smaa_max3(abs(c - c_bottom));
+    let d_left2 = smaa_max3(abs(c_left - c_left2));
+    let d_top2 = smaa_max3(abs(c_top - c_top2));
+
+    let local_max = max(max(d_left, d_top), max(d_right, d_bottom));
+    let final_max = max(local_max, max(d_left2, d_top2));
+
+    let e_left = select(d_left >= SMAA_THRESHOLD && 2.0 * d_left >= final_max, 1.0, 0.0);
+    let e_top = select(d_top >= SMAA_THRESHOLD && 2.0 * d_top >= final_max, 1.0, 0.0);
+    return { color = f32x4(e_left, e_top, 0.0, 0.0) };
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: Blending weight calculation (orthogonal + diagonal + corners).
+
+pub vertex smaa_weights_vs(
+    l: *const data.LightingHeader,
+    edges: tex2d<f32x2>,
+    area_tex: tex2d<f32x2>,
+    search_tex: tex2d<f32>,
+    smp: sampler,
+) -> ComposeVaryings
+{
+    let corner = f32x2(f32((vertex_id << 1) & 2), f32(vertex_id & 2));
+    return { clip = f32x4(corner * 2.0 - 1.0, 0.0, 1.0) };
+}
+
+// Exact integer fetch into the 66 x 33 SearchTex (no bilinear smear across {0, 127, 254}).
+spmd fn smaa_search_length(
+    search_tex: uniform tex2d<f32>,
+    e: varying f32x2,
+    right_or_down: uniform bool,
+) -> varying f32
+{
+    let rx = u32(round(clamp(e.x, 0.0, 1.0) * 32.0));
+    let ry = u32(round(clamp(e.y, 0.0, 1.0) * 32.0));
+    let sx = rx + select(right_or_down, u32(33), u32(0));
+    let sy = u32(32) - ry;
+    return load(search_tex, u32x2(sx, sy)) * (255.0 / 127.0);
+}
+
+spmd fn smaa_search_x_left(
+    edges: uniform tex2d<f32x2>,
+    search_tex: uniform tex2d<f32>,
+    smp: uniform sampler,
+    start: varying f32x2,
+    end_x: varying f32,
+    inv_x: uniform f32,
+) -> varying f32
+{
+    var uv = start;
+    var e = f32x2(0.0, 1.0);
+    var steps: u32 = 0;
+    while (uv.x > end_x && e.y > 0.8281 && e.x == 0.0 && steps < SMAA_MAX_SEARCH_STEPS)
+    {
+        e = sample_lod(edges, smp, uv, 0.0);
+        uv.x -= 2.0 * inv_x;
+        steps += 1;
+    }
+    let delta = smaa_search_length(search_tex, e, false);
+    return uv.x + (3.25 - delta) * inv_x;
+}
+
+spmd fn smaa_search_x_right(
+    edges: uniform tex2d<f32x2>,
+    search_tex: uniform tex2d<f32>,
+    smp: uniform sampler,
+    start: varying f32x2,
+    end_x: varying f32,
+    inv_x: uniform f32,
+) -> varying f32
+{
+    var uv = start;
+    var e = f32x2(0.0, 1.0);
+    var steps: u32 = 0;
+    while (uv.x < end_x && e.y > 0.8281 && e.x == 0.0 && steps < SMAA_MAX_SEARCH_STEPS)
+    {
+        e = sample_lod(edges, smp, uv, 0.0);
+        uv.x += 2.0 * inv_x;
+        steps += 1;
+    }
+    let delta = smaa_search_length(search_tex, e, true);
+    return uv.x + (delta - 3.25) * inv_x;
+}
+
+spmd fn smaa_search_y_up(
+    edges: uniform tex2d<f32x2>,
+    search_tex: uniform tex2d<f32>,
+    smp: uniform sampler,
+    start: varying f32x2,
+    end_y: varying f32,
+    inv_y: uniform f32,
+) -> varying f32
+{
+    var uv = start;
+    var e = f32x2(1.0, 0.0);
+    var steps: u32 = 0;
+    while (uv.y > end_y && e.x > 0.8281 && e.y == 0.0 && steps < SMAA_MAX_SEARCH_STEPS)
+    {
+        e = sample_lod(edges, smp, uv, 0.0);
+        uv.y -= 2.0 * inv_y;
+        steps += 1;
+    }
+    let delta = smaa_search_length(search_tex, f32x2(e.y, e.x), false);
+    return uv.y + (3.25 - delta) * inv_y;
+}
+
+spmd fn smaa_search_y_down(
+    edges: uniform tex2d<f32x2>,
+    search_tex: uniform tex2d<f32>,
+    smp: uniform sampler,
+    start: varying f32x2,
+    end_y: varying f32,
+    inv_y: uniform f32,
+) -> varying f32
+{
+    var uv = start;
+    var e = f32x2(1.0, 0.0);
+    var steps: u32 = 0;
+    while (uv.y < end_y && e.x > 0.8281 && e.y == 0.0 && steps < SMAA_MAX_SEARCH_STEPS)
+    {
+        e = sample_lod(edges, smp, uv, 0.0);
+        uv.y += 2.0 * inv_y;
+        steps += 1;
+    }
+    let delta = smaa_search_length(search_tex, f32x2(e.y, e.x), true);
+    return uv.y + (delta - 3.25) * inv_y;
+}
+
+spmd fn smaa_area(
+    area_tex: uniform tex2d<f32x2>,
+    smp: uniform sampler,
+    dist: varying f32x2,
+    e1: varying f32,
+    e2: varying f32,
+    slice: uniform f32,
+) -> varying f32x2
+{
+    let tile = f32x2(round(clamp(e1, 0.0, 1.0) * 4.0), round(clamp(e2, 0.0, 1.0) * 4.0));
+    let texel = tile * 16.0 + min(dist, f32x2(15.0));
+    let uv = (f32x2(texel.x, slice * 80.0 + texel.y) + 0.5) / f32x2(160.0, 560.0);
+    return sample_lod(area_tex, smp, uv, 0.0);
+}
+
+spmd fn smaa_area_diag_tex(
+    area_tex: uniform tex2d<f32x2>,
+    smp: uniform sampler,
+    dist: varying f32x2,
+    e: varying f32x2,
+    slice: uniform f32,
+) -> varying f32x2
+{
+    let texel = e * 20.0 + min(dist, f32x2(19.0));
+    let uv = (f32x2(80.0 + texel.x, slice * 80.0 + texel.y) + 0.5) / f32x2(160.0, 560.0);
+    return sample_lod(area_tex, smp, uv, 0.0);
+}
+
+// Walks a 45-degree edge sloping down-left / up-right: at each step both left (r)
+// and top (g) borders are active. Returns (steps, end_code).
+spmd fn smaa_search_diag1(
+    edges: uniform tex2d<f32x2>,
+    p: varying f32x2,
+    dir: uniform f32x2,
+    edge: uniform f32x2,
+) -> varying f32x2
+{
+    var pos = p;
+    var steps: u32 = 0;
+    var last = f32x2(0.0);
+    while (steps < SMAA_MAX_SEARCH_STEPS_DIAG)
+    {
+        pos += dir;
+        if (pos.x < 0.0 || pos.y < 0.0 || pos.x > edge.x || pos.y > edge.y) { break; }
+        let e = load(edges, u32x2(u32(pos.x), u32(pos.y)));
+        last = e;
+        if (e.x + e.y < 1.5) { break; }
+        steps += 1;
+    }
+    // Code 1: horizontal continuation (g only), code 2: vertical continuation (r only).
+    let code = select(
+        last.y > 0.5 && last.x < 0.5,
+        1.0,
+        select(last.x > 0.5 && last.y < 0.5, 2.0, 0.0),
+    );
+    return f32x2(f32(steps), code);
+}
+
+// Walks a 45-degree edge sloping up-left / down-right: at each step top (g) of (x, y)
+// meets left (r) of (x + 1, y). Returns (steps, end_code).
+spmd fn smaa_search_diag2(
+    edges: uniform tex2d<f32x2>,
+    p: varying f32x2,
+    dir: uniform f32x2,
+    edge: uniform f32x2,
+) -> varying f32x2
+{
+    var pos = p;
+    var steps: u32 = 0;
+    var last_g = 0.0;
+    var last_r = 0.0;
+    while (steps < SMAA_MAX_SEARCH_STEPS_DIAG)
+    {
+        pos += dir;
+        if (pos.x < 0.0 || pos.y < 0.0 || pos.x > edge.x || pos.y > edge.y) { break; }
+        let g = load(edges, u32x2(u32(pos.x), u32(pos.y))).y;
+        let r = load(edges, smaa_clamp_xy(pos + f32x2(1.0, 0.0), edge)).x;
+        last_g = g;
+        last_r = r;
+        if (g + r < 1.5) { break; }
+        steps += 1;
+    }
+    let code = select(
+        last_g > 0.5 && last_r < 0.5,
+        1.0,
+        select(last_r > 0.5 && last_g < 0.5, 2.0, 0.0),
+    );
+    return f32x2(f32(steps), code);
+}
+
+spmd fn smaa_diag_weights(
+    edges: uniform tex2d<f32x2>,
+    area_tex: uniform tex2d<f32x2>,
+    smp: uniform sampler,
+    p: varying f32x2,
+    e: varying f32x2,
+    edge: uniform f32x2,
+    slice: uniform f32,
+) -> varying f32x2
+{
+    var weights = f32x2(0.0);
+    // Diag1: '/' edge (left + top meet at top-left corner).
+    if (e.x > 0.5)
+    {
+        let dl = smaa_search_diag1(edges, p, f32x2(-1.0, 1.0), edge);
+        let ur = smaa_search_diag1(edges, p, f32x2(1.0, -1.0), edge);
+        if (dl.x + ur.x > 2.0)
+        {
+            weights = smaa_area_diag_tex(
+                area_tex,
+                smp,
+                f32x2(dl.x, ur.x),
+                f32x2(dl.y, ur.y),
+                slice,
+            );
+            if (weights.x + weights.y > 0.0) { return weights; }
+        }
+    }
+    // Diag2: '\' edge (top of p meets left of p + (1, 0)).
+    let r_right = load(edges, smaa_clamp_xy(p + f32x2(1.0, 0.0), edge)).x;
+    if (r_right > 0.5)
+    {
+        let ul = smaa_search_diag2(edges, p, f32x2(-1.0, -1.0), edge);
+        let dr = smaa_search_diag2(edges, p, f32x2(1.0, 1.0), edge);
+        if (ul.x + dr.x > 2.0)
+        {
+            let a = smaa_area_diag_tex(area_tex, smp, f32x2(ul.x, dr.x), f32x2(ul.y, dr.y), slice);
+            weights = f32x2(a.y, a.x);
+        }
+    }
+    return weights;
+}
+
+pub fragment smaa_weights_fs(
+    l: *const data.LightingHeader,
+    edges: tex2d<f32x2>,
+    area_tex: tex2d<f32x2>,
+    search_tex: tex2d<f32>,
+    smp: sampler,
+    input: ComposeVaryings,
+) -> ComposeTargets
+{
+    if (l.flags.taa_enabled == 0) { return { color = f32x4(0.0) }; }
+    let p = input.clip.xy;
+    let xy = u32x2(u32(p.x), u32(p.y));
+    let e = load(edges, xy);
+    if (e.x == 0.0 && e.y == 0.0) { return { color = f32x4(0.0) }; }
+
+    let size = f32x2(f32(l.size.x), f32(l.size.y));
+    let edge = size - 1.0;
+    let inv = 1.0 / size;
+    let uv = p * inv;
+    let max_span = f32(SMAA_MAX_SEARCH_STEPS) * 2.0;
+
+    // Subsample slices matching the current jitter phase:
+    // jitter = (-0.25, +0.25) -> sub_y = 1 (+0.25), sub_x = 2 (-0.25)
+    // jitter = (+0.25, -0.25) -> sub_y = 2 (-0.25), sub_x = 1 (+0.25)
+    // jitter = (0, 0)         -> slice 0 (0.0)
+    let sub_y = select(l.jitter.y > 0.0, 1.0, select(l.jitter.y < 0.0, 2.0, 0.0));
+    let sub_x = select(l.jitter.x > 0.0, 1.0, select(l.jitter.x < 0.0, 2.0, 0.0));
+
+    var weights = f32x4(0.0);
+
+    // Horizontal edge on top border of pixel -> computes weights.xy (top, bottom).
+    if (e.y > 0.0)
+    {
+        var h = smaa_diag_weights(edges, area_tex, smp, p, e, edge, sub_y);
+        if (h.x + h.y == 0.0)
+        {
+            let left_u = smaa_search_x_left(
+                edges,
+                search_tex,
+                smp,
+                uv + f32x2(-0.25, -0.125) * inv,
+                uv.x - max_span * inv.x,
+                inv.x,
+            );
+            let right_u = smaa_search_x_right(
+                edges,
+                search_tex,
+                smp,
+                uv + f32x2(1.25, -0.125) * inv,
+                uv.x + max_span * inv.x,
+                inv.x,
+            );
+            let d = abs(round(f32x2(left_u - uv.x, right_u - uv.x) * size.x));
+            let sqrt_d = sqrt(d);
+            let cross_y = uv.y - 0.25 * inv.y;
+            let e1 = sample_lod(edges, smp, f32x2(left_u, cross_y), 0.0).x;
+            let e2 = sample_lod(edges, smp, f32x2(right_u + inv.x, cross_y), 0.0).x;
+            h = smaa_area(area_tex, smp, sqrt_d, e1, e2, sub_y);
+
+            // Corner preservation: reduce rounding when perpendicular edge continues past the
+            // corner.
+            let left_only = d.x < d.y;
+            let right_only = d.y < d.x;
+            let corner_x = select(left_only, p.x - d.x, p.x + d.y + 1.0);
+            let c_up = load(edges, smaa_clamp_xy(f32x2(corner_x, p.y - 2.0), edge)).x;
+            let c_dn = load(edges, smaa_clamp_xy(f32x2(corner_x, p.y + 1.0), edge)).x;
+            let mask_r = select(
+                left_only || right_only,
+                1.0 - SMAA_CORNER_ROUNDING_FACTOR * c_dn,
+                1.0,
+            );
+            let mask_g = select(
+                left_only || right_only,
+                1.0 - SMAA_CORNER_ROUNDING_FACTOR * c_up,
+                1.0,
+            );
+            h = f32x2(h.x * mask_r, h.y * mask_g);
+        }
+        weights.x = h.x;
+        weights.y = h.y;
+    }
+
+    // Vertical edge on left border of pixel -> computes weights.zw (left, right).
+    if (e.x > 0.0)
+    {
+        let up_v = smaa_search_y_up(
+            edges,
+            search_tex,
+            smp,
+            uv + f32x2(-0.125, -0.25) * inv,
+            uv.y - max_span * inv.y,
+            inv.y,
+        );
+        let down_v = smaa_search_y_down(
+            edges,
+            search_tex,
+            smp,
+            uv + f32x2(-0.125, 1.25) * inv,
+            uv.y + max_span * inv.y,
+            inv.y,
+        );
+        let d = abs(round(f32x2(up_v - uv.y, down_v - uv.y) * size.y));
+        let sqrt_d = sqrt(d);
+        let cross_x = uv.x - 0.25 * inv.x;
+        let e1 = sample_lod(edges, smp, f32x2(cross_x, up_v), 0.0).y;
+        let e2 = sample_lod(edges, smp, f32x2(cross_x, down_v + inv.y), 0.0).y;
+        var v = smaa_area(area_tex, smp, sqrt_d, e1, e2, sub_x);
+
+        let up_only = d.x < d.y;
+        let down_only = d.y < d.x;
+        let corner_y = select(up_only, p.y - d.x, p.y + d.y + 1.0);
+        let c_left = load(edges, smaa_clamp_xy(f32x2(p.x - 2.0, corner_y), edge)).y;
+        let c_right = load(edges, smaa_clamp_xy(f32x2(p.x + 1.0, corner_y), edge)).y;
+        let mask_b = select(up_only || down_only, 1.0 - SMAA_CORNER_ROUNDING_FACTOR * c_right, 1.0);
+        let mask_a = select(up_only || down_only, 1.0 - SMAA_CORNER_ROUNDING_FACTOR * c_left, 1.0);
+        v = f32x2(v.x * mask_b, v.y * mask_a);
+        weights.z = v.x;
+        weights.w = v.y;
+    }
+
+    return { color = weights };
+}
+
+// ---------------------------------------------------------------------------
+// Pass 3: Neighborhood blending in perceptual sRGB space.
+
+pub vertex smaa_blend_vs(
+    l: *const data.LightingHeader,
+    color: tex2d<f32x4>,
+    weights: tex2d<f32x4>,
+    smp: sampler,
+) -> ComposeVaryings
+{
+    let corner = f32x2(f32((vertex_id << 1) & 2), f32(vertex_id & 2));
+    return { clip = f32x4(corner * 2.0 - 1.0, 0.0, 1.0) };
+}
+
+pub fragment smaa_blend_fs(
+    l: *const data.LightingHeader,
+    color: tex2d<f32x4>,
+    weights: tex2d<f32x4>,
+    smp: sampler,
+    input: ComposeVaryings,
+) -> ComposeTargets
+{
+    let p = input.clip.xy;
+    let xy = u32x2(u32(p.x), u32(p.y));
+    if (l.flags.taa_enabled == 0) { return { color = load(color, xy) }; }
+
+    let size = f32x2(f32(l.size.x), f32(l.size.y));
+    let edge = size - 1.0;
+    let here = load(weights, xy);
+    let right_w = load(weights, smaa_clamp_xy(p + f32x2(1.0, 0.0), edge)).w;
+    let bottom_w = load(weights, smaa_clamp_xy(p + f32x2(0.0, 1.0), edge)).y;
+    let a = f32x4(right_w, bottom_w, here.z, here.x);   // (right, bottom, left, top)
+    if (a.x + a.y + a.z + a.w < 1.0e-5) { return { color = load(color, xy) }; }
+
+    let inv = 1.0 / size;
+    let uv = p * inv;
+    let horiz = max(a.x, a.z) > max(a.y, a.w);
+    var blend = f32x2(a.y, a.w);
+    var off0 = f32x2(0.0, a.y * inv.y);
+    var off1 = f32x2(0.0, -a.w * inv.y);
+    if (horiz)
+    {
+        blend = f32x2(a.x, a.z);
+        off0 = f32x2(a.x * inv.x, 0.0);
+        off1 = f32x2(-a.z * inv.x, 0.0);
+    }
+    blend /= max(blend.x + blend.y, 1.0e-5);
+    let c0 = sample_lod(color, smp, uv + off0, 0.0).xyz;
+    let c1 = sample_lod(color, smp, uv + off1, 0.0).xyz;
+    return { color = f32x4(c0 * blend.x + c1 * blend.y, 1.0) };
+}

@@ -135,7 +135,7 @@ Click **GPU profiler** in View & Stats or launch with `--gpu-profiler`. Scroll t
 
 ### Rendering
 
-Open **Render Settings** beside the Inspector. In **Environment & Exposure**, toggle **Temporal AA** for native-resolution two-sample AA. This panel also controls exposure, bloom, the tone curve and environment intensity. **Ambient Occlusion** has independent temporal filtering, strength and world-space radius. **AO only** shows visibility without scene AA. Scene files and undo history include the AA setting.
+Open **Render Settings** beside the Inspector. In **Environment & Exposure**, toggle **Temporal AA** for post-tonemap perceptual SMAA T2x (subsample-aware SMAA 1x plus non-recursive 2-phase temporal resolve). This panel also controls exposure, bloom, the tone curve and environment intensity. **Ambient Occlusion** has independent temporal filtering, strength and world-space radius. **AO only** shows visibility without scene AA. Scene files and undo history include the AA setting.
 
 ## Controls
 

@@ -1,0 +1,388 @@
+// SMAA 1x / T2x precomputed lookup textures, baked once on the CPU at startup:
+// - AreaTex (160 x 560, RG8_UNORM): orthogonal (left 80 px) and diagonal
+//   (right 80 px) analytical pixel coverage integrals across 7 subsample slices.
+// - SearchTex (64 x 16, R8_UNORM): maps bilinear edge taps from 2-pixel search
+//   steps to exact remaining edge lengths {0, 1, 2}.
+
+import std.gpu;
+
+pub const SMAA_AREA_WIDTH: u32 = 160;
+pub const SMAA_AREA_HEIGHT: u32 = 560;
+pub const SMAA_SEARCH_WIDTH: u32 = 66;
+pub const SMAA_SEARCH_HEIGHT: u32 = 33;
+
+// Seven vertical subsample offsets matching Jimenez et al.'s AreaTex slices:
+// 0: centered (SMAA 1x), 1/2: +/-0.25 px (SMAA T2x), 3..6: 4x subsamples.
+fn smaa_subsample_offset(slice: u32) -> f32
+{
+    switch (slice)
+    {
+        case 0: { return 0.0; }
+        case 1: { return 0.25; }
+        case 2: { return -0.25; }
+        case 3: { return 0.125; }
+        case 4: { return -0.125; }
+        case 5: { return 0.375; }
+        default: { return -0.375; }
+    }
+}
+
+// Signed area between y = 0 and the line segment from (x0, y0) to (x1, y1)
+// integrated over pixel column [px, px + 1].
+// Returns (area_below_y0, area_above_y0):
+//   x (R) = fraction of lower pixel (iy) covered by upper neighbor (iy - 1) -> blend UP
+//   y (G) = fraction of upper pixel (iy - 1) covered by lower neighbor (iy) -> blend DOWN
+fn smaa_orth_segment(p0: f32x2, p1: f32x2, px: f32) -> f32x2
+{
+    let dx = p1.x - p0.x;
+    if (abs(dx) < 1.0e-6) { return f32x2(0.0); }
+    let a = max(px, p0.x);
+    let b = min(px + 1.0, p1.x);
+    if (b <= a) { return f32x2(0.0); }
+    let slope = (p1.y - p0.y) / dx;
+    let ya = p0.y + slope * (a - p0.x);
+    let yb = p0.y + slope * (b - p0.x);
+    let w = b - a;
+    if ((ya >= 0.0 && yb >= 0.0) || (ya <= 0.0 && yb <= 0.0))
+    {
+        let area = 0.5 * (ya + yb) * w;
+        return select(area >= 0.0, f32x2(0.0, area), f32x2(-area, 0.0));
+    }
+    // Line crosses y = 0 inside [a, b].
+    let t = -ya / (yb - ya);
+    let w0 = w * t;
+    let w1 = w * (1.0 - t);
+    let a0 = 0.5 * ya * w0;
+    let a1 = 0.5 * yb * w1;
+    let above = max(a0, 0.0) + max(a1, 0.0);
+    let below = max(-a0, 0.0) + max(-a1, 0.0);
+    return f32x2(below, above);
+}
+
+// Analytical orthogonal coverage for pattern (p1, p2) in {0..4}^2 at distances
+// (left, right) in pixels and vertical subsample shift `o`.
+// Pattern codes (from sampling crossing edges at y - 0.25):
+//   0: none, 1: crossing edge above (+0.5), 3: crossing edge below (-0.5), 4: both (wall -> 0).
+fn smaa_area_orth(p1: u32, p2: u32, left: f32, right: f32, o: f32) -> f32x2
+{
+    // Treat T-junctions (4) and unused (2) as terminating cleanly at y = 0.
+    let e1 = select(p1 == 1 || p1 == 3, p1, u32(0));
+    let e2 = select(p2 == 1 || p2 == 3, p2, u32(0));
+    if (e1 == 0 && e2 == 0) { return f32x2(0.0); }
+
+    let d = left + right + 1.0;
+    let y1 = select(e1 == 1, 0.5, select(e1 == 3, -0.5, 0.0));
+    let y2 = select(e2 == 1, 0.5, select(e2 == 3, -0.5, 0.0));
+
+    // U-shapes (both ends bend the same way): two segments meeting at midpoint d/2.
+    if (e1 != 0 && e1 == e2)
+    {
+        let mid = d * 0.5;
+        let a = smaa_orth_segment(f32x2(0.0, y1 + o), f32x2(mid, o), left);
+        let b = smaa_orth_segment(f32x2(mid, o), f32x2(d, y2 + o), left);
+        return clamp(a + b, f32x2(0.0), f32x2(1.0));
+    }
+
+    // L-shapes (one crossing end) and Z-shapes (opposite crossing ends): single line.
+    return clamp(
+        smaa_orth_segment(f32x2(0.0, y1 + o), f32x2(d, y2 + o), left),
+        f32x2(0.0),
+        f32x2(1.0),
+    );
+}
+
+// Fraction of the unit square [sx, sx + 1] x [sy, sy + 1] where
+//   nx * x + ny * y + c >= 0,
+// computed by clipping the square against the half-plane (exact polygon area).
+fn smaa_square_halfplane_area(sx: f32, sy: f32, nx: f32, ny: f32, c: f32) -> f32
+{
+    var poly: [8]f32x2 = undefined;
+    poly[0] = f32x2(sx, sy);
+    poly[1] = f32x2(sx + 1.0, sy);
+    poly[2] = f32x2(sx + 1.0, sy + 1.0);
+    poly[3] = f32x2(sx, sy + 1.0);
+    var out: [8]f32x2 = undefined;
+    var n: u32 = 0;
+    for (i in u32(0)..4)
+    {
+        let a = poly[i];
+        let b = poly[(i + 1) & 3];
+        let da = nx * a.x + ny * a.y + c;
+        let db = nx * b.x + ny * b.y + c;
+        if (da >= 0.0)
+        {
+            out[n] = a;
+            n += 1;
+        }
+        if ((da >= 0.0) != (db >= 0.0))
+        {
+            let t = da / (da - db);
+            out[n] = a + (b - a) * t;
+            n += 1;
+        }
+    }
+    if (n < 3) { return 0.0; }
+    var area2 = 0.0;
+    for (i in u32(0)..n)
+    {
+        let a = out[i];
+        let b = out[(i + 1) % n];
+        area2 += a.x * b.y - b.x * a.y;
+    }
+    return clamp(abs(area2) * 0.5, 0.0, 1.0);
+}
+
+// Diagonal coverage for pattern (e1, e2) in {0..3}^2 at diagonal distances
+// (d0, d1) in 0..19 and subsample shift `o`.
+// Endpoint code bits: bit 0 = horizontal extension (+1, 0), bit 1 = vertical extension (0, +1).
+// Returns (blend_diag_a, blend_diag_b) for the two sides of the 45-degree boundary.
+fn smaa_area_diag(e1: u32, e2: u32, d0: f32, d1: f32, o: f32) -> f32x2
+{
+    let d = d0 + d1 + 1.0;
+    if (e1 == 0 && e2 == 0) { return f32x2(0.0); }
+    // Line passes through (0, 0) + off1 to (d, d) + off2 in diagonal pixel space.
+    // Code 1: shifts onto the +x side (+0.5, -0.5); code 2: shifts onto +y side (-0.5, +0.5);
+    // code 0 or 3: stays on the main diagonal (0, 0).
+    let s1 = select(e1 == 1, 0.5, select(e1 == 2, -0.5, 0.0));
+    let s2 = select(e2 == 1, 0.5, select(e2 == 2, -0.5, 0.0));
+    if (s1 == 0.0 && s2 == 0.0) { return f32x2(0.0); }
+
+    let p0 = f32x2(s1 + o, -s1 - o);
+    let p1 = f32x2(d + s2 + o, d - s2 - o);
+    let dir = p1 - p0;
+    // Normal pointing into the (-x, +y) half-plane (above-left of y = x).
+    let nx = -dir.y;
+    let ny = dir.x;
+    let c = -(nx * p0.x + ny * p0.y);
+
+    // Pixel (d0, d0) lies on the diagonal; compute the sliver cut off on each side.
+    let cov_pos = smaa_square_halfplane_area(d0, d0, nx, ny, c);
+    let cov_neg = 1.0 - cov_pos;
+    // Blend weight is the minority coverage of the diagonal pixel (capped at 0.5),
+    // routed to R when the line lies on the (+x, -y) side, G when on the (-x, +y) side.
+    let mid_side = nx * (d0 + 0.5) + ny * (d0 + 0.5) + c;
+    if (mid_side >= 0.0)
+    {
+        return f32x2(clamp(cov_neg, 0.0, 0.5), 0.0);
+    }
+    return f32x2(0.0, clamp(cov_pos, 0.0, 0.5));
+}
+
+fn to_u8_unorm(v: f32) -> u8
+{
+    return trunc(u8, u32(round(clamp(v, 0.0, 1.0) * 255.0)));
+}
+
+// Decodes one bilinear channel sampled at (-0.25, -0.125) into its 4 binary bits:
+// weights are (21, 7, 3, 1) / 32 for (near_main, far_main, near_cross, far_cross),
+// a superincreasing sequence so every 4-bit pattern maps uniquely onto 0..32 / 32.
+fn smaa_decode_4bits(v: f32) -> u32
+{
+    var best_err: f32 = 1.0e9;
+    var best_bits: u32 = 0;
+    for (bits in u32(0)..16)
+    {
+        let sum = f32(
+            (bits & 1) * 21 + ((bits >> 1) & 1) * 7 + ((bits >> 2) & 1) * 3 + ((bits >> 3) & 1),
+        )
+            / 32.0;
+        let err = abs(v - sum);
+        if (err < best_err)
+        {
+            best_err = err;
+            best_bits = bits;
+        }
+    }
+    return best_bits;
+}
+
+// Encodes the bilinear-sampled SearchTex lookup for (e_r, e_g) in [0, 1]^2.
+// Half 0 (x in 0..32): SearchXLeft / SearchYUp.
+// Half 1 (x in 33..65): SearchXRight / SearchYDown.
+// Output byte encodes remaining length: 0 -> 0, 1 -> 127, 2 -> 254.
+fn smaa_search_delta(e: f32x2, right_or_down: bool) -> u8
+{
+    let rb = smaa_decode_4bits(e.x);
+    let gb = smaa_decode_4bits(e.y);
+    let r_near = (rb & 1) != 0 || ((rb >> 2) & 1) != 0;
+    let r_far = ((rb >> 1) & 1) != 0 || ((rb >> 3) & 1) != 0;
+    let g_near = (gb & 1) != 0;
+    let g_far = ((gb >> 1) & 1) != 0;
+
+    var delta: u32 = 0;
+    if (!right_or_down)
+    {
+        if (g_near)
+        {
+            delta = 1;
+            if (!r_near && g_far) { delta = 2; }
+        }
+    }
+    else
+    {
+        if (!r_near && g_near)
+        {
+            delta = 1;
+            if (!r_far && g_far) { delta = 2; }
+        }
+    }
+    return trunc(u8, delta * 127);
+}
+
+fn fill_smaa_area(dst: []u8)
+{
+    for (slice in u32(0)..7)
+    {
+        let o = smaa_subsample_offset(slice);
+        let base_y = slice * 80;
+        // Left half (x in 0..79): 5 x 5 orthogonal tiles of 16 x 16 texels (sqrt distances).
+        for (p2 in u32(0)..5)
+        {
+            for (p1 in u32(0)..5)
+            {
+                for (ty in u32(0)..16)
+                {
+                    let right = f32(ty * ty);
+                    for (tx in u32(0)..16)
+                    {
+                        let left = f32(tx * tx);
+                        let a = smaa_area_orth(p1, p2, left, right, o);
+                        let x = p1 * 16 + tx;
+                        let y = base_y + p2 * 16 + ty;
+                        let idx = (u64(y) * u64(SMAA_AREA_WIDTH) + u64(x)) * 2;
+                        dst[idx] = to_u8_unorm(a.x);
+                        dst[idx + 1] = to_u8_unorm(a.y);
+                    }
+                }
+            }
+        }
+        // Right half (x in 80..159): 4 x 4 diagonal tiles of 20 x 20 texels (linear distances).
+        for (e2 in u32(0)..4)
+        {
+            for (e1 in u32(0)..4)
+            {
+                for (ty in u32(0)..20)
+                {
+                    for (tx in u32(0)..20)
+                    {
+                        let a = smaa_area_diag(e1, e2, f32(tx), f32(ty), o);
+                        let x = 80 + e1 * 20 + tx;
+                        let y = base_y + e2 * 20 + ty;
+                        let idx = (u64(y) * u64(SMAA_AREA_WIDTH) + u64(x)) * 2;
+                        dst[idx] = to_u8_unorm(a.x);
+                        dst[idx + 1] = to_u8_unorm(a.y);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn fill_smaa_search(dst: []u8)
+{
+    for (y in u32(0)..SMAA_SEARCH_HEIGHT)
+    {
+        // Row y=0 corresponds to e.y = 1.0, row y=32 to e.y = 0.0.
+        let eg = 1.0 - f32(y) / 32.0;
+        for (x in u32(0)..SMAA_SEARCH_WIDTH)
+        {
+            let right_or_down = x >= 33;
+            let local_x = select(right_or_down, x - 33, x);
+            let er = f32(local_x) / 32.0;
+            dst[u64(y) * u64(SMAA_SEARCH_WIDTH) + u64(x)] = smaa_search_delta(
+                f32x2(er, eg),
+                right_or_down,
+            );
+        }
+    }
+}
+
+fn make_smaa_luts(r: *Renderer) -> bool
+{
+    let (area, e1) = gpu.create_image(
+        r.dev,
+        {
+            format = .rg8_unorm,
+            usage = { sampled = 1, copy_dst = 1, .. },
+            width = SMAA_AREA_WIDTH,
+            height = SMAA_AREA_HEIGHT,
+            name = "SMAA AreaTex",
+            ..
+        },
+    );
+    let (search, e2) = gpu.create_image(
+        r.dev,
+        {
+            format = .r8_unorm,
+            usage = { sampled = 1, copy_dst = 1, .. },
+            width = SMAA_SEARCH_WIDTH,
+            height = SMAA_SEARCH_HEIGHT,
+            name = "SMAA SearchTex",
+            ..
+        },
+    );
+    if (!ok(r.dev, e1, "SMAA AreaTex") || !ok(r.dev, e2, "SMAA SearchTex")) { return false; }
+    if (!begin_load(r)) { return false; }
+    r.smaa_area = area;
+    r.smaa_search = search;
+
+    let area_bytes = u64(SMAA_AREA_WIDTH) * u64(SMAA_AREA_HEIGHT) * 2;
+    let search_bytes = u64(SMAA_SEARCH_WIDTH) * u64(SMAA_SEARCH_HEIGHT);
+    let search_at = align_up(area_bytes, 16);
+    let stage = gpu.bytes(r.dev, r.staging);
+    fill_smaa_area(stage[0..area_bytes]);
+    fill_smaa_search(stage[search_at..search_at + search_bytes]);
+
+    to_copy_dst(r, area);
+    to_copy_dst(r, search);
+    gpu.copy_buffer_to_image(
+        r.dev,
+        r.load_cmd,
+        gpu.range(r.staging, 0, area_bytes),
+        area,
+        { width = SMAA_AREA_WIDTH, height = SMAA_AREA_HEIGHT, depth = 1, .. },
+    );
+    gpu.copy_buffer_to_image(
+        r.dev,
+        r.load_cmd,
+        gpu.range(r.staging, search_at, search_bytes),
+        search,
+        { width = SMAA_SEARCH_WIDTH, height = SMAA_SEARCH_HEIGHT, depth = 1, .. },
+    );
+    to_read(r, area);
+    to_read(r, search);
+    return end_load(r);
+}
+
+test "SMAA AreaTex orthogonal Z-shape ramps smoothly from 0.5 to 0 across the span"
+{
+    // Shallow 8-pixel Z-shape: left end goes down (p1=3), right end goes up (p2=1).
+    let a0 = smaa_area_orth(3, 1, 0.0, 7.0, 0.0);
+    let a3 = smaa_area_orth(3, 1, 3.0, 4.0, 0.0);
+    let a4 = smaa_area_orth(3, 1, 4.0, 3.0, 0.0);
+    let a7 = smaa_area_orth(3, 1, 7.0, 0.0, 0.0);
+    // Left half blends lower pixel UP (R > 0, G == 0), ramping down toward midpoint.
+    expect(abs(a0.x - 0.4375) < 0.001 && a0.y == 0.0);
+    expect(abs(a3.x - 0.0625) < 0.001 && a3.y == 0.0);
+    // Right half blends upper pixel DOWN (R == 0, G > 0), ramping up toward right end.
+    expect(a4.x == 0.0 && abs(a4.y - 0.0625) < 0.001);
+    expect(a7.x == 0.0 && abs(a7.y - 0.4375) < 0.001);
+    // No crossing edges -> zero blend.
+    let none = smaa_area_orth(0, 0, 2.0, 2.0, 0.0);
+    expect(none.x == 0.0 && none.y == 0.0);
+}
+
+test "SMAA SearchTex decodes left and right boundary cases"
+{
+    // Continuous edge on main row (g_nm=1, g_fm=1, no r): e = (0, 0.875) -> delta = 2.
+    expect(smaa_search_delta(f32x2(0.0, 0.875), false) == 254);
+    expect(smaa_search_delta(f32x2(0.0, 0.875), true) == 254);
+    // Stops after 1 pixel (g_nm=1, g_fm=0, no r): e = (0, 0.65625) -> delta = 1.
+    expect(smaa_search_delta(f32x2(0.0, 0.65625), false) == 127);
+    expect(smaa_search_delta(f32x2(0.0, 0.65625), true) == 127);
+    // Crossing edge on near pixel (r_nm=1, g_nm=1, g_fm=1):
+    // left/up includes near pixel (delta = 1); right/down stops before near pixel (delta = 0).
+    let crossing = f32x2(0.75 * 0.875, 0.875);
+    expect(smaa_search_delta(crossing, false) == 127);
+    expect(smaa_search_delta(crossing, true) == 0);
+}
