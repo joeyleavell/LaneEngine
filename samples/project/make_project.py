@@ -11,7 +11,7 @@ small, in a project's folder layout.
   assets/materials/gold.lmat          materials of constants only
   assets/materials/clay.lmat
   assets/audio/chime.wav              half a second of a decaying chord (22050 Hz, 16-bit mono)
-  scenes/main.lscene                  the startup scene: a floor, the textures.glb shapes, a bricks cube
+  scenes/main.lscene                  the startup scene: a floor, the textures.glb shapes, a bricks cube, a sun
   scenes/gallery.lscene               a second scene (cases.glb and two spheres)
 
 Paths in the files are relative to the project's folder.
@@ -141,7 +141,10 @@ scene("scenes/main.lscene",
     [entity("Floor", -1, (0, -3.5, 0), 3, 0, 0),
      entity("Shapes", -1, (0, 0, 0), 1)] +
     [entity("Shape %d" % k, 1, (k * 1.3 - 2.6, 0, (k % 2) * 0.8 - 0.4), 0.6, 1 + k, 1 + k % 2) for k in range(4)] +
-    [entity("Brick Crate", -1, (2.8, 0.0, -1.2), 0.5, 0, 3, (0, 0.2588, 0, 0.9659))])
+    [entity("Brick Crate", -1, (2.8, 0.0, -1.2), 0.5, 0, 3, (0, 0.2588, 0, 0.9659)),
+     # The sun: a directional light aimed as the renderer's default sun.
+     '    { "name": "Sun", "parent": -1, "visible": true, "position": [0, 6, 0], "rotation": [0.2369, 0, -0.2106, 0.9484], "scale": 1,\n'
+     '      "light": { "kind": "directional", "color": [1, 0.97, 0.92], "intensity": 2.7, "shadows": true } }'])
 
 scene("scenes/gallery.lscene",
     ['    { "kind": "builtin", "path": "sphere", "bounds": [0, 0, 0, 1] }',
