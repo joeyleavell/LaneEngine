@@ -73,6 +73,14 @@ material rewrites the shared rows.
 
 ![Lights in the editor: a point light, a spot light (selected: its cone) and the sun](../docs/editor-lights.jpg)
 
+**Viewport display.** The upper-right dropdown shows the active mode. Choose Lit,
+Base Color (unlit), World Normals, Roughness, Metallic, Ambient Occlusion, Shadow
+Cascades, Cluster Light Count, Scene Depth or Motion Vectors. The eye menu toggles
+the grid, transform gizmo, selection bounds, light icons and selected light range.
+Game View (G with viewport focus) temporarily switches to Lit and hides these
+overlays. Press G again to restore the previous view. These controls are local to
+the editor session and leave scene files and undo history unchanged.
+
 **Lights.** The Add menu adds a point light, a spot light or a sun, above the
 camera's target (or under the Hierarchy's selection) and undoably. Every
 light has an icon in the viewport, in its color (a click selects it); the
@@ -83,8 +91,8 @@ any entity; spots and suns shine along their entity's local -Y, so the Rotate
 gizmo aims them. With two suns, the first in the hierarchy lights the scene
 (the other's icon is dim). The Render Settings panel (a tab behind the
 Inspector; Window menu) edits the scene's environment: the sun used when there is
-no directional light, sky and ambient colors, exposure, shadows and cascades,
-clusters and the debug views. All of it is saved in the `.lscene` (see
+no directional light, sky and ambient colors, exposure, shadows, cascades
+and clusters. All of it is saved in the `.lscene` (see
 `eng/scene/README.md`) and undoable.
 
 The Inspector and Render Settings use `eng.ui`'s value fields: Position,
@@ -107,7 +115,7 @@ snap layouts). `--native-frame` keeps Windows' title bar instead.
 The tool row under it (`toolbar.lane`) is one row: Save on the left (its dot: unsaved
 changes), Play in the middle (green; while playing, Pause and a red Stop: Pause
 freezes play mode's updates without restoring, Stop restores the scene), + Add and
-the settings (theme, grid, gizmo, layout) on the right. + Add opens the Add menu: a
+the settings (theme, layout) on the right. + Add opens the Add menu: a
 search field, the common things (empty, cube, sphere, the three lights), then the
 project's models, filtered as you type (Up/Down, Enter). Right-click an entity in
 the Hierarchy or viewport to select it and choose Add Child, Duplicate, Delete,
@@ -198,7 +206,7 @@ duplicate or delete is one undo step.
 - `toolbar.lane`: the tool row (Save, Play/Pause/Stop, + Add, settings), the Add menu, the viewport's floating tool bar and play mode's frame, the W/E/R/Space keys, recent scenes.
 - `panel_hierarchy.lane`: `draw_toolbar` (title bar, tool row, viewport bar), the File/Edit/Window menus, the hierarchy tree and the scene context menu shared with the viewport.
 - `panel_inspector.lane`: in-place entity name editing (`scene.name_buf`), visibility, vector rows for position/rotation/scale (`ui.drag_f32x3`, uniform scale behind the link), live material base color (`ui.color_edit3`, linear), roughness and metallic, parent & world bounds readout.
-- `panel_stats.lane`: FPS, CPU/GUI/GPU pass timings (`render.pass_ns`), `DrawStats`, and culling/overlay toggles.
+- `panel_stats.lane`: FPS, CPU/GUI/GPU pass timings (`render.pass_ns`), `DrawStats`, and culling toggles.
 - `workspace.lane`: the open project and its asset database (`Assets`), opening a project, scene assets loaded from the database's cache, `.lmat` materials bound to shared rows, drop handling (`ground_point`, `place_spawned`, `assign_file_material`) and hot reload (`follow_changes`).
 - `panel_assets.lane`: the Content, Details and Viewer panels, the drag ghost and the save prompt.
 - `viewers/viewers.lane`: the viewer widget for each kind (`editor.viewers`).
