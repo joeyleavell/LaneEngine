@@ -37,7 +37,7 @@ Little-endian. A header, a section table right after it, then sections, each at 
 |---|---|---|---|
 | 0 | u32 | magic | `0x5453414C`, the bytes `LAST` |
 | 4 | u32 | version | 2: this layout (1 had 8-byte materials and no textures) |
-| 8 | u32 | converter | 2: the converter's output version. A cache from another converter is converted again |
+| 8 | u32 | converter | 3: the converter's output version (3 writes alpha cutoffs). A cache from another converter is converted again |
 | 12 | u32 | section_count | entries in the section table |
 | 16 | u32 × 2 | source_hash | the source `.glb`'s hash (`hash.lane`), low word first |
 | 24 | u32 × 2 | source_size | the source's size in bytes, low word first |
@@ -109,7 +109,7 @@ The first three are the renderer's vertex and index streams byte for byte (`eng.
 | 4 | u8 | params.roughness | `roughnessFactor` × 255 |
 | 5 | u8 | params.metalness | `metallicFactor` × 255 |
 | 6 | u8 | params.sampler | a `SamplerMode`: bits 0–1 wrap u, 2–3 wrap v (0 repeat, 1 clamp, 2 mirror), bit 4 nearest filtering; 5–7 zero. From the base color map's glTF sampler, else the normal map's, else the metallic-roughness map's; 0 (repeat, linear) without one |
-| 7 | u8 | _ | 0 |
+| 7 | u8 | params.alpha_cutoff | 0: opaque. glTF's `alphaMode` `MASK`: `alphaCutoff` (0.5 when absent) × 255, at least 1; the renderer discards fragments whose base color alpha is below it and draws both faces. `BLEND` converts as opaque |
 | 8 | u16 | base_color_map | texture k + 1 in the textures section, 0: none (`baseColorTexture`) |
 | 10 | u16 | normal_map | the same (`normalTexture`) |
 | 12 | u16 | metal_rough_map | the same (`metallicRoughnessTexture`) |
@@ -180,7 +180,7 @@ encode   one dispatch for every block of every level of every texture, straight 
 - **BC7** (`bc/bc7.lane`), for base color: mode 6 (one subset, RGBA endpoints of 7 bits + a p-bit, 4-bit indices) for every block: endpoints from the block's principal axis (power iteration on the 4×4 covariance), quantized with the better p-bit, indices by projection checked against the neighboring index, then two least-squares refits kept when better. An opaque block whose mode 6 error is above 256 (squared, summed over its 16 texels) also tries **mode 1** (two subsets of RGB, 6 bits + a shared p-bit, 3-bit indices) over the 4 partitions closest, in Hamming distance, to the split of its texels by its principal axis, each subset fitted the same way, and keeps the better. The bitstream is checked against the GPU: an RX 7900 XTX decodes every block within 1 of the CPU decoder (`bc/decode.lane`).
 - **BC5** (`bc/bc5.lane`), for normal maps (X, Y) and metallic-roughness maps (roughness, metalness): each channel's endpoints at its extremes in the 8-value mode, indices by rounding, one least-squares refit kept when better.
 - An image that cannot be read (no `bufferView`: a `uri`; neither PNG nor JPEG; a bad header) is dropped: its materials use the renderer's default for that map. One that fails to decode is filled with the map's neutral value (white; a flat normal). Both are counted in `Stats` (`textures_dropped`, `textures_failed`, `texture_message`); conversion goes on.
-- **Not converted:** `occlusionTexture`, `emissiveTexture`, `KHR_texture_transform`, alpha modes (the G-buffer is opaque), and texture coordinates other than `TEXCOORD_0` (a map on `texCoord` 1 is sampled with `TEXCOORD_0` and counted). `TANGENT` is not stored: the G-buffer stage builds the tangent frame from screen-space derivatives (`eng/render/README.md`).
+- **Not converted:** `occlusionTexture`, `emissiveTexture`, `KHR_texture_transform`, `BLEND` (converted as opaque: the G-buffer has no blending; `MASK` is converted, see the materials section), `doubleSided` (alpha-tested materials draw both faces, others the front), and texture coordinates other than `TEXCOORD_0` (a map on `texCoord` 1 is sampled with `TEXCOORD_0` and counted). `TANGENT` is not stored: the G-buffer stage builds the tangent frame from screen-space derivatives (`eng/render/README.md`).
 
 ### How it runs
 

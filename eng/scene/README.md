@@ -146,8 +146,8 @@ file paths are written relative to the project's folder (`eng.project.relativize
 absolute paths still load.
 
 **Model materials.** `mount_asset` makes one material per material of the model, holding
-the row's bindless maps and sampler (`render.asset_material_row`), so an edit written with
-`pack_material` keeps the model's textures. Each names where it came from (`model`, the
+the row's bindless maps, sampler and alpha cutoff (`render.asset_material_row`), so an edit
+written with `pack_material` keeps the model's textures and its alpha test. Each names where it came from (`model`, the
 asset record, and `model_material`), and the file keeps it:
 `{ "name": "mat_3", "base_color": [...], ..., "model": 0, "model_material": 3 }`. A loaded
 scene's materials have no maps until the model is mounted again.
@@ -173,4 +173,4 @@ first, then parented).
 - `sync.lane`: `pack_material`, `object_of`, `bind_render`, `mount_asset`, `spawn_asset_instances`, `sync_render`.
 - `light.lane`: `Light`, `Environment`, `set_light`/`clear_light`/`light_of`, `active_sun`, the light sync, `apply_environment`.
 - `io.lane`: `.lscene` JSON `write_json` / `read_json` and `save_file` / `load_file`.
-- `tests.lane`, `tests_lights.lane`, `tests_models.lane`: `lane test eng/scene` and `lane test --native eng/scene` (the light sync test makes a headless lit renderer and reads a frame back; the model test converts `samples/model/data/textures.glb` and saves and loads its materials).
+- `tests.lane`, `tests_lights.lane`, `tests_models.lane`: `lane test eng/scene` and `lane test --native eng/scene` (the light sync test makes a headless lit renderer and reads a frame back; the model tests convert `samples/model/data/textures.glb` and save and load its materials, and cut an alpha-tested block out of a frame and its shadow).
