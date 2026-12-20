@@ -109,9 +109,11 @@ changes), Play in the middle (green; while playing, Pause and a red Stop: Pause
 freezes play mode's updates without restoring, Stop restores the scene), + Add and
 the settings (theme, grid, gizmo, layout) on the right. + Add opens the Add menu: a
 search field, the common things (empty, cube, sphere, the three lights), then the
-project's models, filtered as you type (Up/Down, Enter). The Hierarchy's + and its
-right-click open the same menu, and from there what it adds goes under the selected
-entity (a sun stays at the root). A floating bar in the viewport's top left holds
+project's models, filtered as you type (Up/Down, Enter). Right-click an entity in
+the Hierarchy or viewport to select it and choose Add Child, Duplicate, Delete,
+or Frame Selection. Add Child and the Hierarchy's + open the Add menu under the
+selection (a sun stays at the root). Right-click empty space in either view to
+add at the root. Escape dismisses the menu. A floating bar in the viewport's top left holds
 Move/Rotate/Scale (W/E/R, Space for the next), World/Local, snapping (0.5 units, 15
 degrees, 0.1 scale) and the fly speed; the keys are the viewport's while the mouse is
 over it or it was clicked last, and not while typing or flying. In play mode the
@@ -146,6 +148,7 @@ Open **Render Settings** beside the Inspector. In **Environment & Exposure**, to
 
 | Input | Action |
 |---|---|
+| `RMB` click (viewport or Hierarchy) | Entity commands or Add at the root |
 | `RMB` + drag + `W/A/S/D/Q/E` (+ `Shift`) | Fly camera |
 | `Alt` + `LMB` drag | Orbit around target |
 | `MMB` drag | Pan camera |
@@ -175,7 +178,7 @@ Open **Render Settings** beside the Inspector. In **Environment & Exposure**, to
 - `panel_light.lane`: the Inspector's Light section and the Render Settings panel.
 - `titlebar.lane`: the title bar (menus, project and scene name, caption buttons) and what it tells the window for hit-testing (`window.set_title_bar`).
 - `toolbar.lane`: the tool row (Save, Play/Pause/Stop, + Add, settings), the Add menu, the viewport's floating tool bar and play mode's frame, the W/E/R/Space keys, recent scenes.
-- `panel_hierarchy.lane`: `draw_toolbar` (title bar, tool row, viewport bar), the File/Edit/Window menus' pop-ups, and the hierarchy tree (`ui.tree_item`) with its filter, + and right-click Add menu.
+- `panel_hierarchy.lane`: `draw_toolbar` (title bar, tool row, viewport bar), the File/Edit/Window menus, the hierarchy tree and the scene context menu shared with the viewport.
 - `panel_inspector.lane`: in-place entity name editing (`scene.name_buf`), visibility, vector rows for position/rotation/scale (`ui.drag_f32x3`, uniform scale behind the link), live material base color (`ui.color_edit3`, linear), roughness and metallic, parent & world bounds readout.
 - `panel_stats.lane`: FPS, CPU/GUI/GPU pass timings (`render.pass_ns`), `DrawStats`, and culling/overlay toggles.
 - `workspace.lane`: the open project and its asset database (`Assets`), opening a project, scene assets loaded from the database's cache, `.lmat` materials bound to shared rows, drop handling (`ground_point`, `place_spawned`, `assign_file_material`) and hot reload (`follow_changes`).
