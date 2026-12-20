@@ -9,12 +9,11 @@ import eng.render;
 import eng.scene;
 import eng.replay;
 import eng.project;
-import games.catalog;
+import std.fs;
 
 // Hosts the project's game (eng.game) in the editor: the frame clock, input,
 // Play/Stop, live tuning at step boundaries and replays belong here; the
-// game's components, systems and presentation belong to the game. Games come
-// from games.catalog by the project's editor.gameplay setting.
+// game's components, systems and presentation belong to the game. A project selects its own DLL.
 pub struct GameHost
 {
     compiler: []const u8,
@@ -22,11 +21,12 @@ pub struct GameHost
     attempted: u32,
     contract: u64,
     active: bool,             // the project has a game
-    index: u32,               // in the catalog
+    plugin: *game.Plugin,
+    standby: *game.Plugin,    // preflight the next project without moving its arena
+    pending_id: u32,
     game: game.Game,
-    games: [4]game.Game,      // made on first use, one per catalog entry
-    made: [4]bool,
-    reserved: [4]bool,        // render rows reserved
+    reload: bool,
+    row_base: u32,
     arena: *mem.Arena,        // where games keep their state
     words: str.Builder,
     clock: app.Clock,
@@ -49,62 +49,100 @@ fn make_host(arena: *mem.Arena) -> *GameHost
 {
     let h = &mem.alloc(arena, GameHost, 1)[0];
     h.arena = arena;
+    h.plugin = &mem.alloc(arena, game.Plugin, 1)[0];
+    h.standby = &mem.alloc(arena, game.Plugin, 1)[0];
     h.words = str.builder(arena, 256);
     return h;
 }
 
-// Makes every catalog game and reserves its render rows: at startup, before
-// any project loads assets (see main).
-fn reserve_games(ed: *Editor, r: *render.Renderer, scratch: *mem.Arena) -> bool
+// The initial library owns every callback and all borrowed schema and link
+// strings. Drop those references and any replacement step before unloading.
+fn release_game(ed: *Editor)
 {
     let h = ed.host;
-    for (i in 0..catalog.COUNT)
-    {
-        game_at(h, i);
-        if (!h.reserved[i])
-        {
-            let g = h.games[i];
-            if (!g.reserve(g.state, scratch, r)) { return false; }
-            h.reserved[i] = true;
-        }
-    }
-    return true;
-}
-
-fn game_at(h: *GameHost, i: u32) -> game.Game
-{
-    if (!h.made[i])
-    {
-        h.games[i] = catalog.make(h.arena, i);
-        h.made[i] = true;
-    }
-    return h.games[i];
-}
-
-// Makes the catalog's game `name` the editor's: its components replace the
-// world's schema (clear the world's entities' components). Empty or unknown:
-// no game. Its render rows come from reserve_games; without them (tests) the
-// game runs but draws nothing of its own.
-fn select_game(ed: *Editor, name: []const u8, r: *render.Renderer, scratch: *mem.Arena) -> bool
-{
-    let h = ed.host;
-    release_step(ed);
+    if (h.module.library.handle != 0) { game.close_step(&h.module, &h.game, h.plugin.original); }
     scene.clear_schema(&ed.world);
+    game.unload(h.plugin, &h.game);
     h.active = false;
-    let i = catalog.index_of(name);
-    if (i >= catalog.COUNT) { return len(name) == 0; }
-    let g = game_at(h, i);
-    if (!g.register(g.state, &ed.world))
+    h.contract = 0;
+    h.attempted = 0;
+    h.last.ticks = 0;
+    h.rec.ticks = 0;
+    ed.build.loaded = 0;
+}
+
+fn snapshot_path(h: *GameHost, dir: []const u8, id: u32) -> []const u8
+{
+    str.clear(&h.words);
+    str.append(&h.words, dir);
+    str.append(&h.words, "\\lane-out\\builds\\");
+    str.append_uint(&h.words, u64(id));
+    return str.text(&h.words);
+}
+
+// Preflight the next game before closing the user's current project. Resolve
+// the numeric build id locally, even when the project has been moved.
+fn prepare_game(
+    h: *GameHost,
+    p: *const project.Project,
+    scratch: *mem.Arena,
+    candidate: *game.Game,
+) -> []const u8
+{
+    h.pending_id = 0;
+    var mode: [64]u8 = undefined;
+    let mode_len = project.setting_text(p, "gameplay", mode[..]);
+    var name = mode[0..mode_len];
+    if (len(name) >= 2 && name[0] == '"') { name = name[1..len(name) - 1]; }
+    if (len(name) == 0) { return ""; }
+    let dir = project.dir_of(p);
+    var path: [1040]u8 = undefined;
+    let n = project.absolute_in(dir, "lane-out/builds/current.json", path[..]);
+    let (json, err) = fs.read_file(scratch, path[0..n]);
+    if (err != .ok) { return "No working game build. Run lane request build in the game folder"; }
+    let id = number(json, "\"id\":");
+    if (id == 0) { return "Invalid game build identity"; }
+    h.pending_id = id;
+    return game.load(h.standby, candidate, h.compiler, snapshot_path(h, dir, id), name);
+}
+
+fn select_game(
+    ed: *Editor,
+    candidate: *const game.Game,
+    r: *render.Renderer,
+    scratch: *mem.Arena,
+) -> []const u8
+{
+    let h = ed.host;
+    release_game(ed);
+    // The old database drained GPU readers. Reuse the tail of the object
+    // table rather than reserving every known game's rows at startup.
+    r.object_count = h.row_base;
+    let s = &ed.build;
+    s.own = 0;
+    let id = h.pending_id;
+    if (id == 0) { locate(s); return ""; }
+    watch_builds(s, project.dir_of(ed.assets.proj));
+    let old = h.plugin;
+    h.plugin = h.standby;
+    h.standby = old;
+    h.game = slice(candidate, 1)[0];
+    let g = h.game;
+    if (!g.register(g.state, &ed.world) || !g.reserve(g.state, scratch, r))
     {
-        scene.clear_schema(&ed.world);
-        set_status(ed, "The game's components do not fit the scene's schema");
-        return false;
+        release_game(ed);
+        r.object_count = h.row_base;
+        return "Game could not register components or reserve render rows";
     }
-    h.game = g;
-    h.index = i;
-    if (len(h.compiler) > 0) { h.contract = catalog.step_contract(i); }
+    h.module.identity = h.plugin.identity;
+    s.own = id;
+    s.loaded = id;
+    h.attempted = id;
+    if (h.reload) { h.contract = h.plugin.contract; }
     h.active = true;
-    return true;
+    let name = g.name;
+    io.print(f"Loaded {name} from project build {id}\n");
+    return "";
 }
 
 // The recordings' buffers (about 4.5 MB each), made on the first Play.
@@ -132,27 +170,12 @@ fn game_camera(ed: *Editor)
     };
 }
 
-fn enable_reload(ed: *Editor)
+fn init_games(ed: *Editor, reload: bool)
 {
     let s = &ed.build;
     locate(s);
     ed.host.compiler = game.compiler_id(ed.host.arena, s.host_dir[0..s.host_len]);
-    if (len(ed.host.compiler) == 0)
-    {
-        io.print("For --reload, start the editor from a Lane working build\n");
-    }
-}
-
-fn release_step(ed: *Editor)
-{
-    let h = ed.host;
-    if (h.module.library.handle != 0)
-    {
-        game.close_step(&h.module, &h.game, h.games[h.index].step);
-    }
-    h.contract = 0;
-    h.attempted = 0;
-    ed.build.loaded = 0;
+    ed.host.reload = reload;
 }
 
 // Called before Play or between batches of fixed steps, never during a tick.
@@ -165,14 +188,15 @@ fn refresh_step(ed: *Editor)
     if (s.known && s.working > id) { id = s.working; }
     if (id <= h.attempted) { return; }
     h.attempted = id;
-    let host = s.host_dir[0..s.host_len];
-    let b = &h.words;
-    str.clear(b);
-    str.append(b, project.parent_of(host));
-    str.append(b, "\\");
-    str.append_uint(b, u64(id));
+    let dir = project.dir_of(ed.assets.proj);
     let before = h.module.identity;
-    let why = game.replace_step(&h.module, &h.game, h.compiler, str.text(b), h.contract);
+    let why = game.replace_step(
+        &h.module,
+        &h.game,
+        h.compiler,
+        snapshot_path(h, dir, id),
+        h.contract,
+    );
     if (len(why) > 0)
     {
         set_status(ed, why);

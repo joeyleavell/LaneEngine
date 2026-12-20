@@ -1,25 +1,39 @@
-# Run from an immutable working build so subsequent saves can link the editor.
+# Build the selected game in its own project. The editor is shared.
 param(
-    [ValidateSet('Arena','Spin')] [string]$Game = 'Arena',
-    [int]$Frames = 0
+    [Parameter(Mandatory, Position=0)] [string]$Project,
+    [int]$Frames = 0,
+    [switch]$RebuildEditor
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
+$file = (Resolve-Path -LiteralPath $Project).Path
+if ([IO.Path]::GetExtension($file) -ne '.lproject') { throw 'Expected a game .lproject file.' }
+$dir = Split-Path -Parent $file
+if (!(Test-Path -LiteralPath "$dir\project.lane")) { throw 'Missing game project.lane.' }
 $lane = if ($env:LANE) { $env:LANE } else { "$root\..\Lane-stages\bin\lane.exe" }
-Push-Location $root
-try {
-    $reply = & $lane request --json build
+
+function Request-WorkingBuild([string]$Folder) {
+    $reply = & $lane request --json $Folder build
     $result = $reply | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or $result.state -ne 'ok') {
-        Write-Output $result.log
-        throw 'Lane build failed. Check the build log above.'
+        Write-Host $result.log
+        throw "Build failed in $Folder"
     }
-    if (!(Test-Path -LiteralPath "$($result.working_dir)\.compiler")) {
-        throw 'This snapshot has no compiler identity. Update Lane and restart the project coordinator.'
-    }
-    $options = @("games/$($Game.ToLowerInvariant())/$Game.lproject", '--play', '--reload')
-    if ($Frames -gt 0) { $options += @('--frames', "$Frames", '--validation') }
-    & "$($result.working_dir)\editor\editor.exe" @options
+    return $result.working_dir
+}
+
+$gameBuild = Request-WorkingBuild $dir
+if (!(Test-Path -LiteralPath "$gameBuild\game\game.dll")) { throw 'Missing game/game.dll output.' }
+$editor = "$root\lane-out\editor\editor.exe"
+if ($RebuildEditor -or !(Test-Path -LiteralPath $editor) -or !(Test-Path -LiteralPath "$root\lane-out\editor\.compiler")) {
+    $build = Request-WorkingBuild $root
+    $editor = "$build\editor\editor.exe"
+}
+$options = @($file, '--play', '--reload')
+if ($Frames -gt 0) { $options += @('--frames', "$Frames", '--validation') }
+Push-Location $root
+try {
+    & $editor @options
     if ($LASTEXITCODE -ne 0) { throw "Editor exited with $LASTEXITCODE" }
 } finally {
     Pop-Location

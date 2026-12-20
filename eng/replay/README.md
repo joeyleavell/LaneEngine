@@ -1,6 +1,6 @@
 # eng.replay
 
-Fixed-step replays for Lane games. See [the gameplay handoff](../../docs/gameplay.md) and [Arena](../../games/arena/README.md).
+Fixed-step replays for Lane games. See [the gameplay handoff](../../docs/gameplay.md) and Arena (its own repository).
 
 A Recording holds what a run started from (seed, a scene identity chosen by the game, and build_id) and, per tick, a fixed-size input record and a 64-bit digest of the state that tick produced. The game chooses the input encoding and the digest; Arena's are encode_input, decode_input and digest in games/arena/sim. Call record after each step. To replay, make a fresh game from the recorded seed, step input_at(r, t) for each t and compare with check(r, t, digest). The first false is the first step that diverged: digests are kept for every tick, so no search is needed.
 
