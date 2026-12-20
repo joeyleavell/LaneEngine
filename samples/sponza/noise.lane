@@ -1,0 +1,244 @@
+// --noise: how far 4+4 sampling strays from the reference, frame by frame.
+//
+// Two headless renderers, the reference and 4+4, draw the same frames (the
+// same camera, light animation and frame index, so the same TAA jitter) and
+// read back the final sRGB image after every frame. After a warm-up the
+// sample compares them over --frames frames (default 64):
+//
+//   error    mean absolute RGB difference from the reference frame, 0-255
+//   std      per-pixel temporal standard deviation of luma (0-255), averaged;
+//            for a still camera and still lights, noise alone (the
+//            reference's own is the jitter TAA leaves)
+//   >2       share of pixels whose luma std is above 2 levels
+//   flicker  mean |luma(t) - luma(t - 1)|, and the share of pixels above 4
+//   bias     mean |mean over frames - the reference's mean|: what a perfect
+//            accumulation of these frames would still miss
+//   glossy   error and std over pixels with roughness below 0.5 (still camera)
+//   rms      root mean square luma difference from the reference, per pixel and
+//            of 16x16 block means (what is left for a spatial filter to miss)
+//
+// Options: --view K (still camera at a bookmark) or --move (the camera path
+// from --time), --animate (the lights move from --time), --no-taa, and
+// --noise-image FILE (a PPM of 4+4's per-pixel luma std, 16 levels a step).
+
+import std.mem;
+import std.io;
+import std.cpu;
+import eng.render;
+
+fn luma(c: u32) -> f32
+{
+    let r = f32((c >> 16) & 255);
+    let g = f32((c >> 8) & 255);
+    let b = f32(c & 255);
+    return r * 0.2126 + g * 0.7152 + b * 0.0722;
+}
+
+fn channel_error(a: u32, b: u32) -> f32
+{
+    var e: f32 = 0.0;
+    for (k in 0..u32(3))
+    {
+        e += abs(f32((a >> (k * 8)) & 255) - f32((b >> (k * 8)) & 255));
+    }
+    return e / 3.0;
+}
+
+fn noise_camera(o: *const Options, f: u64) -> Bookmark
+{
+    if (o.move_camera) { return path_at(o.time + f32(f) / 60.0); }
+    return bookmark(o.view);
+}
+
+fn noise_time(o: *const Options, f: u64) -> f32
+{
+    return select(o.animate, o.time + f32(f) / 60.0, o.time);
+}
+
+struct Pair
+{
+    r: render.Renderer,
+    s: Show,
+}
+
+fn noise_renderer(
+    arena: *mem.Arena,
+    pool: *cpu.Pool,
+    o: *const Options,
+    stochastic: bool,
+) -> (Pair, bool)
+{
+    var po = slice(o, 1)[0];
+    po.stochastic = stochastic;
+    let (r, made) = headless(arena, &po, true);
+    if (!made)
+    {
+        io.print("renderer: startup failed\n");
+        return ({ r = r, .. }, false);
+    }
+    var p = Pair{ r = r, .. };
+    let (s, ok) = load_show(arena, pool, &p.r, o.project, o.day);
+    p.s = s;
+    p.s.target_lights = o.lights;
+    if (o.no_taa) { p.s.w.environment.lighting.taa = false; }
+    return (p, ok);
+}
+
+fn noise_frame(p: *Pair, o: *const Options, f: u64) -> bool
+{
+    if (!render.begin_frame(&p.r)) { return false; }
+    update(&p.s, &p.r, noise_time(o, f));
+    let view = view_of(noise_camera(o, f), p.r.width, p.r.height, f);
+    return render.end_frame(&p.r, view) && render.wait_idle(&p.r);
+}
+
+fn run_noise(arena: *mem.Arena, pool: *cpu.Pool, o: *const Options, image: []const u8) -> i32
+{
+    let (rp, rok) = noise_renderer(arena, pool, o, false);
+    var ref = rp;
+    defer render.destroy(&ref.r);
+    if (!rok) { return 1; }
+    let (sp, sok) = noise_renderer(arena, pool, o, true);
+    var sto = sp;
+    defer render.destroy(&sto.r);
+    if (!sok) { return 1; }
+    let px = u64(ref.r.width) * u64(ref.r.height);
+    let WARM: u64 = 64;
+    let measure = select(o.frames == 0, u64(64), o.frames);
+
+    // Glossy pixels, from the reference's roughness view (still camera only).
+    let glossy = mem.alloc(arena, bool, px);
+    var glossy_count: u64 = 0;
+    if (!o.move_camera)
+    {
+        ref.r.view_mode = .roughness;
+        if (!noise_frame(&ref, o, 0)) { return 1; }
+        let rough = render.lit_pixels(&ref.r);
+        for (i in 0..px)
+        {
+            // the view writes roughness to an sRGB target: 0.5 linear is 188
+            glossy[i] = luma(rough[i]) < 188.0;
+            if (glossy[i]) { glossy_count += 1; }
+        }
+        ref.r.view_mode = .lit;
+        render.camera_cut(&ref.r);
+    }
+
+    let s_sum = mem.alloc(arena, f32, px);
+    let s_sq = mem.alloc(arena, f32, px);
+    let r_sum = mem.alloc(arena, f32, px);
+    let r_sq = mem.alloc(arena, f32, px);
+    let s_prev = mem.alloc(arena, f32, px);
+    let r_prev = mem.alloc(arena, f32, px);
+    var error: f64 = 0.0;
+    var error_glossy: f64 = 0.0;
+    var flicker_s: f64 = 0.0;
+    var flicker_r: f64 = 0.0;
+    var jumps_s: u64 = 0;
+    var jumps_r: u64 = 0;
+    // The difference from the reference, per pixel and averaged over 16x16
+    // blocks: noise that survives the blocks is too coarse for a spatial filter.
+    let width = u64(ref.r.width);
+    let bw = width / 16;
+    let bh = u64(ref.r.height) / 16;
+    let blocks = mem.alloc(arena, f32, bw * bh);
+    var pixel_sq: f64 = 0.0;
+    var block_sq: f64 = 0.0;
+    for (f in 0..WARM + measure)
+    {
+        if (!noise_frame(&ref, o, f) || !noise_frame(&sto, o, f)) { return 1; }
+        if (f + 1 < WARM) { continue; }
+        let a = render.lit_pixels(&sto.r);
+        let b = render.lit_pixels(&ref.r);
+        let counted = f >= WARM;
+        for (i in 0..px)
+        {
+            let ys = luma(a[i]);
+            let yr = luma(b[i]);
+            if (counted)
+            {
+                let e = f64(channel_error(a[i], b[i]));
+                error += e;
+                if (glossy[i]) { error_glossy += e; }
+                s_sum[i] += ys;
+                s_sq[i] += ys * ys;
+                r_sum[i] += yr;
+                r_sq[i] += yr * yr;
+                let ds = abs(ys - s_prev[i]);
+                let dr = abs(yr - r_prev[i]);
+                flicker_s += f64(ds);
+                flicker_r += f64(dr);
+                if (ds > 4.0) { jumps_s += 1; }
+                if (dr > 4.0) { jumps_r += 1; }
+                let d = ys - yr;
+                pixel_sq += f64(d * d);
+                let bx = (i % width) / 16;
+                let by = (i / width) / 16;
+                if (by < bh) { blocks[by * bw + bx] += d; }
+            }
+            s_prev[i] = ys;
+            r_prev[i] = yr;
+        }
+        if (counted)
+        {
+            for (k in 0..bw * bh)
+            {
+                let m = blocks[k] / 256.0;
+                block_sq += f64(m * m);
+                blocks[k] = 0.0;
+            }
+        }
+    }
+
+    let n = f32(measure);
+    var std_s: f64 = 0.0;
+    var std_r: f64 = 0.0;
+    var std_glossy: f64 = 0.0;
+    var noisy_s: u64 = 0;
+    var noisy_r: u64 = 0;
+    var bias: f64 = 0.0;
+    let out = mem.alloc(arena, u32, px);
+    for (i in 0..px)
+    {
+        let ms = s_sum[i] / n;
+        let mr = r_sum[i] / n;
+        let ss = sqrt(max(s_sq[i] / n - ms * ms, 0.0));
+        let sr = sqrt(max(r_sq[i] / n - mr * mr, 0.0));
+        std_s += f64(ss);
+        std_r += f64(sr);
+        if (glossy[i]) { std_glossy += f64(ss); }
+        if (ss > 2.0) { noisy_s += 1; }
+        if (sr > 2.0) { noisy_r += 1; }
+        bias += f64(abs(ms - mr));
+        let g = u32(min(ss * 16.0, 255.0));
+        out[i] = (g << 16) | (g << 8) | g;
+    }
+    let frames = f64(measure) * f64(px);
+    let pixels = f64(px);
+    let gl = f64(max(glossy_count, 1));
+    var scene_kind: []const u8 = "still";
+    if (o.move_camera) { scene_kind = "camera path"; }
+    var motion: []const u8 = "still";
+    if (o.animate) { motion = "animated"; }
+    var taa: []const u8 = "on";
+    if (o.no_taa) { taa = "off"; }
+    io.print(
+        f"noise: {sto.s.lights} lights, {scene_kind} (view {o.view}, time {o.time:.1}), lights {motion}, TAA {taa}, {measure} frames after {WARM}\n",
+    );
+    io.print(
+        "| | error | std | std >2 | flicker | flicker >4 | bias | glossy px | glossy error | glossy std | rms | rms 16x16 |\n",
+    );
+    io.print("|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+    io.print(
+        f"| 4+4 | {error / frames:.3} | {std_s / pixels:.3} | {f64(noisy_s) / pixels * 100.0:.2}% | {flicker_s / frames:.3} | {f64(jumps_s) / frames * 100.0:.2}% | {bias / pixels:.3} | {gl / pixels * 100.0:.1}% | {error_glossy / (gl * f64(measure)):.3} | {std_glossy / gl:.3} | {sqrt(pixel_sq / frames):.3} | {sqrt(block_sq / (f64(measure) * f64(bw * bh))):.3} |\n",
+    );
+    io.print(
+        f"| reference | | {std_r / pixels:.3} | {f64(noisy_r) / pixels * 100.0:.2}% | {flicker_r / frames:.3} | {f64(jumps_r) / frames * 100.0:.2}% | | | | | | |\n",
+    );
+    if (len(image) > 0 && !write_ppm(arena, image, out, ref.r.width, ref.r.height))
+    {
+        io.print("cannot write the noise image\n");
+        return 1;
+    }
+    return 0;
+}
