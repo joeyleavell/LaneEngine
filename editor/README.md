@@ -172,7 +172,7 @@ Open **Render Settings** beside the Inspector. In **Environment & Exposure**, to
 - `picking.lane`: delayed viewport picks and validation of the entity handles for the submitted frame.
 - `state.lane`: `Editor` state, spawn/duplicate/delete, Play-in-Editor snapshot toggle (`toggle_play`).
 - `camera.lane`: unified fly/orbit/pan/zoom `EditorCamera`, `camera_frame`, `camera_ray`, and `camera_view_proj_rect`/`camera_ray_rect` for the docked viewport.
-- `overlay.lane`: near-plane-clipped 3D→2D projected ground grid and projection helpers via `eng.draw2d`.
+- `overlay.lane`: near-plane-clipped 3D→2D projection helpers and the selection overlay via `eng.draw2d`. The ground grid is drawn by the renderer (`eng/render/shaders/ground`), hidden behind the scene by depth.
 - `gizmo.lane`: interactive 3D→2D Translate / Rotate / Scale gizmo with hover highlight, parent-local delta conversion, and undo coalescing.
 - `overlay_lights.lane`: light icons, the selected light's range / cone / direction, picking by icon (`pick_light_icon`).
 - `history.lane`: fixed-capacity POD undo/redo ring buffer with drag coalescing; light, environment and Add > Light (`spawn_light`) steps; a dropped-in model (`spawn`): undo keeps its subtree (names, parents, transforms, meshes, materials, lights) and redo makes it again, pointing the history at the new handles.

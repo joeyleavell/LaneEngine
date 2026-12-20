@@ -100,6 +100,15 @@ pass draws twelve instanced edge quads using the selected object's transform.
 It clips them at the near plane, expands them in pixels and samples the ID
 pass's depth to dim occluded segments. The ID image is only used for picking.
 
+The ground grid (`shaders/ground`) draws just before the selection box, from
+the same depth: one quad on y = 0 around the camera, out to `EditorGrid.radius`
+(at least 8 times the camera's height). Its fragment stage computes one-pixel
+anti-aliased lines from the world position's derivatives. Each level of ten
+fades out as its cells shrink below 12 pixels, and the next one fades in, so
+the grid never aliases toward the horizon. It is hidden where the ID pass's
+depth is nearer, and limited to `EditorGrid.rect`. `step` 0 turns it off. The
+editor sets `r.grid` every frame; nothing is recorded again.
+
 The lit frame (`LIT_PRESENT` in a window; `LIT` and `LIT_READBACK` without one), runs these passes every frame:
 
 ```
