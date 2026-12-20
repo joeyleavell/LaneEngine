@@ -189,3 +189,11 @@ Register game structs on the world before loading a scene. See [Arena definition
 Missing fields use the registered defaults. Unknown, duplicate, out-of-range and mistyped fields are rejected before replacing the world. Ordinary scenes without components remain valid. load_preview is for disposable thumbnail worlds only and skips gameplay data.
 
 Use component_id and has_component, add_component, remove_component and set_field for authoring. Field indices are relative to a component. Read a typed struct with component(T, world, entity, out) when assembling game state. Removing or adding components can move packed values. Keep component indices and field offsets out of serialized data and out of simulation loops.
+
+## Prefabs
+
+prefab.lane. set_prefab marks an entity as a definition others can be based on. set_base(w, e, base) bases e on a prefab: e takes its components (mask and values) and its look (mesh, material, scale) with no overrides, and NO_ENTITY unlinks it. A prefab based on another is a variant; cycles are refused (derives_from). Edit instances with the ordinary setters and call apply_prefabs once per frame and after loading: it copies each base into its instances where they do not override it, bases before instances, and notes new overrides. An override is any change to an instance's value (Components.over: bit i for values[i], then OVER_MESH, OVER_MATERIAL, OVER_SCALE); setting it back to the base's value ends it. revert drops every override. field_overridden and base_value serve the Inspector. Components follow the base: an instance cannot add or remove them.
+
+apply_prefabs tells an edit from a base change by what each instance last copied, World.seen, kept outside Components so snapshots and undo entries stay small. Put a whole Components back with set_components (undo, duplicate), which resyncs it; restore_snapshot and read_json resync too.
+
+In a file, a prefab has "prefab": true, and an instance has "base": the base's index in `entities` and "overrides": the bits above. Its components hold its values as last saved. A base that is not a prefab, out of range or in a cycle is bad_ref. Override bits are by packed slot, so changing a component's fields needs a schema version first.

@@ -36,10 +36,18 @@ Entity names are display labels. Arena binds the following components on scene r
 | Weapon | Fire interval in simulation ticks. Attach to the player. |
 | Game camera | Field of view in radians. Position sets the eye looking at the origin. Keep Y at least 1. WASD follows the view. |
 | Enemy spawn | One of each side (0 east, 1 south, 2 west, 3 north). Half-width spreads spawns along Z on east/west sides and X on north/south sides. |
-| Enemy | Base speed and increase per wave, capped at 10 units per second. |
+| Enemy | Base speed and increase per wave (capped at 10 units per second), hit points, the first wave it spawns in and its spawn weight. Each Enemy prefab is a kind of enemy; see below. |
 | Projectile | Shot speed. |
 
-Use one of each component except Enemy spawn. Enemy and Projectile use separate hidden mesh templates. Mesh scale is visual. The platform tiles are decorative, the playable bounds are ±14 and a spawn too close to the player is mirrored across the origin. Duplicating an entity copies its components. Resolve duplicate roles or spawn sides before Play.
+Use one of each component except Enemy spawn and Enemy. Projectile uses a hidden mesh template, and its scale is visual. The platform tiles are decorative, the playable bounds are ±14 and a spawn too close to the player is mirrored across the origin. Duplicating an entity copies its components. Resolve duplicate roles or spawn sides before Play.
+
+### Enemy prefabs
+
+Each prefab with an Enemy component is a kind of enemy that waves spawn: the shipped scene has **Runner**, **Brute** and **Swarmer**, lined up beside the platform and hidden during Play. A kind looks like its prefab (mesh, material and scale), and its scale is also its size: a shot hits an enemy of the standard 0.45 within 0.64 of its centre and the player touches it within 1.05, both growing with its size. Each wave picks kinds by spawn weight among those whose first wave has come (Runner from wave 1, Swarmer from 2, Brute from 3).
+
+Brute and Swarmer are variants: prefabs based on the Runner (the Inspector's prefab row shows the base). They override its stats, material and scale and take its mesh, so changing the Runner's mesh changes all three. Overridden fields have an accent bar on their left. Right-click a field to take the base's value again, or press **Revert** to drop every override. Components come from the base: add or remove them on the Runner.
+
+Base an entity that is not a prefab on an enemy prefab (the button next to Prefab) to place one: it is in the arena at every start, with its own overrides, and waves never pick it. Plain entities with an Enemy component and no base still act as kinds, as older scenes expect. At most 16 kinds and placed enemies in all.
 
 The shipped scene has been converted. For older custom scenes, attach the components above and set each spawn half-width to its former transform scale. Rebuild the editor before saving component scenes. Older editors discard unknown JSON fields.
 
