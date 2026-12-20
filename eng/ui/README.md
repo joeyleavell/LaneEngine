@@ -211,7 +211,8 @@ driven by the mouse frame by frame (`lane test eng/ui`).
   to finish, and a caret that stays lit while typing and blinks when idle.
 - **Sharing input with the game**: `wants_mouse` is true while the mouse is
   over a window, panel or bar, or dragging a widget. `wants_keyboard` is true
-  while a text field has the focus. Check them before letting the game act on
+  while a text field has focus or a pop-up is open. Escape dismisses the
+  pop-up. Check them before letting the game act on
   the same input.
 - **Style**: `Style` holds every colour and size: surfaces in four steps
   (header, window, section, button), inset fields, hairlines, text in three
