@@ -183,3 +183,26 @@ mostly bias (0.27-0.52 for the mean of 64 frames).
 between the paired runs, more than the pass itself: another application shared the GPU, so
 only the pass time is reliable here.
 
+
+#### Stress scene
+
+`scenes/stress.lscene` (written by `samples/sponza/make_project.py`) is the night scene plus
+3,124 lights built to stress 4+4: about 1,750 fairy lights strung across the courtyard on
+two levels, 600 coloured washes with intensities spread over a factor of 30, 256 narrow
+spots (32 shadowed), 6 bright shadowed heroes and a swarm of 512 small lights that
+`samples/sponza` flies around the courtyard (`--animate`; they stand still in the editor).
+The floors are glossy and the scene turns `Lighting.stochastic` on. Run any mode with it:
+
+```powershell
+.\lane-out\sponza\sponza.exe --scene scenes/stress.lscene --noise --view 0
+.\lane-out\sponza\sponza.exe --scene scenes/stress.lscene --stochastic
+```
+
+Its froxels hold more than 256 lights, so compare against a build with
+`MAX_CLUSTER_LIGHTS = 10000`. Baseline at `4cd804d`, `--noise` (error, std, bias, 16x16
+block error): still view 0: 3.97, 2.22, 3.20, 6.29; view 1 animated: 2.73, 2.22, 1.65, 3.74;
+camera path from t = 0, animated: 5.07, -, 1.91, 5.44. The image comes out darker than the
+reference (-2.7 levels on average), around glossy highlights of the bright lights, along
+the strings and in froxel-shaped patches. Without the resolve's history clamp the still
+view's bias falls to 1.96 and its block error to 1.71: the clamp, against a 3x3
+neighbourhood that rarely contains the rare bright samples, is the first thing to fix.

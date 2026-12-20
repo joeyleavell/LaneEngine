@@ -2,6 +2,7 @@
 
   Sponza.lproject             the project (roots, cache, startup scene)
   scenes/night.lscene         the startup scene: the model, the night, the lights
+  scenes/stress.lscene        the night plus about 3,200 lights, for stochastic lighting
   assets/models/Sponza.glb    from fetch_sponza.py (git-ignored)
 
 Run fetch_sponza.py first: the scene's mesh and material tables come from the
@@ -170,6 +171,84 @@ text("scenes/night.lscene", '{\n  "version": 1,\n%s,\n  "assets": [\n%s\n  ],\n 
     environment,
     '    { "kind": "file", "path": "assets/models/Sponza.glb", "bounds": %s }' % vec(center + [radius]),
     ",\n".join(materials), ",\n".join(meshes), ",\n".join(entities)))
+
+# --- The stress scene ------------------------------------------------------
+# scenes/stress.lscene: the night scene plus about 3,200 lights, for working on
+# stochastic local lights (4+4, Lighting.stochastic, on here). Deterministic
+# (seeded). Each group stresses something:
+#   String ...  fairy lights on wires across the courtyard, two levels: very
+#               dense froxels of small, dim lights
+#   Wash ...    coloured lights in the arcades and galleries, hues and
+#               intensities spread wide (chroma noise, a heavy tail of dim ones)
+#   Beam ...    narrow spots hanging from the galleries (cone importance), 32
+#               shadowed
+#   Hero ...    a few very bright shadowed lights among the many
+#   Swarm ...   small lights samples/sponza flies around the courtyard (history
+#               lag, moving sampled lights; static in the editor)
+# The floors (material 9) are glossy.
+import random
+rng = random.Random(4096)
+stress = list(entities)
+base_count = len(stress)
+
+
+def stress_light(name, pos, kind, color, intensity, rng_, shadows=False, toward=None, inner=0.35, outer=0.6):
+    global entities
+    keep = entities
+    entities = stress
+    light(name, stress_root, pos, kind, color, intensity, rng_, shadows, toward, inner, outer)
+    entities = keep
+
+
+def hue(h, s=0.85):
+    h = (h % 1.0) * 6.0
+    i = int(h)
+    f = h - i
+    p, q, t = 1 - s, 1 - s * f, 1 - s * (1 - f)
+    return [(1, t, p), (q, 1, p), (p, 1, t), (p, q, 1), (t, p, 1), (1, p, q)][i % 6]
+
+
+stress.append('    { "name": "Stress Lights", "parent": -1, "visible": true, "position": [0, 0, 0], "rotation": [0, 0, 0, 1], "scale": 1 }')
+stress_root = len(stress) - 1
+BULBS = [[1.0, 0.75, 0.45], [1.0, 0.2, 0.15], [0.2, 1.0, 0.3], [0.25, 0.4, 1.0], [1.0, 0.6, 0.1]]
+for level, (y, sag, n) in enumerate([(3.45, 0.8, 40), (7.45, 0.6, 30)]):
+    for k in range(25):
+        x = -8.0 + k * 0.62
+        for b in range(n):
+            t = b / (n - 1)
+            z = -2.15 + t * 3.7
+            yy = y - sag * 4.0 * t * (1.0 - t)
+            stress_light("String %d-%d-%d" % (level, k, b), (x + rng.uniform(-0.05, 0.05), yy, z), "point",
+                         BULBS[(k + b) % len(BULBS)], 0.04, 1.2)
+for i in range(600):
+    z = rng.choice([-3.9, 3.3]) + rng.uniform(-0.6, 0.6)
+    y = rng.choice([rng.uniform(0.4, 3.0), rng.uniform(3.6, 6.6)])
+    stress_light("Wash %d" % i, (rng.uniform(-10.2, 9.4), y, z), "point", hue(rng.random()),
+                 math.exp(rng.uniform(math.log(0.02), math.log(0.6))), rng.uniform(2.5, 4.0))
+for i in range(256):
+    side = -1.95 if i % 2 == 0 else 1.45
+    x = -8.2 + (i // 2) * (15.4 / 127)
+    toward = (rng.uniform(-0.3, 0.3), -1.0, rng.uniform(-0.6, 0.6) - 0.3 * side)
+    stress_light("Beam %d" % i, (x, 3.15, side), "spot", hue(rng.random(), 0.5), rng.uniform(1.0, 2.5),
+                 rng.uniform(6.0, 8.0), shadows=i % 8 == 0, toward=toward,
+                 inner=rng.uniform(0.05, 0.15), outer=rng.uniform(0.18, 0.35))
+for i, x in enumerate([-7.0, -4.2, -1.4, 1.4, 4.2, 7.0]):
+    stress_light("Hero %d" % i, (x, 1.1, -0.3 + (0.8 if i % 2 else -0.8)), "point", hue(i / 6.0, 0.35), 8.0,
+                 10.0, shadows=True)
+for i in range(512):
+    stress_light("Swarm %d" % i, (rng.uniform(-8.0, 7.0), rng.uniform(0.5, 6.0), rng.uniform(-1.8, 1.4)),
+                 "point", hue(0.35 + rng.uniform(-0.1, 0.15), 0.7), 0.15, 1.5)
+stress_env = environment.replace('"cluster_near": 0.5, "cluster_far": 80',
+                                 '"cluster_near": 0.5, "cluster_far": 80, "stochastic": true')
+assert stress_env != environment
+glossy = [m.replace('"roughness": 1,', '"roughness": 0.25,') if '"model_material": 9 ' in m + ' ' else m
+          for m in materials]
+assert glossy != materials
+text("scenes/stress.lscene", '{\n  "version": 1,\n%s,\n  "assets": [\n%s\n  ],\n  "materials": [\n%s\n  ],\n  "meshes": [\n%s\n  ],\n  "entities": [\n%s\n  ]\n}\n' % (
+    stress_env,
+    '    { "kind": "file", "path": "assets/models/Sponza.glb", "bounds": %s }' % vec(center + [radius]),
+    ",\n".join(glossy), ",\n".join(meshes), ",\n".join(stress)))
+print("wrote scenes/stress.lscene -", sum(1 for e in stress if '"light"' in e), "lights")
 
 text("Sponza.lproject", """{
   "version": 1,
