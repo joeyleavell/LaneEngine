@@ -249,8 +249,11 @@ plus F0), so the history holds light rather than texture. The exact lights, the
 sun and the environment never enter a history. `stochastic_resolve`
 (`shaders/deferred/stochastic.lane`), right after compose:
 
-- takes the mean and standard deviation of the 3x3 neighbours at the pixel's depth,
-  in its froxel and sampled too (another froxel samples another set of lights);
+- takes the mean and standard deviation of the 3x3 neighbours at the pixel's depth
+  with the same exact lights: each froxel picks its own four, so its sampled part is a
+  different sum of lights. Compose tags sampled pixels with a hash of the froxel's exact
+  rows (`deferred.exact_tag`, in the tail's alpha), and history taps with another tag are
+  dropped too; mixing them left froxel-shaped seams in motion;
 - reprojects last frame's accumulation with the G-buffer motion, unjittered (the
   raster jitter only moves samples within the pixel), from the pixel's own texel
   when it is still and bilinearly in motion, dropping taps whose view depth (the
