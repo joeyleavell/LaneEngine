@@ -222,7 +222,7 @@ The editor hosts the project's game through [eng.game](../eng/game/README.md) ([
 
 ### Project switching regression check
 
-Run from the engine root with sync validation enabled. This opens Sample, draws 36 frames, then uses the same project switch as File > Open Project and Recent Projects. With --play the destination enters Play. Expect a successful exit, Arena ticks and zero validation messages.
+Run from the engine root with sync validation enabled. This opens Sample, draws 36 frames, then uses the same project switch as File > Open Project and Recent Projects. With --play the destination enters Play. Expect a successful exit, Arena ticks and zero validation messages. After changes to game hosting, render rows or project loading, also run it from Sample to Spin and between Arena and Spin, with and without --play: Sample to Arena lost the device once when the game's render rows were reserved at the switch, among Sample's asset rows. Games' rows are now reserved at startup (reserve_games).
 
 ~~~powershell
 .\lane-out\editor\editor.exe samples/project/Sample.lproject --switch-project games/arena/Arena.lproject --play --validation --frames 140
