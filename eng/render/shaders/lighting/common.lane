@@ -199,13 +199,16 @@ pub spmd fn falloff(light: varying data.Light, to_light: varying f32x3) -> varyi
 // ---------------------------------------------------------------------------
 // The sun's shadow: PCSS (percentage-closer soft shadows) with static blue-noise
 // Vogel-disk sampling, analytic receiver-plane depth bias, bilinear PCF, and
-// smooth cascade blending + far-distance fade.
+// continuous cascade promotion so wide penumbrae stay smooth and seamless across
+// cascade splits and SDSM zoom changes.
 
 const GOLDEN_COS: f32 = -0.73736888;     // cos(pi * (3 - sqrt(5)))
 const GOLDEN_SIN: f32 = 0.67549029;      // sin(pi * (3 - sqrt(5)))
 const MIN_PCF_TEXELS: f32 = 0.75;        // isotropic minimum (2.5 texel bilinear footprint)
-const MAX_PENUMBRA_TEXELS: f32 = 32.0;   // wide enough that SDSM close-ups keep world softness
-const CASCADE_BLEND_FRAC: f32 = 0.1;     // 10% blend band at the far edge of cascades 0..2
+const PROMOTE_LO: f32 = 4.0;             // start blending to next coarser cascade above 4 texels
+const PROMOTE_HI: f32 = 7.0;             // hand off fully to next coarser cascade at 7 texels
+const MAX_PENUMBRA_TEXELS: f32 = 24.0;   // cap only if even the coarsest cascade exceeds 7 texels
+const CASCADE_BLEND_FRAC: f32 = 0.1;     // 10% depth blend band at the far edge of cascades 0..2
 
 pub spmd fn cascade_of(splits: uniform f32x4, depth: varying f32) -> varying u32
 {
@@ -243,30 +246,27 @@ spmd fn pcf_bilinear(
     return top + (bot - top) * f.y;
 }
 
-// Evaluate PCSS for a single cascade. `rot` is a per-pixel static blue-noise
-// angle in radians (frame-locked so SMAA T2x never sees temporal shadow fizz).
-spmd fn cascade_pcss(
+// Stage 1 blocker search in a single cascade. Returns (avg_blocker_dist_world, blocker_count).
+spmd fn blocker_search(
     l: uniform *const data.LightingHeader,
     c: varying data.Cascade,
     shadow_map: uniform tex2d<f32>,
     world: varying f32x3,
     n: varying f32x3,
     ndotl: varying f32,
+    max_world_search: varying f32,
+    max_texels: varying f32,
     rot: varying f32,
-) -> varying f32
+) -> varying f32x2
 {
     let texel = c.params.x;
     let texel_z = c.params.y * 2.0;   // texel / cascade_depth_range
-    // Slope-scaled normal offset: tight at facing angles to avoid peter-panning,
-    // up to 1.5 texels at grazing angles where shadow texels stretch.
     let sin_theta = sqrt(max(1.0 - ndotl * ndotl, 0.0));
     let p = world + n * (texel * (0.4 + 1.1 * sin_theta));
     let sx = dot(c.row0.xyz, p) + c.row0.w;
     let sy = dot(c.row1.xyz, p) + c.row1.w;
     let sz = dot(c.row2.xyz, p) + c.row2.w + c.params.y;
     let side = f32(l.shadow_size);
-    // Analytic receiver-plane depth gradient in shadow texel coordinates (u, v).
-    // Uses the surface normal directly (no ddx/ddy silhouette artifacts).
     let radius = texel * (side * 0.5);
     let nx = dot(n, c.row0.xyz * radius);
     let ny = dot(n, c.row1.xyz * radius);
@@ -274,93 +274,104 @@ spmd fn cascade_pcss(
     let dz_du = -(nx * inv_nz) * texel_z;
     let dz_dv = -(ny * inv_nz) * texel_z;
 
-    // Texel coordinates in the atlas, and the cascade's quarter bounds.
     let t = (f32x2(sx, sy) * 0.25 + 0.25 + c.params.zw) * (side * 2.0) - 0.5;
     let q0 = c.params.zw * (side * 2.0);
     let q1 = q0 + side - 1.0;
 
-    let sun_tan: uniform f32 = max(l.sun_dir.w, 0.0);
-    var penumbra = MIN_PCF_TEXELS;
-    var need_pcf = true;
-    if (sun_tan > 1.0e-5)
-    {
-        let search_r = clamp(
-            (sun_tan * 20.0) / max(texel, 1.0e-6),
-            MIN_PCF_TEXELS,
-            MAX_PENUMBRA_TEXELS,
-        );
-        var blocker_dist_sum: f32 = 0.0;
-        var blockers: u32 = 0;
+    let search_r = clamp(max_world_search / max(texel, 1.0e-6), MIN_PCF_TEXELS, max_texels);
+    var blocker_dist_sum: f32 = 0.0;
+    var blockers: u32 = 0;
 
-        // Always test the exact center texel so thin casters are never missed.
-        let center_pos = clamp(floor(t + 0.5), q0, q1);
-        let c_off = center_pos - t;
-        let c_z = sz + c_off.x * dz_du + c_off.y * dz_dv;
-        let c_stored = load(shadow_map, u32x2(u32(center_pos.x), u32(center_pos.y)));
-        if (c_stored > c_z)
+    // Always test the exact center texel so thin casters are never missed.
+    let center_pos = clamp(floor(t + 0.5), q0, q1);
+    let c_off = center_pos - t;
+    let c_z = sz + c_off.x * dz_du + c_off.y * dz_dv;
+    let c_stored = load(shadow_map, u32x2(u32(center_pos.x), u32(center_pos.y)));
+    if (c_stored > c_z)
+    {
+        blocker_dist_sum += c_stored - c_z;
+        blockers += 1;
+    }
+
+    let blocker_taps: u32 = select(search_r > 8.5, u32(12), u32(8));
+    let inv_btaps = 1.0 / f32(blocker_taps);
+    var bdir = f32x2(cos(rot), sin(rot));
+    var bi: u32 = 0;
+    while (bi < blocker_taps)
+    {
+        let r = (f32(bi) + 0.5) * inv_btaps * search_r;
+        let pos = clamp(floor(t + bdir * r + 0.5), q0, q1);
+        let off = pos - t;
+        let z_tap = sz + off.x * dz_du + off.y * dz_dv;
+        let stored = load(shadow_map, u32x2(u32(pos.x), u32(pos.y)));
+        if (stored > z_tap)
         {
-            blocker_dist_sum += c_stored - c_z;
+            blocker_dist_sum += stored - z_tap;
             blockers += 1;
         }
-
-        // Stage 1: Vogel-disk blocker search (adaptive 8..16 taps, linear radial
-        // spacing so large SDSM close-up search disks have no near-center blind spots).
-        let blocker_taps: u32 = select(search_r > 10.0, u32(16), u32(8));
-        let inv_btaps = 1.0 / f32(blocker_taps);
-        var bdir = f32x2(cos(rot), sin(rot));
-        var bi: u32 = 0;
-        while (bi < blocker_taps)
-        {
-            let r = (f32(bi) + 0.5) * inv_btaps * search_r;
-            let pos = clamp(floor(t + bdir * r + 0.5), q0, q1);
-            let off = pos - t;
-            let z_tap = sz + off.x * dz_du + off.y * dz_dv;
-            let stored = load(shadow_map, u32x2(u32(pos.x), u32(pos.y)));
-            if (stored > z_tap)
-            {
-                blocker_dist_sum += stored - z_tap;
-                blockers += 1;
-            }
-            bdir = f32x2(
-                bdir.x * GOLDEN_COS - bdir.y * GOLDEN_SIN,
-                bdir.x * GOLDEN_SIN + bdir.y * GOLDEN_COS,
-            );
-            bi += 1;
-        }
-
-        need_pcf = blockers > 0;
-        let avg_dist_z = blocker_dist_sum / max(f32(blockers), 1.0);
-        let blocker_dist_texels = avg_dist_z / max(texel_z, 1.0e-12);
-        penumbra = clamp(blocker_dist_texels * sun_tan, MIN_PCF_TEXELS, search_r);
+        bdir = f32x2(
+            bdir.x * GOLDEN_COS - bdir.y * GOLDEN_SIN,
+            bdir.x * GOLDEN_SIN + bdir.y * GOLDEN_COS,
+        );
+        bi += 1;
     }
 
-    // Stage 2: adaptive 12..28 tap bilinear Vogel-disk PCF. Using `while` lets the GPU
-    // skip Stage 2 on sunlit wavefronts and only scale taps up on wide close-up penumbrae.
-    var result: f32 = 1.0;
-    while (need_pcf)
+    let avg_dist_z = blocker_dist_sum / max(f32(blockers), 1.0);
+    let avg_dist_world = (avg_dist_z / max(texel_z, 1.0e-12)) * texel;
+    return f32x2(avg_dist_world, f32(blockers));
+}
+
+// Stage 2 bilinear Vogel-disk PCF in a single cascade for a given world-space penumbra.
+spmd fn cascade_pcf(
+    l: uniform *const data.LightingHeader,
+    c: varying data.Cascade,
+    shadow_map: uniform tex2d<f32>,
+    world: varying f32x3,
+    n: varying f32x3,
+    ndotl: varying f32,
+    world_penumbra: varying f32,
+    rot: varying f32,
+) -> varying f32
+{
+    let texel = c.params.x;
+    let texel_z = c.params.y * 2.0;
+    let sin_theta = sqrt(max(1.0 - ndotl * ndotl, 0.0));
+    let p = world + n * (texel * (0.4 + 1.1 * sin_theta));
+    let sx = dot(c.row0.xyz, p) + c.row0.w;
+    let sy = dot(c.row1.xyz, p) + c.row1.w;
+    let sz = dot(c.row2.xyz, p) + c.row2.w + c.params.y;
+    let side = f32(l.shadow_size);
+    let radius = texel * (side * 0.5);
+    let nx = dot(n, c.row0.xyz * radius);
+    let ny = dot(n, c.row1.xyz * radius);
+    let inv_nz = 1.0 / max(ndotl, 0.35);
+    let dz_du = -(nx * inv_nz) * texel_z;
+    let dz_dv = -(ny * inv_nz) * texel_z;
+
+    let t = (f32x2(sx, sy) * 0.25 + 0.25 + c.params.zw) * (side * 2.0) - 0.5;
+    let q0 = c.params.zw * (side * 2.0);
+    let q1 = q0 + side - 1.0;
+
+    let penumbra = clamp(world_penumbra / max(texel, 1.0e-6), MIN_PCF_TEXELS, MAX_PENUMBRA_TEXELS);
+    let pcf_taps: u32 = u32(clamp(ceil(penumbra * 1.6), 12.0, 24.0));
+    let inv_ptaps = 1.0 / f32(pcf_taps);
+    let pcf_rot = rot + 1.04719755;
+    var pdir = f32x2(cos(pcf_rot), sin(pcf_rot));
+    var lit: f32 = 0.0;
+    var pi: u32 = 0;
+    while (pi < pcf_taps)
     {
-        let pcf_taps: u32 = u32(clamp(ceil(penumbra * 1.5), 12.0, 28.0));
-        let inv_ptaps = 1.0 / f32(pcf_taps);
-        let pcf_rot = rot + 1.04719755;
-        var pdir = f32x2(cos(pcf_rot), sin(pcf_rot));
-        var lit: f32 = 0.0;
-        var pi: u32 = 0;
-        while (pi < pcf_taps)
-        {
-            let r = sqrt((f32(pi) + 0.5) * inv_ptaps) * penumbra;
-            let off = pdir * r;
-            let z_tap = sz + off.x * dz_du + off.y * dz_dv;
-            lit += pcf_bilinear(shadow_map, t + off, z_tap, dz_du, dz_dv, q0, q1);
-            pdir = f32x2(
-                pdir.x * GOLDEN_COS - pdir.y * GOLDEN_SIN,
-                pdir.x * GOLDEN_SIN + pdir.y * GOLDEN_COS,
-            );
-            pi += 1;
-        }
-        result = lit * inv_ptaps;
-        need_pcf = false;
+        let r = sqrt((f32(pi) + 0.5) * inv_ptaps) * penumbra;
+        let off = pdir * r;
+        let z_tap = sz + off.x * dz_du + off.y * dz_dv;
+        lit += pcf_bilinear(shadow_map, t + off, z_tap, dz_du, dz_dv, q0, q1);
+        pdir = f32x2(
+            pdir.x * GOLDEN_COS - pdir.y * GOLDEN_SIN,
+            pdir.x * GOLDEN_SIN + pdir.y * GOLDEN_COS,
+        );
+        pi += 1;
     }
-    return result;
+    return lit * inv_ptaps;
 }
 
 // The light reaching `world` (normal n) from the sun, 0 in shadow to 1.
@@ -382,36 +393,131 @@ pub spmd fn sun_visibility(
     while (active)
     {
         let rot = blue_noise * (2.0 * PI);
-        let k = cascade_of(l.splits, depth);
-        let c0 = gather(cascades, k);
-        vis = cascade_pcss(l, c0, shadow_map, world, n, ndotl, rot);
+        let k0 = cascade_of(l.splits, depth);
+        let c0 = gather(cascades, k0);
+        let sun_tan: uniform f32 = max(l.sun_dir.w, 0.0);
 
-        let prev_split = select(
-            k == 0,
-            l.camera.w,
-            select(k == 1, l.splits.x, select(k == 2, l.splits.y, l.splits.z)),
-        );
-        let next_split = select(
-            k == 0,
-            l.splits.x,
-            select(k == 1, l.splits.y, select(k == 2, l.splits.z, l.splits.w)),
-        );
-        let band = max((next_split - prev_split) * CASCADE_BLEND_FRAC, 1.0e-4);
-        let blend = clamp((depth - (next_split - band)) / band, 0.0, 1.0);
-        let w = blend * blend * (3.0 - 2.0 * blend);
-        var do_next = blend > 0.0 && k < data.CASCADES - 1;
-        while (do_next)
+        var world_penumbra: f32 = 0.0;
+        var need_pcf = true;
+        if (sun_tan > 1.0e-5)
         {
-            let c1 = gather(cascades, k + 1);
-            let sx1 = dot(c1.row0.xyz, world) + c1.row0.w;
-            let sy1 = dot(c1.row1.xyz, world) + c1.row1.w;
-            if (abs(sx1) <= 0.995 && abs(sy1) <= 0.995)
+            let max_world_search: uniform f32 = sun_tan * 12.0;
+            let b0 = blocker_search(l, c0, shadow_map, world, n, ndotl, max_world_search, 8.0, rot);
+            var dist_world = b0.x;
+            var has_blocker = b0.y > 0.0;
+
+            // If the world search radius exceeds cascade k0's 8-texel reach and either
+            // k0 found no near blocker (outer skirt of a wide soft shadow) or found a
+            // distant blocker whose penumbra will promote to a coarser cascade, query
+            // the finest coarse cascade where max_world_search fits cleanly.
+            let p0_texels = (b0.x * sun_tan) / max(c0.params.x, 1.0e-6);
+            var need_coarse = max_world_search > c0.params.x * 8.0
+                && k0 < data.CASCADES - 1
+                && (!has_blocker || p0_texels > PROMOTE_LO);
+            while (need_coarse)
             {
-                let vis1 = cascade_pcss(l, c1, shadow_map, world, n, ndotl, rot);
-                vis = vis + (vis1 - vis) * w;
+                var kb = k0 + 1;
+                while (kb < data.CASCADES - 1
+                    && max_world_search > gather(cascades, kb).params.x * 10.0)
+                {
+                    kb += 1;
+                }
+                let cb = gather(cascades, kb);
+                let bb = blocker_search(
+                    l,
+                    cb,
+                    shadow_map,
+                    world,
+                    n,
+                    ndotl,
+                    max_world_search,
+                    12.0,
+                    rot,
+                );
+                if (bb.y > 0.0)
+                {
+                    if (!has_blocker)
+                    {
+                        dist_world = bb.x;
+                        has_blocker = true;
+                    }
+                    else
+                    {
+                        let t = clamp(
+                            (p0_texels - PROMOTE_LO) / (PROMOTE_HI - PROMOTE_LO),
+                            0.0,
+                            1.0,
+                        );
+                        let s = t * t * (3.0 - 2.0 * t);
+                        dist_world = dist_world + (bb.x - dist_world) * s;
+                    }
+                }
+                need_coarse = false;
             }
-            do_next = false;
+
+            need_pcf = has_blocker;
+            world_penumbra = clamp(dist_world * sun_tan, 0.0, max_world_search);
         }
+
+        vis = 1.0;
+        while (need_pcf)
+        {
+            // Promote wide penumbrae to the finest nested cascade where the filter fits
+            // within PROMOTE_HI texels: eliminates grain and cascade-boundary steps.
+            var kp = k0;
+            var cp = c0;
+            while (kp < data.CASCADES - 1 && world_penumbra > cp.params.x * PROMOTE_HI)
+            {
+                kp += 1;
+                cp = gather(cascades, kp);
+            }
+            vis = cascade_pcf(l, cp, shadow_map, world, n, ndotl, world_penumbra, rot);
+
+            // Smoothly blend to kp + 1 when approaching the promotion threshold OR
+            // when kp == k0 is inside the 10% depth transition band.
+            var blend_w: f32 = 0.0;
+            if (kp < data.CASCADES - 1)
+            {
+                let pt = clamp(
+                    (world_penumbra / max(cp.params.x, 1.0e-6) - PROMOTE_LO)
+                        / (PROMOTE_HI - PROMOTE_LO),
+                    0.0,
+                    1.0,
+                );
+                blend_w = pt * pt * (3.0 - 2.0 * pt);
+                if (kp == k0)
+                {
+                    let prev_split = select(
+                        k0 == 0,
+                        l.camera.w,
+                        select(k0 == 1, l.splits.x, select(k0 == 2, l.splits.y, l.splits.z)),
+                    );
+                    let next_split = select(
+                        k0 == 0,
+                        l.splits.x,
+                        select(k0 == 1, l.splits.y, select(k0 == 2, l.splits.z, l.splits.w)),
+                    );
+                    let band = max((next_split - prev_split) * CASCADE_BLEND_FRAC, 1.0e-4);
+                    let dt = clamp((depth - (next_split - band)) / band, 0.0, 1.0);
+                    blend_w = max(blend_w, dt * dt * (3.0 - 2.0 * dt));
+                }
+            }
+            var do_next = blend_w > 0.0 && kp < data.CASCADES - 1;
+            while (do_next)
+            {
+                let c1 = gather(cascades, kp + 1);
+                let sx1 = dot(c1.row0.xyz, world) + c1.row0.w;
+                let sy1 = dot(c1.row1.xyz, world) + c1.row1.w;
+                if (abs(sx1) <= 0.995 && abs(sy1) <= 0.995)
+                {
+                    let vis1 = cascade_pcf(l, c1, shadow_map, world, n, ndotl, world_penumbra, rot);
+                    vis = vis + (vis1 - vis) * blend_w;
+                }
+                do_next = false;
+            }
+            need_pcf = false;
+        }
+
         // Fade shadows only near the configured shadow_distance, never at SDSM's
         // tightened splits.w (which tracks the farthest visible geometry).
         let max_dist: uniform f32 = max(l.sun_color.w, 1.0);
