@@ -1,20 +1,23 @@
 // eng.render.shaders.local_shadows: shadows for point and spot lights, in one
 // depth atlas (data.LocalShadows describes the data).
 //
-//   select.lane    local_select: one workgroup; each visible shadowed light's
-//                  tile size, the tiles packed into the atlas, the faces' views
-//   schedule.lane schedule: reuse physical slots and budget dirty faces
+//   select.lane    local_select: one workgroup; the visible shadowed lights, the
+//                  tile size each wants, the first of its faces' views
+//   schedule.lane  schedule: each light keeps its tile; tiles for new and
+//                  resized lights, a budget of redrawn faces, the faces' views
 //   cull.lane      local_cull: one lane per object row; the object's draws into
 //                  every tile it touches (an atomic append)
 //   depth.lane     local_vs / local_fs: the atlas's one render pass, each draw
 //                  clipped to its tile
 //   sampling.lane  local_visibility: compose's PCF lookup
 //
-// Packing: tiles are powers of two from LOCAL_TILE, placed largest first in
-// Morton order over the atlas's LOCAL_TILE cells, so each lands aligned to its
-// own size, with no gaps and no search. The lights are taken a size at a time,
-// in row order within a size. When the atlas is full the rest get no shadow:
-// the smallest tiles, the least important lights.
+// Tiles are powers of two from LOCAL_TILE, aligned to their size: in Morton
+// order over the atlas's LOCAL_TILE cells, a tile of 4^k cells starts at a
+// multiple of 4^k, and a point light's six are consecutive. The lights are
+// listed a size at a time, largest first; past MAX_LOCAL_LIGHTS or
+// MAX_LOCAL_VIEWS the rest (the smallest) get no shadow. The atlas itself
+// never runs out: the schedule kernel shrinks a global scale on the sizes
+// (LocalShadows.scale) when they would fill it.
 
 import eng.render.data;
 import eng.render.shaders.common;
@@ -165,12 +168,14 @@ pub spmd fn cube_face(d: varying f32x3) -> varying u32
 
 // Pass local_select: one workgroup. `settings`: x the atlas's side in texels,
 // y the largest tile's level, z texels per pixel of the light on screen.
+// `tick`: the schedule kernel's this frame (which lights had a shadow).
 pub kernel local_select(
     header: *const data.FrameHeader,
     lights: []const data.Light,
     visible: []const data.ViewLight,
     visible_count: *const u32,
     settings: f32x4,
+    tick: u32,
     local: *data.LocalShadows,
     draw_count: *u32,          // LocalDraws.count: zeroed for local_cull's appends
     stats: *data.LightStats,   // the frame's: written after light_cull's
@@ -180,20 +185,19 @@ pub kernel local_select(
     // 256 lights of 6 faces).
     group_shared var sums: [SELECT_GROUP / 4]u32;
     group_shared var fitted: [SELECT_GROUP / 4]u32;
+    group_shared var lost: u32;
+    if (local_id.x == 0) { lost = 0; }
     let rows = common.view_rows(header.view.view_proj);
     let height = f32(header.view.size.y);
     let atlas = u32(settings.x);
     let max_level = u32(settings.y);
-    let scale = settings.z;
-    let side_cells = atlas / data.LOCAL_TILE;
-    let cells = side_cells * side_cells;
+    let scale = settings.z * select(local.scale > 0.0, local.scale, 1.0);
     let n = min(slice(visible_count, 1)[0], trunc(u32, len(visible)));
     let chunks = (n + SELECT_GROUP - 1) / SELECT_GROUP;
     let gangs = SELECT_GROUP / lane_count;
 
-    // A size at a time, largest first: each light's tiles at the cursor. (A light that
-    // wants no shadow is marked in the first round.)
-    var cell_at: u32 = 0;                   // in cells, Morton order
+    // A size at a time, largest first. (A light that wants no shadow is marked in the
+    // first round.)
     var view_at: u32 = 0;
     var light_at: u32 = 0;
     var placed_lights: u32 = 0;
@@ -203,7 +207,6 @@ pub kernel local_select(
     while (level > 0)
     {
         level -= 1;
-        let area = u32(1) << (level * 2);   // cells per tile
         for (chunk in 0..chunks)
         {
             let i = chunk * SELECT_GROUP + local_id.x;
@@ -239,16 +242,14 @@ pub kernel local_select(
             let face_rank = at & 0xFFF;
             let light_rank = at >> 12;
             let first_view = view_at + face_rank;
-            let first_cell = cell_at + face_rank * area;
             let index = light_at + light_rank;
             var fits = false;
             if (faces > 0)
             {
-                fits = first_cell + faces * area <= cells;
-                if (first_view + faces > data.MAX_LOCAL_VIEWS) { fits = false; }
-                if (index >= data.MAX_LOCAL_LIGHTS) { fits = false; }
+                fits = first_view + faces <= data.MAX_LOCAL_VIEWS && index < data.MAX_LOCAL_LIGHTS;
                 if (fits)
                 {
+                    // the schedule kernel gives it a tile, its views and light_view
                     scatter(
                         local.lights,
                         index,
@@ -256,29 +257,19 @@ pub kernel local_select(
                             pos_radius = l.pos_radius,
                             first_view = first_view,
                             views = faces,
-                            key = first_cell | (level << 16) | (faces << 20),
+                            key = (level << 16) | (faces << 20),
                             row = v.row,
                         },
                     );
-                    scatter(local.refresh, index, index);
-                    let side = f32(data.LOCAL_TILE << level);
-                    for (f in 0..u32(6))
-                    {
-                        if (f < faces)
-                        {
-                            let corner = cell_corner(first_cell + f * area);
-                            scatter(
-                                local.views,
-                                first_view + f,
-                                face_view(l, v.row, f, side, corner),
-                            );
-                        }
-                    }
-                    scatter(local.light_view, v.row, first_view);
                 }
                 else
                 {
                     scatter(local.light_view, v.row, data.NO_SHADOW);
+                    let c = gather(local.cache, v.row);
+                    if (c.valid != 0 && c.tick != 0 && c.tick + 1 == tick)
+                    {
+                        atomic_add(&lost, u32(1), .group, .relaxed);
+                    }
                 }
             }
             // The lights placed so far are a prefix of the order: count them.
@@ -293,7 +284,6 @@ pub kernel local_select(
             placed_views += placed_all & 0xFFF;
             wanted += all >> 12;
             view_at += all & 0xFFF;
-            cell_at += (all & 0xFFF) * area;
             light_at += all >> 12;
         }
     }
@@ -301,7 +291,7 @@ pub kernel local_select(
     {
         let out = slice(local, 1);
         out[0].light_count = placed_lights;
-        out[0].refresh_count = placed_lights;
+        out[0].refresh_count = 0;
         out[0].view_count = placed_views;
         out[0].atlas = atlas;
         out[0].wanted = wanted;
@@ -309,5 +299,6 @@ pub kernel local_select(
         slice(draw_count, 1)[0] = 0;
         slice(stats, 1)[0].local_lights = placed_lights;
         slice(stats, 1)[0].local_views = placed_views;
+        slice(stats, 1)[0].local_dropped = lost;
     }
 }

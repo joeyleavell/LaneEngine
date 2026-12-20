@@ -35,6 +35,70 @@ fn view_light(h: data.FrameHeader, l: data.Light, row: u32) -> data.ViewLight
     return { sphere = f32x4(v, l.pos_radius.w), row = row, .. };
 }
 
+// One frame of the local shadow plan: local_select, then schedule (no objects).
+fn plan(
+    arena: *mem.Arena,
+    pool: *cpu.Pool,
+    h: *data.FrameHeader,
+    lights: []data.Light,
+    visible: []data.ViewLight,
+    local: *data.LocalShadows,
+    stats: *data.LightStats,
+    settings: f32x4,
+    tick: u32,
+    budget: u32,
+)
+{
+    var count = trunc(u32, len(lights));
+    for (i in 0..count) { visible[i] = view_light(slice(h, 1)[0], lights[i], i); }
+    var draws: u32 = 0;
+    cpu.dispatch(
+        pool,
+        local_select,
+        SELECT_GROUP,
+        h,
+        lights,
+        visible,
+        &count,
+        settings,
+        tick,
+        local,
+        &draws,
+        stats,
+    );
+    stats.local_dropped = 0;
+    let objects = mem.alloc(arena, data.Object, 1);
+    let updates = mem.alloc(arena, data.ObjectUpdate, 1);
+    let meshes = mem.alloc(arena, data.Mesh, 1);
+    let objects_before = h.object_count;
+    let updates_before = h.update_count;
+    h.object_count = 0;
+    h.update_count = 0;
+    cpu.dispatch(
+        pool,
+        schedule,
+        SELECT_GROUP,
+        h,
+        lights,
+        objects,
+        meshes,
+        updates,
+        local,
+        stats,
+        tick,
+        budget,
+        u32(0),
+    );
+    h.object_count = objects_before;
+    h.update_count = updates_before;
+}
+
+// light_view's first view (without the shadow's strength), or NO_SHADOW.
+fn first_view(v: u32) -> u32
+{
+    return select(v == data.NO_SHADOW, v, v & 0xFFFFFF);
+}
+
 struct Out
 {
     local: *data.LocalShadows,
@@ -56,9 +120,6 @@ fn select_into(
 {
     let n = trunc(u32, len(lights));
     let visible = mem.alloc(arena, data.ViewLight, n);
-    for (i in 0..n) { visible[i] = view_light(slice(h, 1)[0], lights[i], i); }
-    let count = mem.alloc(arena, u32, 1);
-    count[0] = n;
     let local = &mem.alloc(arena, data.LocalShadows, 1)[0];
     let o = Out{
         local = local,
@@ -70,6 +131,7 @@ fn select_into(
     };
     for (i in 0..n) { o.light_view[i] = 12345; }
     o.draw_count[0] = 99;
+    var count = n;
     cpu.dispatch(
         pool,
         local_select,
@@ -77,11 +139,25 @@ fn select_into(
         h,
         lights,
         visible,
-        &count[0],
+        &count,
         f32x4(f32(atlas), f32(max_level), 1.0, 0.0),
+        u32(1),
         local,
         &o.draw_count[0],
         &mem.alloc(arena, data.LightStats, 1)[0],
+    );
+    // Every tile at once (no budget), as a first frame.
+    plan(
+        arena,
+        pool,
+        h,
+        lights,
+        visible,
+        local,
+        &mem.alloc(arena, data.LightStats, 1)[0],
+        f32x4(f32(atlas), f32(max_level), 1.0, 0.0),
+        1,
+        0,
     );
     o.summary[0] = u32x4(local.light_count, local.view_count, local.atlas, local.wanted);
     return o;
@@ -165,7 +241,7 @@ test "select: tiles by size on screen, packed largest first, without overlap"
     var faces: u32 = 0;
     for (i in 0..u32(40))
     {
-        let first = o.light_view[i];
+        let first = first_view(o.light_view[i]);
         if (i % 5 == 4)
         {
             expect(first == data.NO_SHADOW);
@@ -187,26 +263,67 @@ test "select: tiles by size on screen, packed largest first, without overlap"
     }
     expect(s.y == faces);
     // Nearer lights get tiles at least as large; the nearest are at the cap.
-    expect(o.views[o.light_view[0]].tile.z == 1024.0);
-    expect(o.views[o.light_view[0]].tile.z >= o.views[o.light_view[38]].tile.z);
-    expect(o.views[o.light_view[38]].tile.z < 1024.0);
-    // The culling list: each placed light, its sphere and views.
+    let near = o.views[first_view(o.light_view[0])].tile.z;
+    let far = o.views[first_view(o.light_view[38])].tile.z;
+    expect(near == 1024.0 && near >= far && far < 1024.0);
+    // The culling list: each placed light, its sphere and views; a new shadow's
+    // first strength.
     for (k in 0..s.x)
     {
         let lt = o.lights[k];
         expect(lt.views == 1 || lt.views == 6);
-        expect(o.light_view[u32(o.views[lt.first_view].tile.w)] == lt.first_view);
+        let row = u32(o.views[lt.first_view].tile.w);
+        expect(first_view(o.light_view[row]) == lt.first_view);
+        expect(o.light_view[row] >> 24 == FADE_STEP);
     }
 }
 
-test "select: a full atlas leaves the smallest tiles without a shadow"
+// The views of the lights with a shadow: inside the atlas, aligned, no two
+// overlapping; the cells they cover.
+fn check_shadowed(local: *data.LocalShadows, n: u32, atlas: u32) -> u32
 {
-    var arena = mem.arena_reserve(1 << 26);
+    var cells: u32 = 0;
+    for (a in 0..n)
+    {
+        let first = first_view(local.light_view[a]);
+        if (first == data.NO_SHADOW) { continue; }
+        expect(local.views[first].tile.w == f32(a));
+        var k: u32 = 0;
+        while (k < local.light_count && local.lights[k].row != a) { k += 1; }
+        expect(k < local.light_count && local.lights[k].first_view == first);
+        for (f in 0..local.lights[k].views)
+        {
+            let t = local.views[first + f].tile;
+            let side = u32(t.z);
+            expect(side >= data.LOCAL_TILE && (side & (side - 1)) == 0);
+            expect(u32(t.x) % side == 0 && u32(t.y) % side == 0);
+            expect(u32(t.x) + side <= atlas && u32(t.y) + side <= atlas);
+            cells += (side / data.LOCAL_TILE) * (side / data.LOCAL_TILE);
+            for (b in 0..a)
+            {
+                let other = first_view(local.light_view[b]);
+                if (other == data.NO_SHADOW) { continue; }
+                var j: u32 = 0;
+                while (local.lights[j].row != b) { j += 1; }
+                for (g in 0..local.lights[j].views)
+                {
+                    expect(!overlaps(local.views[first + f], local.views[other + g]));
+                }
+            }
+        }
+    }
+    return cells;
+}
+
+test "select: a full atlas shrinks every tile until all fit, never dropping a shadow"
+{
+    var arena = mem.arena_reserve(1 << 27);
     defer mem.arena_release(&arena);
     var pool = cpu.create_pool(&arena, { threads = 2 });
     var h = test_header();
-    var lights = mem.alloc(&arena, data.Light, 30);
-    for (i in 0..u32(30))
+    let n: u32 = 30;
+    var lights = mem.alloc(&arena, data.Light, n);
+    for (i in 0..n)
     {
         let l = data.point_light(f32x3(0.0, 0.0, -2.0 - f32(i) * 3.0), 4.0, f32x3(1.0), 10.0);
         lights[i] = data.with_shadows(l, true);
@@ -214,13 +331,12 @@ test "select: a full atlas leaves the smallest tiles without a shadow"
     // A 1024 atlas: 256 cells; tiles up to 256 (16 cells, 96 a light).
     let o = select_into(&arena, &pool, &h, lights, 1024, 2);
     let s = o.summary[0];
-    expect(s.w == 30 && s.x > 0 && s.x < 30);
-    check_tiles(o, 1024);
-    // The placed lights are the largest tiles; every one left out wants one no larger.
-    // The lights are the same but for distance: the placed ones are the nearest.
+    expect(s.w == n && s.x == n);
+    // The first frame: the nearest get the largest tiles, the next smaller
+    // ones, and those that do not fit at all none.
     var placed: u32 = 0;
     var last_placed: u32 = 0;
-    for (i in 0..u32(30))
+    for (i in 0..n)
     {
         if (o.light_view[i] != data.NO_SHADOW)
         {
@@ -228,15 +344,38 @@ test "select: a full atlas leaves the smallest tiles without a shadow"
             last_placed = i;
         }
     }
-    expect(placed == s.x && s.y == placed * 6 && last_placed == placed - 1);
-    // Cells used: never more than the atlas's.
-    var cells: u32 = 0;
-    for (v in 0..s.y)
+    expect(placed > 2 && placed < n && last_placed == placed - 1);
+    expect(check_shadowed(o.local, n, 1024) <= 256);
+    // Frame by frame the global scale shrinks every tile, those with a shadow keep
+    // it, and in the end every light has one.
+    let visible = mem.alloc(&arena, data.ViewLight, n);
+    var stats = data.LightStats{ .. };
+    var had = mem.alloc(&arena, bool, n);
+    for (tick in 2..u32(160))
     {
-        let c = u32(o.views[v].tile.z) / data.LOCAL_TILE;
-        cells += c * c;
+        for (i in 0..n) { had[i] = o.light_view[i] != data.NO_SHADOW; }
+        plan(
+            &arena,
+            &pool,
+            &h,
+            lights,
+            visible,
+            o.local,
+            &stats,
+            f32x4(1024.0, 2.0, 1.0, 0.0),
+            tick,
+            16,
+        );
+        expect(stats.local_updates <= 16);
+        for (i in 0..n)
+        {
+            if (had[i]) { expect(o.light_view[i] != data.NO_SHADOW); }
+        }
+        expect(stats.local_dropped == 0);
+        expect(check_shadowed(o.local, n, 1024) <= 256);
     }
-    expect(cells <= 256);
+    for (i in 0..n) { expect(o.light_view[i] != data.NO_SHADOW && o.light_view[i] >> 24 == 255); }
+    expect(o.local.scale < 0.5 && o.local.demand <= 256);
 }
 
 // cube_face and face_view on directions from a light, for the host to check:
@@ -421,7 +560,7 @@ test "cull: each object draws into the tiles it touches, and nowhere else"
     }
 }
 
-test "schedule: hard face budget, oldest service, reuse, and caster invalidation"
+test "schedule: hard face budget, oldest service, kept tiles, and caster invalidation"
 {
     var arena = mem.arena_reserve(1 << 26);
     defer mem.arena_release(&arena);
@@ -472,7 +611,7 @@ test "schedule: hard face budget, oldest service, reuse, and caster invalidation
         }
         if (tick == 19) { lights[0].pos_radius.x += 1.0; }
         // Remove one spot from the middle, then bring it back. The other
-        // lights keep their slots except for the retired last square.
+        // lights keep their tiles.
         if (tick == 20) { lights[1].info.shadows = 0; }
         if (tick == 21) { lights[1].info.shadows = 1; }
         let old_key = local.cache[2].key;
@@ -486,6 +625,7 @@ test "schedule: hard face budget, oldest service, reuse, and caster invalidation
             visible,
             &count,
             f32x4(4096.0, 2.0, 1.0, 0.0),
+            tick,
             local,
             &draws,
             &stats,
@@ -507,32 +647,160 @@ test "schedule: hard face budget, oldest service, reuse, and caster invalidation
             u32(0),
         );
         if (budget > 0) { expect(stats.local_updates <= budget); }
+        expect(stats.local_dropped == 0);
         if (tick == 1 || tick == 2)
         {
             expect(stats.local_updates == 16);
             expect(local.refresh_count == 16);
             expect(local.light_view[39] == data.NO_SHADOW);
         }
+        // The nearest light is drawn first, and fades in.
+        if (tick <= 3) { expect(local.light_view[0] >> 24 == FADE_STEP * tick); }
         if (tick == 3) { expect(stats.local_updates == 8); }
-        if (tick == 4 || tick == 18)
+        if (tick == 4 || tick == 18 || tick == 20 || tick == 22)
         {
             expect(stats.local_updates == 0 && local.refresh_count == 0);
         }
         if (tick == 5) { expect(stats.local_updates == 2); }
         if (tick == 16) { expect(local.cache[39].age < 10); }
         if (tick == 19) { expect(stats.local_updates == 6); }
+        if (tick == 21) { expect(stats.local_updates == 1 && stats.local_misses == 1); }
         if (tick >= 20)
         {
             expect(local.cache[2].key == old_key);
-            expect(stats.local_updates == select(tick == 22, u32(0), u32(1)));
-            for (i in 0..local.view_count)
+            check_shadowed(local, n, 4096);
+        }
+        if (tick >= 3)
+        {
+            for (i in 0..n)
             {
-                for (j in 0..i) { expect(!overlaps(local.views[i], local.views[j])); }
+                expect((local.light_view[i] == data.NO_SHADOW) == (tick == 20 && i == 1));
             }
         }
-        if (tick >= 3 && tick != 20)
+    }
+}
+
+// Point and spot lights in two rows down the view.
+fn row_of_lights(arena: *mem.Arena, n: u32) -> []data.Light
+{
+    let lights = mem.alloc(arena, data.Light, n);
+    for (i in 0..n)
+    {
+        let pos = f32x3(select(i % 2 == 0, -3.0, 3.0), 0.0, -6.0 - f32(i) * 2.5);
+        var l = data.point_light(pos, 3.0, f32x3(1.0), 1.0);
+        if (i % 3 == 1)
         {
-            for (i in 0..n) { expect(local.light_view[i] != data.NO_SHADOW); }
+            l = data.spot_light(pos, 4.0, f32x3(0.0, -1.0, 0.0), f32x3(1.0), 1.0, 0.3, 0.5);
+        }
+        lights[i] = data.with_shadows(l, true);
+    }
+    return lights;
+}
+
+// The level of light i's tile (its first view's side), or 99 without one.
+fn tile_level(local: *data.LocalShadows, i: u32) -> u32
+{
+    let first = first_view(local.light_view[i]);
+    if (first == data.NO_SHADOW) { return 99; }
+    var level: u32 = 0;
+    while ((data.LOCAL_TILE << level) < u32(local.views[first].tile.z)) { level += 1; }
+    return level;
+}
+
+test "schedule: a light keeps its old tile until its new one is drawn"
+{
+    var arena = mem.arena_reserve(1 << 27);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 2 });
+    var h = test_header();
+    let n: u32 = 24;
+    let lights = row_of_lights(&arena, n);
+    let visible = mem.alloc(&arena, data.ViewLight, n);
+    let local = &mem.alloc(&arena, data.LocalShadows, 1)[0];
+    var stats = data.LightStats{ .. };
+    var before = mem.alloc(&arena, u32, n);
+    var last = mem.alloc(&arena, u32, n);
+    // Every tile drawn at once, then each wants one four times larger: at 12
+    // faces a frame they move a few at a time.
+    plan(&arena, &pool, &h, lights, visible, local, &stats, f32x4(8192.0, 3.0, 0.25, 0.0), 1, 0);
+    for (i in 0..n)
+    {
+        before[i] = tile_level(local, i);
+        last[i] = before[i];
+    }
+    var moved: u32 = 0;
+    var waited = false;
+    for (tick in 2..u32(40))
+    {
+        plan(
+            &arena,
+            &pool,
+            &h,
+            lights,
+            visible,
+            local,
+            &stats,
+            f32x4(8192.0, 3.0, 1.0, 0.0),
+            tick,
+            12,
+        );
+        expect(stats.local_updates <= 12 && stats.local_dropped == 0);
+        if (stats.local_waiting > 0) { waited = true; }
+        moved += stats.local_resized;
+        check_shadowed(local, n, 8192);
+        for (i in 0..n)
+        {
+            // the old size until the new one, once
+            let level = tile_level(local, i);
+            expect(level != 99 && (level == last[i] || last[i] == before[i] && level > before[i]));
+            last[i] = level;
         }
     }
+    expect(waited && moved > 0);
+    var grew: u32 = 0;
+    for (i in 0..n)
+    {
+        if (tile_level(local, i) > before[i]) { grew += 1; }
+    }
+    expect(grew == moved && grew > n / 2);
+}
+
+test "schedule: a tile changes size by one level only after LEVEL_HOLD frames"
+{
+    var arena = mem.arena_reserve(1 << 27);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 2 });
+    var h = test_header();
+    let n: u32 = 12;
+    let lights = row_of_lights(&arena, n);
+    let visible = mem.alloc(&arena, data.ViewLight, n);
+    let local = &mem.alloc(&arena, data.LocalShadows, 1)[0];
+    var stats = data.LightStats{ .. };
+    plan(&arena, &pool, &h, lights, visible, local, &stats, f32x4(8192.0, 3.0, 0.5, 0.0), 1, 0);
+    let first = tile_level(local, n - 1);
+    expect(first < 3);
+    // Twice the size wanted: one level, for the lights below the cap.
+    var resized_at: u32 = 0;
+    for (tick in 2..u32(LEVEL_HOLD + 8))
+    {
+        // Flip back and forth at first: a wanted level that does not hold is ignored.
+        let scale = select(tick < 6 && tick % 2 == 0, 0.5, 1.0);
+        plan(
+            &arena,
+            &pool,
+            &h,
+            lights,
+            visible,
+            local,
+            &stats,
+            f32x4(8192.0, 3.0, scale, 0.0),
+            tick,
+            0,
+        );
+        if (stats.local_resized > 0 && resized_at == 0) { resized_at = tick; }
+        expect(stats.local_dropped == 0);
+    }
+    // From frame 5 the new level holds: it is taken on its LEVEL_HOLD-th frame.
+    expect(resized_at == 4 + LEVEL_HOLD);
+    expect(tile_level(local, n - 1) == first + 1);
 }

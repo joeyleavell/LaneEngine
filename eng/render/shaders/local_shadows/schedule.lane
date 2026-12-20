@@ -1,6 +1,47 @@
-// The selector determines capacity. Preserve matching physical slots across changes
-// in visibility, then spend a face budget on dirty lights, oldest first for 1/4.
+// schedule: each listed light's tile and which lights redraw (select.lane
+// describes the local shadow passes).
+//
+// A light keeps its tile, its atlas cells, for as long as it stays in view, so
+// nothing another light does moves it. It gets a new tile when it enters view
+// or its wanted size changes (by two levels at once, or by one for LEVEL_HOLD
+// frames running), and until that tile is drawn it keeps sampling the old one
+// with the view it was drawn from: a stale shadow, never none. New tiles go
+// where the atlas's cells are free (a bitmap here); a light that shrinks may
+// reuse its own cells, so a shrink always fits. A face budget picks the
+// redraws: shrinking lights and lights with no tile first, then the oldest
+// dirty, then by score.
+// The tiles the lights want stay within the atlas because a global scale on
+// their sizes shrinks while they would fill more than SCALE_HIGH of it and
+// grows back below SCALE_LOW. A new shadow fades in over a few frames.
 import eng.render.data;
+
+const NONE: u32 = 0xFFFFFFFF;
+const FOUND: u32 = 0;
+const DEMAND: u32 = 2;
+const EVENTS: u32 = 3;
+const QUEUED: u32 = 4;
+// The bitmap of a 16384-texel atlas's cells, one bit each, in Morton order.
+const CELL_WORDS: u32 = data.MAX_LOCAL_CELLS / 32;
+
+// Frames the wanted level must differ by one before the tile follows it.
+pub const LEVEL_HOLD: u32 = 16;
+// A shadow's strength gained per frame, of 255: a new tile fades in over 8 frames.
+pub const FADE_STEP: u32 = 32;
+// The global scale: shrinks by SCALE_DOWN a frame while the tiles the lights want
+// cover more than SCALE_HIGH of the atlas, and grows by SCALE_UP below SCALE_LOW.
+pub const SCALE_HIGH: f32 = 0.85;
+pub const SCALE_LOW: f32 = 0.65;
+pub const SCALE_DOWN: f32 = 0.97;
+pub const SCALE_UP: f32 = 1.01;
+pub const SCALE_MIN: f32 = 1.0 / 64.0;
+
+// A light's info: its age (bits 0..15), the level it is to have (16..19), its
+// faces (20..22) and flags.
+const STALE: u32 = 1 << 24;     // its tile's depth is out of date
+const ALLOC: u32 = 1 << 25;     // it needs a new tile (it has none, or resizes)
+const REFRESH: u32 = 1 << 26;   // redrawn this frame
+const KEPT: u32 = 1 << 27;      // it had a tile last frame and keeps it
+const TRIED: u32 = 1 << 28;     // it looked for a new tile this frame
 
 spmd fn caster_touches(
     o: varying data.Object,
@@ -12,6 +53,25 @@ spmd fn caster_touches(
     let d = data.object_to_world(o, m.bounds.xyz) - s.xyz;
     let reach = s.w + o.pos_scale.w * m.bounds.w;
     return o.refs.visible == 1 && dot(d, d) < reach * reach;
+}
+
+// The bits of word w that cells [start, end) cover.
+spmd fn word_mask(start: varying u32, end: varying u32, w: varying u32) -> varying u32
+{
+    let lo = max(start, w * 32) - w * 32;
+    let hi = min(end, w * 32 + 32) - w * 32;
+    return select(
+        hi <= lo,
+        u32(0),
+        select(hi - lo >= 32, 0xFFFFFFFF, ((u32(1) << (hi - lo)) - 1) << lo),
+    );
+}
+
+// A tile key's cells: [first, first + count).
+spmd fn key_cells(key: varying u32) -> varying u32x2
+{
+    let level = (key >> 16) & 15;
+    return u32x2(key & 65535, ((key >> 20) & 7) << (level * 2));
 }
 
 pub kernel schedule(
@@ -27,25 +87,36 @@ pub kernel schedule(
     reset: u32,
 ) grid(1) group(256)
 {
-    group_shared var keys: [data.MAX_LOCAL_LIGHTS]u32;
-    group_shared var owner: [data.MAX_LOCAL_LIGHTS]u32;
-    group_shared var ages: [data.MAX_LOCAL_LIGHTS]u32;
-    group_shared var scores: [data.MAX_LOCAL_LIGHTS]u32;
-    group_shared var work: [data.MAX_LOCAL_LIGHTS]u32;
-    group_shared var ranks: [data.MAX_LOCAL_LIGHTS]u32;
+    group_shared var used: [CELL_WORDS]u32;
+    group_shared var held: [data.MAX_LOCAL_LIGHTS]u32;    // each light's tile key, or NONE
+    group_shared var info: [data.MAX_LOCAL_LIGHTS]u32;
+    group_shared var ranks: [data.MAX_LOCAL_LIGHTS]u32;   // its score, then its rank
+    group_shared var order: [data.MAX_LOCAL_LIGHTS]u32;   // the dirty lights, in rank order
+    // [FOUND] a search's first free run; [QUEUED] the length of order; [DEMAND] the
+    // cells the lights want; [EVENTS] lights that lost their shadow (bits 0..15),
+    // resized (16..31). (Arrays: read at a uniform index, they are uniform.)
+    group_shared var sums: [5]u32;
     let n = local.light_count;
     let budget = select(limit == 0, data.MAX_LOCAL_VIEWS, max(limit, u32(6)));
     let rounds = (n + 255) / 256;
-    for (k in 0..rounds)
+    let side_cells = local.atlas / data.LOCAL_TILE;
+    let cells = min(side_cells * side_cells, data.MAX_LOCAL_CELLS);
+    let words = (cells + 31) / 32;
+    for (k in 0..(words + 255) / 256)
     {
-        let i = k * 256 + local_id.x;
-        if (i < n)
-        {
-            keys[i] = local.lights[i].key;
-            owner[i] = data.NO_SHADOW;
-        }
+        let w = k * 256 + local_id.x;
+        if (w < words) { scatter(used, w, u32(0)); }
+    }
+    if (local_id.x == 0)
+    {
+        sums[QUEUED] = 0;
+        sums[DEMAND] = 0;
+        sums[EVENTS] = 0;
     }
     group_barrier();
+
+    // Each light: the tile it keeps (its cells marked used), the level it is to
+    // have, whether it is dirty, and its score.
     for (k in 0..rounds)
     {
         let i = k * 256 + local_id.x;
@@ -55,90 +126,241 @@ pub kernel schedule(
             let row = lt.row;
             let l = gather(lights, row);
             let c = gather(local.cache, row);
-            let recent = reset == 0 && c.tick == tick - 1 && c.tick != 0;
-            var hit = false;
-            if (recent && c.valid != 0 && (c.key >> 16) == (lt.key >> 16))
+            let faces = lt.views;
+            let want = (lt.key >> 16) & 15;
+            atomic_add(&sums[DEMAND], faces << (want * 2), .group, .relaxed);
+            let recent = reset == 0 && c.tick != 0 && c.tick == tick - 1;
+            let kept = recent && c.valid != 0 && ((c.key >> 20) & 7) == faces;
+            var h = NONE;
+            var level = want;
+            var resize = false;
+            if (kept)
             {
-                // A change earlier in the packing may shift indices without
-                // changing this physical slot. Keys are in Morton cell order.
-                var old = min(c.slot, n - 1);
-                if (gather(keys, old) != c.key)
+                h = c.key;
+                let cur = (c.key >> 16) & 15;
+                level = cur;
+                if (want != cur)
                 {
-                    var lo: varying u32 = 0;
-                    var hi: varying u32 = n;
-                    while (lo < hi)
-                    {
-                        let mid = (lo + hi) / 2;
-                        if ((gather(keys, mid) & 65535) < (c.key & 65535))
-                        {
-                            lo = mid + 1;
-                        }
-                        else
-                        {
-                            hi = mid;
-                        }
-                    }
-                    old = min(lo, n - 1);
+                    // Hysteresis: one level must hold for LEVEL_HOLD frames.
+                    let up = want > cur;
+                    let jump = select(up, want - cur, cur - want) >= 2;
+                    let same = c.pending != 0 && ((c.pending >> 8) != 0) == up;
+                    let count = select(same, (c.pending & 255) + 1, u32(1));
+                    if (jump || count >= LEVEL_HOLD) { level = want; }
                 }
-                hit = gather(keys, old) == c.key;
-                if (hit) { scatter(owner, old, i); }
-                work[i] = old;
+                resize = level != cur;
+                let span = key_cells(h);
+                let end = span.x + span.y;
+                var w = span.x / 32;
+                while (w * 32 < end)
+                {
+                    atomic_or(&used[w], word_mask(span.x, end, w), .group, .relaxed);
+                    w += 1;
+                }
             }
             let delta = l.pos_radius - c.light.pos_radius;
             let moved = dot(delta, delta) > 0.0
                 || l.cone != c.light.cone
                 || l.direction != c.light.direction;
-            var dirty = !hit || moved || c.age > 0 || header.material_update_count > 0;
-            if (!dirty)
+            var stale = !kept || moved || c.age > 0 || header.material_update_count > 0;
+            if (!stale)
             {
                 for (j in 0..header.update_count)
                 {
                     if (caster_touches(objects[header.object_count + j], meshes, l.pos_radius)
                         || caster_touches(updates[j].object, meshes, l.pos_radius))
                     {
-                        dirty = true;
+                        stale = true;
                         break;
                     }
                 }
             }
+            let dirty = stale || resize;
             let age = select(dirty, select(recent, min(c.age + 1, u32(65535)), u32(1)), u32(0));
-            ages[i] = age;
-            let level = (lt.key >> 16) & 15;
             let dist = length(l.pos_radius.xyz - header.view.camera_pos.xyz);
             let proximity = u32(100.0 / (1.0 + dist / max(l.pos_radius.w, 0.001)));
+            // A light without a tile first, but a shrink ahead of it: shrinks make room.
+            let shrink = resize && level < ((c.key >> 16) & 15);
             let score = level * 60
                 + min(age, u32(30)) * 10
                 + select(moved, u32(200), u32(0))
                 + proximity
-                + select(hit, u32(0), u32(1000));
-            scores[i] = select(dirty, score, u32(0)) | select(hit, u32(0), u32(1) << 31);
+                + select(kept, select(shrink, u32(1100), u32(0)), u32(1000));
+            scatter(held, i, h);
+            scatter(
+                info,
+                i,
+                age
+                    | (level << 16)
+                    | (faces << 20)
+                    | select(stale, STALE, u32(0))
+                    | select(!kept || resize, ALLOC, u32(0))
+                    | select(kept, KEPT, u32(0)),
+            );
+            scatter(ranks, i, select(dirty, score, u32(0)));
         }
     }
     group_barrier();
-    // Distinct keys for ties. Put the oldest prefix (including a cube
-    // straddling the reserve) ahead of the remaining score-ordered queue.
+    // Ranks, distinct with ties broken by index: the oldest prefix (including a
+    // cube straddling the reserve) ahead of the remaining score-ordered queue.
     for (k in 0..rounds)
     {
         let i = k * 256 + local_id.x;
         if (i < n)
         {
-            let age = ages[i];
+            let age = gather(info, i) & 65535;
             var ahead: u32 = 0;
             if (age > 0 && limit != 0)
             {
                 for (j in 0..n)
                 {
-                    if (ages[j] > age || (ages[j] == age && j < i)) { ahead += keys[j] >> 20; }
+                    let a = info[j] & 65535;
+                    if (a > age || (a == age && j < i)) { ahead += (info[j] >> 20) & 7; }
                 }
             }
-            ranks[i] = select(
-                age == 0,
-                u32(0),
-                select(ahead < budget / 4, age + 65536, scores[i] & 65535),
+            let score = gather(ranks, i);
+            scatter(
+                ranks,
+                i,
+                select(age == 0, u32(0), select(ahead < budget / 4, age + 65536, score & 65535)),
             );
         }
     }
     group_barrier();
+    // The dirty lights in rank order.
+    for (k in 0..rounds)
+    {
+        let i = k * 256 + local_id.x;
+        if (i < n)
+        {
+            let rank = gather(ranks, i);
+            if (rank > 0)
+            {
+                var before: u32 = 0;
+                for (j in 0..n)
+                {
+                    if (ranks[j] > rank || (ranks[j] == rank && j < i)) { before += 1; }
+                }
+                scatter(order, before, i);
+                atomic_add(&sums[QUEUED], u32(1), .group, .relaxed);
+            }
+        }
+    }
+    group_barrier();
+    // The redraws: the queue up to the budget, one light at a time. A light that
+    // needs a tile takes it here, the lanes searching the bitmap together for the
+    // first free run of its faces' squares, aligned to their size, from the
+    // atlas's start (small tiles from its end, away from the large). Only a
+    // light that is drawn spends the budget. Once a new light finds no room
+    // even for its smallest tiles, no later one with as many faces looks.
+    let queued = sums[QUEUED];
+    var spent: u32 = 0;
+    var no_room: u32 = 7;   // faces for which the smallest tiles do not fit
+    for (k in 0..queued)
+    {
+        let i = order[k];
+        let inf = info[i];
+        let h = held[i];
+        let want = (inf >> 16) & 15;
+        let faces = (inf >> 20) & 7;
+        if (limit != 0 && spent + faces > budget) { break; }
+        if ((inf & ALLOC) == 0)
+        {
+            spent += faces;
+            if (local_id.x == 0) { info[i] = inf | REFRESH; }
+            continue;
+        }
+        if (h == NONE && faces >= no_room) { continue; }
+        if (h != NONE)
+        {
+            // Its own cells are free to it: a smaller tile always fits there.
+            let span = key_cells(h);
+            let end = span.x + span.y;
+            for (m in 0..(span.y / 32 + 2 + 255) / 256)
+            {
+                let w = span.x / 32 + m * 256 + local_id.x;
+                if (w * 32 < end)
+                {
+                    atomic_and(&used[w], ~word_mask(span.x, end, w), .group, .relaxed);
+                }
+            }
+        }
+        group_barrier();
+        // A resize only to the size it wants; a new light down to the smallest.
+        let lowest = select(h == NONE, u32(0), want);
+        var got = NONE;
+        var level = want + 1;
+        while (level > lowest && got == NONE)
+        {
+            level -= 1;
+            let area = u32(1) << (level * 2);
+            let count = faces * area;
+            if (count <= cells)
+            {
+                let positions = (cells - count) / area + 1;
+                let back = level < 2;
+                if (local_id.x == 0) { sums[FOUND] = NONE; }
+                group_barrier();
+                var best = NONE;
+                for (m in 0..(positions + 255) / 256)
+                {
+                    let q = m * 256 + local_id.x;
+                    if (q < positions && best == NONE)
+                    {
+                        let start = select(back, positions - 1 - q, q) * area;
+                        let end = start + count;
+                        var free = true;
+                        var w = start / 32;
+                        while (free && w * 32 < end)
+                        {
+                            if ((gather(used, w) & word_mask(start, end, w)) != 0) { free = false; }
+                            w += 1;
+                        }
+                        if (free) { best = q; }
+                    }
+                }
+                if (best != NONE) { atomic_min(&sums[FOUND], best, .group, .relaxed); }
+                group_barrier();
+                let q = sums[FOUND];
+                if (q != NONE)
+                {
+                    got = select(back, positions - 1 - q, q) * area | (level << 16) | (faces << 20);
+                }
+                group_barrier();   // sums[FOUND] is written again
+            }
+        }
+        // Mark the new tile, or take back the old one.
+        let keep = select(got != NONE, got, h);
+        if (keep != NONE)
+        {
+            let span = key_cells(keep);
+            let end = span.x + span.y;
+            for (m in 0..(span.y / 32 + 2 + 255) / 256)
+            {
+                let w = span.x / 32 + m * 256 + local_id.x;
+                if (w * 32 < end)
+                {
+                    atomic_or(&used[w], word_mask(span.x, end, w), .group, .relaxed);
+                }
+            }
+        }
+        // A resize that does not fit waits LEVEL_HOLD frames to try again (and
+        // redraws now only if its depth is out of date); a new light that does
+        // not fit stays without a shadow.
+        let drawn = got != NONE || ((inf & STALE) != 0 && h != NONE);
+        if (got == NONE && h == NONE) { no_room = min(no_room, faces); }
+        if (drawn) { spent += faces; }
+        if (local_id.x == 0)
+        {
+            held[i] = keep;
+            info[i] = inf | TRIED | select(drawn, REFRESH, u32(0));
+            if (got != NONE && h != NONE) { sums[EVENTS] += 65536; }
+        }
+        group_barrier();
+    }
+
+    // Each light's views, from the tile it ends with and the light as that tile
+    // was drawn; its cache entry; light_view with its shadow's strength.
     for (k in 0..rounds)
     {
         let i = k * 256 + local_id.x;
@@ -148,40 +370,23 @@ pub kernel schedule(
             let row = lt.row;
             let l = gather(lights, row);
             let c = gather(local.cache, row);
-            let hit = scores[i] >> 31 == 0;
-            var slot = i;
-            if (hit)
-            {
-                slot = work[i];
-            }
-            else
-            {
-                // Follow the displaced owners to the hole at the end of this
-                // chain. All edges stay within one tile size and face count.
-                while (gather(owner, slot) != data.NO_SHADOW) { slot = gather(owner, slot); }
-            }
-            let rank = ranks[i];
-            var ahead: u32 = 0;
-            if (ages[i] > 0 && limit != 0)
-            {
-                for (j in 0..n)
-                {
-                    if (ranks[j] > rank || (ranks[j] == rank && j < i)) { ahead += keys[j] >> 20; }
-                }
-            }
-            let refresh = ages[i] > 0 && ahead + lt.views <= budget;
+            let inf = gather(info, i);
+            let tile = gather(held, i);
+            let refresh = (inf & REFRESH) != 0;
+            let recent = reset == 0 && c.tick != 0 && c.tick == tick - 1;
             var stored = c.light;
             if (refresh) { stored = l; }
-            let key = gather(keys, slot);
-            let level = (key >> 16) & 15;
-            let side = f32(data.LOCAL_TILE << level);
-            if (hit || refresh)
+            var fade: u32 = 0;
+            if (tile != NONE)
             {
+                fade = min(select(recent, c.fade, u32(0)) + FADE_STEP, u32(255));
+                let level = (tile >> 16) & 15;
+                let side = f32(data.LOCAL_TILE << level);
                 for (f in 0..u32(6))
                 {
                     if (f < lt.views)
                     {
-                        let cell = (key & 65535) + (f << (level * 2));
+                        let cell = (tile & 65535) + (f << (level * 2));
                         scatter(
                             local.views,
                             lt.first_view + f,
@@ -189,24 +394,54 @@ pub kernel schedule(
                         );
                     }
                 }
+                scatter(local.light_view, row, lt.first_view | (fade << 24));
             }
             else
             {
                 scatter(local.light_view, row, data.NO_SHADOW);
+                if (recent && c.valid != 0) { atomic_add(&sums[EVENTS], u32(1), .group, .relaxed); }
             }
+            // The level's hysteresis: frames it has wanted one level more (or less),
+            // until it looks for a tile of that size.
+            var pending: u32 = 0;
+            let want = (lt.key >> 16) & 15;
+            if (tile != NONE && (inf & TRIED) == 0 && (inf & KEPT) != 0)
+            {
+                let cur = (tile >> 16) & 15;
+                if (want != cur)
+                {
+                    let up = want > cur;
+                    let same = c.pending != 0 && ((c.pending >> 8) != 0) == up;
+                    pending = min(select(same, (c.pending & 255) + 1, u32(1)), u32(255))
+                        | (u32(u1(up)) << 8);
+                }
+            }
+            let age = inf & 65535;
             scatter(
                 local.cache,
                 row,
                 {
                     light = stored,
                     tick = tick,
-                    slot = slot,
-                    key = key,
-                    valid = u32(u1(hit || refresh)),
-                    age = select(refresh, u32(0), ages[i]),
+                    key = select(tile == NONE, u32(0), tile),
+                    // (a resize that did not fit is not dirty for it)
+                    age = select(refresh || (inf & TRIED) != 0, u32(0), age),
+                    valid = u32(u1(tile != NONE)),
+                    pending = pending,
+                    fade = fade,
                 },
             );
-            work[i] = select(refresh, lt.views, u32(0));
+            scatter(
+                local.lights,
+                i,
+                {
+                    pos_radius = lt.pos_radius,
+                    first_view = lt.first_view,
+                    views = lt.views,
+                    key = select(tile == NONE, u32(0), tile),
+                    row = row,
+                },
+            );
         }
     }
     group_barrier();
@@ -216,28 +451,52 @@ pub kernel schedule(
         var oldest: uniform u32 = 0;
         var updated: uniform u32 = 0;
         var misses: uniform u32 = 0;
+        var kept: uniform u32 = 0;
+        var resident: uniform u32 = 0;
+        var waiting: uniform u32 = 0;
         var count: uniform u32 = 0;
-        var filled: uniform u32 = 0;
         for (j in 0..n)
         {
-            if (ages[j] > 0) { dirty += keys[j] >> 20; }
-            oldest = max(oldest, ages[j]);
-            updated += work[j];
-            if (scores[j] >> 31 != 0) { misses += keys[j] >> 20; filled += work[j]; }
-            if (work[j] > 0)
+            let inf = info[j];
+            let faces = (inf >> 20) & 7;
+            let age = inf & 65535;
+            if (age > 0) { dirty += faces; }
+            oldest = max(oldest, age);
+            if ((inf & KEPT) == 0) { misses += faces; }
+            if ((inf & KEPT) != 0) { kept += faces; }
+            if (held[j] != NONE) { resident += faces; }
+            if ((inf & REFRESH) != 0)
             {
+                updated += faces;
                 if (local_id.x == 0) { local.refresh[count] = j; }
                 count += 1;
             }
+            else
+            {
+                if ((inf & KEPT) != 0 && age > 0) { waiting += 1; }
+            }
         }
+        // The global scale, toward the tiles the lights want filling SCALE_LOW to
+        // SCALE_HIGH of the atlas.
+        var scale = select(local.scale > 0.0, local.scale, 1.0);
+        let wanted = f32(sums[DEMAND]);
+        if (wanted > f32(cells) * SCALE_HIGH) { scale = max(scale * SCALE_DOWN, SCALE_MIN); }
+        if (wanted < f32(cells) * SCALE_LOW) { scale = min(scale * SCALE_UP, 1.0); }
         if (local_id.x != 0) { return; }
-        let hits = local.view_count - misses;
-        slice(stats, 1)[0].local_evictions = local.resident - min(hits, local.resident);
-        slice(local, 1)[0].resident = hits + filled;
-        slice(local, 1)[0].refresh_count = count;
-        slice(stats, 1)[0].local_updates = updated;
-        slice(stats, 1)[0].local_dirty = dirty;
-        slice(stats, 1)[0].local_oldest = oldest;
-        slice(stats, 1)[0].local_misses = misses;
+        let out = slice(local, 1);
+        out[0].scale = scale;
+        out[0].demand = sums[DEMAND];
+        let s = slice(stats, 1);
+        s[0].local_evictions = local.resident - min(kept, local.resident);
+        out[0].resident = resident;
+        out[0].refresh_count = count;
+        s[0].local_updates = updated;
+        s[0].local_dirty = dirty;
+        s[0].local_oldest = oldest;
+        s[0].local_misses = misses;
+        s[0].local_dropped += sums[EVENTS] & 65535;
+        s[0].local_resized = sums[EVENTS] >> 16;
+        s[0].local_waiting = waiting;
+        s[0].local_scale = u32(scale * 1000.0 + 0.5);
     }
 }
