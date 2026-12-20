@@ -151,7 +151,7 @@ Viewport clicks and material drops use the unjittered object ID at the pointer.
 The result arrives two frames later. Empty space clears selection. Light icons
 and transform handles still respond immediately.
 
-Open **Render Settings** beside the Inspector. In **Environment & Exposure**, toggle **Temporal AA** for post-tonemap perceptual SMAA T2x (subsample-aware SMAA 1x plus non-recursive 2-phase temporal resolve). This panel also controls exposure, bloom, the tone curve and environment intensity. **Ambient Occlusion** has independent temporal filtering, strength and world-space radius. **AO only** shows visibility without scene AA. Scene files and undo history include the AA setting.
+Open **Render Settings** beside the Inspector. Its groups: **Sun**; **Lighting** (environment and ambient, then point and spot lights: stochastic sampling and the cluster range); **Shadows** (the sun's cascades and filtering, then the point and spot lights' atlas); **Ambient Occlusion**; and **Post Processing** (exposure, bloom, the tone curve and **Temporal AA**, post-tonemap perceptual SMAA T2x: subsample-aware SMAA 1x plus a non-recursive 2-phase temporal resolve). **Ambient Occlusion** has independent temporal filtering, strength and world-space radius. **AO only** shows visibility without scene AA. Scene files and undo history include the AA setting.
 
 ## Selecting entities
 
