@@ -14,7 +14,7 @@ A GPU-driven renderer with a fixed frame, on Lane's GPU library (`std.gpu`, Lane
 
 ## Modules
 
-Code that runs only on the GPU lives under `shaders/`, in one folder (one module) per purpose and one file per pass of the frame graph. Every engine module with GPU code uses that layout (`eng/draw2d/shaders/canvas` too), next to a `data` module holding the layouts it shares with the host.
+Code that runs only on the GPU lives under `shaders/`, in one folder (one Lane module) per technique. Closely related passes can share a file. Every engine module with GPU code uses that layout (`eng/draw2d/shaders/canvas` too), next to a `data` module holding the layouts it shares with the host.
 
 | Module | What | Compiles today |
 |---|---|---|
@@ -23,9 +23,13 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one module
 | `frame` | This renderer's passes and resources, and its baked variants `GBUFFER`, `GBUFFER_READBACK`, `LIT`, `LIT_READBACK`, `LIT_PRESENT` and `PRESENT_2D` | yes, tested |
 | `shaders/scene` | Keeping the GPU's scene tables current: `apply_updates.lane` (compute) | yes, tested on the interpreter, AVX2 and the GPU |
 | `shaders/culling` | Which objects are drawn, at which LOD, as a compact draw list: `cull.lane`, `scan.lane` (`scan_blocks`), `build_draws.lane` (compute); shared constants and the overview in `common.lane` | yes, tested on the interpreter, AVX2 and the GPU |
-| `shaders/gbuffer` | The G-buffer's vertex and fragment stages: `gbuffer.lane` (materials' maps sampled bindlessly, normal maps with a derivative tangent frame) | yes (Lane's spec §9.4) |
-| `shaders/lighting` | Lights into clusters, and the G-buffer lit: `light_cull.lane`, `clusters.lane` (compute), `compose.lane` (vertex and fragment); view space, cluster geometry, the BRDF and the shadow lookup in `common.lane` | yes, tested on the interpreter, AVX2 and the GPU |
-| `shaders/shadows` | The sun's cascades, depth only: `depth.lane` (vertex and fragment; culling is `shaders/culling`'s kernels, per cascade); `depth_range.lane`, the covered depths for the split range | yes, `depth_range` tested |
+| `shaders/common` | Fullscreen triangle and stage types, view transforms, reprojection and sRGB conversion | yes |
+| `shaders/deferred` | `gbuffer.lane` writes material attributes. `shade.lane` reads them and evaluates `brdf.lane` in the frame graph's `compose` pass | yes, light falloff tested |
+| `shaders/clustered` | `light_cull.lane` compacts visible lights and `clusters.lane` assigns them to clusters. `common.lane` maps pixels and depths to clusters | yes, tested |
+| `shaders/ao` | Ground-truth ambient occlusion in `gtao.lane` and history accumulation in `temporal.lane` | yes, projection tested |
+| `shaders/aa` | Spatial and temporal anti-aliasing in `smaa.lane` and `taa.lane` | yes |
+| `shaders/post` | `bloom.lane` runs the reduction and reconstruction passes and calls `tonemap.lane` for display through the same pipeline | yes |
+| `shaders/shadows` | Cascade rendering in `depth.lane`, split range in `depth_range.lane` and PCSS filtering in `sampling.lane` | yes, `depth_range` tested |
 | `shapes` | Procedural cube and sphere meshes, a sphere with LODs, hue colors | yes |
 | `camera` | `look_at`, reverse-Z infinite `perspective`, `inverse`, quaternions | yes, tested |
 | `cascades` | Fitting the sun's cascades to the view (host): practical splits, the split range (quantized, with hysteresis), stable bounding spheres, texel snapping | yes, tested |
@@ -78,7 +82,7 @@ A material row (`data.Material`, 16 bytes) holds factors and **bindless indices*
 
 - **`render.add_asset`** makes an image per texture of the asset (`bc7_srgb`, or `bc5_unorm` for normal and metallic-roughness maps), copies every level from the file through staging (a level larger than what staging has left goes in bands of block rows), and rewrites the asset's material rows: map k + 1 becomes the k-th new image's index, and the sampler mode (wrap u, wrap v, nearest; `asset.SamplerMode`) a sampler, made the first time a mode is met (`textures.lane`). `r.texture_count`, `r.texture_bytes` (on the GPU) and `r.texture_raw_bytes` (the same levels as RGBA8) count them; `samples/model` shows them.
 - **`render.add_materials`** takes rows with bindless indices of images the caller made (and 0 for none); `data.material(color, roughness, metalness)` makes a row with factors only.
-- **Normal maps** use a tangent frame from screen-space derivatives of the world position and the UV (Schüler's cotangent frame, `perturb` in `shaders/gbuffer`): the vertex streams carry no tangents (glTF's `TANGENT` is not stored). The map's X and Y are BC5; Z is rebuilt. glTF's +Y is up in the image, toward decreasing v. Without UV derivatives (no UVs, a degenerate triangle) the surface normal is kept.
+- **Normal maps** use a tangent frame from screen-space derivatives of the world position and the UV (Schüler's cotangent frame, `perturb` in `shaders/deferred/gbuffer.lane`): the vertex streams carry no tangents (glTF's `TANGENT` is not stored). The map's X and Y are BC5; Z is rebuilt. glTF's +Y is up in the image, toward decreasing v. Without UV derivatives (no UVs, a degenerate triangle) the surface normal is kept.
 - `samples/model --capture prefix` renders an asset once without a window and writes these targets as PNGs (albedo, normal, metalness, roughness).
 - **`render.clear_scene`** empties the scene (every vertex, index, mesh, material and object row is free again, and `add_asset`'s images are destroyed; lights and settings stay), waiting for the GPU. It is for a renderer that draws one thing at a time: `eng.assetdb`'s thumbnail thread renders each asset with a headless renderer of its own (`lit`, `readback`, 256 × 256), so the main renderer's fixed frame graph is untouched. `add_asset` keeps the images' handles for it (`texture_images`, a slice in the renderer's arena).
 
