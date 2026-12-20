@@ -4,7 +4,7 @@ Update this document with each gameplay milestone. Record decisions, tests, limi
 
 ## Integrated roadmap for Lane, FastIDE and LaneEngine
 
-**Next deliverable — native reload (step 7).** Steps 1 to 6 have landed (see [Game interface](#game-interface-landed) and [Build coordinator](#build-coordinator-landed)): [Inspector to source](#inspector-to-source-landed), [Replay and profiling](#replay-and-profiling-landed), [runtime tables](#runtime-tables-landed) and [scene prefabs](#three-enemy-prefabs-landed). Native hot reload comes after the game can run independently of the editor.
+**Next deliverable — verify build outputs, then prototype native reload with Spin (step 7).** The [game interface](#game-interface-landed) and [build coordinator](#build-coordinator-landed) are in place. Step 5, collision and scale, remains open. See the [integration review](#integration-review-before-native-reload).
 
 Everything in this roadmap is proposed unless described as current. The sections below it record shipped behavior and reproduction commands.
 
@@ -12,7 +12,7 @@ Everything in this roadmap is proposed unless described as current. The sections
 
 - **LaneEngine** owns the project session, authored scene, Inspector, Play controls, snapshots and choice of which successful build to run. The game defines its components, systems and schedule in Lane. Keep game-specific declarations outside engine modules.
 - **FastIDE** owns source buffers, navigation, diagnostics, breakpoints and debugging. Today it can route paths to a running project window and show Lane check and SIMD analysis. Extend that handoff before building a persistent connection.
-- **Lane** owns compilation, source locations, layout information and eventually incremental builds and native library output. Today the checked-in standard build API exposes executable targets. Prototype the module boundary before depending on a DLL or build daemon.
+- **Lane** owns compilation, source locations, layout information, the build coordinator and native library output. Lane and Lane-stages at 7b6edfd expose build.dll, @export and std.lib.
 - **Shared contract** — one project root, compiler, game target and build identity per session. Treat the game declarations as authoritative. Keep stable serialized keys separate from display labels, locations, transient rows and runtime handles. Generate development metadata from the same declarations used to register the game. Leave source metadata out of shipping builds.
 - **Every milestone** must preserve the shared fixed-step simulation in editor, standalone and headless runs. Keep reflection, string lookups and structural changes outside SIMD passes. Permit scalar orchestration. Retain explicit pass order until measured workloads justify scheduling independent jobs. Test tails at 4, 8, 16 and 64 lanes, inspect hot passes with lane explain and compare native timings on the same workload.
 
@@ -166,6 +166,13 @@ Next, the rest of step 6: one build coordinator that saves from FastIDE, agents 
 - Editor: the status bar shows the coordinator of the engine's source folder (building, the latest result with its error count, and "Build N ready: restart the editor to use it" when the editor runs from an older working build). It never starts a coordinator.
 - From the CLI and for agents: `lane request build` instead of `lane build` (same output and exit code, `--json` for data). Running the editor from `lane-out\builds\<id>\editor\editor.exe` means the next build never fails on a locked editor.exe.
 - Verified: Lane's full suite and its new tests/coordinator.py (a first build, a failure with diagnostics keeping the working build, five changes making one build, a stale build, programs run from the working build), FastIDE's lane UI tests including the new lane_coordinator (lane_stages fails as before, unrelated), editor 29 tests, and by hand: an editor run from build 1 showing "Build 1 ok", then "Build 2 ready", then "Build 3 failed: 1 error (build 2 works)" as builds happened.
-- Not yet: the editor cannot restart itself into the new build, its diagnostics do not link into FastIDE, and Lane-stages (the compiler LaneEngine sessions use) predates lane serve until it is updated.
+- The editor cannot yet restart itself into the new build or link diagnostics into FastIDE. Lane-stages now supports serve and request.
 
-Next: step 7, native reload: load a working build's game module beside the running one, check API and layout identity, and swap at a step boundary.
+## Integration review before native reload
+
+Reviewed LaneEngine d5271ae, Lane 7b6edfd and FastIDE 3121d23. Reran editor, games/arena, games/spin, eng/replay and eng/table tests. All 46 passed at lane counts 4, 8, 16 and 64. Lane-stages tests/coordinator.py passed.
+
+1. **Fix publication first.** Reproduced in a temporary project with Lane-stages. Build two exe outputs named app and retired from the same module using lane request build. Remove retired from project.lane and request another build. Build 2 succeeds and still contains retired/retired.exe. Lane compiler/serve.c serve_copy_outputs scans lane-out, including old targets, and skips PDBs. Publish only the current build's declared artifacts and matching debug symbols. Test removal, rename, failed builds and stale results before trusting a DLL by path.
+2. **Keep the editor responsive.** [Status polling](../editor/build_status.lane) reads a pipe synchronously on the UI path. Move the request to a worker with a deadline and test a stalled coordinator. Link file diagnostics into FastIDE. External writers must explicitly notify the coordinator or request a build.
+3. **Test a native Spin host headlessly.** Load two builds side by side. Check compiler, API, state and schema compatibility before running candidate code against live state. Swap at a fixed-step boundary. Refresh function pointers and copy or rebind module-backed strings, including schema labels and source links, before unloading. Test a behavior change with state continuity, incompatible layout rejection and continued play after compile failure. Include the module identity in replays.
+4. **Then exercise Arena.** Standalone and editor recordings currently use different input formats. Run the same scenario through the module and static paths and compare per-tick digests, SIMD reports and stress timings. Keep the grid versus exhaustive scan and swept projectile tests as separate step 5 work.
