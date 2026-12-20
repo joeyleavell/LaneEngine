@@ -140,7 +140,8 @@ spmd fn local_term(
 // The compose targets: the lit color, and (split pipelines) the sampled part
 // of the local lights, divided by the surface's reflectance, for the
 // stochastic resolve to accumulate. tail.w is 0 where nothing was sampled, else
-// the froxel's exact lights' tag (exact_tag).
+// the froxel's exact lights' tag (exact_tag) plus how glossy the surface is
+// (stochastic.SHARE_SCALE).
 pub struct Composed
 {
     @target(0) color: f32x4,
@@ -150,8 +151,11 @@ pub struct Composed
     @target(2) picks: u32,
 }
 
-// Candidates per quarter of the table for resampling (shade's sampled lights).
-pub const CANDIDATES: u32 = 2;
+// A froxel with more local lights than this shades four exactly and samples the rest
+// (Lighting.stochastic), four draws a pixel.
+pub const EXACT: u32 = 8;
+// Lights a pixel draws from its froxel's list as candidates, besides its tile's visible list.
+pub const PROBES: u32 = 8;
 
 struct SpecularLobe
 {
@@ -181,6 +185,50 @@ spmd fn light_estimate(
     // (a little more, so no light that can reach the pixel scores 0)
     let reflected = dot(brdf(s.n, s.v, dir, s.base, s.roughness, s.metalness), lum) + ndl * 1.0e-3;
     return dot(rgb, lum) * f * reflected;
+}
+
+// light_estimate, through the light's shadow where it casts one (local shadows on): a shadowed
+// light scores little, so the draws go to the lights that reach the surface. Without it a
+// bright light behind a pillar took most of a pixel's draws, each lit nothing, and the
+// lights that did reach the floor went unsampled: its reflections went black that frame.
+// Never below SHADOWED_SCORE of the unshadowed score, so every light that can reach the
+// pixel keeps a chance (unbiased; the shadow lookup is the shading's own).
+const SHADOWED_SCORE: f32 = 0.05;
+
+spmd fn visible_estimate(
+    l: uniform *const data.LightingHeader,
+    local: uniform *const data.LocalShadows,
+    local_atlas: uniform tex2d<f32>,
+    cmp: uniform sampler,
+    light: varying data.Light,
+    row: varying u32,
+    world: varying f32x3,
+    s: varying SpecularLobe,
+    slack: varying f32,
+) -> varying f32
+{
+    var t = light_estimate(light, world, s);
+    if (l.flags.local_shadows == 1)
+    {
+        let shadowed = light.info.shadows == 1
+            && t > 0.0
+            && dot(s.n, light.pos_radius.xyz - world) > 0.0;
+        if (any(shadowed))
+        {
+            let vis = local_shadows.local_visibility(
+                local,
+                local_atlas,
+                cmp,
+                row,
+                light,
+                world,
+                s.n,
+                slack,
+            );
+            t *= select(shadowed, max(vis, SHADOWED_SCORE), 1.0);
+        }
+    }
+    return t;
 }
 
 // One weighted reservoir draw: its uniform number (warped as candidates pass), the
@@ -289,7 +337,7 @@ spmd fn holds(v: varying u32x4, r: varying u32) -> varying bool
     return v.x == r || v.y == r || v.z == r || v.w == r;
 }
 
-spmd fn lane_of(v: varying u32x4, e: uniform u32) -> varying u32
+spmd fn lane_of(v: varying u32x4, e: varying u32) -> varying u32
 {
     return select(e == 0, v.x, select(e == 1, v.y, select(e == 2, v.z, v.w)));
 }
@@ -340,8 +388,7 @@ spmd fn visible_list(
     for (e in 0..data.TILE_LIGHTS)
     {
         let r = u32(gather(cluster_lights, at + e));
-        let head = holds(heads, r - 1);
-        let keep_it = select(r != 0 && !head, r, u32(0));
+        let keep_it = select(r != 0 && !holds(heads, r - 1), r, u32(0));
         if (e < 4)
         {
             list.lo = select(
@@ -468,32 +515,42 @@ spmd fn shade(
         slack = length((l.inv_view_proj * f32x4(0.0, 2.0 / f32(l.size.y), 0.0, 0.0)).xyz)
             * view_depth;
     }
+    // Lighting.stochastic: a froxel with more than EXACT lights shades its four heads (its
+    // most important, clustered.weighted_clusters) and samples the rest (below).
     // Only the split pipelines (graph_cfg.stochastic) sample: the others leave the whole
     // 4 + 4 path out, which held their registers and occupancy even with it off.
     var sampled = false;
-    comptime if (split) { sampled = l.flags.stochastic == 1 && count > 8; }
+    comptime if (split) { sampled = l.flags.stochastic == 1 && count > EXACT; }
+    var heads = u32x4(clustered.NO_HEAD);
+    if (sampled)
+    {
+        heads = clustered.cluster_heads(cluster_lights, data.CLUSTER_HEADS_AT, cluster);
+    }
     let exact = select(sampled, u32(4), count);
     var i: u32 = 0;
     var rows: u32 = 0;   // the exact lights, for exact_tag
     while (i < exact)
     {
-        let row = u32(gather(cluster_lights, first + i));
-        rows += tag_hash(row);
-        color += local_term(
-            l,
-            lights,
-            local,
-            local_atlas,
-            cmp,
-            row,
-            world,
-            n,
-            v,
-            base,
-            roughness,
-            metalness,
-            slack,
-        );
+        let row = select(sampled, lane_of(heads, i), u32(gather(cluster_lights, first + i)));
+        if (row != clustered.NO_HEAD)
+        {
+            rows += tag_hash(row);
+            color += local_term(
+                l,
+                lights,
+                local,
+                local_atlas,
+                cmp,
+                row,
+                world,
+                n,
+                v,
+                base,
+                roughness,
+                metalness,
+                slack,
+            );
+        }
         i += 1;
     }
     var tail = f32x3(0.0);
@@ -502,16 +559,21 @@ spmd fn shade(
     {
         if (sampled)
         {
-            // Candidates, one reservoir for all, keeping four (MegaLights' sampling):
+            // The rest, MegaLights' sampling: one weighted reservoir over the candidates, keeping
+            // four.
             // - the visible list of the screen tile the pixel was in last frame (stochastic_tiles:
             //   the lights its pixels' picks lit), each a sure candidate. A light found once in a
-            //   glossy reflection, which the froxel's table ranks low, stays found;
-            // - CANDIDATES evenly spaced slots from each quarter of the froxel's table, each
-            //   standing for its light with weight 1 / (its expected count among them); a light
-            //   on the visible list is left out of these, so each light counts once.
-            // Each scores its unshadowed BRDF luminance (target); kept in proportion to target
-            // over its count and shaded in full, weighted total / (4 * target): resampled
-            // importance sampling, unbiased.
+            //   glossy reflection stays found;
+            // - PROBES lights of the froxel's list drawn by their importance to the froxel
+            //   (clustered.weighted_clusters), with the pixel's own blue noise: neighbouring
+            //   pixels draw different lights, so the noise is the pixel's own, not the froxel's
+            //   (a table shared by the froxel made whole froxels brighten and darken together).
+            //   Each stands for its light with weight 1 / (its expected count). A listed light
+            //   is left out of these, so each light counts once; the heads have no importance
+            //   here, so they are never drawn.
+            // Each scores its unshadowed BRDF luminance (target); kept in proportion to its
+            // weight and shaded in full, weighted total / (4 * target): resampled importance
+            // sampling, unbiased.
             let lobe = SpecularLobe{
                 n = n,
                 v = v,
@@ -525,12 +587,6 @@ spmd fn shade(
                 load(stbn, u32x2(noise_at.x, ((l.noise_frame + 16) & 31) * 32 + (p.y & 31))),
                 0.99999994,
             );
-            let heads = u32x4(
-                u32(gather(cluster_lights, first)),
-                u32(gather(cluster_lights, first + 1)),
-                u32(gather(cluster_lights, first + 2)),
-                u32(gather(cluster_lights, first + 3)),
-            );
             let list = visible_list(l, cluster_lights, pixel, d, size, noise_at, stbn, heads);
             var d0 = Draw{ u = bn2 * 0.25, .. };
             var d1 = Draw{ u = (1.0 + bn2) * 0.25, .. };
@@ -543,7 +599,17 @@ spmd fn shade(
                 if (r != 0)
                 {
                     let row = r - 1;
-                    let t = light_estimate(gather(lights, row), world, lobe);
+                    let t = visible_estimate(
+                        l,
+                        local,
+                        local_atlas,
+                        cmp,
+                        gather(lights, row),
+                        row,
+                        world,
+                        lobe,
+                        slack,
+                    );
                     if (t > 0.0)
                     {
                         total += t;
@@ -555,32 +621,88 @@ spmd fn shade(
                     }
                 }
             }
-            let stride = clustered.TABLE / 4;
-            let phase = min(u32(bn * f32(stride)), stride - 1);
-            let gap = stride / CANDIDATES;
-            for (j in 0..u32(4))
+            // PROBES draws from the cluster's importance (its running sum), stratified by the
+            // pixel's blue noise: draw k takes the light whose span holds (k + noise) / PROBES of
+            // the sum. A light with importance share p is drawn PROBES * p times on average.
+            let mass = clustered.cluster_cdf(cluster_lights, first + count - 1);
+            for (k in 0..PROBES)
             {
-                for (k in 0..CANDIDATES)
+                let u = (f32(k) + bn) / f32(PROBES) * mass;
+                // The light whose span of the running sum holds u: from where the guide says u's
+                // part of the sum starts (weighted_clusters), a step or two on. The guide divides
+                // the sum as weighted_clusters foresaw it, which rounding can move by a light, and
+                // a list cut at the cap by more: where it misses, a binary search.
+                let part = min(u32(u / mass * f32(data.CLUSTER_GUIDE)), data.CLUSTER_GUIDE - 1);
+                var lo = min(
+                    u32(
+                        gather(
+                            cluster_lights,
+                            data.CLUSTER_GUIDE_AT + cluster * data.CLUSTER_GUIDE + part,
+                        ),
+                    ),
+                    count - 1,
+                );
+                var below = 0.0;
+                if (lo > 0) { below = clustered.cluster_cdf(cluster_lights, first + lo - 1); }
+                if (below > u)
                 {
-                    let slot = j * stride + (phase + k * gap) % stride;
-                    let sample = clustered.tail_sample(cluster_lights, first, slot);
-                    let r = sample.row + 1;
-                    let listed = holds(list.lo, r) || holds(list.hi, r);
-                    if (!listed)
+                    lo = 0;
+                    below = 0.0;
+                }
+                var above = clustered.cluster_cdf(cluster_lights, first + lo);
+                var steps: u32 = 0;
+                while (above <= u && lo + 1 < count && steps < 8)
+                {
+                    below = above;
+                    lo += 1;
+                    above = clustered.cluster_cdf(cluster_lights, first + lo);
+                    steps += 1;
+                }
+                if (above <= u && lo + 1 < count)
+                {
+                    var hi = count - 1;
+                    lo += 1;
+                    while (lo < hi)
                     {
-                        let t = light_estimate(gather(lights, sample.row), world, lobe);
-                        // expected count of this light among the 4 * CANDIDATES slots:
-                        // CANDIDATES / scale (scale = 1 / (4 * its probability))
-                        let w = t * sample.scale / f32(CANDIDATES);
-                        if (w > 0.0)
+                        let mid = (lo + hi) / 2;
+                        if (clustered.cluster_cdf(cluster_lights, first + mid) > u)
                         {
-                            total += w;
-                            let q = w / total;
-                            d0 = keep(d0, q, sample.row, t);
-                            d1 = keep(d1, q, sample.row, t);
-                            d2 = keep(d2, q, sample.row, t);
-                            d3 = keep(d3, q, sample.row, t);
+                            hi = mid;
                         }
+                        else
+                        {
+                            lo = mid + 1;
+                        }
+                    }
+                    below = clustered.cluster_cdf(cluster_lights, first + lo - 1);
+                    above = clustered.cluster_cdf(cluster_lights, first + lo);
+                }
+                let row = u32(gather(cluster_lights, first + lo));
+                // (a head's span is a rounding error wide: never take it)
+                if (!holds(list.lo, row + 1) && !holds(list.hi, row + 1) && !holds(heads, row))
+                {
+                    let share = (above - below) / mass;
+                    let t = visible_estimate(
+                        l,
+                        local,
+                        local_atlas,
+                        cmp,
+                        gather(lights, row),
+                        row,
+                        world,
+                        lobe,
+                        slack,
+                    );
+                    // (a share rounded to nothing: the light is too faint to draw)
+                    let w = select(share > 0.0, t / (f32(PROBES) * max(share, 1.0e-30)), 0.0);
+                    if (w > 0.0)
+                    {
+                        total += w;
+                        let q = w / total;
+                        d0 = keep(d0, q, row, t);
+                        d1 = keep(d1, q, row, t);
+                        d2 = keep(d2, q, row, t);
+                        d3 = keep(d3, q, row, t);
                     }
                 }
             }
@@ -955,4 +1077,143 @@ pub fragment shade_pcf_split(
         cmp,
         input.clip.xy,
     );
+}
+
+// Frame pass stochastic_shift, after compose (Lighting.stochastic): for a surface that was in
+// a cluster with other heads last frame, what its history (the lights but the old heads)
+// gains to become the lights but the new heads: the old heads that are not new, less the
+// new that were not old, over the reflectance; and the old heads' tag (stochastic_resolve
+// converts history with that tag). 0 elsewhere. Its own pass: in compose its shading of up
+// to eight lights cost every pixel registers, and most pixels have nothing to convert.
+pub vertex shift_vs(
+    lighting: *const data.LightingHeader,
+    lights: []const data.Light,
+    cluster_counts: []const u32,
+    cluster_lights: []const u16,
+    albedo: tex2d<f32x4>,
+    normal: tex2d<f32x2>,
+    material: tex2d<f32>,
+    depth: tex2d<f32>,
+    local: *const data.LocalShadows,
+    local_atlas: tex2d<f32>,
+    cmp: sampler,
+) -> common.FullscreenVaryings
+{
+    return { clip = common.triangle(vertex_id) };
+}
+
+pub fragment shift_fs(
+    lighting: *const data.LightingHeader,
+    lights: []const data.Light,
+    cluster_counts: []const u32,
+    cluster_lights: []const u16,
+    albedo: tex2d<f32x4>,
+    normal: tex2d<f32x2>,
+    material: tex2d<f32>,
+    depth: tex2d<f32>,
+    local: *const data.LocalShadows,
+    local_atlas: tex2d<f32>,
+    cmp: sampler,
+    input: common.FullscreenVaryings,
+) -> common.FullscreenTargets
+{
+    let none = f32x4(0.0);
+    let l = lighting;
+    let pixel = input.clip.xy;
+    let p = u32x2(u32(pixel.x), u32(pixel.y));
+    let d = load(depth, p);
+    if (d <= 0.0 || l.flags.stochastic_history == 0) { return { color = none }; }
+    let size = f32x2(f32(l.size.x), f32(l.size.y));
+    let view_depth = l.camera.w / d;
+    let cluster = clustered.cluster_of(l.cluster, l.size, pixel, view_depth);
+    if (gather(cluster_counts, cluster) <= EXACT) { return { color = none }; }
+    let heads = clustered.cluster_heads(cluster_lights, data.CLUSTER_HEADS_AT, cluster);
+    // Where the surface was last frame, and that cluster's heads then.
+    let clip = common.previous_clip(l, pixel, d);
+    let old = (clip.xy / max(clip.w, 1.0e-20) * 0.5 + 0.5) * size;
+    if (clip.w <= 0.0 || old.x < 0.0 || old.y < 0.0 || old.x >= size.x || old.y >= size.y)
+    {
+        return { color = none };
+    }
+    let was = clustered.cluster_of(l.cluster, l.size, old, clip.w);
+    let before = clustered.cluster_heads(cluster_lights, data.CLUSTER_PREVIOUS_HEADS_AT, was);
+    let same = (before.x == clustered.NO_HEAD || holds(heads, before.x))
+        && (before.y == clustered.NO_HEAD || holds(heads, before.y))
+        && (before.z == clustered.NO_HEAD || holds(heads, before.z))
+        && (before.w == clustered.NO_HEAD || holds(heads, before.w))
+        && (heads.x == clustered.NO_HEAD || holds(before, heads.x))
+        && (heads.y == clustered.NO_HEAD || holds(before, heads.y))
+        && (heads.z == clustered.NO_HEAD || holds(before, heads.z))
+        && (heads.w == clustered.NO_HEAD || holds(before, heads.w));
+    if (same) { return { color = none }; }
+
+    let a = load(albedo, p);
+    let n = data.unfold_normal(load(normal, p));
+    let base = a.xyz;
+    let roughness = max(a.w, 0.04);
+    let metalness = load(material, p);
+    let ndc = (pixel / size) * 2.0 - 1.0;
+    let h = l.inv_view_proj * f32x4(ndc, d, 1.0);
+    let world = h.xyz / h.w;
+    let v = normalize(l.camera.xyz - world);
+    var slack: f32 = 0.0;
+    if (l.flags.local_shadows == 1)
+    {
+        slack = length((l.inv_view_proj * f32x4(0.0, 2.0 / f32(l.size.y), 0.0, 0.0)).xyz)
+            * view_depth;
+    }
+    var change = f32x3(0.0);
+    var old_rows: u32 = 0;
+    for (k in 0..u32(4))
+    {
+        let o = lane_of(before, k);
+        if (o != clustered.NO_HEAD)
+        {
+            old_rows += tag_hash(o);
+            if (!holds(heads, o))
+            {
+                change += local_term(
+                    l,
+                    lights,
+                    local,
+                    local_atlas,
+                    cmp,
+                    o,
+                    world,
+                    n,
+                    v,
+                    base,
+                    roughness,
+                    metalness,
+                    slack,
+                );
+            }
+        }
+        let now = lane_of(heads, k);
+        if (now != clustered.NO_HEAD && !holds(before, now))
+        {
+            change -= local_term(
+                l,
+                lights,
+                local,
+                local_atlas,
+                cmp,
+                now,
+                world,
+                n,
+                v,
+                base,
+                roughness,
+                metalness,
+                slack,
+            );
+        }
+    }
+    if (old_rows == 0) { return { color = none }; }
+    return {
+        color = f32x4(
+            clamp(change / reflectance(base, metalness), f32x3(-65504.0), f32x3(65504.0)),
+            exact_tag(old_rows),
+        ),
+    };
 }

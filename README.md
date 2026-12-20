@@ -294,3 +294,36 @@ At 3840x2160 (stress scene, one run): 4+4 lighting 4.06 ms, history, filter and 
 ms, GPU frame 11.1 ms; the exact reference (`MAX_CLUSTER_LIGHTS = 10000`) takes 37.7 ms of
 lighting and 42.6 ms a frame. MegaLights samples a 2x2 quad once (four samples) and upsamples;
 that, not done here, is the next step for 4K.
+
+Still frames flickered: 16x16 blocks jumped by up to 3.7 levels a frame (`--noise --trace`).
+Each froxel's table of draws was shared by all its pixels and rebuilt every frame with one
+random offset, so a rarely drawn light lit or left a whole froxel at once. Now each pixel
+draws its 8 candidates from the froxel's running sum of importance with its own blue noise
+(`weighted_clusters` keeps the list, the four heads and the sum; a guide finds a draw's light
+in a step or two). Candidates score through their shadow, so draws stop going to a light a
+pillar hides (the glossy floor's reflections went black). In motion, a surface that crosses
+into a froxel with other heads converts its history (`stochastic_shift`) instead of starting
+over, which made the froxel grid flicker. The cluster lists hold 1,024 lights (at 256 the
+stress scene lost most of its light, in the reference too). `--noise`, `MAX_CLUSTER_LIGHTS =
+10000` build of `33ff758` / this change; "blocks" is the 16x16 blocks a frame that change by
+more than a level beyond the reference's own change:
+
+| Case | Error | Std | Bias | Block error | Blocks |
+|---|---:|---:|---:|---:|---:|
+| Stress, still view 0 | 1.56 / 1.51 | 1.04 / 0.89 | 1.06 / 1.06 | 0.82 / 0.75 | 33 / 10 |
+| Stress, still view 2 | 1.43 / 1.37 | 0.99 / 0.84 | 0.95 / 0.95 | 0.66 / 0.56 | 23 / 4 |
+| Stress, still view 4 | 1.17 / 1.17 | 0.82 / 0.66 | 0.69 / 0.69 | 0.61 / 0.53 | 18 / 2 |
+| Stress, camera path from 0 | 2.67 / 2.40 | - | 0.66 / 0.69 | 2.06 / 1.99 | - |
+| Stress, camera path from 8 | 1.75 / 1.59 | - | 0.50 / 0.51 | 1.99 / 2.02 | - |
+
+Tried and not in: sampling every light (no exact heads, the history holding all local light)
+cut still blocks further but lagged in motion (camera path from 0: error 4.85); plain every
+N-th probing of the list (MegaLights' fallback) doubled the noise without importance; four
+draws instead of eight (still error 1.71); a shorter glossy history clipped to its neighbours
+(within noise). Shading the history conversion inside compose cost every pixel registers
+(0.3 ms of lighting), so it is a pass of its own (0.02 ms).
+
+Cost, `--scene scenes/stress.lscene --bench --stochastic`, 1080p, medians: lighting 1.01 /
+1.65 ms, clusters 0.23 / 0.25 ms, history, filter and tile lists 0.45 / 0.47 ms, GPU frame
+3.59 / 4.53 ms. The draws cost most of it (8 per pixel, 0.1 ms each): the next step for cost
+is still quarter-rate sampling.

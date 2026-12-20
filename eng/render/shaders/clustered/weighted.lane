@@ -1,0 +1,312 @@
+// Pass clusters with Lighting.stochastic (common.lane describes the clustering passes):
+// the clusters' lists as clusters.lane makes them, and with them
+// - the cluster's four most important lights (its heads), which compose shades exactly;
+// - the importance of the others to the cluster, as a running sum (the cluster's CDF),
+//   which each pixel draws from with its own blue noise (deferred.shade). A table of
+//   draws shared by the cluster made whole clusters brighten and darken together.
+import eng.render.data;
+import eng.render.shaders.common;
+
+// Last frame's heads rank this much higher when the four are picked again. Any four keep
+// the estimate unbiased (the rest are sampled with their true weights), but a cluster
+// whose four change starts its history over (deferred.exact_tag): as the camera moves,
+// near-equal lights would trade places and the cluster flicker.
+pub const STICKY: f32 = 2.0;
+pub const NO_HEAD: u32 = 0xFFFF;
+
+// Estimate squared spot falloff at the center and at the most favorable
+// direction in the box's bounding sphere. The latter keeps grazing beams
+// represented even when the center is completely outside the cone.
+spmd fn cone_weight(
+    light: varying data.Light,
+    pos: varying f32x3,
+    b: uniform Box,
+    rows: uniform common.ViewRows,
+) -> varying f32
+{
+    let dir = data.unpack_normal(light.direction);
+    let axis = f32x3(dot(rows.x.xyz, dir), dot(rows.y.xyz, dir), dot(rows.z.xyz, dir));
+    let cone = data.unpack_half2(light.cone);
+    let half_size = (b.hi - b.lo) * 0.5;
+    let delta = (b.hi + b.lo) * 0.5 - pos;
+    let d2 = dot(delta, delta);
+    let r2 = dot(half_size, half_size);
+    let axial = dot(axis, delta);
+    let center = clamp(axial / max(sqrt(d2), 1.0e-6), -1.0, 1.0);
+    // Outside the sphere the nearest angle to the axis is the center
+    // angle minus asin(radius/distance), clamped to zero.
+    var best: varying f32 = 1.0;
+    let tangent = sqrt(max(d2 - r2, 0.0));
+    if (d2 > r2 && axial < tangent)
+    {
+        let radial = sqrt(max(d2 - axial * axial, 0.0));
+        best = (axial * tangent + radial * sqrt(r2)) / d2;
+    }
+    let mid = clamp(center * cone.x + cone.y, 0.0, 1.0);
+    let edge = clamp(best * cone.x + cone.y, 0.0, 1.0);
+    return 0.75 * mid * mid + 0.25 * edge * edge;
+}
+
+spmd fn importance(
+    v: varying data.ViewLight,
+    b: uniform Box,
+    lights: uniform []const data.Light,
+    rows: uniform common.ViewRows,
+) -> varying f32
+{
+    let s = v.sphere;
+    let d = clamp(s.xyz, b.lo, b.hi) - s.xyz;
+    let d2 = dot(d, d);
+    let radius2 = s.w * s.w;
+    let q = d2 / max(radius2, 1.0e-12);
+    var power = v.power;
+    // The open-ended last slice has no finite bounding sphere.
+    if (any(v.info.spot == 1) && b.hi.z < FAR_DEPTH)
+    {
+        if (v.info.spot == 1) { power *= cone_weight(gather(lights, v.row), s.xyz, b, rows); }
+    }
+    // Bound near-field importance, retain support even at the range boundary.
+    return select(d2 <= radius2, max(1.0e-6, power * (1.0 - q * q) / (0.25 + d2)), 0.0);
+}
+
+// A workgroup per cluster, as clusters: the lights that touch its box, in order, up to
+// MAX_CLUSTER_LIGHTS; its heads at CLUSTER_HEADS_AT; and the running sum of the listed
+// lights' importance, the heads' 0, at CLUSTER_CDF_AT (each an f32 in two u16s, low half
+// first), with its guide at CLUSTER_GUIDE_AT. Two walks over the visible lights: the heads
+// and the sum the list will come to, then the list.
+pub kernel weighted_clusters(
+    header: *const data.FrameHeader,
+    lighting: *const data.LightingHeader,
+    visible: []const data.ViewLight,
+    visible_count: *const u32,
+    cluster_counts: []u32,
+    cluster_lights: []u16,
+    lights: []const data.Light,
+) grid(1) group(64)
+{
+    group_shared var counts: [CLUSTER_GROUP / 4]u32;
+    group_shared var masses: [CLUSTER_GROUP / 4]f32;
+    group_shared var best_ranks: [CLUSTER_GROUP]f32;   // each subgroup's four best
+    group_shared var best_rows: [CLUSTER_GROUP]u32;
+    let c = group_id.x;
+    if (c >= data.CLUSTERS) { return; }
+    let rows = common.view_rows(header.view.view_proj);
+    let box = cluster_box(lighting.cluster, rows, c);
+    let n = min(slice(visible_count, 1)[0], trunc(u32, len(visible)));
+    let first = c * data.MAX_CLUSTER_LIGHTS;
+    let heads_at = data.CLUSTER_HEADS_AT + c * 4;
+
+    // The heads: each lane's four best by rank (importance, STICKY for last frame's), then
+    // the subgroup's, then the group's. Equal ranks go to the lower row.
+    let prev = u32x4(
+        u32(cluster_lights[heads_at]),
+        u32(cluster_lights[heads_at + 1]),
+        u32(cluster_lights[heads_at + 2]),
+        u32(cluster_lights[heads_at + 3]),
+    );
+    var top = f32x4(0.0);
+    var ids = u32x4(NO_HEAD);
+    var lane_mass: f32 = 0.0;   // all the lane's lights' importance
+    for (chunk in 0..(n + CLUSTER_GROUP - 1) / CLUSTER_GROUP)
+    {
+        let i = chunk * CLUSTER_GROUP + local_id.x;
+        if (i < n)
+        {
+            let v = visible[i];
+            if (sphere_touches_box(v.sphere, box.lo, box.hi))
+            {
+                let w = importance(v, box, lights, rows);
+                lane_mass += w;
+                let was = v.row == prev.x || v.row == prev.y || v.row == prev.z || v.row == prev.w;
+                let rank = select(was, w * STICKY, w);
+                let a = rank > top.x;
+                let h = rank > top.y;
+                let j = rank > top.z;
+                let last = rank > top.w;
+                ids = u32x4(
+                    select(a, v.row, ids.x),
+                    select(a, ids.x, select(h, v.row, ids.y)),
+                    select(h, ids.y, select(j, v.row, ids.z)),
+                    select(j, ids.z, select(last, v.row, ids.w)),
+                );
+                top = f32x4(
+                    max(rank, top.x),
+                    max(min(rank, top.x), top.y),
+                    max(min(rank, top.y), top.z),
+                    max(min(rank, top.z), top.w),
+                );
+            }
+        }
+    }
+    let sub_mass = reduce_add(lane_mass);
+    if (lane_id == 0) { masses[subgroup_id] = sub_mass; }
+    for (k in 0..u32(4))
+    {
+        let best = reduce_max(top.x);
+        let row = reduce_min(select(top.x == best, ids.x, NO_HEAD));
+        if (lane_id == 0)
+        {
+            best_ranks[subgroup_id * 4 + k] = best;
+            best_rows[subgroup_id * 4 + k] = select(best > 0.0, row, NO_HEAD);
+        }
+        if (top.x == best && ids.x == row)
+        {
+            top = f32x4(top.y, top.z, top.w, 0.0);
+            ids = u32x4(ids.y, ids.z, ids.w, NO_HEAD);
+        }
+    }
+    group_barrier();
+    // The sum the list's running sum will come to (but rounding, and lights past the cap):
+    // all lights' importance but the heads'. The guide's parts divide it.
+    var whole: f32 = 0.0;
+    for (g in 0..CLUSTER_GROUP / lane_count) { whole += masses[g]; }
+    var head_rank = f32x4(0.0);
+    var head = u32x4(NO_HEAD);
+    for (g in 0..CLUSTER_GROUP / lane_count * 4)
+    {
+        let r = best_ranks[g];
+        let id = best_rows[g];
+        let a = r > head_rank.x || (r == head_rank.x && r > 0.0 && id < head.x);
+        let h = r > head_rank.y || (r == head_rank.y && r > 0.0 && id < head.y);
+        let j = r > head_rank.z || (r == head_rank.z && r > 0.0 && id < head.z);
+        let last = r > head_rank.w || (r == head_rank.w && r > 0.0 && id < head.w);
+        head = u32x4(
+            select(a, id, head.x),
+            select(a, head.x, select(h, id, head.y)),
+            select(h, head.y, select(j, id, head.z)),
+            select(j, head.z, select(last, id, head.w)),
+        );
+        head_rank = f32x4(
+            select(a, r, head_rank.x),
+            select(a, head_rank.x, select(h, r, head_rank.y)),
+            select(h, head_rank.y, select(j, r, head_rank.z)),
+            select(j, head_rank.z, select(last, r, head_rank.w)),
+        );
+    }
+    for (k in 0..u32(4))
+    {
+        let r = select(k == 0, head.x, select(k == 1, head.y, select(k == 2, head.z, head.w)));
+        let rank = select(
+            k == 0,
+            head_rank.x,
+            select(k == 1, head_rank.y, select(k == 2, head_rank.z, head_rank.w)),
+        );
+        let was = r == prev.x || r == prev.y || r == prev.z || r == prev.w;
+        if (r != NO_HEAD) { whole -= select(was, rank / STICKY, rank); }
+    }
+    group_barrier();   // (masses is reused below)
+
+    var total: u32 = 0;
+    var mass: f32 = 0.0;
+    for (chunk in 0..(n + CLUSTER_GROUP - 1) / CLUSTER_GROUP)
+    {
+        if (total >= data.MAX_CLUSTER_LIGHTS) { break; }
+        let i = chunk * CLUSTER_GROUP + local_id.x;
+        var hit = false;
+        var row: u32 = 0;
+        var w: f32 = 0.0;
+        if (i < n)
+        {
+            let v = visible[i];
+            hit = sphere_touches_box(v.sphere, box.lo, box.hi);
+            row = v.row;
+            let is_head = row == head.x || row == head.y || row == head.z || row == head.w;
+            if (hit && !is_head) { w = importance(v, box, lights, rows); }
+        }
+        let one = u32(u1(hit));
+        let rank = prefix_add(one);
+        let gang = reduce_add(one);
+        let w_rank = prefix_add(w);
+        let w_gang = reduce_add(w);
+        if (lane_id == 0)
+        {
+            counts[subgroup_id] = gang;
+            masses[subgroup_id] = w_gang;
+        }
+        group_barrier();
+        var before: u32 = 0;
+        var all: u32 = 0;
+        var w_before: f32 = 0.0;
+        var w_all: f32 = 0.0;
+        for (g in 0..CLUSTER_GROUP / lane_count)
+        {
+            let k = counts[g];
+            let m = masses[g];
+            if (g < subgroup_id)
+            {
+                before += k;
+                w_before += m;
+            }
+            all += k;
+            w_all += m;
+        }
+        let at = total + before + rank;
+        if (hit && at < data.MAX_CLUSTER_LIGHTS)
+        {
+            scatter(cluster_lights, first + at, trunc(u16, row));
+            let sum = mass + w_before + w_rank + w;
+            // the guide's parts whose start falls in this light's span
+            if (w > 0.0 && whole > 0.0)
+            {
+                let scale = f32(data.CLUSTER_GUIDE) / whole;
+                var g = u32(max(ceil((sum - w) * scale), 0.0));
+                while (g < data.CLUSTER_GUIDE && f32(g) < sum * scale)
+                {
+                    scatter(
+                        cluster_lights,
+                        data.CLUSTER_GUIDE_AT + c * data.CLUSTER_GUIDE + g,
+                        trunc(u16, at),
+                    );
+                    g += 1;
+                }
+            }
+            let bits = bitcast(u32, sum);
+            let cdf = data.CLUSTER_CDF_AT + 2 * (first + at);
+            scatter(cluster_lights, cdf, trunc(u16, bits));
+            scatter(cluster_lights, cdf + 1, trunc(u16, bits >> 16));
+        }
+        total += all;
+        mass += w_all;
+        group_barrier();
+    }
+    if (local_id.x == 0)
+    {
+        cluster_counts[c] = min(total, data.MAX_CLUSTER_LIGHTS);
+        cluster_lights[heads_at] = trunc(u16, head.x);
+        cluster_lights[heads_at + 1] = trunc(u16, head.y);
+        cluster_lights[heads_at + 2] = trunc(u16, head.z);
+        cluster_lights[heads_at + 3] = trunc(u16, head.w);
+        let before = data.CLUSTER_PREVIOUS_HEADS_AT + c * 4;
+        cluster_lights[before] = trunc(u16, prev.x);
+        cluster_lights[before + 1] = trunc(u16, prev.y);
+        cluster_lights[before + 2] = trunc(u16, prev.z);
+        cluster_lights[before + 3] = trunc(u16, prev.w);
+    }
+}
+
+// A cluster's heads (weighted_clusters), rows; NO_HEAD none. At CLUSTER_HEADS_AT this
+// frame's, at CLUSTER_PREVIOUS_HEADS_AT last frame's.
+pub spmd fn cluster_heads(
+    cluster_lights: uniform []const u16,
+    from: uniform u32,
+    c: varying u32,
+) -> varying u32x4
+{
+    let at = from + c * 4;
+    return u32x4(
+        u32(gather(cluster_lights, at)),
+        u32(gather(cluster_lights, at + 1)),
+        u32(gather(cluster_lights, at + 2)),
+        u32(gather(cluster_lights, at + 3)),
+    );
+}
+
+// The running importance of a cluster's light k (weighted_clusters), at first + k.
+pub spmd fn cluster_cdf(cluster_lights: uniform []const u16, at: varying u32) -> varying f32
+{
+    let k = data.CLUSTER_CDF_AT + 2 * at;
+    return bitcast(
+        f32,
+        u32(gather(cluster_lights, k)) | (u32(gather(cluster_lights, k + 1)) << 16),
+    );
+}

@@ -205,9 +205,9 @@ At a million objects the LOD split is about 44,600 / 300 / 2,200 / 266,500 draws
 **Clusters.** The view is cut into 16 × 9 screen tiles and 24 depth slices, exponential from 0.5 to 500 units (the first slice reaches the camera and the last infinity: the projection has no far plane). Two compute passes list each cluster's lights:
 
 - **`light_cull`**, one workgroup: walks the live rows a group's width at a time, keeps the lights that are shown, have a radius and touch the view frustum, and writes them in view space, compacted in row order (a prefix sum per chunk), with their count. Each visible row caches luminance and light flags so the stochastic distribution only needs to fetch full light records for spots.
-- **`clusters`**, a workgroup per cluster (3,456): the cluster's box in view space (from the tile's sides in NDC at the slice's two depths, for `camera.perspective`'s reverse-Z infinite projection) against every visible light's sphere, 64 lights at a time; the ones that touch it go into the cluster's own list of 256, in row order (a prefix sum across the group, as `build_draws` compacts draws).
+- **`clusters`**, a workgroup per cluster (3,456): the cluster's box in view space (from the tile's sides in NDC at the slice's two depths, for `camera.perspective`'s reverse-Z infinite projection) against every visible light's sphere, 64 lights at a time; the ones that touch it go into the cluster's own list of 1,024, in row order (a prefix sum across the group, as `build_draws` compacts draws).
 
-Lane has no GPU atomics yet, so a cluster's list is a fixed slot of its own rather than a range of one shared pool: 1.7 MB for every cluster at 256 lights. A cluster with more lights keeps its first 256.
+Lane has no GPU atomics yet, so a cluster's list is a fixed slot of its own rather than a range of one shared pool: 7 MB for every cluster at 1,024 lights (and with stochastic lighting 14 MB more for the running sums, below). A cluster with more lights keeps its first 1,024. At 256 the stress scene's froxels lost most of their light, in the exact reference too.
 
 **Stochastic local lights.** Set `Lighting.stochastic` (the editor's Render Settings >
 Local Lights, saved with the scene; `samples/sponza --stochastic` or L). Its cost per pixel
@@ -215,51 +215,39 @@ stays flat as lights grow: froxels with more than eight lights shade four exact 
 sampled lights, accumulated over frames, in the spirit of Epic's MegaLights (Narkowicz and
 Costa, SIGGRAPH 2025), with shadow maps for visibility. A frame, in order:
 
-1. `distribute` (in place of `clusters`): each dense froxel's four brightest lights and a
-   64-slot table weighted by importance.
-2. `compose`: the exact lights, then four draws from one reservoir of candidates (the
-   pixel's screen tile's visible light list from last frame and two table slots a quarter),
-   scored by GGX luminance and shaded with shadows (Per-pixel sampling, below). The sampled
-   light goes to `stoch_tail`, the two brightest picks to `stoch_picks`.
-3. `stochastic_resolve`: the history (Stochastic history, below).
-4. `stochastic_filter`: the history, filtered where still noisy, into HDR.
-5. `stochastic_tiles`: the next frame's visible light lists from the picks.
+1. `weighted_clusters` (in place of `clusters`): the same lists, and for each froxel its
+   four most important lights (its heads) and the others' importance as a running sum.
+2. `compose`: the heads, shaded exactly, then four draws from one reservoir of candidates
+   (the pixel's screen tile's visible light list from last frame and eight lights drawn
+   from the froxel's running sum), scored by GGX luminance through their shadow and shaded
+   with shadows (Per-pixel sampling, below). The sampled light goes to `stoch_tail`, the
+   two brightest picks to `stoch_picks`.
+3. `stochastic_shift`: for surfaces that moved into a froxel with other heads, what their
+   history needs to match the new heads (Stochastic history, below).
+4. `stochastic_resolve`: the history.
+5. `stochastic_filter`: the history, filtered where still noisy, into HDR.
+6. `stochastic_tiles`: the next frame's visible light lists from the picks.
 
 It switches between frames: its pipelines and targets are made the first frame it is on,
-and frames with it off have none of its passes. `distribute` uses the same froxel bounds as
-`clusters` and counts all intersecting lights, including beyond 256. Up to eight lights
-retain the reference list and shading order. Denser froxels reuse the list storage for
-four exact rows and a 64-slot table of weighted draws from the remaining lights.
+and frames with it off have none of its passes. A froxel with up to eight lights shades
+them all, in list order, as the reference does.
 
-One subgroup builds each froxel. Lanes scan contiguous ranges of visible lights,
-ranking by luminance times a range window over squared distance to the box, softened
-near zero. Four subgroup reductions merge the lanes' sorted lists of four winners.
-Ties prefer earlier rows. Each lane sums the weights it evicted and the weights of
-its remaining candidates outside the global top four. An ordered prefix sum divides
-the 64 tail slots among lanes. Each lane revisits its own range to fill its slots
-in light order using the same random offset per frame and froxel. The resulting
-draws are evenly spaced in the tail's cumulative weight distribution. Each slot
-carries a row and the correction `sum(weights) / (4 * weight)`. A pixel uses blue noise
-to choose a common offset within each quarter of the table and evaluates those four
-slots, allowing repeated rows. This bounds local evaluations at eight. Distribution
-construction still scales with visible light count.
+**Weighted clusters** (`shaders/clustered/weighted.lane`), a workgroup per froxel, walk the
+visible lights twice. The first walk ranks every light that touches the froxel's box by
+importance (luminance times a range window over the squared distance to the box, softened
+near zero; for spots, the cone's falloff, 75% at the box's center and 25% in the best
+direction of its bounding sphere, so a partial beam keeps a chance) and keeps the four
+best as the heads: each lane its own four, then the subgroup's by four reductions, then
+the group's. Last frame's heads rank twice as high (`clustered.STICKY`), so near-equal
+lights do not trade places as the camera moves. The second walk writes the list, as
+`clusters` does, and the running sum of the importance of every listed light but the heads
+(`data.CLUSTER_CDF_AT`, an f32 in two u16s), with a guide to it: for each of 64 equal parts
+of the sum, the first light whose span reaches it (`data.CLUSTER_GUIDE_AT`). This frame's
+heads and last frame's are kept beside it (`CLUSTER_HEADS_AT`, `CLUSTER_PREVIOUS_HEADS_AT`).
+The importance knows nothing of the surface; the pixel's scores do (below).
 
-Spotlights use the same packed axis and squared angular falloff as surface lighting.
-The weight blends the falloff at the box center (75%) with the best direction in
-its bounding sphere (25%). This gives partial beams a chance even when the center
-is dark. The infinite last slice keeps distance-only weighting. All sphere hits keep
-a positive weight floor. Only the sampling distribution changes, including the choice
-of four exact lights. The surface shader still computes the true falloff at each pixel.
-
-The table and `clustered.tail_sample` have no dependency on the G-buffer. Occlusion
-and glossy surfaces can still give high variance. Neighboring pixels share
-the table and can show correlated noise. Sun lighting and local shadow scheduling are unchanged.
-
-**Per-pixel sampling.** The froxel's table weighs lights by distance to the froxel's
-box and knows nothing of the surface: a light seen only in a glossy floor's reflection
-can get no slot at all, and its reflection stopped at froxel edges. Each pixel of a dense
-froxel therefore picks its four sampled lights itself, from one weighted reservoir
-(MegaLights' sampling):
+**Per-pixel sampling.** Each pixel of a dense froxel picks its four sampled lights itself,
+from one weighted reservoir (MegaLights' sampling):
 
 - **Visible light lists.** `stochastic_tiles` (`shaders/clustered/tiles.lane`, a
   workgroup per 8x8 screen tile) counts the lights the tile's pixels' picks lit this frame
@@ -267,21 +255,25 @@ froxel therefore picks its four sampled lights itself, from one weighted reservo
   keeps the 8 most picked, after the clusters' lists in `cluster_lights`
   (`data.LIGHT_TILES_AT`). Next frame a pixel reprojects (camera motion) to last frame's
   tiles and reads one of the four nearest by bilinear weight with blue noise, so the lists
-  blend at tile edges. Every light on it is a sure candidate; a light found once stays
-  found.
-- **Table candidates.** `deferred.CANDIDATES` (2) evenly spaced slots from each quarter of
-  the froxel's table, each weighted 1 / (its expected count among them); a light on the
-  visible list is left out of these, so each light counts once. The froxel's four exact
-  lights stay exact (and off the lists).
-- **Scores.** Each candidate scores the luminance of the shading GGX BRDF, unshadowed, as
-  MegaLights weighs lights (a Blinn-Phong lobe without Fresnel missed grazing
-  reflections). Four draws are kept in proportion, each from one blue-noise value warped
-  as candidates pass (Ogaki 2021; dithered across the four, Georgiev et al. 2016), and
-  shaded in full with shadows, weighted total / (4 x score): resampled importance
-  sampling, unbiased.
-
-A froxel's exact lights stay from frame to frame unless another is twice as important
-(`clustered.STICKY`): a change of exact lights restarts the froxel's history (below).
+  blend at tile edges. Every light on it is a sure candidate; a light found once in a
+  glossy reflection (which the froxel's importance ranks low) stays found.
+- **Drawn candidates.** `deferred.PROBES` (8) lights drawn from the froxel's running sum,
+  stratified by the pixel's own blue noise (draw k takes the light whose span holds
+  (k + noise) / 8 of the sum; the guide finds it in a step or two), each weighted 1 / (its
+  expected count among them). Neighbouring pixels draw different lights, so the noise is the
+  pixel's own. A shared table of draws per froxel, rebuilt every frame with one random
+  offset, made whole froxels brighten and darken together (16x16 blocks jumping by up to 3.7
+  levels on a still frame). A light on the visible list, or a head, is left out of these, so
+  each light counts once.
+- **Scores.** Each candidate scores the luminance of the shading GGX BRDF, as MegaLights
+  weighs lights (a Blinn-Phong lobe without Fresnel missed grazing reflections), times the
+  light's shadow where it casts one (`deferred.SHADOWED_SCORE`: never below 5% of the
+  unshadowed score, so every light that can reach the pixel keeps a chance). Unshadowed, a
+  bright light behind a pillar took most of a pixel's draws, each lit nothing, and the
+  floor's reflections went black that frame. Four draws are kept in proportion, each from
+  one blue-noise value warped as candidates pass (Ogaki 2021; dithered across the four,
+  Georgiev et al. 2016), and shaded in full with shadows, weighted total / (4 x score):
+  resampled importance sampling, unbiased.
 
 **Stochastic history.** SMAA T2x averages at most two frames, after tone mapping,
 and none in fast motion, so it is no accumulator. With `Lighting.stochastic`, compose
@@ -293,9 +285,16 @@ sun and the environment never enter a history. `stochastic_resolve`
 
 - takes the mean of the 3x3 neighbours at the pixel's depth
   with the same exact lights: each froxel picks its own four, so its sampled part is a
-  different sum of lights. Compose tags sampled pixels with a hash of the froxel's exact
-  rows (`deferred.exact_tag`, in the tail's alpha), and history taps with another tag are
-  dropped too; mixing them left froxel-shaped seams in motion;
+  different sum of lights. Compose tags sampled pixels with a hash of the froxel's heads
+  (`deferred.exact_tag`, in the tail's alpha);
+- converts a history with another tag when it is the tag of the heads the surface had
+  last frame: `stochastic_shift` (`deferred.shift_fs`) finds the froxel the surface was in
+  (reprojection) and its heads then, and writes what the history gains (the old heads that
+  are not new, less the new that were not old, shaded exactly, over the reflectance) with
+  the old tag. Such a history keeps at most 4 frames (`MOVED_AGE`: it lags the view). Other
+  tags are dropped. Dropping every other tag restarted the history wherever a surface
+  crossed a froxel's edge: in motion the froxel grid flickered. In its own pass: shading up
+  to eight lights in compose cost every pixel registers (0.3 ms of lighting);
 - reprojects last frame's accumulation with the G-buffer motion, unjittered (the
   raster jitter only moves samples within the pixel), from the pixel's own texel
   when it is still and bilinearly in motion, dropping taps whose view depth (the
@@ -315,7 +314,8 @@ sun and the environment never enter a history. `stochastic_resolve`
   out over the 16 frames instead;
 - blends in the frame with weight 1 / age, up to 16 frames; young pixels blend
   the neighbours' mean instead of their own sample;
-- writes the accumulation, its tag and its age into an RGBA16F history pair.
+- writes the accumulation, its tag and its age into an RGBA16F history pair (`stoch_shift`
+  is a third RGBA16F target).
 
 `stochastic_filter` then adds it to HDR (blending one, one), times the reflectance, filtered
 where it is still noisy and never written back (MegaLights' order: the history stays sharp).
