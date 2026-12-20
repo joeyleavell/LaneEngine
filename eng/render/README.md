@@ -1,6 +1,6 @@
 # eng.render
 
-A GPU-driven renderer with a fixed frame, on Lane's GPU library (`std.gpu`, Lane's spec §9.3): no Vulkan in the engine. It draws a G-buffer (albedo + roughness, octahedral normals, metalness, reverse-Z depth) from textured materials (BC7 / BC5, bindless), and lights it: a sun with four cascaded shadow maps, and up to 65,536 point and spot lights, culled into clusters. Each frame the GPU culls every object against the view frustum (and against each shadow cascade), picks its level of detail from its size on screen, and compacts the visible ones into one indirect multi-draw; it lists the lights that touch each cluster of the view and shades every pixel with the lights of its cluster. The CPU does the same few steps whatever the scene holds.
+A GPU-driven renderer with a runtime frame graph, on Lane's GPU library (`std.gpu`, Lane's spec §9.3): no Vulkan in the engine. It draws a G-buffer (albedo + roughness, octahedral normals, metalness, reverse-Z depth) from textured materials (BC7 / BC5, bindless), and lights it: a sun with four cascaded shadow maps, and up to 65,536 point and spot lights, culled into clusters. Each frame the GPU culls every object against the view frustum (and against each shadow cascade), picks its level of detail from its size on screen, and compacts the visible ones into one indirect multi-draw; it lists the lights that touch each cluster of the view and shades every pixel with the lights of its cluster. The CPU does the same few steps whatever the scene holds.
 
 `samples/lights`: 40,000 objects on a ground, 10,000 moving point lights (2,900 in view), a low sun through four shadow cascades, shown here before HDR and GTAO:
 
@@ -19,8 +19,8 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one Lane m
 | Module | What | Compiles today |
 |---|---|---|
 | `data` | Every GPU table and per-frame struct, defined once; packing helpers (host encode, GPU decode) | yes, tested |
-| `graph` | Frame-graph description and `bake`, which computes every barrier and layout transition at compile time, as `gpu.Stages` / `gpu.Access` / `gpu.Layout` | yes, tested |
-| `frame` | This renderer's passes and resources, and its baked variants `GBUFFER`, `GBUFFER_READBACK`, `LIT`, `LIT_READBACK`, `LIT_PRESENT` and `PRESENT_2D` | yes, tested |
+| `graph` | Frame-graph description and `bake`, which computes every barrier and layout transition for the active passes as `gpu.Stages` / `gpu.Access` / `gpu.Layout` | yes, tested |
+| `frame` | `build(Config)` assembles the active passes and their resource accesses, then calls `graph.bake` | yes, tested |
 | `shaders/scene` | Keeping the GPU's scene tables current: `apply_updates.lane` (compute) | yes, tested on the interpreter, AVX2 and the GPU |
 | `shaders/culling` | Which objects are drawn, at which LOD, as a compact draw list: `cull.lane`, `scan.lane` (`scan_blocks`), `build_draws.lane` (compute); shared constants and the overview in `common.lane` | yes, tested on the interpreter, AVX2 and the GPU |
 | `shaders/common` | Fullscreen triangle and stage types, view transforms, reprojection and sRGB conversion | yes |
@@ -84,11 +84,11 @@ A material row (`data.Material`, 16 bytes) holds factors and **bindless indices*
 - **`render.add_materials`** takes rows with bindless indices of images the caller made (and 0 for none); `data.material(color, roughness, metalness)` makes a row with factors only.
 - **Normal maps** use a tangent frame from screen-space derivatives of the world position and the UV (Schüler's cotangent frame, `perturb` in `shaders/deferred/gbuffer.lane`): the vertex streams carry no tangents (glTF's `TANGENT` is not stored). The map's X and Y are BC5; Z is rebuilt. glTF's +Y is up in the image, toward decreasing v. Without UV derivatives (no UVs, a degenerate triangle) the surface normal is kept.
 - `samples/model --capture prefix` renders an asset once without a window and writes these targets as PNGs (albedo, normal, metalness, roughness).
-- **`render.clear_scene`** empties the scene (every vertex, index, mesh, material and object row is free again, and `add_asset`'s images are destroyed; lights and settings stay), waiting for the GPU. It is for a renderer that draws one thing at a time: `eng.assetdb`'s thumbnail thread renders each asset with a headless renderer of its own (`lit`, `readback`, 256 × 256), so the main renderer's fixed frame graph is untouched. `add_asset` keeps the images' handles for it (`texture_images`, a slice in the renderer's arena).
+- **`render.clear_scene`** empties the scene (every vertex, index, mesh, material and object row is free again, and `add_asset`'s images are destroyed; lights and settings stay), waiting for the GPU. It is for a renderer that draws one thing at a time: `eng.assetdb`'s thumbnail thread renders each asset with a headless renderer of its own (`lit`, `readback`, 256 × 256), so the main renderer's frame graph is untouched. `add_asset` keeps the images' handles for it (`texture_images`, a slice in the renderer's arena).
 
 ## The frame
 
-Only the editor uses LIT_PRESENT_EDITOR. After SMAA blending it replays the
+With editor picking enabled, the renderer replays the
 visible indirect draws with unjittered positions and a separate reverse-Z depth
 target. R32_UINT stores the renderer row plus one, with zero for background.
 A compute dispatch reads one requested texel into the frame slot’s stats buffer.
@@ -107,9 +107,9 @@ anti-aliased lines from the world position's derivatives. Each level of ten
 fades out as its cells shrink below 12 pixels, and the next one fades in, so
 the grid never aliases toward the horizon. It is hidden where the ID pass's
 depth is nearer, and limited to `EditorGrid.rect`. `step` 0 turns it off. The
-editor sets `r.grid` every frame; nothing is recorded again.
+editor sets `r.grid` every frame.
 
-The lit frame (`LIT_PRESENT` in a window; `LIT` and `LIT_READBACK` without one), runs these passes every frame:
+A fully enabled lit frame runs these passes in order. The output path depends on the renderer mode.
 
 ```
 apply_updates   compute    objects  ← this slot's object updates
@@ -137,26 +137,26 @@ smaa_edges      graphics   color edge detection in perceptual sRGB
 smaa_weights    graphics   orthogonal + diagonal + corner weights (AreaTex / SearchTex)
 smaa_blend      graphics   SMAA 1x neighborhood blending into alternating SDR target
 taa             graphics   SMAA T2x 2-phase perceptual resolve -> sRGB swapchain or lit image
-[overlay]       graphics   UI on the same attachment, timed separately (LIT_PRESENT)
-[present]       -          swapchain image → presentation    (LIT_PRESENT)
-[readback]      transfer   the lit image → host-visible buffer  (LIT_READBACK)
+[overlay]       graphics   UI on the same attachment, timed separately (window)
+[present]       -          swapchain image → presentation    (window)
+[readback]      transfer   the lit image → host-visible buffer  (headless capture)
 stats / host    -          stats (and readback) → the CPU, after the frame's semaphore
 ```
 
-The G-buffer frames (`GBUFFER`, `GBUFFER_READBACK`, used by `samples/gbuffer` and `samples/model --capture`) stop after `gbuffer` (and copy albedo, normals and metalness out).
+The G-buffer frames (used by `samples/gbuffer` and `samples/model --capture`) stop after `gbuffer` (and copy albedo, normals and metalness out).
 
-- **Baked at compile time.** `graph.bake` walks the passes twice: once to learn the state a frame leaves things in, once to produce the steady-state barriers. The result is a `const`; see `frame.lane`'s tests for what it produces. Each lit graph has a corresponding `_DIRECT` variant for hard and PCF sun shadows. Changing modes waits for idle and re-records the frame command buffers with the selected graph and pipeline.
-- **Recorded once.** Each frame slot's command buffer is recorded at startup and resubmitted every frame. Kernels dispatch over the tables' full capacity, and lanes past the live count turn off, so nothing in a command buffer depends on the scene.
-- **In a window.** The swapchain image is a graph resource of its own kind: every frame starts with a newly acquired image (its first barrier chains from the acquire semaphore's color-output stage) and ends in `present`. There is one recorded command buffer per frame slot and swapchain image; `end_frame` acquires, submits the buffer for that slot and image (waiting on the slot's acquire semaphore, signaling the timeline and the image's render semaphore) and presents. A resize, or an out-of-date or suboptimal swapchain, waits for the GPU, makes the swapchain and targets again and records every buffer again.
-- **The CPU's frame:** wait for the slot, append updates, write the header (view and counts), `gpu.submit`. 1024 objects with 64 updates a frame cost **≈40–60 µs** per frame on the CPU, and it is the same work every frame. In `samples/window`, with all 1024 objects updated every frame (a quaternion each), acquire, submit and present: **≈180–200 µs**, at the display's rate (≈144 fps here).
-- **Validated.** Every sample runs clean under the Khronos validation layer, synchronization validation included; `samples/window --frames 300 --resize` exercises a resize too.
+- **On-demand baking.** At the first `end_frame` and whenever the active features change, `frame.build` assembles the passes. `graph.bake` walks them twice to find the end layouts and then the steady-state barriers. Hard and PCF share a graph and select their pipeline during recording. Changing settings requires no idle wait.
+- **One recording per frame.** `begin_frame` waits for the slot. After acquiring the window image, if any, `end_frame` records that slot's command buffer with `.once` and submits it. The CPU records fixed-size dispatches and indirect draws regardless of the object count.
+- **Layout tracking.** Before pass zero, the renderer transitions persistent images from their tracked layouts to the graph's expected layouts. Unused images retain their layouts. A graph change also synchronizes prior readers whose stages may differ. Resize waits for the GPU and recreates window-sized images in discard layout. The shadow atlas survives. The acquired image follows the graph's separate discard-to-present path.
+- **Optional work.** Zero bloom skips the pyramid and binds HDR as both tone-map inputs. Zero AO strength or radius skips GTAO and its resolve. When TAA still needs prior depth, a depth-only pass writes the history pair using the AO shader's early return. With AA disabled, a display pass converts the raw SDR image for output and the overlay.
+- **Timestamps.** Each submission stores the graph generation in its slot. After a switch, the profiler waits for a matching slot and resets its averages, including when frozen.
 - **A pass several times.** A `graph.PassDesc` has an `arg` (`Graph.args`): the shadow pass is listed four times, with its cascade as the argument, so each cascade has its own barriers and its own timestamp (`render.pass_ns_at`).
 
 ## Culling and LOD
 
 Every mesh has a bounding sphere and up to four LODs, each a range of the mesh's indices over the mesh's one vertex range, with its geometric error in object units (LOD 0 is the full mesh, error 0). `render.add_mesh_lods(&r, positions, attrs, indices, lods: []const data.Lod, bounds: f32x4)` loads one; `render.add_mesh` is the one-LOD case, with the sphere computed from the positions. `shapes.sphere_lods` builds a sphere at several tessellations in one vertex range.
 
-The frame decides what to draw in three compute passes, over the object table's full capacity (lanes past the live count turn off), so the recorded command buffers never change and the CPU never reads a count back:
+The frame decides what to draw in three compute passes, over the object table's full capacity (lanes past the live count turn off), so recording needs no CPU readback of the draw count:
 
 - **`cull`**, a lane per object: the object's world-space sphere (from `pos_scale`, the rotation and the mesh's sphere) against the six frustum planes taken from `view_proj` (with the infinite far plane of `camera.perspective`, the far plane never culls). Then the LOD: the coarsest one whose error, projected at the sphere's nearest view depth, covers at most `lod_error_px` pixels. The verdict goes into `drawn`, and each workgroup's count of visible objects per LOD into `blocks`.
 - **`scan_blocks`**, one workgroup: the blocks' exclusive prefix sum into `offsets`, the total into `count`, and the frame's `DrawStats`.
@@ -164,7 +164,7 @@ The frame decides what to draw in three compute passes, over the object table's 
 
 Lane has no atomics yet, so the compaction is a prefix sum rather than an atomic counter. It costs one extra small dispatch, and the draw list comes out in object order every frame, which an atomic counter would not give.
 
-`render.set_culling(&r, render.Culling{ frustum, lod, lod_error_px })` changes it between frames (a header field, nothing re-recorded). `r.stats` is the `DrawStats` of the last finished frame of this slot (two frames late), and `r.pass_ns` / `render.pass_ns(&r, frame.Pass.cull)` / `r.gpu_ns` its GPU time per pass, from timestamps written after every pass (`Desc.timestamps`, on by default). The editor and lights sample both expose the GPU profiler. It reads individual timestamps in graph order, including the overlay that continues the tone mapping rendering scope. Pass times include the barriers before each pass. The present and host rows cover GPU barriers only.
+`render.set_culling(&r, render.Culling{ frustum, lod, lod_error_px })` changes it between frames (a header field, no graph change). `r.stats` is the `DrawStats` of the last finished frame of this slot (two frames late), and `r.pass_ns` / `render.pass_ns(&r, frame.Pass.cull)` / `r.gpu_ns` its GPU time per pass, from timestamps written after every pass (`Desc.timestamps`, on by default). The editor and lights sample both expose the GPU profiler. It reads individual timestamps in graph order, including the overlay that continues the tone mapping rendering scope. Pass times include the barriers before each pass. The present and host rows cover GPU barriers only.
 
 ### Measured
 
@@ -209,7 +209,7 @@ Lane has no GPU atomics yet, so a cluster's list is a fixed slot of its own rath
 - **Temporal GTAO.** The renderer embeds a scalar 32 x 32 x 32 [spatiotemporal blue noise](https://developer.nvidia.com/blog/rendering-in-real-time-with-spatiotemporal-blue-noise-textures-part-1/) tile for rotation and step jitter. Regenerate it with `python tools/stbn.py`. Each frame a 3x3 depth-aware resolve reprojects the current world point into the last submitted camera, rejects mismatched depths per bilinear tap, clamps history to the local visibility range and retains up to 87.5% history. The two RG16F images alternate with the frame slots and store visibility and current view depth. Camera and rigid object motion come from the G-buffer. Depth rejection estimates the previous distance from camera motion, so fast movement along the view axis can discard history. Resize, scene clear, AO radius/strength changes and temporal toggles invalidate history. Call `render.camera_cut` on camera cuts (it also restarts the shadow split range). Set `Lighting.temporal_ao = false` for spatial filtering with fixed noise. Use `debug_ao` to view visibility and `ao_strength` (default 1) to scale the effect.
 - **SMAA T2x.** Post-tonemap anti-aliasing in perceptual sRGB space: alternates two opposite quarter-pixel jitter offsets (`(-0.25, +0.25)` and `(+0.25, -0.25)`), runs subsample-aware SMAA 1x (color edge detection, orthogonal + diagonal pattern search using CPU-baked 160×560 `AreaTex` and 66×33 `SearchTex`, and neighborhood blending) into an alternating pair of `RGBA8_UNORM` SDR targets, then resolves the current and previous SMAA 1x frames non-recursively (at most 50% history, 3×3 closest-depth velocity dilation, 5-tap Catmull-Rom history in motion, perceptual YCoCg variance clamping, and motion disocclusion rejection) into the sRGB swapchain or lit target before the UI overlay. Static objects reproject from fragment world position in the G-buffer to avoid large-triangle interpolation drift. A cut, resize, debug view or disabled frame invalidates history and passes through cleanly. Set `Lighting.taa = false` or use `--no-taa` in the lights sample for unjittered output. GTAO keeps its own history. GGX roughness filtering uses shaded normal derivatives independently of AA.
 - **Bloom.** Five threshold-free 13-tap reductions with Karis weighting on the first level, then four normalized 3x3 tent reconstructions. The display pass mixes half-resolution bloom into the original at `Lighting.bloom` (0.055). See [Physically Based Bloom](https://learnopengl.com/Guest-Articles/2022/Phys.-Based-Bloom).
-- **Display.** `Lighting.exposure` and `environment_intensity` are linear multipliers defaulting to 1. Set `tone_map` to `.aces` (default, Stephen Hill's fit of the ACES RRT and sRGB ODT) or `.reinhard`. The sRGB target handles encoding. The UI draws after tone mapping. Zero bloom or AO strength disables the contribution but keeps the fixed graph.
+- **Display.** `Lighting.exposure` and `environment_intensity` are linear multipliers defaulting to 1. Set `tone_map` to `.aces` (default, Stephen Hill's fit of the ACES RRT and sRGB ODT) or `.reinhard`. The sRGB target handles encoding. The UI draws after tone mapping.
 
 The lights sample accepts `--rgba16f` and `--float-probe` independently. Use `--4k` for headless 3840x2160 output. Use `--shot FILE` with `--ao`, `--no-ao`, `--no-ibl`, `--no-bloom` or `--reinhard` for comparisons. Add `--no-temporal` for spatial AO or `--fly-shot --frames 32` for a moving camera ending at the same pose. Before temporal AO, with the original RGBA16F targets on an RX 7900 XTX at 1080p with 10,000 lights and shadows, `--bench` measured 1.97 ms median GPU time including 0.193 ms for GTAO, 0.041 ms for bloom and 0.011 ms for tone mapping. The AO resolve now has its own pass.
 
@@ -223,7 +223,7 @@ The lights sample accepts `--rgba16f` and `--float-probe` independently. Use `--
 - **Hard** uses one nearest depth comparison and ignores `shadow_softness`. **PCF** uses a circular 12-tap Vogel disk rotated by frame-locked STBN slice 0. Softness from 0 to 0.06 scales its radius from 1 to 3 texels, with 1.5 at the default. Both modes blend adjacent cascades over the last 10% of each split and fit only that overlap. They skip blocker search, promotion and the SDSM softness floor, writing directly to `shadow_mask` without filter passes or scratch-image barriers.
 - **PCSS (default)** runs `sun_shadow` followed by one `shadow_blur` dispatch. `sun_shadow` runs a fixed 9-load blocker search (1 center tap in cascade `k0` + 8 Vogel-disk taps in the single coarse cascade covering the search radius, 33% wider than max penumbra) and a fixed 12-load single-cascade stochastic-bilinear Vogel-disk PCF (with slope-scaled normal offset, analytic receiver-plane depth bias, nested cascade promotion, and static STBN slice-0 blue noise), outputting `RG8_UNORM` `(visibility, penumbra_px)`. `shadow_blur` filters 16×16 output tiles at native resolution. A four-pixel halo covers the widest five-tap stride on each axis. Tiles with uniform visibility including the halo skip depth and normal reads. Other tiles share linear depth and decoded normals for the tangent-plane and normal-aware Gaussian weights. The horizontal RG8 result stays in workgroup memory for the vertical filter, which writes R8 visibility. `compose` reads the filtered shadow mask with a single `load`. SDSM floors cascade 3's far split to preserve the full PCSS penumbra budget on close pans, and shadows fade smoothly over the last 10% of `Lighting.shadow_distance`.
 
-Shadows off (`Lighting.shadows = false`) keeps the same passes: the cascades' headers say no objects are live, so they cull nothing and draw nothing, and the lighting skips the lookup.
+Shadows off (`Lighting.shadows = false`) drops cascade culling, depth range, shadow draws, mask generation and filtering. Lighting uses full visibility.
 
 | Cascades (debug view) | Light count per cluster (debug view) |
 |---|---|
@@ -231,7 +231,7 @@ Shadows off (`Lighting.shadows = false`) keeps the same passes: the cascades' he
 
 ### Measured before HDR, IBL and GTAO
 
-`samples/lights --bench`: headless at 1920×1080 (the `LIT` frame), 40,000 objects (6 in 7 a sphere with four LODs) and the ground, the camera flying low over the field, the sun at 26° elevation; every light moves every frame (a row update each). Medians of 150 frames after 40 of warm-up, from timestamps, in ms; AMD Radeon RX 7900 XTX.
+`samples/lights --bench`: headless at 1920×1080, 40,000 objects (6 in 7 a sphere with four LODs) and the ground, the camera flying low over the field, the sun at 26° elevation; every light moves every frame (a row update each). Medians of 150 frames after 40 of warm-up, from timestamps, in ms; AMD Radeon RX 7900 XTX.
 
 | Lights (in view) | Shadows | GPU frame | updates | view cull | shadow cull | light cull | clusters | g-buffer | shadows 0 / 1 / 2 / 3 | lighting |
 |---|---|---|---|---|---|---|---|---|---|---|

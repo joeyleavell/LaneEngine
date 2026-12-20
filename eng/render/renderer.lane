@@ -1,15 +1,7 @@
-// eng.render: a GPU-driven renderer with a fixed frame, on std.gpu.
-//
-// Startup creates every buffer, image and pipeline, bakes nothing (the frame
-// graph was baked by the compiler), and records one command buffer per frame
-// slot. A frame then costs the CPU the same few steps whatever the scene:
-//
-//   begin_frame   wait until the slot's previous submit is done
-//   set_object    append a row change to the slot's upload buffer
-//   end_frame     write the frame header (view, counts), submit the slot's
-//                 pre-recorded command buffer (in a window: acquire a swapchain
-//                 image first, submit the buffer recorded for that slot and
-//                 image, and present)
+// eng.render: a GPU-driven renderer on std.gpu.
+// begin_frame waits for the slot before uploads and command buffer reuse.
+// end_frame bakes changed settings, acquires the output and records the slot.
+// Recording cost depends on the active passes, independent of object count.
 //
 // The scene lives in one device-local buffer (eng.render.data's tables); the
 // CPU keeps only counts. Each frame the GPU culls the object table against the
@@ -207,7 +199,7 @@ pub struct Lighting
     temporal_ao: bool = true,
     ao_strength: f32 = 1.0,
     debug_ao: bool = false,
-    shadows: bool = true,           // the sun casts shadows (off: the cascades draw nothing)
+    shadows: bool = true,           // the sun casts shadows
     shadow_distance: f32 = 120.0,   // the view depth the last cascade reaches
     split_lambda: f32 = 0.9,        // cascade splits: 1 logarithmic, 0 uniform
     // the splits cover the depths the pixels cover (a frame slot late), not all of
@@ -274,7 +266,11 @@ pub struct Renderer
     dev: *gpu.Device,
     width: u32,
     height: u32,
-    graph: graph.Graph,   // one of eng.render.frame's baked variants
+    graph: *graph.Graph,
+    graph_cfg: frame.Config,
+    graph_gen: u64,
+    slot_graph_gen: [data.FRAMES]u64,
+    image_layout: [frame.RESOURCE_COUNT]gpu.Layout,
 
     scene: gpu.Buffer,          // device-local: every table (SCENE)
     tables: Tables,
@@ -322,9 +318,9 @@ pub struct Renderer
 
     // Lighting (lit frames)
     hdr_format: gpu.Format,
-    lit: bool,                                     // the graph lights the frame
+    lit: bool,   // the graph lights the frame
     lighting: Lighting,
-    recorded_mode: SunShadowMode,
+
     lit_readback: bool,
     sun_toward: f32x3,                             // unit, toward the sun
     sun_color: f32x3,                              // linear color times intensity
@@ -340,10 +336,7 @@ pub struct Renderer
     range_since: u64,     // the first frame after the last camera_cut
     viewport: f32x4,      // optional active sub-viewport rect (x0, y0, x1, y1) for shadow fitting
 
-    frame_cmds: [data.FRAMES]gpu.CommandBuffer,   // recorded once, submitted every frame
-
-    // Presenting: one command buffer per frame slot and swapchain image
-    // ([slot * MAX_IMAGES + image]), recorded once, and re-recorded on resize.
+    frame_cmds: [data.FRAMES]gpu.CommandBuffer,
     presenting: bool,
     surface: gpu.Surface,
     swapchain: gpu.Swapchain,
@@ -373,7 +366,7 @@ pub struct Renderer
     tonemap: gpu.Pipeline,
     environment: gpu.Image,
     linear_clamp: u32,
-    present_cmds: [data.FRAMES * MAX_IMAGES]gpu.CommandBuffer,
+
     acquired: [data.FRAMES]gpu.Semaphore,   // binary: the slot's swapchain image can be written
     rendered: [MAX_IMAGES]gpu.Semaphore,    // binary: the image's frame is done, present it
     resize_needed: bool,
@@ -416,7 +409,7 @@ pub struct Renderer
 
 fn target(r: *Renderer, res: frame.Res) -> gpu.Image
 {
-    return r.targets[bitcast(u8, res)];
+    return r.targets[physical(r, bitcast(u8, res))];
 }
 
 fn slot(r: *Renderer) -> u32 { return trunc(u32, r.frame % u64(data.FRAMES)); }
@@ -461,7 +454,7 @@ fn record_barriers(r: *Renderer, cmd: gpu.CommandBuffer, barriers: []const graph
         if (b.image)
         {
             images[n] = {
-                image = r.targets[b.res],
+                image = r.targets[physical(r, b.res)],
                 src_stages = b.src_stages,
                 src_access = b.src_access,
                 dst_stages = b.dst_stages,
@@ -735,7 +728,7 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
         case .tonemap: { record_post(r, cmd, lights_header, 0, 3); }
         case .sun_shadow:
         {
-            let mode = r.recorded_mode;
+            let mode = r.lighting.sun_shadow_mode;
             let pipe = select(
                 mode == .hard,
                 r.sun_shadow_hard,
@@ -802,9 +795,15 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             gpu.draw(dev, cmd, 3, 1, 0, 0);
             gpu.end_rendering(dev, cmd);
         }
-        case .gtao:
+        case .gtao, .depth_history:
         {
-            begin_screen(r, cmd, r.gtao, target(r, .ao), u32x2(r.width, r.height));
+            begin_screen(
+                r,
+                cmd,
+                r.gtao,
+                target(r, select(r.graph_cfg.ao, frame.Res.ao, frame.Res.ao_history)),
+                u32x2(r.width, r.height),
+            );
             var push = gpu.push_constants(
                 ao.ao_vs,
                 lights_header,
@@ -863,14 +862,19 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             gpu.draw(dev, cmd, 3, 1, 0, 0);
             gpu.end_rendering(dev, cmd);
         }
-        case .taa:
+        case .taa, .display:
         {
             let dst = target(r, select(r.presenting, frame.Res.swapchain, frame.Res.lit));
             begin_screen(r, cmd, r.taa, dst, u32x2(r.width, r.height));
             var push = gpu.push_constants(
                 aa.taa_vs,
                 lights_header,
-                bitcast(tex2d<f32x4>, gpu.texture(target(r, .sdr_aa))),
+                bitcast(
+                    tex2d<f32x4>,
+                    gpu.texture(
+                        target(r, select(r.graph_cfg.taa, frame.Res.sdr_aa, frame.Res.sdr_raw)),
+                    ),
+                ),
                 bitcast(tex2d<f32x4>, gpu.texture(target(r, .sdr_previous))),
                 bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
                 bitcast(tex2d<f32x2>, gpu.texture(target(r, .ao_previous))),
@@ -1117,13 +1121,14 @@ fn shadow_header(up: gpu.Buffer, k: u32) -> gpu.Buffer
 
 fn record_frame(r: *Renderer, cmd: gpu.CommandBuffer, s: u32) -> bool
 {
-    if (!ok(r.dev, gpu.begin(r.dev, cmd, .reusable), "begin")) { return false; }
+    if (!ok(r.dev, gpu.begin(r.dev, cmd, .once), "begin")) { return false; }
     let all = gpu.Stages{ all_commands = 1, .. };
     if (r.timing)
     {
         gpu.reset_timestamps(r.dev, cmd, r.timestamps[s]);
         gpu.write_timestamp(r.dev, cmd, r.timestamps[s], 0, all);
     }
+    prepare_images(r, cmd);
     for (p in 0..r.graph.pass_count)
     {
         record_barriers(
@@ -1137,53 +1142,90 @@ fn record_frame(r: *Renderer, cmd: gpu.CommandBuffer, s: u32) -> bool
     return ok(r.dev, gpu.end(r.dev, cmd), "end");
 }
 
-fn lit_graph(r: *const Renderer, filtered: bool) -> graph.Graph
+fn update_graph(r: *Renderer)
 {
-    if (r.editor)
-    {
-        return select(filtered, frame.LIT_PRESENT_EDITOR, frame.LIT_PRESENT_EDITOR_DIRECT);
-    }
-    if (r.presenting) { return select(filtered, frame.LIT_PRESENT, frame.LIT_PRESENT_DIRECT); }
-    if (r.lit_readback) { return select(filtered, frame.LIT_READBACK, frame.LIT_READBACK_DIRECT); }
-    return select(filtered, frame.LIT, frame.LIT_DIRECT);
+    let l = r.lighting;
+    let lit = r.lit && r.has_scene;
+    let cfg = frame.Config{
+        has_scene = r.has_scene,
+        lit = lit,
+        presenting = r.presenting,
+        editor = r.editor,
+        readback = r.lit_readback,
+        shadows = lit && l.shadows,
+        filtered = lit && l.shadows && l.sun_shadow_mode == .pcss,
+        ao = lit && l.ao_strength > 0.0 && l.ao_radius > 0.0,
+        bloom = lit && l.bloom > 0.0,
+        taa = lit && l.taa && !l.debug_ao && !l.debug_cascades && !l.debug_clusters,
+    };
+    if (r.graph_gen != 0 && frame.same(cfg, r.graph_cfg)) { return; }
+    slice(r.graph, 1)[0] = frame.build(cfg);
+    r.graph_cfg = cfg;
+    r.graph_gen += 1;
+    r.timings_ready = false;
+    r.gpu_ns = 0.0;
+    for (i in 0..graph.MAX_PASSES) { r.pass_ns[i] = 0.0; }
+    r.taa_valid = false;
+    r.ao_valid = false;
+    r.split_range = { .. };
 }
 
-// Every command buffer a frame can submit. In a window: one per slot and
-// swapchain image, each with that image as the swapchain resource.
-fn record_all(r: *Renderer) -> bool
+// Both members of each history pair end in read layout. Map the logical
+// roles for this slot in both the barriers and the shader bindings.
+fn physical(r: *Renderer, res: u8) -> u8
 {
-    // Both history images finish in fragment-read layout. Reverse their
-    // roles for the second slot, including the graph's write barriers.
-    static_assert(data.FRAMES == 2, "AO history alternates between two slots");
-    // Only the SMAA 1x SDR output alternates. Feeding the resolved T2x output
-    // back would recursively accumulate older frames, even at a 50% blend.
-    let sdr_cur = target(r, .sdr_aa);
-    let sdr_prev = target(r, .sdr_previous);
-    let current = target(r, .ao_history);
-    let previous = target(r, .ao_previous);
-    for (s in 0..data.FRAMES)
+    static_assert(data.FRAMES == 2, "history alternates between two slots");
+    if (slot(r) == 0) { return res; }
+    switch (bitcast(frame.Res, res))
     {
-        r.targets[bitcast(u8, frame.Res.sdr_aa)] = select(s == 0, sdr_cur, sdr_prev);
-        r.targets[bitcast(u8, frame.Res.sdr_previous)] = select(s == 0, sdr_prev, sdr_cur);
-        r.targets[bitcast(u8, frame.Res.ao_history)] = select(s == 0, current, previous);
-        r.targets[bitcast(u8, frame.Res.ao_previous)] = select(s == 0, previous, current);
-        if (!r.presenting)
-        {
-            if (!record_frame(r, r.frame_cmds[s], s)) { return false; }
-            continue;
-        }
-        let images = gpu.swapchain_images(r.dev, r.swapchain);
-        for (i in 0..r.image_count)
-        {
-            r.targets[bitcast(u8, frame.Res.swapchain)] = images[i];
-            if (!record_frame(r, r.present_cmds[s * MAX_IMAGES + i], s)) { return false; }
-        }
+        case .ao_previous: { return bitcast(u8, frame.Res.ao_history); }
+        case .ao_history: { return bitcast(u8, frame.Res.ao_previous); }
+        case .sdr_previous: { return bitcast(u8, frame.Res.sdr_aa); }
+        case .sdr_aa: { return bitcast(u8, frame.Res.sdr_previous); }
+        default: { return res; }
     }
-    r.targets[bitcast(u8, frame.Res.sdr_aa)] = sdr_cur;
-    r.targets[bitcast(u8, frame.Res.sdr_previous)] = sdr_prev;
-    r.targets[bitcast(u8, frame.Res.ao_history)] = current;
-    r.targets[bitcast(u8, frame.Res.ao_previous)] = previous;
-    return true;
+}
+
+fn prepare_images(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    let all = gpu.Stages{ all_commands = 1, .. };
+    var images: [frame.RESOURCE_COUNT]gpu.ImageBarrier = undefined;
+    var n: u32 = 0;
+    for (i in 0..frame.RESOURCE_COUNT)
+    {
+        let layout = r.graph.end_layout[i];
+        if (layout == .discard) { continue; }
+        let k = physical(r, trunc(u8, i));
+        if (layout == r.image_layout[k]) { continue; }
+        images[n] = {
+            image = r.targets[k],
+            old_layout = r.image_layout[k],
+            new_layout = layout,
+            src_stages = all,
+            dst_stages = all,
+            src_access = { memory_write = 1, .. },
+            dst_access = { memory_read = 1, memory_write = 1, .. },
+            ..
+        };
+        n += 1;
+        r.image_layout[k] = layout;
+    }
+    // Even unchanged layouts may have different prior readers (e.g. depth
+    // read by compute in PCSS). Bridge their scopes once per graph switch.
+    let prev = 1 - slot(r);
+    let changed = r.slot_done[prev] != 0 && r.slot_graph_gen[prev] != r.graph_gen;
+    if (changed || n != 0)
+    {
+        let memory: [1]gpu.MemoryBarrier = [
+            {
+                src_stages = all,
+                dst_stages = all,
+                src_access = { memory_write = 1, .. },
+                dst_access = { memory_read = 1, memory_write = 1, .. },
+            },
+        ];
+        gpu.barrier(r.dev, cmd, memory[0..select(changed, 1, 0)], images[0..n]);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1269,12 +1311,9 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         ..
     };
     if (!ok(dev, made, "create_device")) { return (r, false); }
-    r.graph = frame.GBUFFER;
-    if (desc.readback) { r.graph = frame.GBUFFER_READBACK; }
+    r.graph = &mem.alloc(arena, graph.Graph, 1)[0];
     r.editor = presenting && desc.scene && desc.editor;
     r.lit_readback = desc.readback;
-    if (desc.lit || (presenting && desc.scene)) { r.graph = lit_graph(&r, true); }
-    if (presenting && !desc.scene) { r.graph = frame.PRESENT_2D; }
     r.background = desc.background;
     r.texture_images = mem.alloc(arena, u32, u64(MAX_TEXTURES));
     r.culling = { .. };
@@ -1282,7 +1321,6 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     r.hdr_format = select(desc.rgba16f, gpu.Format.rgba16_float, gpu.Format.b10g11r11_float);
     r.lit = desc.lit || (presenting && desc.scene);
     r.lighting = { .. };
-    r.recorded_mode = r.lighting.sun_shadow_mode;
     r.shadow_size = max(desc.shadow_size, 64);
     set_sun(&r, f32x3(0.4, 0.8, 0.45), f32x3(1.0, 0.97, 0.92), 2.7);
     r.timing = desc.timestamps;
@@ -1772,12 +1810,6 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         let (sem, se) = gpu.create_binary(dev);
         if (!ok(dev, se, "semaphore")) { return (r, false); }
         r.acquired[s] = sem;
-        for (i in 0..MAX_IMAGES)
-        {
-            let (pc, pe) = gpu.create_command_buffer(dev);
-            if (!ok(dev, pe, "command buffer")) { return (r, false); }
-            r.present_cmds[s * MAX_IMAGES + i] = pc;
-        }
     }
     if (presenting)
     {
@@ -1797,7 +1829,7 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     if (!make_targets(&r) || !make_defaults(&r)) { return (r, false); }
     if (r.lit && (!make_stbn(&r) || !make_smaa_luts(&r))) { return (r, false); }
     if (r.lit && !make_environment(&r, desc.environment, desc.float_probe)) { return (r, false); }
-    return (r, record_all(&r));
+    return (r, true);
 }
 
 fn make_swapchain(r: *Renderer) -> bool
@@ -1982,16 +2014,15 @@ fn make_targets(r: *Renderer) -> bool
     r.targets[bitcast(u8, frame.Res.normal)] = normal;
     r.targets[bitcast(u8, frame.Res.material)] = material;
     r.targets[bitcast(u8, frame.Res.depth)] = depth;
-    if (!begin_load(r)) { return false; }
-    // Initialize the two PCSS scratch images even on a direct-mode resize.
-    // They stay in their end-of-frame layouts until PCSS is selected.
-    let initial = select(r.lit, lit_graph(r, true), r.graph);
-    record_barriers(r, r.load_cmd, initial.init[0..initial.init_count]);
-    return end_load(r);
+    // The atlas survives resize. All window-sized images are new.
+    for (i in 0..frame.RESOURCE_COUNT)
+    {
+        if (i != u32(bitcast(u8, frame.Res.shadow_map))) { r.image_layout[i] = .discard; }
+    }
+    return true;
 }
 
-// After the window's size changed: a new swapchain and targets at the new
-// size, and every frame's command buffers recorded again. Waits for the GPU.
+// Resize waits for old targets. The next recording initializes their replacements.
 pub fn resize(r: *Renderer) -> bool
 {
     if (!r.presenting) { return true; }
@@ -2016,7 +2047,7 @@ pub fn resize(r: *Renderer) -> bool
     }
     if (!make_swapchain(r) || !make_targets(r)) { return false; }
     camera_cut(r);   // the frames in flight covered another size
-    return record_all(r);
+    return true;
 }
 
 // Everything the renderer made goes with the device.
@@ -2477,7 +2508,12 @@ fn read_back_stats(r: *Renderer, s: u32)
         r.stats = stats[0];
         if (r.lit)
         {
-            for (k in 0..data.CASCADES) { r.shadow_stats[k] = stats[k + 1]; }
+            let valid = r.slot_graph_gen[s] == r.graph_gen && r.graph_cfg.shadows;
+            for (k in 0..data.CASCADES)
+            {
+                r.shadow_stats[k] = { .. };
+                if (valid) { r.shadow_stats[k] = stats[k + 1]; }
+            }
             let ls = gpu.values(
                 r.dev,
                 gpu.range(
@@ -2488,27 +2524,32 @@ fn read_back_stats(r: *Renderer, s: u32)
                 data.LightStats,
             );
             r.light_stats = ls[0];
-            // This slot's last frame: r.frame - FRAMES. Before a camera cut, it saw another view.
-            let tiles = gpu.values(
-                r.dev,
-                gpu.range(
-                    r.stats_buffer,
-                    u64(s) * STATS_SIZE + DEPTH_TILES_AT,
-                    u64(shadows.depth_tiles_for(u32x2(r.width, r.height))) * size_of(f32x2),
-                ),
-                f32x2,
-            );
-            let (seen, covered) = shadows.fold_depth_tiles_rect(
-                tiles,
-                u32x2(r.width, r.height),
-                r.viewport,
-            );
-            r.seen_depths = seen;
-            r.seen_covered = covered;
-            r.seen_valid = r.frame >= r.range_since + u64(data.FRAMES);
+            r.seen_valid = false;
+            if (valid)
+            {
+                // This slot's last frame: r.frame - FRAMES. Before a camera cut, it saw another
+                // view.
+                let tiles = gpu.values(
+                    r.dev,
+                    gpu.range(
+                        r.stats_buffer,
+                        u64(s) * STATS_SIZE + DEPTH_TILES_AT,
+                        u64(shadows.depth_tiles_for(u32x2(r.width, r.height))) * size_of(f32x2),
+                    ),
+                    f32x2,
+                );
+                let (seen, covered) = shadows.fold_depth_tiles_rect(
+                    tiles,
+                    u32x2(r.width, r.height),
+                    r.viewport,
+                );
+                r.seen_depths = seen;
+                r.seen_covered = covered;
+                r.seen_valid = r.frame >= r.range_since + u64(data.FRAMES);
+            }
         }
     }
-    if (!r.timing) { return; }
+    if (!r.timing || r.slot_graph_gen[s] != r.graph_gen) { return; }
     var ticks: [graph.MAX_PASSES + 1]u64 = undefined;
     let n = r.graph.pass_count;
     if (!gpu.read_timestamps(r.dev, r.timestamps[s], ticks[0..n + 1])) { return; }
@@ -2685,12 +2726,12 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
         && l.ao_strength == r.prev_strength;
     // Only rasterization and reconstruction jitter. Culling, clusters and
     // shadow fitting keep the stable camera.
-    let enabled = l.taa && !l.debug_ao && !l.debug_cascades && !l.debug_clusters;
+    let enabled = r.graph_cfg.taa;
     flags.taa_history = u1(r.taa_valid && enabled);
     flags.taa_enabled = u1(enabled);
     let jitter = select(enabled, taa_jitter(trunc(u32, r.frame)), f32x2(0.0));
     up.header.jitter = jitter;
-    up.header.motion = select(enabled || l.temporal_ao, u32(1), u32(0));
+    up.header.motion = select(enabled || (r.graph_cfg.ao && l.temporal_ao), u32(1), u32(0));
     up.header.previous_count = r.prev_count;
     up.header.prev_vp = r.prev_view_proj;
     let shift = f32x4x4(
@@ -2861,19 +2902,7 @@ pub fn add_object(r: *Renderer, o: data.Object) -> (u32, bool)
 
 pub fn end_frame(r: *Renderer, view: data.View) -> bool
 {
-    if (r.lit && r.recorded_mode != r.lighting.sun_shadow_mode)
-    {
-        if (!ok(r.dev, gpu.wait_idle(r.dev), "shadow mode switch")) { return false; }
-        r.graph = lit_graph(r, r.lighting.sun_shadow_mode == .pcss);
-        r.recorded_mode = r.lighting.sun_shadow_mode;
-        if (!record_all(r)) { return false; }
-        r.split_range = { .. };
-        // Completed slots contain timestamps indexed by the previous graph.
-        for (i in 0..data.FRAMES) { r.slot_done[i] = 0; }
-        r.timings_ready = false;
-        r.gpu_ns = 0.0;
-        for (i in 0..r.graph.pass_count) { r.pass_ns[i] = 0.0; }
-    }
+    update_graph(r);
     let s = slot(r);
     let up = slot_upload(r, s);
     var flags = data.CullFlags{ .. };
@@ -2895,6 +2924,7 @@ pub fn end_frame(r: *Renderer, view: data.View) -> bool
     if (!r.presenting)
     {
         if (r.lit) { write_lighting(r, up, view); }
+        if (!record_frame(r, r.frame_cmds[s], s)) { return false; }
         if (!submit(r, r.frame_cmds[s])) { return false; }
     }
     else
@@ -2921,13 +2951,18 @@ pub fn end_frame(r: *Renderer, view: data.View) -> bool
         r.resize_needed = got == gpu.Acquire.suboptimal;
         // Acquisition may have recreated the history images.
         if (r.lit) { write_lighting(r, up, view); }
+        r.targets[bitcast(u8, frame.Res.swapchain)] = gpu.swapchain_images(
+            r.dev,
+            r.swapchain,
+        )[image];
+        if (!record_frame(r, r.frame_cmds[s], s)) { return false; }
         r.submitted += 1;
         let waits: [1]gpu.Wait = [{ semaphore = r.acquired[s], stages = { color_output = 1, .. } }];
         let signals: [2]gpu.Signal = [
             { semaphore = r.timeline, value = r.submitted },
             { semaphore = r.rendered[image] },
         ];
-        let e = gpu.submit(r.dev, r.present_cmds[s * MAX_IMAGES + image], waits[..], signals[..]);
+        let e = gpu.submit(r.dev, r.frame_cmds[s], waits[..], signals[..]);
         if (!ok(r.dev, e, "submit")) { return false; }
         let shown = gpu.present(r.dev, r.swapchain, image, r.rendered[image]);
         if (shown == gpu.Acquire.out_of_date || shown == gpu.Acquire.suboptimal)
@@ -2948,8 +2983,9 @@ pub fn end_frame(r: *Renderer, view: data.View) -> bool
         r.taa_valid = up.lighting.flags.taa_enabled == 1;
         r.prev_radius = r.lighting.ao_radius;
         r.prev_strength = r.lighting.ao_strength;
-        r.ao_valid = r.lighting.temporal_ao;
+        r.ao_valid = r.graph_cfg.ao && r.lighting.temporal_ao;
     }
+    r.slot_graph_gen[s] = r.graph_gen;
     r.slot_done[s] = r.submitted;
     r.frame += 1;
     return true;
