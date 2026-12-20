@@ -1,0 +1,497 @@
+// eng.table: live gameplay storage. Entities are rows of tables; a table holds
+// the entities with one set of components (an archetype), one column per
+// component field (structure of arrays). Systems take a table's columns as
+// plain slices into SPMD passes. Handles stay valid across the swap-removes
+// that keep each table dense. Authoring data (eng.scene components, prefabs)
+// is separate: games copy it in when they spawn.
+
+import std.mem;
+import std.meta;
+import std.str;
+
+pub const MAX_COMPONENTS: u32 = 64;
+pub const MAX_FIELDS: u32 = 512;
+pub const MAX_TABLES: u32 = 32;
+pub const MAX_COLUMNS: u32 = 512;
+pub const NONE: u32 = 0xFFFFFFFF;
+pub const ALIGN: u64 = 64;   // every column starts on a 64-byte boundary
+
+// A handle: a slot and the generation the slot had when the entity was made.
+// A destroyed entity's handle is stale: every call checks the generation.
+pub struct Entity
+{
+    slot: u32,
+    generation: u32,
+}
+
+pub const NO_ENTITY: Entity = { slot = NONE, generation = 0 };
+
+pub struct Component
+{
+    name: []const u8,
+    type_name: []const u8,
+    first: u32,   // in Store.fields
+    count: u32,
+    size: u64,    // of the struct
+}
+
+pub struct Field
+{
+    name: []const u8,
+    size: u64,
+    offset: u64,   // in the component struct
+}
+
+pub struct Column
+{
+    component: u32,
+    field: u32,    // index within the component
+    size: u64,
+    offset: u64,   // of the column's first byte in Store.data
+}
+
+pub struct Table
+{
+    mask: u64,        // components, bit per component id
+    count: u32,
+    cap: u32,
+    first: u32,       // columns (in Store.columns)
+    columns: u32,
+    rows: []Entity,   // the entity of each row
+}
+
+struct Slot
+{
+    generation: u32,
+    table: u32,   // NONE: free
+    row: u32,
+}
+
+pub struct Store
+{
+    components: []Component,   // MAX_COMPONENTS
+    component_count: u32,
+    fields: []Field,           // MAX_FIELDS
+    field_count: u32,
+    tables: []Table,           // MAX_TABLES
+    table_count: u32,
+    columns: []Column,         // MAX_COLUMNS
+    column_count: u32,
+    data: mem.Arena,           // the columns: a page-aligned arena of their own
+    slots: []Slot,
+    free: []u32,               // free slots, a stack
+    free_count: u32,
+}
+
+pub struct Desc
+{
+    max_entities: u32 = 65536,
+    column_bytes: u64 = u64(256) << 20,   // reserved address space for columns
+}
+
+pub fn create(arena: *mem.Arena, desc: Desc) -> Store
+{
+    var s = Store{
+        components = mem.alloc(arena, Component, u64(MAX_COMPONENTS)),
+        fields = mem.alloc(arena, Field, u64(MAX_FIELDS)),
+        tables = mem.alloc(arena, Table, u64(MAX_TABLES)),
+        columns = mem.alloc(arena, Column, u64(MAX_COLUMNS)),
+        data = mem.arena_reserve(desc.column_bytes),
+        slots = mem.alloc(arena, Slot, u64(desc.max_entities)),
+        free = mem.alloc(arena, u32, u64(desc.max_entities)),
+        ..
+    };
+    // Slot 0 is handed out last; generations start at 1 so a zero handle is stale.
+    for (i in 0..desc.max_entities)
+    {
+        s.slots[i] = { generation = 0, table = NONE, row = NONE };
+        s.free[i] = desc.max_entities - 1 - i;
+    }
+    s.free_count = desc.max_entities;
+    return s;
+}
+
+// Frees the column arena. Handles and slices from the store are then invalid.
+pub fn release(s: *Store) { mem.arena_release(&s.data); }
+
+// ---------------------------------------------------------------------------
+// Components and tables (setup, not in passes)
+
+// Registers struct T as component `name`: a column per field. Its id, or NONE
+// when the name or type is taken or a limit is reached.
+pub fn register(comptime T: type, s: *Store, name: []const u8) -> u32
+{
+    let n = meta.field_count(T);
+    if (s.component_count >= MAX_COMPONENTS || s.field_count + n > MAX_FIELDS) { return NONE; }
+    if (component_named(s, name) != NONE || id(T, s) != NONE) { return NONE; }
+    comptime for (i in 0..meta.field_count(T))
+    {
+        s.fields[s.field_count + i] = {
+            name = meta.field_name(T, i),
+            size = size_of(meta.field_type(T, i)),
+            offset = meta.field_offset(T, i),
+        };
+    }
+    let c = s.component_count;
+    s.components[c] = {
+        name = name,
+        type_name = meta.type_name(T),
+        first = s.field_count,
+        count = n,
+        size = size_of(T),
+    };
+    s.field_count += n;
+    s.component_count += 1;
+    return c;
+}
+
+// T's component id, or NONE when T is not registered.
+pub fn id(comptime T: type, s: *const Store) -> u32
+{
+    for (c in 0..s.component_count)
+    {
+        if (str.equal(s.components[c].type_name, meta.type_name(T))) { return c; }
+    }
+    return NONE;
+}
+
+pub fn component_named(s: *const Store, name: []const u8) -> u32
+{
+    for (c in 0..s.component_count)
+    {
+        if (str.equal(s.components[c].name, name)) { return c; }
+    }
+    return NONE;
+}
+
+pub fn bit(component: u32) -> u64 { return u64(1) << u64(component); }
+
+// A table for the entities with exactly the components in `mask`, room for
+// `cap` rows, columns in component then field order. Its id, or NONE.
+pub fn make_table(s: *Store, mask: u64, cap: u32) -> u32
+{
+    if (s.table_count >= MAX_TABLES || mask == 0 || table_of(s, mask) != NONE) { return NONE; }
+    let first = s.column_count;
+    for (c in 0..s.component_count)
+    {
+        if ((mask & bit(c)) == 0) { continue; }
+        let comp = s.components[c];
+        for (f in 0..comp.count)
+        {
+            if (s.column_count >= MAX_COLUMNS) { return NONE; }
+            let field = s.fields[comp.first + f];
+            let bytes = round_up(u64(cap) * field.size, ALIGN);
+            let at = s.data.used;
+            mem.alloc(&s.data, u8, bytes);
+            s.columns[s.column_count] = {
+                component = c,
+                field = f,
+                size = field.size,
+                offset = at,
+            };
+            s.column_count += 1;
+        }
+    }
+    if (mask >> u64(s.component_count) != 0) { return NONE; }   // an unregistered component
+    let t = s.table_count;
+    let rows = round_up(u64(cap) * size_of(Entity), ALIGN);
+    let at = s.data.used;
+    mem.alloc(&s.data, u8, rows);
+    s.tables[t] = {
+        mask = mask,
+        cap = cap,
+        first = first,
+        columns = s.column_count - first,
+        rows = slice(ptr_cast(Entity, column_bytes(s, at, rows).ptr), u64(cap)),
+        ..
+    };
+    s.table_count += 1;
+    return t;
+}
+
+fn round_up(n: u64, to: u64) -> u64 { return (n + to - 1) / to * to; }
+
+fn column_bytes(s: *const Store, offset: u64, n: u64) -> []u8
+{
+    return slice(s.data.base, offset + n)[offset..offset + n];
+}
+
+// The table holding exactly `mask`, or NONE.
+pub fn table_of(s: *const Store, mask: u64) -> u32
+{
+    for (t in 0..s.table_count)
+    {
+        if (s.tables[t].mask == mask) { return t; }
+    }
+    return NONE;
+}
+
+pub fn count(s: *const Store, table: u32) -> u32 { return s.tables[table].count; }
+
+// The column index of `component`'s field `field` in `table`, or NONE.
+pub fn column_index(s: *const Store, table: u32, component: u32, field: u32) -> u32
+{
+    let t = s.tables[table];
+    for (k in t.first..t.first + t.columns)
+    {
+        let c = s.columns[k];
+        if (c.component == component && c.field == field) { return k; }
+    }
+    return NONE;
+}
+
+// A column as a typed slice of the table's capacity; rows 0..count are live.
+// Empty when the table has no such column or T is the wrong size.
+pub fn column(comptime T: type, s: *const Store, table: u32, component: u32, field: u32) -> []T
+{
+    let k = column_index(s, table, component, field);
+    if (k == NONE || s.columns[k].size != size_of(T)) { return slice(ptr_cast(T, s.data.base), 0); }
+    let cap = u64(s.tables[table].cap);
+    return slice(ptr_cast(T, column_bytes(s, s.columns[k].offset, cap * size_of(T)).ptr), cap);
+}
+
+// The column offsets in the store's arena (whose base is page-aligned), for tests.
+pub fn column_offset(s: *const Store, k: u32) -> u64 { return s.columns[k].offset; }
+
+// ---------------------------------------------------------------------------
+// Queries
+
+// The tables holding at least the components in `mask`, in table order.
+pub struct Query
+{
+    tables: [32]u32,
+    count: u32,
+}
+
+pub fn query(s: *const Store, mask: u64) -> Query
+{
+    var q = Query{ .. };
+    for (t in 0..s.table_count)
+    {
+        if ((s.tables[t].mask & mask) == mask)
+        {
+            q.tables[q.count] = t;
+            q.count += 1;
+        }
+    }
+    return q;
+}
+
+// ---------------------------------------------------------------------------
+// Entities (between passes)
+
+// A new row at the end of `table`, zeroed. NO_ENTITY when full.
+pub fn spawn(s: *Store, table: u32) -> Entity
+{
+    let t = &s.tables[table];
+    if (t.count >= t.cap || s.free_count == 0) { return NO_ENTITY; }
+    s.free_count -= 1;
+    let slot = s.free[s.free_count];
+    let sl = &s.slots[slot];
+    sl.generation += 1;
+    if (sl.generation == 0) { sl.generation = 1; }
+    sl.table = table;
+    sl.row = t.count;
+    let e = Entity{ slot = slot, generation = sl.generation };
+    let row = u64(t.count);
+    for (k in t.first..t.first + t.columns)
+    {
+        let c = s.columns[k];
+        let bytes = column_bytes(s, c.offset + row * c.size, c.size);
+        for (b in 0..c.size) { bytes[b] = 0; }
+    }
+    t.rows[row] = e;
+    t.count += 1;
+    return e;
+}
+
+pub fn valid(s: *const Store, e: Entity) -> bool
+{
+    if (e.slot >= trunc(u32, len(s.slots))) { return false; }
+    let sl = s.slots[e.slot];
+    return sl.table != NONE && sl.generation == e.generation;
+}
+
+// Where e lives: (table, row), or (NONE, NONE) when stale.
+pub fn locate(s: *const Store, e: Entity) -> (u32, u32)
+{
+    if (!valid(s, e)) { return (NONE, NONE); }
+    let sl = s.slots[e.slot];
+    return (sl.table, sl.row);
+}
+
+pub fn entity_at(s: *const Store, table: u32, row: u32) -> Entity
+{
+    if (row >= s.tables[table].count) { return NO_ENTITY; }
+    return s.tables[table].rows[row];
+}
+
+// Removes e: the table's last row moves into its row (its handle follows).
+// False when e is stale.
+pub fn destroy(s: *Store, e: Entity) -> bool
+{
+    let (table, row) = locate(s, e);
+    if (table == NONE) { return false; }
+    let t = &s.tables[table];
+    t.count -= 1;
+    let last = t.count;
+    if (row != last)
+    {
+        for (k in t.first..t.first + t.columns)
+        {
+            let c = s.columns[k];
+            let to = column_bytes(s, c.offset + u64(row) * c.size, c.size);
+            let from = column_bytes(s, c.offset + u64(last) * c.size, c.size);
+            for (b in 0..c.size) { to[b] = from[b]; }
+        }
+        let moved = t.rows[last];
+        t.rows[row] = moved;
+        s.slots[moved.slot].row = row;
+    }
+    t.rows[last] = NO_ENTITY;
+    let sl = &s.slots[e.slot];
+    sl.table = NONE;
+    sl.row = NONE;
+    s.free[s.free_count] = e.slot;
+    s.free_count += 1;
+    return true;
+}
+
+// Destroys every entity of `table` (handles go stale).
+pub fn clear(s: *Store, table: u32)
+{
+    let t = &s.tables[table];
+    while (t.count > 0) { destroy(s, t.rows[t.count - 1]); }
+}
+
+// Writes component value v (component id `component`, registered as T) into e's row.
+pub fn set(comptime T: type, s: *Store, e: Entity, component: u32, v: *const T) -> bool
+{
+    let (table, row) = locate(s, e);
+    if (table == NONE || (s.tables[table].mask & bit(component)) == 0) { return false; }
+    let src = slice(ptr_cast(u8, v), size_of(T));
+    let comp = s.components[component];
+    for (f in 0..comp.count)
+    {
+        let field = s.fields[comp.first + f];
+        let k = column_index(s, table, component, f);
+        let c = s.columns[k];
+        let to = column_bytes(s, c.offset + u64(row) * c.size, c.size);
+        for (b in 0..c.size) { to[b] = src[field.offset + b]; }
+    }
+    return true;
+}
+
+// Reads e's component into out.
+pub fn get(comptime T: type, s: *const Store, e: Entity, component: u32, out: *T) -> bool
+{
+    let (table, row) = locate(s, e);
+    if (table == NONE || (s.tables[table].mask & bit(component)) == 0) { return false; }
+    let dst = slice(ptr_cast(u8, out), size_of(T));
+    let comp = s.components[component];
+    for (f in 0..comp.count)
+    {
+        let field = s.fields[comp.first + f];
+        let k = column_index(s, table, component, f);
+        let c = s.columns[k];
+        let from = column_bytes(s, c.offset + u64(row) * c.size, c.size);
+        for (b in 0..c.size) { dst[field.offset + b] = from[b]; }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Deferred structural changes and events: record during a pass (or a scalar
+// loop over rows), commit between passes in a defined order.
+
+pub struct Commands
+{
+    destroys: []Entity,
+    destroy_count: u32,
+    spawns: []u32,    // tables
+    spawn_count: u32,
+    made: []Entity,   // after commit: the entity of each recorded spawn
+}
+
+pub fn commands(arena: *mem.Arena, max_destroys: u32, max_spawns: u32) -> Commands
+{
+    return {
+        destroys = mem.alloc(arena, Entity, u64(max_destroys)),
+        spawns = mem.alloc(arena, u32, u64(max_spawns)),
+        made = mem.alloc(arena, Entity, u64(max_spawns)),
+        ..
+    };
+}
+
+pub fn defer_destroy(c: *Commands, e: Entity) -> bool
+{
+    if (c.destroy_count >= trunc(u32, len(c.destroys))) { return false; }
+    c.destroys[c.destroy_count] = e;
+    c.destroy_count += 1;
+    return true;
+}
+
+// Index of the spawn in c.made after commit, or NONE when the buffer is full.
+pub fn defer_spawn(c: *Commands, table: u32) -> u32
+{
+    if (c.spawn_count >= trunc(u32, len(c.spawns))) { return NONE; }
+    c.spawns[c.spawn_count] = table;
+    c.spawn_count += 1;
+    return c.spawn_count - 1;
+}
+
+pub struct Committed
+{
+    destroyed: u32,
+    spawned: u32,
+}
+
+// Destroys in record order (stale and repeated handles skipped), then spawns
+// in record order (zeroed rows; set their values through c.made). Empties c.
+pub fn commit(s: *Store, c: *Commands) -> Committed
+{
+    var done = Committed{ .. };
+    for (i in 0..c.destroy_count)
+    {
+        if (destroy(s, c.destroys[i])) { done.destroyed += 1; }
+    }
+    for (i in 0..c.spawn_count)
+    {
+        c.made[i] = spawn(s, c.spawns[i]);
+        if (valid(s, c.made[i])) { done.spawned += 1; }
+    }
+    c.destroy_count = 0;
+    c.spawn_count = 0;
+    return done;
+}
+
+// Events between entities (a hit: source, target, amount), kept in the order
+// recorded. Consumers apply them in that order between passes.
+pub struct Events
+{
+    source: []Entity,
+    target: []Entity,
+    amount: []f32,
+    count: u32,
+}
+
+pub fn events(arena: *mem.Arena, cap: u32) -> Events
+{
+    let n = u64(cap);
+    return {
+        source = mem.alloc(arena, Entity, n),
+        target = mem.alloc(arena, Entity, n),
+        amount = mem.alloc(arena, f32, n),
+        ..
+    };
+}
+
+pub fn event(ev: *Events, source: Entity, target: Entity, amount: f32) -> bool
+{
+    if (ev.count >= trunc(u32, len(ev.target))) { return false; }
+    ev.source[ev.count] = source;
+    ev.target[ev.count] = target;
+    ev.amount[ev.count] = amount;
+    ev.count += 1;
+    return true;
+}

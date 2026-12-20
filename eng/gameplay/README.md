@@ -7,3 +7,5 @@ Allocate a Motion once with make(arena, capacity). The live prefix of each x, y,
 Set velocities in units per second, call advance once per HZ step, and keep structural changes outside SPMD passes. nearest scans the live rows within an inclusive nonnegative radius, returning NONE on a miss and the lowest row on a tie. The scan is linear. Use it for occasional queries and small batches.
 
 Run lane test eng/gameplay. Inspect lane explain eng/gameplay integrate and closest for contiguous accesses.
+
+A Motion can also view columns of an eng.table table (Arena does this): then spawn and erase rows through the table and keep count in step with it; spawn and erase here only touch the four motion columns.
