@@ -286,6 +286,11 @@ sun and the environment never enter a history. `stochastic_resolve`
   raster jitter only moves samples within the pixel), from the pixel's own texel
   when it is still and bilinearly in motion, dropping taps whose view depth (the
   temporal AO's history) disagrees;
+- in motion, keeps a glossy surface's history short (down to one frame from a pixel a
+  frame, by roughness: 1 at 0.25 and below, 0 from 0.6; compose writes it into the tail's
+  alpha beside the tag): reflections move with the view, not the surface the history
+  follows, and trailed behind. By the surface, not the samples: where a reflection has
+  just left, the frame samples nothing there;
 - does not clamp it to the neighbours: a 3x3 window of sampled pixels rarely holds the
   rare bright samples a history has seen, so clamping darkened the image froxel by froxel
   (in the stress scene, 3.2 levels of bias and froxel-shaped patches); changed light fades

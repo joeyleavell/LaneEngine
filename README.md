@@ -276,3 +276,10 @@ Glossy reflections no longer stop at froxel edges. Cost, stress scene, 1080p: li
 0.825 / 0.987 ms, history, filter and tile lists 0.265 / 0.424 ms (the list pass about 0.16
 ms), GPU frame 3.11 / 3.44 ms. Four table candidates a quarter scored a little better (still
 error 1.48) for 0.29 ms more lighting.
+
+In motion, glossy reflections trailed behind (the history follows the surface, the reflection
+the view). Glossy pixels now keep about one frame of history while they move a pixel a frame
+or more: on the camera paths, block error 3.96 / 3.67 (from 8) and 5.04 / 4.95 (from 24);
+1,000 lights 0.644 / 0.619 error; still views unchanged, cost within noise. Probing four more
+lights of the froxel's list a pixel to feed the visible lists (MegaLights' every N-th light)
+measured no better for 0.12 ms and is not in.
