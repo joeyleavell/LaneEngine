@@ -99,8 +99,8 @@ distribution build accounted for over half the prototype's median frame time.
 ### Parallel 4+4 distribution build
 
 The stochastic path now assigns a subgroup to each froxel. To reproduce the comparison,
-build Sponza at `c94bd4e` (serial with the isolated cluster timer) and at the parallel
-revision. Run the `--bench --lights $n --stochastic` command above for both builds.
+build Sponza at `c94bd4e` (serial with the isolated cluster timer) and at `885e2bb`
+(parallel). Run the `--bench --lights $n --stochastic` command above for both builds.
 The cluster timer excludes frustum culling and is a subset of the combined timing.
 
 Radeon RX 7900 XTX, 1920x1080, 120 warm-up frames and one 2,880-frame loop per run.
@@ -120,3 +120,37 @@ across a weight boundary. Across the four 64-frame bookmark 0 comparisons, the l
 mean absolute RGB difference was 0.00471 on a 0-255 scale. At 10,000 lights, first
 frames across all six bookmarks differed by at most 0.00406 on average per channel
 per view. Individual channel differences reached 58. These checks cover stills only.
+
+### Spotlight cone importance in Sponza
+
+Each pair below is **distance-only 4+4 (`885e2bb`) / cone-aware 4+4**. Both
+use the same eight local evaluations in dense froxels, the same 64-slot table
+and the same blue noise. For details see [froxel weighting](eng/render/README.md#lights-and-shadows).
+
+GPU timings in ms on a Radeon RX 7900 XTX at 1920x1080. Each build ran one
+2,880-frame `--stochastic --bench --lights N` loop after 120 warm-up frames.
+The eight authored spotlights stay fixed in number as the stress test adds points.
+
+| Lights | Cull + build median | Build median | HDR median | GPU frame median | GPU frame p95 |
+|---:|---:|---:|---:|---:|---:|
+| 43 | 0.019 / 0.022 | 0.015 / 0.018 | 0.416 / 0.450 | 3.388 / 3.418 | 4.241 / 4.270 |
+| 250 | 0.030 / 0.033 | 0.026 / 0.029 | 0.407 / 0.441 | 3.477 / 3.443 | 4.678 / 4.269 |
+| 1,000 | 0.068 / 0.069 | 0.062 / 0.063 | 0.406 / 0.439 | 3.511 / 3.583 | 4.841 / 4.647 |
+| 10,000 | 0.474 / 0.436 | 0.440 / 0.401 | 0.401 / 0.436 | 4.497 / 4.519 | 5.522 / 5.013 |
+
+Image error against deterministic shading, in 8-bit RGB levels per channel.
+MAE is mean absolute error and RMSE is root mean square error. Compare
+`--shot FILE --view K --lights N --frames F` with and without `--stochastic`.
+Use all six bookmarks at 43 lights and bookmark 0 at higher counts. For the
+1,000- and 10,000-light reference images only, a separate build raised
+`MAX_CLUSTER_LIGHTS` to 10,000 so the reference included every intersecting light.
+
+| Lights | First frame MAE | Frame 64 MAE | Frame 64 RMSE |
+|---:|---:|---:|---:|
+| 43 | 2.191 / 1.013 | 1.060 / 0.505 | 2.371 / 1.311 |
+| 250 | 3.133 / 1.764 | 1.800 / 1.034 | 3.515 / 2.209 |
+| 1,000 | 3.337 / 2.010 | 1.978 / 1.236 | 4.025 / 2.857 |
+| 10,000 | 3.405 / 2.137 | 2.004 / 1.335 | 3.725 / 2.616 |
+
+All six authored views improved on both frames. These stills do not measure
+temporal flicker. The HDR pass took about 0.03 ms more across the runs.
