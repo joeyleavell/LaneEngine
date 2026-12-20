@@ -226,3 +226,17 @@ Without the clamp, light that moved lingers for up to 16 frames (the block error
 second camera path). Shortening the history where it strays from its neighbours cut that,
 but still frames lost more than motion gained (the rare bright samples make every history
 stray), so it is not in.
+
+Per-pixel resampling (four Blinn-Phong-ranked candidates per quarter of the table), before /
+after, with the same columns but noise (std) for flicker:
+
+| Case | Error | Std | Bias | Glossy error | Block error |
+|---|---:|---:|---:|---:|---:|
+| Stress, still view 0 | 2.79 / 2.08 | 2.10 / 1.49 | 1.92 / 1.37 | 3.18 / 2.75 | 1.54 / 1.00 |
+| Stress, view 1, lights moving | 2.52 / 2.36 | 2.07 / 1.90 | 1.33 / 1.18 | 2.77 / 2.57 | 3.61 / 3.70 |
+| Stress, still view 5 | 2.60 / 1.80 | 1.92 / 1.28 | 1.71 / 1.09 | 3.15 / 2.20 | 1.52 / 0.98 |
+| Stress, camera path from 8 | 2.52 / 2.24 | - | 0.76 / 0.73 | - | 4.06 / 4.05 |
+| 1,000 lights, still | 0.51 / 0.44 | 0.38 / 0.30 | 0.37 / 0.32 | 1.07 / 0.99 | 0.27 / 0.28 |
+| 1,000 lights, camera path | 0.74 / 0.66 | - | 0.21 / 0.20 | - | 0.50 / 0.51 |
+
+Its GPU cost (16 candidate light reads and estimates a pixel) is not measured yet.

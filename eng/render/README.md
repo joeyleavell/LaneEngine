@@ -241,6 +241,17 @@ The table and `clustered.tail_sample` have no dependency on the G-buffer. Occlus
 and glossy surfaces can still give high variance. Neighboring pixels share
 the table and can show correlated noise. Sun lighting and local shadow scheduling are unchanged.
 
+**Per-pixel resampling.** The table knows nothing of the surface, so a light in a glossy
+pixel's reflection can have a low probability and show as sparkles. Compose takes
+`deferred.CANDIDATES` (4) evenly spaced slots from each quarter of the table, ranks each by a
+cheap unshadowed estimate of its light at the pixel (Lambert plus a normalized Blinn-Phong
+lobe with its exponent from roughness, over the slot's probability) and shades one, picked
+in proportion (a weighted reservoir with white noise), with GGX and shadows, weighted by
+sum / (4 x its estimate): resampled importance sampling, unbiased, still four shadowed
+evaluations a pixel. A froxel's exact lights stay from frame to frame unless another is
+twice as important (`clustered.STICKY`): a change of exact lights restarts the froxel's
+history (below).
+
 **Stochastic history.** SMAA T2x averages at most two frames, after tone mapping,
 and none in fast motion, so it is no accumulator. With `Lighting.stochastic`, compose
 writes the four sampled lights to their own RGBA16F target (`stoch_tail`) instead of
