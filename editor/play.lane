@@ -1,0 +1,293 @@
+import std.mem;
+import std.str;
+import eng.app;
+import eng.game;
+import eng.gameplay;
+import eng.platform.window;
+import eng.render;
+import eng.scene;
+import eng.replay;
+import eng.project;
+import games.catalog;
+
+// Hosts the project's game (eng.game) in the editor: the frame clock, input,
+// Play/Stop, live tuning at step boundaries and replays belong here; the
+// game's components, systems and presentation belong to the game. Games come
+// from games.catalog by the project's editor.gameplay setting.
+pub struct GameHost
+{
+    active: bool,             // the project has a game
+    index: u32,               // in the catalog
+    game: game.Game,
+    games: [4]game.Game,      // made on first use, one per catalog entry
+    made: [4]bool,
+    reserved: [4]bool,        // render rows reserved
+    arena: *mem.Arena,        // where games keep their state
+    words: str.Builder,
+    clock: app.Clock,
+    saved_camera: EditorCamera,
+    saved_view: bool,
+    restart: bool,
+    single_step: bool,
+    tuned_serial: u64,        // history serial last taken into the running game
+    replayable: bool,         // no tuning changed during this Play
+    rec: replay.Recording,    // this Play: each tick's input and the state it produced
+    last: replay.Recording,   // the last finished Play, for Replay last Play
+    files: mem.Arena,         // the two recordings, then scratch for reading and writing them
+    build: u64,               // this editor's build, on the first Play
+}
+
+// 30 minutes of Play at the fixed rate; longer sessions stop recording.
+const RECORD_TICKS: u32 = 30 * 60 * gameplay.HZ;
+
+fn make_host(arena: *mem.Arena) -> *GameHost
+{
+    let h = &mem.alloc(arena, GameHost, 1)[0];
+    h.arena = arena;
+    h.words = str.builder(arena, 256);
+    return h;
+}
+
+// Makes the catalog's game `name` the editor's: its components replace the
+// world's schema (clear the world's entities' components). Empty or unknown:
+// no game. The renderer, when given, gets the game's render rows.
+fn select_game(ed: *Editor, name: []const u8, r: *render.Renderer, scratch: *mem.Arena) -> bool
+{
+    let h = ed.host;
+    scene.clear_schema(&ed.world);
+    h.active = false;
+    let i = catalog.index_of(name);
+    if (i >= catalog.COUNT) { return len(name) == 0; }
+    if (!h.made[i])
+    {
+        h.games[i] = catalog.make(h.arena, i);
+        h.made[i] = true;
+    }
+    let g = h.games[i];
+    if (!g.register(g.state, &ed.world))
+    {
+        scene.clear_schema(&ed.world);
+        set_status(ed, "The game's components do not fit the scene's schema");
+        return false;
+    }
+    if (r != null && !h.reserved[i])
+    {
+        if (!g.reserve(g.state, scratch, r)) { return false; }
+        h.reserved[i] = true;
+    }
+    h.game = g;
+    h.index = i;
+    h.active = true;
+    return true;
+}
+
+// The recordings' buffers (about 4.5 MB each), made on the first Play.
+fn recording_buffers(h: *GameHost)
+{
+    if (h.rec.capacity > 0) { return; }
+    h.files = mem.arena_reserve(u64(80) << 20);
+    h.rec = replay.create(&h.files, 0, game.INPUT_SIZE, RECORD_TICKS);
+    h.last = replay.create(&h.files, 0, game.INPUT_SIZE, RECORD_TICKS);
+}
+
+fn game_active(ed: *const Editor) -> bool { return ed.playing && ed.host.active; }
+
+fn game_camera(ed: *Editor)
+{
+    let vp = ed.viewport;
+    let v = ed.host.game.view(ed.host.game.state);
+    let eye = v.eye;
+    ed.cam = {
+        yaw = gizmo_atan2(-eye.x, eye.z),
+        pitch = gizmo_atan2(-eye.y, length(eye.xz)),
+        distance = length(eye) * max(1.0, (vp.w - vp.y) / max(1.0, vp.z - vp.x)),
+        fov = v.fov,
+        ..
+    };
+}
+
+// Play: the game has configured; take over the view and start recording.
+fn start_game(ed: *Editor)
+{
+    let h = ed.host;
+    let g = h.game;
+    h.saved_camera = ed.cam;
+    h.saved_view = ed.game_view;
+    h.clock = app.clock(gameplay.HZ, 8);
+    h.restart = false;
+    h.single_step = false;
+    h.tuned_serial = ed.history.serial;
+    h.replayable = true;
+    ed.game_view = true;
+    ed.camera_cut = true;
+    game_camera(ed);
+    g.pose(g.state, &ed.world);
+    recording_buffers(h);
+    if (h.build == 0) { h.build = replay.build_id(); }
+    h.rec.ticks = 0;
+    h.rec.seed = g.seed(g.state);
+    h.rec.scene = g.digest(g.state);   // the state Play starts from: scene and components
+    h.rec.build = h.build;
+}
+
+// One tick, recorded while there is room.
+fn host_step(h: *GameHost, input: game.Input)
+{
+    let g = h.game;
+    g.step(g.state, input);
+    var bytes: [12]u8 = undefined;
+    game.encode_input(input, &bytes);
+    replay.record(&h.rec, bytes[..], g.digest(g.state));
+}
+
+// At a step boundary: authored edits made during Play (they push history)
+// reach the running game when they validate.
+fn take_tuning(ed: *Editor)
+{
+    let h = ed.host;
+    if (ed.history.serial == h.tuned_serial) { return; }
+    h.tuned_serial = ed.history.serial;
+    let g = h.game;
+    let why = g.retune(g.state, &ed.world);
+    if (len(why) > 0)
+    {
+        set_status(ed, why);
+        return;
+    }
+    h.replayable = false;
+    set_status(ed, "Tuning applied to the running game");
+}
+
+// <project cache>\last-play.lreplay; 0 without a project.
+fn last_play_path(ed: *const Editor, out: []u8) -> u64
+{
+    if (ed.assets == null || !ed.assets.has_project) { return 0; }
+    var cache: [520]u8 = undefined;
+    let c = project.cache_path(ed.assets.proj, cache[..]);
+    if (c == 0) { return 0; }
+    project.make_folders(cache[0..c]);
+    return project.absolute_in(cache[0..c], "last-play.lreplay", out);
+}
+
+// On Stop: keep this Play as the last one, and save it with the project.
+fn finish_recording(ed: *Editor)
+{
+    let h = ed.host;
+    if (h.rec.ticks == 0) { return; }
+    if (!h.replayable)
+    {
+        set_status(ed, "This Play changed tuning while running: not kept for Replay");
+        return;
+    }
+    replay.copy(&h.last, &h.rec);
+    var buf: [520]u8 = undefined;
+    let n = last_play_path(ed, buf[..]);
+    if (n > 0 && !replay.save(&h.files, &h.last, buf[0..n]))
+    {
+        set_status(ed, "Could not save the Play recording");
+    }
+}
+
+// Plays again from the authored scene with the last Play's inputs, checking the
+// state after every tick, and pauses where they end or first differ. Recording
+// continues, so Resume carries on from there.
+fn replay_last_play(ed: *Editor)
+{
+    let h = ed.host;
+    if (!h.active || ed.playing) { return; }
+    recording_buffers(h);
+    if (h.last.ticks == 0)
+    {
+        var buf: [520]u8 = undefined;
+        let n = last_play_path(ed, buf[..]);
+        if (n == 0 || !project.exists(buf[0..n]))
+        {
+            set_status(ed, "No Play recorded yet");
+            return;
+        }
+        let (ok, why) = replay.load_into(&h.files, buf[0..n], &h.last);
+        if (!ok)
+        {
+            set_status(ed, why);
+            return;
+        }
+    }
+    toggle_play(ed);
+    if (!ed.playing) { return; }
+    let g = h.game;
+    let r = &h.last;
+    var diverged: u32 = 0;
+    for (t in 0..r.ticks)
+    {
+        host_step(h, game.decode_input(replay.input_at(r, t)));
+        if (!replay.check(r, t, g.digest(g.state)))
+        {
+            diverged = t + 1;
+            break;
+        }
+    }
+    ed.paused = true;
+    ed.play_time = f32(g.ticks(g.state)) * gameplay.DT;
+    g.pose(g.state, &ed.world);
+    let why = select(
+        r.scene != h.rec.scene,
+        " (the scene or its components changed since)",
+        select(r.build != h.build, " (the editor was rebuilt since)", ""),
+    );
+    var b = &h.words;
+    str.clear(b);
+    if (diverged == 0)
+    {
+        str.append(b, f"Replayed {r.ticks} ticks, every state matched; paused at the end");
+    }
+    else
+    {
+        str.append(b, f"Replay diverged at tick {diverged} of {r.ticks}; paused there");
+    }
+    str.append(b, why);
+    set_status(ed, str.text(b));
+}
+
+// A frame of Play: tuning at the step boundary, then the fixed steps the clock owes.
+fn game_frame(ed: *Editor, now: u64, move: f32x2, restart: bool)
+{
+    let h = ed.host;
+    let g = h.game;
+    take_tuning(ed);
+    game_camera(ed);
+    let buttons = select(restart || h.restart, game.RESTART, u32(0));
+    if (ed.paused)
+    {
+        app.pause(&h.clock, now);
+        if (!h.single_step) { return; }
+        h.single_step = false;
+        host_step(h, { move = move, buttons = buttons });
+        h.restart = false;
+    }
+    else
+    {
+        h.restart = h.restart || restart;
+        app.advance(&h.clock, now);
+        while (app.take(&h.clock))
+        {
+            host_step(h, { move = move, buttons = select(h.restart, game.RESTART, u32(0)) });
+            h.restart = false;
+        }
+    }
+    ed.play_time = f32(g.ticks(g.state)) * gameplay.DT;
+    g.pose(g.state, &ed.world);
+}
+
+// WASD as screen-space movement, R as restart.
+fn game_input(ed: *Editor, w: *const window.Window, now: u64, keys: bool)
+{
+    var move = f32x2(0.0);
+    if (keys && !w.down[window.KEY_CONTROL])
+    {
+        if (w.down[VK_W]) { move.y -= 1.0; }
+        if (w.down[VK_S]) { move.y += 1.0; }
+        if (w.down[VK_A]) { move.x -= 1.0; }
+        if (w.down[VK_D]) { move.x += 1.0; }
+    }
+    game_frame(ed, now, move, keys && w.pressed[VK_R]);
+}
