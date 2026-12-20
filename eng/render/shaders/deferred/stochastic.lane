@@ -16,8 +16,9 @@
 //   out over MAX_AGE frames instead;
 // - blends in this frame with weight 1 / age, age up to MAX_AGE frames; a
 //   young pixel blends the neighbours' mean rather than its own sample;
-// - multiplies by the reflectance again and adds the result to HDR (blending:
-//   one, one), and writes the accumulation and its age as next frame's history.
+// - writes the accumulation, its tag and its age as the history; stochastic_filter
+//   (below) filters what is still noisy, multiplies by the reflectance again and
+//   adds the result to HDR.
 
 import eng.render.data;
 import eng.render.shaders.common;
@@ -47,17 +48,9 @@ pub spmd fn exact_tag(rows: varying u32) -> varying f32
 pub spmd fn tag_of(w: varying f32) -> varying f32 { return floor(w / 32.0); }
 pub spmd fn age_of(w: varying f32) -> varying f32 { return w - floor(w / 32.0) * 32.0; }
 
-pub struct Resolved
-{
-    @target(0) color: f32x4,     // added to HDR
-    @target(1) history: f32x4,   // xyz: the accumulated light / reflectance; w: tag * 32 + age
-}
-
 pub vertex resolve_vs(
     l: *const data.LightingHeader,
     depth: tex2d<f32>,
-    albedo: tex2d<f32x4>,
-    material: tex2d<f32>,
     tail: tex2d<f32x4>,
     previous: tex2d<f32x4>,
     old_depth: tex2d<f32x2>,   // the temporal AO's history: y is last frame's view depth
@@ -105,24 +98,23 @@ spmd fn history_sample(
     return { sum = sum, weight = weight };
 }
 
+// The accumulation: xyz the light over reflectance, w tag * 32 + age.
 pub fragment resolve_fs(
     l: *const data.LightingHeader,
     depth: tex2d<f32>,
-    albedo: tex2d<f32x4>,
-    material: tex2d<f32>,
     tail: tex2d<f32x4>,
     previous: tex2d<f32x4>,
     old_depth: tex2d<f32x2>,
     velocity: tex2d<f32x2>,
     input: common.FullscreenVaryings,
-) -> Resolved
+) -> common.FullscreenTargets
 {
     let none = f32x4(0.0);
     let p = input.clip.xy;
     let xy = u32x2(u32(p.x), u32(p.y));
     let d = load(depth, xy);
     let center = load(tail, xy);
-    if (d <= 0.0 || center.w == 0.0) { return { color = none, history = none }; }
+    if (d <= 0.0 || center.w == 0.0) { return { color = none }; }
 
     // The neighbours with the same exact lights (tag), at the same depth.
     let size = f32x2(f32(l.size.x), f32(l.size.y));
@@ -175,9 +167,113 @@ pub fragment resolve_fs(
     // Young: the neighbours' mean; settled: the pixel's own sample (no blur).
     let current = mean + (center.xyz - mean) * clamp((age - 1.0) / 3.0, 0.0, 1.0);
     let light = past + (current - past) / age;
+    return { color = f32x4(light, center.w * 32.0 + age) };
+}
+
+// Frame pass stochastic_filter, after the resolve: the accumulation, filtered where it is
+// still noisy, times the reflectance, added to HDR (blending one, one). The filtered light is
+// not written back: the history stays sharp, and settles to the unfiltered mean.
+//
+// A pixel's noise is this frame's spread over its 3x3 neighbours (same exact lights, same
+// depth), over the frames the history holds (its age). Where that is a small part of the
+// light, the pixel is left alone; above it, FILTER_TAPS taps on a disk turned by blue noise,
+// up to FILTER_RADIUS pixels across as the noise grows, each weighted by depth, normal, the
+// exact-light tag and how far its light is from the pixel's in noise (SVGF's edge stops).
+pub const FILTER_TAPS: u32 = 8;
+const FILTER_RADIUS: f32 = 6.0;
+const QUIET: f32 = 0.05;   // noise / light below which a pixel is left alone
+
+spmd fn luma(c: varying f32x3) -> varying f32 { return dot(c, f32x3(0.2126, 0.7152, 0.0722)); }
+
+pub vertex filter_vs(
+    l: *const data.LightingHeader,
+    depth: tex2d<f32>,
+    normal: tex2d<f32x2>,
+    albedo: tex2d<f32x4>,
+    material: tex2d<f32>,
+    tail: tex2d<f32x4>,
+    history: tex2d<f32x4>,
+    stbn: tex2d<f32>,
+) -> common.FullscreenVaryings
+{
+    return { clip = common.triangle(vertex_id) };
+}
+
+pub fragment filter_fs(
+    l: *const data.LightingHeader,
+    depth: tex2d<f32>,
+    normal: tex2d<f32x2>,
+    albedo: tex2d<f32x4>,
+    material: tex2d<f32>,
+    tail: tex2d<f32x4>,
+    history: tex2d<f32x4>,
+    stbn: tex2d<f32>,
+    input: common.FullscreenVaryings,
+) -> common.FullscreenTargets
+{
+    let p = input.clip.xy;
+    let xy = u32x2(u32(p.x), u32(p.y));
+    let d = load(depth, xy);
+    let center = load(tail, xy);
+    if (d <= 0.0 || center.w == 0.0) { return { color = f32x4(0.0) }; }
+    let size = f32x2(f32(l.size.x), f32(l.size.y));
+    let edge = size - 1.0;
+    let view_depth = l.camera.w / d;
+    let h = load(history, xy);
+    let light = h.xyz;
+    let age = max(age_of(h.w), 1.0);
+
+    // This frame's spread, and what is left of it after age frames.
+    var sum = 0.0;
+    var squares = 0.0;
+    var weights = 0.0;
+    for (i in 0..9)
+    {
+        let q = min(max(p + f32x2(f32(i % 3), f32(i / 3)) - 1.0, f32x2(0.0)), edge);
+        let at = u32x2(u32(q.x), u32(q.y));
+        let tap = load(tail, at);
+        let tv = l.camera.w / max(load(depth, at), 1.0e-20);
+        let w = max(0.0, 1.0 - abs(tv - view_depth) / (view_depth * 0.02))
+            * select(tap.w == center.w, 1.0, 0.0);
+        let y = luma(tap.xyz);
+        sum += y * w;
+        squares += y * y * w;
+        weights += w;
+    }
+    let mean = sum / weights;
+    let noise = sqrt(max(squares / weights - mean * mean, 0.0) / age);
+    let level = max(luma(light), 1.0e-4);
+    let strength = clamp((noise / level - QUIET) / QUIET, 0.0, 1.0);
+
+    var out = light;
+    if (any(strength > 0.0))
+    {
+        let n = data.unfold_normal(load(normal, xy));
+        let turn = load(stbn, u32x2(xy.x & 31, (l.noise_frame & 31) * 32 + (xy.y & 31))) * 6.2832;
+        let radius = 1.0 + (FILTER_RADIUS - 1.0) * strength;
+        var total = light;
+        var count = 1.0;
+        for (k in 0..FILTER_TAPS)
+        {
+            // a Vogel disk: golden-angle turns, radius by the square root
+            let a = turn + f32(k) * 2.39996;
+            let r = radius * sqrt((f32(k) + 0.5) / f32(FILTER_TAPS));
+            let q = min(max(p + f32x2(cos(a), sin(a)) * r, f32x2(0.0)), edge);
+            let at = u32x2(u32(q.x), u32(q.y));
+            let tq = load(tail, at);
+            let hq = load(history, at);
+            let tv = l.camera.w / max(load(depth, at), 1.0e-20);
+            let nq = data.unfold_normal(load(normal, at));
+            var w = max(0.0, 1.0 - abs(tv - view_depth) / (view_depth * 0.02))
+                * pow(max(dot(n, nq), 0.0), 32.0)
+                * exp(-abs(luma(hq.xyz) - luma(light)) / (4.0 * noise + 1.0e-4))
+                * select(tq.w == center.w, 1.0, 0.0);
+            w *= strength;
+            total += hq.xyz * w;
+            count += w;
+        }
+        out = total / count;
+    }
     let r = reflectance(load(albedo, xy).xyz, load(material, xy));
-    return {
-        color = f32x4(min(light * r, f32x3(65024.0, 65024.0, 64512.0)), 0.0),
-        history = f32x4(light, center.w * 32.0 + age),
-    };
+    return { color = f32x4(min(out * r, f32x3(65024.0, 65024.0, 64512.0)), 0.0) };
 }

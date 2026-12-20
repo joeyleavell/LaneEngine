@@ -243,3 +243,15 @@ Cost, `--scene scenes/stress.lscene --bench --stochastic`, 1080p, one run each: 
 lighting pass goes from 0.434 to 0.841 ms median (p95 0.472 to 0.897) with four candidates a
 quarter (`deferred.CANDIDATES`); two candidates take 0.636 ms and give about half the gain
 (still view 0: error 2.37, view 5: 2.13).
+
+A noise-guided spatial filter after the history (`stochastic_filter`), before / after:
+
+| Case | Error | Std | Bias | Glossy error | Block error |
+|---|---:|---:|---:|---:|---:|
+| Stress, still view 0 | 2.08 / 1.75 | 1.49 / 1.24 | 1.37 / 1.19 | 2.75 / 2.53 | 1.00 / 0.97 |
+| Stress, view 1, lights moving | 2.36 / 1.96 | 1.90 / 1.66 | 1.18 / 1.05 | 2.57 / 2.19 | 3.70 / 3.68 |
+| Stress, camera path from 8 | 2.24 / 2.00 | - | 0.73 / 0.70 | - | 4.05 / 3.97 |
+| 1,000 lights, camera path | 0.66 / 0.66 | - | 0.20 / 0.20 | - | 0.51 / 0.47 |
+
+Per-pixel flicker on still frames rises a little (0.80 / 0.86 on the stress scene's view 0):
+the disk turns every frame. Its GPU cost is not measured yet.

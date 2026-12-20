@@ -275,8 +275,13 @@ sun and the environment never enter a history. `stochastic_resolve`
   out over the 16 frames instead;
 - blends in the frame with weight 1 / age, up to 16 frames; young pixels blend
   the neighbours' mean instead of their own sample;
-- multiplies the reflectance back and adds the result to HDR (blending one, one),
-  writing the accumulation and its age into an RGBA16F history pair.
+- writes the accumulation, its tag and its age into an RGBA16F history pair.
+
+`stochastic_filter` then adds it to HDR (blending one, one), times the reflectance, filtered
+where it is still noisy and never written back (MegaLights' order: the history stays sharp).
+A pixel's noise is this frame's spread over its 3x3 neighbours over the history's age; above
+5% of its light, 8 taps on a Vogel disk turned by blue noise, up to 6 pixels across as the
+noise grows, weighted by depth, normal, exact-light tag and light (SVGF's edge stops).
 
 Camera cuts, resizes and graph changes restart the history; with AO
 and TAA both off there is no previous depth, so the resolve filters spatially only.
