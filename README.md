@@ -61,3 +61,37 @@ shadow atlas was the largest cost at 1080p. Every light's tiles were drawn every
 over the draw list since Sponza has alpha-tested leaves (`eng/render/README.md`, materials).
 Validation with synchronization checks (`--validation`) reports nothing, in a window, headless
 and in the editor.
+
+### Stochastic local light benchmark
+
+Build Sponza as above. The default is the existing clustered reference. Add
+`--stochastic` for [four exact and four sampled lights](eng/render/README.md#lights-and-shadows)
+in dense froxels. Both switches also work in the window and with `--shot`.
+
+```powershell
+foreach ($n in 43, 250, 1000, 10000) {
+    .\lane-out\sponza\sponza.exe --bench --lights $n
+    .\lane-out\sponza\sponza.exe --bench --lights $n --stochastic
+}
+```
+
+`--lights N` pads the authored scene to at least N lights (target capped at 10,000).
+The original 43 shadow casters and their animation stay intact. Extras are static,
+unshadowed points with radius 3, fixed positions across runs and intensity 10/N.
+This measures growing overlap with a similar shadow workload.
+
+Radeon RX 7900 XTX, 1920x1080, 120 warm-up frames then one 2,880-frame camera loop
+per configuration. Times in ms. Each pair is **reference / 4+4**. The last column
+compares 64-frame bookmark 0 captures after tone mapping and TAA, in 8-bit RGB
+levels per channel. A still image cannot measure flicker.
+
+| Lights | Mean visible | Cull + clusters median | HDR lighting median | GPU frame median | GPU frame p95 | Mean absolute difference |
+|---:|---:|---:|---:|---:|---:|---:|
+| 43 | 41 | 0.009 / 0.045 | 0.843 / 0.406 | 2.583 / 2.198 | 2.879 / 2.830 | 1.49 |
+| 250 | 192 | 0.013 / 0.105 | 1.381 / 0.402 | 3.133 / 2.258 | 3.402 / 2.501 | 1.80 |
+| 1,000 | 748 | 0.028 / 0.320 | 3.122 / 0.397 | 4.993 / 2.456 | 5.611 / 2.680 | 1.98 |
+| 10,000 | 7,329 | 0.158 / 2.668 | 7.099 / 0.379 | 9.250 / 4.864 | 9.736 / 5.839 | 2.05 |
+
+The reference drops rows after 256 intersections per froxel. Above 256 scene lights,
+differences can therefore include missing reference lights. At 10,000 lights building
+the distribution accounts for over half the prototype's median frame time.
