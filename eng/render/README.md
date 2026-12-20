@@ -217,16 +217,18 @@ Costa, SIGGRAPH 2025), with shadow maps for visibility. A frame, in order:
 
 1. `weighted_clusters` (in place of `clusters`): the same lists, and for each froxel its
    four most important lights (its heads) and the others' importance as a running sum.
-2. `compose`: the heads, shaded exactly, then four draws from one reservoir of candidates
-   (the pixel's screen tile's visible light list from last frame and eight lights drawn
-   from the froxel's running sum), scored by GGX luminance through their shadow and shaded
-   with shadows (Per-pixel sampling, below). The sampled light goes to `stoch_tail`, the
-   two brightest picks to `stoch_picks`.
-3. `stochastic_shift`: for surfaces that moved into a froxel with other heads, what their
+2. `stochastic_sample` (compute): for each 2x2 block of pixels, four draws from one
+   reservoir of candidates (the screen tile's visible light list from last frame and 32
+   lights drawn from the froxel's running sum), scored at one of the block's pixels by GGX
+   luminance through their shadow (Sampling, below).
+3. `compose`: the heads, shaded exactly, then the four lights of the pixel's block, shaded
+   with shadows at the pixel. The sampled light goes to `stoch_tail`, the two brightest
+   picks to `stoch_picks`.
+4. `stochastic_shift`: for surfaces that moved into a froxel with other heads, what their
    history needs to match the new heads (Stochastic history, below).
-4. `stochastic_resolve`: the history.
-5. `stochastic_filter`: the history, filtered where still noisy, into HDR.
-6. `stochastic_tiles`: the next frame's visible light lists from the picks.
+5. `stochastic_resolve`: the history.
+6. `stochastic_filter`: the history, filtered where still noisy, into HDR.
+7. `stochastic_tiles`: the next frame's visible light lists from the picks.
 
 It switches between frames: its pipelines and targets are made the first frame it is on,
 and frames with it off have none of its passes. A froxel with up to eight lights shades
@@ -246,8 +248,19 @@ of the sum, the first light whose span reaches it (`data.CLUSTER_GUIDE_AT`). Thi
 heads and last frame's are kept beside it (`CLUSTER_HEADS_AT`, `CLUSTER_PREVIOUS_HEADS_AT`).
 The importance knows nothing of the surface; the pixel's scores do (below).
 
-**Per-pixel sampling.** Each pixel of a dense froxel picks its four sampled lights itself,
-from one weighted reservoir (MegaLights' sampling):
+**Sampling.** The sampled lights are chosen once per 2x2 block of pixels, from one weighted
+reservoir (MegaLights' sampling, and like it at quarter rate): `deferred.sample_blocks`, a
+compute lane per block, scores the candidates at one pixel of the block (blue noise picks
+which each frame, so each takes its turn) and writes four (row + 1, weight) pairs, the
+weight total / (4 x score) as a bfloat16, after the visible lists in `cluster_lights`
+(`data.BLOCK_SAMPLES_AT`; compose's push constants are full). Compose shades them at each
+pixel of the block whose chosen pixel is on its surface (same froxel, depth within 2%,
+normals within about 25 degrees), else at a neighbouring block's on the pixel's side,
+else (silhouettes) its own block's anyway. Froxel tiles are whole blocks wide, so only
+depth splits a block's froxel. Still unbiased where they match: every light that reaches
+the surface scores above zero at the chosen pixel. Choosing (scoring 40 candidates) was
+most of compose's cost; shading stays per pixel. Choosing in compose as well, where no
+block matched, held its registers for every pixel (0.6 ms) for no measurable gain.
 
 - **Visible light lists.** `stochastic_tiles` (`shaders/clustered/tiles.lane`, a
   workgroup per 8x8 screen tile) counts the lights the tile's pixels' picks lit this frame
@@ -257,11 +270,11 @@ from one weighted reservoir (MegaLights' sampling):
   tiles and reads one of the four nearest by bilinear weight with blue noise, so the lists
   blend at tile edges. Every light on it is a sure candidate; a light found once in a
   glossy reflection (which the froxel's importance ranks low) stays found.
-- **Drawn candidates.** `deferred.PROBES` (8) lights drawn from the froxel's running sum,
-  stratified by the pixel's own blue noise (draw k takes the light whose span holds
-  (k + noise) / 8 of the sum; the guide finds it in a step or two), each weighted 1 / (its
-  expected count among them). Neighbouring pixels draw different lights, so the noise is the
-  pixel's own. A shared table of draws per froxel, rebuilt every frame with one random
+- **Drawn candidates.** `deferred.PROBES` (32) lights drawn from the froxel's running sum,
+  stratified by the chosen pixel's own blue noise (draw k takes the light whose span holds
+  (k + noise) / 32 of the sum; the guide finds it in a step or two), each weighted 1 / (its
+  expected count among them). Neighbouring blocks draw different lights, so the noise is
+  the block's own. A shared table of draws per froxel, rebuilt every frame with one random
   offset, made whole froxels brighten and darken together (16x16 blocks jumping by up to 3.7
   levels on a still frame). A light on the visible list, or a head, is left out of these, so
   each light counts once.

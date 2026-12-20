@@ -327,3 +327,21 @@ Cost, `--scene scenes/stress.lscene --bench --stochastic`, 1080p, medians: light
 1.65 ms, clusters 0.23 / 0.25 ms, history, filter and tile lists 0.45 / 0.47 ms, GPU frame
 3.59 / 4.53 ms. The draws cost most of it (8 per pixel, 0.1 ms each): the next step for cost
 is still quarter-rate sampling.
+
+Quarter-rate sampling (MegaLights'): the lights are chosen once per 2x2 block, at one of its
+pixels (`stochastic_sample`, a compute pass), from 32 drawn candidates instead of 8, and each
+pixel shades the block's four. Before / after (`a73321d` / this change, `--noise` as above,
+"excess" the per-pixel frame-to-frame change beyond the reference's):
+
+| Case | Error | Std | Block error | Excess flicker | Blocks |
+|---|---:|---:|---:|---:|---:|
+| Stress, still view 0 | 1.51 / 1.56 | 0.89 / 0.88 | 0.75 / 0.74 | 0.465 / 0.397 | 10 / 11 |
+| Stress, still view 1 | 1.35 / 1.44 | 0.76 / 0.71 | 0.70 / 0.55 | 0.383 / 0.317 | 3 / 4 |
+| Stress, still view 2 | 1.37 / 1.45 | 0.84 / 0.81 | 0.56 / 0.62 | 0.443 / 0.360 | 4 / 5 |
+| Stress, camera path from 0 | 2.40 / 2.47 | - | 1.99 / 1.86 | 1.015 / 1.023 | - |
+| Stress, camera path from 8 | 1.59 / 1.75 | - | 2.02 / 1.27 | 0.574 / 0.565 | - |
+
+Less flicker, a little more per-pixel error. With 8 candidates a block it was noisier
+(still view 0: error 1.87, 25 blocks); 16 got halfway (1.69). Cost, stress scene, medians:
+1080p lighting 1.60 / 0.53 ms, GPU frame 4.38 / 3.88 ms (the block pass about 0.3 ms);
+4K lighting 6.41 / 2.22 ms, GPU frame 14.7 / 12.8 ms.
