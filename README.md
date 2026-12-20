@@ -66,6 +66,29 @@ over the draw list since Sponza has alpha-tested leaves (`eng/render/README.md`,
 Validation with synchronization checks (`--validation`) reports nothing, in a window, headless
 and in the editor.
 
+### Volumetric fog benchmark
+
+Add `--fog` in the window, with `--shot` or with `--bench` to enable
+[shadowed height fog](eng/render/README.md#volumetric-fog). For example, compare
+`lane-out\sponza\sponza.exe --bench` with the same command plus `--fog`, then
+repeat both with `--4k`.
+
+Radeon RX 7900 XTX, night scene with 43 lights and animation enabled, reference
+clustered shading, one 2,880-frame loop per configuration after 120 warm-up
+frames. Times are median / p95 in ms. Both resolutions use 240 x 135 x 64 froxels.
+
+| GPU time | 1920 x 1080 | 3840 x 2160 |
+|---|---:|---:|
+| Frame without fog | 3.549 / 4.622 | 9.409 / 11.206 |
+| Frame with fog | 4.609 / 5.382 | 10.546 / 12.506 |
+| Fog lighting | 0.497 / 0.539 | 0.508 / 0.553 |
+| Fog integration | 0.064 / 0.596 | 0.113 / 1.696 |
+| Fog composition | 0.016 / 0.016 | 0.066 / 0.070 |
+| Three fog passes together | 0.599 / 1.122 | 0.709 / 2.252 |
+
+Fog total sums the three timestamps per frame before taking percentiles.
+The frame rows come from separate runs and include changes in other passes.
+
 ### Stochastic local light benchmark
 
 Build Sponza as above. The default is the existing clustered reference. Add
