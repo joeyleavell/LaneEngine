@@ -61,6 +61,8 @@ pub enum Pass : u8
     // graphics: a tool's view of the frame in place of tone mapping (Renderer.set_view_pass,
     // eng.render.debug); runtime frames never list it
     view,
+    // graphics (Config.stochastic): the sampled local lights accumulated over frames, into hdr
+    stochastic_resolve,
 }
 
 // The resources passes hand to each other, in the order of RESOURCES.
@@ -78,27 +80,32 @@ pub enum Res : u8
     draws,
     albedo,
     normal,
-    material,           // metalness (r8_unorm); see eng/render/README.md, The G-buffer
+    material,       // metalness (r8_unorm); see eng/render/README.md, The G-buffer
     velocity,
     depth,
     readback,
-    swapchain,          // the image acquired for this frame
-    lights,             // the light table
-    light_list,         // the visible lights in view space, and their count
-    clusters,           // each cluster's light count and list
-    shadow_drawn,       // the culling tables again, one set per cascade
+    swapchain,      // the image acquired for this frame
+    lights,         // the light table
+    light_list,     // the visible lights in view space, and their count
+    clusters,       // each cluster's light count and list
+    shadow_drawn,   // the culling tables again, one set per cascade
     shadow_blocks,
     shadow_offsets,
     shadow_count,
     shadow_draws,
-    shadow_map,         // the atlas: 2 x 2 cascades, depth
+    shadow_map,     // the atlas: 2 x 2 cascades, depth
     ao_previous,
     ao,
     ao_history,
     ao_depth,   // R32F: linear view depth at full to 1/16 resolution, packed (ao.depth_atlas_size)
-    shadow_raw,         // RG8_UNORM: raw PCSS visibility + penumbra width
-    shadow_mask,        // R8_UNORM: filtered PCSS visibility
-    hdr,
+    shadow_raw,     // RG8_UNORM: raw PCSS visibility + penumbra width
+    shadow_mask,    // R8_UNORM: filtered PCSS visibility
+    // Config.stochastic: compose's sampled local lights over reflectance (RGBA16F), and the
+    // accumulation's history pair (RGBA16F: light, age)
+    stoch_tail,
+    stoch_previous,
+    stoch_history,
+    hdr,                // (bloom: down0 - 1)
     down0,
     down1,
     down2,
@@ -155,6 +162,7 @@ pub struct Config
     // bloom and TAA off with it.
     view: bool = false,
     local_shadows: bool = false,   // point and spot lights cast shadows (the local atlas)
+    stochastic: bool = false,   // compose splits sampled lights out; stochastic_resolve adds them
 }
 
 pub fn same(a: Config, b: Config) -> bool
@@ -170,7 +178,8 @@ pub fn same(a: Config, b: Config) -> bool
         && a.bloom == b.bloom
         && a.taa == b.taa
         && a.view == b.view
-        && a.local_shadows == b.local_shadows;
+        && a.local_shadows == b.local_shadows
+        && a.stochastic == b.stochastic;
 }
 
 struct List
@@ -219,6 +228,9 @@ pub fn build(cfg: Config) -> graph.Graph
         { name = "ao_depth", kind = .color_image },
         { name = "shadow_raw", kind = .color_image },
         { name = "shadow_mask", kind = .color_image },
+        { name = "stoch_tail", kind = .color_image },
+        { name = "stoch_previous", kind = .color_image },
+        { name = "stoch_history", kind = .color_image },
         { name = "hdr", kind = .color_image },
         { name = "down0", kind = .color_image },
         { name = "down1", kind = .color_image },
@@ -329,7 +341,7 @@ pub fn build(cfg: Config) -> graph.Graph
         use(.objects, .vertex_read),
         use(.local_atlas, .depth_target),
     ];
-    let COMPOSE: [11]graph.Access = [
+    let COMPOSE: [12]graph.Access = [
         use(.albedo, .fragment_read),
         use(.normal, .fragment_read),
         use(.depth, .fragment_read),
@@ -341,6 +353,18 @@ pub fn build(cfg: Config) -> graph.Graph
         use(.local_atlas, .fragment_read),
         use(.local_shadows, .fragment_read),
         use(.hdr, .color_target),
+        use(.stoch_tail, .color_target),
+    ];
+    let STOCHASTIC_RESOLVE: [9]graph.Access = [
+        use(.depth, .fragment_read),
+        use(.albedo, .fragment_read),
+        use(.material, .fragment_read),
+        use(.stoch_tail, .fragment_read),
+        use(.stoch_previous, .fragment_read),
+        use(.ao_previous, .fragment_read),
+        use(.velocity, .fragment_read),
+        use(.hdr, .color_target),
+        use(.stoch_history, .color_target),
     ];
     let SMAA_EDGES: [2]graph.Access = [
         use(.sdr_raw, .fragment_read),
@@ -409,7 +433,7 @@ pub fn build(cfg: Config) -> graph.Graph
     let editor = cfg.editor && cfg.presenting;
     // The depth-only history write also needs the transition to read layout
     // for the opposite slot, even though compose skips the AO lookup.
-    var compose: [11]graph.Access = undefined;
+    var compose: [12]graph.Access = undefined;
     var n: u32 = 0;
     for (i in 0..len(COMPOSE))
     {
@@ -417,17 +441,36 @@ pub fn build(cfg: Config) -> graph.Graph
         if ((res == .shadow_mask || res == .shadow_map) && !cfg.shadows) { continue; }
         if (res == .ao_history && !cfg.ao && !cfg.taa) { continue; }
         if ((res == .local_atlas || res == .local_shadows) && !cfg.local_shadows) { continue; }
+        if (res == .stoch_tail && !cfg.stochastic) { continue; }
         compose[n] = COMPOSE[i];
         n += 1;
     }
-    let tone: [3]graph.Access = [
+    // History needs last frame's view depth (ao_previous, written by temporal AO or the depth
+    // history pass): with AO and TAA both off the resolve never reuses it.
+    var stochastic: [9]graph.Access = undefined;
+    var m: u32 = 0;
+    for (i in 0..len(STOCHASTIC_RESOLVE))
+    {
+        let res = bitcast(Res, STOCHASTIC_RESOLVE[i].res);
+        if (res == .ao_previous && !cfg.ao && !cfg.taa) { continue; }
+        stochastic[m] = STOCHASTIC_RESOLVE[i];
+        m += 1;
+    }
+    // The stochastic history is not sampled after the resolve, but next frame it is the
+    // previous half of the pair (renderer: physical), which starts in read layout: tonemap
+    // declares the read that puts it there.
+    var tone: [4]graph.Access = [
         use(.hdr, .fragment_read),
         use(.sdr_raw, .color_target),
         use(.up0, .fragment_read),
+        use(.stoch_history, .fragment_read),
     ];
+    var tones: u32 = 4;
+    if (!cfg.bloom) { tone[2] = tone[3]; tones = 3; }
+    if (!cfg.stochastic) { tones -= 1; }
     // What a view pass may read: the lit image, the G-buffer, the light clusters and, with AO,
-    // the resolved visibility.
-    let view: [9]graph.Access = [
+    // the resolved visibility (and, as tonemap, the stochastic history's read).
+    var view: [10]graph.Access = [
         use(.sdr_raw, .color_target),
         use(.hdr, .fragment_read),
         use(.albedo, .fragment_read),
@@ -437,7 +480,11 @@ pub fn build(cfg: Config) -> graph.Graph
         use(.velocity, .fragment_read),
         use(.clusters, .fragment_read),
         use(.ao_history, .fragment_read),
+        use(.stoch_history, .fragment_read),
     ];
+    var views: u32 = 10;
+    if (!cfg.ao) { view[8] = view[9]; views = 9; }
+    if (!cfg.stochastic) { views -= 1; }
     let resolve: [7]graph.Access = [
         use(.sdr_aa, .fragment_read),
         use(.sdr_previous, .fragment_read),
@@ -517,6 +564,10 @@ pub fn build(cfg: Config) -> graph.Graph
             add(&list, pass("shadow blur", .shadow_blur, SHADOW_BLUR[..]));
         }
         add(&list, pass("compose", .compose, compose[0..n]));
+        if (cfg.stochastic)
+        {
+            add(&list, pass("stochastic resolve", .stochastic_resolve, stochastic[0..m]));
+        }
         if (cfg.bloom)
         {
             add(
@@ -619,11 +670,11 @@ pub fn build(cfg: Config) -> graph.Graph
         }
         if (cfg.view)
         {
-            add(&list, pass("view", .view, view[0..select(cfg.ao, 9, 8)]));
+            add(&list, pass("view", .view, view[0..views]));
         }
         else
         {
-            add(&list, pass("tonemap", .tonemap, tone[0..select(cfg.bloom, 3, 2)]));
+            add(&list, pass("tonemap", .tonemap, tone[0..tones]));
         }
         if (cfg.taa)
         {
@@ -1085,4 +1136,37 @@ test "a view pass replaces tone mapping and reads the G-buffer and AO"
         }
     }
     expect(found);
+}
+
+test "the stochastic resolve adds into HDR after compose and keeps its history pair"
+{
+    let g = build({ lit = true, presenting = true, stochastic = true, .. });
+    var compose: u32 = 0;
+    for (p in 0..g.pass_count)
+    {
+        if (g.passes[p] == bitcast(u8, Pass.compose)) { compose = p; }
+    }
+    let resolve = compose + 1;
+    expect(g.passes[resolve] == bitcast(u8, Pass.stochastic_resolve));
+    // compose's HDR and tail writes, then the resolve: tail sampled, HDR written again
+    let (tail, ft) = find(g, resolve, .stoch_tail);
+    expect(ft && tail.old_layout == gpu.Layout.target && tail.new_layout == gpu.Layout.read);
+    let (hdr, fh) = find(g, resolve, .hdr);
+    expect(fh && hdr.src_access.color_write == 1 && hdr.dst_access.color_write == 1);
+    expect(g.end_layout[bitcast(u8, Res.stoch_history)] == .read);
+    expect(g.end_layout[bitcast(u8, Res.stoch_previous)] == .read);
+    // Without AO and TAA nothing keeps last frame's depth: the resolve does not read it.
+    let bare = build(
+        { lit = true, presenting = true, stochastic = true, ao = false, taa = false, .. },
+    );
+    for (p in 0..bare.pass_count)
+    {
+        if (bare.passes[p] == bitcast(u8, Pass.stochastic_resolve))
+        {
+            let (_, fa) = find(bare, p, .ao_previous);
+            expect(!fa);
+        }
+    }
+    let plain = build({ lit = true, presenting = true, .. });
+    expect(plain.end_layout[bitcast(u8, Res.stoch_tail)] == .discard);
 }

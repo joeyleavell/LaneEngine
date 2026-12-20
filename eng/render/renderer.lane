@@ -474,6 +474,8 @@ pub struct Renderer
     prev_jitter: f32x2,
     prev_count: u32,
     temporal_ao: gpu.Pipeline,
+    stochastic_resolve: gpu.Pipeline,
+    stoch_valid: bool,   // the stochastic history holds last frame's accumulation
     stbn: gpu.Image,
     prev_view_proj: f32x4x4,
     ao_valid: bool,
@@ -948,7 +950,7 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                 pipe = select(r.lighting.sun_shadow_mode == .hard, r.compose_hard, r.compose_pcf);
                 shadow = target(r, .shadow_map);
             }
-            begin_screen(r, cmd, pipe, target(r, .hdr), u32x2(r.width, r.height));
+            begin_compose(r, cmd, pipe);
             var push = gpu.push_constants(
                 deferred.shade_vs,
                 lights_header,
@@ -1087,6 +1089,7 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             // The window overlay continues this attachment after the timestamp.
             if (!r.presenting) { gpu.end_rendering(dev, cmd); }
         }
+        case .stochastic_resolve: { record_resolve(r, cmd, lights_header); }
         case .temporal_ao:
         {
             begin_screen(r, cmd, r.temporal_ao, target(r, .ao_history), u32x2(r.width, r.height));
@@ -1529,6 +1532,7 @@ fn update_graph(r: *Renderer)
         view = lit && r.view_pass != null,
         taa = lit && l.taa && r.view_pass == null,
         local_shadows = lit && l.local_shadows && r.local_size > 0,
+        stochastic = lit && r.stochastic,
     };
     if (r.graph_gen != 0 && frame.same(cfg, r.graph_cfg)) { return; }
     slice(r.graph, 1)[0] = frame.build(cfg);
@@ -1539,6 +1543,7 @@ fn update_graph(r: *Renderer)
     for (i in 0..graph.MAX_PASSES) { r.pass_ns[i] = 0.0; }
     r.taa_valid = false;
     r.ao_valid = false;
+    r.stoch_valid = false;
     r.split_range = { .. };
 }
 
@@ -1554,6 +1559,8 @@ fn physical(r: *Renderer, res: u8) -> u8
         case .ao_history: { return bitcast(u8, frame.Res.ao_previous); }
         case .sdr_previous: { return bitcast(u8, frame.Res.sdr_aa); }
         case .sdr_aa: { return bitcast(u8, frame.Res.sdr_previous); }
+        case .stoch_previous: { return bitcast(u8, frame.Res.stoch_history); }
+        case .stoch_history: { return bitcast(u8, frame.Res.stoch_previous); }
         default: { return res; }
     }
 }
@@ -2043,38 +2050,72 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         // (select evaluates both)
         if (presenting) { format = gpu.swapchain_format(dev, r.swapchain); }
         if (r.editor && !create_picking(&r, format)) { return (r, false); }
-        let compose_fs = gpu.StageCode{
-            code = gpu.spirv(deferred.shade_pcss),
-            entry = gpu.stage_info(deferred.shade_pcss).name,
-        };
         let compose_vs = gpu.StageCode{
             code = gpu.spirv(deferred.shade_vs),
             entry = gpu.stage_info(deferred.shade_vs).name,
         };
-        let (compose, p4) = screen_pipeline(dev, "compose", r.hdr_format, compose_vs, compose_fs);
+        // With Desc.stochastic the split fragments also write the sampled lights.
+        gpu.check_pipeline(deferred.shade_vs, deferred.shade_hard);
+        gpu.check_pipeline(deferred.shade_vs, deferred.shade_pcf);
+        gpu.check_pipeline(deferred.shade_vs, deferred.shade_pcss_split);
+        gpu.check_pipeline(deferred.shade_vs, deferred.shade_hard_split);
+        gpu.check_pipeline(deferred.shade_vs, deferred.shade_pcf_split);
+        var pcss_fs = gpu.StageCode{
+            code = gpu.spirv(deferred.shade_pcss),
+            entry = gpu.stage_info(deferred.shade_pcss).name,
+        };
+        var hard_fs = gpu.StageCode{
+            code = gpu.spirv(deferred.shade_hard),
+            entry = gpu.stage_info(deferred.shade_hard).name,
+        };
+        var pcf_fs = gpu.StageCode{
+            code = gpu.spirv(deferred.shade_pcf),
+            entry = gpu.stage_info(deferred.shade_pcf).name,
+        };
+        if (r.stochastic)
+        {
+            pcss_fs = {
+                code = gpu.spirv(deferred.shade_pcss_split),
+                entry = gpu.stage_info(deferred.shade_pcss_split).name,
+            };
+            hard_fs = {
+                code = gpu.spirv(deferred.shade_hard_split),
+                entry = gpu.stage_info(deferred.shade_hard_split).name,
+            };
+            pcf_fs = {
+                code = gpu.spirv(deferred.shade_pcf_split),
+                entry = gpu.stage_info(deferred.shade_pcf_split).name,
+            };
+            let (resolve, re) = resolve_pipeline(dev, r.hdr_format);
+            if (!ok(dev, re, "stochastic_resolve pipeline")) { return (r, false); }
+            r.stochastic_resolve = resolve;
+        }
+        let split = r.stochastic;
+        let (compose, p4) = compose_pipeline(
+            dev,
+            "compose",
+            r.hdr_format,
+            split,
+            compose_vs,
+            pcss_fs,
+        );
         if (!ok(dev, p4, "compose pipeline")) { return (r, false); }
         r.compose = compose;
-        gpu.check_pipeline(deferred.shade_vs, deferred.shade_hard);
-        let (compose_hard, hard_e) = screen_pipeline(
+        let (compose_hard, hard_e) = compose_pipeline(
             dev,
             "compose_hard",
             r.hdr_format,
+            split,
             compose_vs,
-            {
-                code = gpu.spirv(deferred.shade_hard),
-                entry = gpu.stage_info(deferred.shade_hard).name,
-            },
+            hard_fs,
         );
-        gpu.check_pipeline(deferred.shade_vs, deferred.shade_pcf);
-        let (compose_pcf, pcf_e) = screen_pipeline(
+        let (compose_pcf, pcf_e) = compose_pipeline(
             dev,
             "compose_pcf",
             r.hdr_format,
+            split,
             compose_vs,
-            {
-                code = gpu.spirv(deferred.shade_pcf),
-                entry = gpu.stage_info(deferred.shade_pcf).name,
-            },
+            pcf_fs,
         );
         gpu.check_pipeline(shadows.sun_shadow_vs, shadows.sun_shadow_pcss);
         let (sun_shadow_pcss, pcss_e) = screen_pipeline(
@@ -2320,6 +2361,7 @@ fn make_targets(r: *Renderer) -> bool
     r.taa_valid = false;
     r.prev_count = 0;
     r.ao_valid = false;
+    r.stoch_valid = false;
     let dev = r.dev;
     let color_usage = gpu.ImageUsage{ color_target = 1, sampled = 1, copy_src = 1, .. };
     if (r.editor)
@@ -2418,6 +2460,9 @@ fn make_targets(r: *Renderer) -> bool
     {
         for (i in u32(bitcast(u8, frame.Res.ao_previous))..u32(bitcast(u8, frame.Res.lit)))
         {
+            let stoch = i >= u32(bitcast(u8, frame.Res.stoch_tail))
+                && i <= u32(bitcast(u8, frame.Res.stoch_history));
+            if (stoch && !r.stochastic) { continue; }
             var size = screen_size(r, i);
             if (i == u32(bitcast(u8, frame.Res.ao_depth)))
             {
@@ -2428,6 +2473,10 @@ fn make_targets(r: *Renderer) -> bool
             if (i <= u32(bitcast(u8, frame.Res.ao_history)))
             {
                 format = gpu.Format.rg16_float;
+            }
+            else if (stoch)
+            {
+                format = gpu.Format.rgba16_float;
             }
             else if (i == u32(bitcast(u8, frame.Res.ao_depth)))
             {
@@ -2650,6 +2699,9 @@ pub fn resize(r: *Renderer) -> bool
     {
         for (i in u32(bitcast(u8, frame.Res.ao_previous))..u32(bitcast(u8, frame.Res.lit)))
         {
+            let stoch = i >= u32(bitcast(u8, frame.Res.stoch_tail))
+                && i <= u32(bitcast(u8, frame.Res.stoch_history));
+            if (stoch && !r.stochastic) { continue; }
             gpu.destroy_image(r.dev, r.targets[i]);
         }
     }
@@ -3218,6 +3270,7 @@ pub fn camera_cut(r: *Renderer)
     r.taa_valid = false;
     r.prev_count = 0;
     r.ao_valid = false;
+    r.stoch_valid = false;
 }
 
 // How the frame is lit from the next end_frame on.
@@ -3333,6 +3386,9 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
     let splits = cascades.splits(range.x, range.y, l.split_lambda);
     var flags = data.LightingFlags{ .. };
     flags.stochastic = u1(r.stochastic);
+    flags.stochastic_history = u1(
+        r.stoch_valid && (r.graph_cfg.ao || r.graph_cfg.taa),
+    );
     flags.shadows = u1(l.shadows);
     flags.local_shadows = u1(r.graph_cfg.local_shadows);
     let reuse = r.ao_valid
@@ -3617,6 +3673,7 @@ pub fn end_frame(r: *Renderer, view: data.View) -> bool
         r.prev_thin = r.lighting.ao_thin_occluders;
         r.prev_power = r.lighting.ao_power;
         r.ao_valid = r.graph_cfg.ao && r.lighting.temporal_ao;
+        r.stoch_valid = r.graph_cfg.stochastic;
     }
     r.slot_graph_gen[s] = r.graph_gen;
     r.slot_done[s] = r.submitted;

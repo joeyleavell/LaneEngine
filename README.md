@@ -154,3 +154,27 @@ Use all six bookmarks at 43 lights and bookmark 0 at higher counts. For the
 
 All six authored views improved on both frames. These stills do not measure
 temporal flicker. The HDR pass took about 0.03 ms more across the runs.
+### Stochastic history
+
+`sponza.exe --noise --lights N [--view K | --move --time T] [--animate] [--no-taa]` draws the
+reference and 4+4 in two headless renderers on identical frames and compares the final
+8-bit images over 64 frames after 64 of warm-up (samples/sponza/noise.lane). Pairs are
+**before / after** the stochastic resolve (`f575f90` / this change). Error: mean
+absolute RGB difference from the reference frame. Std: per-pixel temporal luma
+standard deviation (the reference's is 0.08). Flicker: mean frame-to-frame luma change
+(the reference's is 0.15 when still). 10,000 lights use builds with
+`MAX_CLUSTER_LIGHTS = 10000`, so the reference keeps every light.
+
+| Lights | Still error | Still std | Still flicker | Glossy error | Moving lights error | Camera path error |
+|---:|---:|---:|---:|---:|---:|---:|
+| 43 | 0.78 / 0.37 | 0.86 / 0.22 | 0.82 / 0.19 | 1.34 / 0.96 | 0.48 / 0.34 | 1.13 / 0.83 |
+| 250 | 1.09 / 0.45 | 1.25 / 0.30 | 1.16 / 0.22 | 1.56 / 1.05 | 0.83 / 0.44 | 1.51 / 0.94 |
+| 1,000 | 1.28 / 0.56 | 1.47 / 0.38 | 1.31 / 0.24 | 1.76 / 1.18 | 1.04 / 0.57 | 1.67 / 1.01 |
+| 10,000 | 1.38 / 0.66 | 1.66 / 0.48 | 1.40 / 0.26 | 1.79 / 1.19 | 1.00 / 0.57 | 1.72 / 1.01 |
+
+Still: bookmark 0, lights frozen. Moving lights: bookmark 1, torches and wisp animated.
+Camera path: the loop from t = 0. On the camera path, flicker fell from 5.8-6.2 to
+5.1-5.2, below the reference's 5.3-5.4 (TAA's own). What is left in a still frame is
+mostly bias (0.27-0.52 for the mean of 64 frames). The resolve's GPU time is not
+measured yet; it reads about 50 bytes a pixel.
+

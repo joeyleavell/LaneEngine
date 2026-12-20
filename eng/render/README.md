@@ -137,6 +137,7 @@ temporal_ao     graphics   current AO, depth and previous AO -> resolved AO and 
 sun_shadow      graphics   PCSS only, RG8 visibility and width
 shadow_blur     compute    PCSS only, both bilateral filter axes -> R8 visibility
 compose         graphics   G-buffer, shadow atlas or PCSS mask, lights, clusters, AO, environment -> linear HDR
+stochastic_resolve graphics   Desc.stochastic: the sampled lights' history -> added into HDR
 bloom_down x5   graphics   HDR -> half through 1/32 resolution
 bloom_up x4     graphics   tent reconstruction with detail from each finer level
 tonemap         graphics   HDR and bloom -> perceptual sRGB SDR
@@ -236,8 +237,31 @@ of four exact lights. The surface shader still computes the true falloff at each
 
 The table and `clustered.tail_sample` have no dependency on the G-buffer. Occlusion
 and glossy surfaces can still give high variance. Neighboring pixels share
-the table and can show correlated noise. The prototype uses the existing TAA when
-enabled. Sun lighting and local shadow scheduling are unchanged.
+the table and can show correlated noise. Sun lighting and local shadow scheduling are unchanged.
+
+**Stochastic history.** SMAA T2x averages at most two frames, after tone mapping,
+and none in fast motion, so it is no accumulator. With `Desc.stochastic`, compose
+writes the four sampled lights to their own RGBA16F target (`stoch_tail`) instead of
+HDR, divided by the surface's reflectance (`deferred.reflectance`: diffuse albedo
+plus F0), so the history holds light rather than texture. The exact lights, the
+sun and the environment never enter a history. `stochastic_resolve`
+(`shaders/deferred/stochastic.lane`), right after compose:
+
+- takes the mean and standard deviation of the 3x3 neighbours at the pixel's depth,
+  in its froxel and sampled too (another froxel samples another set of lights);
+- reprojects last frame's accumulation with the G-buffer motion, unjittered (the
+  raster jitter only moves samples within the pixel), from the pixel's own texel
+  when it is still and bilinearly in motion, dropping taps whose view depth (the
+  temporal AO's history) disagrees;
+- clamps it to the mean ± 1.5 standard deviations;
+- blends in the frame with weight 1 / age, up to 16 frames; young pixels blend
+  the neighbours' mean instead of their own sample;
+- multiplies the reflectance back and adds the result to HDR (blending one, one),
+  writing the accumulation and its age into an RGBA16F history pair.
+
+Camera cuts, resizes and graph changes restart the history; with AO
+and TAA both off there is no previous depth, so the resolve filters spatially only.
+`samples/sponza --noise` measures it against the reference (README: Stochastic history).
 See the [Sponza comparison](../../README.md#stochastic-local-light-benchmark).
 
 **Shading** (`compose`, one fragment per pixel): the world position from the depth (the inverse view-projection), the cluster from the pixel and the view depth (`near / depth`), then GGX specular (height-correlated Smith visibility, Schlick Fresnel) and Lambert diffuse, with roughness and metalness from the G-buffer. Lights fall off as the inverse square, windowed to zero at their radius; spots by their cone. The lighting pass and bloom use linear R11G11B10F by default. Set `Desc.rgba16f` to use RGBA16F for both. The probe also uses packed RGB by default. Set `Desc.float_probe` to retain RGBA32F for the probe. Only the indirect term receives ambient occlusion.
