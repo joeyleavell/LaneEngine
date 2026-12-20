@@ -13,6 +13,10 @@ Build with `..\Lane\bin\lane.exe build <project dir>`.
 The pre-commit hook in `.githooks` runs `lane fmt` on the staged `.lane` files (Lane's canonical
 layout) and stages the result. Turn it on in a clone with `git config core.hooksPath .githooks`.
 
+## Gameplay and Arena
+
+[Running gameplay handoff](docs/gameplay.md) | [Play Arena or run its headless scenario](games/arena/README.md)
+
 ## Showcase: Sponza at night
 
 `samples/sponza` is the engine's flagship scene: Crytek's Sponza atrium at night, an editor
