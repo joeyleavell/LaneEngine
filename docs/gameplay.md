@@ -35,7 +35,7 @@ Lane explain showed no gathers or scatters in the four passes. Visual Studio dum
 
 ## Arena editor milestone
 
-Open [games/arena/Arena.lproject](../games/arena/Arena.lproject) in a rebuilt editor. Read [the marker contract and controls](../games/arena/README.md#edit-and-play) before changing the scene. Opening the bare scene skips the project gameplay setting.
+Open [games/arena/Arena.lproject](../games/arena/Arena.lproject) in a rebuilt editor. Read [component placement and controls](../games/arena/README.md#edit-and-play) before changing the scene. Opening the bare scene skips the project gameplay setting.
 
 ~~~powershell
 & $env:LANE build --target editor
@@ -47,12 +47,21 @@ Open [games/arena/Arena.lproject](../games/arena/Arena.lproject) in a rebuilt ed
 
 - [editor/arena.lane](../editor/arena.lane) uses the app clock at 120 Hz, latches restart, handles pause and single-step, and restores the previous camera and Game View on Stop via toggle_play. The scene snapshot protects unsaved edits. Each Play resets the separate game tables and seed. Other projects keep their preview.
 - [games/arena/level](../games/arena/level/README.md) binds the live scene in editor Play and the saved scene in standalone and headless modes. All three call sim.step. Both graphical hosts share the SPMD draw pass and HUD. Headless skips graphics startup.
-- The adapter is compiled into the editor. Player, Camera, Enemy, Shot and four Spawn roots are identified by unique names. The arena bounds and collision radii are still fixed. Imported file assets need the editor asset pipeline. Standalone rendering handles built-ins only.
+- The adapter is compiled into the editor. Arena now uses reflected components on roots. Names are display labels. The arena bounds and collision radii are still fixed. Imported file assets need the editor asset pipeline. Standalone rendering handles built-ins only.
 - Verification on Windows: 24 editor tests, five Arena tests including the level test, and one runtime test passed at 4/8/16/64 lanes. Lane explain reported no gathers or scatters in pursue and sprites. The default patrol still produced 129 kills and 3 HP. Moving the player to (11,10) and the east spawn to (8,0) in a temporary scene yielded 124 kills and 4 HP on two runs. Editor Edit, Play and standalone exited 0 without Vulkan sync-validation messages. The final 75-frame editor Play smoke test reported 219 ticks and four kills. Keyboard and toolbar behavior was tested through the state functions, without a manual playthrough.
+
+## Reflected gameplay components
+
+- [Structs](../games/arena/sim/components.lane) define the six Arena component types. [Registration and binding](../games/arena/level/level.lane) happen before scene load and at Play respectively. The player also carries a Weapon. Each spawn has an explicit side and half-width. The default scene was converted. Follow [the migration guide](../games/arena/README.md#edit-and-play) for custom copies. Use the rebuilt editor when saving.
+- [Scene storage](../eng/scene/components.lane) uses std.meta to reflect field names, numeric types, defaults, ranges and labels. Stable component keys and field names go into JSON. Current limits are 32 registered types and 12 attached f32 or bounded u32 fields per entity. Runtime tables are still dense. No schema lookup happens in sim.step.
+- [Inspector](../editor/panel_components.lane) supports adding, editing and removing components, with coalesced drag history. Scene snapshots, duplication and undo of deletion preserve component data. Standalone and headless use the same loader. Disposable asset thumbnails intentionally skip gameplay.
+- Tests cover renaming every root to the same string, save/load, unknown fields, defaults, slot reuse, restored handles and a real headless Inspector drag followed by Undo. The native renamed scene reproduced 129 kills and 3 HP at tick 3,600. Two runs with health 21 and fire interval 60 gave 60 kills and 2 HP. Interval zero failed to load. Lane explain still reports no gathers or scatters in integrate, closest, pursue and sprites.
+
+Verified with lane test across 4, 8, 16 and 64 lanes. The editor passed 26 tests, scene 18, asset database 13, Arena 5, project 6 and gameplay 1. Run lane test eng/scene and lane test eng/assetdb when changing those modules. The latter took about five minutes.
 
 ## Next work
 
 1. Add input recording and playback with periodic state comparisons. Keep the headless command suitable for automated tests. Profile individual passes with a separate stress scenario.
 2. Arena caps enemies at 512 and shots at 32. Each shot scans all remaining enemies, O(shots × enemies). Before increasing caps, compare a spatial grid against this reference including simultaneous impacts, tie order and masked tails. Consider buffered hit events and deferred structural commits. Large swarm performance is unmeasured.
-3. Add pickups and upgrades, reflected gameplay definitions, validated data reload and scenario coverage. Replace marker names with persistent component IDs when generalizing to other games. Add mid-run snapshots of gameplay state, RNG and pending events for replay.
+3. Add pickups and upgrades, validated data reload and more scenarios. Extend field types and version component schema changes as needed. Add mid-run snapshots of gameplay state, RNG and pending events for replay.
 4. Check Lane DLL output and ABI support before native code reload. Keep state host-owned, swap only at a safe step boundary and retain the previous build on failure. Restart and replay when layouts are incompatible.
