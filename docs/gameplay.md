@@ -2,6 +2,37 @@
 
 Update this document with each gameplay milestone. Record decisions, tests, limitations and the next useful change. Start here if resuming work.
 
+## Integrated roadmap for Lane, FastIDE and LaneEngine
+
+**Next deliverable — open Weapon in FastIDE from the Arena Inspector.** The first gameplay milestone is three enemy prefabs sharing SIMD systems. Build the two together. Source navigation can ship before compiler changes. Replay and profiling should be in place before changing simulation storage. Native hot reload comes after the game can run independently of the editor.
+
+Everything in this roadmap is proposed unless described as current. The sections below it record shipped behavior and reproduction commands.
+
+### Ownership and constraints
+
+- **LaneEngine** owns the project session, authored scene, Inspector, Play controls, snapshots and choice of which successful build to run. The game defines its components, systems and schedule in Lane. Keep game-specific declarations outside engine modules.
+- **FastIDE** owns source buffers, navigation, diagnostics, breakpoints and debugging. Today it can route paths to a running project window and show Lane check and SIMD analysis. Extend that handoff before building a persistent connection.
+- **Lane** owns compilation, source locations, layout information and eventually incremental builds and native library output. Today the checked-in standard build API exposes executable targets. Prototype the module boundary before depending on a DLL or build daemon.
+- **Shared contract** — one project root, compiler, game target and build identity per session. Treat the game declarations as authoritative. Keep stable serialized keys separate from display labels, locations, transient rows and runtime handles. Generate development metadata from the same declarations used to register the game. Leave source metadata out of shipping builds.
+- **Every milestone** must preserve the shared fixed-step simulation in editor, standalone and headless runs. Keep reflection, string lookups and structural changes outside SIMD passes. Permit scalar orchestration. Retain explicit pass order until measured workloads justify scheduling independent jobs. Test tails at 4, 8, 16 and 64 lanes, inspect hot passes with lane explain and compare native timings on the same workload.
+
+### Delivery sequence
+
+1. **Inspector to source** (FastIDE and LaneEngine). Extend FastIDE's path handoff to accept a project, file and symbol or line/column, both cold and already running. Start with module-relative paths and symbols supplied by Arena registration. Link the Weapon header to [Weapon](../games/arena/sim/components.lane), the interval field to its declaration and the associated system to [fire](../games/arena/sim/game.lane). Declare associations explicitly, since field reflection alone cannot tell which systems use a component. Test paths with spaces, two open projects, unsaved buffers, missing symbols and a missing IDE. Fall back to opening the file or showing its path. Editing and Play must work without FastIDE.
+2. **Replay and profiling** (LaneEngine). Record seed, input per tick, scene and build identity. Compare periodic state digests and report the first mismatching tick. Include RNG, timers and queued events in checkpoints. Separate correctness runs from a stress scenario with per-system timings and row counts. Verify that replaying a recorded Arena run in headless mode reproduces the same state on the same build. Use this path for restart-and-replay while code reload is unavailable.
+3. **Runtime tables and queries** (LaneEngine). Keep the current reflected authoring data separate from live storage. Start with a second enemy configuration. Group compatible rows by component composition, generate typed SoA columns where useful and resolve queries per table. Keep stable generational handles across swap-removes. Buffer hit events and structural commands, then commit in a defined order. Test conflicting hits, stale handles and aligned columns. Compare results and cost with the current dense Arena implementation before expanding the abstraction.
+4. **Prefabs and composition** (LaneEngine). Add reusable definitions, instance overrides and prefab spawning. Introduce enum, bool, vector and stable asset/entity references as features need them. Version schemas before changing persisted field semantics. Replace Arena's singleton enemy template with three editable variants. Test save/load, duplication, undo and Play/Stop. Changing a prefab should change a headless scenario without recompiling gameplay code.
+5. **Collision and scale** (LaneEngine). Compare a spatial grid against today's exhaustive nearest-hit scan before lifting the 512-enemy and 32-shot caps. Preserve tie order and simultaneous impacts. Add swept tests for fast projectiles. Demonstrate thousands of each enemy variant in one arena with shared systems, no per-entity callbacks and no per-step heap allocation. Publish measured timings and SIMD diagnostics. The earlier 10,000 enemies, 50,000 shots and 2 ms simulation step are stress goals, not achieved performance.
+6. **Game module and fast iteration** (Lane and LaneEngine). Replace the editor's compiled Arena adapter with a project-selected game interface. First separate initialization, step, presentation and schema registration while still statically linked. Verify with a second minimal game. Reload validated data at step boundaries. Route saves from FastIDE, agents and other tools through one build coordinator. Coalesce changes, ignore stale results and keep the last working build on errors. Return structured diagnostics to both apps and the CLI.
+7. **Native reload and live tools** (all three). Verify Lane library output, ABI and debug symbols. Keep persistent state in host-owned memory. Load a candidate alongside the active version, validate API and layout identity, drain jobs, swap at a safe boundary and retire old code only after its references are gone. Test failed compilation, incompatible layouts and rollback. Start incompatible changes from a compatible checkpoint or replay from the beginning. Add migrations only for supported changes. Measure save-to-play latency before setting a target.
+
+### Work that can proceed alongside gameplay
+
+- After step 1, add compiler source locations for types, fields and functions. Emit versioned schema and system metadata with build identity. Replace temporary symbol mappings with compiler locations. Use the same system IDs for Inspector links, profiler rows, FastIDE navigation and headless reports.
+- Once the runtime and prefab contracts settle, let the Content browser generate editable Lane component, system and scenario test files. Use the same build path as an external edit. Expose schema inspection and scenario execution to AI agents without requiring GUI automation.
+- After the session and build contracts are stable, add an optional versioned local connection for Play, pause, step, debugger attach, entity inspection and profiler navigation. Keep file navigation and headless CI usable without the connection.
+- Exercise the framework through Arena features such as ranged enemies, damage, pickups and upgrades. Keep animation, audio feedback, save games and packaging on the game backlog. Defer multiplayer and a separate scripting language.
+
 ## First playable slice landed
 
 Single-player gameplay is compiled Lane. The game owns its state and explicit system order. Keep simulation independent of platform input, wall time, graphics and editor code. No per-entity callbacks or per-step heap allocation. Add to the engine when the game demonstrates reusable behavior.
@@ -58,13 +89,6 @@ Open [games/arena/Arena.lproject](../games/arena/Arena.lproject) in a rebuilt ed
 - Tests cover renaming every root to the same string, save/load, unknown fields, defaults, slot reuse, restored handles and a real headless Inspector drag followed by Undo. The native renamed scene reproduced 129 kills and 3 HP at tick 3,600. Two runs with health 21 and fire interval 60 gave 60 kills and 2 HP. Interval zero failed to load. Lane explain still reports no gathers or scatters in integrate, closest, pursue and sprites.
 
 Verified with lane test across 4, 8, 16 and 64 lanes. The editor passed 26 tests, scene 18, asset database 13, Arena 5, project 6 and gameplay 1. Run lane test eng/scene and lane test eng/assetdb when changing those modules. The latter took about five minutes.
-
-## Next work
-
-1. Add input recording and playback with periodic state comparisons. Keep the headless command suitable for automated tests. Profile individual passes with a separate stress scenario.
-2. Arena caps enemies at 512 and shots at 32. Each shot scans all remaining enemies, O(shots × enemies). Before increasing caps, compare a spatial grid against this reference including simultaneous impacts, tie order and masked tails. Consider buffered hit events and deferred structural commits. Large swarm performance is unmeasured.
-3. Add pickups and upgrades, validated data reload and more scenarios. Extend field types and version component schema changes as needed. Add mid-run snapshots of gameplay state, RNG and pending events for replay.
-4. Check Lane DLL output and ABI support before native code reload. Keep state host-owned, swap only at a safe step boundary and retain the previous build on failure. Restart and replay when layouts are incompatible.
 
 ## Project switching regression
 
