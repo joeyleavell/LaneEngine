@@ -251,14 +251,21 @@ The importance knows nothing of the surface; the pixel's scores do (below).
 **Sampling.** The sampled lights are chosen once per 2x2 block of pixels, from one weighted
 reservoir (MegaLights' sampling, and like it at quarter rate): `deferred.sample_blocks`, a
 compute lane per block, scores the candidates at one pixel of the block (blue noise picks
-which each frame, so each takes its turn) and writes four (row + 1, weight) pairs, the
-weight total / (4 x score) as a bfloat16, after the visible lists in `cluster_lights`
-(`data.BLOCK_SAMPLES_AT`; compose's push constants are full). Compose shades them at each
+which each frame, so each takes its turn) and writes its four lights (row + 1), each one's
+score as a bfloat16 and the reservoir's total, after the visible lists in `cluster_lights`
+(`data.BLOCK_SAMPLES_AT`, `BLOCK_SLOTS` u16s a block; compose's push constants are full). Compose shades them at each
 pixel of the block whose chosen pixel is on its surface (same froxel, depth within 2%,
 normals within about 25 degrees), else at a neighbouring block's on the pixel's side,
 else (silhouettes) its own block's anyway. Froxel tiles are whole blocks wide, so only
-depth splits a block's froxel. Still unbiased where they match: every light that reaches
-the surface scores above zero at the chosen pixel. Choosing (scoring 40 candidates) was
+depth splits a block's froxel. Unbiased where they match (every light that reaches
+the surface scores above zero at the chosen pixel) but for one cap: a light's sample at a
+pixel is kept within `deferred.FIREFLY` (4) times the score the chosen pixel gave it, in
+luminance. On a glossy, normal-mapped floor neighbouring highlights differ: a light the
+chosen pixel barely saw, faint here, came with a weight of hundreds, and froxel-sized
+patches of white dots appeared that the exact reference did not show. The cap took the
+camera path's pixels over 40 levels brighter than the reference from 878 to 485 a frame
+(median) and lowered its error and block error; still views gain a little bias (view 0:
+1.04 to 1.09). Choosing (scoring 40 candidates) was
 most of compose's cost; shading stays per pixel. Choosing in compose as well, where no
 block matched, held its registers for every pixel (0.6 ms) for no measurable gain.
 
