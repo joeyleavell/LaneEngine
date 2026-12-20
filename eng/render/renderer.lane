@@ -189,6 +189,8 @@ pub struct Culling
 
 pub enum ToneMap : u8 { aces, reinhard, }
 
+pub type SunShadowMode = shadows.SunShadowMode;
+
 // How the frame is lit; change it between frames with set_lighting.
 pub struct Lighting
 {
@@ -214,7 +216,9 @@ pub struct Lighting
     shadow_back: f32 = 200.0,   // casters this far toward the sun past a cascade still cast
     // the cascades' LODs: the coarsest whose error covers at most this many texels
     shadow_lod_px: f32 = 1.0,
-    // PCSS penumbra softness: tangent of the sun's angular half-angle (0: crisp PCF only)
+    sun_shadow_mode: SunShadowMode = .pcss,
+    // PCF scales a 1-3 texel disk. PCSS uses the tangent of the sun's angular half-angle (0: crisp
+    // PCF only)
     shadow_softness: f32 = 0.015,
     cluster_near: f32 = 0.5,        // the clusters' depth slices run from here...
     cluster_far: f32 = 500.0,       // ...to here (the first and last reach the camera and infinity)
@@ -320,6 +324,8 @@ pub struct Renderer
     hdr_format: gpu.Format,
     lit: bool,                                     // the graph lights the frame
     lighting: Lighting,
+    recorded_mode: SunShadowMode,
+    lit_readback: bool,
     sun_toward: f32x3,                             // unit, toward the sun
     sun_color: f32x3,                              // linear color times intensity
     shadow_size: u32,
@@ -343,7 +349,9 @@ pub struct Renderer
     swapchain: gpu.Swapchain,
     image_count: u32,
     compose: gpu.Pipeline,
-    sun_shadow: gpu.Pipeline,
+    sun_shadow_hard: gpu.Pipeline,
+    sun_shadow_pcf: gpu.Pipeline,
+    sun_shadow_pcss: gpu.Pipeline,
     shadow_blur_x: gpu.Pipeline,
     shadow_blur_y: gpu.Pipeline,
     gtao: gpu.Pipeline,
@@ -728,7 +736,14 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
         case .tonemap: { record_post(r, cmd, lights_header, 0, 3); }
         case .sun_shadow:
         {
-            begin_screen(r, cmd, r.sun_shadow, target(r, .shadow_raw), u32x2(r.width, r.height));
+            let mode = r.recorded_mode;
+            let pipe = select(
+                mode == .hard,
+                r.sun_shadow_hard,
+                select(mode == .pcf, r.sun_shadow_pcf, r.sun_shadow_pcss),
+            );
+            let dst = select(mode == .pcss, target(r, .shadow_raw), target(r, .shadow_mask));
+            begin_screen(r, cmd, pipe, dst, u32x2(r.width, r.height));
             var push = gpu.push_constants(
                 shadows.sun_shadow_vs,
                 lights_header,
@@ -1120,6 +1135,17 @@ fn record_frame(r: *Renderer, cmd: gpu.CommandBuffer, s: u32) -> bool
     return ok(r.dev, gpu.end(r.dev, cmd), "end");
 }
 
+fn lit_graph(r: *const Renderer, filtered: bool) -> graph.Graph
+{
+    if (r.editor)
+    {
+        return select(filtered, frame.LIT_PRESENT_EDITOR, frame.LIT_PRESENT_EDITOR_DIRECT);
+    }
+    if (r.presenting) { return select(filtered, frame.LIT_PRESENT, frame.LIT_PRESENT_DIRECT); }
+    if (r.lit_readback) { return select(filtered, frame.LIT_READBACK, frame.LIT_READBACK_DIRECT); }
+    return select(filtered, frame.LIT, frame.LIT_DIRECT);
+}
+
 // Every command buffer a frame can submit. In a window: one per slot and
 // swapchain image, each with that image as the swapchain resource.
 fn record_all(r: *Renderer) -> bool
@@ -1243,10 +1269,10 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     if (!ok(dev, made, "create_device")) { return (r, false); }
     r.graph = frame.GBUFFER;
     if (desc.readback) { r.graph = frame.GBUFFER_READBACK; }
-    if (desc.lit) { r.graph = select(desc.readback, frame.LIT_READBACK, frame.LIT); }
-    if (presenting) { r.graph = select(desc.scene, frame.LIT_PRESENT, frame.PRESENT_2D); }
     r.editor = presenting && desc.scene && desc.editor;
-    if (r.editor) { r.graph = frame.LIT_PRESENT_EDITOR; }
+    r.lit_readback = desc.readback;
+    if (desc.lit || (presenting && desc.scene)) { r.graph = lit_graph(&r, true); }
+    if (presenting && !desc.scene) { r.graph = frame.PRESENT_2D; }
     r.background = desc.background;
     r.texture_images = mem.alloc(arena, u32, u64(MAX_TEXTURES));
     r.culling = { .. };
@@ -1254,6 +1280,7 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     r.hdr_format = select(desc.rgba16f, gpu.Format.rgba16_float, gpu.Format.b10g11r11_float);
     r.lit = desc.lit || (presenting && desc.scene);
     r.lighting = { .. };
+    r.recorded_mode = r.lighting.sun_shadow_mode;
     r.shadow_size = max(desc.shadow_size, 64);
     set_sun(&r, f32x3(0.4, 0.8, 0.45), f32x3(1.0, 0.97, 0.92), 2.7);
     r.timing = desc.timestamps;
@@ -1547,18 +1574,46 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         let (compose, p4) = screen_pipeline(dev, "compose", r.hdr_format, compose_vs, compose_fs);
         if (!ok(dev, p4, "compose pipeline")) { return (r, false); }
         r.compose = compose;
-        gpu.check_pipeline(shadows.sun_shadow_vs, shadows.sun_shadow_fs);
-        let (sun_shadow, ss_e) = screen_pipeline(
+        gpu.check_pipeline(shadows.sun_shadow_vs, shadows.sun_shadow_hard);
+        let (sun_shadow_hard, hard_e) = screen_pipeline(
             dev,
-            "sun_shadow",
+            "sun_shadow_hard",
             .rg8_unorm,
             {
                 code = gpu.spirv(shadows.sun_shadow_vs),
                 entry = gpu.stage_info(shadows.sun_shadow_vs).name,
             },
             {
-                code = gpu.spirv(shadows.sun_shadow_fs),
-                entry = gpu.stage_info(shadows.sun_shadow_fs).name,
+                code = gpu.spirv(shadows.sun_shadow_hard),
+                entry = gpu.stage_info(shadows.sun_shadow_hard).name,
+            },
+        );
+        gpu.check_pipeline(shadows.sun_shadow_vs, shadows.sun_shadow_pcf);
+        let (sun_shadow_pcf, pcf_e) = screen_pipeline(
+            dev,
+            "sun_shadow_pcf",
+            .rg8_unorm,
+            {
+                code = gpu.spirv(shadows.sun_shadow_vs),
+                entry = gpu.stage_info(shadows.sun_shadow_vs).name,
+            },
+            {
+                code = gpu.spirv(shadows.sun_shadow_pcf),
+                entry = gpu.stage_info(shadows.sun_shadow_pcf).name,
+            },
+        );
+        gpu.check_pipeline(shadows.sun_shadow_vs, shadows.sun_shadow_pcss);
+        let (sun_shadow_pcss, pcss_e) = screen_pipeline(
+            dev,
+            "sun_shadow_pcss",
+            .rg8_unorm,
+            {
+                code = gpu.spirv(shadows.sun_shadow_vs),
+                entry = gpu.stage_info(shadows.sun_shadow_vs).name,
+            },
+            {
+                code = gpu.spirv(shadows.sun_shadow_pcss),
+                entry = gpu.stage_info(shadows.sun_shadow_pcss).name,
             },
         );
         gpu.check_pipeline(shadows.shadow_blur_vs, shadows.shadow_blur_x_fs);
@@ -1589,13 +1644,17 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
                 entry = gpu.stage_info(shadows.shadow_blur_y_fs).name,
             },
         );
-        if (!ok(dev, ss_e, "sun_shadow pipeline")
+        if (!ok(dev, hard_e, "sun_shadow_hard pipeline")
+            || !ok(dev, pcf_e, "sun_shadow_pcf pipeline")
+            || !ok(dev, pcss_e, "sun_shadow_pcss pipeline")
             || !ok(dev, sbx_e, "shadow_blur_x pipeline")
             || !ok(dev, sby_e, "shadow_blur_y pipeline"))
         {
             return (r, false);
         }
-        r.sun_shadow = sun_shadow;
+        r.sun_shadow_hard = sun_shadow_hard;
+        r.sun_shadow_pcf = sun_shadow_pcf;
+        r.sun_shadow_pcss = sun_shadow_pcss;
         r.shadow_blur_x = shadow_blur_x;
         r.shadow_blur_y = shadow_blur_y;
         gpu.check_pipeline(aa.smaa_edges_vs, aa.smaa_edges_fs);
@@ -1938,7 +1997,10 @@ fn make_targets(r: *Renderer) -> bool
     r.targets[bitcast(u8, frame.Res.material)] = material;
     r.targets[bitcast(u8, frame.Res.depth)] = depth;
     if (!begin_load(r)) { return false; }
-    record_barriers(r, r.load_cmd, r.graph.init[0..r.graph.init_count]);
+    // Initialize the two PCSS scratch images even on a direct-mode resize.
+    // They stay in their end-of-frame layouts until PCSS is selected.
+    let initial = select(r.lit, lit_graph(r, true), r.graph);
+    record_barriers(r, r.load_cmd, initial.init[0..initial.init_count]);
     return end_load(r);
 }
 
@@ -2604,10 +2666,14 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
         // (12 * sun_tan within 18 texels, 16 * sun_tan search within 24 texels)
         // so panning down onto a close floor doesn't over-pack all 4 cascades
         // and shrink apparent blur radii.
-        let sun_tan = clamp(l.shadow_softness, 0.0, 0.1);
-        let min_texel3 = sun_tan * (12.0 / 18.0);
-        let min_far = min_texel3 * (f32(r.shadow_size) * 0.5) / max(shape.spread, 0.25);
-        let seen_far = max(shape.near / max(seen.x, 1.0e-30), min(min_far, l.shadow_distance));
+        var seen_far = shape.near / max(seen.x, 1.0e-30);
+        if (l.sun_shadow_mode == .pcss)
+        {
+            let sun_tan = clamp(l.shadow_softness, 0.0, 0.1);
+            let min_texel3 = sun_tan * (12.0 / 18.0);
+            let min_far = min_texel3 * (f32(r.shadow_size) * 0.5) / max(shape.spread, 0.25);
+            seen_far = max(seen_far, min(min_far, l.shadow_distance));
+        }
         range = cascades.track(
             &r.split_range,
             shape.near,
@@ -2681,12 +2747,18 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
     cull.lod = u1(r.culling.lod);
     for (k in 0..data.CASCADES)
     {
-        // Nest every cascade back to the near plane so wide PCSS penumbrae in
-        // close-up cascades can seamlessly promote to coarser cascades without
-        // seams (for standard wide FOVs, far_r2 dominates so radius is unchanged).
+        // Only PCSS promotes near receivers. Direct modes need just the
+        // preceding split's 10% transition band for their second lookup.
+        var start = shape.near;
+        if (l.sun_shadow_mode != .pcss && k > 0)
+        {
+            var prev = shape.near;
+            if (k > 1) { prev = splits[k - 2]; }
+            start = splits[k - 1] - (splits[k - 1] - prev) * shadows.CASCADE_BLEND_FRAC;
+        }
         let f = cascades.fit(
             shape,
-            shape.near,
+            start,
             splits[k],
             r.sun_toward,
             r.shadow_size,
@@ -2803,6 +2875,19 @@ pub fn add_object(r: *Renderer, o: data.Object) -> (u32, bool)
 
 pub fn end_frame(r: *Renderer, view: data.View) -> bool
 {
+    if (r.lit && r.recorded_mode != r.lighting.sun_shadow_mode)
+    {
+        if (!ok(r.dev, gpu.wait_idle(r.dev), "shadow mode switch")) { return false; }
+        r.graph = lit_graph(r, r.lighting.sun_shadow_mode == .pcss);
+        r.recorded_mode = r.lighting.sun_shadow_mode;
+        if (!record_all(r)) { return false; }
+        r.split_range = { .. };
+        // Completed slots contain timestamps indexed by the previous graph.
+        for (i in 0..data.FRAMES) { r.slot_done[i] = 0; }
+        r.timings_ready = false;
+        r.gpu_ns = 0.0;
+        for (i in 0..r.graph.pass_count) { r.pass_ns[i] = 0.0; }
+    }
     let s = slot(r);
     let up = slot_upload(r, s);
     var flags = data.CullFlags{ .. };
