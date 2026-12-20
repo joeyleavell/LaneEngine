@@ -51,7 +51,7 @@ All scene data lives in GPU tables in one device-local buffer; each table is a `
 | objects | `Object`, 32 B | position + uniform scale, snorm16 quaternion, packed mesh/material/visible; up to 2^20 rows |
 | materials | `Material`, 16 B | RGBA8 base color factor; roughness, metalness, sampler and alpha cutoff (u8 each); base color, normal and metallic-roughness maps (u16 bindless indices) |
 | lights | `Light`, 32 B | position + radius, RGB9E5 color × intensity, octahedral spot axis, half-float cone (scale, offset), packed kind/visible; up to 2^16 rows |
-| visible | `ViewLight`, 20 B | written by `light_cull`: the lights in the view frustum, in view space, compacted, and their count |
+| visible | `ViewLight`, 28 B | written by `light_cull`: the lights in the view frustum, in view space, compacted, and their count |
 | cluster counts, cluster lights | `u32`, `u16` | per cluster: how many lights, and their rows (a fixed list of 256 per cluster) |
 | shadow drawn, blocks, offsets, count, draws | as for the view | one set per cascade, for the culling kernels; 2^18 draws per cascade (more are dropped) |
 | drawn | `Drawn`, 4 B | per object, written by `cull`: visible, LOD, mesh (packed) |
@@ -201,7 +201,7 @@ At a million objects the LOD split is about 44,600 / 300 / 2,200 / 266,500 draws
 
 **Clusters.** The view is cut into 16 × 9 screen tiles and 24 depth slices, exponential from 0.5 to 500 units (the first slice reaches the camera and the last infinity: the projection has no far plane). Two compute passes list each cluster's lights:
 
-- **`light_cull`**, one workgroup: walks the live rows a group's width at a time, keeps the lights that are shown, have a radius and touch the view frustum, and writes them in view space, compacted in row order (a prefix sum per chunk), with their count. With the lights culled to the view first, the next pass reads 20 bytes per light in view, not every row.
+- **`light_cull`**, one workgroup: walks the live rows a group's width at a time, keeps the lights that are shown, have a radius and touch the view frustum, and writes them in view space, compacted in row order (a prefix sum per chunk), with their count. Each visible row caches luminance and light flags so the stochastic distribution only needs to fetch full light records for spots.
 - **`clusters`**, a workgroup per cluster (3,456): the cluster's box in view space (from the tile's sides in NDC at the slice's two depths, for `camera.perspective`'s reverse-Z infinite projection) against every visible light's sphere, 64 lights at a time; the ones that touch it go into the cluster's own list of 256, in row order (a prefix sum across the group, as `build_draws` compacts draws).
 
 Lane has no GPU atomics yet, so a cluster's list is a fixed slot of its own rather than a range of one shared pool: 1.7 MB for every cluster at 256 lights. A cluster with more lights keeps its first 256.
@@ -225,9 +225,15 @@ to choose a common offset within each quarter of the table and evaluates those f
 slots, allowing repeated rows. This bounds local evaluations at eight. Distribution
 construction still scales with visible light count.
 
-The table and `clustered.tail_sample` have no dependency on the G-buffer. Cone
-attenuation, BRDF and shadow visibility are evaluated by the surface shader, so narrow
-spots, occlusion and glossy surfaces can give high variance. Neighboring pixels share
+Spotlights use the same packed axis and squared angular falloff as surface lighting.
+The weight blends the falloff at the box center (75%) with the best direction in
+its bounding sphere (25%). This gives partial beams a chance even when the center
+is dark. The infinite last slice keeps distance-only weighting. All sphere hits keep
+a positive weight floor. Only the sampling distribution changes, including the choice
+of four exact lights. The surface shader still computes the true falloff at each pixel.
+
+The table and `clustered.tail_sample` have no dependency on the G-buffer. Occlusion
+and glossy surfaces can still give high variance. Neighboring pixels share
 the table and can show correlated noise. The prototype uses the existing TAA when
 enabled. Sun lighting and local shadow scheduling are unchanged.
 See the [Sponza comparison](../../README.md#stochastic-local-light-benchmark).
