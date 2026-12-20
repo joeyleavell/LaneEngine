@@ -1,0 +1,243 @@
+// The selector determines capacity. Preserve matching physical slots across changes
+// in visibility, then spend a face budget on dirty lights, oldest first for 1/4.
+import eng.render.data;
+
+spmd fn caster_touches(
+    o: varying data.Object,
+    meshes: uniform []const data.Mesh,
+    s: varying f32x4,
+) -> varying bool
+{
+    let m = gather(meshes, u32(o.refs.mesh));
+    let d = data.object_to_world(o, m.bounds.xyz) - s.xyz;
+    let reach = s.w + o.pos_scale.w * m.bounds.w;
+    return o.refs.visible == 1 && dot(d, d) < reach * reach;
+}
+
+pub kernel schedule(
+    header: *const data.FrameHeader,
+    lights: []const data.Light,
+    objects: []const data.Object,
+    meshes: []const data.Mesh,
+    updates: []const data.ObjectUpdate,
+    local: *data.LocalShadows,
+    stats: *data.LightStats,
+    tick: u32,
+    limit: u32,
+    reset: u32,
+) grid(1) group(256)
+{
+    group_shared var keys: [data.MAX_LOCAL_LIGHTS]u32;
+    group_shared var owner: [data.MAX_LOCAL_LIGHTS]u32;
+    group_shared var ages: [data.MAX_LOCAL_LIGHTS]u32;
+    group_shared var scores: [data.MAX_LOCAL_LIGHTS]u32;
+    group_shared var work: [data.MAX_LOCAL_LIGHTS]u32;
+    group_shared var ranks: [data.MAX_LOCAL_LIGHTS]u32;
+    let n = local.light_count;
+    let budget = select(limit == 0, data.MAX_LOCAL_VIEWS, max(limit, u32(6)));
+    let rounds = (n + 255) / 256;
+    for (k in 0..rounds)
+    {
+        let i = k * 256 + local_id.x;
+        if (i < n)
+        {
+            keys[i] = local.lights[i].key;
+            owner[i] = data.NO_SHADOW;
+        }
+    }
+    group_barrier();
+    for (k in 0..rounds)
+    {
+        let i = k * 256 + local_id.x;
+        if (i < n)
+        {
+            let lt = local.lights[i];
+            let row = lt.row;
+            let l = gather(lights, row);
+            let c = gather(local.cache, row);
+            let recent = reset == 0 && c.tick == tick - 1 && c.tick != 0;
+            var hit = false;
+            if (recent && c.valid != 0 && (c.key >> 16) == (lt.key >> 16))
+            {
+                // A change earlier in the packing may shift indices without
+                // changing this physical slot. Keys are in Morton cell order.
+                var old = min(c.slot, n - 1);
+                if (gather(keys, old) != c.key)
+                {
+                    var lo: varying u32 = 0;
+                    var hi: varying u32 = n;
+                    while (lo < hi)
+                    {
+                        let mid = (lo + hi) / 2;
+                        if ((gather(keys, mid) & 65535) < (c.key & 65535))
+                        {
+                            lo = mid + 1;
+                        }
+                        else
+                        {
+                            hi = mid;
+                        }
+                    }
+                    old = min(lo, n - 1);
+                }
+                hit = gather(keys, old) == c.key;
+                if (hit) { scatter(owner, old, i); }
+                work[i] = old;
+            }
+            let delta = l.pos_radius - c.light.pos_radius;
+            let moved = dot(delta, delta) > 0.0
+                || l.cone != c.light.cone
+                || l.direction != c.light.direction;
+            var dirty = !hit || moved || c.age > 0 || header.material_update_count > 0;
+            if (!dirty)
+            {
+                for (j in 0..header.update_count)
+                {
+                    if (caster_touches(objects[header.object_count + j], meshes, l.pos_radius)
+                        || caster_touches(updates[j].object, meshes, l.pos_radius))
+                    {
+                        dirty = true;
+                        break;
+                    }
+                }
+            }
+            let age = select(dirty, select(recent, min(c.age + 1, u32(65535)), u32(1)), u32(0));
+            ages[i] = age;
+            let level = (lt.key >> 16) & 15;
+            let dist = length(l.pos_radius.xyz - header.view.camera_pos.xyz);
+            let proximity = u32(100.0 / (1.0 + dist / max(l.pos_radius.w, 0.001)));
+            let score = level * 60
+                + min(age, u32(30)) * 10
+                + select(moved, u32(200), u32(0))
+                + proximity
+                + select(hit, u32(0), u32(1000));
+            scores[i] = select(dirty, score, u32(0)) | select(hit, u32(0), u32(1) << 31);
+        }
+    }
+    group_barrier();
+    // Distinct keys for ties. Put the oldest prefix (including a cube
+    // straddling the reserve) ahead of the remaining score-ordered queue.
+    for (k in 0..rounds)
+    {
+        let i = k * 256 + local_id.x;
+        if (i < n)
+        {
+            let age = ages[i];
+            var ahead: u32 = 0;
+            if (age > 0 && limit != 0)
+            {
+                for (j in 0..n)
+                {
+                    if (ages[j] > age || (ages[j] == age && j < i)) { ahead += keys[j] >> 20; }
+                }
+            }
+            ranks[i] = select(
+                age == 0,
+                u32(0),
+                select(ahead < budget / 4, age + 65536, scores[i] & 65535),
+            );
+        }
+    }
+    group_barrier();
+    for (k in 0..rounds)
+    {
+        let i = k * 256 + local_id.x;
+        if (i < n)
+        {
+            let lt = local.lights[i];
+            let row = lt.row;
+            let l = gather(lights, row);
+            let c = gather(local.cache, row);
+            let hit = scores[i] >> 31 == 0;
+            var slot = i;
+            if (hit)
+            {
+                slot = work[i];
+            }
+            else
+            {
+                // Follow the displaced owners to the hole at the end of this
+                // chain. All edges stay within one tile size and face count.
+                while (gather(owner, slot) != data.NO_SHADOW) { slot = gather(owner, slot); }
+            }
+            let rank = ranks[i];
+            var ahead: u32 = 0;
+            if (ages[i] > 0 && limit != 0)
+            {
+                for (j in 0..n)
+                {
+                    if (ranks[j] > rank || (ranks[j] == rank && j < i)) { ahead += keys[j] >> 20; }
+                }
+            }
+            let refresh = ages[i] > 0 && ahead + lt.views <= budget;
+            var stored = c.light;
+            if (refresh) { stored = l; }
+            let key = gather(keys, slot);
+            let level = (key >> 16) & 15;
+            let side = f32(data.LOCAL_TILE << level);
+            if (hit || refresh)
+            {
+                for (f in 0..u32(6))
+                {
+                    if (f < lt.views)
+                    {
+                        let cell = (key & 65535) + (f << (level * 2));
+                        scatter(
+                            local.views,
+                            lt.first_view + f,
+                            face_view(stored, row, f, side, cell_corner(cell)),
+                        );
+                    }
+                }
+            }
+            else
+            {
+                scatter(local.light_view, row, data.NO_SHADOW);
+            }
+            scatter(
+                local.cache,
+                row,
+                {
+                    light = stored,
+                    tick = tick,
+                    slot = slot,
+                    key = key,
+                    valid = u32(u1(hit || refresh)),
+                    age = select(refresh, u32(0), ages[i]),
+                },
+            );
+            work[i] = select(refresh, lt.views, u32(0));
+        }
+    }
+    group_barrier();
+    if (any(local_id.x == 0))
+    {
+        var dirty: uniform u32 = 0;
+        var oldest: uniform u32 = 0;
+        var updated: uniform u32 = 0;
+        var misses: uniform u32 = 0;
+        var count: uniform u32 = 0;
+        var filled: uniform u32 = 0;
+        for (j in 0..n)
+        {
+            if (ages[j] > 0) { dirty += keys[j] >> 20; }
+            oldest = max(oldest, ages[j]);
+            updated += work[j];
+            if (scores[j] >> 31 != 0) { misses += keys[j] >> 20; filled += work[j]; }
+            if (work[j] > 0)
+            {
+                if (local_id.x == 0) { local.refresh[count] = j; }
+                count += 1;
+            }
+        }
+        if (local_id.x != 0) { return; }
+        let hits = local.view_count - misses;
+        slice(stats, 1)[0].local_evictions = local.resident - min(hits, local.resident);
+        slice(local, 1)[0].resident = hits + filled;
+        slice(local, 1)[0].refresh_count = count;
+        slice(stats, 1)[0].local_updates = updated;
+        slice(stats, 1)[0].local_dirty = dirty;
+        slice(stats, 1)[0].local_oldest = oldest;
+        slice(stats, 1)[0].local_misses = misses;
+    }
+}

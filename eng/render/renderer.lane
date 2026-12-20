@@ -282,8 +282,9 @@ pub struct Lighting
     // cast none.
     local_shadows: bool = true,
     local_shadow_max: u32 = 1024,
+    local_shadow_budget: u32 = 16,   // faces per frame (0 unlimited, minimum one cube)
     local_shadow_scale: f32 = 1.0,
-    cluster_near: f32 = 0.5,    // the clusters' depth slices run from here...
+    cluster_near: f32 = 0.5,         // the clusters' depth slices run from here...
     cluster_far: f32 = 500.0,   // ...to here (the first and last reach the camera and infinity)
 }
 
@@ -403,6 +404,12 @@ pub struct Renderer
     local_size: u32,                               // the local atlas's side (0: none)
     local: gpu.Buffer,   // data.LocalShadows, then data.LocalDraws (LOCAL)
     local_select: gpu.Pipeline,
+    local_schedule: gpu.Pipeline,
+    local_clear: gpu.Pipeline,
+    local_tick: u32,
+    local_reset: bool,
+    local_lod: bool,
+    local_error: f32,
     local_cull: gpu.Pipeline,
     local_shadow: gpu.Pipeline,
     local_shadow_masked: gpu.Pipeline,
@@ -1194,6 +1201,47 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             );
             gpu.push(dev, cmd, push[..]);
             gpu.dispatch(dev, cmd, 1, 1, 1);
+            gpu.barrier(
+                dev,
+                cmd,
+                [
+                    {
+                        src_stages = { compute_shader = 1, .. },
+                        src_access = { storage_write = 1, .. },
+                        dst_stages = { compute_shader = 1, .. },
+                        dst_access = { storage_read = 1, storage_write = 1, .. },
+                    },
+                ],
+                [],
+            );
+            r.local_tick += 1;
+            let reset = r.local_reset
+                || (r.prev_count == 0 && r.pending > 0)
+                || r.local_lod != r.culling.lod
+                || r.local_error != l.shadow_lod_px;
+            r.local_reset = false;
+            r.local_lod = r.culling.lod;
+            r.local_error = l.shadow_lod_px;
+            gpu.bind_pipeline(dev, cmd, r.local_schedule);
+            var plan = gpu.push_constants(
+                local_shadows.schedule,
+                header,
+                t.lights,
+                t.objects,
+                t.meshes,
+                updates,
+                local_part(r, 0, size_of(data.LocalShadows)),
+                gpu.range(
+                    r.stats_buffer,
+                    u64(s) * STATS_SIZE + LIGHT_STATS_AT,
+                    size_of(data.LightStats),
+                ),
+                r.local_tick,
+                l.local_shadow_budget,
+                u32(u1(reset)),
+            );
+            gpu.push(dev, cmd, plan[..]);
+            gpu.dispatch(dev, cmd, 1, 1, 1);
         }
         case .local_cull:
         {
@@ -1222,12 +1270,24 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                     width = side,
                     height = side,
                     colors = [],
-                    // reverse-Z: 0 is farthest from the light; tiles nothing drew in stay 0
-                    depth = { image = target(r, .local_atlas), clear_depth = 0.0, .. },
+                    depth = { image = target(r, .local_atlas), load = .load, .. },
                 },
             );
             gpu.set_viewport(dev, cmd, { width = f32(side), height = f32(side), .. });
             gpu.set_scissor(dev, cmd, 0, 0, side, side);
+            gpu.bind_pipeline(dev, cmd, r.local_clear);
+            var clear_push = gpu.push_constants(
+                local_shadows.clear_vs,
+                local_part(r, 0, size_of(data.LocalShadows)),
+            );
+            gpu.push(dev, cmd, clear_push[..]);
+            let budget = r.lighting.local_shadow_budget;
+            let instances = select(
+                budget == 0,
+                data.MAX_LOCAL_LIGHTS,
+                clamp(budget, u32(6), data.MAX_LOCAL_LIGHTS),
+            );
+            gpu.draw(dev, cmd, 36, instances, 0, 0);
             gpu.bind_index_buffer(dev, cmd, t.indices, .uint16);
             let draws = select(r.masked, u32(2), u32(1));
             for (k in 0..draws)
@@ -2154,6 +2214,12 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     if (!ok(dev, e5, "command buffer") || !ok(dev, e6, "timeline")) { return (r, false); }
     r.load_cmd = load_cmd;
     r.timeline = timeline;
+    if (r.lit && r.local_size > 0)
+    {
+        if (!begin_load(&r)) { return (r, false); }
+        gpu.fill_buffer(dev, r.load_cmd, r.local, 0);
+        if (!end_load(&r)) { return (r, false); }
+    }
 
     if (!make_targets(&r) || !make_defaults(&r)) { return (r, false); }
     if (r.lit && (!make_stbn(&r) || !make_smaa_luts(&r))) { return (r, false); }
@@ -2372,13 +2438,46 @@ fn create_local_shadows(r: *Renderer) -> bool
         dev,
         {
             size = LOCAL_SIZE,
-            usage = { storage = 1, indirect = 1, .. },
+            usage = { storage = 1, indirect = 1, copy_dst = 1, .. },
             name = "local shadows",
             ..
         },
     );
     if (!ok(dev, e1, "local shadows buffer")) { return false; }
     r.local = buffer;
+    let (schedule, es) = gpu.create_compute_pipeline(
+        dev,
+        {
+            code = gpu.spirv(local_shadows.schedule),
+            info = gpu.kernel_info(local_shadows.schedule),
+            ..
+        },
+    );
+    gpu.check_pipeline(local_shadows.clear_vs, local_shadows.clear_fs);
+    let (clear, ec) = gpu.create_graphics_pipeline(
+        dev,
+        {
+            vs = {
+                code = gpu.spirv(local_shadows.clear_vs),
+                entry = gpu.stage_info(local_shadows.clear_vs).name,
+            },
+            fs = {
+                code = gpu.spirv(local_shadows.clear_fs),
+                entry = gpu.stage_info(local_shadows.clear_fs).name,
+            },
+            colors = [],
+            cull = .none,
+            depth_format = SHADOW_FORMAT,
+            depth_test = true,
+            depth_write = true,
+            depth_compare = .always,
+            name = "clear local tiles",
+            ..
+        },
+    );
+    if (!ok(dev, es, "local schedule") || !ok(dev, ec, "local clear")) { return false; }
+    r.local_schedule = schedule;
+    r.local_clear = clear;
     let (select_p, e2) = gpu.create_compute_pipeline(
         dev,
         {
@@ -2662,6 +2761,7 @@ pub fn add_objects(r: *Renderer, objects: []const data.Object) -> (u32, bool)
         if (!end_load(r)) { return (0, false); }
         done += rows;
     }
+    r.local_reset = true;
     r.object_count += trunc(u32, n);
     return (first, true);
 }
@@ -2885,6 +2985,7 @@ pub fn clear_scene(r: *Renderer) -> bool
     r.mesh_count = 0;
     r.material_count = 0;
     r.masked = false;
+    r.local_reset = true;
     r.object_count = 0;
     camera_cut(r);
     return true;
@@ -3179,7 +3280,10 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
     let jitter = select(enabled, taa_jitter(trunc(u32, r.frame)), f32x2(0.0));
     up.header.jitter = jitter;
     up.header.motion = select(
-        enabled || r.graph_cfg.motion_view || (r.graph_cfg.ao && l.temporal_ao),
+        r.graph_cfg.local_shadows
+            || enabled
+            || r.graph_cfg.motion_view
+            || (r.graph_cfg.ao && l.temporal_ao),
         u32(1),
         u32(0),
     );
@@ -3360,6 +3464,7 @@ pub fn add_object(r: *Renderer, o: data.Object) -> (u32, bool)
 pub fn end_frame(r: *Renderer, view: data.View) -> bool
 {
     update_graph(r);
+    if (!r.graph_cfg.local_shadows) { r.local_reset = true; }
     let s = slot(r);
     let up = slot_upload(r, s);
     var flags = data.CullFlags{ .. };

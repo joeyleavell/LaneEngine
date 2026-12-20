@@ -33,13 +33,14 @@ lane-out\editor\editor.exe samples\sponza\Sponza.lproject
 ```
 
 The sample animates what the scene names: lights called `Torch ...` flicker (intensity and a
-centimetre of sway, so their shadows shimmer) and `Wisp` moves, so the local shadow tiles are
-drawn again every frame and TAA resolves moving shadows. The camera flies a 48-second
+centimetre of sway, so their shadows shimmer) and `Wisp` moves, so those lights compete for the local shadow
+update budget and TAA resolves moving shadows. The camera flies a 48-second
 Catmull-Rom loop through six bookmarks, so `--bench` repeats. `--day` shows the model with
 the renderer's default daylight and no local lights. `make_project.py` writes the project
 and the scene from the model's tables (one mesh per glTF primitive, each material the
 model's own, so its textures come with the model).
 
+Baseline before local shadow caching and hardware compare sampling,
 `--bench`, Radeon RX 7900 XTX, one loop (2880 frames after 120 of warm-up), lights animated;
 on average 41 lights in view, all shadowed, over 208 atlas tiles, 66 draws:
 
@@ -56,7 +57,7 @@ on average 41 lights in view, all shadowed, over 208 atlas tiles, 66 draws:
 | CPU frame | 0.23 | 0.69 | 0.34 | 0.84 |
 
 (The rows are each pass group's own median; they do not add up to the frame's.) The local
-shadow atlas is the largest cost at 1080p: every light's tiles are drawn every frame, twice
+shadow atlas was the largest cost at 1080p. Every light's tiles were drawn every frame, twice
 over the draw list since Sponza has alpha-tested leaves (`eng/render/README.md`, materials).
 Validation with synchronization checks (`--validation`) reports nothing, in a window, headless
 and in the editor.
