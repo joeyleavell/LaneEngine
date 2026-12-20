@@ -11,11 +11,16 @@
 // - Snapping: the sphere's center, across the sun's direction, moves in whole
 //   texels, so a moving camera never slides the texel grid over the world and
 //   shadow edges stay still.
-// - Depth: toward the sun the box reaches `back` past the sphere, for casters
-//   between the sun and the cascade (and depth clamp catches anything beyond).
-//   Reverse-Z: 1 nearest the sun.
+// - Depth: two boxes, the same across the sun. The shadow pass projects depth
+//   over the sphere only (with a guard band, and for PCSS the blocker distances
+//   it can tell apart: `reach`), so D16 spends its steps where receivers are.
+//   Casters nearer the sun than that still draw: depth clamp flattens them onto
+//   the sun-side end (pancaking), where they still shadow everything behind
+//   them. Culling uses a deeper box, reaching `back` past the sphere toward the
+//   sun, so those casters are kept. Reverse-Z: 1 nearest the sun.
 
 import eng.render.data;
+import eng.render.shaders.shadows;
 
 // The cascades' far view depths.
 pub fn splits(near: f32, distance: f32, lambda: f32) -> f32x4
@@ -60,8 +65,8 @@ pub const RANGE_STEPS: f32 = 4.0;        // a step: 2^(1/4), about 19%
 pub const RANGE_NEAR_STEPS: f32 = 2.0;   // 2^(1/2), about 41%
 // allow near end up to far / 2 so zoomed-out scenes use cascade 0
 pub const RANGE_NEAR_RATIO: f32 = 2.0;
-pub const RANGE_MARGIN: f32 = 0.85;      // shrink when the target is 15% inside
-pub const RANGE_WAIT: u32 = 20;          // a third of a second at 60 Hz
+pub const RANGE_MARGIN: f32 = 0.85;   // shrink when the target is 15% inside
+pub const RANGE_WAIT: u32 = 20;       // a third of a second at 60 Hz
 pub const RANGE_EASE: f32 = 0.2;
 
 // Up (or down) to a step, 2^(k / steps): never past v the wrong way.
@@ -205,16 +210,45 @@ pub fn view_shape_rect(
     };
 }
 
+// The guard band at each end of a cascade's depth, in its texels: a receiver's
+// normal offset, bias and receiver-plane extrapolation (up to 6 PCF texels at
+// a slope of 1 / 0.35) must stay inside [0, 1], or a receiver at the sphere's
+// edge would compare past a pancaked caster (or under the cleared far end).
+pub const GUARD_TEXELS: f32 = 24.0;
+// PCSS adds this many texels toward the sun: its blocker search extrapolates
+// the receiver plane up to 24 texels at the same slope.
+pub const SEARCH_GUARD_TEXELS: f32 = 72.0;
+// One step of the atlas's d16_unorm depth: the least receiver bias that is not
+// lost to rounding.
+pub const DEPTH_STEP: f32 = 1.0 / 65535.0;
+
+// How far toward the sun past a receiver the shadow pass keeps depth, for a
+// sun shadow mode: PCSS's blocker distances, which change nothing past
+// shadows.MAX_BLOCKER_DIST (with softness 0 it searches for none); Hard and
+// PCF only compare, so a pancaked caster works as well as a real one.
+pub fn reach(mode: shadows.SunShadowMode, softness: f32) -> f32
+{
+    if (mode == shadows.SunShadowMode.pcss && softness > 1.0e-5)
+    {
+        return shadows.MAX_BLOCKER_DIST;
+    }
+    return 0.0;
+}
+
 pub struct Fit
 {
     cascade: data.Cascade,
-    view_proj: f32x4x4,   // the same projection as a matrix: for culling and the shadow pass
-    center: f32x3,        // the sphere, snapped
+    view_proj: f32x4x4,   // the same projection as a matrix: the shadow pass draws with it
+    // the same across the sun, deeper toward it (`back` past the sphere): for culling
+    cull_proj: f32x4x4,
+    center: f32x3,   // the sphere, snapped
     radius: f32,
 }
 
 // The cascade covering view depths d0..d1, for a sun in direction `toward`
 // (unit, toward the sun), `size` texels on a side, in atlas quarter `index`.
+// Casters up to `back` past the sphere toward the sun are kept (cull_proj);
+// depth reaches `reach` past it (see reach()).
 pub fn fit(
     shape: ViewShape,
     d0: f32,
@@ -222,6 +256,7 @@ pub fn fit(
     toward: f32x3,
     size: u32,
     back: f32,
+    reach: f32,
     index: u32,
 ) -> Fit
 {
@@ -246,30 +281,45 @@ pub fn fit(
     let cy = floor(dot(center, y) / texel) * texel;
     let snapped = x * cx + y * cy + z * dot(center, z);
 
+    // Depth: the sphere and the guard bands, and toward the sun `reach` past it (and the
+    // search's guard). Culling: as far as `back` past the sphere, and never less.
     let hc = dot(center, z);
-    let lo = hc - radius;
-    let range = radius * 2.0 + back;
+    let guard = texel * GUARD_TEXELS;
+    let lo = hc - radius - guard;
+    let reach_guard = select(reach > 0.0, reach + texel * SEARCH_GUARD_TEXELS, 0.0);
+    let hi = hc + radius + guard + reach_guard;
+    let range = hi - lo;
+    // (Culling starts at the sphere: a caster farther from the sun shadows nothing in it.)
+    let cull_lo = hc - radius;
+    let cull_range = max(hc + radius + back, hi) - cull_lo;
     let row0 = f32x4(x / radius, -cx / radius);
     let row1 = f32x4(y / radius, -cy / radius);
     let row2 = f32x4(z / range, -lo / range);
+    let cull2 = f32x4(z / cull_range, -cull_lo / cull_range);
     let quarter = f32x2(f32(index % 2), f32(index / 2)) * 0.5;
     return {
         cascade = {
             row0 = row0,
             row1 = row1,
             row2 = row2,
-            // half a texel of receiver bias, in z units
-            params = f32x4(texel, texel * 0.5 / range, quarter.x, quarter.y),
+            // half a texel of receiver bias, in z units, and never less than a depth step
+            params = f32x4(texel, max(texel * 0.5 / range, DEPTH_STEP), quarter.x, quarter.y),
         },
-        view_proj = f32x4x4(
-            f32x4(row0.x, row1.x, row2.x, 0.0),
-            f32x4(row0.y, row1.y, row2.y, 0.0),
-            f32x4(row0.z, row1.z, row2.z, 0.0),
-            f32x4(row0.w, row1.w, row2.w, 1.0),
-        ),
+        view_proj = rows_matrix(row0, row1, row2),
+        cull_proj = rows_matrix(row0, row1, cull2),
         center = snapped,
         radius = radius,
     };
+}
+
+fn rows_matrix(row0: f32x4, row1: f32x4, row2: f32x4) -> f32x4x4
+{
+    return f32x4x4(
+        f32x4(row0.x, row1.x, row2.x, 0.0),
+        f32x4(row0.y, row1.y, row2.y, 0.0),
+        f32x4(row0.z, row1.z, row2.z, 0.0),
+        f32x4(row0.w, row1.w, row2.w, 1.0),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -341,7 +391,7 @@ test "cascades cover their slice of the view, keep their size, and snap to whole
             let eye = f32x3(f32(step) * 0.731, 3.0 + f32(step % 5) * 0.21, -f32(step) * 0.413);
             let target = eye + f32x3(cos(a), -0.3, sin(a)) * 10.0;
             let sh = shape_at(eye, target);
-            let f = fit(sh, d0, d1, sun, size, 200.0, k);
+            let f = fit(sh, d0, d1, sun, size, 200.0, 0.0, k);
             if (radius < 0.0) { radius = f.radius; }
             expect(f.radius == radius);
             let c = f.cascade;
@@ -372,6 +422,71 @@ test "cascades cover their slice of the view, keep their size, and snap to whole
         }
         d0 = d1;
     }
+}
+
+test "depth is tight over the sphere for Hard and PCF and deeper for PCSS; culling reaches back"
+{
+    let sun = normalize(f32x3(0.4, 0.35, 0.45));             // a low sun
+    let size: u32 = 2048;
+    let s = splits(0.1, 120.0, 0.9);
+    let sh = shape_at(f32x3(3.0, 2.0, -1.0), f32x3(9.0, 0.0, -8.0));
+    let tight = reach(shadows.SunShadowMode.hard, 0.015);
+    expect(tight == 0.0 && reach(shadows.SunShadowMode.pcf, 0.015) == 0.0);
+    expect(reach(shadows.SunShadowMode.pcss, 0.015) == shadows.MAX_BLOCKER_DIST);
+    expect(reach(shadows.SunShadowMode.pcss, 0.0) == 0.0);   // no blocker search without softness
+    var d0: f32 = 0.1;
+    for (k in 0..data.CASCADES)
+    {
+        let d1 = s[k];
+        let a = fit(sh, d0, d1, sun, size, 200.0, tight, k);
+        let b = fit(sh, d0, d1, sun, size, 200.0, shadows.MAX_BLOCKER_DIST, k);
+        let r = a.radius;
+        let texel = a.cascade.params.x;
+        let guard = texel * GUARD_TEXELS;
+        // The depth range, from the depth row: the sphere and its guard bands...
+        let range_a = 1.0 / length(a.cascade.row2.xyz);
+        expect(abs(range_a - (r * 2.0 + guard * 2.0)) < range_a * 1.0e-5);
+        // ...and for PCSS the blocker distances and the search's guard too.
+        let range_b = 1.0 / length(b.cascade.row2.xyz);
+        let want_b = r * 2.0 + guard * 2.0 + shadows.MAX_BLOCKER_DIST + texel * SEARCH_GUARD_TEXELS;
+        expect(abs(range_b - want_b) < range_b * 1.0e-5);
+        // The matrices agree with the rows, and with each other across the sun.
+        let top = a.center + sun * r;   // the sphere's sun-side point
+        let bottom = a.center - sun * r;
+        for (m in 0..2)
+        {
+            let f = select(m == 0, a, b);
+            let qt = f.view_proj * f32x4(top, 1.0);
+            let qc = f.cull_proj * f32x4(top, 1.0);
+            expect(abs(dot(f.cascade.row2.xyz, top) + f.cascade.row2.w - qt.z) < 1.0e-4);
+            expect(abs(qt.x - qc.x) < 1.0e-5 && abs(qt.y - qc.y) < 1.0e-5);
+            // the whole sphere is inside, with the guard band at both ends
+            let qb = f.view_proj * f32x4(bottom, 1.0);
+            let range = select(m == 0, range_a, range_b);
+            expect(qt.z <= 1.0 - guard / range * 0.999 && qb.z >= guard / range * 0.999);
+            // Culling keeps casters up to `back` past the sphere toward the sun, and no further.
+            let near_back = a.center + sun * (r + 199.0);
+            let past_back = a.center + sun * (r + 201.0);
+            let cn = f.cull_proj * f32x4(near_back, 1.0);
+            let cp = f.cull_proj * f32x4(past_back, 1.0);
+            expect(cn.z > 0.0 && cn.z < 1.0 && cp.z > 1.0);
+            // The shadow pass draws such a caster past the sun-side end: depth clamp
+            // flattens it onto 1, which still shadows every receiver.
+            expect((f.view_proj * f32x4(near_back, 1.0)).z > 1.0);
+        }
+        // A PCSS receiver anywhere in the sphere keeps MAX_BLOCKER_DIST of depth toward the sun.
+        let room = (1.0 - (b.view_proj * f32x4(top, 1.0)).z) * range_b;
+        expect(room >= shadows.MAX_BLOCKER_DIST);
+        // The bias: half a texel, in z units of the range, and at least one D16 step.
+        expect(a.cascade.params.y >= DEPTH_STEP && b.cascade.params.y >= DEPTH_STEP);
+        expect(abs(a.cascade.params.y - max(texel * 0.5 / range_a, DEPTH_STEP)) < 1.0e-9);
+        d0 = d1;
+    }
+    // Casters nearer than the depth range reaches: culling never keeps less than the pass draws.
+    let c = fit(sh, 0.1, 4.0, sun, size, 0.0, shadows.MAX_BLOCKER_DIST, 0);
+    let top_c = c.center + sun * c.radius;
+    expect((c.view_proj * f32x4(top_c + sun * shadows.MAX_BLOCKER_DIST, 1.0)).z < 1.0);
+    expect((c.cull_proj * f32x4(top_c + sun * shadows.MAX_BLOCKER_DIST, 1.0)).z < 1.0);
 }
 
 test "range steps: a quarter octave, outward, never past the value"
