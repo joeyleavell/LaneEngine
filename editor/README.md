@@ -135,6 +135,11 @@ Click **GPU profiler** in View & Stats or launch with `--gpu-profiler`. Scroll t
 
 ### Rendering
 
+The editor draws an orange outline around the visible portion of the selected mesh.
+Viewport clicks and material drops use the unjittered object ID at the pointer.
+The result arrives two frames later. Empty space clears selection. Light icons
+and transform handles still respond immediately.
+
 Open **Render Settings** beside the Inspector. In **Environment & Exposure**, toggle **Temporal AA** for post-tonemap perceptual SMAA T2x (subsample-aware SMAA 1x plus non-recursive 2-phase temporal resolve). This panel also controls exposure, bloom, the tone curve and environment intensity. **Ambient Occlusion** has independent temporal filtering, strength and world-space radius. **AO only** shows visibility without scene AA. Scene files and undo history include the AA setting.
 
 ## Controls
@@ -145,7 +150,7 @@ Open **Render Settings** beside the Inspector. In **Environment & Exposure**, to
 | `Alt` + `LMB` drag | Orbit around target |
 | `MMB` drag | Pan camera |
 | Scroll wheel | Zoom |
-| `LMB` click (viewport) | Pick entity (a light by its icon, else CPU ray-sphere) |
+| `LMB` click (viewport) | Pick entity (a light by its icon, otherwise the visible mesh under the pointer) |
 | `LMB` drag (gizmo) | Translate / Rotate / Scale selected entity |
 | `W` / `E` / `R` | Switch gizmo to Move / Rotate / Scale (when not flying) |
 | `Ctrl + Z` / `Ctrl + Y` | Undo / Redo |
@@ -160,7 +165,8 @@ Open **Render Settings** beside the Inspector. In **Environment & Exposure**, to
 ## Files
 
 - `main.lane`: window/renderer bootstrap, builtin shapes, `.glb`/`.lasset`/`.lscene` loading, projects (open, New Project, recent), the default dock layout and its file, main loop, Play-mode preview. `--select name` selects an asset at startup (for checks of a viewer under validation).
-- `state.lane`: `Editor` state, CPU ray-sphere picking (`pick_entity`), spawn/duplicate/delete, Play-in-Editor snapshot toggle (`toggle_play`).
+- `picking.lane`: delayed viewport picks and validation of the entity handles for the submitted frame.
+- `state.lane`: `Editor` state, spawn/duplicate/delete, Play-in-Editor snapshot toggle (`toggle_play`).
 - `camera.lane`: unified fly/orbit/pan/zoom `EditorCamera`, `camera_frame`, `camera_ray`, and `camera_view_proj_rect`/`camera_ray_rect` for the docked viewport.
 - `overlay.lane`: near-plane-clipped 3D→2D projected ground grid and projection helpers via `eng.draw2d`.
 - `gizmo.lane`: interactive 3D→2D Translate / Rotate / Scale gizmo with hover highlight, parent-local delta conversion, and undo coalescing.
