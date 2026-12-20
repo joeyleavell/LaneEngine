@@ -468,7 +468,10 @@ spmd fn shade(
         slack = length((l.inv_view_proj * f32x4(0.0, 2.0 / f32(l.size.y), 0.0, 0.0)).xyz)
             * view_depth;
     }
-    let sampled = l.flags.stochastic == 1 && count > 8;
+    // Only the split pipelines (graph_cfg.stochastic) sample: the others leave the whole
+    // 4 + 4 path out, which held their registers and occupancy even with it off.
+    var sampled = false;
+    comptime if (split) { sampled = l.flags.stochastic == 1 && count > 8; }
     let exact = select(sampled, u32(4), count);
     var i: u32 = 0;
     var rows: u32 = 0;   // the exact lights, for exact_tag
@@ -495,155 +498,158 @@ spmd fn shade(
     }
     var tail = f32x3(0.0);
     var picked: u32 = 0;
-    if (sampled)
+    comptime if (split)
     {
-        // Candidates, one reservoir for all, keeping four (MegaLights' sampling):
-        // - the visible list of the screen tile the pixel was in last frame (stochastic_tiles:
-        //   the lights its pixels' picks lit), each a sure candidate. A light found once in a
-        //   glossy reflection, which the froxel's table ranks low, stays found;
-        // - CANDIDATES evenly spaced slots from each quarter of the froxel's table, each
-        //   standing for its light with weight 1 / (its expected count among them); a light
-        //   on the visible list is left out of these, so each light counts once.
-        // Each scores its unshadowed BRDF luminance (target); kept in proportion to target
-        // over its count and shaded in full, weighted total / (4 * target): resampled
-        // importance sampling, unbiased.
-        let lobe = SpecularLobe{
-            n = n,
-            v = v,
-            base = base,
-            roughness = roughness,
-            metalness = metalness,
-        };
-        let noise_at = u32x2(p.x & 31, (l.noise_frame & 31) * 32 + (p.y & 31));
-        let bn = load(stbn, noise_at);
-        let bn2 = min(
-            load(stbn, u32x2(noise_at.x, ((l.noise_frame + 16) & 31) * 32 + (p.y & 31))),
-            0.99999994,
-        );
-        let heads = u32x4(
-            u32(gather(cluster_lights, first)),
-            u32(gather(cluster_lights, first + 1)),
-            u32(gather(cluster_lights, first + 2)),
-            u32(gather(cluster_lights, first + 3)),
-        );
-        let list = visible_list(l, cluster_lights, pixel, d, size, noise_at, stbn, heads);
-        var d0 = Draw{ u = bn2 * 0.25, .. };
-        var d1 = Draw{ u = (1.0 + bn2) * 0.25, .. };
-        var d2 = Draw{ u = (2.0 + bn2) * 0.25, .. };
-        var d3 = Draw{ u = (3.0 + bn2) * 0.25, .. };
-        var total: varying f32 = 0.0;
-        for (e in 0..data.TILE_LIGHTS)
+        if (sampled)
         {
-            let r = select(e < 4, lane_of(list.lo, e), lane_of(list.hi, e - 4));
-            if (r != 0)
+            // Candidates, one reservoir for all, keeping four (MegaLights' sampling):
+            // - the visible list of the screen tile the pixel was in last frame (stochastic_tiles:
+            //   the lights its pixels' picks lit), each a sure candidate. A light found once in a
+            //   glossy reflection, which the froxel's table ranks low, stays found;
+            // - CANDIDATES evenly spaced slots from each quarter of the froxel's table, each
+            //   standing for its light with weight 1 / (its expected count among them); a light
+            //   on the visible list is left out of these, so each light counts once.
+            // Each scores its unshadowed BRDF luminance (target); kept in proportion to target
+            // over its count and shaded in full, weighted total / (4 * target): resampled
+            // importance sampling, unbiased.
+            let lobe = SpecularLobe{
+                n = n,
+                v = v,
+                base = base,
+                roughness = roughness,
+                metalness = metalness,
+            };
+            let noise_at = u32x2(p.x & 31, (l.noise_frame & 31) * 32 + (p.y & 31));
+            let bn = load(stbn, noise_at);
+            let bn2 = min(
+                load(stbn, u32x2(noise_at.x, ((l.noise_frame + 16) & 31) * 32 + (p.y & 31))),
+                0.99999994,
+            );
+            let heads = u32x4(
+                u32(gather(cluster_lights, first)),
+                u32(gather(cluster_lights, first + 1)),
+                u32(gather(cluster_lights, first + 2)),
+                u32(gather(cluster_lights, first + 3)),
+            );
+            let list = visible_list(l, cluster_lights, pixel, d, size, noise_at, stbn, heads);
+            var d0 = Draw{ u = bn2 * 0.25, .. };
+            var d1 = Draw{ u = (1.0 + bn2) * 0.25, .. };
+            var d2 = Draw{ u = (2.0 + bn2) * 0.25, .. };
+            var d3 = Draw{ u = (3.0 + bn2) * 0.25, .. };
+            var total: varying f32 = 0.0;
+            for (e in 0..data.TILE_LIGHTS)
             {
-                let row = r - 1;
-                let t = light_estimate(gather(lights, row), world, lobe);
-                if (t > 0.0)
+                let r = select(e < 4, lane_of(list.lo, e), lane_of(list.hi, e - 4));
+                if (r != 0)
                 {
-                    total += t;
-                    let q = t / total;
-                    d0 = keep(d0, q, row, t);
-                    d1 = keep(d1, q, row, t);
-                    d2 = keep(d2, q, row, t);
-                    d3 = keep(d3, q, row, t);
-                }
-            }
-        }
-        let stride = clustered.TABLE / 4;
-        let phase = min(u32(bn * f32(stride)), stride - 1);
-        let gap = stride / CANDIDATES;
-        for (j in 0..u32(4))
-        {
-            for (k in 0..CANDIDATES)
-            {
-                let slot = j * stride + (phase + k * gap) % stride;
-                let sample = clustered.tail_sample(cluster_lights, first, slot);
-                let r = sample.row + 1;
-                let listed = holds(list.lo, r) || holds(list.hi, r);
-                if (!listed)
-                {
-                    let t = light_estimate(gather(lights, sample.row), world, lobe);
-                    // expected count of this light among the 4 * CANDIDATES slots:
-                    // CANDIDATES / scale (scale = 1 / (4 * its probability))
-                    let w = t * sample.scale / f32(CANDIDATES);
-                    if (w > 0.0)
+                    let row = r - 1;
+                    let t = light_estimate(gather(lights, row), world, lobe);
+                    if (t > 0.0)
                     {
-                        total += w;
-                        let q = w / total;
-                        d0 = keep(d0, q, sample.row, t);
-                        d1 = keep(d1, q, sample.row, t);
-                        d2 = keep(d2, q, sample.row, t);
-                        d3 = keep(d3, q, sample.row, t);
+                        total += t;
+                        let q = t / total;
+                        d0 = keep(d0, q, row, t);
+                        d1 = keep(d1, q, row, t);
+                        d2 = keep(d2, q, row, t);
+                        d3 = keep(d3, q, row, t);
                     }
                 }
             }
-        }
-        if (total > 0.0)
-        {
-            let weight = total * 0.25;
-            let s0 = shade_draw(
-                l,
-                lights,
-                local,
-                local_atlas,
-                cmp,
-                d0,
-                world,
-                n,
-                v,
-                base,
-                roughness,
-                metalness,
-                slack,
-            );
-            let s1 = shade_draw(
-                l,
-                lights,
-                local,
-                local_atlas,
-                cmp,
-                d1,
-                world,
-                n,
-                v,
-                base,
-                roughness,
-                metalness,
-                slack,
-            );
-            let s2 = shade_draw(
-                l,
-                lights,
-                local,
-                local_atlas,
-                cmp,
-                d2,
-                world,
-                n,
-                v,
-                base,
-                roughness,
-                metalness,
-                slack,
-            );
-            let s3 = shade_draw(
-                l,
-                lights,
-                local,
-                local_atlas,
-                cmp,
-                d3,
-                world,
-                n,
-                v,
-                base,
-                roughness,
-                metalness,
-                slack,
-            );
-            tail = (s0 + s1 + s2 + s3) * weight;
-            picked = brightest_two(s0, d0, s1, d1, s2, d2, s3, d3);
+            let stride = clustered.TABLE / 4;
+            let phase = min(u32(bn * f32(stride)), stride - 1);
+            let gap = stride / CANDIDATES;
+            for (j in 0..u32(4))
+            {
+                for (k in 0..CANDIDATES)
+                {
+                    let slot = j * stride + (phase + k * gap) % stride;
+                    let sample = clustered.tail_sample(cluster_lights, first, slot);
+                    let r = sample.row + 1;
+                    let listed = holds(list.lo, r) || holds(list.hi, r);
+                    if (!listed)
+                    {
+                        let t = light_estimate(gather(lights, sample.row), world, lobe);
+                        // expected count of this light among the 4 * CANDIDATES slots:
+                        // CANDIDATES / scale (scale = 1 / (4 * its probability))
+                        let w = t * sample.scale / f32(CANDIDATES);
+                        if (w > 0.0)
+                        {
+                            total += w;
+                            let q = w / total;
+                            d0 = keep(d0, q, sample.row, t);
+                            d1 = keep(d1, q, sample.row, t);
+                            d2 = keep(d2, q, sample.row, t);
+                            d3 = keep(d3, q, sample.row, t);
+                        }
+                    }
+                }
+            }
+            if (total > 0.0)
+            {
+                let weight = total * 0.25;
+                let s0 = shade_draw(
+                    l,
+                    lights,
+                    local,
+                    local_atlas,
+                    cmp,
+                    d0,
+                    world,
+                    n,
+                    v,
+                    base,
+                    roughness,
+                    metalness,
+                    slack,
+                );
+                let s1 = shade_draw(
+                    l,
+                    lights,
+                    local,
+                    local_atlas,
+                    cmp,
+                    d1,
+                    world,
+                    n,
+                    v,
+                    base,
+                    roughness,
+                    metalness,
+                    slack,
+                );
+                let s2 = shade_draw(
+                    l,
+                    lights,
+                    local,
+                    local_atlas,
+                    cmp,
+                    d2,
+                    world,
+                    n,
+                    v,
+                    base,
+                    roughness,
+                    metalness,
+                    slack,
+                );
+                let s3 = shade_draw(
+                    l,
+                    lights,
+                    local,
+                    local_atlas,
+                    cmp,
+                    d3,
+                    world,
+                    n,
+                    v,
+                    base,
+                    roughness,
+                    metalness,
+                    slack,
+                );
+                tail = (s0 + s1 + s2 + s3) * weight;
+                picked = brightest_two(s0, d0, s1, d1, s2, d2, s3, d3);
+            }
         }
     }
     var kept = none;
