@@ -206,6 +206,28 @@ At a million objects the LOD split is about 44,600 / 300 / 2,200 / 266,500 draws
 
 Lane has no GPU atomics yet, so a cluster's list is a fixed slot of its own rather than a range of one shared pool: 1.7 MB for every cluster at 256 lights. A cluster with more lights keeps its first 256.
 
+**Stochastic local lights (prototype).** Set `render.Desc.stochastic = true` at creation
+to replace `clusters` with `distribute` in the same pass. Both use the same froxel bounds.
+The prototype counts all intersecting lights, including beyond 256. Up to eight lights
+retain the reference list and shading order. Denser froxels reuse the list storage for
+four exact rows and a 64-slot table of weighted draws from the remaining lights.
+
+One lane per froxel scans visible lights twice for dense cells. The first scan ranks by
+luminance times a range window over squared distance to the box, softened near zero.
+Ties prefer earlier rows. The second uses a random offset per frame and froxel and
+64 evenly spaced positions in the tail's cumulative weight distribution. Each slot
+carries a row and the correction `sum(weights) / (4 * weight)`. A pixel uses blue noise
+to choose a common offset within each quarter of the table and evaluates those four
+slots, allowing repeated rows. This bounds local evaluations at eight. Distribution
+construction still scales with visible light count.
+
+The table and `clustered.tail_sample` have no dependency on the G-buffer. Cone
+attenuation, BRDF and shadow visibility are evaluated by the surface shader, so narrow
+spots, occlusion and glossy surfaces can give high variance. Neighboring pixels share
+the table and can show correlated noise. The prototype uses the existing TAA when
+enabled. Sun lighting and local shadow scheduling are unchanged.
+See the [Sponza comparison](../../README.md#stochastic-local-light-benchmark).
+
 **Shading** (`compose`, one fragment per pixel): the world position from the depth (the inverse view-projection), the cluster from the pixel and the view depth (`near / depth`), then GGX specular (height-correlated Smith visibility, Schlick Fresnel) and Lambert diffuse, with roughness and metalness from the G-buffer. Lights fall off as the inverse square, windowed to zero at their radius; spots by their cone. The lighting pass and bloom use linear R11G11B10F by default. Set `Desc.rgba16f` to use RGBA16F for both. The probe also uses packed RGB by default. Set `Desc.float_probe` to retain RGBA32F for the probe. Only the indirect term receives ambient occlusion.
 
 ### View modes

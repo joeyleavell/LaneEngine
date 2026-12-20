@@ -1,0 +1,124 @@
+// One lane per froxel. Reuse the reference list's storage: four head rows,
+// then 64 stratified tail rows and their inverse probabilities (two u16s).
+// No surface data or visibility tests: other consumers can draw from this too.
+import eng.render.data;
+import eng.render.shaders.common;
+
+pub const TABLE: u32 = 64;
+
+pub struct TailSample
+{
+    row: u32,
+    scale: f32,   // 1 / (4 * probability), for four draws
+}
+
+// Sample one slot from each quarter of the table. Across the four draws
+// each slot has equal inclusion probability, even with a shared offset.
+pub spmd fn tail_sample(
+    table: uniform []const u16,
+    base: varying u32,
+    slot: varying u32,
+) -> varying TailSample
+{
+    let at = base + 4 + slot;
+    let bits = u32(gather(table, at + TABLE)) | (u32(gather(table, at + 2 * TABLE)) << 16);
+    return { row = u32(gather(table, at)), scale = bitcast(f32, bits) };
+}
+
+spmd fn importance(s: varying f32x4, b: varying Box, color: varying u32) -> varying f32
+{
+    let d = clamp(s.xyz, b.lo, b.hi) - s.xyz;
+    let d2 = dot(d, d);
+    let radius2 = s.w * s.w;
+    let q = d2 / max(radius2, 1.0e-12);
+    let power = dot(data.unpack_rgb9e5(color), f32x3(0.2126, 0.7152, 0.0722));
+    // Bound near-field importance, retain support even at the range boundary.
+    return select(d2 <= radius2, max(1.0e-6, power * (1.0 - q * q) / (0.25 + d2)), 0.0);
+}
+
+pub kernel distribute(
+    header: *const data.FrameHeader,
+    lighting: *const data.LightingHeader,
+    visible: []const data.ViewLight,
+    visible_count: *const u32,
+    counts: []u32,
+    table: []u16,
+    lights: []const data.Light,
+) grid(1) group(64)
+{
+    let c = global_id.x;
+    if (c >= data.CLUSTERS) { return; }
+    let b = froxel_box(lighting.cluster, common.view_rows(header.view.view_proj), c);
+    let n = min(slice(visible_count, 1)[0], trunc(u32, len(visible)));
+    let base = c * data.MAX_CLUSTER_LIGHTS;
+    var count: varying u32 = 0;
+    var top: varying f32x4 = f32x4(0.0);
+    var ids: varying u32x4 = u32x4(0);
+    var mass: varying f32 = 0.0;
+    for (i in 0..n)
+    {
+        let v = visible[i];
+        let w = importance(v.sphere, b, lights[v.row].color);
+        if (w > 0.0)
+        {
+            if (count < 8) { scatter(table, base + count, trunc(u16, v.row)); }
+            count += 1;
+            // Insert in descending order, breaking ties by original row.
+            // The smaller of the old fourth and the new candidate joins the
+            // tail. Accumulating it directly avoids subtracting bright lights.
+            mass += min(top.w, w);
+            let a = w > top.x;
+            let h = w > top.y;
+            let j = w > top.z;
+            let k = w > top.w;
+            ids = u32x4(
+                select(a, v.row, ids.x),
+                select(a, ids.x, select(h, v.row, ids.y)),
+                select(h, ids.y, select(j, v.row, ids.z)),
+                select(j, ids.z, select(k, v.row, ids.w)),
+            );
+            top = f32x4(
+                max(w, top.x),
+                max(min(w, top.x), top.y),
+                max(min(w, top.y), top.z),
+                max(min(w, top.z), top.w),
+            );
+        }
+    }
+    counts[c] = count;
+    if (count <= 8) { return; }
+    scatter(table, base, trunc(u16, ids.x));
+    scatter(table, base + 1, trunc(u16, ids.y));
+    scatter(table, base + 2, trunc(u16, ids.z));
+    scatter(table, base + 3, trunc(u16, ids.w));
+
+    // Systematic resampling with a fresh random phase per froxel and frame.
+    var seed = c * 0x9E3779B1 + header.view.frame * 0x85EBCA77;
+    seed ^= seed >> 16;
+    seed *= 0x7FEB352D;
+    seed ^= seed >> 15;
+    let phase = f32(seed & 0xFFFFFF) / 16777216.0;
+    var slot: varying u32 = 0;
+    var sum: varying f32 = 0.0;
+    var left = count - 4;
+    for (i in 0..n)
+    {
+        let v = visible[i];
+        let r = v.row;
+        let w = importance(v.sphere, b, lights[r].color);
+        if (w > 0.0 && r != ids.x && r != ids.y && r != ids.z && r != ids.w)
+        {
+            sum += w;
+            left -= 1;
+            let bits = bitcast(u32, mass / (4.0 * w));
+            while (slot < TABLE && (left == 0 || (f32(slot) + phase) * mass < sum * f32(TABLE)))
+            {
+                let at = base + 4 + slot;
+                scatter(table, at, trunc(u16, r));
+                scatter(table, at + TABLE, trunc(u16, bits));
+                scatter(table, at + TABLE * 2, trunc(u16, bits >> 16));
+                slot += 1;
+            }
+        }
+    }
+}
