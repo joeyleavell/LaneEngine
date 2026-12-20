@@ -258,3 +258,21 @@ the disk turns every frame. Cost, `--scene scenes/stress.lscene --bench --stocha
 one run each: history and filter 0.276 ms median (p95 0.293) against 0.097 ms (0.099) for the
 history alone, so about 0.18 ms for the filter (12 G-buffer, tail and history loads for its
 noise estimate, 8 taps of four loads each); lighting unchanged (0.859 / 0.865 ms).
+
+Visible light lists per 8x8 tile (MegaLights' sample guiding), candidates scored by GGX and
+two table candidates a quarter instead of four, before / after (`MAX_CLUSTER_LIGHTS = 10000`
+builds, `--noise`):
+
+| Case | Error | Std | Bias | Glossy error | Block error |
+|---|---:|---:|---:|---:|---:|
+| Stress, still view 0 | 1.75 / 1.54 | 1.24 / 1.00 | 1.19 / 1.06 | 2.53 / 2.12 | 0.97 / 0.69 |
+| Stress, view 1, lights moving | 1.96 / 1.83 | 1.66 / 1.56 | 1.05 / 1.00 | 2.19 / 2.03 | 3.68 / 3.67 |
+| Stress, camera path from 8 | 2.00 / 1.92 | - | 0.70 / 0.70 | - | 3.97 / 3.96 |
+| Stress, camera path from 24 | 2.75 / 2.44 | - | 0.86 / 0.76 | - | 5.43 / 5.04 |
+| 1,000 lights, still | 0.43 / 0.42 | 0.29 / 0.26 | 0.31 / 0.31 | 1.06 / 1.03 | 0.31 / 0.31 |
+| 1,000 lights, camera path | 0.66 / 0.64 | - | 0.20 / 0.20 | - | 0.47 / 0.45 |
+
+Glossy reflections no longer stop at froxel edges. Cost, stress scene, 1080p: lighting
+0.825 / 0.987 ms, history, filter and tile lists 0.265 / 0.424 ms (the list pass about 0.16
+ms), GPU frame 3.11 / 3.44 ms. Four table candidates a quarter scored a little better (still
+error 1.48) for 0.29 ms more lighting.

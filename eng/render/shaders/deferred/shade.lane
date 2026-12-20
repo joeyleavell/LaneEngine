@@ -145,10 +145,13 @@ pub struct Composed
 {
     @target(0) color: f32x4,
     @target(1) tail: f32x4,
+    // the two brightest lights (row + 1, 16 bits each, low half the brightest) the sampled
+    // lights lit here, for the visible light lists (clustered.light_tiles); 0 none
+    @target(2) picks: u32,
 }
 
 // Candidates per quarter of the table for resampling (shade's sampled lights).
-pub const CANDIDATES: u32 = 4;
+pub const CANDIDATES: u32 = 2;
 
 struct SpecularLobe
 {
@@ -180,16 +183,199 @@ spmd fn light_estimate(
     return dot(rgb, lum) * f * reflected;
 }
 
-// A uniform number in [0, 1) per pixel, frame and draw (white noise).
-spmd fn pick_random(p: varying u32x2, frame: uniform u32, draw: uniform u32) -> varying f32
+// One weighted reservoir draw: its uniform number (warped as candidates pass), the
+// light it holds and that light's score (target).
+struct Draw
 {
-    var h = p.x * 0x8DA6B343 ^ p.y * 0xD8163841 ^ (frame * 16 + draw) * 0xCB1AB31F;
-    h ^= h >> 16;
-    h *= 0x7FEB352D;
-    h ^= h >> 15;
-    h *= 0x846CA68B;
-    h ^= h >> 16;
-    return f32(h >> 8) / 16777216.0;
+    u: f32,
+    row: u32,
+    score: f32,
+}
+
+// A candidate holding q of the weight so far: taken with probability q. The number is
+// warped back onto [0, 1) either way, so one blue-noise value makes the whole draw
+// (Ogaki 2021; the four draws' values are dithered, Georgiev et al. 2016).
+spmd fn keep(d: varying Draw, q: varying f32, row: varying u32, score: varying f32) -> varying Draw
+{
+    let take = d.u < q;
+    return {
+        u = select(take, d.u / q, (d.u - q) / max(1.0 - q, 1.0e-12)),
+        row = select(take, row, d.row),
+        score = select(take, score, d.score),
+    };
+}
+
+// A draw's light in full, over its score (0 if it kept none).
+spmd fn shade_draw(
+    l: uniform *const data.LightingHeader,
+    lights: uniform []const data.Light,
+    local: uniform *const data.LocalShadows,
+    local_atlas: uniform tex2d<f32>,
+    cmp: uniform sampler,
+    d: varying Draw,
+    world: varying f32x3,
+    n: varying f32x3,
+    v: varying f32x3,
+    base: varying f32x3,
+    roughness: varying f32,
+    metalness: varying f32,
+    slack: varying f32,
+) -> varying f32x3
+{
+    let f = local_term(
+        l,
+        lights,
+        local,
+        local_atlas,
+        cmp,
+        d.row,
+        world,
+        n,
+        v,
+        base,
+        roughness,
+        metalness,
+        slack,
+    );
+    return select(d.score > 0.0, f / max(d.score, 1.0e-30), f32x3(0.0));
+}
+
+// The rows + 1 of the two draws that lit the most here (low half the brightest), for the
+// visible lists; 0 for none.
+spmd fn brightest_two(
+    s0: varying f32x3,
+    d0: varying Draw,
+    s1: varying f32x3,
+    d1: varying Draw,
+    s2: varying f32x3,
+    d2: varying Draw,
+    s3: varying f32x3,
+    d3: varying Draw,
+) -> varying u32
+{
+    let lum = f32x3(0.2126, 0.7152, 0.0722);
+    var first: u32 = 0;
+    var second: u32 = 0;
+    var best = 0.0;
+    var next = 0.0;
+    for (k in 0..u32(4))
+    {
+        let s = select(k == 0, s0, select(k == 1, s1, select(k == 2, s2, s3)));
+        let d = select(k == 0, d0, select(k == 1, d1, select(k == 2, d2, d3)));
+        let y = select(d.score > 0.0, dot(s, lum), 0.0);
+        let r = d.row + 1;
+        if (y > 0.0 && r != first && r != second)
+        {
+            if (y > best)
+            {
+                second = first;
+                next = best;
+                first = r;
+                best = y;
+            }
+            else if (y > next)
+            {
+                second = r;
+                next = y;
+            }
+        }
+    }
+    return first | (second << 16);
+}
+
+// Whether any component of v is r.
+spmd fn holds(v: varying u32x4, r: varying u32) -> varying bool
+{
+    return v.x == r || v.y == r || v.z == r || v.w == r;
+}
+
+spmd fn lane_of(v: varying u32x4, e: uniform u32) -> varying u32
+{
+    return select(e == 0, v.x, select(e == 1, v.y, select(e == 2, v.z, v.w)));
+}
+
+// A visible light list: TILE_LIGHTS rows + 1 (0 none).
+struct VisibleList
+{
+    lo: u32x4,
+    hi: u32x4,
+}
+
+// The visible list of the tile this pixel was in last frame (camera motion), one of the
+// four nearest tiles picked by bilinear weight with blue noise (MegaLights' stochastic
+// bilinear lookup: tiles' lists blend at their edges). Lights among the froxel's exact
+// heads are left out (they are shaded exactly). Empty without last frame's lists.
+spmd fn visible_list(
+    l: uniform *const data.LightingHeader,
+    cluster_lights: uniform []const u16,
+    pixel: varying f32x2,
+    d: varying f32,
+    size: uniform f32x2,
+    noise_at: varying u32x2,
+    stbn: uniform tex2d<f32>,
+    heads: varying u32x4,
+) -> varying VisibleList
+{
+    var list = VisibleList{ lo = u32x4(0), hi = u32x4(0) };
+    if (l.flags.stochastic_history == 0) { return list; }
+    let clip = common.previous_clip(l, pixel, d);
+    if (clip.w <= 0.0) { return list; }
+    let old = (clip.xy / clip.w * 0.5 + 0.5) * size;
+    let tc = old / f32(data.LIGHT_TILE) - 0.5;
+    let corner = floor(tc);
+    let frac = tc - corner;
+    let ux = load(stbn, u32x2(noise_at.x, ((l.noise_frame + 8) & 31) * 32 + (noise_at.y & 31)));
+    let uy = load(stbn, u32x2(noise_at.x, ((l.noise_frame + 24) & 31) * 32 + (noise_at.y & 31)));
+    let tile = corner + f32x2(select(ux < frac.x, 1.0, 0.0), select(uy < frac.y, 1.0, 0.0));
+    let across = (l.size.x + data.LIGHT_TILE - 1) / data.LIGHT_TILE;
+    let down = (l.size.y + data.LIGHT_TILE - 1) / data.LIGHT_TILE;
+    if (tile.x < 0.0
+        || tile.y < 0.0
+        || tile.x >= f32(min(across, data.LIGHT_TILE_ROW))
+        || tile.y >= f32(min(down, data.LIGHT_TILE_ROWS)))
+    {
+        return list;
+    }
+    let at = data.LIGHT_TILES_AT + (u32(tile.y) * across + u32(tile.x)) * data.TILE_LIGHTS;
+    for (e in 0..data.TILE_LIGHTS)
+    {
+        let r = u32(gather(cluster_lights, at + e));
+        let head = holds(heads, r - 1);
+        let keep_it = select(r != 0 && !head, r, u32(0));
+        if (e < 4)
+        {
+            list.lo = select(
+                e == 0,
+                u32x4(keep_it, list.lo.y, list.lo.z, list.lo.w),
+                select(
+                    e == 1,
+                    u32x4(list.lo.x, keep_it, list.lo.z, list.lo.w),
+                    select(
+                        e == 2,
+                        u32x4(list.lo.x, list.lo.y, keep_it, list.lo.w),
+                        u32x4(list.lo.x, list.lo.y, list.lo.z, keep_it),
+                    ),
+                ),
+            );
+        }
+        else
+        {
+            list.hi = select(
+                e == 4,
+                u32x4(keep_it, list.hi.y, list.hi.z, list.hi.w),
+                select(
+                    e == 5,
+                    u32x4(list.hi.x, keep_it, list.hi.z, list.hi.w),
+                    select(
+                        e == 6,
+                        u32x4(list.hi.x, list.hi.y, keep_it, list.hi.w),
+                        u32x4(list.hi.x, list.hi.y, list.hi.z, keep_it),
+                    ),
+                ),
+            );
+        }
+    }
+    return list;
 }
 
 spmd fn shade(
@@ -231,6 +417,7 @@ spmd fn shade(
                 1.0,
             ),
             tail = none,
+            picks = u32(0),
         };
     }   // reverse-Z: nothing drawn here
     let a = load(albedo, p);
@@ -307,18 +494,19 @@ spmd fn shade(
         i += 1;
     }
     var tail = f32x3(0.0);
+    var picked: u32 = 0;
     if (sampled)
     {
-        // Each quarter of the table gives CANDIDATES evenly spaced slots; a cheap
-        // estimate of each one's light here (its unshadowed BRDF: target) over its
-        // table probability picks one, and the pick is shaded in full. The table knows
-        // nothing of the surface, so this finds the lights in a glossy pixel's
-        // reflection. Weighted by sum / (CANDIDATES * target), the pick is as unbiased
-        // as the CANDIDATES table samples it stands for (resampled importance sampling).
-        let bn = load(stbn, u32x2(p.x & 31, (l.noise_frame & 31) * 32 + (p.y & 31)));
-        let stride = clustered.TABLE / 4;
-        let phase = min(u32(bn * f32(stride)), stride - 1);
-        let gap = stride / CANDIDATES;
+        // Candidates, one reservoir for all, keeping four (MegaLights' sampling):
+        // - the visible list of the screen tile the pixel was in last frame (stochastic_tiles:
+        //   the lights its pixels' picks lit), each a sure candidate. A light found once in a
+        //   glossy reflection, which the froxel's table ranks low, stays found;
+        // - CANDIDATES evenly spaced slots from each quarter of the froxel's table, each
+        //   standing for its light with weight 1 / (its expected count among them); a light
+        //   on the visible list is left out of these, so each light counts once.
+        // Each scores its unshadowed BRDF luminance (target); kept in proportion to target
+        // over its count and shaded in full, weighted total / (4 * target): resampled
+        // importance sampling, unbiased.
         let lobe = SpecularLobe{
             n = n,
             v = v,
@@ -326,44 +514,136 @@ spmd fn shade(
             roughness = roughness,
             metalness = metalness,
         };
+        let noise_at = u32x2(p.x & 31, (l.noise_frame & 31) * 32 + (p.y & 31));
+        let bn = load(stbn, noise_at);
+        let bn2 = min(
+            load(stbn, u32x2(noise_at.x, ((l.noise_frame + 16) & 31) * 32 + (p.y & 31))),
+            0.99999994,
+        );
+        let heads = u32x4(
+            u32(gather(cluster_lights, first)),
+            u32(gather(cluster_lights, first + 1)),
+            u32(gather(cluster_lights, first + 2)),
+            u32(gather(cluster_lights, first + 3)),
+        );
+        let list = visible_list(l, cluster_lights, pixel, d, size, noise_at, stbn, heads);
+        var d0 = Draw{ u = bn2 * 0.25, .. };
+        var d1 = Draw{ u = (1.0 + bn2) * 0.25, .. };
+        var d2 = Draw{ u = (2.0 + bn2) * 0.25, .. };
+        var d3 = Draw{ u = (3.0 + bn2) * 0.25, .. };
+        var total: varying f32 = 0.0;
+        for (e in 0..data.TILE_LIGHTS)
+        {
+            let r = select(e < 4, lane_of(list.lo, e), lane_of(list.hi, e - 4));
+            if (r != 0)
+            {
+                let row = r - 1;
+                let t = light_estimate(gather(lights, row), world, lobe);
+                if (t > 0.0)
+                {
+                    total += t;
+                    let q = t / total;
+                    d0 = keep(d0, q, row, t);
+                    d1 = keep(d1, q, row, t);
+                    d2 = keep(d2, q, row, t);
+                    d3 = keep(d3, q, row, t);
+                }
+            }
+        }
+        let stride = clustered.TABLE / 4;
+        let phase = min(u32(bn * f32(stride)), stride - 1);
+        let gap = stride / CANDIDATES;
         for (j in 0..u32(4))
         {
-            var total = 0.0;
-            var pick_row: u32 = 0;
-            var pick_target = 0.0;
             for (k in 0..CANDIDATES)
             {
                 let slot = j * stride + (phase + k * gap) % stride;
                 let sample = clustered.tail_sample(cluster_lights, first, slot);
-                let target = light_estimate(gather(lights, sample.row), world, lobe);
-                let w = target * sample.scale;
-                total += w;
-                // Weighted reservoir: keep this one with probability w / total.
-                if (pick_random(p, l.noise_frame, j * CANDIDATES + k) * total < w)
+                let r = sample.row + 1;
+                let listed = holds(list.lo, r) || holds(list.hi, r);
+                if (!listed)
                 {
-                    pick_row = sample.row;
-                    pick_target = target;
+                    let t = light_estimate(gather(lights, sample.row), world, lobe);
+                    // expected count of this light among the 4 * CANDIDATES slots:
+                    // CANDIDATES / scale (scale = 1 / (4 * its probability))
+                    let w = t * sample.scale / f32(CANDIDATES);
+                    if (w > 0.0)
+                    {
+                        total += w;
+                        let q = w / total;
+                        d0 = keep(d0, q, sample.row, t);
+                        d1 = keep(d1, q, sample.row, t);
+                        d2 = keep(d2, q, sample.row, t);
+                        d3 = keep(d3, q, sample.row, t);
+                    }
                 }
             }
-            if (total > 0.0)
-            {
-                tail += local_term(
-                    l,
-                    lights,
-                    local,
-                    local_atlas,
-                    cmp,
-                    pick_row,
-                    world,
-                    n,
-                    v,
-                    base,
-                    roughness,
-                    metalness,
-                    slack,
-                )
-                    * (total / (f32(CANDIDATES) * pick_target));
-            }
+        }
+        if (total > 0.0)
+        {
+            let weight = total * 0.25;
+            let s0 = shade_draw(
+                l,
+                lights,
+                local,
+                local_atlas,
+                cmp,
+                d0,
+                world,
+                n,
+                v,
+                base,
+                roughness,
+                metalness,
+                slack,
+            );
+            let s1 = shade_draw(
+                l,
+                lights,
+                local,
+                local_atlas,
+                cmp,
+                d1,
+                world,
+                n,
+                v,
+                base,
+                roughness,
+                metalness,
+                slack,
+            );
+            let s2 = shade_draw(
+                l,
+                lights,
+                local,
+                local_atlas,
+                cmp,
+                d2,
+                world,
+                n,
+                v,
+                base,
+                roughness,
+                metalness,
+                slack,
+            );
+            let s3 = shade_draw(
+                l,
+                lights,
+                local,
+                local_atlas,
+                cmp,
+                d3,
+                world,
+                n,
+                v,
+                base,
+                roughness,
+                metalness,
+                slack,
+            );
+            tail = (s0 + s1 + s2 + s3) * weight;
+            picked = brightest_two(s0, d0, s1, d1, s2, d2, s3, d3);
         }
     }
     var kept = none;
@@ -386,7 +666,7 @@ spmd fn shade(
         * l.post.z;
     // Largest finite R11, G11 and B10 values. Avoid infinities in the bloom chain.
     color = min(max(color, f32x3(0.0)), f32x3(65024.0, 65024.0, 64512.0));
-    return { color = f32x4(color, 1.0), tail = kept };
+    return { color = f32x4(color, 1.0), tail = kept, picks = picked };
 }
 
 pub fragment shade_pcss(

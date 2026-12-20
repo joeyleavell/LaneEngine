@@ -241,16 +241,33 @@ The table and `clustered.tail_sample` have no dependency on the G-buffer. Occlus
 and glossy surfaces can still give high variance. Neighboring pixels share
 the table and can show correlated noise. Sun lighting and local shadow scheduling are unchanged.
 
-**Per-pixel resampling.** The table knows nothing of the surface, so a light in a glossy
-pixel's reflection can have a low probability and show as sparkles. Compose takes
-`deferred.CANDIDATES` (4) evenly spaced slots from each quarter of the table, ranks each by a
-cheap unshadowed estimate of its light at the pixel (Lambert plus a normalized Blinn-Phong
-lobe with its exponent from roughness, over the slot's probability) and shades one, picked
-in proportion (a weighted reservoir with white noise), with GGX and shadows, weighted by
-sum / (4 x its estimate): resampled importance sampling, unbiased, still four shadowed
-evaluations a pixel. A froxel's exact lights stay from frame to frame unless another is
-twice as important (`clustered.STICKY`): a change of exact lights restarts the froxel's
-history (below).
+**Per-pixel sampling.** The froxel's table weighs lights by distance to the froxel's
+box and knows nothing of the surface: a light seen only in a glossy floor's reflection
+can get no slot at all, and its reflection stopped at froxel edges. Each pixel of a dense
+froxel therefore picks its four sampled lights itself, from one weighted reservoir
+(MegaLights' sampling):
+
+- **Visible light lists.** `stochastic_tiles` (`shaders/clustered/tiles.lane`, a
+  workgroup per 8x8 screen tile) counts the lights the tile's pixels' picks lit this frame
+  (compose writes each pixel's two brightest, row + 1, to the R32UI `stoch_picks`) and
+  keeps the 8 most picked, after the clusters' lists in `cluster_lights`
+  (`data.LIGHT_TILES_AT`). Next frame a pixel reprojects (camera motion) to last frame's
+  tiles and reads one of the four nearest by bilinear weight with blue noise, so the lists
+  blend at tile edges. Every light on it is a sure candidate; a light found once stays
+  found.
+- **Table candidates.** `deferred.CANDIDATES` (2) evenly spaced slots from each quarter of
+  the froxel's table, each weighted 1 / (its expected count among them); a light on the
+  visible list is left out of these, so each light counts once. The froxel's four exact
+  lights stay exact (and off the lists).
+- **Scores.** Each candidate scores the luminance of the shading GGX BRDF, unshadowed, as
+  MegaLights weighs lights (a Blinn-Phong lobe without Fresnel missed grazing
+  reflections). Four draws are kept in proportion, each from one blue-noise value warped
+  as candidates pass (Ogaki 2021; dithered across the four, Georgiev et al. 2016), and
+  shaded in full with shadows, weighted total / (4 x score): resampled importance
+  sampling, unbiased.
+
+A froxel's exact lights stay from frame to frame unless another is twice as important
+(`clustered.STICKY`): a change of exact lights restarts the froxel's history (below).
 
 **Stochastic history.** SMAA T2x averages at most two frames, after tone mapping,
 and none in fast motion, so it is no accumulator. With `Lighting.stochastic`, compose
