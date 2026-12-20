@@ -1,0 +1,143 @@
+// Pass ao_depth: the depth GTAO's far taps read, prefiltered (after Intel's XeGTAO).
+//
+// Linear view depth at full, 1/2, 1/4, 1/8 and 1/16 resolution, packed in one
+// R32F image (std.gpu writes whole images, not one mip): level 0 at (0, 0),
+// levels 1-4 in a column to its right. Sizes are padded to whole DEPTH_TILEs,
+// so every level is exactly the padded size >> m and its origin is closed
+// form. A far GTAO tap reads a coarse level, so it stays in the cache however
+// far the radius reaches on screen, and no tap divides to linearize. The sky
+// is 0.
+//
+// A level's texel is the weighted mean of the four below it, weighted toward
+// the farthest: a near edge does not bleed a halo onto the surface behind it.
+
+import eng.render.data;
+
+pub const DEPTH_LEVELS: u32 = 5;
+pub const DEPTH_TILE: u32 = 32;   // a workgroup's pixels per side: 2 x 2 texels of level 4
+
+// The target's size, padded to whole tiles.
+pub spmd fn padded_size(size: uniform u32x2) -> uniform u32x2
+{
+    return (size + (DEPTH_TILE - 1)) & ~(DEPTH_TILE - 1);
+}
+
+// The packed image's size, for a target of `size` pixels.
+pub fn depth_atlas_size(size: u32x2) -> u32x2
+{
+    let p = (max(size, u32x2(1, 1)) + (DEPTH_TILE - 1)) & ~(DEPTH_TILE - 1);
+    return u32x2(p.x + p.x / 2, p.y);
+}
+
+// Where level m starts in the packed image; `padded` is padded_size.
+pub spmd fn level_origin(padded: uniform u32x2, m: varying u32) -> varying u32x2
+{
+    return select(m == 0, u32x2(0, 0), u32x2(padded.x, padded.y - (padded.y >> (m - 1))));
+}
+
+spmd fn filter4(
+    a: varying f32,
+    b: varying f32,
+    c: varying f32,
+    d: varying f32,
+    inv_falloff: uniform f32,
+) -> varying f32
+{
+    let far = max(max(a, b), max(c, d));
+    let wa = select(a > 0.0, clamp(1.0 - (far - a) * inv_falloff, 0.0, 1.0), 0.0);
+    let wb = select(b > 0.0, clamp(1.0 - (far - b) * inv_falloff, 0.0, 1.0), 0.0);
+    let wc = select(c > 0.0, clamp(1.0 - (far - c) * inv_falloff, 0.0, 1.0), 0.0);
+    let wd = select(d > 0.0, clamp(1.0 - (far - d) * inv_falloff, 0.0, 1.0), 0.0);
+    let w = wa + wb + wc + wd;
+    return select(w > 0.0, (a * wa + b * wb + c * wc + d * wd) / max(w, 1.0e-6), 0.0);
+}
+
+spmd fn view_z(
+    l: uniform *const data.LightingHeader,
+    depth: uniform tex2d<f32>,
+    p: varying u32x2,
+) -> varying f32
+{
+    // Pixels of the padding are the sky.
+    let d = select(p.x < l.size.x && p.y < l.size.y, load(depth, min(p, l.size - 1)), 0.0);
+    return select(d > 0.0, l.camera.w / max(d, 1.0e-30), 0.0);
+}
+
+// One workgroup per DEPTH_TILE x DEPTH_TILE pixels: each lane writes a 2 x 2
+// block of level 0 and folds it into level 1, then the group folds levels 2-4
+// in shared memory.
+pub kernel ao_depth(
+    l: *const data.LightingHeader,
+    depth: tex2d<f32>,
+    dst: rwtex2d<f32>,
+) grid(2) group(256, 1)
+{
+    group_shared var z1: [256]f32;
+    group_shared var z2: [64]f32;
+    group_shared var z3: [16]f32;
+
+    let padded = padded_size(l.size);
+    let tid = local_id.x;
+    let tile = u32x2(group_id.x, group_id.y);
+    // Depths within 3/4 of the radius of the farthest count fully less as they come nearer.
+    let inv_falloff = 1.0 / max(l.ao.x * 0.75, 1.0e-4);
+
+    let t1 = tile * 16 + u32x2(tid & 15, tid >> 4);
+    let p = t1 * 2;
+    let a = view_z(l, depth, p);
+    let b = view_z(l, depth, p + u32x2(1, 0));
+    let c = view_z(l, depth, p + u32x2(0, 1));
+    let d = view_z(l, depth, p + u32x2(1, 1));
+    store(dst, p, a);
+    store(dst, p + u32x2(1, 0), b);
+    store(dst, p + u32x2(0, 1), c);
+    store(dst, p + u32x2(1, 1), d);
+    let v1 = filter4(a, b, c, d, inv_falloff);
+    store(dst, level_origin(padded, 1) + t1, v1);
+    scatter(z1, tid, v1);
+    group_barrier();
+
+    if (tid < 64)
+    {
+        let q = u32x2(tid & 7, tid >> 3);
+        let i = q.y * 32 + q.x * 2;
+        let v = filter4(
+            gather(z1, i),
+            gather(z1, i + 1),
+            gather(z1, i + 16),
+            gather(z1, i + 17),
+            inv_falloff,
+        );
+        scatter(z2, tid, v);
+        store(dst, level_origin(padded, 2) + tile * 8 + q, v);
+    }
+    group_barrier();
+    if (tid < 16)
+    {
+        let q = u32x2(tid & 3, tid >> 2);
+        let i = q.y * 16 + q.x * 2;
+        let v = filter4(
+            gather(z2, i),
+            gather(z2, i + 1),
+            gather(z2, i + 8),
+            gather(z2, i + 9),
+            inv_falloff,
+        );
+        scatter(z3, tid, v);
+        store(dst, level_origin(padded, 3) + tile * 4 + q, v);
+    }
+    group_barrier();
+    if (tid < 4)
+    {
+        let q = u32x2(tid & 1, tid >> 1);
+        let i = q.y * 8 + q.x * 2;
+        let v = filter4(
+            gather(z3, i),
+            gather(z3, i + 1),
+            gather(z3, i + 4),
+            gather(z3, i + 5),
+            inv_falloff,
+        );
+        store(dst, level_origin(padded, 4) + tile * 2 + q, v);
+    }
+}
