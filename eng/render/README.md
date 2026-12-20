@@ -209,11 +209,25 @@ At a million objects the LOD split is about 44,600 / 300 / 2,200 / 266,500 draws
 
 Lane has no GPU atomics yet, so a cluster's list is a fixed slot of its own rather than a range of one shared pool: 1.7 MB for every cluster at 256 lights. A cluster with more lights keeps its first 256.
 
-**Stochastic local lights (prototype).** Set `Lighting.stochastic` (the editor's Render
-Settings > Local Lights, saved with the scene; `samples/sponza --stochastic` or L) to replace
-`clusters` with `distribute` in the same pass. It switches between frames: its pipelines and
-targets are made the first frame it is on, and frames with it off have none of its passes. Both use the same froxel bounds.
-The prototype counts all intersecting lights, including beyond 256. Up to eight lights
+**Stochastic local lights.** Set `Lighting.stochastic` (the editor's Render Settings >
+Local Lights, saved with the scene; `samples/sponza --stochastic` or L). Its cost per pixel
+stays flat as lights grow: froxels with more than eight lights shade four exact and four
+sampled lights, accumulated over frames, in the spirit of Epic's MegaLights (Narkowicz and
+Costa, SIGGRAPH 2025), with shadow maps for visibility. A frame, in order:
+
+1. `distribute` (in place of `clusters`): each dense froxel's four brightest lights and a
+   64-slot table weighted by importance.
+2. `compose`: the exact lights, then four draws from one reservoir of candidates (the
+   pixel's screen tile's visible light list from last frame and two table slots a quarter),
+   scored by GGX luminance and shaded with shadows (Per-pixel sampling, below). The sampled
+   light goes to `stoch_tail`, the two brightest picks to `stoch_picks`.
+3. `stochastic_resolve`: the history (Stochastic history, below).
+4. `stochastic_filter`: the history, filtered where still noisy, into HDR.
+5. `stochastic_tiles`: the next frame's visible light lists from the picks.
+
+It switches between frames: its pipelines and targets are made the first frame it is on,
+and frames with it off have none of its passes. `distribute` uses the same froxel bounds as
+`clusters` and counts all intersecting lights, including beyond 256. Up to eight lights
 retain the reference list and shading order. Denser froxels reuse the list storage for
 four exact rows and a 64-slot table of weighted draws from the remaining lights.
 

@@ -289,3 +289,8 @@ neighbours' mean beyond 6 times that mean's spread, down to 3 frames), before / 
 moving error 1.83 / 1.69, block error 3.67 / 2.89; camera path from 8: 1.91 / 1.81, 3.67 / 3.08;
 still view 0: 1.545 / 1.568, 0.69 / 0.84 (a little noisier); Sponza 1,000 lights moving: 0.365
 / 0.369. Cost within noise (GPU frame 3.45 / 3.46 ms).
+
+At 3840x2160 (stress scene, one run): 4+4 lighting 4.06 ms, history, filter and tile lists 2.02
+ms, GPU frame 11.1 ms; the exact reference (`MAX_CLUSTER_LIGHTS = 10000`) takes 37.7 ms of
+lighting and 42.6 ms a frame. MegaLights samples a 2x2 quad once (four samples) and upsamples;
+that, not done here, is the next step for 4K.
