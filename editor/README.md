@@ -233,3 +233,11 @@ Submit the outgoing frame before closing the old database. Its atlas, previews a
 ## Build status
 
 The status bar's last field is the Lane build coordinator (`lane serve`) of the engine's source folder, when one runs ([build_status.lane](build_status.lane)): the build in progress, the latest result and its error count, or "Build N ready: restart the editor to use it" when this editor runs from an older working build (`lane-out\builds\<id>\`). Start one with `lane request build` from the engine root, or F7 in FastIDE.
+
+## Native fixed-step reload
+
+From the LaneEngine root, run `powershell -ExecutionPolicy Bypass -File tools/reload/play.ps1` for Arena. Add `-Game Spin` for Spin. The launcher uses LANE or the adjacent Lane-stages compiler, asks for a build and runs that snapshot's editor with `--play --reload`. Close an ordinary lane-out/editor/editor.exe before the first build if it locks the linker output. Use Lane 07efd8f or later and restart any older coordinator with `lane request stop`.
+
+Open a system from the Inspector. For example, change the cooldown assignment in Arena's fire, then save in FastIDE. FastIDE notifies a running coordinator. From another tool run `lane request build` in the engine root. Watch for the gameplay step build number in the status bar. The editor polls once a second and installs compatible code before the next batch of fixed steps. A failed build keeps the last successful snapshot. An incompatible candidate leaves the active function untouched. Start a new snapshot editor for changed layouts, defaults, registration, rendering, the Inspector or compiler changes.
+
+Run `python tools/reload/check.py` for the native headless check in an isolated project. Use `-Frames 120` with the launcher for a short validation run.

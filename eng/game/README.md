@@ -1,6 +1,6 @@
 # eng.game
 
-The contract between a host and a game. A `Game` is a value: the game's own state behind a pointer and the functions a host calls on it. The host owns the frame clock, input, Play/Stop, snapshots, live tuning and replays; the game owns its components, systems and presentation. The editor hosts games this way ([editor/play.lane](../../editor/play.lane)); games are statically linked and picked by the project's `editor.gameplay` setting from [games/catalog](../../games/catalog/catalog.lane).
+The contract between a host and a game. A `Game` is a value: the game's own state behind a pointer and the functions a host calls on it. The host owns the frame clock, input, Play/Stop, snapshots, live tuning and replays; the game owns its components, systems and presentation. The editor hosts games this way ([editor/play.lane](../../editor/play.lane)); games start statically linked and picked by the project's `editor.gameplay` setting from [games/catalog](../../games/catalog/catalog.lane).
 
 | Function | When the host calls it |
 |---|---|
@@ -15,5 +15,7 @@ The contract between a host and a game. A `Game` is a value: the game's own stat
 | `definitions`, `sources` | Development: the file that defines its components and the systems that use each (the Inspector's links to FastIDE) |
 
 Replays record `Input` with `encode_input` (12 bytes per step), so recordings are the host's, not a game's. Live tuning makes a Play unrepeatable from its recording, so the editor does not keep such a Play for Replay.
+
+[Step reload](reload.lane) can replace the single fixed-step callback in an opted-in editor. See [the launch instructions and contract](../../docs/gameplay.md#native-fixed-step-reload). The module must retain no jobs, callbacks or pointers into DLL data across steps. Keep the catalog contract, game layout and API version current when adding fields or systems.
 
 [games/arena/module](../../games/arena/module/arena.lane) adapts Arena; [games/spin](../../games/spin/README.md) is a minimal second game that keeps the host honest (its own component, posing scene entities, no render rows of its own).

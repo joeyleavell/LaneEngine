@@ -4,7 +4,7 @@ Update this document with each gameplay milestone. Record decisions, tests, limi
 
 ## Integrated roadmap for Lane, FastIDE and LaneEngine
 
-**Next deliverable — verify build outputs, then prototype native reload with Spin (step 7).** The [game interface](#game-interface-landed) and [build coordinator](#build-coordinator-landed) are in place. Step 5, collision and scale, remains open. See the [integration review](#integration-review-before-native-reload).
+**Native fixed-step reload is available for Arena and Spin (step 7).** See [the launcher and limits](#native-fixed-step-reload). The host retains state, schema and presentation. Step 5, collision and scale, remains open.
 
 Everything in this roadmap is proposed unless described as current. The sections below it record shipped behavior and reproduction commands.
 
@@ -12,7 +12,7 @@ Everything in this roadmap is proposed unless described as current. The sections
 
 - **LaneEngine** owns the project session, authored scene, Inspector, Play controls, snapshots and choice of which successful build to run. The game defines its components, systems and schedule in Lane. Keep game-specific declarations outside engine modules.
 - **FastIDE** owns source buffers, navigation, diagnostics, breakpoints and debugging. Today it can route paths to a running project window and show Lane check and SIMD analysis. Extend that handoff before building a persistent connection.
-- **Lane** owns compilation, source locations, layout information, the build coordinator and native library output. Lane and Lane-stages at 7b6edfd expose build.dll, @export and std.lib.
+- **Lane** owns compilation, source locations, layout information, the build coordinator and native library output. Lane and Lane-stages at 07efd8f expose build.dll, @export and std.lib.
 - **Shared contract** — one project root, compiler, game target and build identity per session. Treat the game declarations as authoritative. Keep stable serialized keys separate from display labels, locations, transient rows and runtime handles. Generate development metadata from the same declarations used to register the game. Leave source metadata out of shipping builds.
 - **Every milestone** must preserve the shared fixed-step simulation in editor, standalone and headless runs. Keep reflection, string lookups and structural changes outside SIMD passes. Permit scalar orchestration. Retain explicit pass order until measured workloads justify scheduling independent jobs. Test tails at 4, 8, 16 and 64 lanes, inspect hot passes with lane explain and compare native timings on the same workload.
 
@@ -176,3 +176,22 @@ Reviewed LaneEngine d5271ae, Lane 7b6edfd and FastIDE 3121d23. Reran editor, gam
 2. **Keep the editor responsive.** [Status polling](../editor/build_status.lane) reads a pipe synchronously on the UI path. Move the request to a worker with a deadline and test a stalled coordinator. Link file diagnostics into FastIDE. External writers must explicitly notify the coordinator or request a build.
 3. **Test a native Spin host headlessly.** Load two builds side by side. Check compiler, API, state and schema compatibility before running candidate code against live state. Swap at a fixed-step boundary. Refresh function pointers and copy or rebind module-backed strings, including schema labels and source links, before unloading. Test a behavior change with state continuity, incompatible layout rejection and continued play after compile failure. Include the module identity in replays.
 4. **Then exercise Arena.** Standalone and editor recordings currently use different input formats. Run the same scenario through the module and static paths and compare per-tick digests, SIMD reports and stress timings. Keep the grid versus exhaustive scan and swept projectile tests as separate step 5 work.
+
+## Native fixed-step reload
+
+From the LaneEngine root, run `powershell -ExecutionPolicy Bypass -File tools/reload/play.ps1` for Arena. Add `-Game Spin` for Spin. The launcher uses LANE or the adjacent Lane-stages compiler, asks for a build and runs that snapshot's editor with `--play --reload`. Close an ordinary lane-out/editor/editor.exe before the first build if it locks the linker output. Use Lane 07efd8f or later and restart any older coordinator with `lane request stop`.
+
+Open a system from the Inspector. For example, change the cooldown assignment in Arena's fire, then save in FastIDE. FastIDE notifies a running coordinator. From another tool run `lane request build` in the engine root. Watch for the gameplay step build number in the status bar. The editor polls once a second and installs compatible code before the next batch of fixed steps. A failed build keeps the last successful snapshot. An incompatible candidate leaves the active function untouched. Start a new snapshot editor for changed layouts, defaults, registration, rendering, the Inspector or compiler changes.
+
+Run `python tools/reload/check.py` for the native headless check in an isolated project. Use `-Frames 120` with the launcher for a short validation run.
+
+### Implementation and verification
+
+- Lane 9f1eced publishes only current binaries, matching PDBs and emitted kernel pairs. It updates current.json atomically and skips leftover build directories after restarts. Shader targets re-emit on coordinated builds. Lane 07efd8f records the compiler path and contents as a 32-byte identity and checks workers against the parent. Coordinator, build cache and DLL tests passed.
+- [Editor Play](../editor/play.lane) opts into [step replacement](../eng/game/reload.lane) for games with a catalog contract. Only fixed_step changes. Native steps run synchronously on host state, finish all jobs before returning and must leave no references to DLL-owned data. A new module is checked alongside the active one. Project switches restore the original function before unloading. Replay identity includes the DLL. Sessions that changed code after a recorded tick are excluded from Replay.
+- The host checks compiler identity, the manually versioned step API, reflected state shape and declared component metadata. Layout traversal covers these games' acyclic records, arrays and slices. Raw pointers are opaque. Keep the explicit component lists and allocation limits in sync. Bump STEP_API when calling conventions or state semantics change. This is a trusted development workflow. Incompatible state migration, crash recovery, automatic detection of semantic changes and whole-module replacement remain open.
+- [Build status](../editor/build_status.lane) polls the pipe in nonblocking mode with a one-second deadline. A validation run connected to a stalled server and completed 110 frames without a reply. DLL reads and loading still run on the frame thread.
+- [Native test](../tools/reload/check.py) verified Spin speed changes, tick and angle continuity, rollback to static code, compiler mismatch, a same-size field reorder and retention after a compile failure. Arena matched static state on every one of 3,600 shielded patrol ticks and took a changed fire interval on the next shot. The ordinary unshielded seed-42 patrol ended at tick 3,477 with 113 kills. Stress reached 512 enemies at 656 ns per tick on this machine. Lane explain reported no gathers or scatters for pursue, integrate, closest, closest_within and sprites.
+- Editor 29, Spin 1, Arena 9, sim 5 and level 2 tests passed at 4, 8, 16 and 64 lanes. Live Vulkan and sync validation runs loaded Spin builds 1 and 2 (2,311 ticks) and Arena builds 4 and 5 (1,546 ticks). No validation messages. The launcher separately ran Arena for 90 frames.
+
+Next measure save-to-first-changed-tick latency, link compiler diagnostics into FastIDE and test changes during replay and project switches. Keep collision scaling as separate measured work.
