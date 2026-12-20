@@ -145,9 +145,19 @@ using the file draws with the same row. `add_file_material`, `material_file`. In
 file paths are written relative to the project's folder (`eng.project.relativize_scene`);
 absolute paths still load.
 
-**Hot reload.** `remount_asset(w, r, asset, mounted)` points the mesh records of an asset
-that was converted again at its new meshes (and its own materials, when their count is
-unchanged) and rebinds its entities.
+**Model materials.** `mount_asset` makes one material per material of the model, holding
+the row's bindless maps and sampler (`render.asset_material_row`), so an edit written with
+`pack_material` keeps the model's textures. Each names where it came from (`model`, the
+asset record, and `model_material`), and the file keeps it:
+`{ "name": "mat_3", "base_color": [...], ..., "model": 0, "model_material": 3 }`. A loaded
+scene's materials have no maps until the model is mounted again.
+
+**Mounting a loaded scene, and hot reload.** `remount_asset(w, r, asset, mounted)` uploads a
+file asset and points its mesh records at its meshes and its model materials at its rows,
+maps and sampler, then rebinds its entities: hosts call it for each file asset after
+`load_file`, and again when a model was converted again. A loaded scene's model materials
+keep the constants the file saved (written by the next `sync_render`); `mount_asset`'s own
+take the new file's when the count is unchanged.
 
 Entities are written depth first (parents before children, children and roots in
 their order), and `parent` is the parent's position in the `entities` array (`-1`
@@ -163,4 +173,4 @@ first, then parented).
 - `sync.lane`: `pack_material`, `object_of`, `bind_render`, `mount_asset`, `spawn_asset_instances`, `sync_render`.
 - `light.lane`: `Light`, `Environment`, `set_light`/`clear_light`/`light_of`, `active_sun`, the light sync, `apply_environment`.
 - `io.lane`: `.lscene` JSON `write_json` / `read_json` and `save_file` / `load_file`.
-- `tests.lane`, `tests_lights.lane`: `lane test eng/scene` and `lane test --native eng/scene` (the light sync test makes a headless lit renderer and reads a frame back).
+- `tests.lane`, `tests_lights.lane`, `tests_models.lane`: `lane test eng/scene` and `lane test --native eng/scene` (the light sync test makes a headless lit renderer and reads a frame back; the model test converts `samples/model/data/textures.glb` and saves and loads its materials).
