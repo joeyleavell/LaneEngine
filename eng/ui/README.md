@@ -184,7 +184,8 @@ driven by the mouse frame by frame (`lane test eng/ui`).
   - values, labelled on the left (`style.label_col` of the width, at most
     `style.label_max` pixels; longer labels are cut with "..."):
     `slider(*f32, lo, hi)` (a filled track), `drag_f32(*f32, speed, lo, hi)`
-    (drag across to scrub), `input_text(buf, *length)`, and the vector and
+    (drag across to scrub), `drag_f32_precise(*f32, speed, lo, hi, decimals)`
+    (same control with up to six decimal places), `input_text(buf, *length)`, and the vector and
     colour rows (see Value fields);
   - display: `progress`, `plot` (a line of values over a grid);
   - sections: `header` (a collapsible section, open or shut at first).
