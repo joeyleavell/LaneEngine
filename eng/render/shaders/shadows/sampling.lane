@@ -19,7 +19,7 @@ const GOLDEN_COS: f32 = -0.73736888;       // cos(pi * (3 - sqrt(5)))
 const GOLDEN_SIN: f32 = 0.67549029;        // sin(pi * (3 - sqrt(5)))
 const BLOCKER_TAPS: u32 = 8;
 const PCF_TAPS: u32 = 12;                  // PCSS, blurred afterwards
-const INLINE_PCF_TAPS: u32 = 16;           // PCF, unfiltered: more taps for less grain
+const INLINE_PCF_TAPS: u32 = 8;            // PCF: bilinear compare taps (2x2 texels each)
 const MIN_PCF_TEXELS: f32 = 1.15;          // isotropic minimum (eliminates shallow-angle teeth)
 const PROMOTE_LO: f32 = 4.0;               // start stochastic hand-off to coarser cascade
 const PROMOTE_HI: f32 = 7.0;               // complete hand-off to coarser cascade
@@ -155,9 +155,78 @@ spmd fn blocker_search_8(
     return f32x2(avg_dist_world, f32(blockers));
 }
 
-// One nearest compare for hard shadows or 12 stochastic-bilinear Vogel taps.
-spmd fn sample_cascade(
+// One compare-sampler tap (hardware 2x2 bilinear PCF) at atlas texel position `pos`
+// (centres at whole numbers), kept so its 2x2 texels stay in the quadrant. The
+// reference is the receiver plane's depth at the tap, raised to the plane's depth
+// at the highest of the four texels it compares, so a flat receiver never shadows
+// itself (the loads this replaced biased each texel at its own position).
+spmd fn compare_tap(
+    plane: varying ReceiverPlane,
+    shadow_map: uniform tex2d<f32>,
+    cmp: uniform sampler,
+    inv_atlas: uniform f32,
+    at: varying f32x2,
+) -> varying f32
+{
+    let pos = clamp(at, plane.q0, plane.q1 - 1.0);
+    let off = pos - plane.t;
+    let dz = f32x2(plane.dz_du, plane.dz_dv);
+    let f = pos - floor(pos);
+    let rise = max(-f * dz, (1.0 - f) * dz);
+    let z = plane.sz + off.x * dz.x + off.y * dz.y + rise.x + rise.y;
+    return sample_cmp_lod(shadow_map, cmp, (pos + 0.5) * inv_atlas, z, 0.0);
+}
+
+// Hard and PCF through a compare sampler: one bilinear tap (hard), or
+// INLINE_PCF_TAPS of them on a world-size Vogel disk turned by blue noise (PCF).
+spmd fn sample_cascade_cmp(
     comptime mode: SunShadowMode,
+    l: uniform *const data.LightingHeader,
+    c: varying data.Cascade,
+    shadow_map: uniform tex2d<f32>,
+    cmp: uniform sampler,
+    world: varying f32x3,
+    n: varying f32x3,
+    ndotl: varying f32,
+    bn0: varying f32,
+) -> varying f32
+{
+    let plane = project_receiver(l, c, world, n, ndotl);
+    let inv_atlas: uniform f32 = 0.5 / f32(l.shadow_size);   // the atlas is 2x2 cascades
+    comptime if (mode == SunShadowMode.hard)
+    {
+        return compare_tap(plane, shadow_map, cmp, inv_atlas, plane.t);
+    }
+    else
+    {
+        // A world-space disk: the penumbra of a blocker PCF_BLOCKER_DIST away, so the
+        // softness stays the same across cascades and as SDSM tightens them up close.
+        let texel = c.params.x;
+        let penumbra = clamp(
+            l.sun_dir.w * PCF_BLOCKER_DIST / max(texel, 1.0e-6),
+            MIN_PCF_TEXELS,
+            MAX_PCF_TEXELS,
+        );
+        let inv_taps = 1.0 / f32(INLINE_PCF_TAPS);
+        let rot = bn0 * (2.0 * PI) + 1.04719755;
+        var dir = f32x2(cos(rot), sin(rot));
+        var lit: f32 = 0.0;
+        for (k in 0..INLINE_PCF_TAPS)
+        {
+            // each tap already spans a texel, so the disk reaches a texel less far
+            let r = sqrt((f32(k) + 0.5) * inv_taps) * max(penumbra - 0.5, 0.5);
+            lit += compare_tap(plane, shadow_map, cmp, inv_atlas, plane.t + dir * r);
+            dir = f32x2(
+                dir.x * GOLDEN_COS - dir.y * GOLDEN_SIN,
+                dir.x * GOLDEN_SIN + dir.y * GOLDEN_COS,
+            );
+        }
+        return lit * inv_taps;
+    }
+}
+
+// PCSS's PCF: 12 stochastic-bilinear Vogel taps (point loads), blurred afterwards.
+spmd fn sample_cascade_pcss(
     l: uniform *const data.LightingHeader,
     c: varying data.Cascade,
     shadow_map: uniform tex2d<f32>,
@@ -171,60 +240,30 @@ spmd fn sample_cascade(
 {
     let plane = project_receiver(l, c, world, n, ndotl);
     let texel = c.params.x;
-
-    comptime if (mode == SunShadowMode.hard)
+    let penumbra = clamp(world_penumbra / max(texel, 1.0e-6), MIN_PCF_TEXELS, MAX_PENUMBRA_TEXELS);
+    let inv_ptaps = 1.0 / f32(PCF_TAPS);
+    let pcf_rot = bn0 * (2.0 * PI) + 1.04719755;
+    var pdir = f32x2(cos(pcf_rot), sin(pcf_rot));
+    var lit: f32 = 0.0;
+    for (pi in 0..PCF_TAPS)
     {
-        let pos = clamp(floor(plane.t + 0.5), plane.q0, plane.q1);
-        let off = pos - plane.t;
-        let z = plane.sz + off.x * plane.dz_du + off.y * plane.dz_dv;
-        return select(z >= load(shadow_map, u32x2(u32(pos.x), u32(pos.y))), 1.0, 0.0);
+        let r = sqrt((f32(pi) + 0.5) * inv_ptaps) * penumbra;
+        let off = pdir * r;
+        // Unbiased stochastic bilinear rounding via low-discrepancy R2 shift:
+        // E[compare(floor(pos + U[0,1)^2))] == exact 2x2 bilinear PCF at 1 load/tap.
+        let jx = bn2 + f32(pi) * 0.75487766;
+        let jy = bn0 + f32(pi) * 0.56984029;
+        let jit = f32x2(jx - floor(jx), jy - floor(jy));
+        let pos = clamp(floor(plane.t + off + jit), plane.q0, plane.q1);
+        let actual_off = pos - plane.t;
+        let z_tap = plane.sz + actual_off.x * plane.dz_du + actual_off.y * plane.dz_dv;
+        lit += select(z_tap >= load(shadow_map, u32x2(u32(pos.x), u32(pos.y))), 1.0, 0.0);
+        pdir = f32x2(
+            pdir.x * GOLDEN_COS - pdir.y * GOLDEN_SIN,
+            pdir.x * GOLDEN_SIN + pdir.y * GOLDEN_COS,
+        );
     }
-    else
-    {
-        var penumbra: f32 = 0.0;
-        comptime if (mode == SunShadowMode.pcss)
-        {
-            penumbra = clamp(
-                world_penumbra / max(texel, 1.0e-6),
-                MIN_PCF_TEXELS,
-                MAX_PENUMBRA_TEXELS,
-            );
-        }
-        else
-        {
-            // A world-space disk: the penumbra of a blocker PCF_BLOCKER_DIST away, so the
-            // softness stays the same across cascades and as SDSM tightens them up close.
-            penumbra = clamp(
-                l.sun_dir.w * PCF_BLOCKER_DIST / max(texel, 1.0e-6),
-                MIN_PCF_TEXELS,
-                MAX_PCF_TEXELS,
-            );
-        }
-        let taps: u32 = select(mode == SunShadowMode.pcss, PCF_TAPS, INLINE_PCF_TAPS);
-        let inv_ptaps = 1.0 / f32(taps);
-        let pcf_rot = bn0 * (2.0 * PI) + 1.04719755;
-        var pdir = f32x2(cos(pcf_rot), sin(pcf_rot));
-        var lit: f32 = 0.0;
-        for (pi in 0..taps)
-        {
-            let r = sqrt((f32(pi) + 0.5) * inv_ptaps) * penumbra;
-            let off = pdir * r;
-            // Unbiased stochastic bilinear rounding via low-discrepancy R2 shift:
-            // E[compare(floor(pos + U[0,1)^2))] == exact 2x2 bilinear PCF at 1 load/tap.
-            let jx = bn2 + f32(pi) * 0.75487766;
-            let jy = bn0 + f32(pi) * 0.56984029;
-            let jit = f32x2(jx - floor(jx), jy - floor(jy));
-            let pos = clamp(floor(plane.t + off + jit), plane.q0, plane.q1);
-            let actual_off = pos - plane.t;
-            let z_tap = plane.sz + actual_off.x * plane.dz_du + actual_off.y * plane.dz_dv;
-            lit += select(z_tap >= load(shadow_map, u32x2(u32(pos.x), u32(pos.y))), 1.0, 0.0);
-            pdir = f32x2(
-                pdir.x * GOLDEN_COS - pdir.y * GOLDEN_SIN,
-                pdir.x * GOLDEN_SIN + pdir.y * GOLDEN_COS,
-            );
-        }
-        return lit * inv_ptaps;
-    }
+    return lit * inv_ptaps;
 }
 
 // Fullscreen sun shadow pass -> RG8_UNORM (R: visibility, G: PCSS penumbra width).
@@ -286,6 +325,7 @@ pub spmd fn direct_visibility(
     l: uniform *const data.LightingHeader,
     cascades: uniform []const data.Cascade,
     shadow_map: uniform tex2d<f32>,
+    cmp: uniform sampler,   // a compare sampler (greater_equal: reverse-Z)
     stbn: uniform tex2d<f32>,
     p: varying u32x2,
     world: varying f32x3,
@@ -301,19 +341,14 @@ pub spmd fn direct_visibility(
         let k0 = cascade_of(l.splits, view_depth);
         let c0 = gather(cascades, k0);
         var bn0: f32 = 0.0;
-        var bn2: f32 = 0.0;
-        comptime if (mode != SunShadowMode.hard)
-        {
-            bn0 = load(stbn, u32x2(p.x & 31, p.y & 31));
-            bn2 = load(stbn, u32x2((p.x + 7) & 31, (p.y + 23) & 31));
-        }
-        vis = sample_cascade(mode, l, c0, shadow_map, world, n, ndotl, 0.0, bn0, bn2);
+        comptime if (mode != SunShadowMode.hard) { bn0 = load(stbn, u32x2(p.x & 31, p.y & 31)); }
+        vis = sample_cascade_cmp(mode, l, c0, shadow_map, cmp, world, n, ndotl, bn0);
         let weight = transition(l, k0, view_depth);
         var blending = k0 < data.CASCADES - 1 && weight > 0.0;
         while (blending)
         {
             let c1 = gather(cascades, k0 + 1);
-            let next = sample_cascade(mode, l, c1, shadow_map, world, n, ndotl, 0.0, bn0, bn2);
+            let next = sample_cascade_cmp(mode, l, c1, shadow_map, cmp, world, n, ndotl, bn0);
             vis += (next - vis) * weight;
             blending = false;
         }
@@ -469,8 +504,7 @@ spmd fn pcss_visibility(
                     }
                 }
 
-                vis = sample_cascade(
-                    SunShadowMode.pcss,
+                vis = sample_cascade_pcss(
                     l,
                     cp,
                     shadow_map,
