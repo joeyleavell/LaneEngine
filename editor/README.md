@@ -137,13 +137,27 @@ Click **GPU profiler** in View & Stats or launch with `--gpu-profiler`. Scroll t
 
 ### Rendering
 
-The selected mesh has a golden box fitted to its local bounds. It follows the
+Each selected mesh has a golden box fitted to its local bounds. It follows the
 object's world transform. Its edges stay two pixels wide and fade behind geometry.
 Viewport clicks and material drops use the unjittered object ID at the pointer.
 The result arrives two frames later. Empty space clears selection. Light icons
 and transform handles still respond immediately.
 
 Open **Render Settings** beside the Inspector. In **Environment & Exposure**, toggle **Temporal AA** for post-tonemap perceptual SMAA T2x (subsample-aware SMAA 1x plus non-recursive 2-phase temporal resolve). This panel also controls exposure, bloom, the tone curve and environment intensity. **Ambient Occlusion** has independent temporal filtering, strength and world-space radius. **AO only** shows visibility without scene AA. Scene files and undo history include the AA setting.
+
+## Selecting entities
+
+Click an entity to select it. Ctrl-click toggles membership in either view.
+Shift-click adds in the viewport and selects a range in the Hierarchy.
+Ctrl+Shift-click adds a range. Ranges and Ctrl+A respect the Hierarchy filter.
+Right-clicking a selected entity keeps the group and makes that entity active.
+
+The last selected entity is the pivot for rotation and scale. The Inspector
+shows the selection count and edits the active entity. Add Child uses that
+entity as its parent. The gizmo, Frame Selection, Duplicate and Delete act on
+the whole selection. Selected children follow their selected ancestors once.
+Duplicate copies complete subtrees and selects the copies. One gizmo drag,
+duplicate or delete is one undo step.
 
 ## Controls
 
@@ -155,11 +169,13 @@ Open **Render Settings** beside the Inspector. In **Environment & Exposure**, to
 | `MMB` drag | Pan camera |
 | Scroll wheel | Zoom |
 | `LMB` click (viewport) | Pick entity (a light by its icon, otherwise the visible mesh under the pointer) |
-| `LMB` drag (gizmo) | Translate / Rotate / Scale selected entity |
+| `LMB` drag (gizmo) | Translate / Rotate / Scale selection |
 | `W` / `E` / `R` | Switch gizmo to Move / Rotate / Scale (when not flying) |
 | `Ctrl + Z` / `Ctrl + Y` | Undo / Redo |
-| `F` | Frame selected entity (or whole scene) |
-| `Delete` | Delete selected entity |
+| `F` | Frame selection (or whole scene) |
+| `Ctrl + A` | Select all matching entities |
+| `Ctrl + D` | Duplicate selection |
+| `Delete` | Delete selection |
 | `Ctrl + S` | Save current `.lscene` |
 | `LMB` drag (Assets grid) | Drag a model into the viewport, or a material onto an entity |
 | Double-click (Assets grid) | Open a scene; open the Viewer tab for any other asset |
@@ -169,6 +185,7 @@ Open **Render Settings** beside the Inspector. In **Environment & Exposure**, to
 ## Files
 
 - `main.lane`: window/renderer bootstrap, builtin shapes, `.glb`/`.lasset`/`.lscene` loading, projects (open, New Project, recent), the default dock layout and its file, main loop, Play-mode preview. `--select name` selects an asset at startup (for checks of a viewer under validation).
+- `selection.lane` and `groups.lane`: ordered selection, filtered ranges and undoable group operations.
 - `picking.lane`: delayed viewport picks and validation of the entity handles for the submitted frame.
 - `state.lane`: `Editor` state, spawn/duplicate/delete, Play-in-Editor snapshot toggle (`toggle_play`).
 - `camera.lane`: unified fly/orbit/pan/zoom `EditorCamera`, `camera_frame`, `camera_ray`, and `camera_view_proj_rect`/`camera_ray_rect` for the docked viewport.
