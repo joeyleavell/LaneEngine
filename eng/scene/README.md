@@ -82,12 +82,16 @@ scene.apply_environment(&w, &r);   // render.set_sun + render.set_lighting
   environment's.
 - **The environment** (`Environment`): the sun to use when no directional light is visible
   (`sun_toward`, `sun_color`, `sun_intensity`) and a `render.Lighting` (sky, ambient,
-  exposure, shadows, cascades, clusters). `apply_environment` pushes it; it is not
+  exposure, volumetric fog, shadows, cascades, clusters). `apply_environment` pushes it; it is not
   part of `sync_render`, so a host that frames its own lighting (eng.assetdb's thumbnails) keeps
   it. `clear` (and so every load) resets it to `default_environment()`, the renderer's defaults.
 - **Limits.** The renderer shadows only the sun: point and spot lights keep and save their
   `shadows` flag but cast no shadow yet.
 - **Snapshots** copy the lights and the environment; a restore writes every restored light again.
+
+Fog fields are optional. Missing `fog_density` defaults to zero (off).
+`fog_albedo` uses normalized sRGB channels like `ambient`. See
+[Volumetric fog](../render/README.md#volumetric-fog) for units and filtering.
 
 ## `.lscene` format
 
@@ -100,6 +104,8 @@ written with `std.str.Builder`:
   "environment": {
     "sun_toward": [0.37, 0.74, 0.56], "sun_color": [1.0, 0.97, 0.92], "sun_intensity": 2.7,
     "sky": [0.463, 0.51, 0.584], "ambient": [1, 1, 1], "ambient_intensity": 1.0, "exposure": 1.0,
+    "fog_density": 0.022, "fog_height": 0, "fog_falloff": 0.1, "fog_distance": 64,
+    "fog_albedo": [0.917647, 0.917647, 0.917647], "fog_anisotropy": 0.35, "fog_history": 0.875,
     "shadows": true, "shadow_distance": 120, "split_lambda": 0.75, "shadow_back": 200,
     "shadow_lod_px": 1, "cluster_near": 0.5, "cluster_far": 500, "stochastic": false
   },
