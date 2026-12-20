@@ -218,4 +218,4 @@ files in `docs/branding/` by `python tools/icon.py` (needs Pillow).
 
 ## Arena Play
 
-Open [Arena.lproject](../games/arena/Arena.lproject) for the compiled Arena game. Its editor.gameplay setting selects the adapter in arena.lane. Other projects retain the spinning preview. [Arena authoring and controls](../games/arena/README.md#edit-and-play) describes the named roots, Inspector and paused single-step button.
+Open [Arena.lproject](../games/arena/Arena.lproject) for the compiled Arena game. Its editor.gameplay setting selects the adapter in arena.lane. Other projects retain the spinning preview. [Arena authoring and controls](../games/arena/README.md#edit-and-play) covers component placement, the Inspector and the paused single-step button. The generic component controls in panel_components.lane use the schema registered when the editor creates its scene. Changes participate in history and Play snapshots.

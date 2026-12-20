@@ -18,17 +18,21 @@ Open [Arena.lproject](Arena.lproject) with File → Open Project, or run this fr
 
 Use the project file so the editor sees the gameplay setting. Play starts a fresh run with seed 42 using current Inspector edits, including unsaved changes. Pause freezes it. The right chevron advances one tick while paused. Stop or Escape returns to the original scene and editor camera. Save edits in Edit mode with Ctrl+S. Add --play to launch straight into the game.
 
-Keep these unique names at the scene root. Select a row in the Hierarchy to edit it.
+Select an entity in the Hierarchy. The Inspector lists its gameplay components above Transform. Use **Add component** to attach one, drag or type a value to edit it and use **Remove component** to detach it. Ctrl+Z and Ctrl+Y work on component edits. Try changing the Weapon interval from 18 to 60 ticks and press Play. The player now fires twice a second.
 
-| Root | Effect |
+Entity names are display labels. Arena binds the following components on scene roots. Position comes from Transform and gameplay uses the XZ plane.
+
+| Component | Settings and placement |
 |---|---|
-| Player | Arena spawn → Start XZ sets the start and restart position. Y sets visual height. Keep a visible mesh. |
-| Camera | Position sets the eye looking at the origin. Keep Y above the platform (at least 1). WASD follows the view. |
-| Spawn East, Spawn West | Start XZ is the centre. Half-width spreads enemies along Z. |
-| Spawn South, Spawn North | Start XZ is the centre. Half-width spreads enemies along X. |
-| Enemy, Shot | Hidden templates supply the mesh, material and visual scale for each batch. |
-| Platform | Editable tiles. This group is decorative and can be renamed. |
+| Player | Starting HP and move speed. Attach to a visible mesh. Position is the start and restart point. |
+| Weapon | Fire interval in simulation ticks. Attach to the player. |
+| Game camera | Field of view in radians. Position sets the eye looking at the origin. Keep Y at least 1. WASD follows the view. |
+| Enemy spawn | One of each side (0 east, 1 south, 2 west, 3 north). Half-width spreads spawns along Z on east/west sides and X on north/south sides. |
+| Enemy | Base speed and increase per wave, capped at 10 units per second. |
+| Projectile | Shot speed. |
 
-Start XZ and Half-width edit the normal transform position and uniform scale, so undo, scene serialization and Play snapshots work together. Gameplay stays on the XZ plane within ±14. A spawn too close to the player is mirrored across the origin. Moving tiles or resizing meshes does not change collision boundaries. Use the render settings and lights to edit lighting.
+Use one of each component except Enemy spawn. Enemy and Projectile use separate hidden mesh templates. Mesh scale is visual. The platform tiles are decorative, the playable bounds are ±14 and a spawn too close to the player is mirrored across the origin. Duplicating an entity copies its components. Resolve duplicate roles or spawn sides before Play.
+
+The shipped scene has been converted. For older custom scenes, attach the components above and set each spawn half-width to its former transform scale. Rebuild the editor before saving component scenes. Older editors discard unknown JSON fields.
 
 The standalone game reads the project startup scene. Pass --scene path/to/file.lscene to test a different saved scene in a window or with --headless. Its renderer currently supports built-in meshes and inline materials. The editor can also mount imported assets.
