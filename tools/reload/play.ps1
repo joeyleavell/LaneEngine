@@ -12,7 +12,7 @@ try {
     $result = $reply | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or $result.state -ne 'ok') {
         Write-Output $result.log
-        throw 'Lane build failed. If the ordinary editor.exe is locked, close it before the first reload build.'
+        throw 'Lane build failed. Check the build log above.'
     }
     if (!(Test-Path -LiteralPath "$($result.working_dir)\.compiler")) {
         throw 'This snapshot has no compiler identity. Update Lane and restart the project coordinator.'

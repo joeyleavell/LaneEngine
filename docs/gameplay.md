@@ -179,7 +179,7 @@ Reviewed LaneEngine d5271ae, Lane 7b6edfd and FastIDE 3121d23. Reran editor, gam
 
 ## Native fixed-step reload
 
-From the LaneEngine root, run `powershell -ExecutionPolicy Bypass -File tools/reload/play.ps1` for Arena. Add `-Game Spin` for Spin. The launcher uses LANE or the adjacent Lane-stages compiler, asks for a build and runs that snapshot's editor with `--play --reload`. Close an ordinary lane-out/editor/editor.exe before the first build if it locks the linker output. Use Lane 07efd8f or later and restart any older coordinator with `lane request stop`.
+From the LaneEngine root, run `powershell -ExecutionPolicy Bypass -File tools/reload/play.ps1` for Arena. Add `-Game Spin` for Spin. The launcher uses LANE or the adjacent Lane-stages compiler, asks for a build and runs that snapshot's editor with `--play --reload`. An existing ordinary editor can stay open. Lane 91c17d0 links directly into the snapshot when the ordinary executable is locked. Use that revision or later and restart any older coordinator with `lane request stop`.
 
 Open a system from the Inspector. For example, change the cooldown assignment in Arena's fire, then save in FastIDE. FastIDE notifies a running coordinator. From another tool run `lane request build` in the engine root. Watch for the gameplay step build number in the status bar. The editor polls once a second and installs compatible code before the next batch of fixed steps. A failed build keeps the last successful snapshot. An incompatible candidate leaves the active function untouched. Start a new snapshot editor for changed layouts, defaults, registration, rendering, the Inspector or compiler changes.
 
