@@ -174,3 +174,18 @@ first, then parented).
 - `light.lane`: `Light`, `Environment`, `set_light`/`clear_light`/`light_of`, `active_sun`, the light sync, `apply_environment`.
 - `io.lane`: `.lscene` JSON `write_json` / `read_json` and `save_file` / `load_file`.
 - `tests.lane`, `tests_lights.lane`, `tests_models.lane`: `lane test eng/scene` and `lane test --native eng/scene` (the light sync test makes a headless lit renderer and reads a frame back; the model tests convert `samples/model/data/textures.glb` and save and load its materials, and cut an alpha-tested block out of a frame and its shadow).
+
+## Reflected gameplay components
+
+Register game structs on the world before loading a scene. See [Arena definitions](../../games/arena/sim/components.lane) and [registration](../../games/arena/level/level.lane). Each component has a stable serialized key and an Inspector title. Each field has a Lane name, a default, a required @label and an inclusive @range. The registry reflects these once. It supports up to 32 component types and 12 attached numeric fields per entity. Storage is a presence mask and compact f32 values. Integer fields are u32 with ranges up to 16,777,216 for exact storage.
+
+~~~json
+"components": {
+  "player": { "health": 5, "speed": 8 },
+  "weapon": { "interval": 18 }
+}
+~~~
+
+Missing fields use the registered defaults. Unknown, duplicate, out-of-range and mistyped fields are rejected before replacing the world. Ordinary scenes without components remain valid. load_preview is for disposable thumbnail worlds only and skips gameplay data.
+
+Use component_id and has_component, add_component, remove_component and set_field for authoring. Field indices are relative to a component. Read a typed struct with component(T, world, entity, out) when assembling game state. Removing or adding components can move packed values. Keep component indices and field offsets out of serialized data and out of simulation loops.
