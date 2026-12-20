@@ -65,3 +65,7 @@ Verified with lane test across 4, 8, 16 and 64 lanes. The editor passed 26 tests
 2. Arena caps enemies at 512 and shots at 32. Each shot scans all remaining enemies, O(shots × enemies). Before increasing caps, compare a spatial grid against this reference including simultaneous impacts, tie order and masked tails. Consider buffered hit events and deferred structural commits. Large swarm performance is unmeasured.
 3. Add pickups and upgrades, validated data reload and more scenarios. Extend field types and version component schema changes as needed. Add mid-run snapshots of gameplay state, RNG and pending events for replay.
 4. Check Lane DLL output and ABI support before native code reload. Keep state host-owned, swap only at a safe step boundary and retain the previous build on failure. Restart and replay when layouts are incompatible.
+
+## Project switching regression
+
+Direct startup missed a device loss when switching from Sample to Arena. The editor now submits the outgoing frame before replacing its asset database. Use the [editor switch check](../editor/README.md#project-switching-regression-check) after changes to project loading or GPU resource lifetime. The switch with Play ran 247 ticks and five kills in a 140-frame validation run.
