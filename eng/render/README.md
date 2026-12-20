@@ -291,6 +291,10 @@ sun and the environment never enter a history. `stochastic_resolve`
   alpha beside the tag): reflections move with the view, not the surface the history
   follows, and trailed behind. By the surface, not the samples: where a reflection has
   just left, the frame samples nothing there;
+- trusts a history less the further its luminance strays from the 3x3 mean, in units of
+  how far that mean may stray by chance (`TRUST` = 6 times the spread of the mean): its age
+  falls with the square of the excess, down to 3 frames (MegaLights' confidence: light
+  that moved, came or went is let go quickly);
 - does not clamp it to the neighbours: a 3x3 window of sampled pixels rarely holds the
   rare bright samples a history has seen, so clamping darkened the image froxel by froxel
   (in the stress scene, 3.2 levels of bias and froxel-shaped patches); changed light fades

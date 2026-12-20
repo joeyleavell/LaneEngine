@@ -283,3 +283,9 @@ or more: on the camera paths, block error 3.96 / 3.67 (from 8) and 5.04 / 4.95 (
 1,000 lights 0.644 / 0.619 error; still views unchanged, cost within noise. Probing four more
 lights of the froxel's list a pixel to feed the visible lists (MegaLights' every N-th light)
 measured no better for 0.12 ms and is not in.
+
+History confidence (a history's age falls with the square of how far it strays from its
+neighbours' mean beyond 6 times that mean's spread, down to 3 frames), before / after: lights
+moving error 1.83 / 1.69, block error 3.67 / 2.89; camera path from 8: 1.91 / 1.81, 3.67 / 3.08;
+still view 0: 1.545 / 1.568, 0.69 / 0.84 (a little noisier); Sponza 1,000 lights moving: 0.365
+/ 0.369. Cost within noise (GPU frame 3.45 / 3.46 ms).
