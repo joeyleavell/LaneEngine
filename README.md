@@ -239,4 +239,7 @@ after, with the same columns but noise (std) for flicker:
 | 1,000 lights, still | 0.51 / 0.44 | 0.38 / 0.30 | 0.37 / 0.32 | 1.07 / 0.99 | 0.27 / 0.28 |
 | 1,000 lights, camera path | 0.74 / 0.66 | - | 0.21 / 0.20 | - | 0.50 / 0.51 |
 
-Its GPU cost (16 candidate light reads and estimates a pixel) is not measured yet.
+Cost, `--scene scenes/stress.lscene --bench --stochastic`, 1080p, one run each: the
+lighting pass goes from 0.434 to 0.841 ms median (p95 0.472 to 0.897) with four candidates a
+quarter (`deferred.CANDIDATES`); two candidates take 0.636 ms and give about half the gain
+(still view 0: error 2.37, view 5: 2.13).
