@@ -4,7 +4,7 @@ Update this document with each gameplay milestone. Record decisions, tests, limi
 
 ## Integrated roadmap for Lane, FastIDE and LaneEngine
 
-**Next deliverable — three enemy prefabs sharing SIMD systems.** Inspector to source (step 1) has landed: see [Inspector to source](#inspector-to-source-landed). Replay and profiling should be in place before changing simulation storage. Native hot reload comes after the game can run independently of the editor.
+**Next deliverable — three enemy prefabs sharing SIMD systems.** Inspector to source (step 1) and replay and profiling (step 2) have landed: see [Inspector to source](#inspector-to-source-landed) and [Replay and profiling](#replay-and-profiling-landed). Use replays to check each storage change for the prefabs. Native hot reload comes after the game can run independently of the editor.
 
 Everything in this roadmap is proposed unless described as current. The sections below it record shipped behavior and reproduction commands.
 
@@ -19,7 +19,7 @@ Everything in this roadmap is proposed unless described as current. The sections
 ### Delivery sequence
 
 1. **Inspector to source** (FastIDE and LaneEngine; landed, line/column still open). Extend FastIDE's path handoff to accept a project, file and symbol or line/column, both cold and already running. Start with module-relative paths and symbols supplied by Arena registration. Link the Weapon header to [Weapon](../games/arena/sim/components.lane), the interval field to its declaration and the associated system to [fire](../games/arena/sim/game.lane). Declare associations explicitly, since field reflection alone cannot tell which systems use a component. Test paths with spaces, two open projects, unsaved buffers, missing symbols and a missing IDE. Fall back to opening the file or showing its path. Editing and Play must work without FastIDE.
-2. **Replay and profiling** (LaneEngine). Record seed, input per tick, scene and build identity. Compare periodic state digests and report the first mismatching tick. Include RNG, timers and queued events in checkpoints. Separate correctness runs from a stress scenario with per-system timings and row counts. Verify that replaying a recorded Arena run in headless mode reproduces the same state on the same build. Use this path for restart-and-replay while code reload is unavailable.
+2. **Replay and profiling** (LaneEngine; landed for headless and standalone Arena, editor Play still open). Record seed, input per tick, scene and build identity. Compare periodic state digests and report the first mismatching tick. Include RNG, timers and queued events in checkpoints. Separate correctness runs from a stress scenario with per-system timings and row counts. Verify that replaying a recorded Arena run in headless mode reproduces the same state on the same build. Use this path for restart-and-replay while code reload is unavailable.
 3. **Runtime tables and queries** (LaneEngine). Keep the current reflected authoring data separate from live storage. Start with a second enemy configuration. Group compatible rows by component composition, generate typed SoA columns where useful and resolve queries per table. Keep stable generational handles across swap-removes. Buffer hit events and structural commands, then commit in a defined order. Test conflicting hits, stale handles and aligned columns. Compare results and cost with the current dense Arena implementation before expanding the abstraction.
 4. **Prefabs and composition** (LaneEngine). Add reusable definitions, instance overrides and prefab spawning. Introduce enum, bool, vector and stable asset/entity references as features need them. Version schemas before changing persisted field semantics. Replace Arena's singleton enemy template with three editable variants. Test save/load, duplication, undo and Play/Stop. Changing a prefab should change a headless scenario without recompiling gameplay code.
 5. **Collision and scale** (LaneEngine). Compare a spatial grid against today's exhaustive nearest-hit scan before lifting the 512-enemy and 32-shot caps. Preserve tie order and simultaneous impacts. Add swept tests for fast projectiles. Demonstrate thousands of each enemy variant in one arena with shared systems, no per-entity callbacks and no per-step heap allocation. Publish measured timings and SIMD diagnostics. The earlier 10,000 enemies, 50,000 shots and 2 ms simulation step are stress goals, not achieved performance.
@@ -49,8 +49,12 @@ $env:LANE = 'C:\Development\Lane-stages\bin\lane.exe'
 & $env:LANE test --lanes 4,8,16,64 eng/gameplay
 & $env:LANE test --lanes 4,8,16,64 games/arena/sim
 & $env:LANE test --lanes 4,8,16,64 games/arena
+& $env:LANE test eng/replay
 & $env:LANE build --target arena
 .\lane-out\arena\arena.exe --headless --ticks 3600 --seed 42
+.\lane-out\arena\arena.exe --headless --ticks 3600 --seed 42 --record patrol.lreplay
+.\lane-out\arena\arena.exe --replay patrol.lreplay
+.\lane-out\arena\arena.exe --stress
 & $env:LANE explain eng/gameplay integrate
 & $env:LANE explain eng/gameplay closest
 & $env:LANE explain games/arena/sim pursue
@@ -104,3 +108,14 @@ In Arena, each component header in the Inspector ends in two small icons. The co
 - An older FastIDE window (for example the installed one before reinstalling) refuses symbol requests, so a new window opens instead. Reinstall FastIDE from build/dist to get routing into it.
 
 Next: replace the explicit association table and symbol names with compiler source locations and system metadata (see the parallel work above), and accept line/column as well as symbols.
+
+## Replay and profiling landed
+
+- [eng/replay](../eng/replay/README.md) stores the seed, scene and executable hashes, one input record per tick and a digest of the state after every tick. Replaying compares each tick, so the first mismatching step is exact. Arena's [sim](../games/arena/sim/game.lane) supplies a 9-byte input encoding and a digest covering tuning, the RNG, timers (shield, cooldown, ticks), counters and every live enemy and shot row. Arena has no queued events yet; add any to the digest when it gets them.
+- arena.exe takes --record (headless or windowed), --replay (headless, exit 3 at the first mismatching step) and --stress. See [Replays and stress](../games/arena/README.md#replays-and-stress).
+- step_profiled is step with a per-system timer when given a Profile, so the timed and plain paths cannot drift. A test checks that their digests agree for 700 ticks.
+- Verified on Windows: a 3,600-tick seed-42 patrol records and replays with 129 kills and 3 HP, the same as before. Changing one input diverges at that step, and changing one stored digest is reported at its step. A windowed run under validation and sync validation recorded 1,118 steps with no messages and replayed them headless. Tests: eng/replay 3, Arena 7 (including a recorded patrol with a restart), sim 4, level 1, editor 26.
+- Stress (36,000 ticks, seed 42, wave 60, mean 370 and peak 512 enemies): about 0.6 µs per step. pursue took 36% and enemy integration 26%. The rest are near the 30 ns cost of a timer read.
+- Hashing rewound the arena without clearing what it had read, and mem.alloc's later "zeroed" memory crashed device teardown. hash_file and save now clear their scratch memory first, and a test checks for this.
+
+Next: record and replay editor Play, including restart-and-replay from the Play toolbar while code reload is unavailable. Then start the three enemy prefabs (steps 3 and 4), checking each storage change against recorded replays and --stress numbers.

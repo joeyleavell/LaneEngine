@@ -6,6 +6,12 @@ From the engine root, build with lane build --target arena and run lane-out\aren
 
 Run lane-out\arena\arena.exe --headless --ticks 3600 --seed 42 for a fixed square patrol without creating a window or renderer. It prints one JSON object and exits at the tick budget or death. Death is a valid result. A missing or invalid unsigned seed or tick argument returns 2. Run lane test games/arena for the patrol and mechanics tests.
 
+### Replays and stress
+
+Add --record run.lreplay to a headless run or a windowed game to save each tick's input and a digest of the state after it ([eng/replay](../../eng/replay/README.md)). lane-out\arena\arena.exe --replay run.lreplay replays it headless from the recorded seed. It prints whether the build and scene match the recording, then either the final state and "replay matched every step" (exit 0) or the first mismatching step with both digests (exit 3). The digest covers tuning, the RNG, timers, counters and every live enemy and shot row.
+
+--stress runs the patrol for 36,000 ticks (or --ticks) with an invulnerable player, so waves fill the 512-enemy cap, and prints time per system and enemy and shot rows. Each timer read costs about 30 ns, which dominates the cheap systems. Use replays and the scenario for correctness and --stress only for timings.
+
 See [the running handoff](../../docs/gameplay.md) for architectural constraints and next steps.
 
 ## Edit and play
