@@ -88,7 +88,14 @@ A material row (`data.Material`, 16 bytes) holds factors and **bindless indices*
 
 ## The frame
 
-The lit frame (`LIT_PRESENT` in a window; `LIT` and `LIT_READBACK` without one), 19 passes, every one every frame:
+Only the editor uses LIT_PRESENT_EDITOR. After SMAA blending it replays the
+visible indirect draws with unjittered positions and a separate reverse-Z depth
+target. R32_UINT stores the renderer row plus one, with zero for background.
+A compute dispatch reads one requested texel into the frame slot’s stats buffer.
+The CPU reads it after the slot wait. The outline samples the same IDs after
+temporal resolve and before the UI, inside the swapchain rendering scope.
+
+The lit frame (`LIT_PRESENT` in a window; `LIT` and `LIT_READBACK` without one), runs these passes every frame:
 
 ```
 apply_updates   compute    objects  ← this slot's object updates

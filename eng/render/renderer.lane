@@ -25,6 +25,7 @@ import std.time;
 import eng.render.data;
 import eng.render.graph;
 import eng.render.frame;
+import eng.render.shaders.picking;
 import eng.render.shaders.scene;
 import eng.render.shaders.culling;
 import eng.render.shaders.deferred;
@@ -160,6 +161,7 @@ pub struct Desc
     width: u32,                     // without a window; a window's swapchain has the window's size
     height: u32,
     readback: bool = false,
+    editor: bool = false,
     validation: bool = false,
     hinstance: *void = null,
     hwnd: *void = null,
@@ -282,6 +284,12 @@ pub struct Renderer
     cull: gpu.Pipeline,
     scan: gpu.Pipeline,
     build: gpu.Pipeline,
+    editor: bool,
+    id_pipeline: gpu.Pipeline,
+    pick_pipeline: gpu.Pipeline,
+    outline_pipeline: gpu.Pipeline,
+    pick_pixel: u32x2,
+    selected_id: u32,
     gbuffer: gpu.Pipeline,
     apply_lights: gpu.Pipeline,
     light_cull: gpu.Pipeline,
@@ -462,6 +470,22 @@ fn record_barriers(r: *Renderer, cmd: gpu.CommandBuffer, barriers: []const graph
     gpu.barrier(r.dev, cmd, memory[0..m], images[0..n]);
 }
 
+fn draw_visible(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    let dev = r.dev;
+    let t = r.tables;
+    gpu.bind_index_buffer(dev, cmd, t.indices, .uint16);
+    // The visible rows' draws; build_draws compacted them, and scan wrote the count.
+    gpu.draw_indexed_indirect_count(
+        dev,
+        cmd,
+        t.draws,
+        gpu.range(t.count, 0, 4),
+        data.MAX_OBJECTS,
+        trunc(u32, size_of(data.DrawIndexed)),
+    );
+}
+
 fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, arg: u32)
 {
     let dev = r.dev;
@@ -542,6 +566,53 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             gpu.push(dev, cmd, push[..]);
             gpu.dispatch(dev, cmd, culling.CULL_BLOCKS, 1, 1);
         }
+        case .editor_ids:
+        {
+            let colors: [1]gpu.Attachment = [{ image = target(r, .ids), .. }];
+            gpu.begin_rendering(
+                dev,
+                cmd,
+                {
+                    width = r.width,
+                    height = r.height,
+                    colors = colors[..],
+                    depth = { image = target(r, .id_depth), clear_depth = 0.0, .. },
+                    ..
+                },
+            );
+            gpu.set_viewport(dev, cmd, { width = f32(r.width), height = f32(r.height), .. });
+            gpu.set_scissor(dev, cmd, 0, 0, r.width, r.height);
+            gpu.bind_pipeline(dev, cmd, r.id_pipeline);
+            var push = gpu.push_constants(picking.id_vs, header, t.positions, t.meshes, t.objects);
+            gpu.push(dev, cmd, push[..]);
+            draw_visible(r, cmd);
+            gpu.end_rendering(dev, cmd);
+        }
+        case .pick:
+        {
+            gpu.bind_pipeline(dev, cmd, r.pick_pipeline);
+            var push = gpu.push_constants(
+                picking.pick,
+                header,
+                bitcast(tex2d<u32>, gpu.texture(target(r, .ids))),
+                u32x2(r.width, r.height),
+                pick_buffer(r, s),
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, 1, 1, 1);
+        }
+        case .outline:
+        {
+            gpu.bind_pipeline(dev, cmd, r.outline_pipeline);
+            var push = gpu.push_constants(
+                picking.outline_vs,
+                header,
+                bitcast(tex2d<u32>, gpu.texture(target(r, .ids))),
+                u32x2(r.width, r.height),
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.draw(dev, cmd, 3, 1, 0, 0);
+        }
         case .gbuffer:
         {
             let colors: [4]gpu.Attachment = [
@@ -575,16 +646,7 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                 t.materials,
             );
             gpu.push(dev, cmd, push[..]);
-            gpu.bind_index_buffer(dev, cmd, t.indices, .uint16);
-            // The visible rows' draws; build_draws compacted them, and scan wrote the count.
-            gpu.draw_indexed_indirect_count(
-                dev,
-                cmd,
-                t.draws,
-                gpu.range(t.count, 0, 4),
-                data.MAX_OBJECTS,
-                trunc(u32, size_of(data.DrawIndexed)),
-            );
+            draw_visible(r, cmd);
             gpu.end_rendering(dev, cmd);
         }
         case .readback:
@@ -1130,6 +1192,8 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     if (desc.readback) { r.graph = frame.GBUFFER_READBACK; }
     if (desc.lit) { r.graph = select(desc.readback, frame.LIT_READBACK, frame.LIT); }
     if (presenting) { r.graph = select(desc.scene, frame.LIT_PRESENT, frame.PRESENT_2D); }
+    r.editor = presenting && desc.scene && desc.editor;
+    if (r.editor) { r.graph = frame.LIT_PRESENT_EDITOR; }
     r.background = desc.background;
     r.texture_images = mem.alloc(arena, u32, u64(MAX_TEXTURES));
     r.culling = { .. };
@@ -1418,6 +1482,7 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         var format = LIT_FORMAT;
         // (select evaluates both)
         if (presenting) { format = gpu.swapchain_format(dev, r.swapchain); }
+        if (r.editor && !create_picking(&r, format)) { return (r, false); }
         let compose_fs = gpu.StageCode{
             code = gpu.spirv(deferred.shade_fs),
             entry = gpu.stage_info(deferred.shade_fs).name,
@@ -1622,6 +1687,34 @@ fn make_targets(r: *Renderer) -> bool
     r.ao_valid = false;
     let dev = r.dev;
     let color_usage = gpu.ImageUsage{ color_target = 1, sampled = 1, copy_src = 1, .. };
+    if (r.editor)
+    {
+        let (ids, ei) = gpu.create_image(
+            dev,
+            {
+                format = .r32_uint,
+                usage = color_usage,
+                width = r.width,
+                height = r.height,
+                name = "editor IDs",
+                ..
+            },
+        );
+        let (z, ez) = gpu.create_image(
+            dev,
+            {
+                format = DEPTH_FORMAT,
+                usage = { depth_target = 1, .. },
+                width = r.width,
+                height = r.height,
+                name = "editor depth",
+                ..
+            },
+        );
+        if (!ok(dev, ei, "editor IDs") || !ok(dev, ez, "editor depth")) { return false; }
+        r.targets[bitcast(u8, frame.Res.ids)] = ids;
+        r.targets[bitcast(u8, frame.Res.id_depth)] = z;
+    }
     let (albedo, i1) = gpu.create_image(
         dev,
         {
@@ -1751,6 +1844,11 @@ pub fn resize(r: *Renderer) -> bool
     if (!r.presenting) { return true; }
     r.resize_needed = false;
     if (!ok(r.dev, gpu.wait_idle(r.dev), "wait_idle")) { return false; }
+    if (r.editor)
+    {
+        gpu.destroy_image(r.dev, target(r, .ids));
+        gpu.destroy_image(r.dev, target(r, .id_depth));
+    }
     gpu.destroy_image(r.dev, target(r, .albedo));
     gpu.destroy_image(r.dev, target(r, .normal));
     gpu.destroy_image(r.dev, target(r, .material));
@@ -2183,6 +2281,8 @@ pub fn begin_frame(r: *Renderer) -> bool
     r.pending_materials = 0;
     if (!wait(r, r.slot_done[slot(r)])) { return false; }
     read_back_stats(r, slot(r));
+    r.pick_pixel = u32x2(0xFFFFFFFF, 0);
+    r.selected_id = 0;
     r.up = slot_upload(r, slot(r));   // once a frame, not once per update
     if (r.presenting) { draw2d.begin(&r.canvas, slot(r), r.width, r.height); }
     return true;
@@ -2594,9 +2694,9 @@ pub fn end_frame(r: *Renderer, view: data.View) -> bool
         cull = flags,
         lod_error_px = r.culling.lod_error_px,
         material_update_count = r.pending_materials,
-        _pad0 = 0,
-        _pad1 = 0,
-        _pad2 = 0,
+        pick_x = r.pick_pixel.x,
+        pick_y = r.pick_pixel.y,
+        selected_id = r.selected_id,
         ..
     };
     if (!r.presenting)
