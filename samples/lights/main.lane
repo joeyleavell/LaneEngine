@@ -17,6 +17,8 @@
 //                                                        headless, 1920x1080: one lit
 //                                                        frame into FILE (binary PPM)
 //   Sun shadows: --hard, --pcf or --pcss (default).
+//   --local-shadows N: the first N lights cast shadows (every third a spot); with --bench,
+//   GPU time for the local shadow passes with them on and off.
 //   any of them: --close (a camera low over nearby objects), --no-sdsm (the cascades'
 //   splits over all of [near, shadow distance], not the depths in view)
 
@@ -190,13 +192,34 @@ fn view_at(s: *const Scene, t: f32, width: u32, height: u32, close: bool) -> dat
     };
 }
 
-// One frame's scene changes: every live light moves.
-fn update_lights(r: *render.Renderer, s: *const Scene, count: u32, t: f32)
+// One frame's scene changes: every live light moves. The first `shadowed` cast
+// shadows, every third of them a spot pointing down.
+fn update_lights(r: *render.Renderer, s: *const Scene, count: u32, t: f32, shadowed: u32)
 {
     for (i in 0..count)
     {
         var l = s.lights[i];
         l.pos_radius = f32x4(light_position(s, i, t), l.pos_radius.w);
+        if (i < shadowed)
+        {
+            if (i % 3 == 2)
+            {
+                let sp = data.spot_light(
+                    l.pos_radius.xyz,
+                    l.pos_radius.w * 1.3,
+                    f32x3(0.0, -1.0, 0.0),
+                    f32x3(1.0),
+                    1.0,
+                    0.35,
+                    0.7,
+                );
+                l.pos_radius = sp.pos_radius;
+                l.direction = sp.direction;
+                l.cone = sp.cone;
+                l.info.spot = 1;
+            }
+            l = data.with_shadows(l, true);
+        }
         render.set_light(r, i, l);
     }
     render.set_light_count(r, count);
@@ -263,6 +286,8 @@ struct Options
     sun_elevation: f32,
     sun_intensity: f32,
     time: f32,
+    local: u32,       // the first lights cast shadows (the local atlas)
+    no_local: bool,   // ...but the renderer draws no local shadows (Lighting.local_shadows)
 }
 
 fn headless(arena: *mem.Arena, o: *const Options, readback: bool) -> (render.Renderer, Scene, bool)
@@ -299,6 +324,7 @@ fn shot(arena: *mem.Arena, o: *const Options, path: []const u8) -> i32
             shadows = o.shadows,
             sun_shadow_mode = o.mode,
             sdsm = o.sdsm,
+            local_shadows = !o.no_local,
             debug_cascades = o.debug_cascades,
             debug_clusters = o.debug_clusters,
             debug_ao = o.post.debug_ao,
@@ -322,7 +348,7 @@ fn shot(arena: *mem.Arena, o: *const Options, path: []const u8) -> i32
     for (f in 0..frames)
     {
         if (!render.begin_frame(&r)) { return 1; }
-        update_lights(&r, &s, o.lights, o.time);
+        update_lights(&r, &s, o.lights, o.time, o.local);
         // End at the same pose as a static shot for reprojection checks.
         let dt = select(o.fly_shot, f32(frames - 1 - f) / 60.0, 0.0);
         var view = view_at(&s, o.time - dt, r.width, r.height, o.close);
@@ -393,8 +419,80 @@ fn print_ms(ns: f64)
     io.print_float(f64(u64(ns / 1000.0 + 0.5)) / 1000.0);
 }
 
+// --bench --local-shadows N: the local shadow passes, with N lights casting
+// shadows and with none, at o.lights lights (medians).
+fn run_local_bench(arena: *mem.Arena, o: *const Options) -> i32
+{
+    let (created, s, ok) = headless(arena, o, false);
+    var r = created;
+    if (!ok) { io.print("renderer: startup failed\n"); return 1; }
+    defer render.destroy(&r);
+    io.print("GPU: ");
+    io.print(gpu.properties(r.dev).name);
+    io.print(select(o.uhd, ", 3840x2160", ", 1920x1080"));
+    io.print("; medians of 150 frames\n\n");
+    io.print(
+        "| lights | local shadows | shadowed in view | tiles | draws | GPU frame | tiles (select) | local cull | local atlas | lighting |\n",
+    );
+    io.print("|---|---|---|---|---|---|---|---|---|---|\n");
+    let WARM: u64 = 40;
+    let MEASURE: u64 = 150;
+    let metrics: [4]frame.Pass = [.local_select, .local_cull, .local_shadow, .compose];
+    let stride: u64 = 5;
+    let samples = mem.alloc(arena, f64, MEASURE * stride);
+    let scratch = mem.alloc(arena, f64, MEASURE);
+    for (config in 0..u32(2))
+    {
+        let on = config == 0;
+        render.set_lighting(&r, { sun_shadow_mode = o.mode, local_shadows = on, .. });
+        render.set_sun(
+            &r,
+            sun_toward(o.sun_angle, o.sun_elevation),
+            f32x3(1.0, 0.96, 0.9),
+            o.sun_intensity,
+        );
+        var placed: u64 = 0;
+        var tiles: u64 = 0;
+        var local_draws: u64 = 0;
+        for (f in 0..WARM + MEASURE)
+        {
+            let t = f32(f) / 60.0;
+            if (!render.begin_frame(&r)) { return 1; }
+            update_lights(&r, &s, o.lights, t, o.local);
+            var view = view_at(&s, t, r.width, r.height, o.close);
+            view.frame = trunc(u32, f);
+            if (!render.end_frame(&r, view)) { return 1; }
+            if (f < WARM) { continue; }
+            let row = (f - WARM) * stride;
+            for (p in 0..u64(4)) { samples[row + p] = render.pass_ns(&r, metrics[p]); }
+            samples[row + 4] = r.gpu_ns;
+            placed += u64(r.light_stats.local_lights);
+            tiles += u64(r.light_stats.local_views);
+            local_draws += u64(r.light_stats.local_draws);
+        }
+        var m: [5]f64 = undefined;
+        for (p in 0..stride) { m[p] = median(samples, MEASURE, p, stride, scratch); }
+        io.print("| ");
+        io.print_uint(u64(o.lights));
+        io.print(select(on, " | on | ", " | off | "));
+        io.print_uint(placed / MEASURE);
+        io.print(" | ");
+        io.print_uint(tiles / MEASURE);
+        io.print(" | ");
+        io.print_uint(local_draws / MEASURE);
+        print_ms(m[4]);
+        print_ms(m[0]);
+        print_ms(m[1]);
+        print_ms(m[2]);
+        print_ms(m[3]);
+        io.print(" |\n");
+    }
+    return 0;
+}
+
 fn run_bench(arena: *mem.Arena, o: *const Options) -> i32
 {
+    if (o.local > 0) { return run_local_bench(arena, o); }
     let (created, s, ok) = headless(arena, o, false);
     var r = created;
     if (!ok) { io.print("renderer: startup failed\n"); return 1; }
@@ -431,7 +529,7 @@ fn run_bench(arena: *mem.Arena, o: *const Options) -> i32
         .sun_shadow,
         .shadow_blur,
         .compose,
-        .ao_depth,   // shown with GTAO
+        .ao_depth,        // shown with GTAO
     ];
     let n = len(metrics);
     let stride = n + 4;   // the passes, the frame, the CPU's frame
@@ -461,7 +559,7 @@ fn run_bench(arena: *mem.Arena, o: *const Options) -> i32
             let t = f32(f) / 60.0;
             if (!render.begin_frame(&r)) { return 1; }
             let t0 = time.now_ns();
-            update_lights(&r, &s, lights, t);
+            update_lights(&r, &s, lights, t, 0);
             var view = view_at(&s, t, r.width, r.height, o.close);
             view.frame = trunc(u32, f);
             if (!render.end_frame(&r, view)) { return 1; }
@@ -592,6 +690,7 @@ pub fn main() -> i32
         // the cascades' splits over all of [near, shadow distance] (render.Lighting.sdsm)
         if (str.equal(args[i], "--no-sdsm")) { o.sdsm = false; }
         if (str.equal(args[i], "--close")) { o.close = true; }
+        if (str.equal(args[i], "--no-local")) { o.no_local = true; }
         if (i + 1 < len(args))
         {
             let (n, ok) = str.parse_uint(args[i + 1]);
@@ -606,6 +705,7 @@ pub fn main() -> i32
                 o.objects = trunc(u32, clamp(n, 1, u64(data.MAX_OBJECTS - 1)));
             }
             if (str.equal(args[i], "--time") && ok) { o.time = f32(n); }
+            if (str.equal(args[i], "--local-shadows") && ok) { o.local = trunc(u32, n); }
             // the sun's intensity in hundredths, its angle and elevation in degrees
             if (str.equal(args[i], "--sun") && ok) { o.sun_intensity = f32(n) / 100.0; }
             if (str.equal(args[i], "--sun-angle") && ok) { o.sun_angle = f32(n) * 0.0174533; }
@@ -687,7 +787,7 @@ pub fn main() -> i32
 
         if (!render.begin_frame(&r)) { return 1; }
         let count = u32(clamp(settings.lights, 0.0, f32(data.MAX_LIGHT_UPDATES)));
-        update_lights(&r, &s, count, t);
+        update_lights(&r, &s, count, t, o.local);
         render.set_lighting(
             &r,
             {

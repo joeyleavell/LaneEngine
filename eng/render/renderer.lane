@@ -27,6 +27,7 @@ import eng.render.shaders.ao;
 import eng.render.shaders.aa;
 import eng.render.shaders.post;
 import eng.render.shaders.shadows;
+import eng.render.shaders.local_shadows;
 import eng.render.cascades;
 import eng.render.camera;
 import eng.draw2d;
@@ -136,6 +137,56 @@ pub const SCENE: SceneLayout = scene_layout();
 // One upload slot per frame in flight.
 pub const SLOT_SIZE: u64 = align_up(size_of(data.FrameUpload), 256);
 
+// The local shadow buffer: data.LocalShadows, then data.LocalDraws.
+const LOCAL_DRAWS_AT: u64 = align_up(size_of(data.LocalShadows), 256);
+const LOCAL_SIZE: u64 = LOCAL_DRAWS_AT + size_of(data.LocalDraws);
+
+fn local_part(r: *Renderer, at: u64, size: u64) -> gpu.Buffer
+{
+    return gpu.range(r.local, at, size);
+}
+
+// The parts of the local shadow buffer the passes take.
+fn local_views(r: *Renderer) -> gpu.Buffer
+{
+    return local_part(
+        r,
+        offset_of(data.LocalShadows, views),
+        u64(data.MAX_LOCAL_VIEWS) * size_of(data.LocalView),
+    );
+}
+fn local_draw_count(r: *Renderer) -> gpu.Buffer { return local_part(r, LOCAL_DRAWS_AT, 4); }
+fn local_draw_view(r: *Renderer) -> gpu.Buffer
+{
+    return local_part(
+        r,
+        LOCAL_DRAWS_AT + offset_of(data.LocalDraws, view),
+        u64(data.MAX_LOCAL_DRAWS) * 4,
+    );
+}
+fn local_draw_list(r: *Renderer) -> gpu.Buffer
+{
+    return local_part(
+        r,
+        LOCAL_DRAWS_AT + offset_of(data.LocalDraws, draws),
+        u64(data.MAX_LOCAL_DRAWS) * size_of(data.DrawIndexed),
+    );
+}
+
+// The largest tile's level for a setting: local_shadow_max, a power of two from
+// data.LOCAL_TILE up to the atlas and data.LOCAL_LEVELS levels.
+pub fn local_max_level(max_side: u32, atlas: u32) -> u32
+{
+    var level: u32 = 0;
+    while (level + 1 < data.LOCAL_LEVELS
+        && (data.LOCAL_TILE << (level + 1)) <= max_side
+        && (data.LOCAL_TILE << (level + 1)) <= atlas)
+    {
+        level += 1;
+    }
+    return level;
+}
+
 // Per frame slot, in a host-visible buffer: the view's data.DrawStats, each
 // cascade's, and the data.LightStats; from DEPTH_TILES_AT, the depth range's
 // tiles (lit frames).
@@ -169,6 +220,9 @@ pub struct Desc
     rgba16f: bool = false,       // use half-float scene and bloom targets instead of packed RGB
     float_probe: bool = false,   // retain the RGBA32F probe for comparisons
     shadow_size: u32 = 2048,     // texels on a side of each shadow cascade (the atlas: twice that)
+    // texels on a side of the point and spot lights' shadow atlas (d16: 8192 is 128 MiB);
+    // a power of two, at least data.LOCAL_TILE; 0: none (no light casts a shadow)
+    local_shadow_size: u32 = 8192,
 }
 
 // How the GPU culls; change it between frames with set_culling.
@@ -220,6 +274,14 @@ pub struct Lighting
     // the tangent of the sun's angular half-angle. PCF: a world disk of softness * 4 units
     // (1.15-6 texels); PCSS: the penumbra behind each blocker (0: crisp)
     shadow_softness: f32 = 0.015,
+    // Point and spot lights with shadows on (data.LightInfo.shadows) cast them, while the
+    // local atlas has room (Desc.local_shadow_size): a tile each (six for a point light),
+    // its side about the light's size on screen in pixels times local_shadow_scale, a power
+    // of two up to local_shadow_max. The largest go first; when the atlas is full, the rest
+    // cast none.
+    local_shadows: bool = true,
+    local_shadow_max: u32 = 1024,
+    local_shadow_scale: f32 = 1.0,
     cluster_near: f32 = 0.5,        // the clusters' depth slices run from here...
     cluster_far: f32 = 500.0,       // ...to here (the first and last reach the camera and infinity)
     debug_cascades: bool = false,   // tint pixels by their shadow cascade
@@ -333,6 +395,11 @@ pub struct Renderer
     sun_toward: f32x3,                             // unit, toward the sun
     sun_color: f32x3,                              // linear color times intensity
     shadow_size: u32,
+    local_size: u32,                               // the local atlas's side (0: none)
+    local: gpu.Buffer,   // data.LocalShadows, then data.LocalDraws (LOCAL)
+    local_select: gpu.Pipeline,
+    local_cull: gpu.Pipeline,
+    local_shadow: gpu.Pipeline,
     shadow_stats: [data.CASCADES]data.DrawStats,   // the cascades' draws, as stats
     light_stats: data.LightStats,
     // The split range (Lighting.sdsm): the depths the slot's last frame covered
@@ -785,6 +852,14 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
         }
         case .compose:
         {
+            // Without the local atlas, any image and buffer: the flag keeps them unread.
+            var local = gpu.range(r.scene, 0, size_of(data.LocalShadows));
+            var local_atlas = r.white;
+            if (r.graph_cfg.local_shadows)
+            {
+                local = local_part(r, 0, size_of(data.LocalShadows));
+                local_atlas = target(r, .local_atlas);
+            }
             var pipe = r.compose;
             var shadow = target(r, .shadow_mask);
             if (r.graph_cfg.shadows && !r.graph_cfg.filtered)
@@ -813,6 +888,8 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                 bitcast(tex2d<f32x2>, gpu.texture(target(r, .ao_history))),
                 bitcast(tex2d<f32x4>, gpu.texture(r.environment)),
                 bitcast(sampler, r.linear_clamp),
+                local,
+                bitcast(tex2d<f32>, gpu.texture(local_atlas)),
             );
             gpu.push(dev, cmd, push[..]);
             gpu.draw(dev, cmd, 3, 1, 0, 0);
@@ -1052,6 +1129,88 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             gpu.push(dev, cmd, push[..]);
             gpu.dispatch(dev, cmd, data.CLUSTERS, 1, 1);
         }
+        case .local_select:
+        {
+            let l = r.lighting;
+            gpu.bind_pipeline(dev, cmd, r.local_select);
+            var push = gpu.push_constants(
+                local_shadows.local_select,
+                header,
+                t.lights,
+                t.visible,
+                gpu.range(t.visible_count, 0, 4),
+                f32x4(
+                    f32(r.local_size),
+                    f32(local_max_level(l.local_shadow_max, r.local_size)),
+                    clamp(l.local_shadow_scale, 0.0, 16.0),
+                    0.0,
+                ),
+                local_part(r, 0, size_of(data.LocalShadows)),
+                local_draw_count(r),
+                gpu.range(
+                    r.stats_buffer,
+                    u64(s) * STATS_SIZE + LIGHT_STATS_AT,
+                    size_of(data.LightStats),
+                ),
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, 1, 1, 1);
+        }
+        case .local_cull:
+        {
+            gpu.bind_pipeline(dev, cmd, r.local_cull);
+            var push = gpu.push_constants(
+                local_shadows.local_cull,
+                header,
+                t.meshes,
+                t.objects,
+                local_part(r, 0, size_of(data.LocalShadows)),
+                local_draw_count(r),
+                local_draw_view(r),
+                local_draw_list(r),
+                r.lighting.shadow_lod_px,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, culling.CULL_BLOCKS, 1, 1);
+        }
+        case .local_shadow:
+        {
+            let side = r.local_size;
+            gpu.begin_rendering(
+                dev,
+                cmd,
+                {
+                    width = side,
+                    height = side,
+                    colors = [],
+                    // reverse-Z: 0 is farthest from the light; tiles nothing drew in stay 0
+                    depth = { image = target(r, .local_atlas), clear_depth = 0.0, .. },
+                },
+            );
+            gpu.set_viewport(dev, cmd, { width = f32(side), height = f32(side), .. });
+            gpu.set_scissor(dev, cmd, 0, 0, side, side);
+            gpu.bind_pipeline(dev, cmd, r.local_shadow);
+            var push = gpu.push_constants(
+                local_shadows.local_vs,
+                t.positions,
+                t.meshes,
+                t.objects,
+                local_views(r),
+                local_draw_view(r),
+                f32(side),
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.bind_index_buffer(dev, cmd, t.indices, .uint16);
+            gpu.draw_indexed_indirect_count(
+                dev,
+                cmd,
+                local_draw_list(r),
+                local_draw_count(r),
+                data.MAX_LOCAL_DRAWS,
+                trunc(u32, size_of(data.DrawIndexed)),
+            );
+            gpu.end_rendering(dev, cmd);
+        }
         case .shadow:
         {
             let k = arg;
@@ -1199,6 +1358,7 @@ fn update_graph(r: *Renderer)
         ao = lit && l.ao_strength > 0.0 && l.ao_radius > 0.0,
         bloom = lit && l.bloom > 0.0,
         taa = lit && l.taa && !l.debug_ao && !l.debug_cascades && !l.debug_clusters,
+        local_shadows = lit && l.local_shadows && r.local_size > 0,
     };
     if (r.graph_gen != 0 && frame.same(cfg, r.graph_cfg)) { return; }
     slice(r.graph, 1)[0] = frame.build(cfg);
@@ -1364,6 +1524,14 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     r.lit = desc.lit || (presenting && desc.scene);
     r.lighting = { .. };
     r.shadow_size = max(desc.shadow_size, 64);
+    r.local_size = 0;
+    if (desc.local_shadow_size >= data.LOCAL_TILE)
+    {
+        // a power of two (Morton cells need a square of them)
+        var side = data.LOCAL_TILE;
+        while (side * 2 <= min(desc.local_shadow_size, u32(16384))) { side *= 2; }
+        r.local_size = side;
+    }
     set_sun(&r, f32x3(0.4, 0.8, 0.45), f32x3(1.0, 0.97, 0.92), 2.7);
     r.timing = desc.timestamps;
     r.tick_ns = f64(gpu.properties(dev).timestamp_ns);
@@ -1638,6 +1806,7 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         );
         if (!ok(dev, ie, "shadow atlas")) { return (r, false); }
         r.targets[bitcast(u8, frame.Res.shadow_map)] = atlas;
+        if (r.local_size > 0 && !create_local_shadows(&r)) { return (r, false); }
     }
     if (r.lit)
     {
@@ -2068,8 +2237,90 @@ fn make_targets(r: *Renderer) -> bool
     // The atlas survives resize. All window-sized images are new.
     for (i in 0..frame.RESOURCE_COUNT)
     {
-        if (i != u32(bitcast(u8, frame.Res.shadow_map))) { r.image_layout[i] = .discard; }
+        if (i != u32(bitcast(u8, frame.Res.shadow_map))
+            && i != u32(bitcast(u8, frame.Res.local_atlas)))
+        {
+            r.image_layout[i] = .discard;
+        }
     }
+    return true;
+}
+
+// The local shadows' buffer, kernels, depth pipeline and atlas (Desc.local_shadow_size).
+fn create_local_shadows(r: *Renderer) -> bool
+{
+    let dev = r.dev;
+    let (buffer, e1) = gpu.create_buffer(
+        dev,
+        {
+            size = LOCAL_SIZE,
+            usage = { storage = 1, indirect = 1, .. },
+            name = "local shadows",
+            ..
+        },
+    );
+    if (!ok(dev, e1, "local shadows buffer")) { return false; }
+    r.local = buffer;
+    let (select_p, e2) = gpu.create_compute_pipeline(
+        dev,
+        {
+            code = gpu.spirv(local_shadows.local_select),
+            info = gpu.kernel_info(local_shadows.local_select),
+            ..
+        },
+    );
+    let (cull_p, e3) = gpu.create_compute_pipeline(
+        dev,
+        {
+            code = gpu.spirv(local_shadows.local_cull),
+            info = gpu.kernel_info(local_shadows.local_cull),
+            ..
+        },
+    );
+    gpu.check_pipeline(local_shadows.local_vs, local_shadows.local_fs);
+    let (depth_p, e4) = gpu.create_graphics_pipeline(
+        dev,
+        {
+            vs = {
+                code = gpu.spirv(local_shadows.local_vs),
+                entry = gpu.stage_info(local_shadows.local_vs).name,
+            },
+            fs = {
+                code = gpu.spirv(local_shadows.local_fs),
+                entry = gpu.stage_info(local_shadows.local_fs).name,
+            },
+            colors = [],
+            cull = .none,
+            depth_format = SHADOW_FORMAT,
+            depth_test = true,
+            depth_write = true,
+            depth_compare = .greater,   // reverse-Z: 1 nearest the light
+            name = "local shadow",
+            ..
+        },
+    );
+    if (!ok(dev, e2, "local_select")
+        || !ok(dev, e3, "local_cull")
+        || !ok(dev, e4, "local shadow pipeline"))
+    {
+        return false;
+    }
+    r.local_select = select_p;
+    r.local_cull = cull_p;
+    r.local_shadow = depth_p;
+    let (atlas, e5) = gpu.create_image(
+        dev,
+        {
+            format = SHADOW_FORMAT,
+            usage = { depth_target = 1, sampled = 1, .. },
+            width = r.local_size,
+            height = r.local_size,
+            name = "local shadow atlas",
+            ..
+        },
+    );
+    if (!ok(dev, e5, "local shadow atlas")) { return false; }
+    r.targets[bitcast(u8, frame.Res.local_atlas)] = atlas;
     return true;
 }
 
@@ -2769,6 +3020,7 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
     let splits = cascades.splits(range.x, range.y, l.split_lambda);
     var flags = data.LightingFlags{ .. };
     flags.shadows = u1(l.shadows);
+    flags.local_shadows = u1(r.graph_cfg.local_shadows);
     flags.debug_cascades = u1(l.debug_cascades);
     flags.debug_clusters = u1(l.debug_clusters);
     let reuse = r.ao_valid

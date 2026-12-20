@@ -1,0 +1,422 @@
+// The local shadow kernels' tests: on the interpreter and AVX2 (lane test).
+
+import std.mem;
+import std.cpu;
+import eng.render.data;
+import eng.render.shaders.common;
+
+// A camera at the origin looking down -z, 1600 x 900, a vertical fov of 1 radian.
+fn test_header() -> data.FrameHeader
+{
+    var h = data.FrameHeader{ .. };
+    let fl = cos(0.5) / sin(0.5);
+    // camera.perspective (reverse-Z, infinite) after an identity view
+    h.view.view_proj = f32x4x4(
+        f32x4(fl * 9.0 / 16.0, 0.0, 0.0, 0.0),
+        f32x4(0.0, -fl, 0.0, 0.0),
+        f32x4(0.0, 0.0, 0.0, -1.0),
+        f32x4(0.0, 0.0, 0.1, 0.0),
+    );
+    h.view.size = u32x2(1600, 900);
+    h.object_count = 0;
+    h.cull.lod = 0;
+    return h;
+}
+
+fn view_light(h: data.FrameHeader, l: data.Light, row: u32) -> data.ViewLight
+{
+    let rows = common.view_rows(h.view.view_proj);
+    let p = l.pos_radius.xyz;
+    let v = f32x3(
+        dot(rows.x.xyz, p) + rows.x.w,
+        dot(rows.y.xyz, p) + rows.y.w,
+        dot(rows.z.xyz, p) + rows.z.w,
+    );
+    return { sphere = f32x4(v, l.pos_radius.w), row = row };
+}
+
+struct Out
+{
+    local: *data.LocalShadows,
+    summary: []u32x4,   // light_count, view_count, atlas, wanted (a copy)
+    lights: []data.LocalLight,
+    views: []data.LocalView,
+    light_view: []u32,
+    draw_count: []u32,
+}
+
+fn select_into(
+    arena: *mem.Arena,
+    pool: *cpu.Pool,
+    h: *data.FrameHeader,
+    lights: []data.Light,
+    atlas: u32,
+    max_level: u32,
+) -> Out
+{
+    let n = trunc(u32, len(lights));
+    let visible = mem.alloc(arena, data.ViewLight, n);
+    for (i in 0..n) { visible[i] = view_light(slice(h, 1)[0], lights[i], i); }
+    let count = mem.alloc(arena, u32, 1);
+    count[0] = n;
+    let local = &mem.alloc(arena, data.LocalShadows, 1)[0];
+    let o = Out{
+        local = local,
+        summary = mem.alloc(arena, u32x4, 1),
+        lights = local.lights[..],
+        views = local.views[..],
+        light_view = local.light_view[0..n],
+        draw_count = mem.alloc(arena, u32, 1),
+    };
+    for (i in 0..n) { o.light_view[i] = 12345; }
+    o.draw_count[0] = 99;
+    cpu.dispatch(
+        pool,
+        local_select,
+        SELECT_GROUP,
+        h,
+        lights,
+        visible,
+        &count[0],
+        f32x4(f32(atlas), f32(max_level), 1.0, 0.0),
+        local,
+        &o.draw_count[0],
+        &mem.alloc(arena, data.LightStats, 1)[0],
+    );
+    o.summary[0] = u32x4(local.light_count, local.view_count, local.atlas, local.wanted);
+    return o;
+}
+
+fn overlaps(a: data.LocalView, b: data.LocalView) -> bool
+{
+    return a.tile.x < b.tile.x + b.tile.z
+        && b.tile.x < a.tile.x + a.tile.z
+        && a.tile.y < b.tile.y + b.tile.z
+        && b.tile.y < a.tile.y + a.tile.z;
+}
+
+// Every placed tile: inside the atlas, a power of two from LOCAL_TILE, aligned to
+// its size, the sizes never growing, and no two overlapping.
+fn check_tiles(o: Out, atlas: u32)
+{
+    let views = o.summary[0].y;
+    var last: f32 = 1.0e9;
+    for (a in 0..views)
+    {
+        let t = o.views[a].tile;
+        let side = u32(t.z);
+        expect(side >= data.LOCAL_TILE && (side & (side - 1)) == 0 && t.z <= last);
+        expect(u32(t.x) % side == 0 && u32(t.y) % side == 0);
+        expect(u32(t.x) + side <= atlas && u32(t.y) + side <= atlas);
+        last = t.z;
+        for (b in 0..a) { expect(!overlaps(o.views[a], o.views[b])); }
+    }
+}
+
+test "Morton cells tile the atlas once each"
+{
+    var seen: [256]bool = undefined;
+    for (i in 0..256) { seen[i] = false; }
+    for (c in 0..u32(256))
+    {
+        let p = cell_corner_host(c) / data.LOCAL_TILE;
+        expect(p.x < 16 && p.y < 16);
+        expect(!seen[p.y * 16 + p.x]);
+        seen[p.y * 16 + p.x] = true;
+    }
+    // A block of 4^k cells at a multiple of 4^k is an aligned square of 2^k cells.
+    let q = cell_corner_host(64) / data.LOCAL_TILE;
+    expect(q.x == 8 && q.y == 0);
+    let r = cell_corner_host(128 + 32) / data.LOCAL_TILE;
+    expect(r.x % 4 == 0 && r.y % 4 == 0);
+}
+
+test "select: tiles by size on screen, packed largest first, without overlap"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 2 });
+    var h = test_header();
+    var lights = mem.alloc(&arena, data.Light, 40);
+    for (i in 0..u32(40))
+    {
+        let z = -3.0 - f32(i) * 4.0;
+        let x = select(i % 2 == 0, -2.0, 2.0);
+        var l = data.point_light(f32x3(x, 0.0, z), 5.0, f32x3(1.0), 10.0);
+        if (i % 4 == 1)
+        {
+            l = data.spot_light(
+                f32x3(x, 1.0, z),
+                6.0,
+                f32x3(0.0, -1.0, 0.0),
+                f32x3(1.0),
+                10.0,
+                0.3,
+                0.5,
+            );
+        }
+        lights[i] = data.with_shadows(l, i % 5 != 4);          // every fifth casts none
+    }
+    let o = select_into(&arena, &pool, &h, lights, 8192, 4);   // tiles up to 1024
+    let s = o.summary[0];
+    expect(s.z == 8192 && s.w == 32 && o.draw_count[0] == 0);
+    expect(s.x == 32);   // they all fit: 8192^2 holds 64 tiles of 1024
+    check_tiles(o, 8192);
+    var faces: u32 = 0;
+    for (i in 0..u32(40))
+    {
+        let first = o.light_view[i];
+        if (i % 5 == 4)
+        {
+            expect(first == data.NO_SHADOW);
+            continue;
+        }
+        expect(first < s.y);
+        let v = o.views[first];
+        expect(u32(v.tile.w) == i);
+        let spot = lights[i].info.spot == 1;
+        faces += select(spot, u32(1), u32(6));
+        // A point light's six faces are consecutive, the same size.
+        if (!spot)
+        {
+            for (f in 1..u32(6))
+            {
+                expect(o.views[first + f].tile.z == v.tile.z && u32(o.views[first + f].tile.w) == i);
+            }
+        }
+    }
+    expect(s.y == faces);
+    // Nearer lights get tiles at least as large; the nearest are at the cap.
+    expect(o.views[o.light_view[0]].tile.z == 1024.0);
+    expect(o.views[o.light_view[0]].tile.z >= o.views[o.light_view[38]].tile.z);
+    expect(o.views[o.light_view[38]].tile.z < 1024.0);
+    // The culling list: each placed light, its sphere and views.
+    for (k in 0..s.x)
+    {
+        let lt = o.lights[k];
+        expect(lt.views == 1 || lt.views == 6);
+        expect(o.light_view[u32(o.views[lt.first_view].tile.w)] == lt.first_view);
+    }
+}
+
+test "select: a full atlas leaves the smallest tiles without a shadow"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 2 });
+    var h = test_header();
+    var lights = mem.alloc(&arena, data.Light, 30);
+    for (i in 0..u32(30))
+    {
+        let l = data.point_light(f32x3(0.0, 0.0, -2.0 - f32(i) * 3.0), 4.0, f32x3(1.0), 10.0);
+        lights[i] = data.with_shadows(l, true);
+    }
+    // A 1024 atlas: 256 cells; tiles up to 256 (16 cells, 96 a light).
+    let o = select_into(&arena, &pool, &h, lights, 1024, 2);
+    let s = o.summary[0];
+    expect(s.w == 30 && s.x > 0 && s.x < 30);
+    check_tiles(o, 1024);
+    // The placed lights are the largest tiles; every one left out wants one no larger.
+    // The lights are the same but for distance: the placed ones are the nearest.
+    var placed: u32 = 0;
+    var last_placed: u32 = 0;
+    for (i in 0..u32(30))
+    {
+        if (o.light_view[i] != data.NO_SHADOW)
+        {
+            placed += 1;
+            last_placed = i;
+        }
+    }
+    expect(placed == s.x && s.y == placed * 6 && last_placed == placed - 1);
+    // Cells used: never more than the atlas's.
+    var cells: u32 = 0;
+    for (v in 0..s.y)
+    {
+        let c = u32(o.views[v].tile.z) / data.LOCAL_TILE;
+        cells += c * c;
+    }
+    expect(cells <= 256);
+}
+
+// cube_face and face_view on directions from a light, for the host to check:
+// per direction, (ndc.xy, z, face).
+kernel faces_test(l: data.Light, dirs: []const f32x3, side: f32, out: []f32x4) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (u64(i) < len(dirs))
+    {
+        let d = dirs[i];
+        var f: u32 = 0;
+        if (l.info.spot == 0) { f = cube_face(d); }
+        let v = face_view(l, 0, f, side, u32x2(0));
+        let p = l.pos_radius.xyz + d * 3.0;
+        let w = dot(v.row3.xyz, p) + v.row3.w;
+        let ndc = f32x2(dot(v.row0.xyz, p) + v.row0.w, dot(v.row1.xyz, p) + v.row1.w) / w;
+        out[i] = f32x4(ndc, select(w > 0.0, v.row2.w / w, -1.0), f32(f));
+    }
+}
+
+test "faces: a light's directions land in its tile's face, inside the border"
+{
+    var arena = mem.arena_reserve(1 << 22);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 2 });
+    let side: f32 = 256.0;
+    let inner = (side - 2.0 * BORDER) / side;   // the 90 degrees (or the cone), in ndc
+    let n: u32 = 192;
+    let dirs = mem.alloc(&arena, f32x3, n);
+    let out = mem.alloc(&arena, f32x4, n);
+    for (k in 0..n)
+    {
+        let a = f32(k) * 0.731;
+        let b = f32(k) * 1.37;
+        dirs[k] = normalize(f32x3(cos(a) * cos(b), sin(b), sin(a) * cos(b)));
+    }
+    let l = data.point_light(f32x3(1.0, 2.0, 3.0), 6.0, f32x3(1.0), 10.0);
+    cpu.dispatch(&pool, faces_test, n, l, dirs, side, out);
+    var used: u32 = 0;
+    for (k in 0..n)
+    {
+        let r = out[k];
+        // reverse-Z: near / distance along the face's axis, in (0, 1]
+        expect(r.z > 0.0 && r.z <= 1.0);
+        expect(abs(r.x) <= inner + 1.0e-4 && abs(r.y) <= inner + 1.0e-4);
+        used |= u32(1) << u32(r.w);
+    }
+    expect(used == 63);   // every face
+    // A spot: its cone's edge fits inside its one face.
+    let s = data.spot_light(f32x3(0.0), 5.0, f32x3(0.0, -1.0, 0.0), f32x3(1.0), 10.0, 0.2, 0.6);
+    for (k in 0..n)
+    {
+        let a = f32(k) * 0.39;
+        dirs[k] = f32x3(sin(0.6) * cos(a), -cos(0.6), sin(0.6) * sin(a));
+    }
+    cpu.dispatch(&pool, faces_test, n, s, dirs, side, out);
+    for (k in 0..n)
+    {
+        let r = out[k];
+        expect(r.z > 0.0 && abs(r.x) <= inner + 1.0e-3 && abs(r.y) <= inner + 1.0e-3);
+        // and the edge reaches out to the border, not short of it
+        expect(length(r.xy) > inner * 0.95 && length(r.xy) <= inner + 1.0e-3);
+    }
+}
+
+fn test_object(k: u32, pos: f32x3, scale: f32) -> data.Object
+{
+    var o = data.Object{
+        pos_scale = f32x4(pos, scale),
+        rotation = data.pack_quat(f32x4(0.0, 0.0, 0.0, 1.0)),
+        _pad = 0,
+        ..
+    };
+    o.refs.mesh = 0;
+    o.refs.material = trunc(u12, k);
+    o.refs.visible = 1;
+    return o;
+}
+
+test "cull: each object draws into the tiles it touches, and nowhere else"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 2 });
+    var h = test_header();
+    var lights = mem.alloc(&arena, data.Light, 2);
+    lights[0] = data.with_shadows(
+        data.point_light(f32x3(0.0, 0.0, -10.0), 6.0, f32x3(1.0), 10.0),
+        true,
+    );
+    lights[1] = data.with_shadows(
+        data.spot_light(
+            f32x3(8.0, 4.0, -12.0),
+            8.0,
+            f32x3(0.0, -1.0, 0.0),
+            f32x3(1.0),
+            10.0,
+            0.3,
+            0.5,
+        ),
+        true,
+    );
+    let o = select_into(&arena, &pool, &h, lights, 4096, 3);
+    expect(o.summary[0].x == 2 && o.summary[0].y == 7);
+
+    let meshes = mem.alloc(&arena, data.Mesh, 1);
+    var m = data.Mesh{ .. };
+    m.bounds = f32x4(0.0, 0.0, 0.0, 0.5);
+    m.info.lod_count = 1;
+    m.lod0 = { first_index = 0, index_count = 36, error = 0.0 };
+    meshes[0] = m;
+    // A grid of small objects through both lights and past them.
+    let n: u32 = 400;
+    let objects = mem.alloc(&arena, data.Object, n);
+    for (k in 0..n)
+    {
+        let x = f32(k % 20) - 6.0;
+        let z = -f32(k / 20) - 2.0;
+        objects[k] = test_object(k, f32x3(x, f32(k % 3) - 1.0, z), 1.0);
+    }
+    h.object_count = n;
+    let draw_count = mem.alloc(&arena, u32, 1);
+    draw_count[0] = 0;
+    let draw_view = mem.alloc(&arena, u32, 4096);
+    let draws = mem.alloc(&arena, data.DrawIndexed, 4096);
+    cpu.dispatch(
+        &pool,
+        local_cull,
+        n,
+        &h,
+        meshes,
+        objects,
+        o.local,
+        &draw_count[0],
+        draw_view,
+        draws,
+        1.0,
+    );
+    // The expected draws, on the host: (object, view) pairs whose sphere touches the frustum.
+    var want: u32 = 0;
+    var hits = mem.alloc(&arena, u32, n * 8);
+    for (k in 0..n * 8) { hits[k] = 0; }
+    for (k in 0..n)
+    {
+        let c = objects[k].pos_scale.xyz;
+        for (j in 0..u32(2))
+        {
+            let lt = o.lights[j];
+            let to = c - lt.pos_radius.xyz;
+            if (length(to) >= lt.pos_radius.w + 0.5) { continue; }
+            for (f in 0..lt.views)
+            {
+                let v = o.views[lt.first_view + f];
+                let planes: [5]f32x4 = [
+                    v.row3 + v.row0,
+                    v.row3 - v.row0,
+                    v.row3 + v.row1,
+                    v.row3 - v.row1,
+                    v.row3 - v.row2,
+                ];
+                var inside = true;
+                for (q in 0..5)
+                {
+                    let p = planes[q] / length(planes[q].xyz);
+                    if (dot(p.xyz, c) + p.w < -0.5) { inside = false; }
+                }
+                if (inside)
+                {
+                    want += 1;
+                    hits[k * 8 + lt.first_view + f] += 1;
+                }
+            }
+        }
+    }
+    expect(draw_count[0] == want && want > 20);
+    for (d in 0..draw_count[0])
+    {
+        let k = draws[d].first_instance;
+        expect(draws[d].index_count == 36 && draws[d].instance_count == 1);
+        expect(hits[k * 8 + draw_view[d]] == 1);
+        hits[k * 8 + draw_view[d]] = 0;   // each pair once
+    }
+}

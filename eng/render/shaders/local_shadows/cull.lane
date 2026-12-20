@@ -1,0 +1,167 @@
+// Pass local_cull (select.lane describes the local shadow passes).
+
+import eng.render.data;
+
+spmd fn plane(p: uniform f32x4) -> uniform f32x4 { return p / max(length(p.xyz), 1.0e-30); }
+
+spmd fn outside(p: uniform f32x4, center: varying f32x3, radius: varying f32) -> varying bool
+{
+    return dot(p.xyz, center) + p.w < -radius;
+}
+
+pub const CULL_GROUP: u32 = 256;
+
+// One lane per object row, over every shadowed light and its tiles: each
+// tile's frustum (its four sides and its near plane; the light's sphere is its
+// far end) that the object's bounding sphere touches gets a draw, at the LOD
+// the tile's texels at that distance call for. The draws go to `draws` in no
+// particular order (an atomic count); past MAX_LOCAL_DRAWS they are dropped.
+//
+// Tiled, as light culling: the workgroup's lanes test the lights, a group's
+// width at a time and in parallel, against the box around the group's objects
+// (rows are usually placed near each other), and list the ones that touch it in
+// shared memory; each gang then takes those against its own, smaller box, and
+// its objects only the lights left.
+pub kernel local_cull(
+    header: *const data.FrameHeader,   // the view's: object_count, cull.lod
+    meshes: []const data.Mesh,
+    objects: []const data.Object,
+    local: *const data.LocalShadows,   // from local_select
+    draw_count: *u32,
+    draw_view: []u32,
+    draws: []data.DrawIndexed,
+    lod_error_px: f32,
+) grid(1) group(256)
+{
+    group_shared var gang_lo: [CULL_GROUP / 4]f32x4;
+    group_shared var gang_hi: [CULL_GROUP / 4]f32x4;
+    group_shared var counts: [CULL_GROUP / 4]u32;
+    // per lane, the light it found touching the group's box
+    group_shared var near: [CULL_GROUP]u32;
+    let i = global_id.x;
+    var live = i < header.object_count && u64(i) < len(objects);
+    var o = data.Object{ .. };
+    if (live) { o = objects[i]; }
+    if (o.refs.visible == 0) { live = false; }
+    let m = gather(meshes, u32(o.refs.mesh));
+    let scale = o.pos_scale.w;
+    let center = data.object_to_world(o, m.bounds.xyz);
+    let radius = m.bounds.w * scale;
+    let count = u32(m.info.lod_count);
+    // The gang's box: every live object's sphere (empty: lo above hi); then the group's.
+    let big = 3.0e38;
+    let lo = f32x3(
+        reduce_min(select(live, center.x - radius, big)),
+        reduce_min(select(live, center.y - radius, big)),
+        reduce_min(select(live, center.z - radius, big)),
+    );
+    let hi = f32x3(
+        reduce_max(select(live, center.x + radius, -big)),
+        reduce_max(select(live, center.y + radius, -big)),
+        reduce_max(select(live, center.z + radius, -big)),
+    );
+    if (lane_id == 0)
+    {
+        gang_lo[subgroup_id] = f32x4(lo, 0.0);
+        gang_hi[subgroup_id] = f32x4(hi, 0.0);
+    }
+    group_barrier();
+    var group_lo = f32x3(big);
+    var group_hi = f32x3(-big);
+    for (g in 0..CULL_GROUP / lane_count)
+    {
+        group_lo = min(group_lo, gang_lo[g].xyz);
+        group_hi = max(group_hi, gang_hi[g].xyz);
+    }
+    let light_count = select(
+        group_lo.x <= group_hi.x,
+        min(local.light_count, data.MAX_LOCAL_LIGHTS),
+        u32(0),
+    );
+    for (chunk in 0..(light_count + CULL_GROUP - 1) / CULL_GROUP)
+    {
+        // The group's lanes test a group's width of lights against its box, in parallel.
+        let j = chunk * CULL_GROUP + local_id.x;
+        var touches = false;
+        if (j < light_count)
+        {
+            let s = local.lights[j].pos_radius;
+            let d = clamp(s.xyz, group_lo, group_hi) - s.xyz;
+            touches = dot(d, d) < s.w * s.w;
+        }
+        // Each lane's verdict in its own slot (NO_SHADOW: none); a uniform count to skip
+        // empty chunks.
+        near[local_id.x] = select(touches, j, data.NO_SHADOW);
+        let gang = reduce_add(u32(u1(touches)));
+        if (lane_id == 0) { counts[subgroup_id] = gang; }
+        group_barrier();
+        var n: u32 = 0;
+        for (g in 0..CULL_GROUP / lane_count) { n += counts[g]; }
+        if (n == 0)
+        {
+            group_barrier();   // near and counts are written again by the next chunk
+            continue;
+        }
+        for (k in 0..CULL_GROUP)
+        {
+            let jk = near[k];
+            if (jk == data.NO_SHADOW) { continue; }
+            let lt = local.lights[jk];
+            // the gang's own box first: one test for the gang
+            let gd = clamp(lt.pos_radius.xyz, lo, hi) - lt.pos_radius.xyz;
+            if (dot(gd, gd) >= lt.pos_radius.w * lt.pos_radius.w) { continue; }
+            let to = center - lt.pos_radius.xyz;
+            let reach = lt.pos_radius.w + radius;
+            if (live && dot(to, to) < reach * reach)
+            {
+                for (f in 0..lt.views)
+                {
+                    let vi = lt.first_view + f;
+                    let v = local.views[vi];
+                    var out = outside(plane(v.row3 + v.row0), center, radius);
+                    if (!out) { out = outside(plane(v.row3 - v.row0), center, radius); }
+                    if (!out) { out = outside(plane(v.row3 + v.row1), center, radius); }
+                    if (!out) { out = outside(plane(v.row3 - v.row1), center, radius); }
+                    if (!out) { out = outside(plane(v.row3 - v.row2), center, radius); }
+                    if (!out)
+                    {
+                        // The LOD: an error of e object units at the sphere's nearest depth
+                        // covers e * px_per_error texels.
+                        var lod: u32 = 0;
+                        if (header.cull.lod == 1)
+                        {
+                            let depth = dot(v.row3.xyz, center) + v.row3.w - radius;
+                            let px_per_unit = length(v.row0.xyz) * v.tile.z * 0.5;
+                            let px_per_error = scale * px_per_unit / max(depth, 1.0e-6);
+                            let limit = select(depth > 0.0, lod_error_px / px_per_error, -1.0);
+                            if (count > 1 && m.lod1.error <= limit) { lod = 1; }
+                            if (count > 2 && m.lod2.error <= limit) { lod = 2; }
+                            if (count > 3 && m.lod3.error <= limit) { lod = 3; }
+                        }
+                        var range = m.lod0;
+                        if (lod == 1) { range = m.lod1; }
+                        if (lod == 2) { range = m.lod2; }
+                        if (lod == 3) { range = m.lod3; }
+                        let slot = atomic_add(draw_count, u32(1));
+                        if (u64(slot) < len(draws) && u64(slot) < len(draw_view))
+                        {
+                            scatter(draw_view, slot, vi);
+                            scatter(
+                                draws,
+                                slot,
+                                {
+                                    index_count = range.index_count,
+                                    instance_count = 1,
+                                    first_index = range.first_index,
+                                    vertex_offset = bitcast(i32, u32(m.info.vertex_offset)),
+                                    first_instance = i,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        group_barrier();   // near and counts are written again by the next chunk
+    }
+}

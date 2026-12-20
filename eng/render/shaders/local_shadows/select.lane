@@ -1,0 +1,309 @@
+// eng.render.shaders.local_shadows: shadows for point and spot lights, in one
+// depth atlas (data.LocalShadows describes the data).
+//
+//   select.lane    local_select: one workgroup; each visible shadowed light's
+//                  tile size, the tiles packed into the atlas, the faces' views
+//   cull.lane      local_cull: one lane per object row; the object's draws into
+//                  every tile it touches (an atomic append)
+//   depth.lane     local_vs / local_fs: the atlas's one render pass, each draw
+//                  clipped to its tile
+//   sampling.lane  local_visibility: compose's PCF lookup
+//
+// Packing: tiles are powers of two from LOCAL_TILE, placed largest first in
+// Morton order over the atlas's LOCAL_TILE cells, so each lands aligned to its
+// own size, with no gaps and no search. The lights are taken a size at a time,
+// in row order within a size. When the atlas is full the rest get no shadow:
+// the smallest tiles, the least important lights.
+
+import eng.render.data;
+import eng.render.shaders.common;
+
+pub const SELECT_GROUP: u32 = 256;
+// Texels around a face's 90 degrees (or a spot's cone), so PCF taps near the
+// edge stay inside the tile.
+pub const BORDER: f32 = 3.0;
+// The near plane, as a fraction of the light's radius (casters nearer the
+// light than this are clipped). D16 then steps about radius / 650 at the far end.
+pub const NEAR_FRACTION: f32 = 0.01;
+
+// Every bit of x's even positions, packed: a Morton index's x.
+fn compact(v: u32) -> u32
+{
+    var x = v & 0x55555555;
+    x = (x | (x >> 1)) & 0x33333333;
+    x = (x | (x >> 2)) & 0x0F0F0F0F;
+    x = (x | (x >> 4)) & 0x00FF00FF;
+    x = (x | (x >> 8)) & 0x0000FFFF;
+    return x;
+}
+
+spmd fn compact_v(v: varying u32) -> varying u32
+{
+    var x = v & 0x55555555;
+    x = (x | (x >> 1)) & 0x33333333;
+    x = (x | (x >> 2)) & 0x0F0F0F0F;
+    x = (x | (x >> 4)) & 0x00FF00FF;
+    x = (x | (x >> 8)) & 0x0000FFFF;
+    return x;
+}
+
+// A cell's corner in the atlas, in texels, from its Morton index.
+pub spmd fn cell_corner(cell: varying u32) -> varying u32x2
+{
+    return u32x2(compact_v(cell), compact_v(cell >> 1)) * data.LOCAL_TILE;
+}
+
+pub fn cell_corner_host(cell: u32) -> u32x2
+{
+    return u32x2(compact(cell), compact(cell >> 1)) * data.LOCAL_TILE;
+}
+
+// What a visible light wants: (its tile level, its faces); 0 faces: no shadow.
+// The tile's side covers about as many texels as the light covers pixels:
+// its sphere's diameter on screen, times the share a face sees (half, for a
+// cube face; the cone's width, for a spot), times `scale`, rounded up to a
+// power of two and capped at the level `max_level`.
+pub spmd fn want_of(
+    fy: uniform f32,
+    height: uniform f32,
+    max_level: uniform u32,
+    scale: uniform f32,
+    l: varying data.Light,
+    sphere: varying f32x4,   // in view space: z is the view depth
+) -> varying u32x2
+{
+    var faces: u32 = 0;
+    var level: u32 = 0;
+    if (l.info.shadows == 1)
+    {
+        if (sphere.w > 0.0)
+        {
+            // Inside the sphere (or nearly), the light covers the screen.
+            let radius_px = sphere.w * fy * height * 0.5 / max(sphere.z, sphere.w);
+            var share = 0.5;
+            faces = 6;
+            if (l.info.spot == 1)
+            {
+                let cone = data.unpack_half2(l.cone);
+                let c = clamp(-cone.y / max(cone.x, 1.0e-6), 0.05, 1.0);
+                share = min(sqrt(1.0 - c * c) / c, 1.0);
+                faces = 1;
+            }
+            let texels = min(radius_px * 2.0, height * 2.0) * share * scale;
+            let lv = ceil(log(max(texels / f32(data.LOCAL_TILE), 1.0)) / log(2.0));
+            level = min(u32(lv), max_level);
+        }
+    }
+    return u32x2(level, faces);
+}
+
+// Face f's view of a light (a point light's cube face f, or a spot's cone),
+// for a tile of `side` texels at `corner`.
+pub spmd fn face_view(
+    l: varying data.Light,
+    row: varying u32,
+    f: varying u32,
+    side: varying f32,
+    corner: varying u32x2,
+) -> varying data.LocalView
+{
+    let pos = l.pos_radius.xyz;
+    var dir = f32x3(0.0);
+    var up = f32x3(0.0, 1.0, 0.0);
+    // the face's half-width, as a tangent: 90 degrees (or the cone) plus the border
+    var tan_half: f32 = 1.0;
+    if (l.info.spot == 1)
+    {
+        dir = data.unpack_normal(l.direction);
+        let cone = data.unpack_half2(l.cone);
+        let c = clamp(-cone.y / max(cone.x, 1.0e-6), 0.05, 1.0);
+        // (2% wider: the cone's cosine comes from half floats)
+        tan_half = sqrt(1.0 - c * c) / c * 1.02;
+        up = select(abs(dir.y) > 0.99, f32x3(1.0, 0.0, 0.0), f32x3(0.0, 1.0, 0.0));
+    }
+    else
+    {
+        let axis = f / 2;
+        let sign = select((f & 1) == 0, 1.0, -1.0);
+        dir = select(
+            axis == 0,
+            f32x3(sign, 0.0, 0.0),
+            select(axis == 1, f32x3(0.0, sign, 0.0), f32x3(0.0, 0.0, sign)),
+        );
+        up = select(axis == 1, f32x3(0.0, 0.0, 1.0), f32x3(0.0, 1.0, 0.0));
+    }
+    tan_half = tan_half * side / max(side - 2.0 * BORDER, 1.0);
+    let right = normalize(cross(up, dir));
+    let down = cross(dir, right);
+    let focal = 1.0 / tan_half;
+    let near = max(l.pos_radius.w * NEAR_FRACTION, 1.0e-3);
+    return {
+        row0 = f32x4(right * focal, -dot(right, pos) * focal),
+        row1 = f32x4(down * focal, -dot(down, pos) * focal),
+        row2 = f32x4(0.0, 0.0, 0.0, near),
+        row3 = f32x4(dir, -dot(dir, pos)),
+        tile = f32x4(f32(corner.x), f32(corner.y), side, f32(row)),
+    };
+}
+
+// The face of a point light's cube that a direction (from the light) falls in.
+pub spmd fn cube_face(d: varying f32x3) -> varying u32
+{
+    let a = abs(d);
+    var f = select(d.z < 0.0, u32(5), u32(4));
+    if (a.x >= a.y)
+    {
+        if (a.x >= a.z) { f = select(d.x < 0.0, u32(1), u32(0)); }
+    }
+    else
+    {
+        if (a.y >= a.z) { f = select(d.y < 0.0, u32(3), u32(2)); }
+    }
+    return f;
+}
+
+// Pass local_select: one workgroup. `settings`: x the atlas's side in texels,
+// y the largest tile's level, z texels per pixel of the light on screen.
+pub kernel local_select(
+    header: *const data.FrameHeader,
+    lights: []const data.Light,
+    visible: []const data.ViewLight,
+    visible_count: *const u32,
+    settings: f32x4,
+    local: *data.LocalShadows,
+    draw_count: *u32,          // LocalDraws.count: zeroed for local_cull's appends
+    stats: *data.LightStats,   // the frame's: written after light_cull's
+) grid(1) group(256)
+{
+    // Per gang, packed sums: faces in bits 0..11, lights in 12..21 (a chunk has at most
+    // 256 lights of 6 faces).
+    group_shared var sums: [SELECT_GROUP / 4]u32;
+    group_shared var fitted: [SELECT_GROUP / 4]u32;
+    let rows = common.view_rows(header.view.view_proj);
+    let height = f32(header.view.size.y);
+    let atlas = u32(settings.x);
+    let max_level = u32(settings.y);
+    let scale = settings.z;
+    let side_cells = atlas / data.LOCAL_TILE;
+    let cells = side_cells * side_cells;
+    let n = min(slice(visible_count, 1)[0], trunc(u32, len(visible)));
+    let chunks = (n + SELECT_GROUP - 1) / SELECT_GROUP;
+    let gangs = SELECT_GROUP / lane_count;
+
+    // A size at a time, largest first: each light's tiles at the cursor. (A light that
+    // wants no shadow is marked in the first round.)
+    var cell_at: u32 = 0;                   // in cells, Morton order
+    var view_at: u32 = 0;
+    var light_at: u32 = 0;
+    var placed_lights: u32 = 0;
+    var placed_views: u32 = 0;
+    var wanted: u32 = 0;
+    var level = max_level + 1;
+    while (level > 0)
+    {
+        level -= 1;
+        let area = u32(1) << (level * 2);   // cells per tile
+        for (chunk in 0..chunks)
+        {
+            let i = chunk * SELECT_GROUP + local_id.x;
+            var faces: u32 = 0;
+            var v = data.ViewLight{ .. };
+            var l = data.Light{ .. };
+            if (i < n)
+            {
+                v = visible[i];
+                l = gather(lights, v.row);
+                let w = want_of(rows.fy, height, max_level, scale, l, v.sphere);
+                if (w.x == level) { faces = w.y; }
+                if (level == max_level)
+                {
+                    if (w.y == 0) { scatter(local.light_view, v.row, data.NO_SHADOW); }
+                }
+            }
+            // The workgroup's exclusive prefix sums, in lane order, and totals.
+            let x = faces | (u32(u1(faces > 0)) << 12);
+            let rank = prefix_add(x);
+            let gang = reduce_add(x);
+            if (lane_id == 0) { sums[subgroup_id] = gang; }
+            group_barrier();
+            var before: u32 = 0;
+            var all: u32 = 0;
+            for (g in 0..gangs)
+            {
+                let c = sums[g];
+                if (g < subgroup_id) { before += c; }
+                all += c;
+            }
+            let at = before + rank;
+            let face_rank = at & 0xFFF;
+            let light_rank = at >> 12;
+            let first_view = view_at + face_rank;
+            let first_cell = cell_at + face_rank * area;
+            let index = light_at + light_rank;
+            var fits = false;
+            if (faces > 0)
+            {
+                fits = first_cell + faces * area <= cells;
+                if (first_view + faces > data.MAX_LOCAL_VIEWS) { fits = false; }
+                if (index >= data.MAX_LOCAL_LIGHTS) { fits = false; }
+                if (fits)
+                {
+                    scatter(
+                        local.lights,
+                        index,
+                        {
+                            pos_radius = l.pos_radius,
+                            first_view = first_view,
+                            views = faces,
+                            _pad = u32x2(0),
+                        },
+                    );
+                    let side = f32(data.LOCAL_TILE << level);
+                    for (f in 0..u32(6))
+                    {
+                        if (f < faces)
+                        {
+                            let corner = cell_corner(first_cell + f * area);
+                            scatter(
+                                local.views,
+                                first_view + f,
+                                face_view(l, v.row, f, side, corner),
+                            );
+                        }
+                    }
+                    scatter(local.light_view, v.row, first_view);
+                }
+                else
+                {
+                    scatter(local.light_view, v.row, data.NO_SHADOW);
+                }
+            }
+            // The lights placed so far are a prefix of the order: count them.
+            let y = select(fits, faces | (u32(1) << 12), u32(0));
+            let placed = reduce_add(y);
+            if (lane_id == 0) { fitted[subgroup_id] = placed; }
+            group_barrier();
+            var placed_all: u32 = 0;
+            for (g in 0..gangs) { placed_all += fitted[g]; }
+            group_barrier();   // sums and fitted are written again by the next chunk
+            placed_lights += placed_all >> 12;
+            placed_views += placed_all & 0xFFF;
+            wanted += all >> 12;
+            view_at += all & 0xFFF;
+            cell_at += (all & 0xFFF) * area;
+            light_at += all >> 12;
+        }
+    }
+    if (local_id.x == 0)
+    {
+        let out = slice(local, 1);
+        out[0].light_count = placed_lights;
+        out[0].view_count = placed_views;
+        out[0].atlas = atlas;
+        out[0].wanted = wanted;
+        slice(stats, 1)[0].local_draws = min(slice(draw_count, 1)[0], data.MAX_LOCAL_DRAWS);
+        slice(draw_count, 1)[0] = 0;
+        slice(stats, 1)[0].local_lights = placed_lights;
+        slice(stats, 1)[0].local_views = placed_views;
+    }
+}
