@@ -175,6 +175,11 @@ standard deviation (the reference's is 0.08). Flicker: mean frame-to-frame luma 
 Still: bookmark 0, lights frozen. Moving lights: bookmark 1, torches and wisp animated.
 Camera path: the loop from t = 0. On the camera path, flicker fell from 5.8-6.2 to
 5.1-5.2, below the reference's 5.3-5.4 (TAA's own). What is left in a still frame is
-mostly bias (0.27-0.52 for the mean of 64 frames). The resolve's GPU time is not
-measured yet; it reads about 50 bytes a pixel.
+mostly bias (0.27-0.52 for the mean of 64 frames).
+
+`--bench --stochastic`, 1920x1080, one run each: the `stochastic_resolve` pass takes
+0.176 / 0.180 / 0.178 ms median (p95 at most 0.183) at 43 / 1,000 / 10,000 lights, about
+40% of the lighting pass (0.43 ms, unchanged). GPU frame medians moved by +0.3 to +0.8 ms
+between the paired runs, more than the pass itself: another application shared the GPU, so
+only the pass time is reliable here.
 
