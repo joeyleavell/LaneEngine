@@ -254,4 +254,7 @@ A noise-guided spatial filter after the history (`stochastic_filter`), before / 
 | 1,000 lights, camera path | 0.66 / 0.66 | - | 0.20 / 0.20 | - | 0.51 / 0.47 |
 
 Per-pixel flicker on still frames rises a little (0.80 / 0.86 on the stress scene's view 0):
-the disk turns every frame. Its GPU cost is not measured yet.
+the disk turns every frame. Cost, `--scene scenes/stress.lscene --bench --stochastic`, 1080p,
+one run each: history and filter 0.276 ms median (p95 0.293) against 0.097 ms (0.099) for the
+history alone, so about 0.18 ms for the filter (12 G-buffer, tail and history loads for its
+noise estimate, 8 taps of four loads each); lighting unchanged (0.859 / 0.865 ms).
