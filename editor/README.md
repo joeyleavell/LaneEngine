@@ -137,7 +137,8 @@ Click **GPU profiler** in View & Stats or launch with `--gpu-profiler`. Scroll t
 
 ### Rendering
 
-The editor draws an orange outline around the visible portion of the selected mesh.
+The selected mesh has a golden box fitted to its local bounds. It follows the
+object's world transform. Its edges stay two pixels wide and fade behind geometry.
 Viewport clicks and material drops use the unjittered object ID at the pointer.
 The result arrives two frames later. Empty space clears selection. Light icons
 and transform handles still respond immediately.

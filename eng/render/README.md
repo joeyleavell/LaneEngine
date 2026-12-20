@@ -92,8 +92,13 @@ Only the editor uses LIT_PRESENT_EDITOR. After SMAA blending it replays the
 visible indirect draws with unjittered positions and a separate reverse-Z depth
 target. R32_UINT stores the renderer row plus one, with zero for background.
 A compute dispatch reads one requested texel into the frame slot’s stats buffer.
-The CPU reads it after the slot wait. The outline samples the same IDs after
-temporal resolve and before the UI, inside the swapchain rendering scope.
+The CPU reads it after the slot wait.
+
+At upload, the editor caches each mesh's local minimum and maximum from its
+packed positions. After temporal resolve and before the UI, the selection
+pass draws twelve instanced edge quads using the selected object's transform.
+It clips them at the near plane, expands them in pixels and samples the ID
+pass's depth to dim occluded segments. The ID image is only used for picking.
 
 The lit frame (`LIT_PRESENT` in a window; `LIT` and `LIT_READBACK` without one), runs these passes every frame:
 
