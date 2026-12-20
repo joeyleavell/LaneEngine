@@ -24,7 +24,9 @@ Open [Arena.lproject](Arena.lproject) with File → Open Project, or run this fr
 
 Use the project file so the editor sees the gameplay setting. Play starts a fresh run with seed 42 using current Inspector edits, including unsaved changes. Pause freezes it. The right chevron advances one tick while paused. Stop or Escape returns to the original scene and editor camera. Save edits in Edit mode with Ctrl+S. Add --play to launch straight into the game.
 
-Select an entity in the Hierarchy. The Inspector lists its gameplay components above Transform. Use **Add component** to attach one, drag or type a value to edit it and use **Remove component** to detach it. Ctrl+Z and Ctrl+Y work on component edits. Try changing the Weapon interval from 18 to 60 ticks and press Play. The player now fires twice a second.
+Each Play is recorded. On Stop it is saved as `last-play.lreplay` in the project's cache folder (`.cache`). The circular-arrow button beside Play, **Replay last Play**, plays from the authored scene again with the recorded inputs. It checks the state after every tick and pauses at the end, or at the first tick that differs, with the result in the status bar. Resume carries on playing and recording from there. Because the file outlives the editor, you can stop, change code, rebuild, reopen the project and replay to get back to where you were. The status bar notes when the scene, its components or the editor build changed since the recording; then a difference may be intended. Recording stops after 30 minutes of Play.
+
+Select an entity in the Hierarchy. The Inspector lists its gameplay components above Transform. Use **Add component** to attach one, drag or type a value to edit it and use **Remove component** (in the header's ⋯ menu) to detach it. Ctrl+Z and Ctrl+Y work on component edits. Try changing the Weapon interval from 18 to 60 ticks and press Play. The player now fires twice a second.
 
 Entity names are display labels. Arena binds the following components on scene roots. Position comes from Transform and gameplay uses the XZ plane.
 
