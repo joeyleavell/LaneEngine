@@ -137,7 +137,7 @@ temporal_ao     graphics   current AO, depth and previous AO -> resolved AO and 
 sun_shadow      graphics   PCSS only, RG8 visibility and width
 shadow_blur     compute    PCSS only, both bilateral filter axes -> R8 visibility
 compose         graphics   G-buffer, shadow atlas or PCSS mask, lights, clusters, AO, environment -> linear HDR
-stochastic_resolve graphics   Desc.stochastic: the sampled lights' history -> added into HDR
+stochastic_resolve graphics   Lighting.stochastic: the sampled lights' history -> added into HDR
 bloom_down x5   graphics   HDR -> half through 1/32 resolution
 bloom_up x4     graphics   tent reconstruction with detail from each finer level
 tonemap         graphics   HDR and bloom -> perceptual sRGB SDR
@@ -209,8 +209,10 @@ At a million objects the LOD split is about 44,600 / 300 / 2,200 / 266,500 draws
 
 Lane has no GPU atomics yet, so a cluster's list is a fixed slot of its own rather than a range of one shared pool: 1.7 MB for every cluster at 256 lights. A cluster with more lights keeps its first 256.
 
-**Stochastic local lights (prototype).** Set `render.Desc.stochastic = true` at creation
-to replace `clusters` with `distribute` in the same pass. Both use the same froxel bounds.
+**Stochastic local lights (prototype).** Set `Lighting.stochastic` (the editor's Render
+Settings > Local Lights, saved with the scene; `samples/sponza --stochastic` or L) to replace
+`clusters` with `distribute` in the same pass. It switches between frames: its pipelines and
+targets are made the first frame it is on, and frames with it off have none of its passes. Both use the same froxel bounds.
 The prototype counts all intersecting lights, including beyond 256. Up to eight lights
 retain the reference list and shading order. Denser froxels reuse the list storage for
 four exact rows and a 64-slot table of weighted draws from the remaining lights.
@@ -240,7 +242,7 @@ and glossy surfaces can still give high variance. Neighboring pixels share
 the table and can show correlated noise. Sun lighting and local shadow scheduling are unchanged.
 
 **Stochastic history.** SMAA T2x averages at most two frames, after tone mapping,
-and none in fast motion, so it is no accumulator. With `Desc.stochastic`, compose
+and none in fast motion, so it is no accumulator. With `Lighting.stochastic`, compose
 writes the four sampled lights to their own RGBA16F target (`stoch_tail`) instead of
 HDR, divided by the surface's reflectance (`deferred.reflectance`: diffuse albedo
 plus F0), so the history holds light rather than texture. The exact lights, the

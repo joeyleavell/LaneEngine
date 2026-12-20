@@ -101,7 +101,7 @@ written with `std.str.Builder`:
     "sun_toward": [0.37, 0.74, 0.56], "sun_color": [1.0, 0.97, 0.92], "sun_intensity": 2.7,
     "sky": [0.463, 0.51, 0.584], "ambient": [1, 1, 1], "ambient_intensity": 1.0, "exposure": 1.0,
     "shadows": true, "shadow_distance": 120, "split_lambda": 0.75, "shadow_back": 200,
-    "shadow_lod_px": 1, "cluster_near": 0.5, "cluster_far": 500
+    "shadow_lod_px": 1, "cluster_near": 0.5, "cluster_far": 500, "stochastic": false
   },
   "assets": [{ "kind": "file", "path": "samples/model/data/cases.glb", "bounds": [0, 0, 0, 1] }],
   "materials": [{ "name": "Mat", "base_color": [0.8, 0.8, 0.8, 1.0], "roughness": 0.5, "metallic": 0.0 }],
