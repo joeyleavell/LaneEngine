@@ -362,6 +362,33 @@ in place of `tonemap` (bloom and TAA off) that reads the frame's targets
 (`render.ViewInputs`) and writes the SDR image. A build that never sets one
 compiles none of it and records the same frame as before.
 
+### Volumetric fog
+
+Set `Lighting.fog_density` to extinction per world unit at `fog_height` (world Y).
+Zero disables all three passes. Positive `fog_falloff` lowers density exponentially
+above that height. Use zero falloff for uniform fog. `fog_albedo` is sRGB, and
+`fog_anisotropy` controls Henyey-Greenstein scattering (positive toward the light).
+`fog_distance` ends integration at a view depth of 64 by default. The sky and more
+distant surfaces receive that last slice. Sponza's `--fog` sets density to 0.022.
+
+- **Fog lighting** shades one sample per froxel in an 8 by 8 atlas of 64 logarithmic
+  depth slices. Each slice is one eighth of the target dimensions rounded up, capped
+  at 240 by 135. The two RGBA16F history images and the integrated volume together use
+  at most 47.5 MiB of texels, allocated on first use and retained when disabled.
+  Injection uses the ambient tint, the sun with a cascade comparison, and every light
+  listed in the sample's cluster with local atlas visibility, even when surface shading
+  is stochastic. Dense clusters therefore cost more. This is single scattering with
+  shadows from geometry. The medium itself does not cast shadows.
+- **Fog integration** walks each column front to back in compute. It integrates the
+  source and extinction analytically over the ray length of each segment. Injection
+  jitters the depth sample and reprojects the cell center before integration. The
+  default history weight is 0.875. Reduce `fog_history` for fast lights that leave
+  trails, or set it to zero to disable history and jitter. A camera cut, resize, graph
+  change or fog distance change resets history.
+- **Fog composition** samples the integrated volume at the surface depth with two
+  bilinear taps clamped inside their slices. HDR blending adds the scattered radiance
+  to the attenuated scene after stochastic lighting and before bloom.
+
 ### Environment and post-processing
 
 - **Image-based lighting.** Set `Desc.environment` to a square octahedral image of linear RGB floats, in row order with +Z at the center and the same axes as `data.fold_normal`. The source only needs to live through `create`. An empty image selects the built-in daylight sky. At startup the CPU bakes a 256-square probe with GGX specular levels 0 through 4 and cosine-weighted diffuse at level 5. The shader uses a split-sum BRDF fit and samples level 0 for the sky. The probe stays fixed when the direct sun moves.

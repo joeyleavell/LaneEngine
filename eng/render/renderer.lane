@@ -24,6 +24,7 @@ import eng.render.shaders.culling;
 import eng.render.shaders.deferred;
 import eng.render.shaders.clustered;
 import eng.render.shaders.ao;
+import eng.render.shaders.fog;
 import eng.render.shaders.aa;
 import eng.render.shaders.post;
 import eng.render.shaders.shadows;
@@ -279,6 +280,13 @@ pub struct Lighting
     ambient: u32 = 0xFFFFFFFF,      // tints the environment light (RGBA8, sRGB; alpha unused)...
     ambient_intensity: f32 = 1.0,   // ...times this (white at 1: the environment unchanged)
     exposure: f32 = 1.0,            // linear multiplier before the tone map
+    fog_density: f32 = 0.0,         // extinction per world unit at fog_height, zero disables
+    fog_height: f32 = 0.0,
+    fog_falloff: f32 = 0.1,
+    fog_distance: f32 = 64.0,
+    fog_anisotropy: f32 = 0.35,
+    fog_albedo: u32 = 0xFFEAEAEA,   // sRGB
+    fog_history: f32 = 0.875,
     bloom: f32 = 0.055,             // fraction of the blurred image
     tone_map: ToneMap = .aces,
     environment_intensity: f32 = 1.0,
@@ -483,6 +491,13 @@ pub struct Renderer
     prev_count: u32,
     temporal_ao: gpu.Pipeline,
     // Lighting.stochastic, made the first time it is on (make_stochastic)
+    fog_ready: bool,
+    fog_failed: bool,
+    fog_valid: bool,
+    fog_distance: f32,
+    fog_inject: gpu.Pipeline,
+    fog_integrate: gpu.Pipeline,
+    fog_apply: gpu.Pipeline,
     stoch_ready: bool,
     stoch_failed: bool,   // making them failed: stays off
     // The clusters' lists with everything stochastic lighting adds after them (visible
@@ -965,6 +980,53 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                 1,
             );
         }
+        case .fog_inject:
+        {
+            var local = gpu.range(r.scene, 0, size_of(data.LocalShadows));
+            var atlas = r.white;
+            if (r.graph_cfg.local_shadows)
+            {
+                local = local_part(r, 0, size_of(data.LocalShadows));
+                atlas = target(r, .local_atlas);
+            }
+            let size = fog.grid_size(r.width, r.height);
+            begin_screen(r, cmd, r.fog_inject, target(r, .fog_history), size * 8);
+            var push = gpu.push_constants(
+                fog.inject_vs,
+                lights_header,
+                t.lights,
+                t.cluster_counts,
+                t.cluster_lights,
+                gpu.range(
+                    up,
+                    offset_of(data.FrameUpload, cascades),
+                    u64(data.CASCADES) * size_of(data.Cascade),
+                ),
+                bitcast(tex2d<f32>, gpu.texture(target(r, .shadow_map))),
+                local,
+                bitcast(tex2d<f32>, gpu.texture(atlas)),
+                bitcast(sampler, r.shadow_cmp),
+                bitcast(tex2d<f32x4>, gpu.texture(target(r, .fog_previous))),
+                bitcast(sampler, r.linear_clamp),
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.draw(dev, cmd, 3, 1, 0, 0);
+            gpu.end_rendering(dev, cmd);
+        }
+        case .fog_integrate:
+        {
+            let size = fog.grid_size(r.width, r.height);
+            gpu.bind_pipeline(dev, cmd, r.fog_integrate);
+            var push = gpu.push_constants(
+                fog.integrate,
+                lights_header,
+                bitcast(tex2d<f32x4>, gpu.texture(target(r, .fog_history))),
+                bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .fog_volume))),
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, (size.x + 7) / 8, (size.y + 7) / 8, 1);
+        }
+        case .fog_apply: { record_fog(r, cmd, lights_header); }
         case .compose:
         {
             // Without the local atlas, any image and buffer: the flag keeps them unread.
@@ -1615,6 +1677,11 @@ fn update_graph(r: *Renderer)
         view = lit && r.view_pass != null,
         taa = lit && l.taa && r.view_pass == null,
         local_shadows = lit && l.local_shadows && r.local_size > 0,
+        fog = lit
+            && l.fog_density > 0.0
+            && r.view_pass == null
+            && !r.fog_failed
+            && (r.fog_ready || make_fog(r)),
         stochastic = lit
             && l.stochastic
             && !r.stoch_failed
@@ -1636,6 +1703,7 @@ fn update_graph(r: *Renderer)
     r.taa_valid = false;
     r.ao_valid = false;
     r.stoch_valid = false;
+    r.fog_valid = false;
     r.split_range = { .. };
 }
 
@@ -1647,6 +1715,8 @@ fn physical(r: *Renderer, res: u8) -> u8
     if (slot(r) == 0) { return res; }
     switch (bitcast(frame.Res, res))
     {
+        case .fog_previous: { return bitcast(u8, frame.Res.fog_history); }
+        case .fog_history: { return bitcast(u8, frame.Res.fog_previous); }
         case .ao_previous: { return bitcast(u8, frame.Res.ao_history); }
         case .ao_history: { return bitcast(u8, frame.Res.ao_previous); }
         case .sdr_previous: { return bitcast(u8, frame.Res.sdr_aa); }
@@ -2432,6 +2502,7 @@ fn make_targets(r: *Renderer) -> bool
     r.prev_count = 0;
     r.ao_valid = false;
     r.stoch_valid = false;
+    r.fog_valid = false;
     let dev = r.dev;
     let color_usage = gpu.ImageUsage{ color_target = 1, sampled = 1, copy_src = 1, .. };
     if (r.editor)
@@ -2532,6 +2603,7 @@ fn make_targets(r: *Renderer) -> bool
         {
             let stoch = i >= u32(bitcast(u8, frame.Res.stoch_tail))
                 && i <= u32(bitcast(u8, frame.Res.stoch_picks));
+            if (fog_target(i)) { continue; }
             if (stoch) { continue; }   // make_stoch_images
             var size = screen_size(r, i);
             if (i == u32(bitcast(u8, frame.Res.ao_depth)))
@@ -2578,6 +2650,7 @@ fn make_targets(r: *Renderer) -> bool
             r.targets[i] = img;
         }
     }
+    if (r.fog_ready && !make_fog_images(r)) { return false; }
     if (r.stoch_ready && !make_stoch_images(r)) { return false; }
     if (r.lit && !r.presenting)
     {
@@ -2768,6 +2841,7 @@ pub fn resize(r: *Renderer) -> bool
         {
             let stoch = i >= u32(bitcast(u8, frame.Res.stoch_tail))
                 && i <= u32(bitcast(u8, frame.Res.stoch_picks));
+            if (fog_target(i) && !r.fog_ready) { continue; }
             if (stoch && !r.stoch_ready) { continue; }
             gpu.destroy_image(r.dev, r.targets[i]);
         }
@@ -3334,6 +3408,7 @@ pub fn camera_cut(r: *Renderer)
     r.split_range = { .. };
     r.seen_valid = false;
     r.range_since = r.frame;
+    r.fog_valid = false;
     r.taa_valid = false;
     r.prev_count = 0;
     r.ao_valid = false;
@@ -3485,7 +3560,26 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
         f32x4(0.0, 0.0, 1.0, 0.0),
         f32x4(2.0 * jitter.x / f32(r.width), 2.0 * jitter.y / f32(r.height), 0.0, 1.0),
     );
+    let grid = fog.grid_size(r.width, r.height);
+    let history = select(
+        r.fog_valid && r.fog_distance == l.fog_distance,
+        clamp(l.fog_history, 0.0, 0.98),
+        0.0,
+    );
     up.lighting = {
+        fog = f32x4(
+            clamp(l.fog_density, 0.0, 10.0),
+            l.fog_height,
+            max(l.fog_falloff, 0.0),
+            clamp(l.fog_anisotropy, -0.95, 0.95),
+        ),
+        fog_color = f32x4(srgb_to_linear(l.fog_albedo), history),
+        fog_grid = f32x4(
+            f32(grid.x),
+            f32(grid.y),
+            log(1.0 + max(l.fog_distance, 1.0)) / 64.0,
+            select(history > 0.0, (f32((trunc(u32, r.frame) * 5) & 7) + 0.5) / 8.0, 0.5),
+        ),
         jitter = f32x4(jitter, r.prev_jitter),
         prev_view_proj = r.prev_view_proj,
         inv_view_proj = camera.inverse(shift * view.view_proj),
@@ -3738,6 +3832,8 @@ pub fn end_frame(r: *Renderer, view: data.View) -> bool
         r.prev_thin = r.lighting.ao_thin_occluders;
         r.prev_power = r.lighting.ao_power;
         r.ao_valid = r.graph_cfg.ao && r.lighting.temporal_ao;
+        r.fog_valid = r.graph_cfg.fog;
+        r.fog_distance = r.lighting.fog_distance;
         r.stoch_valid = r.graph_cfg.stochastic;
     }
     r.slot_graph_gen[s] = r.graph_gen;

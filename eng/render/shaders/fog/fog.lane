@@ -1,0 +1,221 @@
+// 64 exponential depth slices packed into an 8x8 atlas. Clamp within a
+// slice before bilinear filtering so the neighbouring tiles never bleed in.
+import eng.render.data;
+import eng.render.shaders.common;
+import eng.render.shaders.deferred;
+import eng.render.shaders.clustered;
+import eng.render.shaders.local_shadows;
+import eng.render.shaders.shadows;
+
+pub fn grid_size(w: u32, h: u32) -> u32x2
+{
+    return u32x2(min((w + 7) / 8, u32(240)), min((h + 7) / 8, u32(135)));
+}
+
+spmd fn origin(size: uniform f32x2, k: varying u32) -> varying u32x2
+{
+    return u32x2(k & 7, k >> 3) * u32x2(u32(size.x), u32(size.y));
+}
+
+spmd fn lookup(
+    volume: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    size: uniform f32x2,
+    uv: varying f32x2,
+    slice: varying f32,
+) -> varying f32x4
+{
+    let z = clamp(slice, 0.0, 63.0);
+    let k = u32(z);
+    let j = min(k + 1, u32(63));
+    let xy = clamp(uv * size, f32x2(0.5), size - 0.5) / size;
+    let a = sample_lod(volume, smp, (xy + f32x2(f32(k & 7), f32(k >> 3))) * 0.125, 0.0);
+    let b = sample_lod(volume, smp, (xy + f32x2(f32(j & 7), f32(j >> 3))) * 0.125, 0.0);
+    return a + (b - a) * (z - f32(k));
+}
+
+// Henyey-Greenstein, with both directions pointing away from the camera/sample.
+spmd fn phase(g: uniform f32, cosine: varying f32) -> varying f32
+{
+    let q = max(1.0 + g * g - 2.0 * g * cosine, 0.0001);
+    return 0.07957747 * (1.0 - g * g) / (q * sqrt(q));
+}
+
+pub vertex inject_vs(
+    l: *const data.LightingHeader,
+    lights: []const data.Light,
+    counts: []const u32,
+    rows: []const u16,
+    cascades: []const data.Cascade,
+    shadow: tex2d<f32>,
+    local: *const data.LocalShadows,
+    atlas: tex2d<f32>,
+    cmp: sampler,
+    previous: tex2d<f32x4>,
+    smp: sampler,
+) -> common.FullscreenVaryings
+{
+    return { clip = common.triangle(vertex_id) };
+}
+
+pub fragment inject_fs(
+    l: *const data.LightingHeader,
+    lights: []const data.Light,
+    counts: []const u32,
+    rows: []const u16,
+    cascades: []const data.Cascade,
+    shadow: tex2d<f32>,
+    local: *const data.LocalShadows,
+    atlas: tex2d<f32>,
+    cmp: sampler,
+    previous: tex2d<f32x4>,
+    smp: sampler,
+    input: common.FullscreenVaryings,
+) -> common.FullscreenTargets
+{
+    let size = l.fog_grid.xy;
+    let p = u32x2(u32(input.clip.x), u32(input.clip.y));
+    let k = (p.y / u32(size.y)) * 8 + p.x / u32(size.x);
+    let cell = p - origin(size, k);
+    let uv = (f32x2(f32(cell.x), f32(cell.y)) + 0.5) / size;
+    let pixel = uv * f32x2(f32(l.size.x), f32(l.size.y));
+    // Undo the inverse projection's raster jitter for a stable grid.
+    let ray = common.ray(l, pixel + l.jitter.xy);
+    let forward = normalize(ray);
+    let step = l.fog_grid.z;
+    let depth = exp((f32(k) + l.fog_grid.w) * step) - 1.0;
+    let world = l.camera.xyz + ray * depth;
+    let sigma = l.fog.x * exp(clamp((l.fog.y - world.y) * l.fog.z, -20.0, 4.0));
+    var sun = 1.0;
+    if (l.flags.shadows == 1)
+    {
+        // No surface normal or slope bias in the medium.
+        if (depth <= l.splits.w)
+        {
+            let cascade = gather(cascades, shadows.cascade_of(l.splits, depth));
+            let pos = f32x4(world, 1.0);
+            let xy = f32x2(dot(cascade.row0, pos), dot(cascade.row1, pos)) * 0.25 + 0.25;
+            let border = 0.25 / f32(l.shadow_size);
+            let tap = cascade.params.zw + clamp(xy, f32x2(border), f32x2(0.5 - border));
+            sun = sample_cmp_lod(shadow, cmp, tap, dot(cascade.row2, pos), 0.0);
+        }
+    }
+    let g = l.fog.w;
+    var source = data.unpack_rgb9e5(l.ambient) * l.post.z
+        + l.sun_color.xyz * (sun * phase(g, dot(forward, l.sun_dir.xyz)));
+    let c = clustered.cluster_of(l.cluster, l.size, pixel, depth);
+    let count = gather(counts, c);
+    var i: u32 = 0;
+    while (i < count)
+    {
+        let row = u32(gather(rows, c * data.MAX_CLUSTER_LIGHTS + i));
+        let light = gather(lights, row);
+        let delta = light.pos_radius.xyz - world;
+        // Bound the inverse square singularity for samples crossing a bulb.
+        let falloff = min(deferred.falloff(light, delta), 16.0);
+        if (falloff > 0.0)
+        {
+            var vis = 1.0;
+            if (l.flags.local_shadows == 1)
+            {
+                if (light.info.shadows == 1)
+                {
+                    vis = local_shadows.local_visibility(
+                        local,
+                        atlas,
+                        cmp,
+                        row,
+                        light,
+                        world,
+                        f32x3(0.0),
+                        0.0,
+                    );
+                }
+            }
+            let cosine = dot(forward, delta) / max(length(delta), 0.00001);
+            source += data.unpack_rgb9e5(light.color) * (falloff * vis * phase(g, cosine));
+        }
+        i += 1;
+    }
+    var media = f32x4(source * l.fog_color.xyz * sigma, sigma);
+    if (l.fog_color.w > 0.0)
+    {
+        // Reproject the stable cell center, not the jittered lighting sample.
+        let center = l.camera.xyz + ray * (exp((f32(k) + 0.5) * step) - 1.0);
+        let clip = l.prev_view_proj * f32x4(center, 1.0);
+        let old = clip.xy / max(clip.w, 0.00001) * 0.5 + 0.5;
+        let z = log(1.0 + max(clip.w, 0.0)) / step;
+        if (z > 0.0 && z < 64.0 && old.x >= 0.0 && old.y >= 0.0 && old.x <= 1.0 && old.y <= 1.0)
+        {
+            let history = lookup(previous, smp, size, old, z - 0.5);
+            media += (history - media) * l.fog_color.w;
+        }
+    }
+    return { color = media };
+}
+
+// Exact integral of a constant source over ds, with a thin-medium limit.
+spmd fn segment(m: varying f32x4, ds: varying f32) -> varying f32x4
+{
+    let tau = m.w * ds;
+    let t = exp(-tau);
+    let weight = select(tau < 0.001, ds * (1.0 - 0.5 * tau), (1.0 - t) / max(m.w, 1.0e-12));
+    return f32x4(m.xyz * weight, t);
+}
+
+pub kernel integrate(
+    l: *const data.LightingHeader,
+    media: tex2d<f32x4>,
+    dst: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let size = l.fog_grid.xy;
+    let p = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    if (p.x < u32(size.x) && p.y < u32(size.y))
+    {
+        let pixel = (f32x2(f32(p.x), f32(p.y)) + 0.5) / size * f32x2(f32(l.size.x), f32(l.size.y));
+        let scale = length(common.ray(l, pixel + l.jitter.xy));
+        var sum = f32x3(0.0);
+        var trans = 1.0;
+        var start = 0.0;
+        for (k in u32(0)..64)
+        {
+            let xy = p + origin(size, k);
+            let m = load(media, xy);
+            let end = exp(f32(k + 1) * l.fog_grid.z) - 1.0;
+            let ds = (end - start) * scale;
+            let part = segment(m, ds);
+            sum += trans * part.xyz;
+            trans *= part.w;
+            store(dst, xy, f32x4(sum, trans));
+            start = end;
+        }
+    }
+}
+
+pub vertex fog_vs(
+    l: *const data.LightingHeader,
+    depth: tex2d<f32>,
+    volume: tex2d<f32x4>,
+    smp: sampler,
+) -> common.FullscreenVaryings
+{
+    return { clip = common.triangle(vertex_id) };
+}
+
+pub fragment fog_fs(
+    l: *const data.LightingHeader,
+    depth: tex2d<f32>,
+    volume: tex2d<f32x4>,
+    smp: sampler,
+    input: common.FullscreenVaryings,
+) -> common.FullscreenTargets
+{
+    let pixel = input.clip.xy;
+    let d = load(depth, u32x2(u32(pixel.x), u32(pixel.y)));
+    let z = log(1.0 + l.camera.w / max(d, 1.0e-12)) / l.fog_grid.z;
+    let uv = (pixel - l.jitter.xy) / f32x2(f32(l.size.x), f32(l.size.y));
+    let result = lookup(volume, smp, l.fog_grid.xy, uv, z - 1.0);
+    let clear = f32x4(0.0, 0.0, 0.0, 1.0);
+    return { color = clear + (result - clear) * min(z, 1.0) };
+}
