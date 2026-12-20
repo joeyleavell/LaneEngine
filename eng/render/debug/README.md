@@ -1,0 +1,43 @@
+# eng.render.debug
+
+View modes for the editor and other tools, kept out of the runtime renderer.
+Only tools import this module (the editor and `samples/lights`); a game that
+does not import it compiles none of its shaders, and the renderer's own
+shaders (compose, tone mapping, post) have no view-mode code at all.
+
+```
+let (made, ok) = debug.create(&r);         // after render.create: this module's own pipelines
+var views = made;
+defer debug.destroy(&views);               // before render.destroy
+debug.show(&views, &r, .world_normals);    // from the next end_frame on; .lit: the runtime frame
+```
+
+`show` hands the renderer a `render.ViewPass` (`render.set_view_pass`). While one
+is set, the frame graph lists a `view` pass in place of `tonemap`, with bloom and
+TAA off, after `compose`. It reads `render.ViewInputs` (the lighting header, the
+cluster counts, HDR, the G-buffer, depth, motion vectors and, with AO, the
+resolved visibility) and writes perceptual sRGB into the SDR target, which the
+display pass shows like a tone-mapped frame. The pass is recorded by this
+module, with its pipeline, from `shaders/views.lane`.
+
+| Mode | Shows |
+|---|---|
+| `.lit` | the runtime frame (no view pass) |
+| `.base_color`, `.roughness`, `.metallic` | G-buffer values (roughness filtered) |
+| `.world_normals` | normals mapped from signed to unsigned |
+| `.depth` | 10 / (10 + view distance) |
+| `.motion` | previous minus current pixel position in red and green, centered on 0.5, speed in blue saturating at 16 pixels per frame (the G-buffer writes motion vectors while it is shown) |
+| `.ao` | GTAO's resolved visibility (1 with AO off) |
+| `.cascades` | the lit frame, unexposed, tinted by shadow cascade |
+| `.clusters` | the lit frame, unexposed, under a heat map of each cluster's light count (64 = white) |
+
+Every mode but `.lit` bypasses exposure, tone mapping, bloom and TAA. The sky
+is black (white in `.ao`).
+
+The pipelines are the module's own: made by `create`, destroyed by `destroy`,
+never in the renderer's set, so changing a view mode's shader changes neither the
+renderer's pipelines nor a game's executable. (Neither has a pipeline cache yet:
+every pipeline is made from SPIR-V embedded in the executable. If one is added,
+tools should keep theirs apart.)
+
+`tests.lane` draws a white floor in every mode and checks the middle pixel.
