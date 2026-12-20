@@ -1,117 +1,211 @@
-// Separable 5-tap plane-distance + normal-aware spatial bilateral filter for
-// the sun shadow mask (RG8_UNORM: R = visibility, G = penumbra_px / 12).
-// Purely spatial (zero temporal lag/ghosting), fixed-cost/isochronous, and
-// guided by screen-space penumbra width so razor-sharp contacts stay crisp
-// while wide soft penumbrae become completely grain-free.
+// Each 16x16 output tile needs a four-pixel halo (two taps at stride two).
+// Horizontal results include the halo rows for the vertical pass. Keep both
+// visibility and penumbra width in shared memory until the final R8 store.
 
-import eng.render.data;
 import eng.render.shaders.common;
+import eng.render.data;
 
-pub vertex shadow_blur_vs(
-    lighting: *const data.LightingHeader,
+pub const BLUR_TILE: u32 = 16;
+const BLUR_HALO: u32 = 4;
+const BLUR_SPAN: u32 = BLUR_TILE + BLUR_HALO * 2;   // 24
+const BLUR_CELLS: u32 = BLUR_SPAN * BLUR_SPAN;      // 576
+const BLUR_H_COUNT: u32 = BLUR_TILE * BLUR_SPAN;    // 384
+const BLUR_GROUP: u32 = 256;
+
+spmd fn pack_rg8(a: varying f32, b: varying f32) -> varying u32
+{
+    let ia = u32(clamp(a, 0.0, 1.0) * 255.0 + 0.5);
+    let ib = u32(clamp(b, 0.0, 1.0) * 255.0 + 0.5);
+    return ia | (ib << 8);
+}
+
+spmd fn unpack_rg8(p: varying u32) -> varying f32x2
+{
+    return f32x2(f32(p & 0xFF), f32(p >> 8)) * (1.0 / 255.0);
+}
+
+spmd fn tile_pixel(slot: varying u32, origin: uniform u32x2, size: uniform u32x2) -> varying u32x2
+{
+    let x = origin.x + slot % BLUR_SPAN;
+    let y = origin.y + slot / BLUR_SPAN;
+    return u32x2(
+        min(max(x, BLUR_HALO) - BLUR_HALO, size.x - 1),
+        min(max(y, BLUR_HALO) - BLUR_HALO, size.y - 1),
+    );
+}
+
+pub kernel shadow_blur(
+    l: *const data.LightingHeader,
     src: tex2d<f32x2>,
     depth: tex2d<f32>,
     normal: tex2d<f32x2>,
-) -> common.FullscreenVaryings
+    dst: rwtex2d<f32>,
+) grid(2) group(256, 1)
 {
-    return { clip = common.triangle(vertex_id) };
-}
+    group_shared var visibility: [BLUR_CELLS]f32;
+    group_shared var width: [BLUR_CELLS]f32;
+    group_shared var nx: [BLUR_CELLS]f32;
+    group_shared var ny: [BLUR_CELLS]f32;
+    group_shared var nz: [BLUR_CELLS]f32;
+    group_shared var lds_z: [BLUR_CELLS]f32;
+    group_shared var horizontal: [BLUR_H_COUNT]u32;
+    group_shared var sg_minmax: [BLUR_GROUP / 4 * 2]u32;
 
-spmd fn filter_axis(
-    l: uniform *const data.LightingHeader,
-    src: uniform tex2d<f32x2>,
-    depth: uniform tex2d<f32>,
-    normal: uniform tex2d<f32x2>,
-    clip_xy: varying f32x2,
-    dir: uniform f32x2,
-) -> varying f32x4
-{
-    if (l.flags.shadows == 0) { return f32x4(1.0, 0.0, 0.0, 1.0); }
+    let tid = local_id.x;
+    let tx = tid & (BLUR_TILE - 1);
+    let ty = tid >> 4;
+    let gx0 = group_id.x * BLUR_TILE;
+    let gy0 = group_id.y * BLUR_TILE;
+    let gx = gx0 + tx;
+    let gy = gy0 + ty;
 
-    let p = u32x2(u32(clip_xy.x), u32(clip_xy.y));
-    let d0 = load(depth, p);
-    var out_v: f32 = 1.0;
-    var out_p: f32 = 0.0;
-    var active = d0 > 0.0;
-    while (active)
+    if (l.flags.shadows == 0)
     {
-        let s0 = load(src, p);
-        let z0 = l.camera.w / d0;
-        let n0 = data.unfold_normal(load(normal, p));
-        let ray0 = common.ray(l, clip_xy);
-        let pos0 = ray0 * z0;
-        let size = f32x2(f32(l.size.x), f32(l.size.y));
-        let ray_step = (l.inv_view_proj * f32x4(dir * 2.0 / size, 0.0, 0.0)).xyz;
-        let px_world = length(ray_step) * z0;
-        let inv_plane = 1.0 / max(px_world * 1.5, 0.01);
+        if (gx < l.size.x && gy < l.size.y) { store(dst, u32x2(gx, gy), 1.0); }
+        return;
+    }
 
-        let pen_px = s0.y * MAX_PENUMBRA_PX;
-        // Scale step stride gently (1..2 px) on wide penumbrae so 5+5 taps cover
-        // up to a 9x9 pixel footprint while staying 1-pixel tight on crisp contacts.
-        let stride = select(pen_px > 6.0, 2.0, 1.0);
-        let sigma = clamp(pen_px * 0.45, 0.65, 3.2);
-        let inv_2s2 = 0.5 / (sigma * sigma);
-
-        var sum_v = s0.x;
-        var sum_p = s0.y;
-        var sum_w: f32 = 1.0;
-        let edge = size - 1.0;
-
-        // 4 off-center taps (-2, -1, +1, +2) * stride: center already accumulated.
-        for (step in 1..3)
+    // Equal visibility over the entire halo survives any normalized weights.
+    // Reduce positive floats as bits, then combine the subgroup results.
+    var vmin: f32 = 2.0;
+    var vmax: f32 = 0.0;
+    for (k in u32(0)..3)
+    {
+        let slot = tid + k * BLUR_GROUP;
+        if (slot < BLUR_CELLS)
         {
-            let dist = f32(step) * stride;
-            let spatial = exp(-(dist * dist) * inv_2s2);
-            for (side in 0..2)
+            let p = tile_pixel(slot, u32x2(gx0, gy0), l.size);
+            let s = load(src, p);
+            vmin = min(vmin, s.x);
+            vmax = max(vmax, s.x);
+            scatter(visibility, slot, s.x);
+            scatter(width, slot, s.y);
+        }
+    }
+
+    let glo = reduce_min(bitcast(u32, vmin));
+    let ghi = reduce_max(bitcast(u32, vmax));
+    if (lane_id == 0)
+    {
+        sg_minmax[subgroup_id * 2] = glo;
+        sg_minmax[subgroup_id * 2 + 1] = ghi;
+    }
+    group_barrier();
+
+    var lo: uniform u32 = sg_minmax[0];
+    var hi: uniform u32 = sg_minmax[1];
+    for (g in u32(1)..BLUR_GROUP / lane_count)
+    {
+        lo = min(lo, sg_minmax[g * 2]);
+        hi = max(hi, sg_minmax[g * 2 + 1]);
+    }
+    if (lo == hi)
+    {
+        if (gx < l.size.x && gy < l.size.y) { store(dst, u32x2(gx, gy), bitcast(f32, lo)); }
+        return;
+    }
+
+    // For mixed tiles, decode each normal once and cache linear view depth.
+    for (k in u32(0)..3)
+    {
+        let slot = tid + k * BLUR_GROUP;
+        if (slot < BLUR_CELLS)
+        {
+            let p = tile_pixel(slot, u32x2(gx0, gy0), l.size);
+
+            let d = load(depth, p);
+            let n = data.unfold_normal(load(normal, p));
+            scatter(nx, slot, n.x);
+            scatter(ny, slot, n.y);
+            scatter(nz, slot, n.z);
+            scatter(lds_z, slot, select(d > 0.0, l.camera.w / max(d, 1.0e-30), 0.0));
+        }
+    }
+    group_barrier();
+
+    let size = f32x2(f32(l.size.x), f32(l.size.y));
+    // Run the same five taps along each axis. All lanes reach the barrier,
+    // including the unused lanes of partial tiles at the image boundary.
+    comptime for (axis in u32(0)..2)
+    {
+        let vertical = axis == 1;
+        let dir = select(vertical, f32x2(0.0, 1.0), f32x2(1.0, 0.0));
+        let ray_step = (l.inv_view_proj * f32x4(dir * 2.0 / size, 0.0, 0.0)).xyz;
+        let pitch = select(vertical, BLUR_SPAN, u32(1));
+        for (k in u32(0)..select(vertical, u32(1), u32(2)))
+        {
+            let h = tid + k * BLUR_GROUP + select(vertical, BLUR_HALO * BLUR_TILE, u32(0));
+            if (h < BLUR_H_COUNT)
             {
-                let off = select(side == 0, -dist, dist);
-                let q = clamp(clip_xy + dir * off, f32x2(0.0), edge);
-                let uq = u32x2(u32(q.x), u32(q.y));
-                let dq = load(depth, uq);
-                if (dq > 0.0)
+                let row = h >> 4;
+                let idx = row * BLUR_SPAN + BLUR_HALO + tx;
+                let z = gather(lds_z, idx);
+                var result = f32x2(1.0, 0.0);
+                if (z > 0.0)
                 {
-                    let zq = l.camera.w / dq;
-                    let actual_off = dot(q - clip_xy, dir);
-                    let pos_q = (ray0 + ray_step * actual_off) * zq;
-                    // Tangent-plane distance: 0 along grazing flat floors, large at silhouettes.
-                    let pd = dot(n0, pos_q - pos0) * inv_plane;
-                    let nq = data.unfold_normal(load(normal, uq));
-                    let nd = max(dot(n0, nq), 0.0);
-                    let nd2 = nd * nd;
-                    let nd4 = nd2 * nd2;
-                    let w = spatial * exp(-(pd * pd)) * (nd4 * nd4);
-                    let sq = load(src, uq);
-                    sum_v += sq.x * w;
-                    sum_p += sq.y * w;
-                    sum_w += w;
+                    var center = f32x2(gather(visibility, idx), gather(width, idx));
+                    if (vertical) { center = unpack_rg8(gather(horizontal, h)); }
+                    let pixel = clamp(
+                        f32x2(f32(gx), f32(gy0 + row) - f32(BLUR_HALO)),
+                        f32x2(0.0),
+                        size - 1.0,
+                    );
+                    let n = f32x3(gather(nx, idx), gather(ny, idx), gather(nz, idx));
+                    let inv_plane = 1.0 / max(length(ray_step) * z * 1.5, 0.01);
+                    // Project the center ray and its step once. Each tap then needs
+                    // only the depth difference and its clamped pixel offset.
+                    let plane = dot(n, common.ray(l, pixel + 0.5)) * inv_plane;
+                    let slope = dot(n, ray_step) * inv_plane;
+                    let pen = center.y * MAX_PENUMBRA_PX;
+                    let stride = select(pen > 6.0, u32(2), u32(1));
+                    let sigma = clamp(pen * 0.45, 0.65, 3.2);
+                    var sum = center;
+                    var weight: f32 = 1.0;
+                    comptime for (step in u32(1)..3)
+                    {
+                        let dist = u32(step) * stride;
+                        let spatial = exp(-0.5 * f32(dist * dist) / (sigma * sigma));
+                        comptime for (side in u32(0)..2)
+                        {
+                            let q = select(side == 0, idx - dist * pitch, idx + dist * pitch);
+                            let zq = gather(lds_z, q);
+                            let offset = select(side == 0, -f32(dist), f32(dist));
+                            let actual = clamp(
+                                offset,
+                                -dot(pixel, dir),
+                                dot(size - 1.0 - pixel, dir),
+                            );
+                            let pd = plane * (zq - z) + slope * actual * zq;
+                            let nq = f32x3(gather(nx, q), gather(ny, q), gather(nz, q));
+                            let nd = max(dot(n, nq), 0.0);
+                            let nd4 = nd * nd * nd * nd;
+                            let w = select(zq > 0.0, spatial * exp(-pd * pd) * nd4 * nd4, 0.0);
+                            var tap = f32x2(gather(visibility, q), gather(width, q));
+                            if (vertical)
+                            {
+                                let j = select(
+                                    side == 0,
+                                    h - dist * BLUR_TILE,
+                                    h + dist * BLUR_TILE,
+                                );
+                                tap = unpack_rg8(gather(horizontal, j));
+                            }
+                            sum += tap * w;
+                            weight += w;
+                        }
+                    }
+                    result = sum / weight;
+                }
+                if (!vertical)
+                {
+                    scatter(horizontal, h, pack_rg8(result.x, result.y));
+                }
+                else if (gx < l.size.x && gy < l.size.y)
+                {
+                    store(dst, u32x2(gx, gy), result.x);
                 }
             }
         }
-        out_v = sum_v / sum_w;
-        out_p = sum_p / sum_w;
-        active = false;
+        if (!vertical) { group_barrier(); }
     }
-    return f32x4(out_v, out_p, 0.0, 1.0);
-}
-
-pub fragment shadow_blur_x_fs(
-    lighting: *const data.LightingHeader,
-    src: tex2d<f32x2>,
-    depth: tex2d<f32>,
-    normal: tex2d<f32x2>,
-    input: common.FullscreenVaryings,
-) -> common.FullscreenTargets
-{
-    return { color = filter_axis(lighting, src, depth, normal, input.clip.xy, f32x2(1.0, 0.0)) };
-}
-
-pub fragment shadow_blur_y_fs(
-    lighting: *const data.LightingHeader,
-    src: tex2d<f32x2>,
-    depth: tex2d<f32>,
-    normal: tex2d<f32x2>,
-    input: common.FullscreenVaryings,
-) -> common.FullscreenTargets
-{
-    return { color = filter_axis(lighting, src, depth, normal, input.clip.xy, f32x2(0.0, 1.0)) };
 }
