@@ -128,9 +128,9 @@ ao_depth        compute    depth → linear view depth at full to 1/16 resolutio
 shadow × 4      graphics   the shadow atlas, one quarter per cascade ← the cascade's draws, positions only
 gtao            graphics   depth, normals, STBN and the depth levels -> visibility and view depth
 temporal_ao     graphics   current AO, depth and previous AO -> resolved AO and current depth
-sun_shadow      graphics   Hard/PCF -> R8 visibility, PCSS -> RG8 visibility and width
+sun_shadow      graphics   PCSS only, RG8 visibility and width
 shadow_blur     compute    PCSS only, both bilateral filter axes -> R8 visibility
-compose         graphics   G-buffer, shadow mask, lights, clusters, AO, environment -> linear HDR
+compose         graphics   G-buffer, shadow atlas or PCSS mask, lights, clusters, AO, environment -> linear HDR
 bloom_down x5   graphics   HDR -> half through 1/32 resolution
 bloom_up x4     graphics   tent reconstruction with detail from each finer level
 tonemap         graphics   HDR and bloom -> perceptual sRGB SDR
@@ -220,8 +220,8 @@ The lights sample accepts `--rgba16f` and `--float-probe` independently. Use `--
 - **Stable:** each cascade is a bounding sphere of its slice of the view frustum, whose radius depends only on the slice's depths and the projection (rounded up to 1/16 unit), so its texels keep their size as the camera turns; its center, across the sun, moves in whole texels, so the edges of shadows stay still as the camera moves (`eng.render.cascades`, tested).
 - **Culled on the GPU:** each cascade's `FrameHeader` holds its orthographic matrix as the view, so `shaders/culling`'s three kernels run unchanged per cascade: the cascade's frustum culls, and its texel size picks the LOD (an orthographic matrix's depth row is constant, which makes the cull kernel's "pixels per unit" the cascade's texels per unit). The box reaches 200 units toward the sun past the sphere for casters outside it, and depth clamp flattens anything beyond.
 - **Drawn depth only:** `shadows.shadow_vs` reads the 8-byte positions stream and nothing else of a vertex; one indirect multi-draw per cascade into its quarter of the atlas (the render area and viewport).
-- **Sun shadow mode** is selected with `render.Lighting.sun_shadow_mode` or the editor's Render Settings > Shadows selector. Scenes store `"sun_shadow_mode"` as `"hard"`, `"pcf"` or `"pcss"`. Older scenes default to PCSS. Try `samples/lights` with `--hard`, `--pcf` or `--pcss`. Three fragment pipelines specialize the same projection, slope-scaled normal offset, receiver-plane bias and distance fade at compile time.
-- **Hard** uses one nearest depth comparison and ignores `shadow_softness`. **PCF** uses a circular 12-tap Vogel disk rotated by frame-locked STBN slice 0. Softness from 0 to 0.06 scales its radius from 1 to 3 texels, with 1.5 at the default. Both modes blend adjacent cascades over the last 10% of each split and fit only that overlap. They skip blocker search, promotion and the SDSM softness floor, writing directly to `shadow_mask` without filter passes or scratch-image barriers.
+- **Sun shadow mode** is selected with `render.Lighting.sun_shadow_mode` or the editor's Render Settings > Shadows selector. Scenes store `"sun_shadow_mode"` as `"hard"`, `"pcf"` or `"pcss"`. Older scenes default to PCSS. Try `samples/lights` with `--hard`, `--pcf` or `--pcss`. All modes share the same projection, slope-scaled normal offset, receiver-plane bias and distance fade.
+- **Hard** uses one nearest depth comparison and ignores `shadow_softness`. **PCF** uses a circular 12-tap Vogel disk rotated by frame-locked STBN slice 0. Softness from 0 to 0.06 scales its radius from 1 to 3 texels, with 1.5 at the default. Both modes blend adjacent cascades over the last 10% of each split and fit only that overlap. Specialized `compose` pipelines sample the atlas directly using the reconstructed world position and normal. Visibility stays in floating point. The GPU profiler includes sampling in lighting and omits both `sun_shadow` and `shadow_blur`.
 - **PCSS (default)** runs `sun_shadow` followed by one `shadow_blur` dispatch. `sun_shadow` runs a fixed 9-load blocker search (1 center tap in cascade `k0` + 8 Vogel-disk taps in the single coarse cascade covering the search radius, 33% wider than max penumbra) and a fixed 12-load single-cascade stochastic-bilinear Vogel-disk PCF (with slope-scaled normal offset, analytic receiver-plane depth bias, nested cascade promotion, and static STBN slice-0 blue noise), outputting `RG8_UNORM` `(visibility, penumbra_px)`. `shadow_blur` filters 16×16 output tiles at native resolution. A four-pixel halo covers the widest five-tap stride on each axis. Tiles with uniform visibility including the halo skip depth and normal reads. Other tiles share linear depth and decoded normals for the tangent-plane and normal-aware Gaussian weights. The horizontal RG8 result stays in workgroup memory for the vertical filter, which writes R8 visibility. `compose` reads the filtered shadow mask with a single `load`. SDSM floors cascade 3's far split to preserve the full PCSS penumbra budget on close pans, and shadows fade smoothly over the last 10% of `Lighting.shadow_distance`.
 
 Shadows off (`Lighting.shadows = false`) drops cascade culling, depth range, shadow draws, mask generation and filtering. Lighting uses full visibility.
@@ -229,6 +229,24 @@ Shadows off (`Lighting.shadows = false`) drops cascade culling, depth range, sha
 | Cascades (debug view) | Light count per cluster (debug view) |
 |---|---|
 | ![cascades](lights-cascades.png) | ![clusters](lights-clusters.png) |
+
+### Inline sun shadow benchmark
+
+Run `samples/lights --bench` with `--hard`, `--pcf` or `--pcss`. These GPU times in milliseconds compare the standalone mask at `941d905` with inline Hard and PCF on a Radeon RX 7900 XTX at 1920×1080, with 40,000 objects plus the ground. Each cell shows before → after, taking the median of five runs per version, each with 40 warm-up and 150 measured frames. Shading sums the reported pass medians for sun visibility, filtering and compose within each run. The full frame is timed separately.
+
+| Mode | Moving lights | Shading (ms) | GPU frame (ms) |
+|---|---:|---:|---:|
+| Hard | 0 | 0.090 → 0.077 | 1.692 → 1.691 |
+| Hard | 1,000 | 0.439 → 0.415 | 2.093 → 2.006 |
+| Hard | 10,000 | 0.750 → 0.678 | 2.732 → 2.535 |
+| PCF | 0 | 0.146 → 0.134 | 1.850 → 1.729 |
+| PCF | 1,000 | 0.499 → 0.457 | 2.147 → 2.068 |
+| PCF | 10,000 | 0.811 → 0.717 | 2.825 → 2.565 |
+| PCSS | 0 | 0.300 → 0.304 | 1.838 → 1.894 |
+| PCSS | 1,000 | 0.652 → 0.650 | 2.456 → 2.517 |
+| PCSS | 10,000 | 0.931 → 0.926 | 2.857 → 2.929 |
+
+Hard and PCF reduced shading time at every light count. PCSS retained its separate passes and shading stayed within 0.005 ms. Its full frame measured 0.056–0.072 ms slower. Other pass timings varied between runs, so the full-frame differences cannot be attributed entirely to shading.
 
 ### Measured before HDR, IBL and GTAO
 

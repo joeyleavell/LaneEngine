@@ -19,7 +19,9 @@ pub vertex shade_vs(
     normal: tex2d<f32x2>,
     material: tex2d<f32>,   // metalness
     depth: tex2d<f32>,
-    shadow_mask: tex2d<f32>,
+    shadow: tex2d<f32>,     // filtered mask for PCSS, cascade atlas for Hard/PCF
+    cascades: []const data.Cascade,
+    stbn: tex2d<f32>,
     ao: tex2d<f32x2>,
     env: tex2d<f32x4>,
     smp: sampler,
@@ -91,38 +93,39 @@ spmd fn heat(t: varying f32) -> varying f32x3
     );
 }
 
-pub fragment shade_fs(
-    lighting: *const data.LightingHeader,
-    lights: []const data.Light,
-    cluster_counts: []const u32,
-    cluster_lights: []const u16,
-    albedo: tex2d<f32x4>,
-    normal: tex2d<f32x2>,
-    material: tex2d<f32>,   // metalness
-    depth: tex2d<f32>,
-    shadow_mask: tex2d<f32>,
-    ao: tex2d<f32x2>,
-    env: tex2d<f32x4>,
-    smp: sampler,
-    input: common.FullscreenVaryings,
-) -> common.FullscreenTargets
+spmd fn shade(
+    comptime mode: shadows.SunShadowMode,
+    lighting: uniform *const data.LightingHeader,
+    lights: uniform []const data.Light,
+    cluster_counts: uniform []const u32,
+    cluster_lights: uniform []const u16,
+    albedo: uniform tex2d<f32x4>,
+    normal: uniform tex2d<f32x2>,
+    material: uniform tex2d<f32>,   // metalness
+    depth: uniform tex2d<f32>,
+    shadow: uniform tex2d<f32>,
+    cascades: uniform []const data.Cascade,
+    stbn: uniform tex2d<f32>,
+    ao: uniform tex2d<f32x2>,
+    env: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    pixel: varying f32x2,
+) -> varying f32x4
 {
     let l = lighting;
     // the fragment's position: its pixel's center
-    let p = u32x2(u32(input.clip.x), u32(input.clip.y));
+    let p = u32x2(u32(pixel.x), u32(pixel.y));
     let d = load(depth, p);
     if (d <= 0.0)
     {
-        if (l.ao.w > 0.0) { return { color = f32x4(1.0) }; }
-        return {
-            color = f32x4(
-                min(
-                    probe(env, smp, normalize(common.ray(l, input.clip.xy)), 0.0) * l.post.z,
-                    f32x3(65024.0, 65024.0, 64512.0),
-                ),
-                1.0,
+        if (l.ao.w > 0.0) { return f32x4(1.0); }
+        return f32x4(
+            min(
+                probe(env, smp, normalize(common.ray(l, pixel)), 0.0) * l.post.z,
+                f32x3(65024.0, 65024.0, 64512.0),
             ),
-        };
+            1.0,
+        );
     }   // reverse-Z: nothing drawn here
     let a = load(albedo, p);
     let n = data.unfold_normal(load(normal, p));
@@ -132,24 +135,26 @@ pub fragment shade_fs(
 
     // The pixel's world position, from its depth.
     let size = f32x2(f32(l.size.x), f32(l.size.y));
-    let ndc = (f32x2(input.clip.x, input.clip.y) / size) * 2.0 - 1.0;
+    let ndc = (f32x2(pixel.x, pixel.y) / size) * 2.0 - 1.0;
     let h = l.inv_view_proj * f32x4(ndc, d, 1.0);
     let world = h.xyz / h.w;
     let view_depth = l.camera.w / d;
     let v = normalize(l.camera.xyz - world);
 
-    // The sun (pre-filtered isochronous PCSS shadow mask).
+    // The pipeline specializes the sun lookup.
     var sun = 1.0;
-    if (l.flags.shadows == 1) { sun = load(shadow_mask, p); }
+    comptime if (mode == shadows.SunShadowMode.pcss)
+    {
+        if (l.flags.shadows == 1) { sun = load(shadow, p); }
+    }
+    else
+    {
+        sun = shadows.direct_visibility(mode, l, cascades, shadow, stbn, p, world, n, view_depth);
+    }
     var color = brdf(n, v, l.sun_dir.xyz, base, roughness, metalness) * l.sun_color.xyz * sun;
 
     // The lights of the pixel's cluster.
-    let cluster = clustered.cluster_of(
-        l.cluster,
-        l.size,
-        f32x2(input.clip.x, input.clip.y),
-        view_depth,
-    );
+    let cluster = clustered.cluster_of(l.cluster, l.size, f32x2(pixel.x, pixel.y), view_depth);
     let count = gather(cluster_counts, cluster);
     let first = cluster * data.MAX_CLUSTER_LIGHTS;
     var i: u32 = 0;
@@ -171,7 +176,7 @@ pub fragment shade_fs(
 
     var visibility = 1.0;
     if (l.ao.x > 0.0 && l.ao.y > 0.0) { visibility = load(ao, p).x; }
-    if (l.ao.w > 0.0) { return { color = f32x4(f32x3(visibility), 1.0) }; }
+    if (l.ao.w > 0.0) { return f32x4(f32x3(visibility), 1.0); }
     // The environment, tinted by the ambient color (white at 1: unchanged).
     let ambient = data.unpack_rgb9e5(l.ambient);
     color += indirect(env, smp, n, v, base, roughness, metalness, visibility, l.ao_shape)
@@ -198,10 +203,130 @@ pub fragment shade_fs(
     {
         color = color * 0.25 + heat(f32(count) / 64.0) * 0.75;
     }
-    return { color = f32x4(color, 1.0) };
+    return f32x4(color, 1.0);
 }
 
 spmd fn sun_in_range(l: uniform *const data.LightingHeader, depth: varying f32) -> varying bool
 {
     return depth <= l.splits.w;
+}
+
+pub fragment shade_pcss(
+    lighting: *const data.LightingHeader,
+    lights: []const data.Light,
+    cluster_counts: []const u32,
+    cluster_lights: []const u16,
+    albedo: tex2d<f32x4>,
+    normal: tex2d<f32x2>,
+    material: tex2d<f32>,   // metalness
+    depth: tex2d<f32>,
+    shadow: tex2d<f32>,
+    cascades: []const data.Cascade,
+    stbn: tex2d<f32>,
+    ao: tex2d<f32x2>,
+    env: tex2d<f32x4>,
+    smp: sampler,
+    input: common.FullscreenVaryings,
+) -> common.FullscreenTargets
+{
+    return {
+        color = shade(
+            shadows.SunShadowMode.pcss,
+            lighting,
+            lights,
+            cluster_counts,
+            cluster_lights,
+            albedo,
+            normal,
+            material,
+            depth,
+            shadow,
+            cascades,
+            stbn,
+            ao,
+            env,
+            smp,
+            input.clip.xy,
+        ),
+    };
+}
+
+pub fragment shade_hard(
+    lighting: *const data.LightingHeader,
+    lights: []const data.Light,
+    cluster_counts: []const u32,
+    cluster_lights: []const u16,
+    albedo: tex2d<f32x4>,
+    normal: tex2d<f32x2>,
+    material: tex2d<f32>,   // metalness
+    depth: tex2d<f32>,
+    shadow: tex2d<f32>,
+    cascades: []const data.Cascade,
+    stbn: tex2d<f32>,
+    ao: tex2d<f32x2>,
+    env: tex2d<f32x4>,
+    smp: sampler,
+    input: common.FullscreenVaryings,
+) -> common.FullscreenTargets
+{
+    return {
+        color = shade(
+            shadows.SunShadowMode.hard,
+            lighting,
+            lights,
+            cluster_counts,
+            cluster_lights,
+            albedo,
+            normal,
+            material,
+            depth,
+            shadow,
+            cascades,
+            stbn,
+            ao,
+            env,
+            smp,
+            input.clip.xy,
+        ),
+    };
+}
+
+pub fragment shade_pcf(
+    lighting: *const data.LightingHeader,
+    lights: []const data.Light,
+    cluster_counts: []const u32,
+    cluster_lights: []const u16,
+    albedo: tex2d<f32x4>,
+    normal: tex2d<f32x2>,
+    material: tex2d<f32>,   // metalness
+    depth: tex2d<f32>,
+    shadow: tex2d<f32>,
+    cascades: []const data.Cascade,
+    stbn: tex2d<f32>,
+    ao: tex2d<f32x2>,
+    env: tex2d<f32x4>,
+    smp: sampler,
+    input: common.FullscreenVaryings,
+) -> common.FullscreenTargets
+{
+    return {
+        color = shade(
+            shadows.SunShadowMode.pcf,
+            lighting,
+            lights,
+            cluster_counts,
+            cluster_lights,
+            albedo,
+            normal,
+            material,
+            depth,
+            shadow,
+            cascades,
+            stbn,
+            ao,
+            env,
+            smp,
+            input.clip.xy,
+        ),
+    };
 }
