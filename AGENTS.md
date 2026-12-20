@@ -36,3 +36,10 @@ LaneEngine is a game engine written in Lane (`C:\Development\Lane`). Read
   messages.
 - If the user's `editor.exe` is running, linking it fails ("permission
   denied"). Don't stop processes you didn't start; build in a worktree instead.
+
+## Editor UI text
+
+- Labels, captions, headers, buttons and options start with a capital letter
+  and keep the rest as written: "Cast shadows", "Cluster near", "LOD px",
+  "sRGB". Only a line that continues the sentence of the line above it starts
+  lower case.
