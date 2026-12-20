@@ -249,7 +249,7 @@ plus F0), so the history holds light rather than texture. The exact lights, the
 sun and the environment never enter a history. `stochastic_resolve`
 (`shaders/deferred/stochastic.lane`), right after compose:
 
-- takes the mean and standard deviation of the 3x3 neighbours at the pixel's depth
+- takes the mean of the 3x3 neighbours at the pixel's depth
   with the same exact lights: each froxel picks its own four, so its sampled part is a
   different sum of lights. Compose tags sampled pixels with a hash of the froxel's exact
   rows (`deferred.exact_tag`, in the tail's alpha), and history taps with another tag are
@@ -258,7 +258,10 @@ sun and the environment never enter a history. `stochastic_resolve`
   raster jitter only moves samples within the pixel), from the pixel's own texel
   when it is still and bilinearly in motion, dropping taps whose view depth (the
   temporal AO's history) disagrees;
-- clamps it to the mean ± 1.5 standard deviations;
+- does not clamp it to the neighbours: a 3x3 window of sampled pixels rarely holds the
+  rare bright samples a history has seen, so clamping darkened the image froxel by froxel
+  (in the stress scene, 3.2 levels of bias and froxel-shaped patches); changed light fades
+  out over the 16 frames instead;
 - blends in the frame with weight 1 / age, up to 16 frames; young pixels blend
   the neighbours' mean instead of their own sample;
 - multiplies the reflectance back and adds the result to HDR (blending one, one),

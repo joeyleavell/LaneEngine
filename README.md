@@ -206,3 +206,23 @@ reference (-2.7 levels on average), around glossy highlights of the bright light
 the strings and in froxel-shaped patches. Without the resolve's history clamp the still
 view's bias falls to 1.96 and its block error to 1.71: the clamp, against a 3x3
 neighbourhood that rarely contains the rare bright samples, is the first thing to fix.
+
+The resolve no longer clamps its history, and `distribute` keeps a froxel's exact lights
+from frame to frame unless another light is twice as important (a change of exact lights
+restarts the froxel's history: in motion that was large-scale flicker). `--noise` (error,
+bias, 16x16 block error, 16x16 flicker), before / after; the reference's own 16x16 flicker
+in brackets:
+
+| Case | Error | Bias | Block error | Block flicker |
+|---|---:|---:|---:|---:|
+| Stress, still view 0 | 3.97 / 2.79 | 3.20 / 1.92 | 6.29 / 1.54 | 0.207 / 0.176 (0.090) |
+| Stress, view 1, lights moving | 2.73 / 2.52 | 1.65 / 1.33 | 3.74 / 3.61 | 0.199 / 0.154 (0.196) |
+| Stress, camera path from 0 | 5.07 / 5.12 | 1.91 / 1.73 | 5.44 / 5.45 | 3.84 / 3.82 (3.72) |
+| Stress, camera path from 8 | 2.60 / 2.52 | 0.86 / 0.76 | 2.78 / 4.06 | 1.52 / 1.45 (1.48) |
+| 1,000 lights, still | 0.55 / 0.51 | 0.43 / 0.37 | 0.66 / 0.27 | 0.050 / 0.049 (0.040) |
+| 1,000 lights, camera path | 0.76 / 0.74 | 0.23 / 0.21 | 0.63 / 0.50 | 1.78 / 1.78 (1.79) |
+
+Without the clamp, light that moved lingers for up to 16 frames (the block error on the
+second camera path). Shortening the history where it strays from its neighbours cut that,
+but still frames lost more than motion gained (the rare bright samples make every history
+stray), so it is not in.
