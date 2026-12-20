@@ -93,5 +93,30 @@ levels per channel. A still image cannot measure flicker.
 | 10,000 | 7,329 | 0.158 / 2.668 | 7.099 / 0.379 | 9.250 / 4.864 | 9.736 / 5.839 | 2.05 |
 
 The reference drops rows after 256 intersections per froxel. Above 256 scene lights,
-differences can therefore include missing reference lights. At 10,000 lights building
-the distribution accounts for over half the prototype's median frame time.
+differences can therefore include missing reference lights. At 10,000 lights the original serial
+distribution build accounted for over half the prototype's median frame time.
+
+### Parallel 4+4 distribution build
+
+The stochastic path now assigns a subgroup to each froxel. To reproduce the comparison,
+build Sponza at `c94bd4e` (serial with the isolated cluster timer) and at the parallel
+revision. Run the `--bench --lights $n --stochastic` command above for both builds.
+The cluster timer excludes frustum culling and is a subset of the combined timing.
+
+Radeon RX 7900 XTX, 1920x1080, 120 warm-up frames and one 2,880-frame loop per run.
+Pairs are **serial / parallel** in ms. Both runs use the same four exact lights,
+four stochastic evaluations and 64-slot distribution. Compare frame times within
+this table, as shadow timings differed from the earlier reference benchmark.
+
+| Lights | Build median | Build p95 | Median speedup | GPU frame median | GPU frame p95 |
+|---:|---:|---:|---:|---:|---:|
+| 43 | 0.043 / 0.015 | 0.045 / 0.017 | 2.9x | 3.438 / 3.390 | 4.470 / 4.475 |
+| 250 | 0.103 / 0.026 | 0.120 / 0.029 | 4.0x | 3.570 / 3.308 | 4.567 / 4.528 |
+| 1,000 | 0.319 / 0.062 | 0.392 / 0.074 | 5.1x | 4.030 / 3.549 | 4.823 / 4.567 |
+| 10,000 | 2.762 / 0.444 | 3.577 / 0.569 | 6.2x | 6.736 / 4.541 | 8.390 / 5.279 |
+
+Parallel accumulation changes floating-point addition order and can move a sample
+across a weight boundary. Across the four 64-frame bookmark 0 comparisons, the largest
+mean absolute RGB difference was 0.00471 on a 0-255 scale. At 10,000 lights, first
+frames across all six bookmarks differed by at most 0.00406 on average per channel
+per view. Individual channel differences reached 58. These checks cover stills only.

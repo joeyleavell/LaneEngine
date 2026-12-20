@@ -212,10 +212,14 @@ The prototype counts all intersecting lights, including beyond 256. Up to eight 
 retain the reference list and shading order. Denser froxels reuse the list storage for
 four exact rows and a 64-slot table of weighted draws from the remaining lights.
 
-One lane per froxel scans visible lights twice for dense cells. The first scan ranks by
-luminance times a range window over squared distance to the box, softened near zero.
-Ties prefer earlier rows. The second uses a random offset per frame and froxel and
-64 evenly spaced positions in the tail's cumulative weight distribution. Each slot
+One subgroup builds each froxel. Lanes scan contiguous ranges of visible lights,
+ranking by luminance times a range window over squared distance to the box, softened
+near zero. Four subgroup reductions merge the lanes' sorted lists of four winners.
+Ties prefer earlier rows. Each lane sums the weights it evicted and the weights of
+its remaining candidates outside the global top four. An ordered prefix sum divides
+the 64 tail slots among lanes. Each lane revisits its own range to fill its slots
+in light order using the same random offset per frame and froxel. The resulting
+draws are evenly spaced in the tail's cumulative weight distribution. Each slot
 carries a row and the correction `sum(weights) / (4 * weight)`. A pixel uses blue noise
 to choose a common offset within each quarter of the table and evaluates those four
 slots, allowing repeated rows. This bounds local evaluations at eight. Distribution
