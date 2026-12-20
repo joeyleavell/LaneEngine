@@ -229,3 +229,7 @@ Run from the engine root with sync validation enabled. This opens Sample, draws 
 ~~~
 
 Submit the outgoing frame before closing the old database. Its atlas, previews and streamed textures can still be referenced by that frame. The database waits for submitted GPU work before freeing them.
+
+## Build status
+
+The status bar's last field is the Lane build coordinator (`lane serve`) of the engine's source folder, when one runs ([build_status.lane](build_status.lane)): the build in progress, the latest result and its error count, or "Build N ready: restart the editor to use it" when this editor runs from an older working build (`lane-out\builds\<id>\`). Start one with `lane request build` from the engine root, or F7 in FastIDE.
