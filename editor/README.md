@@ -215,3 +215,7 @@ duplicate or delete is one undo step.
 
 The window's icon (taskbar, Alt+Tab) is `editor/icon.lane`, generated with the
 files in `docs/branding/` by `python tools/icon.py` (needs Pillow).
+
+## Arena Play
+
+Open [Arena.lproject](../games/arena/Arena.lproject) for the compiled Arena game. Its editor.gameplay setting selects the adapter in arena.lane. Other projects retain the spinning preview. [Arena authoring and controls](../games/arena/README.md#edit-and-play) describes the named roots, Inspector and paused single-step button.
