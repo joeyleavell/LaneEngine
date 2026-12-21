@@ -118,6 +118,8 @@ window.set_cursor(&w, ui.cursor(&gui));                 // resize arrows over th
   `menus.lane` adds `menu_item_key(text, key, enabled)` (a shortcut on the right),
   `menu_caption`, `open_popup_at(label, anchor)` / `toggle_popup` (a pop-up opened
   by any button or a right-click at the mouse) and `popup_is_open`.
+  A row `menu_submenu(text)` opens a side menu while the mouse is on it; draw
+  it after the pop-up's `end_popup` with `begin_submenu(text)` .. `end_popup`.
 - **Searchable lists**: `begin_search_popup(label, &list, w)` is a pop-up with a
   search field that has the keyboard while it is open; `search_item(&list, text,
   icon, hint)` rows hide unless the text or the hint holds what is typed (case

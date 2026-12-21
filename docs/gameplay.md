@@ -204,6 +204,8 @@ Next measure save-to-first-changed-tick latency, link compiler diagnostics into 
 
 Phase 8: a game is a project of its own, outside the engine repository, and the editor does not compile any game in.
 
+File > Samples is a side menu of the bundled games and samples. A game whose working build came from another Lane compiler (each build records `.compiler` and `.compiler-path`) is rebuilt with the compiler that built the editor before it loads: `lane request <game> build` from that compiler replaces a coordinator running another one.
+
 ~~~text
 LaneEngine/
   eng/  editor/  project.lane        engine modules and the editor; no game targets
