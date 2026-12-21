@@ -80,6 +80,43 @@ found. Bodies outside the bounds go to the border cells.
 - Pick `cell` about the reach of a query plus the largest body: in Arena (reach 0.64)
   1.0 beat 1.5 and 2.0 at every load.
 
+## Queries at a glance
+
+| Want | Level (static) | Grid (moving bodies) |
+|---|---|---|
+| first hit of many rays, sphere or capsule sweeps | `nearest_batch` | `grid_nearest_batch` |
+| first hit of one | `raycast`, `sweep`, `nearest` | `grid_nearest` |
+| every hit of one ray or sweep, nearest first | `all_hits` | |
+| overlap of many shapes (first one each) | `nearest_batch` with zero motion | `grid_nearest_batch` with zero motion |
+| everything one shape overlaps | `overlap_all` (by t, then primitive) | `grid_overlap_all` (by row) |
+| who entered and left trigger volumes | `update_triggers` (level triggers against grid bodies) | |
+
+Batches read query rows as columns (`Queries`: x, y, z, dx, dy, dz) and write answers as
+columns (`Hits`: t, prim, and the normal when its columns are given): an eng.table
+table's columns go straight in. No callbacks; nothing is allocated per step.
+
+## Triggers (`trigger.lane`)
+
+A trigger is a level primitive on the `TRIGGER` layer (a scene collider with
+`trigger` set). `make_triggers(arena, pairs, events)`, then each step after `build_grid`:
+
+```lane
+collision.update_triggers(&triggers, &level, &grid, ids);   // ids: each row's stable id
+for (k in 0..triggers.event_count)
+{
+    let e = triggers.events[k];   // .enter or .exit, trigger (primitive), owner, body (id)
+}
+```
+
+For each trigger in primitive order the gang tests the bodies in the cells its bounds
+reach; the overlapping pairs are sorted by (trigger, id) and compared with the last
+step's. New pairs are `enter` events, missing ones `exit` events, written in that order:
+the buffer is committed in one defined order for the game to apply between passes.
+Bodies are named by the caller's ids (an eng.table entity's slot), since rows move when
+others are removed. When more pairs or events arrive than the buffers hold, the rest are
+dropped and `overflow` is set. `inside_trigger` asks about one pair; `reset_triggers`
+forgets everyone (the next update reports every overlap as an enter).
+
 ## Determinism
 
 The tree, the grid and every answer are functions of the inputs and their order, not of
