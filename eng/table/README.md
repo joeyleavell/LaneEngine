@@ -1,6 +1,6 @@
 # eng.table
 
-Live gameplay storage: entities are rows of tables, one table per set of components (an archetype), one column per component field. Systems take a table's columns as plain slices into SPMD passes. Authoring data (eng.scene components and prefabs) is separate; games copy it in when they spawn. See [the gameplay handoff](../../docs/gameplay.md) and Arena's sim (`sim/game.lane` in the Arena repository), which keeps its enemies and shots here.
+Live gameplay storage: entities are rows of tables, one table per set of components (an archetype), one column per component field. Systems take a table's columns as plain slices into SPMD passes. Authoring data (eng.scene components and prefabs) is separate; games copy it in when they spawn. See [the gameplay handoff](../../docs/gameplay.md) and Arena's sim ([sim/game.lane](../../samples/games/arena/sim/game.lane)), which keeps its enemies and shots here.
 
 ```lane
 var s = table.create(&arena, { max_entities = 4096 });

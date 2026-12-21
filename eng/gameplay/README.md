@@ -1,6 +1,6 @@
 # eng.gameplay
 
-Fixed simulation rate and dense planar motion tables for Lane games. See [the gameplay handoff](../../docs/gameplay.md) and Arena (its own repository).
+Fixed simulation rate and dense planar motion tables for Lane games. See [the gameplay handoff](../../docs/gameplay.md) and [Arena](../../samples/games/arena/README.md).
 
 Allocate a Motion once with make(arena, capacity). The live prefix of each x, y, vx and vy column has count elements. spawn returns a transient row or NONE on overflow. erase swaps the last row into the hole and returns the old last index, or NONE for an invalid row. Apply that swap to any side columns. Rows are invalid as persistent IDs. Clear count to reuse storage on reset.
 

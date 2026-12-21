@@ -15,7 +15,7 @@ layout) and stages the result. Turn it on in a clone with `git config core.hooks
 
 ## Gameplay and Arena
 
-[Running gameplay handoff](docs/gameplay.md) | Play Arena or run its headless scenario (the Arena repository)
+[Running gameplay handoff](docs/gameplay.md) | [Sample games: Arena and Spin](samples/games/README.md)
 
 ## Showcase: Sponza at night
 

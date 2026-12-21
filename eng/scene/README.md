@@ -183,7 +183,7 @@ first, then parented).
 
 ## Reflected gameplay components
 
-Register game structs on the world before loading a scene. See Arena definitions (`sim/components.lane` in the Arena repository) and registration (`level/level.lane` in the Arena repository). Each component has a stable serialized key and an Inspector title. Each field has a Lane name, a default, a required @label and an inclusive @range. The registry reflects these once. It supports up to 32 component types and 12 attached numeric fields per entity. Storage is a presence mask and compact f32 values. Integer fields are u32 with ranges up to 16,777,216 for exact storage.
+Register game structs on the world before loading a scene. See Arena definitions ([sim/components.lane](../../samples/games/arena/sim/components.lane)) and registration ([level/level.lane](../../samples/games/arena/level/level.lane)). Each component has a stable serialized key and an Inspector title. Each field has a Lane name, a default, a required @label and an inclusive @range. The registry reflects these once. It supports up to 32 component types and 12 attached numeric fields per entity. Storage is a presence mask and compact f32 values. Integer fields are u32 with ranges up to 16,777,216 for exact storage.
 
 ~~~json
 "components": {

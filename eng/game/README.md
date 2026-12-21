@@ -18,4 +18,4 @@ Replays record `Input` with `encode_input` (12 bytes per step), so recordings ar
 
 [Step reload](reload.lane) can replace the single fixed-step callback in an opted-in editor. See [the launch instructions and contract](../../docs/gameplay.md#native-fixed-step-reload). The module must retain no jobs, callbacks or pointers into DLL data across steps. Keep the catalog contract, game layout and API version current when adding fields or systems.
 
-games/arena/module (`module/arena.lane` in the Arena repository) adapts Arena; games/spin (the Spin repository) is a minimal second game that keeps the host honest (its own component, posing scene entities, no render rows of its own).
+([module/arena.lane](../../samples/games/arena/module/arena.lane)) adapts Arena; ([Spin](../../samples/games/spin/README.md)) is a minimal second game that keeps the host honest (its own component, posing scene entities, no render rows of its own).
