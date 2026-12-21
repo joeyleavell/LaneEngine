@@ -25,6 +25,11 @@ evaluates them.
   stage: `haze` (after lighting: distance tints toward a color), `grade` (before tone mapping:
   exposure, contrast, saturation, tint), `vignette` and `fringe` (chromatic aberration), both
   after tone mapping. The scene's environment runs `grade` and `vignette`.
+- [`surfaces.lane`](assets/shaders/surfaces.lane): four surface materials: `wet` (darker and
+  glossier with wetness, the material's albedo and normal maps), `posterize` (color bands and
+  a rim glow), `hologram` (animated emissive scan lines) and `marble` (procedural veins in
+  world space). [`variants.lane`](assets/shaders/variants.lane) has twelve tinted ones, so 16
+  distinct surface definitions can be measured (the library raises its surface budget to 20).
 - [`library.lane`](assets/shaders/library.lane): `lane_materials`, one `material.volume` call
   per definition (its case in the switch) and `material.volume_stage`.
 
@@ -33,6 +38,7 @@ lane-out\editor\editor.exe samples\materials\Materials.lproject
 lane request samples\materials build      # or: lane build samples\materials
 lane-out\sponza\sponza.exe --fog --volumes --materials samples\materials --custom 7
 lane-out\sponza\sponza.exe --materials samples\materials --post "haze@lighting,grade,vignette,fringe"
+lane-out\sponza\sponza.exe --materials samples\materials --surfaces 4
 ```
 
 It is also an editor project: `scenes/volumes.lscene` puts each material in a fog box

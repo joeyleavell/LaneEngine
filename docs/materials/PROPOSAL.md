@@ -1366,6 +1366,41 @@ Acceptance:
 - Old `.lmat` and `.lscene` files load unchanged.
 - Scene unload and reload, and Play, leave the counters unchanged.
 
+### Phase 4 results
+
+Done:
+- **The G-buffer stage is split** into `standard` (Standard Surface's evaluation) and `gbuffer_targets` (normal filtering, packing, motion), plus helpers for library stages. Standard Surface is bit-identical, at all six Sponza bookmarks.
+- **View buckets.** Each (surface definition, coverage) pair that rows use gets a view bucket, assigned as rows are written. Culling sorts the view by those buckets, and each bucket draws with its definition's pipeline. Depth views keep coverage buckets, so custom surfaces cast shadows like Standard Surface, with an `@coverage` texture as the masked coverage.
+- **The library side:** `material.surface(...)`, and sixteen sample surfaces (`wet`, `posterize`, `hologram`, `marble`, twelve tints).
+- **Scenes:** a material record names its surface material, saved by name and values.
+- **Editor:** a **Surface** picker in the Inspector, with generated controls, undo and Open in FastIDE.
+- **Sponza:** `--surfaces N`.
+
+Changed in the design:
+- **No 128-byte table and no u16 references.** A custom instance is an ordinary 96-byte material row: its 16-byte header keeps what culling and shadows read (cutoff, sampler, coverage map, flags now holding the slot and the view bucket), and its 80 bytes from byte 16 are the parameters. Surfaces therefore get 80 parameter bytes, not 96, and 4096 rows.
+- **Buckets are assigned by the renderer, not computed from slots.** Only the pairs in use cost a bucket: Standard-only scenes keep their 1 or 2.
+- **E1 is still not done.** Each surface stage is a 17-line stub, the same in every definition but its names.
+- **The scene's surface data is parallel to its material records** (`World.material_surfaces`). A larger `MaterialRecord` value risks the x86 back end's limits.
+
+Measured, Sponza `--bench`, RX 7900 XTX, its 25 materials given N surface definitions round-robin, medians (ms):
+
+| | Standard only | 1 | 4 | 8 | 16 | 16 at 4K (Standard: 0.640) |
+|---|---:|---:|---:|---:|---:|---:|
+| G-buffer | 0.175 | 0.135 | 0.133 | 0.124 | 0.126 | 0.403 |
+| culling (view) | 0.017 | 0.018 | 0.022 | 0.027 | 0.036 | 0.037 |
+| GPU frame | 4.270 | 4.156 | 4.248 | 4.215 | 4.124 | 10.068 (10.133) |
+
+- **Material pipelines.** 44 for the sample library at its budgets, as the registry's formula counts them (at most 74 at full budgets).
+- **Culling grows by about 1 µs per extra bucket.**
+- **The G-buffer is faster.** The sample surfaces sample fewer maps than Standard Surface.
+
+Checked:
+- **Validation.** Sync validation reports 0 messages: Sponza with 4 definitions at 1080p, and at 4K with 16 definitions, volume materials, fog and a post chain.
+- **Tests.**
+  - `eng/scene` (27): a surface material's round trip.
+  - `editor` (40): undo of pick, drag and reset.
+  - Also `eng/material`, the culling, local shadow and deferred shader tests, and `eng/render/data`.
+
 ### Phase 5: later
 
 Decals, light functions (baked), sky, UI materials, the extension API, a visual graph that writes Lane definitions (the graph compiles to the same `.lane` + registration), and E6.
