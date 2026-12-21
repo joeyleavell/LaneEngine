@@ -6,7 +6,7 @@ What felt wrong when the game was played, and what changed because of it. "Bot" 
 
 Played by a bot with a hand's limits (`src/bot.lane`: turn speed, aim error, reaction time;
 skill 0 to 1) in `playtest.exe`, five evenings at a time, and by me through `play_step` and
-screenshots. Everything was a grey box (`tools/grey.py`).
+screenshots. Everything was a grey box.
 
 | What felt wrong | What I changed |
 |---|---|

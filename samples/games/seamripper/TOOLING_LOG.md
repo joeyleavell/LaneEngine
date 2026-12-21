@@ -10,3 +10,5 @@ One line each time the engine or its tools blocked, misled or forced a workaroun
 - After a rebase the game no longer matched my older editor, which quietly opened its starter scene; commands then failed with "No entity Player". The reason is only in `status` (`project_error`). ~3 min.
 - The mixer's pool holds 16.8 million samples for all of a project's sounds (about 3 minutes of stereo). Past that a sound never loads, and the warning says it is "still loading, or no such .wav". Four tunes in two stems hit it; I folded the ground stems to mono. ~10 min.
 - `find_sound` in the editor is deferred: the first play of a long sound can start nothing, so two stems started together may not both sound. The game checks for `NO_VOICE` and starts the pair again.
+- The player refused the scene the editor had saved and played: "scene exceeds World capacity", without saying which count. 
+  The player's own limits were 256 materials and 64 assets, the editor's 4,096 and 512; the player now uses the same (eng/player). ~5 min.
