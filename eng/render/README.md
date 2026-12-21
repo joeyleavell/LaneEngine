@@ -27,6 +27,7 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one Lane m
 | `shaders/common` | Fullscreen triangle and stage types, view transforms, reprojection and sRGB conversion | yes |
 | `shaders/deferred` | `gbuffer.lane` writes material attributes. `shade.lane` reads them and evaluates `brdf.lane` in the frame graph's `compose` pass | yes, light falloff tested |
 | `shaders/clustered` | `light_cull.lane` compacts visible lights and `clusters.lane` assigns them to clusters. `common.lane` maps pixels and depths to clusters | yes, tested |
+| `shaders/ssr` | Stochastic reflections, spatial and temporal resolve, HDR composite and downsampling | yes, coordinates tested |
 | `shaders/ao` | Ground-truth ambient occlusion in `gtao.lane`, its prefiltered depth levels in `depth.lane` and history accumulation in `temporal.lane` | yes, projection tested |
 | `shaders/aa` | Spatial and temporal anti-aliasing in `fxaa.lane`, `smaa.lane` and `taa.lane` | yes |
 | `shaders/post` | `bloom.lane` runs the reduction and reconstruction passes and calls `tonemap.lane` for display through the same pipeline | yes |
@@ -131,7 +132,7 @@ local_select    compute    one workgroup: the shadowed lights in view, their til
 local_cull      compute    every object × scheduled tiles → the local atlas's draws (an atomic append)
 gbuffer         graphics   albedo, normal, material, depth ← one indirect multi-draw, `count` draws
 depth_range     compute    per 64² tile, the nearest and farthest covered depth → stats (the split range)
-ao_depth        compute    depth → linear view depth at full to 1/16 resolution, packed in one R32F image
+ao_depth        compute    depth → weighted linear AO depths and nearest reverse Z for SSR in separate R32F images
 shadow × 4      graphics   the shadow atlas, one quarter per cascade ← the cascade's draws, positions only
 local_shadow    graphics   the local atlas, scheduled tiles in one indirect multi-draw, positions only
 gtao            graphics   depth, normals, STBN and the depth levels -> visibility and view depth
@@ -140,6 +141,10 @@ sun_shadow      graphics   PCSS only, RG8 visibility and width
 shadow_blur     compute    PCSS only, both bilateral filter axes -> R8 visibility
 compose         graphics   G-buffer, shadow atlas or PCSS mask, lights, clusters, AO, environment -> linear HDR
 stochastic_resolve graphics   Lighting.stochastic: the sampled lights' history -> added into HDR
+ssr_trace       compute    one visible GGX reflection ray per 2x2 pixels through Hi-Z
+ssr_resolve     compute    four nearby hits and the radiance pyramid -> radiance, confidence and distance
+ssr_temporal    compute    reproject, reject and clip history -> filtered full-resolution reflections
+ssr_composite   compute    replace specular IBL and generate next frame's radiance pyramid
 bloom_down x5   graphics   HDR -> half through 1/32 resolution
 bloom_up x4     graphics   tent reconstruction with detail from each finer level
 tonemap         graphics   HDR and bloom -> perceptual sRGB SDR
@@ -366,6 +371,61 @@ its own shaders and pipelines that only tools import. It hooks in through
 in place of `tonemap` (bloom and TAA off) that reads the frame's targets
 (`render.ViewInputs`) and writes the SDR image. A build that never sets one
 compiles none of it and records the same frame as before.
+
+### Stochastic screen-space reflections
+
+Enable `Lighting.ssr` for lit frames (default off). SSR runs after stochastic
+lighting, before after-lighting materials and fog. Tool view passes skip SSR.
+The additional images are allocated on first use and retained. With packed
+HDR, budget about 151 MiB at 1080p or 603 MiB at 4K before driver alignment.
+
+- One 32x32 tile per workgroup generates the two depth pyramids. GTAO keeps its
+  far-weighted linear depths. SSR stores nearest reverse Z (max) in a separate
+  atlas at levels 1 through 5 and reads level zero from the G-buffer. Either
+  reduction can run alone.
+- Each 2x2 block cycles through four origins. Two offset STBN samples select a
+  visible GGX normal. Roughness up to 0.05 uses the mirror direction. The
+  traversal budget is 64 steps. After eight, rays above roughness 0.08 stop
+  when fewer than `Lighting.ssr_min_lanes` lanes remain (default 4, zero
+  disables the cutoff). Reflections fade to the probe over roughness 0.5-0.6.
+- Full-resolution resolve weights four nearby hits by geometry, specular
+  response and inverse sampling PDF. Hit velocity reprojects the reflected
+  object into the previous HDR pyramid. Level-zero alpha holds view depth.
+  Invalid reprojections sample current lighting. `Lighting.ssr_current` forces
+  that unfiltered source for comparison. Misses retain probe lighting.
+- The separate reflection history tracks the virtual image behind a static
+  reflector using weighted ray length. Moving reflectors and failed candidates
+  fall back to surface velocity. Depth, normal and roughness reject mismatches.
+  A 3x3 variance box clips history before an EMA with a maximum age of 12.
+  Camera cuts, resize, graph changes and source switches reset history.
+- The composite replaces specular IBL using deferred lighting's specular
+  factor. It writes HDR and builds the next frame's RGBA16F radiance atlas
+  in one dispatch. The first reduction uses luminance weights, followed by
+  box averages through level 5. Feedback excludes fog, bloom and tone mapping.
+
+`--polished` overrides Sponza's mat_9 in memory only. Drop it for the authored
+materials. Replace `--shot FILE` with `--bench` for the 2,880-frame flythrough.
+Add `--4k` or `--ssr-lanes N` to compare resolution and occupancy.
+
+```
+lane-out/sponza/sponza.exe --polished --shot off.ppm --view 0
+lane-out/sponza/sponza.exe --polished --ssr --shot recursive.ppm --view 0
+lane-out/sponza/sponza.exe --polished --ssr-current --shot current.ppm --view 0
+```
+
+Measured on RX 7900 XTX, Sponza night with `--polished`, 120 warm-up frames,
+one camera loop. GPU times in ms. The SSR total is the median of the per-frame
+sums of its four passes. The shared depth pass is timed separately.
+
+| Resolution | Frame off | Frame recursive | SSR median | SSR p95 | Depth levels |
+|---|---:|---:|---:|---:|---:|
+| 1920x1080 | 3.347 | 4.941 | 1.174 | 2.714 | 0.025 |
+| 3840x2160 | 9.385 | 14.242 | 5.254 | 7.377 | 0.086 |
+
+At 1080p, trace medians for cutoffs 0, 2, 4 and 8 were 0.448, 0.411,
+0.375 and 0.310 ms. On view 0 after 64 frames, the mean absolute RGB
+difference from cutoff 0 in the floor crop (380,700)-(1540,1080) was
+0.066 levels at 4 and 0.278 at 8 on a 0-255 scale. Keep 4 as the default.
 
 ### Volumetric fog
 
