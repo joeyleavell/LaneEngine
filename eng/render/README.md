@@ -396,12 +396,26 @@ HDR, budget about 151 MiB at 1080p or 603 MiB at 4K before driver alignment.
 - The separate reflection history tracks the virtual image behind a static
   reflector using weighted ray length. Moving reflectors and failed candidates
   fall back to surface velocity. Depth, normal and roughness reject mismatches.
-  A 3x3 variance box clips history before an EMA with a maximum age of 12.
-  Camera cuts, resize, graph changes and source switches reset history.
+  A 3x3 filter combines premultiplied radiance and confidence across similar
+  surfaces. Glossy surfaces sample two pixels apart to reuse more independent
+  rays. When jitter is the only motion, validate and sample at the pixel center
+  and accumulate up to 64 frames without clipping away intermittent highlights.
+  During motion a variance box clips history and the EMA age caps at 12, or 4
+  for a stationary reflector showing moving hits. The sign of the resolved
+  distance carries the moving-hit flag. Camera cuts, resize, graph changes
+  and source switches reset history.
 - The composite replaces specular IBL using deferred lighting's specular
   factor. It writes HDR and builds the next frame's RGBA16F radiance atlas
   in one dispatch. The first reduction uses luminance weights, followed by
   box averages through level 5. Feedback excludes fog, bloom and tone mapping.
+
+For a stationary stability check, run
+`lane-out/sponza/sponza.exe --showroom --noise --view 0 --frames 32`.
+The reference row uses deterministic local lighting with SSR enabled. Repeat
+with `--no-ssr` for the residual from other effects. At 1080p, after 64 warm-up
+frames, the mean absolute luma change fell from 1.299 to 0.167 levels (0-255).
+The fraction of pixels changing by more than four levels fell from 8.62% to
+0.61%. SSR off measured 0.068 levels and 0.27%.
 
 `--polished` overrides Sponza's mat_9 in memory only. Drop it for the authored
 materials. Replace `--shot FILE` with `--bench` for the 2,880-frame flythrough.
@@ -413,7 +427,7 @@ lane-out/sponza/sponza.exe --polished --ssr --shot recursive.ppm --view 0
 lane-out/sponza/sponza.exe --polished --ssr-current --shot current.ppm --view 0
 ```
 
-Measured on RX 7900 XTX, Sponza night with `--polished`, 120 warm-up frames,
+Original measurements before the stationary history change on RX 7900 XTX, Sponza night with `--polished`, 120 warm-up frames,
 one camera loop. GPU times in ms. The SSR total is the median of the per-frame
 sums of its four passes. The shared depth pass is timed separately.
 
