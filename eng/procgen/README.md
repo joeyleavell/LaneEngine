@@ -354,7 +354,7 @@ for low-poly architecture and props:
 | | |
 |---|---|
 | `box(m, center, half, bevel)` | a box with 45-degree chamfered edges |
-| `extrude(m, outline, y0, y1)` | a prism from a simple polygon in xz (ear clipped caps) |
+| `extrude(m, outline, y0, y1)` | a prism from a simple polygon in xz (ear clipped caps); either winding, the walls face out |
 | `lathe(m, center, profile, segments)` | a surface of revolution from (radius, height) points |
 | `sweep(m, path, profile, closed)` | a profile swept along a path (parallel-transport frames) |
 | `mark`, `translate`, `rotate_y`, `scale` | move the part built since a mark |
