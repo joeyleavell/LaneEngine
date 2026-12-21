@@ -1,8 +1,8 @@
 # Materials: definitions, instances and bounded shaders (proposal)
 
-Status: **proposal, not implemented.** Written against `70d86d9` (main, 2026-12-20). Nothing
-here changes code yet. Phase 1 starts only after the open decisions in
-[section 0.4](#04-open-decisions) are settled.
+Status: **approved; Phase 1 done** (2026-12-20), with the recommended answer to every open
+decision in [section 0.4](#04-open-decisions). Written against `70d86d9`; Phase 1's results
+and what it changed in this design are in [§15](#phase-1-results).
 
 This proposal responds to the material-system brief: definitions and instances, fixed
 per-domain shader budgets, bounded pipelines, and Surface, Volume and Post Process first.
@@ -1000,15 +1000,16 @@ pub struct FogVolume   // 80 bytes (was 112)
 
 - **View bucket** (G-buffer): `slot · 2 + coverage`, giving at most 64. Today's Sponza resolves to 2: Standard opaque and Standard masked.
 - **Depth bucket** (cascades, local atlas, picking): `geometry`, at most 16. A custom surface with rigid geometry lands in the Standard depth buckets.
-- **Row-to-bucket table.** The CPU knows each row's two buckets. It writes them into `material_bucket[row]` (a `u8` pair, packed with the view bucket and the depth bucket) whenever a row is written, and `cull` gathers one byte per visible object.
+- **Row-to-bucket table.** The CPU knows each row's two buckets. It writes them into `material_bucket[row]` (a `u8` pair, packed with the view bucket and the depth bucket) whenever a row is written, and `cull` gathers one byte per visible object. (Phase 1 has no table yet: `data.bucket_of` reads the coverage from the `data.Material` row's params and flags words, two gathers per live object.)
 
-### 9.2 CPU-known region sizes (no readback)
+### 9.2 Region sizes (no readback)
 
-- The CPU already sets every object's material (`render.add_objects`, `set_object`). It keeps one count per bucket: `objects_in[b] = Σ objects whose material's bucket is b`.
-- When an object's material changes, or a row's bucket changes (an instance switched to masked), the counts move. That costs a refcount per row, applied when the row's bucket changes.
-- Each frame the CPU computes an exclusive prefix over **resident** buckets (count > 0): `region[b] = { first, capacity = objects_in[b] }`. It uploads the result in the view's header (`BucketRange[64]`, 512 B) and uses the same numbers to record. Both come from the same frame's state, so the GPU and CPU always agree.
-- The cascades cap each list at 2^18 draws. Their regions take `min(capacity, share)` of it, with shares proportional to capacity. Overflow is dropped and counted, as today.
-- The local atlas appends per (object, tile) with an atomic count, so its regions are per geometry program. Capacity is the program's share of `MAX_LOCAL_DRAWS` in proportion to its objects, with at least 4096 per resident program. Overflow is dropped and counted.
+**Changed in Phase 1.** This section first proposed sizing each bucket's region from per-bucket object counts kept by the CPU. That does not work in this engine: `eng.world`'s sync and the Arena sample write whole object rows (material included) from SPMD code straight into the write-combined upload (`render.reserve_updates`), so the renderer never sees which material an object has. What Phase 1 does instead:
+
+- **Equal regions.** A pass's draw list (2^20 draws for the view, 2^18 per cascade, 2^20 for the local atlas: unchanged sizes) is split into `buckets` equal regions; bucket b's starts at `b × capacity`, with `capacity = list size / buckets`. The CPU knows both numbers (`FrameHeader.buckets`, `bucket_capacity`), so it records each bucket's `draw_indexed_indirect_count` without reading anything back.
+- **What it costs.** No memory: the lists are partitioned, not grown. A bucket whose visible objects exceed its region drops the rest, as a cascade's list always has past `MAX_SHADOW_DRAWS`; with two buckets that is 2^19 visible objects in the view, 2^17 per cascade.
+- **Which buckets exist.** The CPU knows the material rows (they all go through `add_materials`, `set_material` and `add_asset`), so it knows which buckets *can* be resident; Phase 1 has 1 (no masked material loaded) or 2.
+- **Later.** With custom definitions (Phase 4), the bucket count becomes the registered (definition, coverage) pairs rather than the resident ones, and regions stay equal. If a real scene fills a region, the fallback is the stats the GPU already writes (per-bucket totals two frames late) to resize regions, with the drop counted in diagnostics, never a stall.
 
 ### 9.3 Kernels
 
@@ -1094,7 +1095,7 @@ Nothing is needed for Phases 1-3 that Lane cannot do today, except what Phase 1 
 | # | Change | Why | Size | Needed by |
 |---|---|---|---|---|
 | E1 | **Generic stage instantiation**: `pub fragment name = generic_stage(T, f, ...);` where `generic_stage` is a stage template with `comptime` type and `comptime` `spmd fn` parameters. Instantiated once, like a generic `fn`; function arguments are compile-time only (no function values at run time) | removes the ~25-line stub per surface definition and the hand-kept volume switch; keeps one definition of the stage interface | medium: front end (stage templates, comptime fn arguments) plus monomorphization that exists | Phase 4 (D5) |
-| E2 | `ptr_cast(T, p)` of a device pointer in SPIR-V (`OpConvertUToPtr` on a PhysicalStorageBuffer address), or comptime type parameters on GPU `spmd fn`s, whichever Phase 1 finds missing | `mat.params(T, row)`: reading a row's payload as the definition's struct | small | Phase 1 check, Phase 2 |
+| E2 | ~~`ptr_cast` of a device pointer, or comptime types on GPU `spmd fn`s~~ **Not needed** (Phase 1 spike): both work. A uniform row reads as `slice(ptr_cast(P, &rows[i].payload), 1)[0]` in a generic `spmd fn params(comptime P: type, ...)`; a per-lane row through a definition's own row struct (`struct MistRow { header: Header, params: Mist, _pad: [96 - size_of(Mist)]u8 }`) and `gather(slice(ptr_cast(MistRow, rows.ptr), len(rows)), i)`. Both pass `spirv-val`. **Found instead:** a `static_assert` inside a GPU `spmd fn` emits invalid SPIR-V (`spirv-val`: "Type Id is 0"); a Lane bug to fix, worked around by asserting on the host | — | — | Phase 1, done |
 | E3 | Vector field defaults (`tint: f32x3 = f32x3(1.0)`) | defaults in the struct, as `@range` is; drops `*_defaults()` functions | small | nice to have |
 | E4 | std.gpu: `VkPipelineCache` (create, load, save) and shader-module dedup by SPIR-V hash within a creation batch | editor start and reload pipeline time; listed under std.gpu's "Not yet" | small | Phase 2 |
 | E5 | std.gpu: pipeline statistics via `VK_KHR_pipeline_executable_properties` (register counts, spills) | budget register pressure with real numbers, in diagnostics | small | Phase 2 |
@@ -1144,8 +1145,8 @@ Not proposed:
 
 | # | Risk | Effect | Mitigation and measurement |
 |---|---|---|---|
-| R1 | A uniform `switch` in a fragment stage is lowered predicated after all | volume cases would all run per volume | Phase 2's first step: read the SPIR-V (`OpSelectionMerge`/`OpSwitch` vs `OpSelect`); fall back to the compute injection kernel, where varying control flow branches anyway |
-| R2 | `mat.params(T, row)` not expressible (E2) | definitions cannot read their payload generically | Phase 1 spike; E2 is small; worst case the stub reads fields with a generated accessor |
+| R1 | ~~A uniform `switch` in a fragment stage is lowered predicated after all~~ | | **Retired** (Phase 1 spike): a `switch` on a uniform slot inside a fragment stage's volume loop compiles to `OpSelectionMerge` + `OpBranchConditional`, each case a call of its own function only |
+| R2 | ~~`mat.params(T, row)` not expressible~~ | | **Retired** (Phase 1 spike, E2) |
 | R3 | Scan cost grows with resident buckets | culling time | budget: ≤ +20 µs at Sponza (R = 2), ≤ +50 µs with 1M objects and R = 8; else per-bucket atomic append |
 | R4 | Per-bucket MDI with many empty or tiny buckets | command processor time | resident-only recording; a bucket with no visible draws costs one empty indirect draw (≈1-2 µs GPU) |
 | R5 | Register pressure of the volume switch | fog lighting occupancy | built-in-only pipeline when no custom volume is visible; sample limits; E5 reports VGPRs |
@@ -1192,6 +1193,52 @@ Acceptance:
 - cull + scan + build ≤ baseline + 0.02 ms; CPU frame ≤ baseline + 0.02 ms.
 - `samples/culling --bench --objects 1048576`: cull + scan + build ≤ baseline + 0.05 ms with 8 resident buckets (a test mode that assigns 8 slots round-robin).
 - A unit test for the pipeline formula: the registry's count equals the formula for random feature sets.
+
+### Phase 1 results
+
+Done: bucketed culling and recording (`eng/render`), the `eng.material` module (rows, schemas,
+the registry, the pipeline formula; `eng/material/README.md`), and both spikes. Moved to the
+start of Phase 2, where the first non-standard definition needs them: the 128-byte material
+table, u16 material references and `.lmat` files read as Standard Surface instances. Phase 1's
+renderer change needed none of them, and they touch every writer of object rows.
+
+Changed in the design on the way:
+- **Regions are equal, not sized from object counts** ([§9.2](#92-region-sizes-no-readback)):
+  the renderer cannot know objects' materials.
+- **E2 is not needed**; a Lane bug was found instead: `static_assert` in a GPU `spmd fn`
+  ([§11](#11-lane-compiler-and-stdgpu-changes)).
+- **R1 is retired**: a uniform `switch` in a fragment stage branches.
+- **Culling workgroups past the live rows return at once**, and the scan stops before them.
+  Without that, the per-bucket work over the full 4096-block table made culling 20-50 µs
+  slower; with it, culling is faster than before.
+
+Acceptance, Sponza `--bench`, RX 7900 XTX, medians of two runs each, interleaved with a
+baseline built from `origin/main` at `f790055` (ms):
+
+| | 1080p before | 1080p after | 4K before | 4K after |
+|---|---:|---:|---:|---:|
+| **GPU frame** | **3.812** | **3.488** | **9.915** | **9.750** |
+| culling (view) | 0.037 | 0.017 | 0.039 | 0.018 |
+| sun shadow culling | 0.102 | 0.032 | 0.114 | 0.034 |
+| G-buffer | 0.178 | 0.170 | 0.633 | 0.631 |
+| sun shadows (cascades, PCSS) | 1.290 | 1.339 | 2.402 | 2.434 |
+| local shadows (select, cull, atlas) | 0.298 | 0.235 | 0.662 | 0.251 |
+| CPU frame | 0.192 | 0.198 | 0.270 | 0.274 |
+
+- **Shots.** Bookmarks 0-5 are **bit-identical** to the baseline's. Within each bucket, draws keep object order.
+- **Pipelines and commands.** Both are unchanged: 33 pipelines (53 shader modules), and per frame 12 indirect-count draws, 47 binds and 25 dispatches (API dump).
+- **Sun shadows.** The cascade pass group is 0.03-0.05 ms slower. Cascade culling plus drawing together are 0.02 ms faster, and the passes' timestamps include waits on what ran before them.
+- **CPU frame.** +0.006 / +0.004 ms, within the +0.02 limit.
+- **Validation.** Vulkan validation with synchronization checks reports 0 messages:
+  - Sponza headless at 1080p, and at 4K with `--fog --mist`;
+  - `samples/lights` with 50 local shadows;
+  - `samples/culling` with 100,000 objects;
+  - the editor on the Sponza project for 300 frames.
+- **Tests.**
+  - `lane test` passes for `eng/render` (68), `eng/render/frame`, `eng/render/data`, `eng/render/shaders/{culling,local_shadows,deferred}` and `eng/material` (8, including the formula against 200 random sets).
+  - Culling also passes `--native` and `--gpu`.
+  - `local_shadows --gpu` fails 6 tests the same way before and after: the tests pass a stack header the GPU cannot see.
+- **Not measured yet.** The 1M-object, 8-bucket culling limit. Only 2 buckets exist until custom definitions do, so it moves to Phase 4.
 
 ### Phase 2: volume materials and the library
 
