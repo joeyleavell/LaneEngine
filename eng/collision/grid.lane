@@ -1,0 +1,475 @@
+// eng.collision: a uniform grid over moving bodies, rebuilt every step.
+//
+// Bodies are rows of columns (an eng.table table's, or any): a centre, a
+// radius and a half height. A body is the vertical capsule from y - h to
+// y + h of radius r (a sphere when h is 0). build sorts the rows into cells
+// by their centre with a counting sort, row order kept within a cell, and
+// copies them into cell-sorted columns. A body is in one cell only: queries
+// widen their reach by the largest r + h of the step (extent), so bodies
+// bigger than a cell are still found. Bodies outside the bounds go to the
+// nearest border cell, so nothing is lost; only speed suffers.
+//
+// Queries answer rows. nearest_batch is one SPMD batch over query rows: each
+// lane walks the cells its swept shape reaches and keeps the earliest hit,
+// ties going to the lowest row, so answers do not depend on the lane count
+// or on cell order. overlap_all lists the rows one shape touches, ascending.
+//
+// No allocation after make; build and queries take no arena.
+
+import std.mem;
+
+pub struct GridDesc
+{
+    lo: f32x3,         // bounds of the cells
+    hi: f32x3,
+    cell: f32 = 2.0,   // cell size: about the size of a body, or of a step's travel
+    cap: u32 = 1024,   // most bodies
+}
+
+pub struct Grid
+{
+    origin: f32x3,
+    cell: f32,
+    inv: f32,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    cells: u32,
+    cap: u32,
+    count: u32,
+    extent: f32,      // the largest r + h, as of build
+    start: []u32,     // cells + 1: the cell-sorted entries of cell c are start[c]..start[c + 1]
+    fill: []u32,      // cells: scratch for the counting sort
+    cell_of: []u32,   // by row
+    // Entries in cell order.
+    row: []u32,
+    x: []f32,
+    y: []f32,
+    z: []f32,
+    r: []f32,
+    h: []f32,
+    // Scratch for overlap_all.
+    found: []u32,
+    sorted: []u32,
+}
+
+// Rows to put in the grid. y and half may be empty: then 0 for every row.
+pub struct Bodies
+{
+    count: u32,
+    x: []const f32,
+    y: []const f32,
+    z: []const f32,
+    radius: []const f32,
+    half: []const f32,
+}
+
+pub fn make_grid(arena: *mem.Arena, desc: GridDesc) -> Grid
+{
+    let cell = max(desc.cell, 1.0e-3);
+    let size = max(desc.hi - desc.lo, f32x3(0.0));
+    let nx = clamp(u32(ceil(size.x / cell)), 1, 1024);
+    let ny = clamp(u32(ceil(size.y / cell)), 1, 1024);
+    let nz = clamp(u32(ceil(size.z / cell)), 1, 1024);
+    let cells = nx * ny * nz;
+    let cap = max(desc.cap, 1);
+    let n = u64(cap);
+    return {
+        origin = desc.lo,
+        cell = cell,
+        inv = 1.0 / cell,
+        nx = nx,
+        ny = ny,
+        nz = nz,
+        cells = cells,
+        cap = cap,
+        count = 0,
+        extent = 0.0,
+        start = mem.alloc(arena, u32, u64(cells) + 1),
+        fill = mem.alloc(arena, u32, u64(cells)),
+        cell_of = mem.alloc(arena, u32, n),
+        row = mem.alloc(arena, u32, n),
+        x = mem.alloc(arena, f32, n),
+        y = mem.alloc(arena, f32, n),
+        z = mem.alloc(arena, f32, n),
+        r = mem.alloc(arena, f32, n),
+        h = mem.alloc(arena, f32, n),
+        found = mem.alloc(arena, u32, n),
+        sorted = mem.alloc(arena, u32, n),
+    };
+}
+
+// A point's cell coordinate along one axis, clamped to the grid.
+spmd fn axis_cell(v: varying f32, o: uniform f32, inv: uniform f32, n: uniform u32) -> varying u32
+{
+    let c = floor((v - o) * inv);
+    return u32(clamp(c, 0.0, f32(n - 1)));
+}
+
+spmd fn assign_cells(g: uniform *Grid, b: uniform Bodies)
+{
+    let has_y = len(b.y) > 0;
+    foreach (i in 0..b.count)
+    {
+        var y: varying f32 = 0.0;
+        if (has_y) { y = b.y[i]; }
+        let cx = axis_cell(b.x[i], g.origin.x, g.inv, g.nx);
+        let cy = axis_cell(y, g.origin.y, g.inv, g.ny);
+        let cz = axis_cell(b.z[i], g.origin.z, g.inv, g.nz);
+        g.cell_of[i] = (cz * g.ny + cy) * g.nx + cx;
+    }
+}
+
+spmd fn largest_extent(b: uniform Bodies) -> uniform f32
+{
+    let has_h = len(b.half) > 0;
+    var e: varying f32 = 0.0;
+    foreach (i in 0..b.count)
+    {
+        var h: varying f32 = 0.0;
+        if (has_h) { h = b.half[i]; }
+        e = max(e, max(b.radius[i], 0.0) + max(h, 0.0));
+    }
+    return reduce_max(e);
+}
+
+// Sorts the rows into cells. Rows past cap are left out (count says how
+// many went in).
+pub fn build_grid(g: *Grid, bodies: Bodies)
+{
+    var b = bodies;
+    b.count = min(bodies.count, g.cap);
+    g.count = b.count;
+    assign_cells(g, b);
+    g.extent = largest_extent(b);
+    for (c in 0..g.cells) { g.fill[c] = 0; }
+    for (i in 0..b.count) { g.fill[g.cell_of[i]] += 1; }
+    var sum: u32 = 0;
+    for (c in 0..g.cells)
+    {
+        g.start[c] = sum;
+        sum += g.fill[c];
+        g.fill[c] = g.start[c];
+    }
+    g.start[g.cells] = sum;
+    for (i in 0..b.count)
+    {
+        let c = g.cell_of[i];
+        let k = g.fill[c];
+        g.fill[c] = k + 1;
+        g.row[k] = i;
+    }
+    copy_sorted(g, b);
+}
+
+// The entries' columns in cell order, gathered from the rows.
+spmd fn copy_sorted(g: uniform *Grid, b: uniform Bodies)
+{
+    let has_y = len(b.y) > 0;
+    let has_h = len(b.half) > 0;
+    foreach (k in 0..b.count)
+    {
+        let i = g.row[k];
+        g.x[k] = gather(b.x, i);
+        g.z[k] = gather(b.z, i);
+        g.r[k] = max(gather(b.radius, i), 0.0);
+        var y: varying f32 = 0.0;
+        if (has_y) { y = gather(b.y, i); }
+        var h: varying f32 = 0.0;
+        if (has_h) { h = max(gather(b.half, i), 0.0); }
+        g.y[k] = y;
+        g.h[k] = h;
+    }
+}
+
+// The cell range [lo, hi] a box reaches, per axis.
+spmd fn cell_range(
+    g: uniform *const Grid,
+    lo: varying f32x3,
+    hi: varying f32x3,
+) -> varying (u32x3, u32x3)
+{
+    let a = u32x3(
+        axis_cell(lo.x, g.origin.x, g.inv, g.nx),
+        axis_cell(lo.y, g.origin.y, g.inv, g.ny),
+        axis_cell(lo.z, g.origin.z, g.inv, g.nz),
+    );
+    let b = u32x3(
+        axis_cell(hi.x, g.origin.x, g.inv, g.nx),
+        axis_cell(hi.y, g.origin.y, g.inv, g.ny),
+        axis_cell(hi.z, g.origin.z, g.inv, g.nz),
+    );
+    return (a, b);
+}
+
+// The first body each query row's shape meets: out.t, out.prim (the body's
+// row; NONE) and its normal when given. Rows whose `live` value is 0 are
+// passed by (an empty `live`: every row counts).
+pub spmd fn grid_nearest_batch(
+    g: uniform *const Grid,
+    q: uniform Queries,
+    shape: uniform Shape,
+    tmax: uniform f32,
+    live: uniform []const u32,
+    out: uniform Hits,
+)
+{
+    let check_live = len(live) > 0;
+    let normals = len(out.nx) > 0 && len(out.ny) > 0 && len(out.nz) > 0;
+    let reach = f32x3(shape.radius + g.extent);
+    let seg_lo = min(shape.seg, f32x3(0.0));
+    let seg_hi = max(shape.seg, f32x3(0.0));
+    let point = shape.seg.x == 0.0 && shape.seg.y == 0.0 && shape.seg.z == 0.0;
+    foreach (i in 0..q.count)
+    {
+        let o = f32x3(q.x[i], q.y[i], q.z[i]);
+        let d = f32x3(q.dx[i], q.dy[i], q.dz[i]);
+        let end = o + d * min(tmax, 1.0e30);
+        let lo = min(o, end) + seg_lo - reach;
+        let hi = max(o, end) + seg_hi + reach;
+        let (c0, c1) = cell_range(g, lo, hi);
+        let span = c1 - c0 + u32x3(1);
+        let total = span.x * span.y * span.z;
+        var best_t: varying f32 = MISS;
+        var best_row: varying u32 = NONE;
+        var best_e: varying u32 = 0;
+        let dd = dot(d, d);
+        var k: varying u32 = 0;
+        while (any(k < total))
+        {
+            let on = k < total;
+            let cx = c0.x + k % span.x;
+            let rest = k / span.x;
+            let cy = c0.y + rest % span.y;
+            let cz = c0.z + rest / span.y;
+            let cell = select(on, (cz * g.ny + cy) * g.nx + cx, 0);
+            var j = gather(g.start, cell);
+            let stop = select(on, gather(g.start, cell + 1), j);
+            while (any(j < stop))
+            {
+                let here = j < stop;
+                let e = select(here, j, 0);
+                let row = gather(g.row, e);
+                let ex = gather(g.x, e);
+                let ey = gather(g.y, e);
+                let ez = gather(g.z, e);
+                let eh = gather(g.h, e);
+                let er = gather(g.r, e);
+                var counts = here;
+                if (check_live) { counts = here && gather(live, row) != 0; }
+                var t: varying f32 = MISS;
+                if (point && !any(here && eh > 0.0))
+                {
+                    // Spheres: ray_capsule's sphere case, the same arithmetic.
+                    let rr = shape.radius + er;
+                    let r2 = rr * rr;
+                    let oc = o - f32x3(ex, ey, ez);
+                    let near2 = dot(oc, oc);
+                    let sb = dot(d, oc);
+                    let sc = near2 - r2;
+                    let sh = sb * sb - dd * sc;
+                    let tc = (-sb - sqrt(max(sh, 0.0))) / max(dd, 1.0e-30);
+                    let hit = dd > 1.0e-30 && sh >= 0.0 && tc >= 0.0 && tc <= tmax;
+                    t = select(near2 <= r2, 0.0, select(hit, tc, MISS));
+                }
+                else
+                {
+                    let (tg, _) = sweep_capsule(
+                        o,
+                        shape.seg,
+                        shape.radius,
+                        d,
+                        tmax,
+                        f32x3(ex, ey - eh, ez),
+                        f32x3(ex, ey + eh, ez),
+                        er,
+                    );
+                    t = tg;
+                }
+                let better = counts && (t < best_t || (t == best_t && t < MISS && row < best_row));
+                best_t = select(better, t, best_t);
+                best_row = select(better, row, best_row);
+                best_e = select(better, e, best_e);
+                j += 1;
+            }
+            k += 1;
+        }
+        out.t[i] = best_t;
+        out.prim[i] = best_row;
+        if (normals)
+        {
+            // The normal of the best hit only.
+            let bh = gather(g.h, best_e);
+            let bc = f32x3(gather(g.x, best_e), gather(g.y, best_e), gather(g.z, best_e));
+            let (_, n) = sweep_capsule(
+                o,
+                shape.seg,
+                shape.radius,
+                d,
+                tmax,
+                bc - f32x3(0.0, bh, 0.0),
+                bc + f32x3(0.0, bh, 0.0),
+                gather(g.r, best_e),
+            );
+            let found = best_row != NONE;
+            out.nx[i] = select(found, n.x, 0.0);
+            out.ny[i] = select(found, n.y, 0.0);
+            out.nz[i] = select(found, n.z, 0.0);
+        }
+    }
+}
+
+// One query of the batch: the first body a shape moving from origin along
+// dir meets within tmax (Hit.prim and Hit.owner are its row).
+pub fn grid_nearest(
+    g: *const Grid,
+    origin: f32x3,
+    dir: f32x3,
+    tmax: f32,
+    shape: Shape,
+    live: []const u32,
+) -> Hit
+{
+    var x: [1]f32 = [origin.x];
+    var y: [1]f32 = [origin.y];
+    var z: [1]f32 = [origin.z];
+    var dx: [1]f32 = [dir.x];
+    var dy: [1]f32 = [dir.y];
+    var dz: [1]f32 = [dir.z];
+    var t: [1]f32 = [MISS];
+    var p: [1]u32 = [NONE];
+    var nx: [1]f32 = [0.0];
+    var ny: [1]f32 = [0.0];
+    var nz: [1]f32 = [0.0];
+    grid_nearest_batch(
+        g,
+        { count = 1, x = x[..], y = y[..], z = z[..], dx = dx[..], dy = dy[..], dz = dz[..] },
+        shape,
+        tmax,
+        live,
+        { t = t[..], prim = p[..], nx = nx[..], ny = ny[..], nz = nz[..] },
+    );
+    if (p[0] == NONE) { return { .. }; }
+    return { t = t[0], prim = p[0], owner = p[0], normal = f32x3(nx[0], ny[0], nz[0]) };
+}
+
+// The bodies of one cell range that overlap the shape at `centre`, compacted
+// into found[n..]: returns the new n.
+spmd fn overlap_cells(
+    g: uniform *Grid,
+    centre: uniform f32x3,
+    shape: uniform Shape,
+    live: uniform []const u32,
+    first: uniform u32,
+    last: uniform u32,
+    n: uniform u32,
+) -> uniform u32
+{
+    let check_live = len(live) > 0;
+    var found: uniform u32 = n;
+    foreach (e in first..last)
+    {
+        let row = g.row[e];
+        let eh = g.h[e];
+        var counts: varying bool = true;
+        if (check_live) { counts = gather(live, row) != 0; }
+        let (t, _) = sweep_capsule(
+            centre,
+            shape.seg,
+            shape.radius,
+            f32x3(0.0),
+            0.0,
+            f32x3(g.x[e], g.y[e] - eh, g.z[e]),
+            f32x3(g.x[e], g.y[e] + eh, g.z[e]),
+            g.r[e],
+        );
+        let hit = counts && t == 0.0;
+        let slot = found + prefix_add(select(hit, u32(1), u32(0)));
+        if (hit) { scatter(g.found, slot, row); }
+        found += reduce_add(select(hit, u32(1), u32(0)));
+    }
+    return found;
+}
+
+// Every body the shape at `centre` touches, by row ascending, into `out`:
+// returns how many (out keeps the lowest rows when shorter).
+pub fn grid_overlap_all(g: *Grid, centre: f32x3, shape: Shape, live: []const u32, out: []u32) -> u32
+{
+    let reach = f32x3(shape.radius + g.extent);
+    let lo = centre + min(shape.seg, f32x3(0.0)) - reach;
+    let hi = centre + max(shape.seg, f32x3(0.0)) + reach;
+    let c0 = u32x3(
+        cell_of_axis(lo.x, g.origin.x, g.inv, g.nx),
+        cell_of_axis(lo.y, g.origin.y, g.inv, g.ny),
+        cell_of_axis(lo.z, g.origin.z, g.inv, g.nz),
+    );
+    let c1 = u32x3(
+        cell_of_axis(hi.x, g.origin.x, g.inv, g.nx),
+        cell_of_axis(hi.y, g.origin.y, g.inv, g.ny),
+        cell_of_axis(hi.z, g.origin.z, g.inv, g.nz),
+    );
+    var n: u32 = 0;
+    for (cz in c0.z..c1.z + 1)
+    {
+        for (cy in c0.y..c1.y + 1)
+        {
+            // A run of cells along x is one range of entries.
+            let row0 = (cz * g.ny + cy) * g.nx;
+            n = overlap_cells(
+                g,
+                centre,
+                shape,
+                live,
+                g.start[row0 + c0.x],
+                g.start[row0 + c1.x + 1],
+                n,
+            );
+        }
+    }
+    sort_rows(g.found, g.sorted, n);
+    let keep = min(u64(n), len(out));
+    for (k in 0..keep) { out[k] = g.found[k]; }
+    return n;
+}
+
+fn cell_of_axis(v: f32, o: f32, inv: f32, n: u32) -> u32
+{
+    return u32(clamp(floor((v - o) * inv), 0.0, f32(n - 1)));
+}
+
+// Bottom-up merge sort of a[0..n] ascending through scratch b; the result is in a.
+pub fn sort_rows(a: []u32, b: []u32, n: u32)
+{
+    var width: u32 = 1;
+    var in_a = true;
+    while (width < n)
+    {
+        var start: u32 = 0;
+        while (start < n)
+        {
+            let mid = min(start + width, n);
+            let end = min(start + width * 2, n);
+            var i = start;
+            var j = mid;
+            for (k in start..end)
+            {
+                var left = j >= end;
+                if (i < mid && j < end)
+                {
+                    left = select(in_a, a[i] <= a[j], b[i] <= b[j]);
+                }
+                left = left && i < mid;
+                let from = select(left, i, j);
+                if (in_a) { b[k] = a[from]; } else { a[k] = b[from]; }
+                if (left) { i += 1; } else { j += 1; }
+            }
+            start = end;
+        }
+        in_a = !in_a;
+        width *= 2;
+    }
+    if (!in_a)
+    {
+        for (k in 0..n) { a[k] = b[k]; }
+    }
+}

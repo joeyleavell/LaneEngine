@@ -1,0 +1,282 @@
+// samples/collision: eng.collision's broad phases measured against the
+// exhaustive scans they replace. Headless; prints a table.
+//
+//   lane-out\collision\collision.exe [--steps N]
+//
+// 1. Shots against enemies, as Arena resolves them: Arena's former scan
+//    (eng.gameplay.nearest_within, every enemy for every shot) against
+//    building eng.collision's grid and one SPMD batch of swept shots.
+// 2. Rays against a static level of triangles and boxes: a scan of every
+//    primitive against the BVH's batch.
+
+import std.mem;
+import std.io;
+import std.os;
+import std.str;
+import std.time;
+import eng.gameplay;
+import eng.collision;
+
+struct Rng
+{
+    s: u32,
+}
+
+fn rand(r: *Rng) -> f32
+{
+    r.s = r.s * 1664525 + 1013904223;
+    return f32(r.s >> 8) / 16777216.0;
+}
+
+const EDGE: f32 = 14.0;
+
+// Shots against enemies: ns per step for the scan and for the grid.
+fn shots_vs_enemies(arena: *mem.Arena, enemies: u32, shots: u32, steps: u32) -> (f64, f64, u32, u32)
+{
+    var m = gameplay.make(arena, enemies);
+    let reach2 = mem.alloc(arena, f32, u64(enemies));
+    let reach = mem.alloc(arena, f32, u64(enemies));
+    var s = gameplay.make(arena, shots);
+    var r = Rng{ s = 7 };
+    for (i in 0..enemies)
+    {
+        let p = f32x2(rand(&r), rand(&r)) * (2.0 * EDGE) - f32x2(EDGE);
+        gameplay.spawn(&m, p, f32x2(0.0));
+        reach[i] = 0.64;
+        reach2[i] = 0.64 * 0.64;
+    }
+    let dx = mem.alloc(arena, f32, u64(shots));
+    let dz = mem.alloc(arena, f32, u64(shots));
+    let zero = mem.alloc(arena, f32, u64(shots));
+    let ht = mem.alloc(arena, f32, u64(shots));
+    let hp = mem.alloc(arena, u32, u64(shots));
+    for (i in 0..shots)
+    {
+        let p = f32x2(rand(&r), rand(&r)) * (2.0 * EDGE) - f32x2(EDGE);
+        let a = rand(&r) * 6.2831853;
+        gameplay.spawn(&s, p, f32x2(cos(a), sin(a)) * 32.0);
+        dx[i] = cos(a) * 32.0 * gameplay.DT;
+        dz[i] = sin(a) * 32.0 * gameplay.DT;
+    }
+    var g = collision.make_grid(
+        arena,
+        {
+            lo = f32x3(-EDGE - 1.0, 0.0, -EDGE - 1.0),
+            hi = f32x3(EDGE + 1.0, 0.0, EDGE + 1.0),
+            cell = 1.0,
+            cap = enemies,
+        },
+    );
+    let empty: []f32 = zero[0..0];
+    let none: []u32 = hp[0..0];
+    // The scan.
+    var scan_hits: u32 = 0;
+    let t0 = time.now_ns();
+    for (k in 0..steps)
+    {
+        for (i in 0..shots)
+        {
+            let h = gameplay.nearest_within(&m, f32x2(s.x[i], s.y[i]), reach2);
+            if (h != gameplay.NONE) { scan_hits += 1; }
+        }
+    }
+    let t1 = time.now_ns();
+    // The grid: build it, then one batch of swept shots.
+    var grid_hits: u32 = 0;
+    for (k in 0..steps)
+    {
+        collision.build_grid(
+            &g,
+            { count = m.count, x = m.x, y = empty, z = m.y, radius = reach, half = empty },
+        );
+        collision.grid_nearest_batch(
+            &g,
+            { count = shots, x = s.x, y = zero, z = s.y, dx = dx, dy = zero, dz = dz },
+            collision.ray_shape(),
+            1.0,
+            none,
+            { t = ht, prim = hp, nx = empty, ny = empty, nz = empty },
+        );
+        for (i in 0..shots)
+        {
+            if (hp[i] != collision.NONE) { grid_hits += 1; }
+        }
+    }
+    let t2 = time.now_ns();
+    return (
+        f64(t1 - t0) / f64(steps),
+        f64(t2 - t1) / f64(steps),
+        scan_hits / steps,
+        grid_hits / steps,
+    );
+}
+
+// Scans every primitive for each ray (the reference the BVH replaces).
+spmd fn scan_level(
+    l: uniform *const collision.Level,
+    q: uniform collision.Queries,
+    tmax: uniform f32,
+    out: uniform []u32,
+)
+{
+    foreach (i in 0..q.count)
+    {
+        let o = f32x3(q.x[i], q.y[i], q.z[i]);
+        let d = f32x3(q.dx[i], q.dy[i], q.dz[i]);
+        var best_t: varying f32 = collision.MISS;
+        var best: varying u32 = collision.NONE;
+        for (p in 0..l.count)
+        {
+            let (t, _) = collision.sweep_prim(
+                l.kind[p],
+                l.a[p],
+                l.b[p],
+                l.c[p],
+                l.r[p],
+                l.q[p],
+                o,
+                f32x3(0.0),
+                0.0,
+                d,
+                tmax,
+            );
+            let better = t < best_t;
+            best_t = select(better, t, best_t);
+            best = select(better, p, best);
+        }
+        out[i] = best;
+    }
+}
+
+// Rays against a level of `prims` primitives: ns per ray for the scan and the BVH.
+fn rays_vs_level(arena: *mem.Arena, prims: u32, rays: u32) -> (f64, f64, f64, u32)
+{
+    var l = collision.make(arena, prims);
+    var r = Rng{ s = 3 };
+    // A floor of triangles and boxes standing on it, 100 x 100.
+    let side = u32(sqrt(f32(prims / 3)));
+    let cell = 100.0 / f32(side);
+    var i: u32 = 0;
+    while (i + 3 <= prims)
+    {
+        let gx = f32((i / 3) % side) * cell - 50.0;
+        let gz = f32((i / 3) / side) * cell - 50.0;
+        collision.add_triangle(
+            &l,
+            f32x3(gx, 0.0, gz),
+            f32x3(gx, 0.0, gz + cell),
+            f32x3(gx + cell, 0.0, gz),
+            i,
+            collision.SOLID,
+        );
+        collision.add_triangle(
+            &l,
+            f32x3(gx + cell, 0.0, gz),
+            f32x3(gx, 0.0, gz + cell),
+            f32x3(gx + cell, 0.0, gz + cell),
+            i,
+            collision.SOLID,
+        );
+        let h = rand(&r) * 3.0;
+        collision.add_box(
+            &l,
+            f32x3(gx + cell * 0.5, h, gz + cell * 0.5),
+            f32x3(cell * 0.3, h, cell * 0.3),
+            f32x4(0.0, 0.0, 0.0, 1.0),
+            i,
+            collision.SOLID,
+        );
+        i += 3;
+    }
+    let tb = time.now_ns();
+    collision.build(&l);
+    let built = time.now_ns() - tb;
+    let n = u64(rays);
+    let x = mem.alloc(arena, f32, n);
+    let y = mem.alloc(arena, f32, n);
+    let z = mem.alloc(arena, f32, n);
+    let dx = mem.alloc(arena, f32, n);
+    let dy = mem.alloc(arena, f32, n);
+    let dz = mem.alloc(arena, f32, n);
+    for (k in 0..rays)
+    {
+        x[k] = rand(&r) * 100.0 - 50.0;
+        y[k] = 10.0;
+        z[k] = rand(&r) * 100.0 - 50.0;
+        let d = normalize(f32x3(rand(&r) - 0.5, -1.0, rand(&r) - 0.5));
+        dx[k] = d.x;
+        dy[k] = d.y;
+        dz[k] = d.z;
+    }
+    let q = collision.Queries{ count = rays, x = x, y = y, z = z, dx = dx, dy = dy, dz = dz };
+    let a = mem.alloc(arena, u32, n);
+    let b = mem.alloc(arena, u32, n);
+    let t = mem.alloc(arena, f32, n);
+    let empty: []f32 = t[0..0];
+    let t0 = time.now_ns();
+    scan_level(&l, q, 100.0, a);
+    let t1 = time.now_ns();
+    collision.nearest_batch(
+        &l,
+        q,
+        collision.ray_shape(),
+        100.0,
+        collision.BLOCKING,
+        { t = t, prim = b, nx = empty, ny = empty, nz = empty },
+    );
+    let t2 = time.now_ns();
+    var differ: u32 = 0;
+    for (k in 0..rays)
+    {
+        if (a[k] != b[k]) { differ += 1; }
+    }
+    return (f64(t1 - t0) / f64(rays), f64(t2 - t1) / f64(rays), f64(built) / 1.0e6, differ);
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(u64(2) << 30);
+    defer mem.arena_release(&arena);
+    let args = os.args(&arena);
+    var steps: u32 = 200;
+    for (k in 0..len(args))
+    {
+        if (str.equal(args[k], "--steps") && k + 1 < len(args))
+        {
+            let (v, ok) = str.parse_uint(args[k + 1]);
+            if (ok) { steps = trunc(u32, v); }
+        }
+    }
+    io.print(f"eng.collision broad phases, {steps} steps each (native, one thread)\n\n");
+    io.print("Shots vs enemies (Arena: 28 x 28, reach 0.64, shots move 0.27 a step)\n");
+    io.print("enemies  shots   scan us/step   grid us/step   speedup   hits scan/grid\n");
+    let ens: [4]u32 = [512, 2048, 8192, 16384];
+    let shs: [4]u32 = [32, 512, 4096, 16384];
+    for (a in 0..u64(4))
+    {
+        for (b in 0..u64(4))
+        {
+            if (b > a + 1) { continue; }
+            var scratch = mem.arena_reserve(u64(256) << 20);
+            let n = select(ens[a] * shs[b] > 16777216, steps / 10 + 1, steps);
+            let (scan, grid, h1, h2) = shots_vs_enemies(&scratch, ens[a], shs[b], n);
+            io.print(
+                f"{ens[a]:>7}  {shs[b]:>5}   {scan / 1000.0:>12.1}   {grid / 1000.0:>12.1}   {scan / grid:>7.1}x   {h1}/{h2}\n",
+            );
+            mem.arena_release(&scratch);
+        }
+    }
+    io.print("\nRays vs a static level (triangles and boxes on a 100 x 100 floor)\n");
+    io.print("prims    scan ns/ray    BVH ns/ray   speedup   build ms   answers that differ\n");
+    let ps: [3]u32 = [300, 3000, 30000];
+    for (k in 0..u64(3))
+    {
+        var scratch = mem.arena_reserve(u64(256) << 20);
+        let (scan, bvh, build, differ) = rays_vs_level(&scratch, ps[k], 1024);
+        io.print(
+            f"{ps[k]:>6}   {scan:>12.0}   {bvh:>11.0}   {scan / bvh:>7.1}x   {build:>8.2}   {differ}\n",
+        );
+        mem.arena_release(&scratch);
+    }
+    return 0;
+}

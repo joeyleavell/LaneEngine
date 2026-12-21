@@ -1,0 +1,127 @@
+# eng.collision
+
+Collision queries for Lane games: a static level in a bounding volume hierarchy, a
+uniform grid over moving bodies, and exact swept tests between them. Queries run as
+SPMD batches over rows, allocate nothing after setup and answer the same at every lane
+count, so replays and their digests hold. Roadmap step 5 in
+[the gameplay handoff](../../docs/gameplay.md).
+
+```lane
+var level = collision.make(&arena, 4096);             // a static level
+collision.add_box(&level, centre, half, rotation, owner, collision.SOLID);
+collision.add_triangle(&level, a, b, c, owner, collision.SOLID);
+collision.build(&level);                               // BVH, once
+let h = collision.raycast(&level, eye, dir, 100.0, collision.BLOCKING);   // h.t, h.owner, h.normal
+
+var grid = collision.make_grid(&arena, { lo = f32x3(-15.0, 0.0, -15.0), hi = f32x3(15.0, 0.0, 15.0), cell = 1.0, cap = 16384 });
+collision.build_grid(&grid, { count = n, x = xs, y = ys, z = zs, radius = rs, half = hs });   // every step
+collision.grid_nearest_batch(&grid, shots, collision.ray_shape(), 1.0, live, hits);         // one batch
+```
+
+## Shapes and tests (`geom.lane`)
+
+Every query is a sweep of a capsule: the segment from its origin to origin + `seg`,
+inflated by `radius` (`Shape`). A sphere has no segment, a ray no segment and no radius.
+It moves along `d`, and `t` is measured in units of `d`: a raycast passes a unit
+direction (t is a distance), a sweep its whole motion with `tmax = 1` (t a fraction), an
+overlap test a zero motion. The answer is the first `t` in `[0, tmax]` at which the shape
+touches the primitive, and the primitive's outward normal there.
+
+- **Primitives:** triangles, spheres, capsules and oriented boxes (`TRIANGLE`, `SPHERE`,
+  `CAPSULE`, `BOX`).
+- **Method.** A sweep is a ray against the Minkowski sum of the primitive, the reversed
+  segment and a ball, written as a union of convex pieces: capsules (`ray_capsule`) and
+  prisms over flat polygons (`ray_prism`, plane clipping). A sphere against a triangle is
+  the triangle's prism and its three edge capsules; a capsule adds the far end's pieces,
+  the parallelograms each edge sweeps, and capsules along each corner's path. The first
+  hit of a union is the first hit of its pieces, so the tests are exact, not iterative.
+- **Edge cases.** Touching counts (grazing hits are hits). A shape that overlaps at the
+  start answers `t = 0` with a normal that leads out ("inside-start"); so does a capsule
+  whose segment passes through a triangle or box. A zero motion is an overlap test. A fast
+  shape cannot tunnel: the whole motion is one swept test. Rays against triangles use a
+  watertight edge test (each shared edge computed from its endpoints in a fixed order), so
+  a ray through the edge two triangles share hits one of them.
+- All tests are `spmd fn`s over varying values: a batch passes per-row shapes and
+  broadcast primitives, a gathered candidate list passes per-lane primitives.
+
+## The static level (`level.lane`): a BVH
+
+`make(arena, cap)` allocates everything (primitives, nodes, candidates, sort scratch).
+`add_*` appends primitives with an `owner` (an entity, returned with hits) and `layers`
+(a query's `mask` must share a bit; `TRIGGER` primitives are skipped by the default mask
+`BLOCKING`). `build` makes a binned-SAH tree (12 bins, at most 4 primitives a leaf; nodes
+deeper than 32 split at the median by a deterministic selection, so the walk's 64-entry
+stack never overflows).
+
+- `nearest_batch(level, queries, shape, tmax, mask, hits)`: the first hit of every query
+  row, one SPMD batch. The gang walks the tree together with one uniform stack (packet
+  traversal): a node is entered when any lane's swept shape reaches its box before that
+  lane's best hit. `nearest`, `raycast` and `sweep` are batches of one.
+- `all_hits(level, origin, dir, tmax, shape, mask, out)` and `overlap_all`: every hit of
+  one query, nearest first. The walk collects candidate primitives, the gang tests them
+  together and compacts the hits (`prefix_add`), then a merge sort orders them.
+
+## The grid (`grid.lane`): moving bodies
+
+`make_grid(arena, { lo, hi, cell, cap })`, then `build_grid` every step from the body
+columns (an eng.table table's). A body is the vertical capsule from `y - half` to
+`y + half`, of `radius` (a sphere when `half` is 0; `y` and `half` may be empty slices for
+planar games). The build is a counting sort by cell, row order kept within each cell, then
+an SPMD gather of the columns into cell order. Each body sits in one cell; queries widen
+their reach by the step's largest `radius + half`, so bodies bigger than a cell are still
+found. Bodies outside the bounds go to the border cells.
+
+- `grid_nearest_batch(grid, queries, shape, tmax, live, hits)`: each lane walks the cells
+  its swept shape reaches and keeps its earliest hit; `hits.prim` is the body's row.
+  Rows whose `live` value is 0 are passed by (Arena passes enemy hit points, so a dying
+  enemy takes no more shots). Spheres take a fast path with the same arithmetic as the
+  general test, and the normal is computed once, for the best hit.
+- `grid_nearest` (one query), `grid_overlap_all` (every body one shape touches, by row).
+- Pick `cell` about the reach of a query plus the largest body: in Arena (reach 0.64)
+  1.0 beat 1.5 and 2.0 at every load.
+
+## Determinism
+
+The tree, the grid and every answer are functions of the inputs and their order, not of
+the lane count or the order nodes and cells are visited: a query keeps the lowest `t`,
+ties going to the lowest primitive index (the order primitives were added) or body row,
+and nodes are only skipped when they start strictly after a lane's best hit. The tests
+run at 4, 8, 16 and 64 lanes and compare the tree and the grid with scans of every
+primitive and body, exact ties included.
+
+## Measured
+
+`lane build --target collision`, then `lane-out\collision\collision.exe` (one thread,
+AVX2, 200 steps; [samples/collision](../../samples/collision/main.lane)). Shots against
+enemies as Arena resolves them, a 28 x 28 field, reach 0.64: Arena's former exhaustive
+scan (`eng.gameplay.nearest_within` for every shot) against building the grid and one
+batch of swept shots. The grid finds a few more hits at low density because it tests the
+shot's whole step, not only where it ends.
+
+| enemies | shots | scan us/step | grid us/step | speedup |
+|---:|---:|---:|---:|---:|
+| 512 | 32 | 11.0 | 9.0 | 1.2x |
+| 512 | 512 | 192.6 | 60.4 | 3.2x |
+| 2048 | 512 | 773.5 | 129.7 | 6.0x |
+| 2048 | 4096 | 6294.5 | 952.8 | 6.6x |
+| 8192 | 512 | 3154.6 | 382.9 | 8.2x |
+| 8192 | 4096 | 24618.0 | 2554.3 | 9.6x |
+| 8192 | 16384 | 99095.2 | 10069.5 | 9.8x |
+| 16384 | 32 | 383.5 | 179.9 | 2.1x |
+| 16384 | 4096 | 49274.7 | 4670.0 | 10.6x |
+| 16384 | 16384 | 196594.4 | 18005.4 | 10.9x |
+
+Rays against a static level of triangles and boxes on a 100 x 100 floor: a scan of every
+primitive against the BVH's batch, same answers.
+
+| primitives | scan ns/ray | BVH ns/ray | speedup | build ms |
+|---:|---:|---:|---:|---:|
+| 300 | 3387 | 415 | 8.2x | 0.10 |
+| 3000 | 32046 | 631 | 50.8x | 0.93 |
+| 30000 | 321604 | 1685 | 190.8x | 11.71 |
+
+With 32 shots the grid's per-step build (a scalar counting sort, about 11 ns a body) is
+most of its cost. The grid never loses to the scan and pulls ahead from a few hundred
+shots.
+
+Run `lane test eng/collision`.

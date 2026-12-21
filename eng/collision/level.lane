@@ -1,0 +1,763 @@
+// eng.collision: the static level. Primitives (triangles, spheres, capsules,
+// boxes) are added once, then build makes a bounding volume hierarchy over
+// them (binned SAH, at most LEAF primitives a leaf). Queries:
+//
+// - nearest_batch: one SPMD batch over query rows (rays, sphere or capsule
+//   sweeps, overlaps), the first hit of each. The gang walks the tree
+//   together with one uniform stack: a node is entered when any lane's swept
+//   shape reaches its box before that lane's best hit, and each lane keeps its
+//   own best. Hits are ordered by t, then by primitive index (the order they
+//   were added), so the answer does not depend on the order nodes are visited
+//   or on the lane count.
+// - all_hits: every hit of one query, nearest first (t, then primitive).
+//   The walk collects candidate primitives, then the gang tests them together
+//   and compacts the hits.
+//
+// No allocation after make: the tree, the candidates and the sort's scratch
+// are sized to the capacity.
+
+import std.mem;
+
+pub const LEAF: u32 = 4;
+const BINS: u32 = 12;
+const STACK: u32 = 64;
+const MAX_DEPTH: u32 = 56;   // deeper nodes split by count, so the walk's stack never overflows
+
+// Layers: a primitive's bits and a query's mask must share one.
+pub const SOLID: u32 = 1;                // the default layer
+pub const TRIGGER: u32 = u32(1) << 31;   // trigger volumes (trigger.lane)
+pub const BLOCKING: u32 = 0x7FFFFFFF;    // every layer but triggers: the default mask
+
+pub struct Node
+{
+    lo: f32x3,
+    hi: f32x3,
+    first: u32,   // inner: the left child (the right is first + 1); leaf: in Level.order
+    count: u32,   // 0: inner
+}
+
+pub struct Level
+{
+    count: u32,
+    cap: u32,
+    // Primitives, in the order they were added (geom.lane's kinds).
+    kind: []u32,
+    a: []f32x3,
+    b: []f32x3,
+    c: []f32x3,
+    r: []f32,
+    q: []f32x4,
+    owner: []u32,   // the caller's id (an entity), returned with hits
+    layers: []u32,
+    // The tree.
+    built: bool,
+    nodes: []Node,
+    node_count: u32,
+    order: []u32,   // primitives by leaf
+    depth: u32,
+    // Scratch: bounds while building; candidates and hits while querying.
+    lo: []f32x3,
+    hi: []f32x3,
+    mid: []f32x3,
+    cand: []u32,
+    hit_t: []f32,
+    hit_p: []u32,
+    hit_n: []f32x3,
+    sort_t: []f32,
+    sort_p: []u32,
+    sort_n: []f32x3,
+}
+
+// The moving shape of a query: the capsule from its origin to origin + seg.
+pub struct Shape
+{
+    seg: f32x3,
+    radius: f32,
+}
+
+pub fn ray_shape() -> Shape { return { seg = f32x3(0.0), radius = 0.0 }; }
+
+pub fn sphere_shape(radius: f32) -> Shape { return { seg = f32x3(0.0), radius = radius }; }
+
+pub fn capsule_shape(seg: f32x3, radius: f32) -> Shape { return { seg = seg, radius = radius }; }
+
+// Query rows: origins, and directions (unit for rays, whole motions for
+// sweeps with tmax 1, zero for overlaps).
+pub struct Queries
+{
+    count: u32,
+    x: []const f32,
+    y: []const f32,
+    z: []const f32,
+    dx: []const f32,
+    dy: []const f32,
+    dz: []const f32,
+}
+
+// Answers by row: t (MISS when none), the primitive (NONE), and its normal
+// when nx, ny and nz are not empty.
+pub struct Hits
+{
+    t: []f32,
+    prim: []u32,
+    nx: []f32,
+    ny: []f32,
+    nz: []f32,
+}
+
+pub struct Hit
+{
+    t: f32 = MISS,
+    prim: u32 = NONE,
+    owner: u32 = NONE,
+    normal: f32x3,
+}
+
+pub fn make(arena: *mem.Arena, cap: u32) -> Level
+{
+    let n = u64(max(cap, 1));
+    return {
+        count = 0,
+        cap = max(cap, 1),
+        kind = mem.alloc(arena, u32, n),
+        a = mem.alloc(arena, f32x3, n),
+        b = mem.alloc(arena, f32x3, n),
+        c = mem.alloc(arena, f32x3, n),
+        r = mem.alloc(arena, f32, n),
+        q = mem.alloc(arena, f32x4, n),
+        owner = mem.alloc(arena, u32, n),
+        layers = mem.alloc(arena, u32, n),
+        built = false,
+        nodes = mem.alloc(arena, Node, n * 2),
+        node_count = 0,
+        order = mem.alloc(arena, u32, n),
+        depth = 0,
+        lo = mem.alloc(arena, f32x3, n),
+        hi = mem.alloc(arena, f32x3, n),
+        mid = mem.alloc(arena, f32x3, n),
+        cand = mem.alloc(arena, u32, n),
+        hit_t = mem.alloc(arena, f32, n),
+        hit_p = mem.alloc(arena, u32, n),
+        hit_n = mem.alloc(arena, f32x3, n),
+        sort_t = mem.alloc(arena, f32, n),
+        sort_p = mem.alloc(arena, u32, n),
+        sort_n = mem.alloc(arena, f32x3, n),
+    };
+}
+
+// Forgets every primitive (the storage stays).
+pub fn clear(l: *Level)
+{
+    l.count = 0;
+    l.node_count = 0;
+    l.built = false;
+}
+
+fn add(
+    l: *Level,
+    kind: u32,
+    a: f32x3,
+    b: f32x3,
+    c: f32x3,
+    r: f32,
+    q: f32x4,
+    owner: u32,
+    layers: u32,
+) -> u32
+{
+    if (l.count >= l.cap) { return NONE; }
+    let i = l.count;
+    l.kind[i] = kind;
+    l.a[i] = a;
+    l.b[i] = b;
+    l.c[i] = c;
+    l.r[i] = max(r, 0.0);
+    l.q[i] = q;
+    l.owner[i] = owner;
+    l.layers[i] = layers;
+    l.count += 1;
+    l.built = false;
+    return i;
+}
+
+// Each returns the primitive's index, or NONE when the level is full. Call
+// build after adding.
+pub fn add_triangle(l: *Level, a: f32x3, b: f32x3, c: f32x3, owner: u32, layers: u32) -> u32
+{
+    return add(l, TRIANGLE, a, b, c, 0.0, f32x4(0.0, 0.0, 0.0, 1.0), owner, layers);
+}
+
+pub fn add_sphere(l: *Level, centre: f32x3, radius: f32, owner: u32, layers: u32) -> u32
+{
+    return add(l, SPHERE, centre, centre, centre, radius, f32x4(0.0, 0.0, 0.0, 1.0), owner, layers);
+}
+
+pub fn add_capsule(l: *Level, a: f32x3, b: f32x3, radius: f32, owner: u32, layers: u32) -> u32
+{
+    return add(l, CAPSULE, a, b, a, radius, f32x4(0.0, 0.0, 0.0, 1.0), owner, layers);
+}
+
+// An oriented box: centre, half extents and a unit rotation.
+pub fn add_box(
+    l: *Level,
+    centre: f32x3,
+    half: f32x3,
+    rotation: f32x4,
+    owner: u32,
+    layers: u32,
+) -> u32
+{
+    return add(l, BOX, centre, max(half, f32x3(0.0)), centre, 0.0, rotation, owner, layers);
+}
+
+// ---------------------------------------------------------------------------
+// Building
+
+fn qrot(q: f32x4, v: f32x3) -> f32x3
+{
+    let u = q.xyz;
+    let t = cross(u, v) * 2.0;
+    return v + t * q.w + cross(u, t);
+}
+
+fn prim_bounds(l: *Level, i: u32)
+{
+    let a = l.a[i];
+    let b = l.b[i];
+    let r = f32x3(l.r[i]);
+    let k = l.kind[i];
+    if (k == TRIANGLE)
+    {
+        l.lo[i] = min(min(a, b), l.c[i]);
+        l.hi[i] = max(max(a, b), l.c[i]);
+    }
+    else if (k == BOX)
+    {
+        let q = l.q[i];
+        let ex = abs(qrot(q, f32x3(b.x, 0.0, 0.0)));
+        let ey = abs(qrot(q, f32x3(0.0, b.y, 0.0)));
+        let ez = abs(qrot(q, f32x3(0.0, 0.0, b.z)));
+        let e = ex + ey + ez;
+        l.lo[i] = a - e;
+        l.hi[i] = a + e;
+    }
+    else
+    {
+        l.lo[i] = min(a, b) - r;
+        l.hi[i] = max(a, b) + r;
+    }
+    l.mid[i] = (l.lo[i] + l.hi[i]) * 0.5;
+}
+
+fn area(lo: f32x3, hi: f32x3) -> f32
+{
+    let e = max(hi - lo, f32x3(0.0));
+    return e.x * e.y + e.y * e.z + e.z * e.x;
+}
+
+fn axis_of(v: f32x3, k: u32) -> f32 { return select(k == 0, v.x, select(k == 1, v.y, v.z)); }
+
+// Builds the tree over every primitive. Deterministic: the same primitives in
+// the same order give the same tree.
+pub fn build(l: *Level)
+{
+    l.node_count = 0;
+    l.depth = 0;
+    l.built = true;
+    if (l.count == 0) { return; }
+    for (i in 0..l.count)
+    {
+        prim_bounds(l, i);
+        l.order[i] = i;
+    }
+    l.nodes[0] = { first = 0, count = l.count, .. };
+    l.node_count = 1;
+    var stack: [64]u32 = undefined;
+    var depths: [64]u32 = undefined;
+    var sp: u32 = 1;
+    stack[0] = 0;
+    depths[0] = 0;
+    while (sp > 0)
+    {
+        sp -= 1;
+        let k = stack[sp];
+        let depth = depths[sp];
+        l.depth = max(l.depth, depth);
+        let first = l.nodes[k].first;
+        let count = l.nodes[k].count;
+        var lo = f32x3(MISS);
+        var hi = f32x3(-MISS);
+        var clo = f32x3(MISS);
+        var chi = f32x3(-MISS);
+        for (j in first..first + count)
+        {
+            let p = l.order[j];
+            lo = min(lo, l.lo[p]);
+            hi = max(hi, l.hi[p]);
+            clo = min(clo, l.mid[p]);
+            chi = max(chi, l.mid[p]);
+        }
+        l.nodes[k].lo = lo;
+        l.nodes[k].hi = hi;
+        if (count <= LEAF) { continue; }
+        let mid = split(l, first, count, clo, chi, depth >= MAX_DEPTH - 24);
+        let left = l.node_count;
+        l.node_count += 2;
+        l.nodes[left] = { first = first, count = mid - first, .. };
+        l.nodes[left + 1] = { first = mid, count = first + count - mid, .. };
+        l.nodes[k].first = left;
+        l.nodes[k].count = 0;
+        stack[sp] = left + 1;
+        depths[sp] = depth + 1;
+        stack[sp + 1] = left;
+        depths[sp + 1] = depth + 1;
+        sp += 2;
+    }
+}
+
+// Partitions order[first..first + count] and returns where the right half
+// starts (never empty halves). SAH over BINS bins along the widest centroid
+// axis; by count when that fails or `halve`.
+fn split(l: *Level, first: u32, count: u32, clo: f32x3, chi: f32x3, halve: bool) -> u32
+{
+    let ext = chi - clo;
+    var axis: u32 = 0;
+    if (ext.y > ext.x) { axis = 1; }
+    if (ext.z > axis_of(ext, axis)) { axis = 2; }
+    let lo_a = axis_of(clo, axis);
+    let width = axis_of(ext, axis);
+    let half = first + count / 2;
+    if (halve || !(width > 0.0)) { return halve_by_axis(l, first, count, axis); }
+    var bin_n: [12]u32 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    var bin_lo: [12]f32x3 = undefined;
+    var bin_hi: [12]f32x3 = undefined;
+    for (b in 0..BINS)
+    {
+        bin_lo[b] = f32x3(MISS);
+        bin_hi[b] = f32x3(-MISS);
+    }
+    let scale = f32(BINS) / width;
+    for (j in first..first + count)
+    {
+        let p = l.order[j];
+        let b = bin_of(axis_of(l.mid[p], axis), lo_a, scale);
+        bin_n[b] += 1;
+        bin_lo[b] = min(bin_lo[b], l.lo[p]);
+        bin_hi[b] = max(bin_hi[b], l.hi[p]);
+    }
+    // Cost of splitting after bin s: left bins 0..s, right s+1..
+    var right_area: [12]f32 = undefined;
+    var right_n: [12]u32 = undefined;
+    var rlo = f32x3(MISS);
+    var rhi = f32x3(-MISS);
+    var rn: u32 = 0;
+    var b = BINS;
+    while (b > 1)
+    {
+        b -= 1;
+        rlo = min(rlo, bin_lo[b]);
+        rhi = max(rhi, bin_hi[b]);
+        rn += bin_n[b];
+        right_area[b] = area(rlo, rhi);
+        right_n[b] = rn;
+    }
+    var best = MISS;
+    var best_s: u32 = NONE;
+    var llo = f32x3(MISS);
+    var lhi = f32x3(-MISS);
+    var ln: u32 = 0;
+    for (s in 0..BINS - 1)
+    {
+        llo = min(llo, bin_lo[s]);
+        lhi = max(lhi, bin_hi[s]);
+        ln += bin_n[s];
+        if (ln == 0 || right_n[s + 1] == 0) { continue; }
+        let cost = area(llo, lhi) * f32(ln) + right_area[s + 1] * f32(right_n[s + 1]);
+        if (cost < best)
+        {
+            best = cost;
+            best_s = s;
+        }
+    }
+    if (best_s == NONE) { return halve_by_axis(l, first, count, axis); }
+    // Two-pointer partition: bins <= best_s to the left.
+    var i = first;
+    var j = first + count;
+    while (i < j)
+    {
+        if (bin_of(axis_of(l.mid[l.order[i]], axis), lo_a, scale) <= best_s)
+        {
+            i += 1;
+        }
+        else
+        {
+            j -= 1;
+            let t = l.order[i];
+            l.order[i] = l.order[j];
+            l.order[j] = t;
+        }
+    }
+    if (i == first || i == first + count) { return half; }
+    return i;
+}
+
+fn bin_of(v: f32, lo: f32, scale: f32) -> u32
+{
+    return min(u32(max((v - lo) * scale, 0.0)), BINS - 1);
+}
+
+// Splits at the median along `axis`: a selection by (centroid, index), so it
+// is deterministic. Quickselect by Hoare partitions.
+fn halve_by_axis(l: *Level, first: u32, count: u32, axis: u32) -> u32
+{
+    let want = first + count / 2;
+    var lo = first;
+    var hi = first + count - 1;
+    while (lo < hi)
+    {
+        let pivot = l.order[lo + (hi - lo) / 2];
+        let pv = axis_of(l.mid[pivot], axis);
+        var i = lo;
+        var j = hi;
+        while (i <= j)
+        {
+            while (before(l, l.order[i], pv, pivot, axis)) { i += 1; }
+            while (before(l, pivot, axis_of(l.mid[l.order[j]], axis), l.order[j], axis)) { j -= 1; }
+            if (i <= j)
+            {
+                let t = l.order[i];
+                l.order[i] = l.order[j];
+                l.order[j] = t;
+                i += 1;
+                if (j == 0) { break; }
+                j -= 1;
+            }
+        }
+        if (want <= j)
+        {
+            hi = j;
+        }
+        else if (want >= i)
+        {
+            lo = i;
+        }
+        else
+        {
+            break;
+        }
+    }
+    return want;
+}
+
+// Whether primitive p comes before the value v of primitive q along axis.
+fn before(l: *const Level, p: u32, v: f32, q: u32, axis: u32) -> bool
+{
+    let pv = axis_of(l.mid[p], axis);
+    return pv < v || (pv == v && p < q);
+}
+
+// ---------------------------------------------------------------------------
+// Queries
+
+// The first hit of each query row: out.t, out.prim and (when given) the
+// normal. Only primitives whose layers meet `mask` count.
+pub spmd fn nearest_batch(
+    l: uniform *const Level,
+    q: uniform Queries,
+    shape: uniform Shape,
+    tmax: uniform f32,
+    mask: uniform u32,
+    out: uniform Hits,
+)
+{
+    let grow_lo = max(shape.seg, f32x3(0.0)) + f32x3(shape.radius);
+    let grow_hi = f32x3(shape.radius) - min(shape.seg, f32x3(0.0));
+    let normals = len(out.nx) > 0 && len(out.ny) > 0 && len(out.nz) > 0;
+    let empty = l.node_count == 0 || !l.built;
+    foreach (i in 0..q.count)
+    {
+        let o = f32x3(q.x[i], q.y[i], q.z[i]);
+        let d = f32x3(q.dx[i], q.dy[i], q.dz[i]);
+        let inv = 1.0 / select(abs(d) < f32x3(1.0e-30), f32x3(1.0e-30), d);
+        var best_t: varying f32 = MISS;
+        var best_p: varying u32 = NONE;
+        var best_n: varying f32x3 = f32x3(0.0);
+        var stack: [64]u32 = undefined;
+        var sp: u32 = select(empty, u32(0), u32(1));
+        stack[0] = 0;
+        while (sp > 0)
+        {
+            sp -= 1;
+            let node = l.nodes[stack[sp]];
+            let t0 = (node.lo - grow_lo - o) * inv;
+            let t1 = (node.hi + grow_hi - o) * inv;
+            let near = min(t0, t1);
+            let far = max(t0, t1);
+            let tn = max(max(near.x, near.y), near.z);
+            let tf = min(min(far.x, far.y), far.z);
+            let reach = tn <= tf && tf >= 0.0 && tn <= min(best_t, tmax);
+            if (!any(reach)) { continue; }
+            if (node.count == 0)
+            {
+                stack[sp] = node.first + 1;
+                stack[sp + 1] = node.first;
+                sp += 2;
+                continue;
+            }
+            for (j in node.first..node.first + node.count)
+            {
+                let p = l.order[j];
+                if ((l.layers[p] & mask) == 0) { continue; }
+                let (t, n) = sweep_prim(
+                    l.kind[p],
+                    l.a[p],
+                    l.b[p],
+                    l.c[p],
+                    l.r[p],
+                    l.q[p],
+                    o,
+                    shape.seg,
+                    shape.radius,
+                    d,
+                    tmax,
+                );
+                let better = t < best_t || (t == best_t && t < MISS && p < best_p);
+                best_t = select(better, t, best_t);
+                best_p = select(better, p, best_p);
+                best_n = select(better, n, best_n);
+            }
+        }
+        out.t[i] = best_t;
+        out.prim[i] = best_p;
+        if (normals)
+        {
+            out.nx[i] = best_n.x;
+            out.ny[i] = best_n.y;
+            out.nz[i] = best_n.z;
+        }
+    }
+}
+
+// The first hit of one query (a batch of one row).
+pub fn nearest(
+    l: *const Level,
+    origin: f32x3,
+    dir: f32x3,
+    tmax: f32,
+    shape: Shape,
+    mask: u32,
+) -> Hit
+{
+    var x: [1]f32 = [origin.x];
+    var y: [1]f32 = [origin.y];
+    var z: [1]f32 = [origin.z];
+    var dx: [1]f32 = [dir.x];
+    var dy: [1]f32 = [dir.y];
+    var dz: [1]f32 = [dir.z];
+    var t: [1]f32 = [MISS];
+    var p: [1]u32 = [NONE];
+    var nx: [1]f32 = [0.0];
+    var ny: [1]f32 = [0.0];
+    var nz: [1]f32 = [0.0];
+    nearest_batch(
+        l,
+        { count = 1, x = x[..], y = y[..], z = z[..], dx = dx[..], dy = dy[..], dz = dz[..] },
+        shape,
+        tmax,
+        mask,
+        { t = t[..], prim = p[..], nx = nx[..], ny = ny[..], nz = nz[..] },
+    );
+    if (p[0] == NONE) { return { .. }; }
+    return { t = t[0], prim = p[0], owner = l.owner[p[0]], normal = f32x3(nx[0], ny[0], nz[0]) };
+}
+
+pub fn raycast(l: *const Level, origin: f32x3, dir: f32x3, max_dist: f32, mask: u32) -> Hit
+{
+    return nearest(l, origin, dir, max_dist, ray_shape(), mask);
+}
+
+// The first contact of a shape moving by `motion` (t is a fraction of it).
+pub fn sweep(l: *const Level, origin: f32x3, motion: f32x3, shape: Shape, mask: u32) -> Hit
+{
+    return nearest(l, origin, motion, 1.0, shape, mask);
+}
+
+// The candidates of one query: primitives in leaves its swept shape reaches.
+spmd fn candidates(
+    l: uniform *Level,
+    o: uniform f32x3,
+    d: uniform f32x3,
+    tmax: uniform f32,
+    shape: uniform Shape,
+    mask: uniform u32,
+) -> uniform u32
+{
+    if (l.node_count == 0 || !l.built) { return 0; }
+    let grow_lo = max(shape.seg, f32x3(0.0)) + f32x3(shape.radius);
+    let grow_hi = f32x3(shape.radius) - min(shape.seg, f32x3(0.0));
+    let inv = 1.0 / select(abs(d) < f32x3(1.0e-30), f32x3(1.0e-30), d);
+    var n: uniform u32 = 0;
+    var stack: [64]u32 = undefined;
+    var sp: uniform u32 = 1;
+    stack[0] = 0;
+    while (sp > 0)
+    {
+        sp -= 1;
+        let node = l.nodes[stack[sp]];
+        let t0 = (node.lo - grow_lo - o) * inv;
+        let t1 = (node.hi + grow_hi - o) * inv;
+        let near = min(t0, t1);
+        let far = max(t0, t1);
+        let tn = max(max(near.x, near.y), near.z);
+        let tf = min(min(far.x, far.y), far.z);
+        if (!(tn <= tf && tf >= 0.0 && tn <= tmax)) { continue; }
+        if (node.count == 0)
+        {
+            stack[sp] = node.first + 1;
+            stack[sp + 1] = node.first;
+            sp += 2;
+            continue;
+        }
+        for (j in node.first..node.first + node.count)
+        {
+            let p = l.order[j];
+            if ((l.layers[p] & mask) == 0) { continue; }
+            l.cand[n] = p;
+            n += 1;
+        }
+    }
+    return n;
+}
+
+// Tests the candidates together and compacts the hits into hit_t/p/n.
+spmd fn test_candidates(
+    l: uniform *Level,
+    n: uniform u32,
+    o: uniform f32x3,
+    d: uniform f32x3,
+    tmax: uniform f32,
+    shape: uniform Shape,
+) -> uniform u32
+{
+    var found: uniform u32 = 0;
+    foreach (k in 0..n)
+    {
+        let p = l.cand[k];
+        let (t, nn) = sweep_prim(
+            gather(l.kind, p),
+            gather(l.a, p),
+            gather(l.b, p),
+            gather(l.c, p),
+            gather(l.r, p),
+            gather(l.q, p),
+            o,
+            shape.seg,
+            shape.radius,
+            d,
+            tmax,
+        );
+        let hit = t <= tmax;
+        let slot = found + prefix_add(select(hit, u32(1), u32(0)));
+        if (hit)
+        {
+            scatter(l.hit_t, slot, t);
+            scatter(l.hit_p, slot, p);
+            scatter(l.hit_n, slot, nn);
+        }
+        found += reduce_add(select(hit, u32(1), u32(0)));
+    }
+    return found;
+}
+
+// Every hit of one query, nearest first (t, then primitive), into `out`:
+// returns how many there are; when out is shorter, it holds the nearest.
+// A zero dir and tmax 0 is an overlap test: every primitive the shape touches.
+pub fn all_hits(
+    l: *Level,
+    origin: f32x3,
+    dir: f32x3,
+    tmax: f32,
+    shape: Shape,
+    mask: u32,
+    out: []Hit,
+) -> u32
+{
+    let n = candidates(l, origin, dir, tmax, shape, mask);
+    let found = test_candidates(l, n, origin, dir, tmax, shape);
+    sort_hits(l, found);
+    let keep = min(u64(found), len(out));
+    for (k in 0..keep)
+    {
+        let p = l.hit_p[k];
+        out[k] = { t = l.hit_t[k], prim = p, owner = l.owner[p], normal = l.hit_n[k] };
+    }
+    return found;
+}
+
+pub fn overlap_all(l: *Level, centre: f32x3, shape: Shape, mask: u32, out: []Hit) -> u32
+{
+    return all_hits(l, centre, f32x3(0.0), 0.0, shape, mask, out);
+}
+
+fn hit_before(t: f32, p: u32, t2: f32, p2: u32) -> bool { return t < t2 || (t == t2 && p < p2); }
+
+// Bottom-up merge sort of hit_t/p/n[0..n] by (t, primitive), through sort_*.
+fn sort_hits(l: *Level, n: u32)
+{
+    var width: u32 = 1;
+    var in_hits = true;   // the run is in hit_*, else in sort_*
+    while (width < n)
+    {
+        var start: u32 = 0;
+        while (start < n)
+        {
+            let mid = min(start + width, n);
+            let end = min(start + width * 2, n);
+            var i = start;
+            var j = mid;
+            var k = start;
+            while (k < end)
+            {
+                var take_left = j >= end;
+                if (i < mid && j < end)
+                {
+                    if (in_hits)
+                    {
+                        take_left = !hit_before(l.hit_t[j], l.hit_p[j], l.hit_t[i], l.hit_p[i]);
+                    }
+                    else
+                    {
+                        take_left = !hit_before(l.sort_t[j], l.sort_p[j], l.sort_t[i], l.sort_p[i]);
+                    }
+                }
+                let from = select(take_left && i < mid, i, j);
+                if (in_hits)
+                {
+                    l.sort_t[k] = l.hit_t[from];
+                    l.sort_p[k] = l.hit_p[from];
+                    l.sort_n[k] = l.hit_n[from];
+                }
+                else
+                {
+                    l.hit_t[k] = l.sort_t[from];
+                    l.hit_p[k] = l.sort_p[from];
+                    l.hit_n[k] = l.sort_n[from];
+                }
+                if (from == i) { i += 1; } else { j += 1; }
+                k += 1;
+            }
+            start = end;
+        }
+        in_hits = !in_hits;
+        width *= 2;
+    }
+    if (!in_hits)
+    {
+        for (k in 0..n)
+        {
+            l.hit_t[k] = l.sort_t[k];
+            l.hit_p[k] = l.sort_p[k];
+            l.hit_n[k] = l.sort_n[k];
+        }
+    }
+}

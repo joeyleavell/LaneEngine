@@ -1,0 +1,563 @@
+// eng.collision: exact tests between a moving shape and one primitive.
+//
+// Every query is a sweep. The moving shape is a capsule: the segment from o to
+// o + s, inflated by radius r. A sphere has s = 0, a ray has s = 0 and r = 0.
+// It moves along d, and t is the distance travelled in units of d: a raycast
+// passes a unit direction (t is a distance), a sweep passes its whole motion
+// and tmax = 1 (t is a fraction). A zero d is an overlap test.
+//
+// Each test answers the first t in [0, tmax] at which the shape touches the
+// primitive, and the primitive's outward normal there (pointing at the mover),
+// or MISS. Touching counts (inclusive). A shape that already overlaps the
+// primitive at t = 0 answers t = 0 ("inside-start"); its normal is a direction
+// that leads out.
+//
+// The tests reduce a sweep to rays against the Minkowski sum of the primitive,
+// the reversed segment [-s, 0] and a ball of radius r, written as a union of
+// convex pieces: capsules (ray_capsule) and prisms over flat polygons
+// (ray_prism). The first hit of a union is the first hit of its pieces.
+//
+// All functions are spmd fns over varying values: a batch passes per-row
+// shapes and broadcast primitives, a single query passes a broadcast shape and
+// per-lane primitives. Results are exact functions of their inputs, so they
+// are the same at every lane count.
+
+pub const MISS: f32 = 3.0e38;
+pub const NONE: u32 = 0xFFFFFFFF;
+
+// Primitive kinds (Level.kind).
+pub const TRIANGLE: u32 = 0;   // a, b, c: corners
+pub const SPHERE: u32 = 1;     // a: centre, r: radius
+pub const CAPSULE: u32 = 2;    // a, b: segment, r: radius
+pub const BOX: u32 = 3;        // a: centre, b: half extents, q: rotation
+
+const TINY: f32 = 1.0e-30;
+const AREA_EPS: f32 = 1.0e-20;
+
+pub spmd fn rotate(q: varying f32x4, v: varying f32x3) -> varying f32x3
+{
+    let u = q.xyz;
+    let t = cross(u, v) * 2.0;
+    return v + t * q.w + cross(u, t);
+}
+
+pub spmd fn unrotate(q: varying f32x4, v: varying f32x3) -> varying f32x3
+{
+    return rotate(f32x4(-q.xyz, q.w), v);
+}
+
+pub spmd fn normalize_or(v: varying f32x3, fallback: varying f32x3) -> varying f32x3
+{
+    let l2 = dot(v, v);
+    return select(l2 > TINY, v / sqrt(max(l2, TINY)), fallback);
+}
+
+// The point of segment a..b closest to p.
+pub spmd fn closest_on_segment(
+    p: varying f32x3,
+    a: varying f32x3,
+    b: varying f32x3,
+) -> varying f32x3
+{
+    let ab = b - a;
+    let l2 = dot(ab, ab);
+    let u = select(l2 > TINY, clamp(dot(p - a, ab) / max(l2, TINY), 0.0, 1.0), 0.0);
+    return a + ab * u;
+}
+
+// The earlier of two answers: the second only when strictly earlier.
+pub spmd fn earlier(
+    t: varying f32,
+    n: varying f32x3,
+    t2: varying f32,
+    n2: varying f32x3,
+) -> varying (f32, f32x3)
+{
+    let take = t2 < t;
+    return (select(take, t2, t), select(take, n2, n));
+}
+
+// A ray from o along d against the capsule a..b of radius r (a sphere when
+// a == b). Inside or touching at the start: t = 0.
+pub spmd fn ray_capsule(
+    o: varying f32x3,
+    d: varying f32x3,
+    tmax: varying f32,
+    a: varying f32x3,
+    b: varying f32x3,
+    r: varying f32,
+) -> varying (f32, f32x3)
+{
+    let r2 = r * r;
+    let back = -normalize_or(d, f32x3(0.0, 1.0, 0.0));
+    let near = closest_on_segment(o, a, b);
+    let off = o - near;
+    let inside = dot(off, off) <= r2;
+    var t = select(inside, 0.0, MISS);
+    var n = select(inside, normalize_or(off, back), f32x3(0.0));
+
+    let dd = dot(d, d);
+    let moving = !inside && dd > TINY;
+    if (any(moving))
+    {
+        // The cylinder's side.
+        let ba = b - a;
+        let oa = o - a;
+        let baba = dot(ba, ba);
+        let bard = dot(ba, d);
+        let baoa = dot(ba, oa);
+        let qa = baba * dd - bard * bard;
+        let qb = baba * dot(d, oa) - baoa * bard;
+        let qc = baba * dot(oa, oa) - baoa * baoa - r2 * baba;
+        let h = qb * qb - qa * qc;
+        let side = moving && qa > TINY && h >= 0.0;
+        let ts = (-qb - sqrt(max(h, 0.0))) / select(side, qa, 1.0);
+        let y = baoa + ts * bard;
+        let ok = side && ts >= 0.0 && ts <= tmax && y >= 0.0 && y <= baba;
+        let ps = o + d * ts;
+        let ns = normalize_or(ps - closest_on_segment(ps, a, b), back);
+        var (t1, n1) = earlier(t, n, select(ok, ts, MISS), ns);
+        // The end spheres.
+        for (k in 0..u32(2))
+        {
+            let c = select(k == 0, a, b);
+            let oc = o - c;
+            let sb = dot(d, oc);
+            let sc = dot(oc, oc) - r2;
+            let sh = sb * sb - dd * sc;
+            let tc = (-sb - sqrt(max(sh, 0.0))) / max(dd, TINY);
+            let hit = moving && sh >= 0.0 && tc >= 0.0 && tc <= tmax;
+            let nc = normalize_or(o + d * tc - c, back);
+            let (t2, n2) = earlier(t1, n1, select(hit, tc, MISS), nc);
+            t1 = t2;
+            n1 = n2;
+        }
+        t = t1;
+        n = n1;
+    }
+    return (t, n);
+}
+
+// Clipping a ray by the half-spaces dot(n, x) <= w of a convex solid.
+struct Clip
+{
+    tin: f32,
+    tout: f32,
+    n: f32x3,    // the plane the ray enters by
+    out: bool,   // the origin is outside some plane
+    gap: f32,    // the origin's largest signed distance...
+    gn: f32x3,   // ...and that plane: the shortest way out from inside
+}
+
+spmd fn clip_begin(tmax: varying f32) -> varying Clip
+{
+    return { tin = 0.0, tout = tmax, n = f32x3(0.0), out = false, gap = -MISS, gn = f32x3(0.0) };
+}
+
+spmd fn clip_plane(
+    c: varying Clip,
+    n: varying f32x3,
+    w: varying f32,
+    o: varying f32x3,
+    d: varying f32x3,
+) -> varying Clip
+{
+    var k = c;
+    let dist = dot(n, o) - w;
+    let dn = dot(n, d);
+    k.out = k.out || dist > 0.0;
+    let wider = dist > k.gap;
+    k.gap = select(wider, dist, k.gap);
+    k.gn = select(wider, n, k.gn);
+    let t = -dist / select(dn != 0.0, dn, 1.0);
+    let enters = dn < 0.0 && t > k.tin;
+    k.tin = select(enters, t, k.tin);
+    k.n = select(enters, n, k.n);
+    k.tout = select(dn > 0.0, min(k.tout, t), k.tout);
+    k.tout = select(dn == 0.0 && dist > 0.0, -1.0, k.tout);
+    return k;
+}
+
+spmd fn clip_end(c: varying Clip) -> varying (f32, f32x3)
+{
+    let hit = !c.out || c.tin <= c.tout;
+    return (select(!c.out, 0.0, select(hit, c.tin, MISS)), select(!c.out, c.gn, c.n));
+}
+
+// A ray against the prism over the flat polygon p0 p1 p2 (p3 when quad),
+// counter-clockwise about its normal, thickened by r on both sides: the points
+// whose projection on the polygon's plane lies in it and that are within r
+// of the plane. A degenerate polygon misses.
+pub spmd fn ray_prism(
+    o: varying f32x3,
+    d: varying f32x3,
+    tmax: varying f32,
+    p0: varying f32x3,
+    p1: varying f32x3,
+    p2: varying f32x3,
+    p3: varying f32x3,
+    quad: varying bool,
+    r: varying f32,
+) -> varying (f32, f32x3)
+{
+    let cr = cross(p1 - p0, p2 - p0);
+    let area2 = dot(cr, cr);
+    let n = cr / sqrt(max(area2, TINY));
+    let w = dot(n, p0);
+    var c = clip_begin(tmax);
+    c = clip_plane(c, n, w + r, o, d);
+    c = clip_plane(c, -n, r - w, o, d);
+    let last = select(quad, p3, p0);
+    let e0 = normalize_or(cross(p1 - p0, n), n);
+    c = clip_plane(c, e0, dot(e0, p0), o, d);
+    let e1 = normalize_or(cross(p2 - p1, n), n);
+    c = clip_plane(c, e1, dot(e1, p1), o, d);
+    let e2 = normalize_or(cross(last - p2, n), n);
+    c = clip_plane(c, e2, dot(e2, p2), o, d);
+    // A triangle's fourth side is its first edge again: harmless.
+    let e3 = normalize_or(cross(p0 - last, n), n);
+    c = clip_plane(c, select(quad, e3, e0), select(quad, dot(e3, last), dot(e0, p0)), o, d);
+    let (t, nn) = clip_end(c);
+    let ok = area2 > AREA_EPS;
+    return (select(ok, t, MISS), nn);
+}
+
+// A ray against an oriented box (centre c, half extents h, rotation q).
+pub spmd fn ray_box(
+    o: varying f32x3,
+    d: varying f32x3,
+    tmax: varying f32,
+    c: varying f32x3,
+    h: varying f32x3,
+    q: varying f32x4,
+) -> varying (f32, f32x3)
+{
+    let lo = unrotate(q, o - c);
+    let ld = unrotate(q, d);
+    var k = clip_begin(tmax);
+    k = clip_plane(k, f32x3(1.0, 0.0, 0.0), h.x, lo, ld);
+    k = clip_plane(k, f32x3(-1.0, 0.0, 0.0), h.x, lo, ld);
+    k = clip_plane(k, f32x3(0.0, 1.0, 0.0), h.y, lo, ld);
+    k = clip_plane(k, f32x3(0.0, -1.0, 0.0), h.y, lo, ld);
+    k = clip_plane(k, f32x3(0.0, 0.0, 1.0), h.z, lo, ld);
+    k = clip_plane(k, f32x3(0.0, 0.0, -1.0), h.z, lo, ld);
+    let (t, n) = clip_end(k);
+    return (t, rotate(q, n));
+}
+
+// A box corner: bit 0, 1, 2 of `k` pick +x, +y, +z.
+spmd fn corner(
+    c: varying f32x3,
+    h: varying f32x3,
+    q: varying f32x4,
+    k: uniform u32,
+) -> varying f32x3
+{
+    let sx = select((k & 1) != 0, 1.0, -1.0);
+    let sy = select((k & 2) != 0, 1.0, -1.0);
+    let sz = select((k & 4) != 0, 1.0, -1.0);
+    return c + rotate(q, h * f32x3(sx, sy, sz));
+}
+
+// A ray against a box rounded by r: three boxes each grown along one axis,
+// and capsules along the twelve edges.
+spmd fn ray_rounded_box(
+    o: varying f32x3,
+    d: varying f32x3,
+    tmax: varying f32,
+    c: varying f32x3,
+    h: varying f32x3,
+    q: varying f32x4,
+    r: varying f32,
+) -> varying (f32, f32x3)
+{
+    var (t, n) = ray_box(o, d, tmax, c, h + f32x3(r, 0.0, 0.0), q);
+    if (any(r > 0.0))
+    {
+        let (ty, ny) = ray_box(o, d, tmax, c, h + f32x3(0.0, r, 0.0), q);
+        let (t1, n1) = earlier(t, n, ty, ny);
+        let (tz, nz) = ray_box(o, d, tmax, c, h + f32x3(0.0, 0.0, r), q);
+        let (t2, n2) = earlier(t1, n1, tz, nz);
+        t = t2;
+        n = n2;
+        // Edges join corners that differ in one bit.
+        for (k in 0..u32(8))
+        {
+            for (bit in 0..u32(3))
+            {
+                let m = u32(1) << bit;
+                if ((k & m) != 0) { continue; }
+                let (te, ne) = ray_capsule(
+                    o,
+                    d,
+                    tmax,
+                    corner(c, h, q, k),
+                    corner(c, h, q, k | m),
+                    r,
+                );
+                let (t3, n3) = earlier(t, n, te, ne);
+                t = t3;
+                n = n3;
+            }
+        }
+    }
+    return (t, n);
+}
+
+// The swept faces of edge a..b: the parallelogram a, b, b - s, a - s thickened
+// by r. Its own edges are other pieces.
+spmd fn ray_swept_edge(
+    o: varying f32x3,
+    d: varying f32x3,
+    tmax: varying f32,
+    a: varying f32x3,
+    b: varying f32x3,
+    s: varying f32x3,
+    r: varying f32,
+) -> varying (f32, f32x3)
+{
+    // Counter-clockwise about cross(b - a, -s).
+    return ray_prism(o, d, tmax, a, b, b - s, a - s, true, r);
+}
+
+// Whether a comes before b in a fixed order of points (x, then y, then z).
+spmd fn first_point(a: varying f32x3, b: varying f32x3) -> varying bool
+{
+    return a.x < b.x || (a.x == b.x && (a.y < b.y || (a.y == b.y && a.z < b.z)));
+}
+
+// Which side of edge p..q a ray along d from o passes: dot(d, cross(p - o, q - o)),
+// computed from the edge's endpoints in a fixed order and negated when they
+// came the other way, so two triangles sharing the edge get exactly opposite
+// values and a ray through the edge cannot slip between them.
+spmd fn edge_side(
+    o: varying f32x3,
+    d: varying f32x3,
+    p: varying f32x3,
+    q: varying f32x3,
+) -> varying f32
+{
+    let swap = first_point(q, p);
+    let lo = select(swap, q, p) - o;
+    let hi = select(swap, p, q) - o;
+    let v = dot(d, cross(lo, hi));
+    return select(swap, -v, v);
+}
+
+// A ray against triangle v0 v1 v2, watertight across shared edges. Touching
+// an edge counts. A ray in the triangle's plane misses (the shapes with a
+// radius meet it through its edges' capsules instead). The normal faces the
+// ray's origin.
+pub spmd fn ray_triangle(
+    o: varying f32x3,
+    d: varying f32x3,
+    tmax: varying f32,
+    v0: varying f32x3,
+    v1: varying f32x3,
+    v2: varying f32x3,
+) -> varying (f32, f32x3)
+{
+    let u = edge_side(o, d, v1, v2);
+    let v = edge_side(o, d, v2, v0);
+    let w = edge_side(o, d, v0, v1);
+    let inside = (u >= 0.0 && v >= 0.0 && w >= 0.0) || (u <= 0.0 && v <= 0.0 && w <= 0.0);
+    let nn = cross(v1 - v0, v2 - v0);
+    let dn = dot(nn, d);
+    let t = dot(nn, v0 - o) / select(dn != 0.0, dn, 1.0);
+    let hit = inside && dn != 0.0 && t >= 0.0 && t <= tmax;
+    let n = normalize_or(select(dn > 0.0, -nn, nn), f32x3(0.0, 1.0, 0.0));
+    return (select(hit, t, MISS), n);
+}
+
+// The shape (o..o+s, radius r) moving along d against triangle v0 v1 v2.
+pub spmd fn sweep_triangle(
+    o: varying f32x3,
+    s: varying f32x3,
+    r: varying f32,
+    d: varying f32x3,
+    tmax: varying f32,
+    v0: varying f32x3,
+    v1: varying f32x3,
+    v2: varying f32x3,
+) -> varying (f32, f32x3)
+{
+    let segment = dot(s, s) > 0.0;
+    let rounded = r > 0.0;
+    var t = MISS;
+    var n = f32x3(0.0);
+    if (any(!rounded))
+    {
+        let (t0, n0) = ray_triangle(o, d, tmax, v0, v1, v2);
+        t = select(rounded, t, t0);
+        n = select(rounded, n, n0);
+    }
+    if (any(rounded))
+    {
+        let (tr, nr) = ray_prism(o, d, tmax, v0, v1, v2, v0, false, r);
+        t = select(rounded, tr, t);
+        n = select(rounded, nr, n);
+    }
+    if (any(rounded))
+    {
+        for (k in 0..u32(3))
+        {
+            let a = select(k == 0, v0, select(k == 1, v1, v2));
+            let b = select(k == 0, v1, select(k == 1, v2, v0));
+            let (te, ne) = ray_capsule(o, d, tmax, a, b, r);
+            let (t1, n1) = earlier(t, n, select(rounded, te, MISS), ne);
+            t = t1;
+            n = n1;
+        }
+    }
+    if (any(segment))
+    {
+        let far = o + s;
+        let (tf, nf) = ray_prism(far, d, tmax, v0, v1, v2, v0, false, r);
+        let (tw, nw) = ray_triangle(far, d, tmax, v0, v1, v2);
+        let (t1, n1) = earlier(
+            t,
+            n,
+            select(segment, select(rounded, tf, tw), MISS),
+            select(rounded, nf, nw),
+        );
+        t = t1;
+        n = n1;
+        for (k in 0..u32(3))
+        {
+            let a = select(k == 0, v0, select(k == 1, v1, v2));
+            let b = select(k == 0, v1, select(k == 1, v2, v0));
+            let (te, ne) = ray_capsule(far, d, tmax, a, b, r);
+            let (t2, n2) = earlier(t, n, select(segment && rounded, te, MISS), ne);
+            let (tp, np) = ray_swept_edge(o, d, tmax, a, b, s, r);
+            let (t3, n3) = earlier(t2, n2, select(segment, tp, MISS), np);
+            let (tv, nv) = ray_capsule(o, d, tmax, a, a - s, r);
+            let (t4, n4) = earlier(t3, n3, select(segment, tv, MISS), nv);
+            t = t4;
+            n = n4;
+        }
+        // The segment through the triangle at the start.
+        let (ti, ni) = ray_triangle(o, s, 1.0, v0, v1, v2);
+        let through = segment && ti <= 1.0;
+        t = select(through, 0.0, t);
+        n = select(through, normalize_or(-d, ni), n);
+    }
+    return (t, n);
+}
+
+// The shape against the capsule a..b of radius ra (a sphere when a == b).
+pub spmd fn sweep_capsule(
+    o: varying f32x3,
+    s: varying f32x3,
+    r: varying f32,
+    d: varying f32x3,
+    tmax: varying f32,
+    a: varying f32x3,
+    b: varying f32x3,
+    ra: varying f32,
+) -> varying (f32, f32x3)
+{
+    let rr = r + ra;
+    var (t, n) = ray_capsule(o, d, tmax, a, b, rr);
+    let segment = dot(s, s) > 0.0;
+    if (any(segment))
+    {
+        let (tf, nf) = ray_capsule(o + s, d, tmax, a, b, rr);
+        let (t1, n1) = earlier(t, n, select(segment, tf, MISS), nf);
+        let (tp, np) = ray_swept_edge(o, d, tmax, a, b, s, rr);
+        let (t2, n2) = earlier(t1, n1, select(segment, tp, MISS), np);
+        let (ta, na) = ray_capsule(o, d, tmax, a, a - s, rr);
+        let (t3, n3) = earlier(t2, n2, select(segment, ta, MISS), na);
+        let (tb, nb) = ray_capsule(o, d, tmax, b, b - s, rr);
+        let (t4, n4) = earlier(t3, n3, select(segment, tb, MISS), nb);
+        t = t4;
+        n = n4;
+    }
+    return (t, n);
+}
+
+// The shape against an oriented box.
+pub spmd fn sweep_box(
+    o: varying f32x3,
+    s: varying f32x3,
+    r: varying f32,
+    d: varying f32x3,
+    tmax: varying f32,
+    c: varying f32x3,
+    h: varying f32x3,
+    q: varying f32x4,
+) -> varying (f32, f32x3)
+{
+    var (t, n) = ray_rounded_box(o, d, tmax, c, h, q, r);
+    let segment = dot(s, s) > 0.0;
+    if (any(segment))
+    {
+        let (tf, nf) = ray_rounded_box(o + s, d, tmax, c, h, q, r);
+        let (t1, n1) = earlier(t, n, select(segment, tf, MISS), nf);
+        t = t1;
+        n = n1;
+        for (k in 0..u32(8))
+        {
+            let v = corner(c, h, q, k);
+            let (tv, nv) = ray_capsule(o, d, tmax, v, v - s, r);
+            let (t2, n2) = earlier(t, n, select(segment, tv, MISS), nv);
+            t = t2;
+            n = n2;
+            for (bit in 0..u32(3))
+            {
+                let m = u32(1) << bit;
+                if ((k & m) != 0) { continue; }
+                let (tp, np) = ray_swept_edge(o, d, tmax, v, corner(c, h, q, k | m), s, r);
+                let (t3, n3) = earlier(t, n, select(segment, tp, MISS), np);
+                t = t3;
+                n = n3;
+            }
+        }
+        // The segment through the box at the start.
+        let (ti, ni) = ray_box(o, s, 1.0, c, h, q);
+        let through = segment && ti <= 1.0;
+        t = select(through, 0.0, t);
+        n = select(through, normalize_or(-d, ni), n);
+    }
+    return (t, n);
+}
+
+// The shape against a primitive of any kind (see the kinds above).
+pub spmd fn sweep_prim(
+    kind: varying u32,
+    pa: varying f32x3,
+    pb: varying f32x3,
+    pc: varying f32x3,
+    pr: varying f32,
+    pq: varying f32x4,
+    o: varying f32x3,
+    s: varying f32x3,
+    r: varying f32,
+    d: varying f32x3,
+    tmax: varying f32,
+) -> varying (f32, f32x3)
+{
+    var t = MISS;
+    var n = f32x3(0.0);
+    let tri = kind == TRIANGLE;
+    if (any(tri))
+    {
+        let (t1, n1) = sweep_triangle(o, s, r, d, tmax, pa, pb, pc);
+        t = select(tri, t1, t);
+        n = select(tri, n1, n);
+    }
+    let round = kind == SPHERE || kind == CAPSULE;
+    if (any(round))
+    {
+        let (t2, n2) = sweep_capsule(o, s, r, d, tmax, pa, select(kind == SPHERE, pa, pb), pr);
+        t = select(round, t2, t);
+        n = select(round, n2, n);
+    }
+    let box = kind == BOX;
+    if (any(box))
+    {
+        let (t3, n3) = sweep_box(o, s, r, d, tmax, pa, pb, pq);
+        t = select(box, t3, t);
+        n = select(box, n3, n);
+    }
+    return (t, n);
+}
