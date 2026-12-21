@@ -448,41 +448,53 @@ to catch it.
 
 Lane can now build executables through LLVM (`lane build --backend llvm`, Lane 0f4b964:
 varying values as `<8 x T>`, masks as `<8 x i1>`, compiled by clang -O2 for x86-64-v3), so
-the same eng.collision code runs through both backends. Run back to back on the machine
-above: Lane's own x86 backend, the LLVM build, then Jolt. Median ms per frame; first one
-thread, then 24. Every answer agrees with Jolt's as before.
+the same eng.collision code runs through both backends. Three rounds, each running Lane's own
+x86 backend, the LLVM build and Jolt one after another on the machine above; each cell is
+the best of the three rounds' medians (ms per frame; first one thread, then 24). Every answer
+agrees with Jolt's as before.
 
 | scenario | Lane x86 | Lane LLVM | Jolt | Jolt faster than LLVM | Lane x86 | Lane LLVM | Jolt | Jolt faster than LLVM |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| sponza_rays_1k | 0.836 | 0.646 | 0.634 | 1.02x | 0.093 | 0.071 | 0.179 | 0.40x |
-| sponza_rays_10k | 8.942 | 6.810 | 6.827 | 1.00x | 0.657 | 0.558 | 1.460 | 0.38x |
-| sponza_rays_100k | 93.748 | 69.674 | 67.362 | 1.03x | 7.206 | 5.111 | 14.469 | 0.35x |
-| moving_rays_1k | 0.963 | 0.901 | 0.563 | 1.60x | 0.611 | 0.570 | 0.554 | 1.03x |
-| moving_rays_10k | 18.428 | 16.449 | 8.518 | 1.93x | 6.082 | 6.237 | 5.102 | 1.22x |
-| moving_rays_100k | 278.943 | 240.988 | 155.569 | 1.55x | 76.350 | 75.820 | 78.525 | 0.97x |
-| broad_phase_1k | 0.035 | 0.020 | 0.288 | 0.07x | 0.035 | 0.020 | 0.288 | 0.07x |
-| broad_phase_10k | 0.302 | 0.201 | 3.370 | 0.06x | 0.302 | 0.201 | 3.370 | 0.06x |
-| broad_phase_100k | 3.506 | 2.914 | 45.352 | 0.06x | 3.506 | 2.914 | 45.352 | 0.06x |
-| sweeps_1k | 17.744 | 14.075 | 14.008 | 1.00x | 2.378 | 2.532 | 1.521 | 1.66x |
-| sweeps_10k | 163.761 | 168.026 | 123.205 | 1.36x | 12.555 | 10.059 | 7.865 | 1.28x |
-| sweeps_100k | 1675.153 | 1403.944 | 1276.482 | 1.10x | 123.418 | 106.098 | 80.280 | 1.32x |
-| overlaps_1k | 0.672 | 0.477 | 0.358 | 1.33x | 0.112 | 0.115 | 0.164 | 0.70x |
-| overlaps_10k | 7.793 | 5.424 | 4.206 | 1.29x | 0.668 | 0.440 | 1.577 | 0.28x |
-| overlaps_100k | 89.428 | 61.554 | 61.869 | 0.99x | 7.680 | 5.160 | 12.896 | 0.40x |
-| characters_100 | 0.268 | 0.138 | 0.161 | 0.86x | 0.095 | 0.052 | 0.095 | 0.55x |
-| characters_1k | 2.721 | 1.592 | 1.615 | 0.99x | 0.320 | 0.199 | 0.866 | 0.23x |
-| characters_10k | 29.615 | 18.029 | 18.070 | 1.00x | 2.487 | 1.539 | 8.574 | 0.18x |
+| sponza_rays_1k | 0.806 | 0.619 | 0.613 | 1.01x | 0.094 | 0.076 | 0.168 | 0.46x |
+| sponza_rays_10k | 8.604 | 6.490 | 6.848 | 0.95x | 0.665 | 0.512 | 1.412 | 0.36x |
+| sponza_rays_100k | 93.141 | 71.155 | 67.120 | 1.06x | 7.263 | 5.248 | 14.099 | 0.37x |
+| moving_rays_1k | 0.729 | 0.593 | 0.567 | 1.05x | 0.180 | 0.179 | 0.496 | 0.36x |
+| moving_rays_10k | 15.839 | 12.947 | 8.453 | 1.53x | 1.809 | 1.524 | 5.107 | 0.30x |
+| moving_rays_100k | 272.341 | 213.430 | 163.035 | 1.31x | 25.359 | 19.932 | 65.233 | 0.31x |
+| broad_phase_1k | 0.034 | 0.020 | 0.202 | 0.10x | 0.034 | 0.020 | 0.202 | 0.10x |
+| broad_phase_10k | 0.317 | 0.197 | 2.377 | 0.08x | 0.317 | 0.197 | 2.377 | 0.08x |
+| broad_phase_100k | 3.731 | 3.036 | 49.785 | 0.06x | 3.731 | 3.036 | 49.785 | 0.06x |
+| sweeps_1k | 17.346 | 13.415 | 12.486 | 1.07x | 2.438 | 1.941 | 1.349 | 1.44x |
+| sweeps_10k | 172.528 | 131.591 | 123.206 | 1.07x | 11.943 | 9.914 | 7.925 | 1.25x |
+| sweeps_100k | 1736.769 | 1371.354 | 1262.600 | 1.09x | 130.556 | 110.741 | 81.802 | 1.35x |
+| overlaps_1k | 0.720 | 0.478 | 0.336 | 1.42x | 0.117 | 0.094 | 0.160 | 0.59x |
+| overlaps_10k | 8.336 | 5.436 | 4.089 | 1.33x | 0.708 | 0.424 | 1.276 | 0.33x |
+| overlaps_100k | 94.780 | 66.283 | 65.711 | 1.01x | 7.264 | 4.515 | 12.837 | 0.35x |
+| characters_100 | 0.251 | 0.176 | 0.159 | 1.11x | 0.109 | 0.068 | 0.090 | 0.75x |
+| characters_1k | 2.808 | 2.022 | 1.581 | 1.28x | 0.308 | 0.187 | 0.842 | 0.22x |
+| characters_10k | 31.589 | 23.995 | 17.179 | 1.40x | 2.793 | 1.773 | 8.477 | 0.21x |
 
-On one thread LLVM makes the same code 1.1-1.9x faster, and with it Jolt's lead is gone on
-rays against Sponza, overlaps at 100k and characters (level, or eng.collision ahead), down to
-1.1-1.4x on sweeps and 1.3x on overlaps at 1k and 10k; rays against moving bodies stay 1.6-1.9x
-behind (each frame rebuilds a BVH of boxes, one thread). The broad phase is 15-17x faster
-than Jolt's. On 24 threads eng.collision is ahead or level everywhere but sweeps (Jolt
-1.3-1.7x). So most of the single-thread gap that was left was Lane's code generation (the
-stack traffic and call overhead seen in the disassembly), not the algorithms; the LLVM
-build still gathers from vector arrays one lane at a time, so it has some to give.
+**Noise.** A Logitech agent kept one core busy and an editor another during these runs.
+Jolt's medians moved at most about 10% between rounds; Lane's, both backends, up to 2x
+(characters at 10k: 31.6, 58.0 and 33.7 ms). It is not Lane's thread pool (the same with one
+thread), and the cause is not established; best-of-three is reported for all three engines.
 
-**Next:** native code as good as LLVM's (or LLVM as the release backend); rays against moving
-boxes without a full rebuild; dedicated sphere and capsule tests against triangles; capsules against boxes they are not aligned with.
+On one thread LLVM makes the same code 1.2-1.6x faster than Lane's own backend, and with it
+eng.collision is level with Jolt (within 10%) on rays against Sponza, rays against 1k moving
+bodies, sweeps and overlaps at 100k, and 1.1-1.5x behind on the rest of overlaps, characters
+and rays against 10k-100k moving bodies. The broad phase is 10-16x faster than Jolt's. On 24
+threads eng.collision is 2-5x faster than Jolt everywhere except sweeps (Jolt 1.25-1.45x)
+and characters at 100 (level). Most of the single-thread gap left was Lane's code generation
+(the stack traffic and per-call overhead seen in the disassembly), not the algorithms.
+
+**Rays against moving bodies** were rebuilding the whole tree every frame; now the bodies
+move (`set_sphere`, `set_box`) and the tree is refit (`refit`): the update went from 4.2 to
+0.3 ms at 10k and 55 to 3.4 ms at 100k, 6-15x faster than Jolt's (`SetPosition` and
+`OptimizeBroadPhase`), and the rays are no slower. What is left there is casting the rays:
+7.7 wide nodes and 6 primitives a ray at 10k, about 1.5 us a ray on Lane's backend against
+Jolt's 0.6, so per call, not per test: code generation again.
+
+**Next:** native code as good as LLVM's (or LLVM as the release backend, and a much faster
+development backend: under way in Lane); dedicated sphere and capsule tests against triangles; capsules against boxes they are not aligned with.
 
 Run `lane test eng/collision`.
