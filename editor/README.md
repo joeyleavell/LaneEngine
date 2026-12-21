@@ -188,7 +188,7 @@ working build reloads it within a second. A build that fails, or a library over 
 budgets, leaves the loaded one running. The **Shaders** panel (a tab beside **Details**,
 or **Window** > **Shaders**) shows the library's build, each domain's slots against its
 budget and hard maximum, the pipelines materials cost now and at full budgets, every
-definition, and the build's errors with their file and line. **File** > **Open Project in FastIDE** (or the code button left of **Add**) opens the project's Lane code in FastIDE: the nearest folder holding a `project.lane`, the project's own or the one it is built in; a FastIDE window already on it takes it. **Open in FastIDE** (beside a fog volume's **Material**, and **Open** per definition in the **Shaders** panel) opens the material's parameter struct, and **Open library in FastIDE** its `lane_materials`, in FastIDE with the library's project as the window's folder. Scenes save a volume's
+definition, and the build's errors with their file and line. **File** > **Open Project in FastIDE** (or the code button left of **Add**) opens the project's folder (the one its `.lproject` is in) in FastIDE; a FastIDE window already on that folder takes it. **Open in FastIDE** (beside a fog volume's **Material**, and **Open** per definition in the **Shaders** panel) opens the material's parameter struct, and **Open library in FastIDE** its `lane_materials`, in FastIDE with the library's project as the window's folder. Scenes save a volume's
 material by name, its parameters by name and as bytes. A volume whose material the
 library lacks is kept, and not drawn.
 
