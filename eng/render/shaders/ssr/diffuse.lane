@@ -11,6 +11,14 @@ spmd fn cosine_ray(n: varying f32x3, u: varying f32, v: varying f32) -> varying 
     return (x * cos(phi) + cross(n, x) * sin(phi)) * sqrt(u) + n * sqrt(1.0 - u);
 }
 
+// Rotate through all nine receivers. Stagger adjacent blocks so the spatial
+// filter never sees a whole row change phase together.
+spmd fn diffuse_pixel(b: varying u32x2, size: uniform u32x2, control: uniform u32) -> varying u32x2
+{
+    let phase = ((control & 31) * 5 + b.x * 2 + b.y * 7) % 9;
+    return min(b * 3 + u32x2(phase % 3, phase / 3), size - 1);
+}
+
 // RGB carries incident radiance times coverage. Misses retain probe light.
 // Use the current lighting before GI, SSR and fog to avoid recursive feedback.
 pub kernel gi_trace(
@@ -23,11 +31,12 @@ pub kernel gi_trace(
     stbn: tex2d<f32>,
     control: u32,
     raw: rwtex2d<f32x4>,
+    surface: rwtex2d<f32x4>,
 ) grid(2) group(64, 1)
 {
     let b = u32x2(group_id.x, group_id.y) * 8 + u32x2(local_id.x & 7, local_id.x >> 3);
-    if (b.x * 2 >= l.size.x || b.y * 2 >= l.size.y) { return; }
-    let p = block_pixel(b, l.size, control);
+    if (b.x * 3 >= l.size.x || b.y * 3 >= l.size.y) { return; }
+    let p = diffuse_pixel(b, l.size, control);
     let d = load(depth, p);
     var result = f32x4(0.0);
     if (d > 0.0)
@@ -36,7 +45,11 @@ pub kernel gi_trace(
         let row = (control & 31) * 32;
         let u = load(stbn, u32x2((b.x + 7) & 31, row + (b.y & 31)));
         let v = load(stbn, u32x2((b.x + 17) & 31, row + ((b.y + 11) & 31)));
-        let dir = cosine_ray(n, u, v);
+        // Stratify each 4x4 neighborhood over the hemisphere. STBN jitters
+        // each stratum; changing the permutation avoids a fixed pattern.
+        let phase = (b.x & 3) + ((b.y & 3) << 2);
+        let stratum = (phase * 5 + control * 7) & 15;
+        let dir = cosine_ray(n, (f32(stratum & 3) + u) * 0.25, (f32(stratum >> 2) + v) * 0.25);
         let delta = ray_delta(l, h, p, d, dir);
         let hit = march(l, depth, hiz, normal, f32x3(center(p), d), delta, dir, 1.0, control);
         if (hit.z > 0.0)
@@ -49,6 +62,9 @@ pub kernel gi_trace(
         }
     }
     write_color(raw, b, result);
+    // Keep the 25 filter taps local to the reduced grid. Store decoded
+    // normals so each tap needs just one geometry load and one dot.
+    write_color(surface, b, f32x4(data.unfold_normal(load(normal, p)), gi_z(l, d)));
 }
 
 spmd fn gi_similarity(
@@ -76,6 +92,7 @@ pub kernel gi_temporal(
     normal: tex2d<f32x2>,
     velocity: tex2d<f32x2>,
     raw: tex2d<f32x4>,
+    surface: tex2d<f32x4>,
     previous: tex2d<f32x4>,
     old_geometry: tex2d<f32x4>,
     control: u32,
@@ -84,9 +101,11 @@ pub kernel gi_temporal(
 ) grid(2) group(64, 1)
 {
     let b = u32x2(group_id.x, group_id.y) * 8 + u32x2(local_id.x & 7, local_id.x >> 3);
-    let extent = (l.size + 1) / 2;
+    let extent = (l.size + 2) / 3;
     if (b.x >= extent.x || b.y >= extent.y) { return; }
-    let p = block_pixel(b, l.size, control);
+    // Trace origins rotate, but the filter and history always represent
+    // the block center. This keeps silhouettes from changing each frame.
+    let p = min(b * 3 + 1, l.size - 1);
     let d = load(depth, p);
     let encoded = load(normal, p);
     let n = data.unfold_normal(encoded);
@@ -100,15 +119,9 @@ pub kernel gi_temporal(
         for (i in u32(0)..25)
         {
             let q = min(max(b + u32x2(i % 5, i / 5), u32x2(2)) - 2, extent - 1);
-            let from = block_pixel(q, l.size, control);
+            let geo = load(surface, q);
             let diff = center(q) - center(b);
-            let w = gi_similarity(
-                n,
-                z,
-                data.unfold_normal(load(normal, from)),
-                gi_z(l, load(depth, from)),
-            )
-                / (1.0 + dot(diff, diff) * 0.25);
+            let w = gi_similarity(n, z, geo.xyz, geo.w) / (1.0 + dot(diff, diff) * 0.25);
             let c = load(raw, q);
             value += c * w;
             square += c * c * w;
@@ -117,8 +130,8 @@ pub kernel gi_temporal(
         value /= max(total, 0.0001);
         age = 1.0;
         let motion = load(velocity, p);
-        // Reproject the half-resolution cell center, independent of ray phase.
-        let old = center(b) + (motion + l.jitter.zw - l.jitter.xy) * 0.5;
+        // Reproject the diffuse cell center, independent of ray phase.
+        let old = center(b) + (motion + l.jitter.zw - l.jitter.xy) / 3.0;
         let clip = common.previous_clip(l, center(p), d);
         if ((control & 32) != 0 && clip.w > 0.0 && inside(old, extent))
         {
@@ -143,12 +156,16 @@ pub kernel gi_temporal(
             if (confidence > 0.05)
             {
                 let sigma = sqrt(max(square / max(total, 0.0001) - value * value, f32x4(0.0)));
+                // A sparse, bright emitter may disappear from the entire local
+                // kernel for one frame. Ease the clamp for stable receivers.
+                let moving = min(length(motion) * 0.25, 1.0);
                 let radius = sigma * 2.0 + 0.025;
                 prior /= confidence;
-                let limit = 20.0 - 10.0 * min(length(motion) * 0.25, 1.0);
+                let limit = 28.0 - 18.0 * moving;
                 age = min(1.0 + count / confidence, limit);
                 let clipped = clamp(prior, value - radius, value + radius);
-                value += (clipped - value) * ((1.0 - 1.0 / age) * min(1.0, 3.0 * confidence));
+                let bounded = prior + (clipped - prior) * (0.1 + 0.9 * moving);
+                value += (bounded - value) * ((1.0 - 1.0 / age) * min(1.0, 3.0 * confidence));
             }
         }
     }
@@ -180,14 +197,14 @@ pub kernel gi_composite(
     {
         let n = data.unfold_normal(load(normal, p));
         let z = gi_z(l, d);
-        let extent = (l.size + 1) / 2;
+        let extent = (l.size + 2) / 3;
         var sum = f32x4(0.0);
         var total = 0.0;
         for (i in u32(0)..9)
         {
-            let q = min(max(p / 2 + u32x2(i % 3, i / 3), u32x2(1)) - 1, extent - 1);
+            let q = min(max(p / 3 + u32x2(i % 3, i / 3), u32x2(1)) - 1, extent - 1);
             let geo = load(geometry, q);
-            let diff = center(q) - center(p) * 0.5;
+            let diff = center(q) - center(p) / 3.0;
             let w = gi_similarity(n, z, data.unfold_normal(geo.xy), geo.z)
                 * min(geo.w, 1.0)
                 / (1.0 + dot(diff, diff));

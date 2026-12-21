@@ -141,9 +141,12 @@ sun_shadow      graphics   PCSS only, RG8 visibility and width
 shadow_blur     compute    PCSS only, both bilateral filter axes -> R8 visibility
 compose         graphics   G-buffer, shadow atlas or PCSS mask, lights, clusters, AO, environment -> linear HDR
 stochastic_resolve graphics   Lighting.stochastic: the sampled lights' history -> added into HDR
+gi_trace        compute    one diffuse ray per 3x3 pixels, plus receiver normal and depth
+gi_temporal     compute    bilateral filter and temporally accumulate incoming radiance and coverage
+gi_composite    compute    joint bilateral upsample and replace the covered part of diffuse IBL
 ssr_trace       compute    one visible GGX reflection ray per 2x2 pixels through Hi-Z
 ssr_resolve     compute    four nearby hits and the radiance pyramid -> radiance, confidence and distance
-ssr_temporal    compute    reproject, reject and clip history -> filtered full-resolution reflections
+ssr_temporal    compute    reproject, reject and clip history -> filtered half-resolution reflections
 ssr_composite   compute    replace specular IBL and generate next frame's radiance pyramid
 bloom_down x5   graphics   HDR -> half through 1/32 resolution
 bloom_up x4     graphics   tent reconstruction with detail from each finer level
@@ -387,15 +390,16 @@ lane-out/sponza/sponza.exe --ssgi --bench
 
 The approach follows [Shubham Sachdeva's screen-space diffuse GI](https://gamehacker1999.github.io/posts/SSGI/).
 It shares the nearest-depth pyramid and traversal with SSR. One cosine-weighted
-ray per 2×2 block rotates through the four receiver pixels using two shifted
-STBN samples. A hit reads current HDR lighting before either screen-space
+ray per 3×3 block rotates through its receivers. Each neighborhood of 4×4
+rays covers 16 hemisphere strata with two shifted STBN samples for jitter. A hit reads current HDR lighting before either screen-space
 effect or fog. This avoids recursively accumulating light. The source includes
 specular highlights, so the trace limits peak radiance to 16 while retaining hue.
 
-A half-resolution 5×5 bilateral filter combines radiance and hit coverage.
-Velocity reprojects the receiver into the previous half-resolution image.
+A 5×5 bilateral filter combines radiance and hit coverage at one third of
+each screen dimension. The trace caches decoded normals and depth at this
+resolution. Velocity reprojects the block center independently of ray phase.
 Each of the four bilinear taps is checked against stored view depth and normal.
-Variance clipping and a 10–20 frame history limit bound stale light. A 3×3
+Variance clipping and a 10–28 frame history limit bound stale light. A 3×3
 joint bilateral upsample applies the receiver's diffuse albedo. Hit coverage
 replaces the corresponding diffuse probe contribution, accounting for the
 same material occlusion and GTAO as deferred lighting. Misses keep the probe.
@@ -411,7 +415,7 @@ with AO and SSR and excluded from the sample's SSGI total.
 Enable `Lighting.ssr` for lit frames (default off). SSR runs after stochastic
 lighting, before after-lighting materials and fog. Tool view passes skip SSR.
 The additional images are allocated on first use and retained. With packed
-HDR, budget about 151 MiB at 1080p or 603 MiB at 4K before driver alignment.
+HDR, budget about 87 MiB at 1080p or 341 MiB at 4K before driver alignment.
 
 - One 32x32 tile per workgroup generates the two depth pyramids. GTAO keeps its
   far-weighted linear depths. SSR stores nearest reverse Z (max) in a separate
@@ -419,10 +423,13 @@ HDR, budget about 151 MiB at 1080p or 603 MiB at 4K before driver alignment.
   reduction can run alone.
 - Each 2x2 block cycles through four origins. Two offset STBN samples select a
   visible GGX normal. Roughness up to 0.05 uses the mirror direction. The
-  traversal budget is 64 steps. After eight, rays above roughness 0.08 stop
+  shared traversal clips each ray to the frustum once and walks at most 64
+  cells. Only candidate 2×2 cells trigger full-resolution validation at both
+  ends of the segment. A rejected candidate gets one retry. Starting at
+  step 16, every eight steps rays above roughness 0.08 stop
   when fewer than `Lighting.ssr_min_lanes` lanes remain (default 4, zero
   disables the cutoff). Reflections fade to the probe over roughness 0.5-0.6.
-- Full-resolution resolve weights four nearby hits by geometry, specular
+- Half-resolution resolve weights four nearby hits by geometry, specular
   response and inverse sampling PDF. Hit velocity reprojects the reflected
   object into the previous HDR pyramid. Level-zero alpha holds view depth.
   Invalid reprojections sample current lighting. `Lighting.ssr_current` forces
@@ -431,7 +438,7 @@ HDR, budget about 151 MiB at 1080p or 603 MiB at 4K before driver alignment.
   reflector using weighted ray length. Moving reflectors and failed candidates
   fall back to surface velocity. Depth, normal and roughness reject mismatches.
   The resolve reduces the weight of bright ray hits before reconstruction.
-  A dense 3x3 core and eight taps two pixels apart filter premultiplied
+  A 3×3 filter on the ray grid combines premultiplied
   radiance and confidence. Weights fall with distance, luminance and changes
   in depth, normal and roughness. Both stages normalize their weights to
   preserve uniform highlights. Mirrors bypass this smoothing below 0.045
@@ -445,25 +452,18 @@ HDR, budget about 151 MiB at 1080p or 603 MiB at 4K before driver alignment.
   camera motion) always clip and use a 1/4 response. The sign of the resolved
   distance carries the moving-hit flag. Camera cuts, resize, graph changes
   and source switches reset history.
-- The composite replaces specular IBL using deferred lighting's specular
-  factor. It writes HDR and builds the next frame's RGBA16F radiance atlas
-  in one dispatch. The first reduction uses luminance weights, followed by
-  box averages through level 5. Feedback excludes fog, bloom and tone mapping.
+- The composite bilinearly upsamples the history and replaces specular IBL
+  using deferred lighting's specular factor. It writes HDR and builds the next frame's RGBA16F radiance atlas
+  in one dispatch with one thread per output pixel in a 16×16 tile. The first
+  reduction uses luminance weights, followed by box averages through level 4. Feedback excludes fog, bloom and tone mapping.
 
 For a stationary stability check, run
 `lane-out/sponza/sponza.exe --showroom --noise --view 0 --frames 32`.
 The reference row uses deterministic local lighting with SSR enabled. Repeat
 with `--no-ssr` for the residual from other effects. For motion replace
 `--view 0` with `--move --time 8`. Motion includes real image changes.
-At 1080p after 64 warm-up frames, compared with f2b008f, the fraction of
-pixels changing by more than four luma levels fell from 6.62% to 5.59%
-on the moving path and from 0.62% to 0.60% at rest.
-
-On a Radeon RX 7900 XTX, `--showroom --bench --ssr` at 1080p (median of
-three runs per build, 120 warm-up and 2,880 measured frames each) measured
-2.321 to 2.522 ms for SSR excluding depth, 0.187 to 0.327 ms for the
-temporal pass and 5.224 to 5.452 ms for the frame. For the reflected
-light strips on the floor use `--showroom --move --frames 84 --shot floor.ppm`.
+See [Light Lab](../../samples/lightlab/README.md) for the combined 1440p
+benchmark and a scene that isolates diffuse bounce and reflection quality.
 
 `--polished` overrides Sponza's mat_9 in memory only. Drop it for the authored
 materials. Replace `--shot FILE` with `--bench` for the 2,880-frame flythrough.
