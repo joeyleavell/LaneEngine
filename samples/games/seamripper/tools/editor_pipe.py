@@ -45,9 +45,12 @@ class Editor:
         self.next += 1
         self.f.write((json.dumps({"id": rid, "command": command, "args": args}) + "\n").encode())
         line = b""
+        t0 = time.time()
         while not line.endswith(b"\n"):
             chunk = self.f.read(1 << 20)
             if not chunk:
+                if time.time() - t0 > 15:
+                    raise SystemExit(f"no answer to {command} in 15 s")
                 time.sleep(0.002)
                 continue
             line += chunk
@@ -59,7 +62,7 @@ class Editor:
             raise RuntimeError(command + ": " + r["error"])
         return r.get("result"), r
 
-    def wait_ready(self, paths, seconds=50):
+    def wait_ready(self, paths, seconds=85):
         t0 = time.time()
         for p in paths:
             while True:
@@ -76,7 +79,7 @@ class Editor:
         bad = 0
         for r in reqs:
             reply = self.raw(r["command"], **r["args"])
-            for _ in range(100):
+            for _ in range(800):
                 if reply["ok"] or "not converted yet" not in reply.get("error", ""):
                     break
                 time.sleep(0.05)
