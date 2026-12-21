@@ -1261,6 +1261,42 @@ Acceptance:
 - Budget exhaustion: a 9th volume definition is refused with the documented message, and its instances render as Standard Volume.
 - Parameter edits (UI and runtime) cause 0 pipeline creations (API dump).
 
+### Phase 2 progress
+
+Done:
+- **The Volume domain end to end.** The fog injection is built from reusable steps; the built-in frame is bit-identical. The renderer runs a library's injection stage in frames with a volume material.
+- **Material libraries.** `build.dll("materials", ...)` with `lane_materials`, loaded from the coordinator's working build. A rebuilt library hot-reloads within a second, and each definition keeps its slot. A refused library leaves the loaded one running and says why once. A replaced pipeline is destroyed once no frame in flight uses it.
+- **`samples/materials`**, with seven volume materials, and Sponza's `--materials`, `--custom N` and `--standard N`.
+
+Changed in the design:
+- **Volume instances have no GPU table.** Each frame's fog volume records carry their instance's 96 parameter bytes. There are at most 32 volumes a frame, and the injection's push constants (120 of 128 bytes) have no room for another table.
+- **Cases are explicit.** The library's stage switches on a *case* that each `material.volume` call names, not on the registry's slot. Slots must stay stable across reloads; a `switch` needs compile-time case values.
+- **The 128-byte surface table, u16 material references and `.lmat` files as Standard Surface instances move to Phase 4**, where surfaces first need them.
+
+Measured, Sponza `--bench --fog`, 1080p, RX 7900 XTX, fog lighting median (ms). The three base volumes are Sponza's `--volumes`; "+N" adds N overlapping courtyard boxes:
+
+| Volumes | Standard Volume | Custom materials |
+|---|---:|---:|
+| 3 (no library) | 0.564 | 0.564 (library loaded, none in view: the built-in pipeline) |
+| 3 + 1 | 0.578 | 0.547 |
+| 3 + 4 | 0.622 | 0.564 |
+| 3 + 7 | 0.669 | 0.579 |
+
+- **Custom volumes cost less than the same boxes as Standard Volume.** The library's stage skips a volume when no froxel of the gang is inside it (`any`), while the built-in stage's predicated loop evaluates every volume's noise for every froxel.
+- **A follow-up:** the same skip in the built-in loop would save its cost too, without changing a pixel.
+
+Checked:
+- **Validation.** Sync validation reports 0 messages: headless with all 7 materials, and in a window across four hot reloads. Those were a working edit, a build that failed to compile, a library over its budget (refused, the old one kept), and a fix.
+- **Shots.** Without volume materials, Sponza is bit-identical to the baseline, with fog and noise and without.
+- **Tests.** `lane test` passes for `eng/material` (9: libraries loading, reloading and being refused), `eng/scene`, `eng/render/shaders/fog` and `editor` (36).
+
+Not done yet in Phase 2:
+- **Editor:** instance controls generated from schemas with undo, a Material field on fog volumes, the diagnostics panel, and Content Browser entries.
+- **Files:** volume instances as `.lmat` version 2, and scenes saving a fog volume's material.
+- **The player** loading the library.
+- **std.gpu:** the pipeline cache and pipeline statistics (E4, E5).
+- **The compute injection experiment.**
+
 ### Phase 3: post-process materials
 
 The work:
