@@ -1,0 +1,229 @@
+// Post-process materials (eng.material's Post Process domain, docs/materials/PROPOSAL.md
+// §10.2): a material library's fragment stages, run as chains at three points of the
+// frame (frame.Config.post_*). Each stage is a pipeline (set_post_stage); the chain says
+// which stage runs where, with which parameters, in order (set_post_chain). A chain
+// ping-pongs between the point's target and its alternate (hdr_alt, sdr_alt: made on first
+// use) and an odd one ends with a copy back (frame.lane's add_post_chain).
+
+import std.gpu;
+import eng.render.frame;
+import eng.render.shaders.post;
+import eng.material;
+
+pub const MAX_POST_STAGES: u32 = 32;   // material.HARD.post
+pub const MAX_POST_PASSES: u32 = 8;    // material.HARD... the default pass budget
+
+pub enum PostPoint : u8 { after_lighting, before_tonemap, after_tonemap }
+
+pub struct PostPass
+{
+    point: PostPoint,
+    stage: u32,        // set_post_stage's index
+    params: [24]u32,   // the instance's parameters
+}
+
+// Makes post stage `index` from a library's fragment stage (its SPIR-V and entry point):
+// HDR stages run at the first two points (the HDR format), the others after tone mapping
+// (RGBA8). Replaces the stage there before; the old pipeline goes once no frame uses it.
+pub fn set_post_stage(
+    r: *Renderer,
+    index: u32,
+    code: []const u32,
+    entry: []const u8,
+    hdr: bool,
+) -> bool
+{
+    if (index >= MAX_POST_STAGES) { return false; }
+    if (r.post_copy_hdr.handle == 0 && !make_post_copies(r)) { return false; }
+    let colors: [1]gpu.ColorTarget = [
+        { format = select(hdr, r.hdr_format, gpu.Format.rgba8_unorm), .. },
+    ];
+    let (p, e) = gpu.create_graphics_pipeline(
+        r.dev,
+        {
+            vs = {
+                code = gpu.spirv(post.material_vs),
+                entry = gpu.stage_info(post.material_vs).name,
+            },
+            fs = { code = code, entry = entry },
+            colors = colors[..],
+            cull = .none,
+            name = "post material",
+            ..
+        },
+    );
+    if (!ok(r.dev, e, "post-process material")) { return false; }
+    retire_pipeline(r, r.post_stages[index]);
+    r.post_stages[index] = p;
+    r.post_stage_hdr[index] = hdr;
+    return true;
+}
+
+// Every post stage gone (and the chain with them).
+pub fn clear_post_stages(r: *Renderer)
+{
+    for (i in 0..MAX_POST_STAGES)
+    {
+        retire_pipeline(r, r.post_stages[i]);
+        r.post_stages[i] = { handle = 0 };
+    }
+    r.post_count = 0;
+}
+
+// The frame's post chain, in order: at most MAX_POST_PASSES passes and
+// frame.MAX_POST_PER_POINT at each point. A pass whose stage is missing or of the other
+// range (an SDR stage before tone mapping) is left out. Returns how many were kept.
+pub fn set_post_chain(r: *Renderer, passes: []const PostPass) -> u32
+{
+    // grouped by point (the graph runs the points in order), in the given order within each
+    var n: u32 = 0;
+    for (point in 0..frame.POST_POINTS)
+    {
+        var at_point: u32 = 0;
+        for (i in 0..len(passes))
+        {
+            let p = passes[i];
+            if (u32(bitcast(u8, p.point)) != point) { continue; }
+            if (p.stage >= MAX_POST_STAGES || r.post_stages[p.stage].handle == 0) { continue; }
+            if (r.post_stage_hdr[p.stage] != (p.point != .after_tonemap)) { continue; }
+            if (at_point == frame.MAX_POST_PER_POINT || n == MAX_POST_PASSES) { continue; }
+            r.post_chain[n] = p;
+            n += 1;
+            at_point += 1;
+        }
+    }
+    r.post_count = n;
+    return n;
+}
+
+// How many of the chain's passes run at `point` (0 in frames without a lit scene).
+fn post_count_at(r: *Renderer, lit: bool, point: PostPoint) -> u8
+{
+    if (!lit || r.view_pass != null) { return 0; }
+    var n: u32 = 0;
+    for (i in 0..r.post_count) { if (r.post_chain[i].point == point) { n += 1; } }
+    if (n > 0 && !r.post_ready && !make_post_images(r)) { return 0; }
+    return trunc(u8, n);
+}
+
+fn make_post_copies(r: *Renderer) -> bool
+{
+    for (k in 0..2)
+    {
+        let colors: [1]gpu.ColorTarget = [
+            { format = select(k == 0, r.hdr_format, gpu.Format.rgba8_unorm), .. },
+        ];
+        let (p, e) = gpu.create_graphics_pipeline(
+            r.dev,
+            {
+                vs = {
+                    code = gpu.spirv(post.material_vs),
+                    entry = gpu.stage_info(post.material_vs).name,
+                },
+                fs = { code = gpu.spirv(post.copy_fs), entry = gpu.stage_info(post.copy_fs).name },
+                colors = colors[..],
+                cull = .none,
+                name = "post copy",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "post copy")) { return false; }
+        if (k == 0) { r.post_copy_hdr = p; } else { r.post_copy_sdr = p; }
+    }
+    return true;
+}
+
+fn make_post_images(r: *Renderer) -> bool
+{
+    for (k in 0..2)
+    {
+        let (img, e) = gpu.create_image(
+            r.dev,
+            {
+                format = select(k == 0, r.hdr_format, gpu.Format.rgba8_unorm),
+                usage = { color_target = 1, sampled = 1, .. },
+                width = r.width,
+                height = r.height,
+                name = "post alternate",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "post-process target")) { return false; }
+        let res = select(k == 0, frame.Res.hdr_alt, frame.Res.sdr_alt);
+        r.targets[bitcast(u8, res)] = img;
+        r.image_layout[bitcast(u8, res)] = .discard;
+    }
+    r.post_ready = true;
+    return true;
+}
+
+fn destroy_post_images(r: *Renderer)
+{
+    gpu.destroy_image(r.dev, target(r, .hdr_alt));
+    gpu.destroy_image(r.dev, target(r, .sdr_alt));
+    r.post_ready = false;   // made again with the next frame that has a chain
+}
+
+// The point's target and its alternate, for chain entry `index`.
+fn post_targets(r: *Renderer, index: u32) -> (frame.Res, frame.Res, u32)
+{
+    let p = r.post_chain[index];
+    // its place in its point's chain: even reads the point's target
+    var k: u32 = 0;
+    for (i in 0..index) { if (r.post_chain[i].point == p.point) { k += 1; } }
+    let sdr = p.point == .after_tonemap;
+    let a = select(sdr, frame.Res.sdr_raw, frame.Res.hdr);
+    let alt = select(sdr, frame.Res.sdr_alt, frame.Res.hdr_alt);
+    return (a, alt, k);
+}
+
+fn record_post_pass(r: *Renderer, cmd: gpu.CommandBuffer, header: gpu.Buffer, index: u32)
+{
+    let p = r.post_chain[index];
+    let (a, alt, k) = post_targets(r, index);
+    let src = select(k % 2 == 0, a, alt);
+    let dst = select(k % 2 == 0, alt, a);
+    begin_screen(r, cmd, r.post_stages[p.stage], target(r, dst), u32x2(r.width, r.height));
+    push_post(r, cmd, header, target(r, src), material.payload(p.params));
+    gpu.draw(r.dev, cmd, 3, 1, 0, 0);
+    gpu.end_rendering(r.dev, cmd);
+}
+
+fn record_post_copy(r: *Renderer, cmd: gpu.CommandBuffer, header: gpu.Buffer, point: u32)
+{
+    let sdr = point == 2;
+    let a = select(sdr, frame.Res.sdr_raw, frame.Res.hdr);
+    let alt = select(sdr, frame.Res.sdr_alt, frame.Res.hdr_alt);
+    begin_screen(
+        r,
+        cmd,
+        select(sdr, r.post_copy_sdr, r.post_copy_hdr),
+        target(r, a),
+        u32x2(r.width, r.height),
+    );
+    var none: [24]u32 = undefined;
+    for (i in 0..24) { none[i] = 0; }
+    push_post(r, cmd, header, target(r, alt), material.payload(none));
+    gpu.draw(r.dev, cmd, 3, 1, 0, 0);
+    gpu.end_rendering(r.dev, cmd);
+}
+
+fn push_post(
+    r: *Renderer,
+    cmd: gpu.CommandBuffer,
+    header: gpu.Buffer,
+    src: gpu.Image,
+    params: material.Payload,
+)
+{
+    var push = gpu.push_constants(
+        post.material_vs,
+        header,
+        bitcast(tex2d<f32x4>, gpu.texture(src)),
+        bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+        bitcast(tex2d<f32x2>, gpu.texture(target(r, .normal))),
+        bitcast(sampler, r.linear_clamp),
+        params,
+    );
+    gpu.push(r.dev, cmd, push[..]);
+}

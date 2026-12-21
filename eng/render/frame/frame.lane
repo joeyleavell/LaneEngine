@@ -78,6 +78,10 @@ pub enum Pass : u8
     // transfer (Config.capture): the tone-mapped (and SMAA'd) image into the readback buffer,
     // for a screenshot of a presenting frame (Renderer.request_capture)
     capture,
+    // graphics: a post-process material's pass (arg: its entry in the renderer's post chain)
+    post,
+    // graphics: an odd post chain's result back into the point's own target (arg: the point)
+    post_copy,
 }
 
 // The resources passes hand to each other, in the order of RESOURCES.
@@ -149,9 +153,18 @@ pub enum Res : u8
     local_draws,        // the local atlas's draw count and draws (data.LocalDraws)
     local_draw_views,   // per draw, its tile (data.LocalDraws.view)
     local_atlas,        // the local lights' shadow atlas, depth
+    // post-process chains ping-pong between a point's target and these (made on first use)
+    hdr_alt,   // the HDR format
+    sdr_alt,   // RGBA8_UNORM
 }
 
-pub const RESOURCE_COUNT: u32 = u32(bitcast(u8, Res.local_atlas)) + 1;
+pub const RESOURCE_COUNT: u32 = u32(bitcast(u8, Res.sdr_alt)) + 1;
+
+// Where post-process materials run (docs/materials/PROPOSAL.md §10.2): after compose (and
+// stochastic lighting), before fog; after fog, before bloom and tone mapping; after tone
+// mapping, before anti-aliasing. Config.post gives each point's chain length.
+pub const POST_POINTS: u32 = 3;
+pub const MAX_POST_PER_POINT: u32 = 4;
 
 fn use(r: Res, u: graph.Use) -> graph.Access
 {
@@ -189,6 +202,10 @@ pub struct Config
     local_shadows: bool = false,   // point and spot lights cast shadows (the local atlas)
     fog: bool = false,
     stochastic: bool = false,   // compose splits sampled lights out; the stochastic passes add them
+    // post-process passes at each point (POST_POINTS), MAX_POST_PER_POINT at most each
+    post_lighting: u8 = 0,
+    post_hdr: u8 = 0,
+    post_sdr: u8 = 0,
 }
 
 pub fn same(a: Config, b: Config) -> bool
@@ -209,7 +226,10 @@ pub fn same(a: Config, b: Config) -> bool
         && a.view == b.view
         && a.local_shadows == b.local_shadows
         && a.fog == b.fog
-        && a.stochastic == b.stochastic;
+        && a.stochastic == b.stochastic
+        && a.post_lighting == b.post_lighting
+        && a.post_hdr == b.post_hdr
+        && a.post_sdr == b.post_sdr;
 }
 
 struct List
@@ -222,6 +242,63 @@ fn add(list: *List, desc: graph.PassDesc)
 {
     list.passes[list.count] = desc;
     list.count += 1;
+}
+
+// The accesses a post chain's passes use, kept until bake.
+struct PostAccesses
+{
+    passes: [3 * MAX_POST_PER_POINT][4]graph.Access,
+    copies: [3][2]graph.Access,
+}
+
+// A post chain of n passes at `point` over target `a`: they alternate between a and its
+// alternate, the first reading a; an odd chain ends with a copy back, so the passes after
+// the point read a as they always do. `first` is the chain's first entry in the
+// renderer's post chain (the passes' arg).
+fn add_post_chain(
+    list: *List,
+    acc: *PostAccesses,
+    point: u32,
+    n: u32,
+    first: u32,
+    a: Res,
+    alt: Res,
+    hdr: bool,
+)
+{
+    for (k in 0..n)
+    {
+        let src = select(k % 2 == 0, a, alt);
+        let dst = select(k % 2 == 0, alt, a);
+        let i = point * MAX_POST_PER_POINT + k;
+        acc.passes[i][0] = use(src, .fragment_read);
+        acc.passes[i][1] = use(dst, .color_target);
+        acc.passes[i][2] = use(.depth, .fragment_read);
+        acc.passes[i][3] = use(.normal, .fragment_read);
+        add(
+            list,
+            {
+                name = select(hdr, "post hdr", "post sdr"),
+                pass = bitcast(u8, Pass.post),
+                arg = trunc(u8, first + k),
+                accesses = acc.passes[i][0..4],
+            },
+        );
+    }
+    if (n % 2 == 1)
+    {
+        acc.copies[point][0] = use(alt, .fragment_read);
+        acc.copies[point][1] = use(a, .color_target);
+        add(
+            list,
+            {
+                name = "post copy",
+                pass = bitcast(u8, Pass.post_copy),
+                arg = trunc(u8, point),
+                accesses = acc.copies[point][0..2],
+            },
+        );
+    }
 }
 
 pub fn build(cfg: Config) -> graph.Graph
@@ -288,6 +365,8 @@ pub fn build(cfg: Config) -> graph.Graph
         { name = "local draws", kind = .buffer },
         { name = "local draw views", kind = .buffer },
         { name = "local atlas", kind = .depth_image },
+        { name = "hdr alt", kind = .color_image },
+        { name = "sdr alt", kind = .color_image },
     ];
 
     let APPLY_UPDATES: [2]graph.Access = [
@@ -466,6 +545,7 @@ pub fn build(cfg: Config) -> graph.Graph
     let CANVAS: [1]graph.Access = [use(.swapchain, .color_target)];
 
     var list = List{ .. };
+    var post_acc = PostAccesses{ .. };
     if (!cfg.has_scene)
     {
         add(&list, pass("canvas", .canvas, CANVAS[..]));
@@ -694,6 +774,13 @@ pub fn build(cfg: Config) -> graph.Graph
                 ),
             );
         }
+        let lighting_n = u32(min(cfg.post_lighting, trunc(u8, MAX_POST_PER_POINT)));
+        let hdr_n = u32(min(cfg.post_hdr, trunc(u8, MAX_POST_PER_POINT)));
+        let sdr_n = u32(min(cfg.post_sdr, trunc(u8, MAX_POST_PER_POINT)));
+        if (!cfg.view)
+        {
+            add_post_chain(&list, &post_acc, 0, lighting_n, 0, .hdr, .hdr_alt, true);
+        }
         if (cfg.fog)
         {
             add(
@@ -708,6 +795,10 @@ pub fn build(cfg: Config) -> graph.Graph
                     ],
                 ),
             );
+        }
+        if (!cfg.view)
+        {
+            add_post_chain(&list, &post_acc, 1, hdr_n, lighting_n, .hdr, .hdr_alt, true);
         }
         if (cfg.bloom)
         {
@@ -816,6 +907,16 @@ pub fn build(cfg: Config) -> graph.Graph
         else
         {
             add(&list, pass("tonemap", .tonemap, tone[0..select(cfg.bloom, 3, 2)]));
+            add_post_chain(
+                &list,
+                &post_acc,
+                2,
+                sdr_n,
+                lighting_n + hdr_n,
+                .sdr_raw,
+                .sdr_alt,
+                false,
+            );
         }
         if (smaa)
         {
@@ -1396,11 +1497,42 @@ test "every combination of features fits the graph's pass and barrier limits"
                 capture = (i & 4096) != 0,
                 fxaa = (i & 2048) != 0 && !view,
                 view = view,
+                // full post chains on every other combination (with view, none run)
+                post_lighting = select((i & 8) != 0, u8(4), u8(0)),
+                post_hdr = select((i & 8) != 0, u8(4), u8(1)),
+                post_sdr = select((i & 8) != 0, u8(4), u8(3)),
                 ..
             },
         );
         expect(g.pass_count <= graph.MAX_PASSES);
     }
+}
+
+test "post chains alternate between a target and its alternate; odd ones copy back"
+{
+    let g = build(
+        { lit = true, presenting = true, post_lighting = 1, post_hdr = 2, post_sdr = 3, .. },
+    );
+    var posts: u32 = 0;
+    var copies: u32 = 0;
+    for (i in 0..g.pass_count)
+    {
+        let p = bitcast(Pass, g.passes[i]);
+        if (p == .post)
+        {
+            expect(u32(g.args[i]) == posts);   // the chain's entries, in order
+            posts += 1;
+        }
+        if (p == .post_copy)
+        {
+            copies += 1;
+            // the odd chains: after lighting, after tone mapping
+            expect(g.args[i] == 0 || g.args[i] == 2);
+        }
+        // the after-lighting pass runs before fog and tone mapping, the SDR ones after tone mapping
+        if (p == .tonemap) { expect(posts == 3); }
+    }
+    expect(posts == 6 && copies == 2);
 }
 
 test "anti-aliasing modes: none, FXAA, SMAA 1x and SMAA T2x pick their passes"
