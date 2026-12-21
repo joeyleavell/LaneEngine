@@ -1,0 +1,169 @@
+// Surface materials (eng.material's Surface domain, docs/materials/PROPOSAL.md §9): a
+// material library's G-buffer fragment stages, a pipeline pair per definition slot
+// (set_surface_stage), and the view's draw buckets: one per (slot, coverage) pair that
+// material rows use, assigned as rows are written (assign_bucket), so culling sorts the
+// view's draws by pipeline and every object is drawn once. Depth views keep their
+// coverage buckets: a custom surface draws its shadows like Standard Surface.
+
+import std.gpu;
+import std.io;
+import eng.render.data;
+import eng.render.shaders.deferred;
+import eng.material;
+
+pub struct SurfaceState
+{
+    // The view's buckets: one per (surface slot, coverage) pair rows use, assigned as rows
+    // are written; each bucket's key is slot * 2 + coverage.
+    view_bucket_keys: [data.MAX_BUCKETS]u8,
+    view_bucket_count: u32,
+    key_bucket: [64]u8,   // 0xFF: none yet
+    // a material library's surface stages, by slot: back faces culled, and not (masked)
+    surface_opaque: [32]gpu.Pipeline,
+    surface_masked: [32]gpu.Pipeline,
+}
+
+fn reset_view_buckets(r: *Renderer)
+{
+    for (k in 0..64) { r.surf.key_bucket[k] = 0xFF; }
+    // Standard Surface's opaque bucket is always 0
+    r.surf.key_bucket[0] = 0;
+    r.surf.view_bucket_keys[0] = 0;
+    r.surf.view_bucket_count = 1;
+}
+
+// Row m's view bucket into its flags: its (slot, coverage) pair's, a new one the first
+// time a pair is met. Past data.MAX_BUCKETS pairs a row draws in bucket 0.
+fn assign_bucket(r: *Renderer, m: *data.Material)
+{
+    let row = slice(m, 1)[0];
+    let slot = data.surface_slot(row);
+    let key = slot * 2 + select(data.is_masked(row), u32(1), u32(0));
+    var b = u32(r.surf.key_bucket[key]);
+    if (b == 0xFF)
+    {
+        if (r.surf.view_bucket_count < data.MAX_BUCKETS)
+        {
+            b = r.surf.view_bucket_count;
+            r.surf.key_bucket[key] = trunc(u8, b);
+            r.surf.view_bucket_keys[b] = trunc(u8, key);
+            r.surf.view_bucket_count += 1;
+        }
+        else
+        {
+            io.print(
+                "render: more than 32 surface material and coverage pairs: drawn as the first\n",
+            );
+            b = 0;
+        }
+    }
+    let mask = u32(31) << data.VIEW_BUCKET_SHIFT;
+    m.flags = trunc(u16, (u32(m.flags) & ~mask) | (b << data.VIEW_BUCKET_SHIFT));
+}
+
+// The pipeline of view bucket b (0 handle: its definition has no stage).
+fn view_bucket_pipeline(r: *Renderer, b: u32) -> gpu.Pipeline
+{
+    let key = u32(r.surf.view_bucket_keys[b]);
+    let slot = key / 2;
+    let masked = (key & 1) != 0;
+    if (slot == 0) { return select(masked, r.gbuffer_masked, r.gbuffer); }
+    return select(masked, r.surf.surface_masked[slot], r.surf.surface_opaque[slot]);
+}
+
+// Surface slot `slot`'s G-buffer stage from a material library (its SPIR-V and entry
+// point; it takes deferred.gbuffer_vs's parameters): two pipelines, back faces culled
+// for opaque rows and not for masked or double-sided ones. The pipelines before go once
+// no frame uses them. False, keeping them, when one cannot be made.
+pub fn set_surface_stage(r: *Renderer, slot: u32, code: []const u32, entry: []const u8) -> bool
+{
+    if (slot == 0 || slot >= 32) { return false; }
+    let targets: [4]gpu.ColorTarget = [
+        { format = ALBEDO_FORMAT, .. },
+        { format = NORMAL_FORMAT, .. },
+        { format = MATERIAL_FORMAT, .. },
+        { format = gpu.Format.rg16_float, .. },
+    ];
+    var made: [2]gpu.Pipeline = undefined;
+    for (k in 0..2)
+    {
+        let (p, e) = gpu.create_graphics_pipeline(
+            r.dev,
+            {
+                vs = {
+                    code = gpu.spirv(deferred.gbuffer_vs),
+                    entry = gpu.stage_info(deferred.gbuffer_vs).name,
+                },
+                fs = { code = code, entry = entry },
+                colors = targets[..],
+                cull = select(k == 0, gpu.Cull.back, gpu.Cull.none),
+                front_face = .ccw,
+                depth_format = DEPTH_FORMAT,
+                depth_test = true,
+                depth_write = true,
+                depth_compare = .greater,
+                name = "g-buffer surface material",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "surface material"))
+        {
+            if (k == 1) { gpu.destroy_pipeline(r.dev, made[0]); }
+            return false;
+        }
+        made[k] = p;
+    }
+    retire_pipeline(r, r.surf.surface_opaque[slot]);
+    retire_pipeline(r, r.surf.surface_masked[slot]);
+    r.surf.surface_opaque[slot] = made[0];
+    r.surf.surface_masked[slot] = made[1];
+    return true;
+}
+
+pub fn clear_surface_stages(r: *Renderer)
+{
+    for (k in 1..32)
+    {
+        retire_pipeline(r, r.surf.surface_opaque[k]);
+        retire_pipeline(r, r.surf.surface_masked[k]);
+        r.surf.surface_opaque[k] = { handle = 0 };
+        r.surf.surface_masked[k] = { handle = 0 };
+    }
+}
+
+// The material row of an instance of surface definition `def` with parameters `params`:
+// its slot in the flags, its texture parameters' zero images and samplers given the
+// renderer's defaults, its @coverage texture as the row's coverage map (what masked
+// shadows read), `cutoff` (0..1; 0: opaque) and double-sidedness. Give it to
+// add_materials or set_material.
+pub fn surface_row(
+    r: *Renderer,
+    def: *const material.Definition,
+    params: [24]u32,
+    cutoff: f32,
+    two_sided: bool,
+) -> data.Material
+{
+    var m = data.Material{ base_color = 0xFFFFFFFF, surface = data.default_surface(), .. };
+    m.params.alpha_cutoff = trunc(u8, u32(round(clamp(cutoff, 0.0, 1.0) * 255.0)));
+    m.flags = trunc(u16, (def.slot << data.SLOT_SHIFT) | select(two_sided, data.TWO_SIDED, u32(0)));
+    var p = params;
+    let white = trunc(u16, gpu.texture(r.white));
+    for (k in 0..def.schema.count)
+    {
+        let q = def.schema.params[k];
+        if (q.kind != .texture) { continue; }
+        var t = bitcast(material.Texture, p[q.offset / 4]);
+        if (t.image == 0)
+        {
+            t.image = select(q.texture == .normal, trunc(u16, gpu.texture(r.flat_normal)), white);
+        }
+        if (t.sampler == 0) { t.sampler = trunc(u8, r.samplers[0]); }
+        p[q.offset / 4] = bitcast(u32, t);
+        if (q.coverage) { m.base_color_map = t.image; }
+    }
+    // the parameters from byte 16 on
+    let words = slice(ptr_cast(u32, &m), 24);
+    for (k in 0..data.SURFACE_PAYLOAD / 4) { words[4 + k] = p[k]; }
+    return m;
+}
