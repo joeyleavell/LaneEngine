@@ -117,6 +117,26 @@ others are removed. When more pairs or events arrive than the buffers hold, the 
 dropped and `overflow` is set. `inside_trigger` asks about one pair; `reset_triggers`
 forgets everyone (the next update reports every overlap as an enter).
 
+## Character controller (`character.lane`)
+
+```lane
+let c = collision.Character{ radius = 0.35, height = 1.1, step = 0.3, .. };
+let m = collision.move_character(&level, c, feet, velocity * gameplay.DT, grounded);
+feet = m.feet;          // and m.grounded, m.ground (normal), m.blocked, m.stepped
+```
+
+An upright capsule standing on its feet, moved by one fixed step's motion against a
+level, all by sweeps (no speed tunnels through a wall). The motion's rising part slides
+up; the horizontal part slides along walls (up to four sweeps, along the crease of two)
+with surfaces steeper than `slope` treated as vertical, so walking cannot climb them; the
+falling part, plus a step's worth when it stood on ground, settles it on ground whose
+normal's y is at least `slope`, so it follows slopes and stairs down. Blocked while on
+the ground, it tries the step: up by `step`, across, down; the landing counts when a ray
+one radius ahead finds walkable ground below the top of the step range (the capsule
+itself may rest on the step's rounded edge), and it gets further than the plain slide.
+It keeps `skin` from what it touches. Scalar, no allocation; the game keeps feet,
+velocity and grounded in its own rows and gravity in its own step.
+
 ## Determinism
 
 The tree, the grid and every answer are functions of the inputs and their order, not of
