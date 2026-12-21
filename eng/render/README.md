@@ -392,7 +392,21 @@ render.set_quality(&r, q);                 // render.quality_level(q) is now .cu
 High is the default. [eng.quality](../quality/README.md) keeps a choice in a file. A change may
 make targets again and wait for the GPU once, so it is not meant for every frame.
 
-QUALITY_TABLE
+| | Low | Medium | High | Ultra |
+|---|---|---|---|---|
+| Anti-aliasing | FXAA Medium | SMAA Medium, T2x | SMAA High, T2x | SMAA Ultra, T2x |
+| Sun shadows | PCF, 60% distance, LOD 4 px | PCF, 80%, 2 px | PCSS, 100%, 1 px | PCSS, 100%, 0.5 px |
+| Local shadows: tile, faces a frame, scale | 256, 6, 0.5 | 512, 8, 0.75 | 1024, 16, 1 | 2048, 32, 1.5 |
+| Fog: tile, slices, cap | 16 px, 32, 120x68 | 16 px, 64, 120x68 | 8 px, 64, 240x135 | 8 px, 128, 240x135 |
+| Ambient occlusion | off | on | on | on |
+| Global illumination, if the scene wants it | off | off | on | on |
+| Reflections, if the scene wants them | off | on | on | on, traces run to the end |
+| Stochastic lights | off | off | off | off |
+
+Fog's error is mostly in depth. Against 4 px and 128 slices (Sponza at night with fog and
+mist, the mean of 32 frames, 1080p), 8 px and 128 slices reach 60 dB where 4 px and 64 stop at
+55, no better than 8 px and 64. So Ultra adds slices and keeps the tiles.
+
 ### Screen-space diffuse global illumination
 
 Enable `Lighting.ssgi` for one diffuse bounce. The default is off, and
