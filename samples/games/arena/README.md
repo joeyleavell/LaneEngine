@@ -1,6 +1,6 @@
 # Arena
 
-Survive on the tiled platform. Move the cyan player with WASD. Shots automatically target the nearest red enemy. Each hit kills one enemy. Contact costs one of five HP and triggers one second of immunity. Waves arrive every five seconds. R restarts with the same seed and Escape exits.
+Survive on the tiled platform. Move the cyan player with WASD. Shots automatically target the nearest red enemy and hit the first enemy on their path ([eng.collision](../../../eng/collision/README.md) sweeps them). Each hit takes one hit point. Contact costs one of five HP and triggers one second of immunity. Waves arrive every five seconds. R restarts with the same seed and Escape exits.
 
 Arena is a sample game bundled with LaneEngine and a Lane project of its own: it imports only the engine's modules, through `project.imports` (`eng=../../../eng`). Copy the folder anywhere and point that line at the engine's `eng` folder to start your own game ([sample games](../README.md)). The code is one module, `src/` (the game's DLL): [src/arena.lane](src/arena.lane) puts Arena behind eng.game and exports it, [src/sim](src/sim/README.md) is the simulation (no scenes or rendering, so it runs headless and replays exactly) and [src/level](src/level/README.md) binds it to a scene and draws it. In this folder, build with `lane request build`, then play it:
 

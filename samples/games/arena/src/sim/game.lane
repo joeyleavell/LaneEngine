@@ -1,11 +1,14 @@
 import std.mem;
 import std.time;
+import eng.collision;
 import eng.gameplay;
 import eng.replay;
 import eng.table;
 
-pub const CAP: u32 = 512;
-pub const SHOTS: u32 = 32;
+// Most enemies and shots at once (eng.collision's grid resolves hits; the
+// caps were 512 and 32 while every shot scanned every enemy).
+pub const CAP: u32 = 16384;
+pub const SHOTS: u32 = 16384;
 pub const EDGE: f32 = 14.0;
 pub const KINDS: u32 = 16;
 pub const PLACED: u32 = 32;
@@ -37,9 +40,12 @@ pub struct EnemyState
     hp: u32,
     speed: f32,
     growth: f32,
-    hit2: f32,     // squared reach of a shot
-    touch2: f32,   // squared reach of the player
+    reach: f32,   // a shot within this of its centre hits it
 }
+
+// The player touches an enemy within its reach plus this (TOUCH - HIT, the
+// same for every size).
+pub const BODY: f32 = TOUCH - HIT;
 
 // Views of the enemy table's EnemyState columns (rows 0..enemies.count).
 pub struct Rows
@@ -48,8 +54,22 @@ pub struct Rows
     hp: []u32,
     speed: []f32,
     growth: []f32,
-    hit2: []f32,     // squared reach of a shot
-    touch2: []f32,   // squared reach of the player
+    reach: []f32,
+}
+
+// Each step's collision work: the enemies' grid, the shots' paths and what
+// they hit, and the removals it commits. Sized once; nothing allocated per step.
+pub struct Hits
+{
+    grid: collision.Grid,
+    ox: []f32,    // where each shot was at the step's start
+    oz: []f32,
+    dx: []f32,    // and how far it went
+    dz: []f32,
+    zero: []f32,
+    t: []f32,
+    row: []u32,   // the enemy row it hit, or NONE
+    removals: table.Commands,
 }
 
 pub struct Game
@@ -62,6 +82,7 @@ pub struct Game
     enemies: gameplay.Motion,
     rows: Rows,
     shots: gameplay.Motion,
+    hits: Hits,
     actor: Player,
     weapon: Weapon,
     projectile: Projectile,
@@ -94,7 +115,7 @@ pub fn make(arena: *mem.Arena, seed: u32) -> Game
 {
     var kinds: [16]Kind = undefined;
     kinds[0] = { stats = { .. }, size = STANDARD_SIZE };
-    var store = table.create(arena, { max_entities = CAP + SHOTS, column_bytes = u64(1) << 20 });
+    var store = table.create(arena, { max_entities = CAP + SHOTS, column_bytes = u64(8) << 20 });
     let body = table.register(Body, &store, "body");
     let state = table.register(EnemyState, &store, "enemy");
     let enemy_table = table.make_table(&store, table.bit(body) | table.bit(state), CAP);
@@ -110,8 +131,26 @@ pub fn make(arena: *mem.Arena, seed: u32) -> Game
             hp = table.column(u32, st, enemy_table, state, 1),
             speed = table.column(f32, st, enemy_table, state, 2),
             growth = table.column(f32, st, enemy_table, state, 3),
-            hit2 = table.column(f32, st, enemy_table, state, 4),
-            touch2 = table.column(f32, st, enemy_table, state, 5),
+            reach = table.column(f32, st, enemy_table, state, 4),
+        },
+        hits = {
+            grid = collision.make_grid(
+                arena,
+                {
+                    lo = f32x3(-EDGE - 1.0, 0.0, -EDGE - 1.0),
+                    hi = f32x3(EDGE + 1.0, 0.0, EDGE + 1.0),
+                    cell = 1.0,
+                    cap = CAP,
+                },
+            ),
+            ox = mem.alloc(arena, f32, u64(SHOTS)),
+            oz = mem.alloc(arena, f32, u64(SHOTS)),
+            dx = mem.alloc(arena, f32, u64(SHOTS)),
+            dz = mem.alloc(arena, f32, u64(SHOTS)),
+            zero = mem.alloc(arena, f32, u64(SHOTS)),
+            t = mem.alloc(arena, f32, u64(SHOTS)),
+            row = mem.alloc(arena, u32, u64(SHOTS)),
+            removals = table.commands(arena, CAP + SHOTS, 0),
         },
         kinds = kinds,
         kind_count = 1,
@@ -185,12 +224,9 @@ fn kind_row(g: *Game, i: u32)
 {
     let k = g.kinds[g.rows.kind[i]];
     let r = &g.rows;
-    let hit = HIT + (k.size - STANDARD_SIZE);
-    let touch = TOUCH + (k.size - STANDARD_SIZE);
     r.speed[i] = k.stats.speed;
     r.growth[i] = k.stats.growth;
-    r.hit2[i] = hit * hit;
-    r.touch2[i] = touch * touch;
+    r.reach[i] = HIT + (k.size - STANDARD_SIZE);
 }
 
 // After the kinds' stats change in Play: every live row takes its kind's new
@@ -306,34 +342,112 @@ fn fire(g: *Game)
     if (spawn_shot(g, g.player, v) != gameplay.NONE) { g.cooldown = g.weapon.interval; }
 }
 
-// Resolve one shot at a time against the remaining dense enemy rows.
-// Swaps are safe between scans. The replacement shot still needs a turn.
+// Each shot's path this step: from where it was to where it is.
+spmd fn paths(
+    n: uniform u32,
+    x: uniform []const f32,
+    y: uniform []const f32,
+    vx: uniform []const f32,
+    vy: uniform []const f32,
+    ox: uniform []f32,
+    oz: uniform []f32,
+    dx: uniform []f32,
+    dz: uniform []f32,
+)
+{
+    foreach (i in 0..n)
+    {
+        let mx = vx[i] * gameplay.DT;
+        let mz = vy[i] * gameplay.DT;
+        ox[i] = x[i] - mx;
+        oz[i] = y[i] - mz;
+        dx[i] = mx;
+        dz[i] = mz;
+    }
+}
+
+// The enemies (XZ discs of their reach) into the grid, for this step's queries.
+fn grid_enemies(g: *Game)
+{
+    let e = &g.enemies;
+    let none: []f32 = g.hits.zero[0..0];
+    collision.build_grid(
+        &g.hits.grid,
+        { count = e.count, x = e.x, y = none, z = e.y, radius = g.rows.reach, half = none },
+    );
+}
+
+// Every shot's path against the enemies, swept (a fast shot cannot pass
+// through one), in one batch; then in shot order: the first living enemy on a
+// shot's path takes one hit point. A shot whose enemy an earlier shot killed
+// this step looks again among the living. Spent shots and dead enemies are
+// removed together afterwards (commit_removals), in that order, so rows stay
+// put while hits and contact resolve.
 fn impacts(g: *Game)
 {
+    grid_enemies(g);
     let s = &g.shots;
-    var i: u32 = 0;
-    while (i < s.count)
+    let h = &g.hits;
+    let none: []f32 = h.zero[0..0];
+    paths(s.count, s.x, s.y, s.vx, s.vy, h.ox, h.oz, h.dx, h.dz);
+    collision.grid_nearest_batch(
+        &h.grid,
+        { count = s.count, x = h.ox, y = h.zero, z = h.oz, dx = h.dx, dy = h.zero, dz = h.dz },
+        collision.ray_shape(),
+        1.0,
+        g.rows.hp,
+        { t = h.t, prim = h.row, nx = none, ny = none, nz = none },
+    );
+    for (i in 0..s.count)
     {
-        let p = f32x2(s.x[i], s.y[i]);
-        let hit = gameplay.nearest_within(&g.enemies, p, g.rows.hit2);
+        var hit = h.row[i];
+        if (hit != gameplay.NONE && g.rows.hp[hit] == 0)
+        {
+            hit = collision.grid_nearest(
+                &h.grid,
+                f32x3(h.ox[i], 0.0, h.oz[i]),
+                f32x3(h.dx[i], 0.0, h.dz[i]),
+                1.0,
+                collision.ray_shape(),
+                g.rows.hp,
+            ).prim;
+        }
         if (hit != gameplay.NONE)
         {
             g.rows.hp[hit] -= 1;
             if (g.rows.hp[hit] == 0)
             {
-                erase_enemy(g, hit);
                 g.kills += 1;
+                table.defer_destroy(&h.removals, table.entity_at(&g.store, g.enemy_table, hit));
             }
         }
-        if (hit != gameplay.NONE || abs(p.x) > EDGE + 1.0 || abs(p.y) > EDGE + 1.0)
+        if (hit != gameplay.NONE || abs(s.x[i]) > EDGE + 1.0 || abs(s.y[i]) > EDGE + 1.0)
         {
-            erase_shot(g, i);
-        }
-        else
-        {
-            i += 1;
+            table.defer_destroy(&h.removals, table.entity_at(&g.store, g.shot_table, i));
         }
     }
+}
+
+// The player touching a living enemy (before this step's dead are removed).
+fn touching(g: *Game) -> bool
+{
+    let h = collision.grid_nearest(
+        &g.hits.grid,
+        f32x3(g.player.x, 0.0, g.player.y),
+        f32x3(0.0),
+        0.0,
+        collision.sphere_shape(BODY),
+        g.rows.hp,
+    );
+    return h.prim != gameplay.NONE;
+}
+
+// Removes what impacts recorded, in its order; the motion views follow.
+fn commit_removals(g: *Game)
+{
+    table.commit(&g.store, &g.hits.removals);
+    g.enemies.count = table.count(&g.store, g.enemy_table);
+    g.shots.count = table.count(&g.store, g.shot_table);
 }
 
 pub fn step(g: *Game, input: Input) { step_profiled(g, input, null); }
@@ -348,7 +462,7 @@ pub fn system_name(k: u32) -> []const u8
     if (k == 3) { return "advance enemies"; }
     if (k == 4) { return "fire"; }
     if (k == 5) { return "advance shots"; }
-    if (k == 6) { return "impacts"; }
+    if (k == 6) { return "impacts"; }   // the grid's build, the swept shots, the hits
     return "contact";
 }
 
@@ -398,11 +512,12 @@ pub fn step_profiled(g: *Game, input: Input, p: *Profile)
     impacts(g);
     t = lap(p, 6, t);
     if (g.shield > 0) { g.shield -= 1; }
-    if (g.shield == 0 && gameplay.nearest_within(e, g.player, g.rows.touch2) != gameplay.NONE)
+    if (g.shield == 0 && touching(g))
     {
         g.hp -= 1;
         g.shield = gameplay.HZ;
     }
+    commit_removals(g);
     t = lap(p, 7, t);
     if (p != null)
     {
@@ -488,8 +603,7 @@ pub fn digest(g: *const Game) -> u64
     }
     h = replay.hash_f32s(h, r.speed[0..n]);
     h = replay.hash_f32s(h, r.growth[0..n]);
-    h = replay.hash_f32s(h, r.hit2[0..n]);
-    return replay.hash_f32s(h, r.touch2[0..n]);
+    return replay.hash_f32s(h, r.reach[0..n]);
 }
 
 // The state that changes as the game runs: player, RNG, timers, counters and

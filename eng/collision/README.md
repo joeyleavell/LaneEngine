@@ -181,4 +181,51 @@ With 32 shots the grid's per-step build (a scalar counting sort, about 11 ns a b
 most of its cost. The grid never loses to the scan and pulls ahead from a few hundred
 shots.
 
+### Arena on eng.collision
+
+Arena ([sim/game.lane](../../samples/games/arena/src/sim/game.lane)) resolves its shots
+here: each step it puts the enemies in a grid (XZ discs of their reach), sweeps every
+shot along that step's path in one batch with the enemies' hit points as the live mask,
+then applies the hits in shot order (a shot whose enemy died earlier in the step looks
+again among the living) and commits the removals through an eng.table command buffer.
+Its caps went from 512 enemies and 32 shots to 16384 of each. The stress run,
+`lane build` then `lane-out\stress\stress.exe` in `samples/games/arena` (600 ticks,
+native, one thread, microseconds a step). Tough enemies keep the field full and stop
+the shots; one-hit enemies are cleared by the shots, which fly on. With 10,000 tough
+enemies the whole crowd converges on the player, where every shot starts.
+
+| placed | HP | shots a step | enemies mean / peak | shots mean / peak | pursue | impacts | contact | step |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1000 | 10^6 | 10 | 1012 / 1012 | 18 / 157 | 0.6 | 14.0 | 0.3 | 15.5 |
+| 2500 | 10^6 | 40 | 2512 / 2512 | 71 / 611 | 1.5 | 49.8 | 1.0 | 53.6 |
+| 5000 | 10^6 | 100 | 5012 / 5012 | 159 / 1502 | 3.0 | 165.9 | 2.4 | 173.6 |
+| 10000 | 10^6 | 250 | 10012 / 10012 | 384 / 3731 | 6.7 | 697.0 | 6.8 | 715.1 |
+| 1000 | 1 | 10 | 151 / 1008 | 485 / 641 | 0.1 | 18.4 | 0.8 | 19.8 |
+| 2500 | 1 | 40 | 275 / 2501 | 2033 / 2550 | 0.2 | 59.2 | 1.8 | 62.2 |
+| 5000 | 1 | 100 | 494 / 4992 | 5156 / 6376 | 0.3 | 149.1 | 4.3 | 155.9 |
+| 10000 | 1 | 250 | 895 / 9974 | 13027 / 15922 | 0.5 | 388.1 | 11.8 | 405.8 |
+
+`lane test src` there checks that a 40-tick stress run gives one digest at 4, 8, 16 and
+64 lanes, and the patrol replays still match step for step.
+
+### SIMD diagnostics
+
+`lane explain eng/collision <fn>` (and `src/sim` in Arena) on the hot passes:
+
+| pass | IR ops | under a partial mask | gathers / scatters | rows |
+|---|---:|---:|---:|---|
+| `grid_nearest_batch` | 356 | 0 | 14 / 0 | queries contiguous; cell entries gathered |
+| `assign_cells` (grid build) | 81 | 0 | 0 / 0 | contiguous |
+| `copy_sorted` (grid build) | 102 | 0 | 5 / 0 | gathers rows into cell order |
+| `largest_extent` | 43 | 0 | 0 / 0 | contiguous |
+| `nearest_batch` (BVH) | 279 | 0 | 0 / 0 | queries contiguous; primitives broadcast |
+| `test_candidates` (all hits) | 106 | 23 | 6 / 3 | candidates gathered, hits compacted |
+| `overlap_cells` | 121 | 9 | 1 / 1 | entries contiguous, compacted |
+| `bodies_in` (triggers) | 142 | 9 | 1 / 1 | entries contiguous, compacted |
+| Arena `paths` | 63 | 0 | 0 / 0 | contiguous |
+| Arena `pursue` | 62 | 0 | 0 / 0 | contiguous |
+
+The grid batch's two loops cost the slowest lane: a lane whose shape reaches more cells,
+or crowded ones, holds the gang. The tree's walk is one uniform loop for the gang.
+
 Run `lane test eng/collision`.
