@@ -403,6 +403,18 @@ make targets again and wait for the GPU once, so it is not meant for every frame
 | Reflections, if the scene wants them | off | on | on | on, traces run to the end |
 | Stochastic lights | off | off | off | off |
 
+GPU frame medians of `samples/sponza --bench` on an RX 7900 XTX, the lowest of 4 to 7 runs (another
+program shared the GPU, so read them as upper bounds):
+
+| ms | Low | Medium | High | Ultra |
+|---|---|---|---|---|
+| 1080p | 1.63 | 2.16 | 2.43 | 2.72 |
+| 1080p, `--fog --mist` | 1.74 | 2.49 | 3.13 | 4.12 |
+| 4K | 5.79 | 8.21 | 8.23 | 8.37 |
+| 4K, `--fog --mist` | 6.62 | 7.83 | 9.72 | 10.52 |
+
+At 4K the lighting pass takes 3.1 ms at every preset, so the steps are smaller there.
+
 Fog's error is mostly in depth. Against 4 px and 128 slices (Sponza at night with fog and
 mist, the mean of 32 frames, 1080p), 8 px and 128 slices reach 60 dB where 4 px and 64 stop at
 55, no better than 8 px and 64. So Ultra adds slices and keeps the tiles.
