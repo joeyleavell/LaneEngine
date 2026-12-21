@@ -20,3 +20,34 @@ screenshots. Everything was a grey box.
 
 Evenings after this: skill 0 (slow, shaky): 300-435 s, some deaths; 0.5: 265-304 s; 1.0: about 250 s.
 A person reads, looks around and misses more than the bot, so I expect 6 to 9 minutes.
+
+## The theatre
+
+The same bot on the finished stage, watched as contact sheets (`tools/watch.py`), single pictures (`tools/shots.py`) and whole evenings in numbers.
+
+| What felt wrong | What I changed |
+|---|---|
+| The stage looked milky and dark at once: fog over everything, puppets grey against grey | Brighter lamps with less fog, fill light on the stage, a darker house. The cast now reads against the scenery in every act |
+| You could walk off into the wings and be shot at from there | The wings are solid, and masking curtains hide them |
+| The house above the lamps was a black hole | It has a ceiling, a chandelier and boxes |
+| Ink on the glass looked like a flat black shape, and hid too much | Redrawn as splats of several sizes that run and dry, thickest away from the crosshair |
+| In an interval a patch's card could hang half off the screen | Cards stay inside the picture |
+| Three stars went to a careless evening, so four and five meant little | 45,000 and 60,000 points, and five stars also need under 100 damage taken |
+| The parade tune was silent: its second stem never loaded, and nothing complained | Smaller stems, and the band starts again until both parts sound |
+| The mix sat at its ceiling in busy fights | Effects down to 0.82 |
+| A second evening was not quite the first: a jump, a zip or the gun's sway carried over | Everything a player had is cleared, and a test compares two evenings |
+| The string bars and their names lay over the marionette's face and could not be read | They are a card of their own, at the bottom |
+| When she slammed, her hand left her arm behind | The arm stretches to it |
+| A click in the last fight's rush could skip the notices | They stay five seconds before a click goes on |
+
+The bot now finishes in 240-305 s at skill 0.5, about half its kills by thread, with 3 to 5 stars. The slowest, shakiest bot takes 300-390 s and sometimes loses an act.
+
+## What still needs the user
+
+Scripted play measures when things happen. It cannot say how they feel.
+
+- **The mouse in the hand**: sensitivity, how the recoil climbs, whether the pull lands as hard as it looks.
+- **Sound and music by ear**: I judged them by waveform, spectrum and peak level, never by listening. Balance, harshness and whether the tunes hold up for ten minutes are open.
+- **Difficulty for a person**: a bot does not panic or get lost. My guess is 6 to 9 minutes with a death or two.
+- **Whether the pull is understood** from the prologue's three dummies alone.
+- **Comfort**: camera kick, the ink and the freeze on a big cut.

@@ -4,7 +4,7 @@ an editor of its own with --pipe NAME when none answers there, so the user's is 
     python tools/editor_pipe.py run FILE     # a file of requests (tools/stage.py's), waiting for assets
     python tools/editor_pipe.py quit         # end the editor these scripts started
 """
-import base64, json, os, subprocess, sys, time
+import base64, ctypes, json, msvcrt, os, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAMPLE = os.path.abspath(os.path.join(HERE, ".."))
@@ -19,13 +19,14 @@ class Editor:
         exe = os.path.join(ROOT, "lane-out", "editor", "editor.exe")
         self.path = r"\\.\pipe\LaneEngine.Editor." + pipe
         self.next = 1
+        self.proc = None
         self.f = self._connect()
         if self.f is None:
             os.makedirs(os.path.dirname(PID), exist_ok=True)
             log = open(os.path.join(SAMPLE, ".cache", "tools_editor.log"), "w")
-            proc = subprocess.Popen([exe, PROJECT, "--pipe", pipe, *args], cwd=SAMPLE, stdin=subprocess.DEVNULL,
+            self.proc = subprocess.Popen([exe, PROJECT, "--pipe", pipe, *args], cwd=SAMPLE, stdin=subprocess.DEVNULL,
                                     stdout=log, stderr=log, creationflags=0x00000208)
-            open(PID, "w").write(str(proc.pid))
+            open(PID, "w").write(str(self.proc.pid))
             for _ in range(300):
                 time.sleep(0.1)
                 self.f = self._connect()
@@ -33,8 +34,10 @@ class Editor:
                     break
         if self.f is None:
             raise SystemExit("no editor answered on " + self.path)
-        for _ in range(60):   # it answers before the scene is open
-            if self.raw("status").get("result", {}).get("entities"):
+        # it answers before the scene is open, and builds the game as it opens
+        for _ in range(300):
+            r = self.raw("status").get("result", {})
+            if (r.get("entities") or r.get("project_error")) and "Building" not in r.get("build", ""):
                 break
             time.sleep(0.05)
 
@@ -44,20 +47,25 @@ class Editor:
         except OSError:
             return None
 
-    def raw(self, command, **args):
+    def raw(self, command, wait=40, **args):
         rid = "a%d" % self.next
         self.next += 1
         self.f.write((json.dumps({"id": rid, "command": command, "args": args}) + "\n").encode())
         line = b""
         t0 = time.time()
         while not line.endswith(b"\n"):
-            chunk = self.f.read(1 << 20)
-            if not chunk:
-                if time.time() - t0 > 15:
-                    raise SystemExit(f"no answer to {command} in 15 s")
+            # (a read of an empty pipe blocks: look first)
+            n = ctypes.c_ulong(0)
+            h = ctypes.c_void_p(msvcrt.get_osfhandle(self.f.fileno()))
+            if not ctypes.windll.kernel32.PeekNamedPipe(h, None, 0, None, ctypes.byref(n), None):
+                code = self.proc.poll() if self.proc else None
+                raise SystemExit(f"the editor went away during {command} (exit code {code})")
+            if n.value == 0:
+                if time.time() - t0 > wait:
+                    raise SystemExit(f"no answer to {command} in {wait} s")
                 time.sleep(0.002)
                 continue
-            line += chunk
+            line += self.f.read(n.value)
         return json.loads(line)
 
     def call(self, command, **args):
