@@ -29,8 +29,22 @@ and its submit, one a frame; a screenshot, an import or a build replies on a lat
 (text, and an image for screenshots). With no editor running, every tool says so;
 `start_editor` opens one (`lane-out\editor\editor.exe`, beside `lane-out\mcp`).
 
+A request's `id` may be a number or a string; the reply echoes it as sent.
+
 The same requests run without the pipe: `editor.exe Project.lproject --commands FILE
---exit-after-commands` answers each line of FILE on stdout (scripts, tests, CI).
+--exit-after-commands` answers each line of FILE on stdout (scripts, tests, CI). When the
+project does not open, such a run answers one error (`"The project did not open, so no
+command ran: <path>: <why>"`) and exits with code 2; `status` says why in
+`project_error`. Without a project, `save_scene` needs an absolute path, so nothing lands
+in the working folder.
+
+**An editor of your own.** `editor.exe Project.lproject --pipe NAME` serves the tools on
+`\\.\pipe\LaneEngine.Editor.NAME` (a full `\\.\pipe\...` path is taken as it is),
+so an agent's editor never meets the user's, which holds the default pipe. Set
+`LANE_EDITOR_PIPE=NAME` for `mcp.exe` to talk to it (its `start_editor` passes `--pipe
+NAME` on). Any program can also speak the pipe's lines directly:
+[samples/games/prism/tools/play_chamber1.py](../../samples/games/prism/tools/play_chamber1.py)
+does.
 
 ## The tools
 
@@ -41,7 +55,10 @@ in step.
 - **Reading:** `status`, `list_entities`, `get_entity`, `list_component_types`,
   `list_assets`, `get_environment`, `get_log`, `asset_status`.
 - **Seeing:** `set_camera`, `focus`, `screenshot` (the viewport's scene, without the
-  editor's overlays, scaled to `max_width`).
+  editor's overlays, scaled to `max_width`; in Play with the game's HUD unless `hud:
+  false`, and the reply carries `state`, as `game_state`). A screenshot waits until the
+  material library, model conversions and the scene's render rows are done, so it never
+  shows a half-loaded scene.
 - **Editing the scene:** `create_entity` (empty, cube, sphere, a project model, a light),
   `delete_entities`, `set_transform`, `rename_entity`, `set_parent`, `set_visible`,
   `set_material`, `set_light`, `remove_light`, `set_component`, `remove_component`
@@ -96,12 +113,19 @@ in step.
     512² recipe.
 - `set_mesh` swaps an entity's mesh in place for a built-in shape, `none`, or a project
   model's (a baked mesh recipe's `.glb`), keeping its components, children and transform;
-  one undo step. `create_entity` with a model and a `.lmat` gives every part of the model
-  that material.
+  one undo step. It takes the model's material unless `material` is given.
+  `create_entity` with a model and a `.lmat` gives every part of the model that material,
+  `materials` one `.lmat` per part in order. Without them, a baked model's parts get the
+  `.lmat` files its recipe named (the baker writes each into the `.glb`'s material
+  `extras.lmat`), as a model dragged from the Content panel does.
 - **Code:** `build_game` builds the project's game through its Lane build coordinator
   (`lane request --json <project> build`) and returns its diagnostics (file, line,
-  column, message). A working build reloads into Play by itself (native reload).
+  column, message). A working build reloads into Play by itself (native reload). When
+  the build came from another Lane compiler than the editor's (its `lane.exe` was
+  replaced after the editor was built), it fails with that reason instead of leaving a
+  build the editor cannot load: rebuild the editor with the new compiler.
   `play`, `stop`.
+- **Playing:** see [Playing the game](#playing-the-game).
 - **The user:** `notify_user` shows a banner over the viewport (a click shuts it).
 
 Each command that edits is one undo step (`History.begin_group`): Ctrl+Z takes back a
@@ -110,11 +134,42 @@ whole `batch`. Edits are refused in Play mode. Entities are named by id (from
 new one) or by name. Rotations are in degrees, colors linear, positions local to the
 parent.
 
+## Playing the game
+
+An agent plays through three tools, deterministically:
+
+- `play_step` starts Play if needed and takes it off real time: the game's clock waits for
+  tools (the editor keeps drawing; the toolbar's Resume gives the clock back to the user).
+  It runs fixed ticks (`gameplay.HZ`, 120 a second) with a scripted input and replies
+  with `game_state`, or with a screenshot (HUD included) when `screenshot: true`.
+  - One span: `{"ticks": 60, "input": {"hold": ["w", "jump"], "look": [4, 0]}}`.
+  - Several, in order: `{"inputs": [{"ticks": 30, "hold": ["d"]}, {"press": ["use"]},
+    {"ticks": 60}]}`.
+  - An input: `hold` (names held through the span: `w`, `a`, `s`, `d`, `use` or `e`,
+    `use_back` or `q`, `jump` or `space`, `restart` or `r`, `primary` or `mouse_left`,
+    `secondary` or `mouse_right`), `press` (buttons pressed on the span's first tick),
+    `move` ([x, y] axes in screen space, x right, y down; overrides w/a/s/d), `look`
+    ([dx, dy] mouse pixels each tick). The game gets them as
+    [eng.game's Input](../../eng/game/README.md).
+  - The same steps from the same scene give the same state (`digest` says so).
+- `play_run {"seconds": 2}` runs Play on real time with no input, then pauses it again.
+- `game_state`: `playing`, `paused`, `scripted`, `tick`, `seconds`, `digest`, `summary`,
+  `view` (the game's camera: eye, target, fov), `camera` (the editor's), and `values`,
+  what the game shows tools through its `inspect` hook (player position, health, score,
+  flags; see eng/game's README). Prism Relay shows the player, the piece at hand, every
+  mirror, crystal and door; Lantern Run the player, fuel, phase and nearest shade.
+
+`stop` ends Play and puts the scene back. A session that solves Prism Relay's first chamber
+through these tools alone, with screenshots on the way:
+[play_chamber1.py](../../samples/games/prism/tools/play_chamber1.py) (it starts its own
+editor on `--pipe agent`).
+
 ## Measured
 
 On the sample project, through `mcp.exe` and the pipe: most tools 10 to 20 ms a call
 (one editor frame), a 420 x 245 screenshot 33 ms, a 64 x 64 `write_texture` with its
 conversion 27 ms, `build_game` of Spin about half a second.
 
-Not done: audio placement, prefab tools,
+Not done: audio placement, prefab tools, waiting on a condition inside `play_step`
+(an agent steps in spans and reads `game_state` between them),
 reading the Inspector's selection-driven UI as text.

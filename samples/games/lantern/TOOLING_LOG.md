@@ -4,6 +4,13 @@ Lantern Run was built by an AI agent (Claude) through the running editor's MCP t
 
 Costs are the agent's: tool calls, tokens of JSON it had to write out, and rounds of trial and error.
 
+## Fixed since
+
+- **Playing the game** (gap 1): `play_step` runs fixed ticks with scripted input (WASD, E/Q, jump, mouse look and buttons) off real time, `game_state` returns the game's `inspect` values with the tick and camera, `play_run` runs real time, and screenshots in Play include the HUD. Prism Relay's [play_chamber1.py](../prism/tools/play_chamber1.py) solves a chamber through them. See "Playing the game" in [tools/mcp/README.md](../../../tools/mcp/README.md).
+- **Baked models keep their materials** (Prism's gap 2): the baker writes each `.lmat` into the `.glb` (`extras.lmat`), and a model placed from the Content panel or `create_entity` without `materials` gets them. A model the loaded scene already used no longer spawns as cubes and spheres.
+- **Compiler changes** (Prism's gap 4): a `--commands` run whose project does not open stops at once with why (exit code 2), `status` says why in `project_error`, `save_scene` without a project needs an absolute path, and `build_game` says when the build came from another `lane.exe` than the editor's.
+- `set_mesh` takes the model's material unless one is given (item 2 below). `extrude` takes either winding; string ids are echoed; edit tools reply with the entity as it ended up (clamped values, mesh and material paths).
+
 ## Top gaps, ranked by how much they would help the next AI-built game
 
 1. **The agent can't play the game.** `play` starts Play, but no tool presses keys, and no tool reads the game's state.

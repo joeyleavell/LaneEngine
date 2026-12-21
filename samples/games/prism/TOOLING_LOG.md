@@ -4,6 +4,13 @@ An AI agent (Claude) built Prism Relay to test LaneEngine's newer systems end to
 
 How it was built: code with file tools. The scene, bakes, materials, environment and screenshots went through the editor's commands, run headless from the agent's own worktree build (`editor.exe Prism.lproject --no-remote --commands FILE --exit-after-commands`), as Lantern's second pass did. The user's editor was never touched.
 
+## Fixed since
+
+- **Playing the game** (gap 1): `play_step` runs fixed ticks with scripted input (WASD, E/Q, jump, mouse look and buttons) off real time, `game_state` returns the game's `inspect` values with the tick and camera, `play_run` runs real time, and screenshots in Play include the HUD. [tools/play_chamber1.py](tools/play_chamber1.py) solves chamber 1 through them. See "Playing the game" in [tools/mcp/README.md](../../../tools/mcp/README.md).
+- **Baked models keep their materials** (gap 2): the baker writes each `.lmat` into the `.glb` (`extras.lmat`), and a model placed from the Content panel or `create_entity` without `materials` gets them. A model the loaded scene already used no longer spawns as cubes and spheres.
+- **Compiler changes** (gap 4): a `--commands` run whose project does not open stops at once with why (exit code 2), `status` says why in `project_error`, `save_scene` without a project needs an absolute path, and `build_game` says when the build came from another `lane.exe` than the editor's.
+- `extrude` takes either winding; string ids are echoed; edit tools reply with the entity as it ended up (clamped values, mesh and material paths).
+
 ## Top gaps, ranked by how much they would help the next AI-built game
 
 1. **The agent still can't play the game** (Lantern's gap 1, unchanged).

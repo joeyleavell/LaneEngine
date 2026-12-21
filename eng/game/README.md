@@ -7,14 +7,27 @@ The contract between a host and a game. A `Game` is a value: the game's own stat
 | `register(state, world)` | Before loading the project's scenes: put the game's components in the world's schema (the host clears the schema first, so switching projects switches components) |
 | `configure(state, world)` | Play: read the authored world and reset; "" or why not (shown in the status bar) |
 | `retune(state, world)` | At a step boundary in Play, when authored data changed: take new tuning without resetting; "" or why not, and then the game is unchanged |
-| `step(state, Input)` | Each fixed step. `Input` is movement axes in screen space and buttons (`RESTART` on R, `USE` on E, `USE_BACK` on Q); games map them |
+| `step(state, Input)` | Each fixed step. `Input` is movement axes in screen space (`move`, WASD), the buttons pressed since the last step (`buttons`) and those held down during it (`held`): `RESTART` on R, `USE` on E, `USE_BACK` on Q, `JUMP` on Space, `PRIMARY` and `SECONDARY` on the mouse buttons; and `look`, the mouse's movement since the last step in pixels (mouse look). Games map them |
 | `seed`, `ticks`, `digest`, `summary` | Replays (seed and per-tick digests), the Play clock, end-of-run reports |
 | `reserve(state, arena, renderer)` | Once per renderer: render rows of its own, if it draws any |
 | `pose(state, world)` | After the steps of a frame: write the game's state into authored entities |
 | `draw`, `clear`, `hud`, `view` | Presentation: its own rows, the overlay, the camera the host shows in Play |
+| `inspect(state, values)` | Tools: named values for the editor's `game_state` (and `play_step`'s replies), so an agent playing the game sees what a player would. `game.no_values` for none |
 | `definitions`, `sources` | Development: the file that defines its components and the systems that use each (the Inspector's links to FastIDE) |
 
-Replays record `Input` with `encode_input` (12 bytes per step), so recordings are the host's, not a game's. Live tuning makes a Play unrepeatable from its recording, so the editor does not keep such a Play for Replay.
+Replays record `Input` with `encode_input` (24 bytes per step; `decode_input` reads older 12-byte recordings with nothing held and no look), so recordings are the host's, not a game's. Live tuning makes a Play unrepeatable from its recording, so the editor does not keep such a Play for Replay.
+
+A game shows tools its state with a few lines (`put_number`, `put_int`, `put_bool`, `put_text`, `put_vec2`, `put_vec3`), each a JSON member of `game_state`'s `values`:
+
+~~~lane
+fn inspect(p: *const void, v: *game.Values)
+{
+    let s = ptr_cast(State, p);
+    game.put_vec3(v, "player", s.position);
+    game.put_number(v, "health", s.health);
+    game.put_bool(v, "won", s.phase == .won);
+}
+~~~
 
 [Step reload](reload.lane) can replace the single fixed-step callback in an opted-in editor. See [the launch instructions and contract](../../docs/gameplay.md#native-fixed-step-reload). The module must retain no jobs, callbacks or pointers into DLL data across steps. Keep the game's layout and the API version current when adding fields or systems.
 

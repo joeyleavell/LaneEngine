@@ -1,0 +1,353 @@
+// editor/commands_play.lane: tools that play the game (eng.tooling's play_step,
+// play_run and game_state). play_step takes Play off real time and runs fixed steps
+// with a scripted input, so an agent plays deterministically: the same steps from the
+// same scene give the same state. game_state reads what the game shows tools (its
+// inspect hook) with the tick, the summary and the camera. Screenshots taken in Play
+// include the game's HUD (screenshot's hud).
+import std.mem;
+import std.str;
+import std.time;
+import eng.asset.json;
+import eng.game;
+import eng.gameplay;
+import eng.render;
+import eng.tooling;
+
+const MAX_STEP_TICKS: u32 = 36000;   // five minutes of Play a call (gameplay.HZ is 120)
+const MAX_RUN_SECONDS: f64 = 120.0;
+
+// One span of a script: how many ticks, and the input each of them gets.
+struct Span
+{
+    ticks: u32,
+    input: game.Input,   // buttons: pressed on the span's first tick only
+}
+
+// The buttons and movement a list of names adds to `bits` and `move`; false (why in
+// out) for an unknown name.
+fn name_list(
+    j: *const json.Json,
+    t: u32,
+    out: *str.Builder,
+    bits_in: u32,
+    move_in: f32x2,
+) -> (u32, f32x2, bool)
+{
+    var bits = bits_in;
+    var move = move_in;
+    if (t == json.NONE) { return (bits, move, true); }
+    if (!json.is(j, t, .array))
+    {
+        str.append(out, "hold and press are lists of names");
+        return (bits, move, false);
+    }
+    for (i in 0..json.length(j, t))
+    {
+        var buf: [32]u8 = undefined;
+        let n = tooling.string_into(j, json.at(j, t, trunc(u32, i)), buf[..]);
+        let name = buf[0..n];
+        if (str.equal(name, "w") || str.equal(name, "forward")) { move.y -= 1.0; continue; }
+        if (str.equal(name, "s") || str.equal(name, "back")) { move.y += 1.0; continue; }
+        if (str.equal(name, "a") || str.equal(name, "left")) { move.x -= 1.0; continue; }
+        if (str.equal(name, "d") || str.equal(name, "right")) { move.x += 1.0; continue; }
+        let b = game.button_named(name);
+        if (b == 0)
+        {
+            str.append(out, "Unknown button ");
+            tooling.append_string(out, name);
+            str.append(
+                out,
+                ": w, a, s, d, use (e), use_back (q), jump (space), restart (r), primary (mouse_left), secondary (mouse_right)",
+            );
+            return (bits, move, false);
+        }
+        bits |= b;
+    }
+    return (bits, move, true);
+}
+
+fn vec2_at(j: *const json.Json, t: u32) -> (f32x2, bool)
+{
+    if (t == json.NONE || !json.is(j, t, .array) || json.length(j, t) != 2)
+    {
+        return (f32x2(0.0), false);
+    }
+    let (x, okx) = tooling.number_at(j, json.at(j, t, 0));
+    let (y, oky) = tooling.number_at(j, json.at(j, t, 1));
+    return (f32x2(f32(x), f32(y)), okx && oky);
+}
+
+// A span from {ticks, move, hold, press, look}; `ticks` defaults to `fallback`.
+fn span_at(j: *const json.Json, t: u32, fallback: f64, out: *str.Builder) -> (Span, bool)
+{
+    var s = Span{ ticks = 1, input = { .. } };
+    var held: u32 = 0;
+    var pressed: u32 = 0;
+    var move = f32x2(0.0);
+    var ticks = fallback;
+    if (t != json.NONE)
+    {
+        if (!json.is(j, t, .object))
+        {
+            str.append(out, "An input is an object: {ticks, move, hold, press, look}");
+            return (s, false);
+        }
+        let (n, has_n) = tooling.number_at(j, json.get(j, t, "ticks"));
+        if (has_n) { ticks = n; }
+        let (hb, hm, hok) = name_list(j, json.get(j, t, "hold"), out, 0, move);
+        if (!hok) { return (s, false); }
+        let (pb, pm, pok) = name_list(j, json.get(j, t, "press"), out, 0, hm);
+        if (!pok) { return (s, false); }
+        held = hb;
+        pressed = pb;
+        move = pm;
+        let (m, has_m) = vec2_at(j, json.get(j, t, "move"));
+        if (has_m) { move = m; }
+        let (l, has_l) = vec2_at(j, json.get(j, t, "look"));
+        if (has_l) { s.input.look = l; }
+    }
+    if (!(ticks >= 0.0) || ticks > f64(MAX_STEP_TICKS))
+    {
+        str.append(out, "ticks must be 0 to 36000");
+        return (s, false);
+    }
+    s.ticks = trunc(u32, u64(ticks));
+    s.input.move = f32x2(clamp(move.x, -1.0, 1.0), clamp(move.y, -1.0, 1.0));
+    s.input.buttons = pressed;
+    s.input.held = held | pressed;
+    return (s, true);
+}
+
+// Play started, for a tool, when it is not running; "" or why not.
+fn ensure_playing(c: *Ctx) -> []const u8
+{
+    let ed = c.ed;
+    if (!ed.host.active) { return "The project has no game to play (status says why)"; }
+    if (!ed.playing) { toggle_play(ed); }
+    if (!ed.playing) { return "Play mode did not start: see get_log"; }
+    return "";
+}
+
+// Takes Play off real time: the clock waits for play_step and play_run.
+fn take_over(c: *Ctx)
+{
+    let ed = c.ed;
+    ed.host.scripted = true;
+    ed.host.run_until = 0;
+    ed.paused = true;
+    refresh_step(ed);
+    take_tuning(ed);
+}
+
+fn play_step(c: *Ctx, id: i64, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let why = ensure_playing(c);
+    if (len(why) > 0) { return fail(out, why); }
+    var spans: [256]Span = undefined;
+    var count: u32 = 0;
+    var total: u64 = 0;
+    let list = arg(j, args, "inputs");
+    var err = str.builder(c.scratch, 256);
+    if (list != json.NONE)
+    {
+        if (!json.is(j, list, .array) || json.length(j, list) > 256)
+        {
+            return fail(out, "inputs must be a list of at most 256 spans");
+        }
+        for (i in 0..json.length(j, list))
+        {
+            let (s, ok) = span_at(j, json.at(j, list, trunc(u32, i)), 1.0, &err);
+            if (!ok) { return fail(out, str.text(&err)); }
+            spans[count] = s;
+            count += 1;
+            total += u64(s.ticks);
+        }
+    }
+    else
+    {
+        let (s, ok) = span_at(j, arg(j, args, "input"), number_arg(j, args, "ticks", 1.0), &err);
+        if (!ok) { return fail(out, str.text(&err)); }
+        spans[0] = s;
+        count = 1;
+        total = u64(s.ticks);
+    }
+    if (total > u64(MAX_STEP_TICKS)) { return fail(out, "At most 36000 ticks a call"); }
+    take_over(c);
+    let ed = c.ed;
+    let h = ed.host;
+    let g = h.game;
+    for (k in 0..count)
+    {
+        let s = spans[k];
+        for (t in 0..s.ticks)
+        {
+            var input = s.input;
+            if (t > 0) { input.buttons = 0; }
+            host_step(h, input);
+        }
+    }
+    ed.play_time = f32(g.ticks(g.state)) * gameplay.DT;
+    g.pose(g.state, &ed.world);
+    game_camera(ed);
+    if (bool_arg(j, args, "screenshot", false))
+    {
+        let done = capture_for(c, id, j, args, out);
+        // a few frames first: temporal anti-aliasing and lighting catch up with the jump
+        c.ed.remote.wait_settle = 8;
+        if (c.ed.remote.waiting == .capture) { c.ed.remote.waiting = .library; }
+        return done;
+    }
+    append_game_state(c, out);
+    return good();
+}
+
+fn play_run(c: *Ctx, id: i64, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let why = ensure_playing(c);
+    if (len(why) > 0) { return fail(out, why); }
+    let seconds = number_arg(j, args, "seconds", 1.0);
+    if (!(seconds > 0.0) || seconds > MAX_RUN_SECONDS)
+    {
+        return fail(out, "seconds must be more than 0 and at most 120");
+    }
+    take_over(c);
+    let r = c.ed.remote;
+    let until = time.now_ns() + u64(seconds * 1.0e9);
+    c.ed.host.run_until = until;
+    r.waiting = .play_run;
+    r.wait_id = id;
+    r.wait_until = until;
+    r.wait_frames = 0;
+    return later();
+}
+
+// play_run's answer once its time is up (remote.poll_wait).
+fn poll_play_run(c: *Ctx)
+{
+    let r = c.ed.remote;
+    let ed = c.ed;
+    let running = game_active(ed) && ed.host.run_until != 0;
+    if (running && time.now_ns() < r.wait_until) { return; }
+    r.waiting = .none;
+    if (!game_active(ed))
+    {
+        reply_error(r, r.wait_id, "Play stopped before play_run's time was up");
+        return;
+    }
+    ed.host.run_until = 0;
+    ed.paused = true;
+    var out = str.builder(&r.arena, 1 << 16);
+    append_game_state(c, &out);
+    reply_ok(r, r.wait_id, str.text(&out), "");
+    log_line(r, "Tool: play_run");
+}
+
+fn bool_arg(j: *const json.Json, args: u32, k: []const u8, fallback: bool) -> bool
+{
+    let (v, ok) = tooling.bool_at(j, arg(j, args, k));
+    return select(ok, v, fallback);
+}
+
+// A screenshot: with the game's HUD in Play unless hud is false.
+fn capture_for(c: *Ctx, id: i64, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let r = c.ed.remote;
+    let hud = game_active(c.ed) && bool_arg(j, args, "hud", true);
+    r.wait_arg = u32(max(number_arg(j, args, "max_width", 1024.0), 64.0));
+    r.wait_id = id;
+    r.wait_frames = 0;
+    r.wait_settle = 0;
+    r.wait_hud = hud;
+    // The material library still building, its textures loading, models converting or
+    // entities waiting for their records: the picture once they are done (at most 2 min).
+    if (scene_busy(c))
+    {
+        r.waiting = .library;
+        r.wait_until = time.now_ns() + 120000000000;
+        return later();
+    }
+    if (!request_capture_of(c, hud)) { return fail(out, "No memory for the capture"); }
+    r.waiting = .capture;
+    return later();
+}
+
+// Whether what the viewport shows is still arriving (a screenshot waits for it).
+pub fn scene_busy(c: *Ctx) -> bool
+{
+    let ed = c.ed;
+    let a = ed.assets;
+    var converting: u32 = 0;
+    if (a.has_db) { converting = a.db.stats.queued + a.db.stats.converting; }
+    return ed.materials.process != 0
+        || ed.materials.textures_pending > 0
+        || converting > 0
+        || ed.sync_stats.remaining > 0;
+}
+
+fn request_capture_of(c: *Ctx, hud: bool) -> bool
+{
+    if (hud && render.request_capture_hud(c.r)) { return true; }
+    return render.request_capture(c.r);
+}
+
+// What the game shows tools, its tick and its camera, as a JSON object.
+pub fn append_game_state(c: *Ctx, out: *str.Builder)
+{
+    let ed = c.ed;
+    let h = ed.host;
+    str.append(out, "{\"playing\":");
+    str.append(out, select(ed.playing, "true", "false"));
+    str.append(out, ",\"paused\":");
+    str.append(out, select(ed.paused, "true", "false"));
+    str.append(out, ",\"scripted\":");
+    str.append(out, select(h.scripted, "true", "false"));
+    if (!h.active)
+    {
+        str.append(out, ",\"game\":null}");
+        return;
+    }
+    let g = h.game;
+    str.append(out, ",\"game\":");
+    tooling.append_string(out, g.name);
+    if (ed.playing)
+    {
+        let ticks = g.ticks(g.state);
+        str.append(out, ",\"tick\":");
+        str.append_uint(out, u64(ticks));
+        str.append(out, ",\"seconds\":");
+        tooling.append_number(out, f64(f32(ticks) * gameplay.DT));
+        str.append(out, ",\"hz\":");
+        str.append_uint(out, u64(gameplay.HZ));
+        str.append(out, ",\"digest\":");
+        tooling.append_string(out, digest_text(c, g.digest(g.state)));
+        var sb = str.builder(c.scratch, 1024);
+        g.summary(g.state, &sb);
+        str.append(out, ",\"summary\":");
+        tooling.append_string(out, str.text(&sb));
+        let v = g.view(g.state);
+        str.append(out, ",\"view\":{\"eye\":");
+        tooling.append_vec3(out, v.eye);
+        str.append(out, ",\"target\":");
+        tooling.append_vec3(out, v.target);
+        str.append(out, ",\"fov\":");
+        tooling.append_number(out, f64(v.fov));
+        str.append(out, "},\"values\":{");
+        var vals = game.values(out);
+        g.inspect(g.state, &vals);
+        str.append_byte(out, '}');
+    }
+    str.append(out, ",\"camera\":{\"position\":");
+    tooling.append_vec3(out, camera_eye(&ed.cam));
+    str.append(out, ",\"target\":");
+    tooling.append_vec3(out, ed.cam.target);
+    str.append(out, "}}");
+}
+
+// 16 hex digits (a u64 is past what a JSON number keeps exactly).
+fn digest_text(c: *Ctx, d: u64) -> []const u8
+{
+    let buf = mem.alloc(c.scratch, u8, 16);
+    let hex = "0123456789abcdef";
+    for (i in 0..u64(16)) { buf[i] = hex[(d >> ((15 - i) * 4)) & 15]; }
+    return buf;
+}

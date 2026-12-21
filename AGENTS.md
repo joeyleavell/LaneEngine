@@ -52,5 +52,20 @@ LaneEngine is a game engine written in Lane (`C:\Development\Lane`). Read
   `tools/mcp/README.md`. Every edit is one undo step for the user.
 - Without MCP, the same commands run from a file:
   `editor.exe Project.lproject --commands FILE --exit-after-commands`.
+- Play the game through tools, not by guessing: `play_step` runs fixed ticks with
+  scripted input (WASD, E/Q, jump, mouse look and buttons) off real time,
+  `game_state` returns what the game shows tools (its `inspect` hook) with the tick
+  and camera, `play_run` runs real time, and screenshots in Play include the HUD.
+  See "Playing the game" in `tools/mcp/README.md`; a new game gives its `inspect`
+  hook the values an agent needs (positions, health, score, flags).
+- Drive an editor of your own, never the user's: start it with
+  `--pipe NAME` (and `LANE_EDITOR_PIPE=NAME` for `mcp.exe`), or headless with
+  `--commands FILE --exit-after-commands --no-remote`. A `--commands` run whose project
+  does not open stops with that error and exit code 2.
+- The editor and the games it loads must come from the same `lane.exe`. If someone
+  replaces `Lane-stages\bin\lane.exe` under your running editor, `build_game` says so:
+  rebuild your editor (`lane build --target editor`) and restart it. To be immune, build
+  your worktree's editor with a Lane checkout of your own (`LANE` pointing at its
+  `bin\lane.exe`); the editor builds games with the compiler that built it.
 - A new editor command goes in `eng/tooling` (its schema) and
   `editor/commands.lane` (what it does); the editor tests check they match.
