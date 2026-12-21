@@ -24,6 +24,7 @@ How it was built: code with file tools. The scene, bakes, materials, environment
 4. **A compiler update mid-session breaks a headless run quietly.**
    - Another session replaced `Lane-stages\bin\lane.exe` at 02:37. The game's next build no longer matched my editor's compiler, so the project would not open ("Build game and editor with the same Lane compiler").
    - Every later command of that run failed with "No entity ...", and only the first said "No project is open".
+   - Its `save_scene` then wrote the starter scene to `scene.lscene` in the working folder (it got into a commit and was removed).
    - Fix: a `--commands` run should stop at the first command when the project did not open. `status` should say why it did not open.
 5. **No bulk placement or prefabs** (Lantern's gap 2).
    - 240 commands built the temple: 6 chambers, 41 collider entities, 26 pieces with gems, props, shafts and beam styles. I wrote them with a Lane program ([tools/layout](tools/layout/main.lane)), which is generated data passing through a script rather than through tools.
