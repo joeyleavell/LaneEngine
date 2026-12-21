@@ -399,8 +399,10 @@ A 5×5 bilateral filter combines radiance and hit coverage at one third of
 each screen dimension. The trace caches decoded normals and depth at this
 resolution. Velocity reprojects the block center independently of ray phase.
 Each of the four bilinear taps is checked against stored view depth and normal.
-Variance clipping and a 10–28 frame history limit bound stale light. A 3×3
-joint bilateral upsample applies the receiver's diffuse albedo. Hit coverage
+Variance clipping and a 10–64 frame history limit bound stale light. Lighting
+changes beyond the variance bounds fade through the clip, not the age, so a
+long still history mainly removes the residual blotches of one ray per cell.
+A 3×3 joint bilateral upsample applies the receiver's diffuse albedo. Hit coverage
 replaces the corresponding diffuse probe contribution, accounting for the
 same material occlusion and GTAO as deferred lighting. Misses keep the probe.
 Metallic surfaces receive no diffuse bounce. SSR runs afterwards when enabled.
