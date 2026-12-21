@@ -62,7 +62,8 @@ on average 41 lights in view, all shadowed, over 208 atlas tiles, 66 draws:
 
 (The rows are each pass group's own median; they do not add up to the frame's.) The local
 shadow atlas was the largest cost at 1080p. Every light's tiles were drawn every frame, twice
-over the draw list since Sponza has alpha-tested leaves (`eng/render/README.md`, materials).
+over the draw list since Sponza has alpha-tested leaves (`eng/render/README.md`, materials; since
+then each object pass draws each object once, sorted into opaque and masked buckets).
 Validation with synchronization checks (`--validation`) reports nothing, in a window, headless
 and in the editor.
 

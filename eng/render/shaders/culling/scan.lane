@@ -3,73 +3,97 @@
 import eng.render.data;
 
 // One workgroup: each lane takes a run of consecutive blocks, the lanes' sums
-// are scanned across the group, and each lane writes its blocks' offsets.
+// are scanned across the group, and each lane writes its blocks' offsets. Per
+// bucket in turn: `buckets` holds each block's visible rows of each bucket
+// (block * header.buckets + b) and becomes, in place, each block's first draw
+// in its bucket's region; `counts[b]` is the bucket's draw count, at most
+// header.bucket_capacity.
 pub kernel scan_blocks(
     header: *const data.FrameHeader,
     blocks: []const u32x4,
-    offsets: []u32,
-    count: *u32,                                      // the indirect draw count
+    buckets: []u32,
+    counts: []u32,                                    // the indirect draw counts, per bucket
     stats: *data.DrawStats,                           // this frame slot's, in host-visible memory
 ) grid(1) group(256)
 {
-    group_shared var sums: [SCAN_GROUP / 4 * 5]u32;   // per gang: visible rows, then per LOD
-    let n = trunc(u32, len(blocks));
+    group_shared var sums: [SCAN_GROUP / 4 * 4]u32;   // per gang, per LOD
+    group_shared var gangs: [SCAN_GROUP / 4]u32;      // per gang, one bucket's rows
+    // the blocks that hold live rows (cull and build_draws skip the rest)
+    let n = min(trunc(u32, len(blocks)), (header.object_count + CULL_GROUP - 1) / CULL_GROUP);
+    let nb = min(header.buckets, data.MAX_BUCKETS);
     let per = (n + SCAN_GROUP - 1) / SCAN_GROUP;
     let first = local_id.x * per;
-    var sum: u32 = 0;
     var lods = u32x4(0);
     for (k in 0..per)
     {
         let b = first + k;
-        if (b < n)
-        {
-            let c = gather(blocks, b);
-            sum += c.x + c.y + c.z + c.w;
-            lods += c;
-        }
+        if (b < n) { lods += gather(blocks, b); }
     }
-    let rank = prefix_add(sum);
-    let gang = reduce_add(sum);
     let l0 = reduce_add(lods.x);
     let l1 = reduce_add(lods.y);
     let l2 = reduce_add(lods.z);
     let l3 = reduce_add(lods.w);
     if (lane_id == 0)
     {
-        sums[subgroup_id * 5] = gang;
-        sums[subgroup_id * 5 + 1] = l0;
-        sums[subgroup_id * 5 + 2] = l1;
-        sums[subgroup_id * 5 + 3] = l2;
-        sums[subgroup_id * 5 + 4] = l3;
+        sums[subgroup_id * 4] = l0;
+        sums[subgroup_id * 4 + 1] = l1;
+        sums[subgroup_id * 4 + 2] = l2;
+        sums[subgroup_id * 4 + 3] = l3;
     }
-    group_barrier();
-    var before: u32 = 0;
-    var total: u32 = 0;
+    var drawn: uniform u32 = 0;
+    for (bucket in 0..nb)
+    {
+        var sum: u32 = 0;
+        for (k in 0..per)
+        {
+            let b = first + k;
+            if (b < n && u64(b * nb + bucket) < len(buckets))
+            {
+                sum += gather(buckets, b * nb + bucket);
+            }
+        }
+        let rank = prefix_add(sum);
+        let gang = reduce_add(sum);
+        if (lane_id == 0) { gangs[subgroup_id] = gang; }
+        group_barrier();
+        var before: u32 = 0;
+        var total: u32 = 0;
+        for (g in 0..SCAN_GROUP / lane_count)
+        {
+            let s = gangs[g];
+            if (g < subgroup_id) { before += s; }
+            total += s;
+        }
+        var at = before + rank;
+        for (k in 0..per)
+        {
+            let b = first + k;
+            if (b < n && u64(b * nb + bucket) < len(buckets))
+            {
+                let c = gather(buckets, b * nb + bucket);
+                scatter(buckets, b * nb + bucket, at);
+                at += c;
+            }
+        }
+        let kept = min(total, header.bucket_capacity);
+        drawn += kept;
+        if (subgroup_id == 0 && lane_id == 0 && u64(bucket) < len(counts))
+        {
+            counts[bucket] = kept;
+        }
+        group_barrier();                // gangs is written again for the next bucket
+    }
+    if (nb == 0) { group_barrier(); }   // sums is read below: wait for every gang's
     var per_lod = u32x4(0);
     for (g in 0..SCAN_GROUP / lane_count)
     {
-        let s = sums[g * 5];
-        if (g < subgroup_id) { before += s; }
-        total += s;
-        per_lod += u32x4(sums[g * 5 + 1], sums[g * 5 + 2], sums[g * 5 + 3], sums[g * 5 + 4]);
-    }
-    var at = before + rank;
-    for (k in 0..per)
-    {
-        let b = first + k;
-        if (b < n)
-        {
-            scatter(offsets, b, at);
-            let c = gather(blocks, b);
-            at += c.x + c.y + c.z + c.w;
-        }
+        per_lod += u32x4(sums[g * 4], sums[g * 4 + 1], sums[g * 4 + 2], sums[g * 4 + 3]);
     }
     if (subgroup_id == 0 && lane_id == 0)
     {
-        slice(count, 1)[0] = total;
         slice(stats, 1)[0] = {
             lod_draws = per_lod,
-            draws = total,
+            draws = drawn,
             objects = header.object_count,
             frame = header.view.frame,
             _pad = 0,

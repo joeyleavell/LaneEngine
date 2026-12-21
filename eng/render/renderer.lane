@@ -71,7 +71,7 @@ pub struct SceneLayout
     shadow_drawn: u64,     // per cascade, the culling tables
     shadow_blocks: u64,
     shadow_offsets: u64,
-    shadow_count: u64,     // a u32 per cascade
+    shadow_count: u64,     // per cascade, a u32 per draw bucket
     shadow_draws: u64,
     size: u64,
 }
@@ -97,9 +97,9 @@ fn scene_layout() -> SceneLayout
     l.blocks = at;
     at = align_up(at + u64(culling.CULL_BLOCKS) * size_of(u32x4), 256);
     l.offsets = at;
-    at = align_up(at + u64(culling.CULL_BLOCKS) * size_of(u32), 256);
+    at = align_up(at + BUCKET_OFFSETS, 256);
     l.count = at;
-    at = align_up(at + 16, 256);
+    at = align_up(at + BUCKET_COUNTS, 256);
     l.draws = at;
     at = align_up(at + u64(data.MAX_OBJECTS) * size_of(data.DrawIndexed), 256);
     l.lights = at;
@@ -120,7 +120,7 @@ fn scene_layout() -> SceneLayout
     l.shadow_offsets = at;
     at = align_up(at + n * SHADOW_OFFSETS, 256);
     l.shadow_count = at;
-    at = align_up(at + n * 4, 256);
+    at = align_up(at + n * BUCKET_COUNTS, 256);
     l.shadow_draws = at;
     at = align_up(at + n * SHADOW_DRAWS, 256);
     l.size = at;
@@ -130,7 +130,10 @@ fn scene_layout() -> SceneLayout
 // One cascade's culling tables.
 const SHADOW_DRAWN: u64 = u64(data.MAX_OBJECTS) * size_of(data.Drawn);
 const SHADOW_BLOCKS: u64 = u64(culling.CULL_BLOCKS) * size_of(u32x4);
-const SHADOW_OFFSETS: u64 = u64(culling.CULL_BLOCKS) * size_of(u32);
+const SHADOW_OFFSETS: u64 = BUCKET_OFFSETS;
+// Per view: each block's first draw in each bucket, and each bucket's draw count.
+const BUCKET_OFFSETS: u64 = u64(culling.CULL_BLOCKS) * u64(data.MAX_BUCKETS) * size_of(u32);
+const BUCKET_COUNTS: u64 = u64(data.MAX_BUCKETS) * size_of(u32);
 const SHADOW_DRAWS: u64 = u64(data.MAX_SHADOW_DRAWS) * size_of(data.DrawIndexed);
 
 pub const SCENE: SceneLayout = scene_layout();
@@ -156,7 +159,10 @@ fn local_views(r: *Renderer) -> gpu.Buffer
         u64(data.MAX_LOCAL_VIEWS) * size_of(data.LocalView),
     );
 }
-fn local_draw_count(r: *Renderer) -> gpu.Buffer { return local_part(r, LOCAL_DRAWS_AT, 4); }
+fn local_draw_count(r: *Renderer) -> gpu.Buffer
+{
+    return local_part(r, LOCAL_DRAWS_AT, u64(data.MAX_BUCKETS) * 4);
+}
 fn local_draw_view(r: *Renderer) -> gpu.Buffer
 {
     return local_part(
@@ -385,7 +391,7 @@ fn shadow_tables(r: *Renderer, k: u32) -> (
         gpu.range(b, SCENE.shadow_drawn + i * SHADOW_DRAWN, SHADOW_DRAWN),
         gpu.range(b, SCENE.shadow_blocks + i * SHADOW_BLOCKS, SHADOW_BLOCKS),
         gpu.range(b, SCENE.shadow_offsets + i * SHADOW_OFFSETS, SHADOW_OFFSETS),
-        gpu.range(b, SCENE.shadow_count + i * 4, 4),
+        gpu.range(b, SCENE.shadow_count + i * BUCKET_COUNTS, BUCKET_COUNTS),
         gpu.range(b, SCENE.shadow_draws + i * SHADOW_DRAWS, SHADOW_DRAWS),
     );
 }
@@ -427,9 +433,9 @@ pub struct Renderer
     selection_rows: gpu.Buffer,
     selection: []u32,
     gbuffer: gpu.Pipeline,
-    gbuffer_masked: gpu.Pipeline,   // alpha-tested materials' draw (data.DRAW_MASKED)
-    // A material is masked or double sided: the passes that draw objects draw twice,
-    // opaque and alpha-tested (data.DRAW_OPAQUE, DRAW_MASKED). Cleared by clear_scene.
+    gbuffer_masked: gpu.Pipeline,   // the masked bucket's draw (data.BUCKET_MASKED)
+    // A material is masked or double sided: culling sorts the draws into two buckets,
+    // opaque and masked (buckets(r)), each drawn with its own pipeline. Cleared by clear_scene.
     masked: bool,
     apply_lights: gpu.Pipeline,
     light_cull: gpu.Pipeline,
@@ -670,20 +676,44 @@ fn record_barriers(r: *Renderer, cmd: gpu.CommandBuffer, barriers: []const graph
     gpu.barrier(r.dev, cmd, memory[0..m], images[0..n]);
 }
 
-fn draw_visible(r: *Renderer, cmd: gpu.CommandBuffer)
+// The draw buckets (data.bucket_of): two once any masked or double-sided material
+// is loaded, else one. Each pass that draws objects draws each bucket's region of
+// its draw list with that bucket's pipeline, so every object is drawn once.
+fn buckets(r: *Renderer) -> u32 { return select(r.masked, u32(2), u32(1)); }
+
+// Bucket b's draws: its region of a draw list of `capacity` draws (each bucket
+// has capacity / buckets), up to its count in `counts`.
+fn draw_bucket(
+    r: *Renderer,
+    cmd: gpu.CommandBuffer,
+    list: gpu.Buffer,
+    counts: gpu.Buffer,
+    capacity: u32,
+    b: u32,
+)
 {
-    let dev = r.dev;
-    let t = r.tables;
-    gpu.bind_index_buffer(dev, cmd, t.indices, .uint16);
-    // The visible rows' draws; build_draws compacted them, and scan wrote the count.
+    // build_draws compacted the bucket's visible rows into its region, and scan wrote the count.
+    let per = capacity / buckets(r);
     gpu.draw_indexed_indirect_count(
-        dev,
+        r.dev,
         cmd,
-        t.draws,
-        gpu.range(t.count, 0, 4),
-        data.MAX_OBJECTS,
+        gpu.range(
+            list,
+            u64(b) * u64(per) * size_of(data.DrawIndexed),
+            u64(per) * size_of(data.DrawIndexed),
+        ),
+        gpu.range(counts, u64(b) * 4, 4),
+        per,
         trunc(u32, size_of(data.DrawIndexed)),
     );
+}
+
+// Bucket b of the view's draws (bind its pipeline and push first).
+fn draw_visible(r: *Renderer, cmd: gpu.CommandBuffer, b: u32)
+{
+    let t = r.tables;
+    gpu.bind_index_buffer(r.dev, cmd, t.indices, .uint16);
+    draw_bucket(r, cmd, t.draws, t.count, data.MAX_OBJECTS, b);
 }
 
 fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, arg: u32)
@@ -732,8 +762,10 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                 header,
                 t.meshes,
                 t.objects,
+                t.materials,
                 t.drawn,
                 t.blocks,
+                t.offsets,
             );
             gpu.push(dev, cmd, push[..]);
             gpu.dispatch(dev, cmd, culling.CULL_BLOCKS, 1, 1);
@@ -746,7 +778,7 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                 header,
                 t.blocks,
                 t.offsets,
-                gpu.range(t.count, 0, 4),
+                t.count,
                 stats,
             );
             gpu.push(dev, cmd, push[..]);
@@ -785,7 +817,7 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             gpu.bind_pipeline(dev, cmd, r.id_pipeline);
             var push = gpu.push_constants(picking.id_vs, header, t.positions, t.meshes, t.objects);
             gpu.push(dev, cmd, push[..]);
-            draw_visible(r, cmd);
+            for (b in 0..buckets(r)) { draw_visible(r, cmd, b); }
             gpu.end_rendering(dev, cmd);
         }
         case .pick:
@@ -848,23 +880,14 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             );
             gpu.set_viewport(dev, cmd, { width = f32(r.width), height = f32(r.height), .. });
             gpu.set_scissor(dev, cmd, 0, 0, r.width, r.height);
-            gpu.bind_pipeline(dev, cmd, r.gbuffer);
-            var push = gpu.push_constants(
-                deferred.gbuffer_vs,
-                header,
-                t.positions,
-                t.attrs,
-                t.meshes,
-                t.objects,
-                t.materials,
-                select(r.masked, data.DRAW_OPAQUE, data.DRAW_ALL),
-            );
-            gpu.push(dev, cmd, push[..]);
-            draw_visible(r, cmd);
-            if (r.masked)
+            for (b in 0..buckets(r))
             {
-                gpu.bind_pipeline(dev, cmd, r.gbuffer_masked);
-                var masked = gpu.push_constants(
+                gpu.bind_pipeline(
+                    dev,
+                    cmd,
+                    select(b == data.BUCKET_OPAQUE, r.gbuffer, r.gbuffer_masked),
+                );
+                var push = gpu.push_constants(
                     deferred.gbuffer_vs,
                     header,
                     t.positions,
@@ -872,10 +895,10 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                     t.meshes,
                     t.objects,
                     t.materials,
-                    data.DRAW_MASKED,
+                    b,
                 );
-                gpu.push(dev, cmd, masked[..]);
-                draw_visible(r, cmd);
+                gpu.push(dev, cmd, push[..]);
+                draw_visible(r, cmd, b);
             }
             gpu.end_rendering(dev, cmd);
         }
@@ -1351,14 +1374,16 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             gpu.bind_pipeline(dev, cmd, r.cull);
             for (k in 0..data.CASCADES)
             {
-                let (drawn, blocks, _, _, _) = shadow_tables(r, k);
+                let (drawn, blocks, offsets, _, _) = shadow_tables(r, k);
                 var push = gpu.push_constants(
                     culling.cull,
                     shadow_header(up, k),
                     t.meshes,
                     t.objects,
+                    t.materials,
                     drawn,
                     blocks,
+                    offsets,
                 );
                 gpu.push(dev, cmd, push[..]);
                 gpu.dispatch(dev, cmd, culling.CULL_BLOCKS, 1, 1);
@@ -1534,6 +1559,7 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                 t.meshes,
                 t.objects,
                 local_part(r, 0, size_of(data.LocalShadows)),
+                t.materials,
                 local_draw_count(r),
                 local_draw_view(r),
                 local_draw_list(r),
@@ -1571,10 +1597,15 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             );
             gpu.draw(dev, cmd, 36, instances, 0, 0);
             gpu.bind_index_buffer(dev, cmd, t.indices, .uint16);
-            let draws = select(r.masked, u32(2), u32(1));
-            for (k in 0..draws)
+            let per = data.MAX_LOCAL_DRAWS / buckets(r);
+            for (b in 0..buckets(r))
             {
-                gpu.bind_pipeline(dev, cmd, select(k == 0, r.local_shadow, r.local_shadow_masked));
+                gpu.bind_pipeline(
+                    dev,
+                    cmd,
+                    select(b == data.BUCKET_OPAQUE, r.local_shadow, r.local_shadow_masked),
+                );
+                // draw_view from the bucket's region, as the draws: draw_id indexes both
                 var push = gpu.push_constants(
                     local_shadows.local_vs,
                     t.positions,
@@ -1583,18 +1614,18 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                     t.objects,
                     t.materials,
                     local_views(r),
-                    local_draw_view(r),
+                    gpu.range(local_draw_view(r), u64(b) * u64(per) * 4, u64(per) * 4),
                     f32(side),
-                    select(r.masked, data.DRAW_OPAQUE + k, data.DRAW_ALL),
+                    b,
                 );
                 gpu.push(dev, cmd, push[..]);
-                gpu.draw_indexed_indirect_count(
-                    dev,
+                draw_bucket(
+                    r,
                     cmd,
                     local_draw_list(r),
                     local_draw_count(r),
                     data.MAX_LOCAL_DRAWS,
-                    trunc(u32, size_of(data.DrawIndexed)),
+                    b,
                 );
             }
             gpu.end_rendering(dev, cmd);
@@ -1626,10 +1657,13 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             );
             gpu.set_scissor(dev, cmd, bitcast(i32, x), bitcast(i32, y), side, side);
             gpu.bind_index_buffer(dev, cmd, t.indices, .uint16);
-            let passes = select(r.masked, u32(2), u32(1));
-            for (d in 0..passes)
+            for (b in 0..buckets(r))
             {
-                gpu.bind_pipeline(dev, cmd, select(d == 0, r.shadow, r.shadow_masked));
+                gpu.bind_pipeline(
+                    dev,
+                    cmd,
+                    select(b == data.BUCKET_OPAQUE, r.shadow, r.shadow_masked),
+                );
                 var push = gpu.push_constants(
                     shadows.shadow_vs,
                     shadow_header(up, k),
@@ -1638,17 +1672,10 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                     t.meshes,
                     t.objects,
                     t.materials,
-                    select(r.masked, data.DRAW_OPAQUE + d, data.DRAW_ALL),
+                    b,
                 );
                 gpu.push(dev, cmd, push[..]);
-                gpu.draw_indexed_indirect_count(
-                    dev,
-                    cmd,
-                    draws,
-                    count,
-                    data.MAX_SHADOW_DRAWS,
-                    trunc(u32, size_of(data.DrawIndexed)),
-                );
+                draw_bucket(r, cmd, draws, count, data.MAX_SHADOW_DRAWS, b);
             }
             gpu.end_rendering(dev, cmd);
         }
@@ -2098,8 +2125,8 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         ),
         drawn = gpu.range(scene_buffer, SCENE.drawn, u64(data.MAX_OBJECTS) * size_of(data.Drawn)),
         blocks = gpu.range(scene_buffer, SCENE.blocks, u64(culling.CULL_BLOCKS) * size_of(u32x4)),
-        offsets = gpu.range(scene_buffer, SCENE.offsets, u64(culling.CULL_BLOCKS) * size_of(u32)),
-        count = gpu.range(scene_buffer, SCENE.count, 16),
+        offsets = gpu.range(scene_buffer, SCENE.offsets, BUCKET_OFFSETS),
+        count = gpu.range(scene_buffer, SCENE.count, BUCKET_COUNTS),
         draws = gpu.range(
             scene_buffer,
             SCENE.draws,
@@ -3788,6 +3815,8 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
             update_count = 0,
             cull = cull,
             lod_error_px = l.shadow_lod_px,
+            buckets = buckets(r),
+            bucket_capacity = data.MAX_SHADOW_DRAWS / buckets(r),
             ..
         };
     }
@@ -3903,6 +3932,8 @@ pub fn end_frame(r: *Renderer, view: data.View) -> bool
         pick_y = r.pick_pixel.y,
         selected_count = r.selected_count,
         grid = r.grid,
+        buckets = buckets(r),
+        bucket_capacity = data.MAX_OBJECTS / buckets(r),
         ..
     };
     if (!r.presenting)
