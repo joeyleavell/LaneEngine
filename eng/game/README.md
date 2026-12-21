@@ -11,7 +11,8 @@ The contract between a host and a game. A `Game` is a value: the game's own stat
 | `seed`, `ticks`, `digest`, `summary` | Replays (seed and per-tick digests), the Play clock, end-of-run reports |
 | `reserve(state, arena, renderer)` | Once per renderer: render rows of its own, if it draws any |
 | `pose(state, world)` | After the steps of a frame: write the game's state into authored entities |
-| `draw`, `clear`, `hud`, `view` | Presentation: its own rows, the overlay, the camera the host shows in Play |
+| `frame(state, Frame)` | Once a frame, after its steps and before `pose` (optional): `alpha`, where the frame falls between the last two steps (0 the one before, 1 the last); `look`, the mouse movement the next step will get; the frame's `seconds`; `mouse_locked`. A frame can hold no step or several (165 Hz over 120 Hz steps holds one or none), so a game that draws between its last two steps and turns its view by the pending look is smooth at any display rate ([Breach](../../samples/games/breach/README.md#smooth-at-any-frame-rate) does) |
+| `draw`, `clear`, `hud`, `view` | Presentation: its own rows, the overlay, the camera the host shows in Play (the host reads `view` after `pose`) |
 | `inspect(state, values)` | Tools: named values for the editor's `game_state` (and `play_step`'s replies), so an agent playing the game sees what a player would. null (the default) for none |
 | `definitions`, `sources` | Development: the file that defines its components and the systems that use each (the Inspector's links to FastIDE) |
 

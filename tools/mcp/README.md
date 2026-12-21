@@ -152,7 +152,10 @@ An agent plays through three tools, deterministically:
     ([dx, dy] mouse pixels each tick). The game gets them as
     [eng.game's Input](../../eng/game/README.md).
   - The same steps from the same scene give the same state (`digest` says so).
-- `play_run {"seconds": 2}` runs Play on real time with no input, then pauses it again.
+- `play_run {"seconds": 2}` runs Play on real time, then pauses it again; with `"input": {"hold":
+  ["w"], "look": [2, 0]}` it holds those through the run, `look` in mouse pixels each frame. That is
+  how an agent sees what a player sees at the display's own frame rate (frames that hold one step or
+  none): a game can log its frames and show them through `inspect` (Breach's `frame_*` values).
 - `game_state`: `playing`, `paused`, `scripted`, `tick`, `seconds`, `digest`, `summary`,
   `view` (the game's camera: eye, target, fov), `camera` (the editor's), and `values`,
   what the game shows tools through its `inspect` hook (player position, health, score,
