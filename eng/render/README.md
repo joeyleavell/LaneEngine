@@ -528,7 +528,7 @@ or capture a repeatable frame. The default follows the renderer's clock.
 - **Fog integration** walks each column front to back in compute. It integrates the
   source and extinction analytically over the ray length of each segment. Injection
   jitters the depth sample and reprojects the cell center before integration. The
-  default history weight is 0.875. Reduce `fog_history` for fast lights that leave
+  default history weight is 0.875; a cell whose in-scattered light changes by more than about a factor of two (a muzzle flash, a light switched on or off) drops its history in proportion, so short bright lights show at full strength and leave no trail, while jitter keeps the full weight (extinction always blends). Reduce `fog_history` for fast lights that leave
   trails, or set it to zero to disable history and jitter. A camera cut, resize, graph
   change or fog distance change resets history.
 - **Volume materials.** A material library's injection stage (`render.set_volume_stage`; `eng/material/README.md`) replaces `fog_inject` in frames that have a volume whose `FogVolume.material.x` (its definition's slot) is not 0, Standard Volume. The stage is built from the same steps as the built-in one (`froxel`, `global_medium`, `shape`, `add_standard`, `add_custom`, `light` in `shaders/fog`), so the built-in frame is bit for bit what it was. Each volume record carries its material instance's 96 parameter bytes. With volume materials the anisotropy is the scattering-weighted mean of each volume's `g` and the global one. A volume whose slot the library does not have is left out.
