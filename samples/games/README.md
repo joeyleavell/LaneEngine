@@ -8,6 +8,7 @@ Games bundled with LaneEngine. Each folder is a Lane project of its own, outside
 | [spin](spin/README.md) | The smallest game behind eng.game: one component, posing scene entities |
 | [breach](breach/README.md) | Breach: an AI-built first-person shooter. A rifle with layered recoil, ADS and a red dot, drones and bolts as eng.table rows in SIMD passes and eng.collision batch sweeps, eng.synth sounds, mouse look, and agent play scripts that measure its feel |
 | [prism](prism/README.md) | Prism Relay: an AI-built light puzzle on eng.collision raycasts, eng.procgen art and custom surface, volume and post materials |
+| [seamripper](seamripper/README.md) | Seam Ripper: an AI-built first-person shooter in a paper toy theatre, where the reload is the best attack. Three acts and a boss, jointed cut-card puppets as render rows, eng.procgen art, eng.synth sounds and a two-stem band that follows the play, a bot that plays whole evenings natively |
 
 To start a game of your own, use the editor's File > New Project: it fills the new project from [templates/game](../../templates/game/README.md) (a playable starter with one component). Or copy a sample's folder anywhere and set its `project.imports` to the engine's `eng` folder (an absolute path, or relative to the copy). `python tools/samples/check.py` does exactly that for every sample in a temporary folder outside the engine, then builds it and runs its tests, so a sample that leans on anything but `eng` fails there.
 
