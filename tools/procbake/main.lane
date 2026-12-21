@@ -1,0 +1,207 @@
+// procbake: bakes a project's procedural assets (.lproc) without the editor, and
+// measures recipes on the CPU and the GPU.
+//
+//   procbake <project dir> [file.lproc ...] [--build] [--lane PATH] [--bench N]
+//            [--threads N] [--validation]
+//
+// --build compiles the project's recipe library first with its Lane build coordinator
+// (lane request --json <dir> build; the compiler from --lane, else LANE); without it
+// the working build's library is loaded. Each .lproc (relative to the project) is baked
+// and its files written, as the asset database does. --bench N also runs each recipe N
+// times on the CPU (every thread) and N times on the GPU, prints the medians, and
+// checks the two give the same bits.
+
+import std.mem;
+import std.io;
+import std.os;
+import std.str;
+import std.fs;
+import std.time;
+import eng.procgen as pg;
+import eng.procgen.bake;
+
+fn ms(ns: u64) -> f64 { return f64(ns) / 1.0e6; }
+
+fn median(v: []u64) -> u64
+{
+    let n = len(v);
+    for (pass in 0..n)
+    {
+        for (j in 0..n - 1 - pass)
+        {
+            if (v[j] > v[j + 1])
+            {
+                let t = v[j];
+                v[j] = v[j + 1];
+                v[j + 1] = t;
+            }
+        }
+    }
+    return v[n / 2];
+}
+
+fn same(a: []const pg.Texel, b: []const pg.Texel) -> bool
+{
+    if (len(a) != len(b)) { return false; }
+    let x = slice(ptr_cast(u32, a.ptr), len(a) * 10);
+    let y = slice(ptr_cast(u32, b.ptr), len(b) * 10);
+    for (i in 0..len(x))
+    {
+        if (x[i] != y[i]) { return false; }
+    }
+    return true;
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(1 << 30);
+    let args = os.args(&arena);
+    if (len(args) < 1)
+    {
+        io.print(
+            "usage: procbake <project dir> [file.lproc ...] [--build] [--lane PATH] [--bench N] [--threads N] [--validation]\n",
+        );
+        return 2;
+    }
+    let dir = args[0];
+    var files = mem.alloc(&arena, []const u8, len(args));
+    var nf: u64 = 0;
+    var build = false;
+    var lane: []const u8 = "";
+    var runs: u32 = 0;
+    var threads: u32 = 0;
+    var validation = false;
+    var i: u64 = 1;
+    while (i < len(args))
+    {
+        let a = args[i];
+        if (str.equal(a, "--build"))
+        {
+            build = true;
+        }
+        else if (str.equal(a, "--validation"))
+        {
+            validation = true;
+        }
+        else if (str.equal(a, "--lane") && i + 1 < len(args))
+        {
+            i += 1;
+            lane = args[i];
+        }
+        else if (str.equal(a, "--bench") && i + 1 < len(args))
+        {
+            i += 1;
+            let (v, _) = str.parse_uint(args[i]);
+            runs = trunc(u32, v);
+        }
+        else if (str.equal(a, "--threads") && i + 1 < len(args))
+        {
+            i += 1;
+            let (v, _) = str.parse_uint(args[i]);
+            threads = trunc(u32, v);
+        }
+        else
+        {
+            files[nf] = a;
+            nf += 1;
+        }
+        i += 1;
+    }
+    if (len(lane) == 0)
+    {
+        let (v, found) = os.env(&arena, "LANE");
+        if (found) { lane = v; }
+    }
+    let b = bake.create(&arena, { threads = threads, validation = validation, .. });
+    let t0 = time.now_ns();
+    if (build)
+    {
+        if (len(lane) == 0)
+        {
+            io.print("--build needs the compiler: --lane PATH or LANE\n");
+            return 2;
+        }
+        let built = bake.rebuild(b, &arena, lane, dir);
+        io.print(f"build: {built.ms} ms, {built.errors} error(s)\n");
+        if (!built.ok)
+        {
+            io.print(built.message);
+            io.print("\n");
+            io.print(built.diagnostics);
+            io.print("\n");
+            return 1;
+        }
+    }
+    else if (!bake.load_current(b, &arena, dir))
+    {
+        io.print(b.built.message);
+        io.print("\n");
+        return 1;
+    }
+    io.print(
+        f"library: build {b.build_id}, {b.registry.count} recipe(s), loaded in {ms(time.now_ns() - t0):.1} ms\n",
+    );
+    var failed = 0;
+    for (k in 0..nf)
+    {
+        var scratch = mem.arena_reserve(1 << 32);
+        let r = bake.bake_file(b, &scratch, dir, files[k], "", "");
+        if (!r.ok)
+        {
+            io.print(f"{files[k]}: {r.message}\n");
+            failed += 1;
+            mem.arena_release(&scratch);
+            continue;
+        }
+        let t = r.timing;
+        let where = select(t.on_gpu, "GPU", "CPU");
+        io.print(
+            f"{files[k]}: {r.recipe} {r.size}x{r.size}: {ms(t.total_ns):.1} ms (recipe {ms(t.eval_ns):.2} ms on the {where}, normals and AO {ms(t.derive_ns):.1}, PNGs {ms(t.encode_ns):.1}, files {ms(t.write_ns):.1})\n",
+        );
+        if (runs > 0)
+        {
+            let rec = bake.find(b, r.recipe);
+            var l = bake.Lproc{ .. };
+            var full = str.builder(&scratch, 600);
+            str.append(&full, dir);
+            str.append(&full, "\\");
+            str.append(&full, files[k]);
+            let (src, _) = fs.read_file(&scratch, str.text(&full));
+            bake.read_header(&scratch, src, &l);
+            bake.apply(&scratch, src, rec, &l);
+            let params = l.params[0..u64(rec.param_size)];
+            let size = u32x2(r.size, r.size);
+            let cpu_ns = mem.alloc(&scratch, u64, u64(runs));
+            let gpu_ns = mem.alloc(&scratch, u64, u64(runs));
+            var cpu_last = mem.alloc(&scratch, pg.Texel, 1)[0..0];
+            var gpu_last = mem.alloc(&scratch, pg.Texel, 1)[0..0];
+            var on_gpu = false;
+            for (n in 0..runs)
+            {
+                let a = time.now_ns();
+                cpu_last = bake.eval_cpu(b, &scratch, rec, params, size, l.seed);
+                cpu_ns[n] = time.now_ns() - a;
+                let g = time.now_ns();
+                let (texels, ok) = bake.eval_gpu(b, &scratch, rec, params, size, l.seed, null);
+                gpu_ns[n] = time.now_ns() - g;
+                on_gpu = ok;
+                gpu_last = texels;
+            }
+            let c = median(cpu_ns);
+            io.print(f"  bench x{runs}: CPU ({b.desc.threads} threads) median {ms(c):.2} ms");
+            if (on_gpu)
+            {
+                let g = median(gpu_ns);
+                let agree = same(cpu_last, gpu_last);
+                io.print(
+                    f", GPU ({bake.gpu_name(b)}) median {ms(g):.2} ms (dispatch and readback), {select(agree, "the same bits", "DIFFERENT bits")}",
+                );
+                if (!agree) { failed += 1; }
+            }
+            io.print("\n");
+        }
+        mem.arena_release(&scratch);
+    }
+    bake.destroy(b);
+    return select(failed == 0, 0, 1);
+}

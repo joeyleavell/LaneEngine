@@ -1,0 +1,367 @@
+// eng.procgen: recipes, the contract between a project's recipe library and the baker.
+//
+// A texture recipe is an spmd fn from a texture coordinate to a Texel (every channel of a
+// material at that point), with parameters in a struct whose fields carry @range and
+// @label, as gameplay components declare theirs. A project's recipes are one Lane module
+// built as a DLL (build.dll("procgen", "<folder>") in its project.lane); its root exports
+// lane_procgen, which registers each recipe:
+//
+//     pub struct Moss { @range(1.0, 32.0) @label("Clumps") clumps: f32 = 8.0, @color tint: f32x3 }
+//
+//     spmd fn moss(p: uniform Moss, uv: varying f32x2, seed: uniform u32) -> varying pg.Texel { ... }
+//
+//     // the same function for the GPU and the CPU (copy these three, renamed)
+//     kernel moss_gpu(out: []pg.Texel, g: pg.Grid, p: Moss) grid(2) group(64, 1)
+//     {
+//         if (pg.inside(g, global_id.xy)) { scatter(out, pg.index(g, global_id.xy), moss(p, pg.uv(g, global_id.xy), g.seed)); }
+//     }
+//     spmd fn moss_rows(job: uniform pg.Rows, p: uniform Moss)
+//     {
+//         foreach (i in job.first..job.last) { job.out[i] = moss(p, pg.uv_at(job.grid, i), job.grid.seed); }
+//     }
+//     fn moss_cpu(job: pg.Rows, p: *const void) { moss_rows(job, pg.params(Moss, p)); }
+//
+//     @export pub fn lane_procgen(r: *pg.Registry)
+//     {
+//         pg.texture(r, Moss, "moss", Moss{ tint = pg.color(0x4A6B2A), .. }, moss_cpu,
+//                    gpu.spirv(moss_gpu), gpu.kernel_info(moss_gpu));
+//     }
+//
+// The baker (eng.procgen.bake) loads the DLL, runs a recipe over every texel on the CPU
+// (moss_cpu, on several threads) or the GPU (moss_gpu), and writes the channels as PNGs
+// and a .lmat. Parameters travel as the struct's bytes; the GPU gets them as push
+// constants, so a parameter struct is at most PARAM_BYTES.
+
+import std.gpu;
+import std.meta;
+import std.str;
+
+pub const MAX_RECIPES: u32 = 64;
+pub const MAX_PARAMS: u32 = 24;
+pub const PARAM_BYTES: u32 = 88;   // 128 push-constant bytes less the output slice and Grid
+pub const REGISTRY_API: u32 = 1;
+
+// Every channel of a material at one point.
+pub struct Texel
+{
+    base_color: f32x3,   // linear RGB
+    height: f32,         // [0, 1]: the normal map is derived from it
+    roughness: f32,
+    metalness: f32,
+    occlusion: f32,      // how much the height field's ambient occlusion darkens base_color
+    emissive: f32x3,     // linear RGB, may exceed 1
+}
+
+// A texel with no metal, emission or baked occlusion.
+pub spmd fn surface(
+    base_color: varying f32x3,
+    height: varying f32,
+    roughness: varying f32,
+) -> varying Texel
+{
+    return Texel{
+        base_color = base_color,
+        height = height,
+        roughness = roughness,
+        metalness = 0.0,
+        occlusion = 0.0,
+        emissive = f32x3(0.0),
+    };
+}
+
+// The bake's grid: its size, 1 / size, and the seed.
+pub struct Grid
+{
+    size: u32x2,
+    inv: f32x2,
+    seed: u32,
+    tile: u32,   // reserved
+}
+
+pub fn grid_of(size: u32x2, seed: u32) -> Grid
+{
+    return {
+        size = size,
+        inv = f32x2(1.0 / f32(size.x), 1.0 / f32(size.y)),
+        seed = seed,
+        tile = 0,
+    };
+}
+
+// A texel's center in [0, 1).
+pub spmd fn uv(g: uniform Grid, p: varying u32x2) -> varying f32x2
+{
+    return (f32x2(f32(p.x), f32(p.y)) + f32x2(0.5)) * g.inv;
+}
+
+pub spmd fn inside(g: uniform Grid, p: varying u32x2) -> varying bool
+{
+    return p.x < g.size.x && p.y < g.size.y;
+}
+
+pub spmd fn index(g: uniform Grid, p: varying u32x2) -> varying u32 { return p.y * g.size.x + p.x; }
+
+// The texel center of row-major index i.
+pub spmd fn uv_at(g: uniform Grid, i: varying u32) -> varying f32x2
+{
+    let y = i / g.size.x;
+    return uv(g, u32x2(i - y * g.size.x, y));
+}
+
+// A CPU job: texels [first, last) of the grid, written to out (indexed by texel).
+pub struct Rows
+{
+    out: []Texel,
+    grid: Grid,
+    first: u32,
+    last: u32,
+}
+
+// A recipe's parameters from their bytes.
+pub fn params(comptime T: type, p: *const void) -> T { return slice(ptr_cast(T, p), 1)[0]; }
+
+// A linear color from 0xRRGGBB in sRGB, for defaults (as hex() in SPMD code).
+pub fn color(rgb: u32) -> f32x3
+{
+    let r = f32((rgb >> 16) & 255) / 255.0;
+    let g = f32((rgb >> 8) & 255) / 255.0;
+    let b = f32(rgb & 255) / 255.0;
+    return f32x3(srgb1(r), srgb1(g), srgb1(b));
+}
+
+fn srgb1(x: f32) -> f32 { return x * (x * (x * 0.305306011 + 0.682171111) + 0.012522878); }
+
+pub enum ParamKind : u8
+{
+    float,   // f32
+    uint,    // u32 (a count, a switch 0/1)
+    color,   // f32x3, linear RGB
+}
+
+pub struct Param
+{
+    name: []const u8,    // the field's
+    label: []const u8,   // @label, or the name
+    kind: ParamKind,
+    offset: u32,         // in the struct's bytes
+    lo: f32,             // @range (colors: 0, 1)
+    hi: f32,
+}
+
+pub enum RecipeKind : u8 { texture, mesh }
+
+// What a recipe writes.
+pub packed struct Channels : u8
+{
+    base_color: u1,
+    normal: u1,   // from height
+    rough_metal: u1,
+    emissive: u1,
+    height: u1,   // the height field itself, as a grey PNG
+    _: u3,
+}
+
+pub struct Recipe
+{
+    name: []const u8,
+    kind: RecipeKind,
+    size: u32,           // the default bake size (square)
+    depth: f32,          // height 1's depth as a fraction of the width (normals, AO)
+    channels: Channels,
+    param_count: u32,
+    params: [MAX_PARAMS]Param,
+    param_size: u32,
+    param_offset: u32,   // in the GPU kernel's push constants
+    defaults: [PARAM_BYTES]u8,
+    cpu: fn (Rows, *const void),
+    spirv: []const u32,
+    info: gpu.KernelInfo,
+    mesh: MeshFns,       // mesh recipes (see mesh.lane)
+}
+
+pub struct Registry
+{
+    api: u32,
+    count: u32,
+    recipes: [MAX_RECIPES]Recipe,
+    errors: u32,   // registrations refused (see message)
+    message: [160]u8,
+    message_len: u32,
+}
+
+fn refuse(r: *Registry, name: []const u8, why: []const u8)
+{
+    r.errors += 1;
+    var n: u64 = 0;
+    let parts: [3][]const u8 = [name, ": ", why];
+    for (k in 0..3)
+    {
+        for (i in 0..len(parts[k]))
+        {
+            if (n < 160) { r.message[n] = parts[k][i]; n += 1; }
+        }
+    }
+    r.message_len = trunc(u32, n);
+}
+
+// The parameter list of T, from its fields: f32 and u32 with @range (and @label),
+// f32x3 colors. False (and the reason in r) for another field type or a range that
+// does not hold the default.
+fn describe(
+    comptime T: type,
+    r: *Registry,
+    name: []const u8,
+    defaults: *const T,
+    out: *Recipe,
+) -> bool
+{
+    if (meta.field_count(T) > MAX_PARAMS)
+    {
+        refuse(r, name, "more than 24 parameters");
+        return false;
+    }
+    if (size_of(T) > u64(PARAM_BYTES))
+    {
+        refuse(r, name, "parameters over 88 bytes (the GPU's push constants)");
+        return false;
+    }
+    comptime for (i in 0..meta.field_count(T))
+    {
+        let type_name = meta.type_name(meta.field_type(T, i));
+        var label = meta.field_name(T, i);
+        comptime if (meta.has_attr(T, i, "label"))
+        {
+            label = meta.attr(T, i, "label", 0, []const u8);
+        }
+        var p = Param{
+            name = meta.field_name(T, i),
+            label = label,
+            kind = .float,
+            offset = trunc(u32, meta.field_offset(T, i)),
+            lo = 0.0,
+            hi = 1.0,
+        };
+        if (str.equal(type_name, "f32x3"))
+        {
+            p.kind = .color;
+        }
+        else if (str.equal(type_name, "f32") || str.equal(type_name, "u32"))
+        {
+            p.kind = select(str.equal(type_name, "u32"), ParamKind.uint, ParamKind.float);
+            comptime if (meta.has_attr(T, i, "range"))
+            {
+                p.lo = f32(meta.attr(T, i, "range", 0, f32));
+                p.hi = f32(meta.attr(T, i, "range", 1, f32));
+            }
+            else
+            {
+                refuse(r, name, "a number parameter without @range");
+                return false;
+            }
+        }
+        else
+        {
+            refuse(r, name, "parameters are f32, u32 (with @range) or f32x3 colors");
+            return false;
+        }
+        out.params[i] = p;
+    }
+    out.param_count = trunc(u32, meta.field_count(T));
+    out.param_size = trunc(u32, size_of(T));
+    let bytes = slice(ptr_cast(u8, defaults), size_of(T));
+    for (i in 0..size_of(T)) { out.defaults[i] = bytes[i]; }
+    return true;
+}
+
+// Push constants: the output slice (16 bytes), the Grid, then the parameters.
+fn param_offset(comptime T: type) -> u32
+{
+    let a = align_of(T);
+    let at = (16 + size_of(Grid) + a - 1) / a * a;
+    return trunc(u32, at);
+}
+
+// Registers a texture recipe: its name (what a .lproc names), its parameters' type and
+// defaults, its CPU entry and its GPU kernel (gpu.spirv and gpu.kernel_info of it).
+// It bakes at 512 x 512 with every channel but emissive, its height 2% of the width
+// deep; texture_with sets those.
+pub fn texture(
+    comptime T: type,
+    r: *Registry,
+    name: []const u8,
+    defaults: T,
+    cpu: fn (Rows, *const void),
+    spirv: []const u32,
+    info: gpu.KernelInfo,
+)
+{
+    texture_with(
+        T,
+        r,
+        name,
+        defaults,
+        cpu,
+        spirv,
+        info,
+        512,
+        0.02,
+        { base_color = 1, normal = 1, rough_metal = 1, .. },
+    );
+}
+
+pub fn texture_with(
+    comptime T: type,
+    r: *Registry,
+    name: []const u8,
+    defaults: T,
+    cpu: fn (Rows, *const void),
+    spirv: []const u32,
+    info: gpu.KernelInfo,
+    size: u32,
+    depth: f32,
+    channels: Channels,
+)
+{
+    r.api = REGISTRY_API;
+    if (r.count >= MAX_RECIPES)
+    {
+        refuse(r, name, "more than 64 recipes");
+        return;
+    }
+    var rec = &r.recipes[r.count];
+    rec.name = name;
+    rec.kind = .texture;
+    rec.size = size;
+    rec.depth = depth;
+    rec.channels = channels;
+    rec.cpu = cpu;
+    rec.spirv = spirv;
+    rec.info = info;
+    rec.param_offset = param_offset(T);
+    if (!describe(T, r, name, &defaults, rec)) { return; }
+    // the kernel must be (out: []Texel, g: Grid, p: T)
+    let expect_push = (rec.param_offset + rec.param_size + 3) / 4 * 4;
+    if (info.push_size != expect_push)
+    {
+        refuse(r, name, "its kernel's parameters must be (out: []pg.Texel, g: pg.Grid, p: Params)");
+        return;
+    }
+    r.count += 1;
+}
+
+// The recipe named `name`, or null.
+pub fn find(r: *const Registry, name: []const u8) -> *const Recipe
+{
+    for (i in 0..r.count)
+    {
+        if (str.equal(r.recipes[i].name, name)) { return &r.recipes[i]; }
+    }
+    return null;
+}
+
+// The heights of a bake's texels (clamped to [0, 1]), for the height-field kernels.
+pub kernel texel_heights(texels: []const Texel, out: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out)) { out[i] = clamp(texels[i].height, 0.0, 1.0); }
+}

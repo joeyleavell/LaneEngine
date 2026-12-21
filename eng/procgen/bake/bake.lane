@@ -1,0 +1,971 @@
+// eng.procgen.bake: the baker. It builds a project's recipe library with the Lane build
+// coordinator, loads it from the working build, runs a recipe over every texel on the
+// CPU (threads calling the recipe's SPMD rows) or the GPU (the recipe's kernel, on a
+// compute device of its own), derives the normal map and ambient occlusion from the
+// height, and writes the channels as PNGs and a .lmat beside the .lproc, where the
+// asset database converts them as it converts any texture.
+//
+//     var b = bake.create(&arena, { threads = 8, .. });
+//     let built = bake.rebuild(&b, &arena, compiler, project_dir);    // lane request --json build
+//     let report = bake.bake_file(&b, project_dir, "assets/textures/cobble.lproc");
+//
+// Outputs of <dir>/<stem>.lproc: <stem>.lmat, <stem>_color.png (sRGB), <stem>_n.png
+// (normal), <stem>_mr.png (glTF's occlusion, roughness, metalness in R, G, B) and, when
+// the recipe emits light, <stem>_e.png. Their names give the asset database their usage.
+
+import std.cpu;
+import std.mem;
+import std.str;
+import std.fs;
+import std.gpu;
+import std.lib;
+import std.time;
+import eng.asset.json;
+import eng.procgen as pg;
+import eng.tooling;
+
+pub const LIBRARY: []const u8 = "procgen";   // the build.dll output a project's recipes are
+
+pub struct Desc
+{
+    threads: u32 = 0,           // CPU bake threads; 0: 8
+    validation: bool = false,   // the GPU device with the Khronos validation layer
+    gpu: bool = true,           // use the GPU when a recipe or .lproc allows it
+}
+
+// The last build of the recipe library.
+pub struct Built
+{
+    ok: bool,                  // it built and loaded
+    ran: bool,                 // the coordinator answered
+    id: u32,                   // the working build's id
+    errors: u32,
+    ms: u32,
+    loaded: bool,              // a library is loaded (perhaps an older working build)
+    diagnostics: []const u8,   // the coordinator's "diagnostics" JSON array
+    message: []const u8,       // what went wrong, for people
+}
+
+pub struct Baker
+{
+    arena: mem.Arena,
+    desc: Desc,
+    pool: cpu.Pool,
+    lib: lib.Library,
+    loaded: bool,
+    build_id: u32,
+    generation: u32,     // bumped by every library load
+    library_hash: u64,   // FNV-1a of the loaded library's bytes: what bakes are stamped with
+    registry: *pg.Registry,
+    built: Built,
+    diag: [8192]u8,
+    diag_len: u32,
+    msg: [256]u8,
+    msg_len: u32,
+    // the GPU, made on first use
+    gpu_state: u32,                // 0 not tried, 1 ready, 2 unavailable
+    dev: *gpu.Device,
+    cmd: gpu.CommandBuffer,
+    timeline: gpu.Semaphore,
+    tick: u64,
+    pipelines: [pg.MAX_RECIPES]gpu.Pipeline,
+    host_pipes: [3]gpu.Pipeline,   // texel_heights, height_normals, height_ao
+    pipeline_gen: [pg.MAX_RECIPES]u32,
+    gpu_name: [64]u8,
+    gpu_name_len: u32,
+}
+
+pub fn create(arena: *mem.Arena, desc: Desc) -> *Baker
+{
+    let b = &mem.alloc(arena, Baker, 1)[0];
+    b.arena = mem.arena_reserve(1 << 28);
+    b.desc = desc;
+    if (b.desc.threads == 0) { b.desc.threads = 8; }
+    b.pool = cpu.create_pool(&b.arena, { threads = b.desc.threads });
+    b.registry = &mem.alloc(&b.arena, pg.Registry, 1)[0];
+    b.dev = null;
+    return b;
+}
+
+pub fn destroy(b: *Baker)
+{
+    if (b.gpu_state == 1)
+    {
+        gpu.wait_idle(b.dev);
+        for (i in 0..u64(pg.MAX_RECIPES))
+        {
+            if (b.pipelines[i].handle != 0) { gpu.destroy_pipeline(b.dev, b.pipelines[i]); }
+        }
+        for (i in 0..u64(3))
+        {
+            if (b.host_pipes[i].handle != 0) { gpu.destroy_pipeline(b.dev, b.host_pipes[i]); }
+        }
+        gpu.destroy_command_buffer(b.dev, b.cmd);
+        gpu.destroy_semaphore(b.dev, b.timeline);
+        gpu.destroy_device(b.dev);
+        b.gpu_state = 0;
+    }
+    if (b.loaded) { lib.close(&b.lib); }
+    b.loaded = false;
+    mem.arena_release(&b.arena);
+}
+
+fn set_msg(b: *Baker, text: []const u8)
+{
+    let n = min(len(text), u64(256));
+    for (i in 0..n) { b.msg[i] = text[i]; }
+    b.msg_len = trunc(u32, n);
+    b.built.message = b.msg[0..n];
+}
+
+// ---------------------------------------------------------------------------
+// The recipe library
+
+// Loads <working build>/procgen/procgen.dll of the project in `dir` (its
+// lane-out/builds/current.json), when it is not the loaded one already.
+pub fn load_current(b: *Baker, scratch: *mem.Arena, dir: []const u8) -> bool
+{
+    var p = str.builder(scratch, len(dir) + 64);
+    str.append(&p, dir);
+    str.append(&p, "\\lane-out\\builds\\current.json");
+    let (text, e) = fs.read_file(scratch, str.text(&p));
+    if (e != .ok)
+    {
+        set_msg(b, "No working build of the project yet");
+        return false;
+    }
+    let (j, ok) = json.parse(scratch, text);
+    if (!ok)
+    {
+        set_msg(b, "lane-out\\builds\\current.json is not JSON");
+        return false;
+    }
+    let id = json.uint_or(&j, json.get(&j, 0, "id"), 0);
+    if (b.loaded && id == b.build_id) { return true; }
+    var dll = str.builder(scratch, len(dir) + 128);
+    str.append(&dll, dir);
+    str.append(&dll, "\\lane-out\\builds\\");
+    str.append_uint(&dll, u64(id));
+    str.append(&dll, "\\procgen\\procgen.dll");
+    return load_library(b, str.text(&dll), id);
+}
+
+// Loads a recipe library (a build.dll output exporting lane_procgen).
+pub fn load_library(b: *Baker, path: []const u8, id: u32) -> bool
+{
+    var scratch = mem.arena_reserve(1 << 28);
+    defer mem.arena_release(&scratch);
+    let (bytes, fe) = fs.read_file(&scratch, path);
+    let (l, ok) = lib.open(path);
+    if (!ok || fe != .ok)
+    {
+        set_msg(b, "The working build has no procgen library (build.dll(\"procgen\", ...))");
+        return false;
+    }
+    let (entry, found) = lib.symbol(fn (*pg.Registry), &l, "lane_procgen");
+    if (!found)
+    {
+        var copy = l;
+        lib.close(&copy);
+        set_msg(b, "The procgen library exports no lane_procgen");
+        return false;
+    }
+    // the old library's functions and strings go with it: nothing else holds them
+    if (b.loaded) { lib.close(&b.lib); }
+    b.lib = l;
+    b.loaded = true;
+    b.build_id = id;
+    b.generation += 1;
+    var h: u64 = 0xCBF29CE484222325;
+    for (i in 0..len(bytes)) { h = (h ^ u64(bytes[i])) * 0x100000001B3; }
+    b.library_hash = h;
+    let r = b.registry;
+    r.count = 0;
+    r.errors = 0;
+    r.message_len = 0;
+    entry(r);
+    if (r.errors > 0)
+    {
+        set_msg(b, r.message[0..u64(r.message_len)]);
+    }
+    return true;
+}
+
+// Recipes registered by a function of this program (tests, tools with built-in
+// recipes) instead of a library.
+pub fn use_recipes(b: *Baker, entry: fn (*pg.Registry))
+{
+    if (b.loaded) { lib.close(&b.lib); }
+    b.lib = { handle = 0 };
+    b.loaded = true;
+    b.generation += 1;
+    b.library_hash = u64(b.generation);
+    let r = b.registry;
+    r.count = 0;
+    r.errors = 0;
+    r.message_len = 0;
+    entry(r);
+}
+
+pub fn find(b: *const Baker, name: []const u8) -> *const pg.Recipe
+{
+    if (!b.loaded) { return null; }
+    return pg.find(b.registry, name);
+}
+
+// Builds the project in `dir` with the coordinator of `compiler` (lane request --json
+// <dir> build) and loads the result. A failed build keeps the library that was loaded.
+pub fn rebuild(b: *Baker, scratch: *mem.Arena, compiler: []const u8, dir: []const u8) -> Built
+{
+    let t0 = time.now_ns();
+    b.built = { diagnostics = "", message = "", .. };
+    var out = str.builder(scratch, len(dir) + 64);
+    str.append(&out, dir);
+    str.append(&out, "\\lane-out");
+    make_dirs(scratch, str.text(&out));
+    str.append(&out, "\\procgen-build.json");
+    var cmd = str.builder(scratch, 4096);
+    str.append(&cmd, "cmd.exe /d /c \"\"");
+    str.append(&cmd, str.trim(compiler));
+    str.append(&cmd, "\" request --json \"");
+    str.append(&cmd, dir);
+    str.append(&cmd, "\" build > \"");
+    str.append(&cmd, str.text(&out));
+    str.append(&cmd, "\" 2>&1\"");
+    let (_, finished) = run(scratch, str.text(&cmd), 300000);
+    b.built.ms = trunc(u32, (time.now_ns() - t0) / 1000000);
+    if (!finished)
+    {
+        set_msg(b, "The build coordinator did not answer");
+        b.built.loaded = b.loaded;
+        return b.built;
+    }
+    let (text, e) = fs.read_file(scratch, str.text(&out));
+    let (j, ok) = json.parse(scratch, select(e == .ok, str.trim(text), ""));
+    if (!ok || !json.is(&j, 0, .object))
+    {
+        set_msg(b, select(e == .ok, str.trim(text), "The build wrote nothing"));
+        b.built.loaded = b.loaded;
+        return b.built;
+    }
+    b.built.ran = true;
+    b.built.errors = json.uint_or(&j, json.get(&j, 0, "errors"), 0);
+    let d = json.get(&j, 0, "diagnostics");
+    b.diag_len = 0;
+    if (json.is(&j, d, .array))
+    {
+        // the array's text, as the coordinator wrote it
+        let t = j.tokens[d];
+        let raw = j.text[t.start..t.end];
+        let n = min(len(raw), u64(8190));
+        for (i in 0..n) { b.diag[i] = raw[i]; }
+        b.diag_len = trunc(u32, n);
+        if (n < len(raw))
+        {
+            // cut at the last complete diagnostic
+            var k = n;
+            while (k > 1 && b.diag[k - 1] != '}') { k -= 1; }
+            b.diag[k] = ']';
+            b.diag_len = trunc(u32, k + 1);
+        }
+    }
+    b.built.diagnostics = "[]";
+    if (b.diag_len > 0) { b.built.diagnostics = b.diag[0..u64(b.diag_len)]; }
+    if (!json.string_is(&j, json.get(&j, 0, "state"), "ok"))
+    {
+        set_msg(b, "The recipes did not compile: see the diagnostics");
+        b.built.loaded = b.loaded;
+        return b.built;
+    }
+    b.built.id = json.uint_or(&j, json.get(&j, 0, "working"), 0);
+    b.built.ok = load_current(b, scratch, dir);
+    b.built.loaded = b.loaded;
+    if (b.built.ok && b.registry.errors > 0) { b.built.ok = false; }
+    return b.built;
+}
+
+// ---------------------------------------------------------------------------
+// Running a texture recipe
+
+pub struct Timing
+{
+    eval_ns: u64,     // the recipe over every texel
+    derive_ns: u64,   // normals and occlusion from the height
+    encode_ns: u64,   // PNGs
+    write_ns: u64,    // files
+    total_ns: u64,
+    on_gpu: bool,
+}
+
+struct CpuJob
+{
+    f: fn (pg.Rows, *const void),
+    rows: pg.Rows,
+    params: *const void,
+}
+
+fn cpu_worker(job: *const CpuJob) { job.f(job.rows, job.params); }
+
+// Every texel of the recipe on the CPU, split into row bands over the baker's threads.
+pub fn eval_cpu(
+    b: *Baker,
+    arena: *mem.Arena,
+    rec: *const pg.Recipe,
+    params: []const u8,
+    size: u32x2,
+    seed: u32,
+) -> []pg.Texel
+{
+    let n = size.x * size.y;
+    let out = mem.alloc(arena, pg.Texel, u64(n));
+    let grid = pg.grid_of(size, seed);
+    let threads = max(min(b.desc.threads, size.y), u32(1));
+    let jobs = mem.alloc(arena, CpuJob, u64(threads));
+    let handles = mem.alloc(arena, cpu.Thread, u64(threads));
+    let band = (size.y + threads - 1) / threads;
+    var used: u32 = 0;
+    for (k in 0..threads)
+    {
+        let y0 = k * band;
+        if (y0 >= size.y) { break; }
+        let y1 = min(y0 + band, size.y);
+        jobs[k] = {
+            f = rec.cpu,
+            rows = { out = out, grid = grid, first = y0 * size.x, last = y1 * size.x },
+            params = &params[0],
+        };
+        used += 1;
+    }
+    for (k in 1..used) { handles[k] = cpu.spawn(arena, cpu_worker, &jobs[k]); }
+    cpu_worker(&jobs[0]);
+    for (k in 1..used) { cpu.join(handles[k]); }
+    return out;
+}
+
+fn ensure_gpu(b: *Baker) -> bool
+{
+    if (b.gpu_state == 1) { return true; }
+    if (b.gpu_state == 2 || !b.desc.gpu) { return false; }
+    b.gpu_state = 2;
+    let (dev, e) = gpu.create_device(
+        &b.arena,
+        {
+            validation = b.desc.validation,
+            max_buffers = 64,
+            max_images = 64,
+            max_pipelines = 80,
+            ..
+        },
+    );
+    if (e != .ok) { return false; }
+    b.dev = dev;
+    let (cmd, ce) = gpu.create_command_buffer(dev);
+    let (tl, te) = gpu.create_timeline(dev, 0);
+    if (ce != .ok || te != .ok) { return false; }
+    b.cmd = cmd;
+    b.timeline = tl;
+    let name = gpu.properties(dev).name;
+    let n = min(len(name), u64(64));
+    for (i in 0..n) { b.gpu_name[i] = name[i]; }
+    b.gpu_name_len = trunc(u32, n);
+    b.gpu_state = 1;
+    return true;
+}
+
+pub fn gpu_name(b: *const Baker) -> []const u8 { return b.gpu_name[0..u64(b.gpu_name_len)]; }
+
+fn recipe_index(b: *const Baker, rec: *const pg.Recipe) -> u32
+{
+    for (i in 0..b.registry.count)
+    {
+        let mine: *const pg.Recipe = &b.registry.recipes[i];
+        if (mine == rec) { return i; }
+    }
+    return pg.MAX_RECIPES;
+}
+
+// Normals and occlusion made on the GPU with the texels (eval_gpu's `maps`).
+pub struct GpuMaps
+{
+    normals: []f32x3,
+    ao: []f32,
+    ok: bool,
+}
+
+fn host_pipeline(
+    b: *Baker,
+    slot: u32,
+    code: []const u32,
+    info: gpu.KernelInfo,
+) -> (gpu.Pipeline, bool)
+{
+    if (b.host_pipes[slot].handle != 0) { return (b.host_pipes[slot], true); }
+    let (p, e) = gpu.create_compute_pipeline(
+        b.dev,
+        { code = code, info = info, name = "procgen maps" },
+    );
+    if (e != .ok) { return (p, false); }
+    b.host_pipes[slot] = p;
+    return (p, true);
+}
+
+fn compute_barrier(dev: *gpu.Device, cmd: gpu.CommandBuffer)
+{
+    gpu.barrier(
+        dev,
+        cmd,
+        [
+            {
+                src_stages = { compute_shader = 1, .. },
+                src_access = { storage_write = 1, .. },
+                dst_stages = { compute_shader = 1, .. },
+                dst_access = { storage_read = 1, .. },
+            },
+        ],
+        [],
+    );
+}
+
+// Every texel of the recipe on the GPU: its kernel into a readback buffer, and with
+// `maps` the height field's normals and occlusion too, in the same submit. False when
+// there is no GPU or the kernel will not load (then bake on the CPU).
+pub fn eval_gpu(
+    b: *Baker,
+    arena: *mem.Arena,
+    rec: *const pg.Recipe,
+    params: []const u8,
+    size: u32x2,
+    seed: u32,
+    maps: *GpuMaps,
+) -> ([]pg.Texel, bool)
+{
+    let none = mem.alloc(arena, pg.Texel, 1)[0..0];
+    if (!ensure_gpu(b) || len(rec.spirv) == 0) { return (none, false); }
+    let k = recipe_index(b, rec);
+    if (k >= pg.MAX_RECIPES) { return (none, false); }
+    let dev = b.dev;
+    if (b.pipelines[k].handle == 0 || b.pipeline_gen[k] != b.generation)
+    {
+        if (b.pipelines[k].handle != 0)
+        {
+            gpu.wait_idle(dev);
+            gpu.destroy_pipeline(dev, b.pipelines[k]);
+            b.pipelines[k] = { handle = 0 };
+        }
+        let (p, e) = gpu.create_compute_pipeline(
+            dev,
+            { code = rec.spirv, info = rec.info, name = rec.name },
+        );
+        if (e != .ok) { return (none, false); }
+        b.pipelines[k] = p;
+        b.pipeline_gen[k] = b.generation;
+    }
+    let n = u64(size.x) * u64(size.y);
+    let bytes = n * size_of(pg.Texel);
+    let (buf, be) = gpu.create_buffer(
+        dev,
+        { size = bytes, usage = { storage = 1, .. }, memory = .readback, name = "procgen texels" },
+    );
+    if (be != .ok) { return (none, false); }
+    // the maps: heights on the device, normals and occlusion read back
+    let want_maps = maps != null;
+    var heights = gpu.Buffer{ address = 0, size = 0 };
+    var normals = gpu.Buffer{ address = 0, size = 0 };
+    var ao = gpu.Buffer{ address = 0, size = 0 };
+    var pipes_ok = false;
+    var p_heights = gpu.Pipeline{ handle = 0 };
+    var p_normals = gpu.Pipeline{ handle = 0 };
+    var p_ao = gpu.Pipeline{ handle = 0 };
+    if (want_maps)
+    {
+        maps.ok = false;
+        let (h, he) = gpu.create_buffer(
+            dev,
+            { size = n * 4, usage = { storage = 1, .. }, name = "procgen heights" },
+        );
+        let (nb, ne) = gpu.create_buffer(
+            dev,
+            {
+                size = n * 12,
+                usage = { storage = 1, .. },
+                memory = .readback,
+                name = "procgen normals",
+            },
+        );
+        let (ab, ae) = gpu.create_buffer(
+            dev,
+            {
+                size = n * 4,
+                usage = { storage = 1, .. },
+                memory = .readback,
+                name = "procgen occlusion",
+            },
+        );
+        heights = h;
+        normals = nb;
+        ao = ab;
+        let (a, ok_a) = host_pipeline(
+            b,
+            0,
+            gpu.spirv(pg.texel_heights),
+            gpu.kernel_info(pg.texel_heights),
+        );
+        let (c, ok_c) = host_pipeline(
+            b,
+            1,
+            gpu.spirv(pg.height_normals),
+            gpu.kernel_info(pg.height_normals),
+        );
+        let (d, ok_d) = host_pipeline(b, 2, gpu.spirv(pg.height_ao), gpu.kernel_info(pg.height_ao));
+        p_heights = a;
+        p_normals = c;
+        p_ao = d;
+        pipes_ok = he == .ok && ne == .ok && ae == .ok && ok_a && ok_c && ok_d;
+    }
+    var push: [128]u8 = undefined;
+    for (i in 0..u64(128)) { push[i] = 0; }
+    put64(push[..], 0, buf.address);
+    put64(push[..], 8, n);
+    let grid = pg.grid_of(size, seed);
+    let gb = slice(ptr_cast(u8, &grid), size_of(pg.Grid));
+    for (i in 0..len(gb)) { push[16 + i] = gb[i]; }
+    for (i in 0..u64(rec.param_size)) { push[u64(rec.param_offset) + i] = params[i]; }
+    gpu.begin(dev, b.cmd, .once);
+    gpu.bind_pipeline(dev, b.cmd, b.pipelines[k]);
+    gpu.push(dev, b.cmd, push[0..u64(rec.info.push_size)]);
+    gpu.dispatch(dev, b.cmd, (size.x + 63) / 64, size.y, 1);
+    if (pipes_ok)
+    {
+        compute_barrier(dev, b.cmd);
+        gpu.bind_pipeline(dev, b.cmd, p_heights);
+        var ph = gpu.push_constants(pg.texel_heights, buf, heights);
+        gpu.push(dev, b.cmd, ph[..]);
+        gpu.dispatch(dev, b.cmd, trunc(u32, (n + 63) / 64), 1, 1);
+        compute_barrier(dev, b.cmd);
+        gpu.bind_pipeline(dev, b.cmd, p_normals);
+        var pn = gpu.push_constants(pg.height_normals, heights, size, rec.depth, normals);
+        gpu.push(dev, b.cmd, pn[..]);
+        gpu.dispatch(dev, b.cmd, (size.x + 63) / 64, size.y, 1);
+        gpu.bind_pipeline(dev, b.cmd, p_ao);
+        var pa = gpu.push_constants(
+            pg.height_ao,
+            heights,
+            size,
+            rec.depth,
+            f32(size.x) / 32.0,
+            u32(8),
+            ao,
+        );
+        gpu.push(dev, b.cmd, pa[..]);
+        gpu.dispatch(dev, b.cmd, (size.x + 63) / 64, size.y, 1);
+    }
+    gpu.barrier(
+        dev,
+        b.cmd,
+        [
+            {
+                src_stages = { compute_shader = 1, .. },
+                src_access = { storage_write = 1, .. },
+                dst_stages = { host = 1, .. },
+                dst_access = { host_read = 1, .. },
+            },
+        ],
+        [],
+    );
+    gpu.end(dev, b.cmd);
+    b.tick += 1;
+    let signal: [1]gpu.Signal = [{ semaphore = b.timeline, value = b.tick }];
+    gpu.submit(dev, b.cmd, [], signal[..]);
+    gpu.wait(dev, b.timeline, b.tick, 10000000000);
+    let src = gpu.values(dev, buf, pg.Texel);
+    let out = mem.alloc(arena, pg.Texel, n);
+    for (i in 0..n) { out[i] = src[i]; }
+    gpu.destroy_buffer(dev, buf);
+    if (want_maps)
+    {
+        if (pipes_ok)
+        {
+            let sn = gpu.values(dev, normals, f32x3);
+            let sa = gpu.values(dev, ao, f32);
+            maps.normals = mem.alloc(arena, f32x3, n);
+            maps.ao = mem.alloc(arena, f32, n);
+            for (i in 0..n)
+            {
+                maps.normals[i] = sn[i];
+                maps.ao[i] = sa[i];
+            }
+            maps.ok = true;
+        }
+        if (heights.handle != 0) { gpu.destroy_buffer(dev, heights); }
+        if (normals.handle != 0) { gpu.destroy_buffer(dev, normals); }
+        if (ao.handle != 0) { gpu.destroy_buffer(dev, ao); }
+    }
+    return (out, true);
+}
+
+fn put64(b: []u8, at: u64, v: u64)
+{
+    for (i in 0..u64(8)) { b[at + i] = trunc(u8, v >> (i * 8)); }
+}
+
+// ---------------------------------------------------------------------------
+// Channels to pixels
+
+pub struct Maps
+{
+    size: u32x2,
+    color: []u32,      // RGBA8, sRGB, occlusion applied
+    normal: []u32,     // RGBA8, n * 0.5 + 0.5
+    orm: []u32,        // R occlusion, G roughness, B metalness
+    emissive: []u32,   // sRGB
+    height: []u32,     // grey
+    ao: []f32,
+    emits: bool,       // some texel emits light
+}
+
+fn to_srgb(x: f32) -> f32
+{
+    let c = clamp(x, 0.0, 1.0);
+    return select(c <= 0.0031308, c * 12.92, 1.055 * pow(c, 1.0 / 2.4) - 0.055);
+}
+
+// Linear to 8-bit sRGB through a table of 4096 steps (a pow per channel costs more than
+// the recipe).
+fn srgb_table(arena: *mem.Arena) -> []u8
+{
+    let t = mem.alloc(arena, u8, 4097);
+    for (i in 0..u64(4097)) { t[i] = trunc(u8, u32(to_srgb(f32(i) / 4096.0) * 255.0 + 0.5)); }
+    return t;
+}
+
+fn srgb8(t: []const u8, x: f32) -> u32
+{
+    return u32(t[u64(u32(clamp(x, 0.0, 1.0) * 4096.0 + 0.5))]);
+}
+
+fn pack_srgb(t: []const u8, c: f32x3) -> u32
+{
+    return srgb8(t, c.x) | (srgb8(t, c.y) << 8) | (srgb8(t, c.z) << 16) | 0xFF000000;
+}
+
+fn pack(r: f32, g: f32, b: f32) -> u32
+{
+    let ri = u32(clamp(r, 0.0, 1.0) * 255.0 + 0.5);
+    let gi = u32(clamp(g, 0.0, 1.0) * 255.0 + 0.5);
+    let bi = u32(clamp(b, 0.0, 1.0) * 255.0 + 0.5);
+    return ri | (gi << 8) | (bi << 16) | 0xFF000000;
+}
+
+// The pixels of every channel: normals and occlusion from the height (eng.procgen's
+// kernels, on the baker's pool), colors encoded to sRGB.
+pub fn derive(
+    b: *Baker,
+    arena: *mem.Arena,
+    rec: *const pg.Recipe,
+    texels: []const pg.Texel,
+    size: u32x2,
+) -> Maps
+{
+    return derive_with(b, arena, rec, texels, size, null);
+}
+
+// derive, taking the normals and occlusion the GPU made when `pre` has them.
+pub fn derive_with(
+    b: *Baker,
+    arena: *mem.Arena,
+    rec: *const pg.Recipe,
+    texels: []const pg.Texel,
+    size: u32x2,
+    pre: *const GpuMaps,
+) -> Maps
+{
+    let n = u64(size.x) * u64(size.y);
+    let heights = mem.alloc(arena, f32, n);
+    var occluded = false;
+    var emits = false;
+    for (i in 0..n)
+    {
+        heights[i] = clamp(texels[i].height, 0.0, 1.0);
+        occluded = occluded || texels[i].occlusion > 0.0;
+        let e = texels[i].emissive;
+        emits = emits || e.x > 0.0 || e.y > 0.0 || e.z > 0.0;
+    }
+    var normals = mem.alloc(arena, f32x3, 1)[0..0];
+    var ao = mem.alloc(arena, f32, 1)[0..0];
+    if (pre != null && pre.ok)
+    {
+        normals = pre.normals;
+        ao = pre.ao;
+    }
+    else
+    {
+        normals = mem.alloc(arena, f32x3, n);
+        cpu.dispatch(&b.pool, pg.height_normals, size, heights, size, rec.depth, normals);
+        ao = mem.alloc(arena, f32, n);
+        // occlusion out to 1/32 of the width, 8 steps
+        cpu.dispatch(
+            &b.pool,
+            pg.height_ao,
+            size,
+            heights,
+            size,
+            rec.depth,
+            f32(size.x) / 32.0,
+            u32(8),
+            ao,
+        );
+    }
+    var m = Maps{
+        size = size,
+        color = mem.alloc(arena, u32, n),
+        normal = mem.alloc(arena, u32, n),
+        orm = mem.alloc(arena, u32, n),
+        emissive = mem.alloc(arena, u32, n),
+        height = mem.alloc(arena, u32, n),
+        ao = ao,
+        emits = emits,
+    };
+    let lut = srgb_table(arena);
+    for (i in 0..n)
+    {
+        let t = texels[i];
+        let dark = 1.0 - clamp(t.occlusion, 0.0, 1.0) * (1.0 - ao[i]);
+        let c = t.base_color * dark;
+        m.color[i] = pack_srgb(lut, c);
+        let nn = normals[i] * 0.5 + f32x3(0.5);
+        m.normal[i] = pack(nn.x, nn.y, nn.z);
+        m.orm[i] = pack(ao[i], t.roughness, t.metalness);
+        m.emissive[i] = pack_srgb(lut, t.emissive);
+        m.height[i] = pack(heights[i], heights[i], heights[i]);
+    }
+    return m;
+}
+
+// ---------------------------------------------------------------------------
+// Baking a .lproc
+
+pub struct Report
+{
+    ok: bool,
+    message: []const u8,
+    recipe: []const u8,
+    size: u32,
+    timing: Timing,
+    material: []const u8,   // the .lmat written (project-relative)
+    files: u32,             // written, the .lmat included
+    triangles: u32,         // mesh recipes
+    bounds: f32x4,          // mesh recipes: center, radius
+    maps: Maps,             // the pixels (in the arena given to bake_file)
+}
+
+// `p`'s project-relative form when it is under `dir`, else p.
+pub fn relative(dir: []const u8, p: []const u8) -> []const u8
+{
+    if (len(p) > len(dir) + 1 && same_prefix(p, dir))
+    {
+        let c = p[len(dir)];
+        if (c == '\\' || c == '/') { return p[len(dir) + 1..]; }
+    }
+    return p;
+}
+
+// p starts with dir, ignoring ASCII case and the kind of slash.
+fn same_prefix(p: []const u8, dir: []const u8) -> bool
+{
+    for (i in 0..len(dir))
+    {
+        var a = p[i];
+        var c = dir[i];
+        if (a >= 'A' && a <= 'Z') { a += 32; }
+        if (c >= 'A' && c <= 'Z') { c += 32; }
+        if (a == '/') { a = '\\'; }
+        if (c == '/') { c = '\\'; }
+        if (a != c) { return false; }
+    }
+    return true;
+}
+
+fn fail(r: *Report, why: []const u8) -> Report
+{
+    r.ok = false;
+    r.message = why;
+    return slice(r, 1)[0];
+}
+
+// Bakes the .lproc at `path` (absolute, or relative to `dir`, the project's folder) with
+// the loaded library: its recipe on the GPU (or CPU), the maps, the PNGs and the .lmat.
+// `params` overrides the file's parameters when it is not empty (a slider being dragged);
+// `stamp`, when not empty, is one more member of the .lmat (the asset database's record
+// of what the bake was made from).
+pub fn bake_file(
+    b: *Baker,
+    arena: *mem.Arena,
+    dir: []const u8,
+    path: []const u8,
+    params: []const u8,
+    stamp: []const u8,
+) -> Report
+{
+    let t0 = time.now_ns();
+    var r = Report{ ok = false, message = "", recipe = "", material = "", .. };
+    var full = str.builder(arena, len(dir) + len(path) + 4);
+    if (len(path) > 1 && (path[1] == ':' || path[0] == '\\'))
+    {
+        str.append(&full, path);
+    }
+    else
+    {
+        str.append(&full, dir);
+        str.append(&full, "\\");
+        str.append(&full, path);
+    }
+    let abs = str.text(&full);
+    let (text, fe) = fs.read_file(arena, abs);
+    if (fe != .ok) { return fail(&r, "the .lproc cannot be read"); }
+    var l = mem.alloc(arena, Lproc, 1);
+    if (!read_header(arena, text, &l[0])) { return fail(&r, copy_text(arena, message_of(&l[0]))); }
+    r.recipe = copy_text(arena, recipe_of(&l[0]));
+    if (!b.loaded) { return fail(&r, "No recipe library is loaded (the project's procgen build)"); }
+    let rec = find(b, r.recipe);
+    if (rec == null)
+    {
+        var m = str.builder(arena, 160);
+        str.append(&m, "The recipe library has no recipe ");
+        str.append(&m, r.recipe);
+        return fail(&r, str.text(&m));
+    }
+    if (rec.kind != .texture)
+    {
+        return bake_mesh_file(b, arena, dir, abs, &l[0], rec, text, params, stamp);
+    }
+    if (!apply(arena, text, rec, &l[0])) { return fail(&r, copy_text(arena, message_of(&l[0]))); }
+    var values: []const u8 = l[0].params[0..u64(rec.param_size)];
+    if (len(params) >= u64(rec.param_size)) { values = params[0..u64(rec.param_size)]; }
+    let side = select(l[0].size != 0, l[0].size, rec.size);
+    let size = u32x2(side, side);
+    r.size = side;
+    let t1 = time.now_ns();
+    var texels = mem.alloc(arena, pg.Texel, 1)[0..0];
+    var on_gpu = false;
+    var gm = GpuMaps{
+        normals = mem.alloc(arena, f32x3, 1)[0..0],
+        ao = mem.alloc(arena, f32, 1)[0..0],
+        ok = false,
+    };
+    // auto: the CPU below 1024 x 1024 (as fast there, and no pipeline to compile on a
+    // recipe's first bake), the GPU from 1024 (2.5x faster: see the README's timings)
+    let want_gpu = l[0].device == .gpu || (l[0].device == .auto && side >= 1024);
+    if (want_gpu)
+    {
+        let (t, ok) = eval_gpu(b, arena, rec, values, size, l[0].seed, &gm);
+        texels = t;
+        on_gpu = ok;
+    }
+    if (!on_gpu) { texels = eval_cpu(b, arena, rec, values, size, l[0].seed); }
+    let t2 = time.now_ns();
+    let maps = derive_with(b, arena, rec, texels, size, &gm);
+    let t3 = time.now_ns();
+    r.maps = maps;
+    r.timing.eval_ns = t2 - t1;
+    r.timing.derive_ns = t3 - t2;
+    r.timing.on_gpu = on_gpu;
+    // <dir>/<stem>
+    let base = abs[0..len(abs) - len(".lproc")];
+    let stem_at = name_start(base);
+    let stem = base[stem_at..];
+    let folder_rel = relative(dir, base[0..stem_at]);
+    var lm = str.builder(arena, 4096);
+    str.append(
+        &lm,
+        "{\n  \"version\": 1,\n  \"base_color\": { \"factor\": [1, 1, 1, 1], \"texture\": \"",
+    );
+    append_rel(&lm, folder_rel, stem, "_color.png");
+    str.append(&lm, "\" },\n  \"normal\": { \"texture\": \"");
+    append_rel(&lm, folder_rel, stem, "_n.png");
+    str.append(
+        &lm,
+        "\", \"scale\": 1 },\n  \"metal_rough\": { \"roughness\": 1, \"metalness\": 1, \"texture\": \"",
+    );
+    append_rel(&lm, folder_rel, stem, "_mr.png");
+    str.append(
+        &lm,
+        "\" },\n  \"sampler\": { \"filter\": \"linear\", \"wrap_u\": \"repeat\", \"wrap_v\": \"repeat\" }",
+    );
+    if (maps.emits)
+    {
+        str.append(&lm, ",\n  \"emissive\": { \"factor\": [1, 1, 1], \"texture\": \"");
+        append_rel(&lm, folder_rel, stem, "_e.png");
+        str.append(&lm, "\" }");
+    }
+    if (len(stamp) > 0)
+    {
+        str.append(&lm, ",\n  ");
+        str.append(&lm, stamp);
+    }
+    str.append(&lm, "\n}\n");
+    let t4 = time.now_ns();
+    let color_png = tooling.encode_png(arena, maps.color, side, side, side, 1, false);
+    let normal_png = tooling.encode_png(arena, maps.normal, side, side, side, 1, false);
+    let orm_png = tooling.encode_png(arena, maps.orm, side, side, side, 1, false);
+    var e_png: []const u8 = "";
+    if (maps.emits)
+    {
+        e_png = tooling.encode_png(arena, maps.emissive, side, side, side, 1, false);
+    }
+    let t5 = time.now_ns();
+    var ok = write_beside(arena, base, "_color.png", color_png);
+    ok = ok && write_beside(arena, base, "_n.png", normal_png);
+    ok = ok && write_beside(arena, base, "_mr.png", orm_png);
+    r.files = 3;
+    if (maps.emits)
+    {
+        ok = ok && write_beside(arena, base, "_e.png", e_png);
+        r.files += 1;
+    }
+    // the material last: its textures are on disk when the database reads it
+    ok = ok && write_beside(arena, base, ".lmat", str.text(&lm));
+    r.files += 1;
+    let t6 = time.now_ns();
+    var mat = str.builder(arena, 512);
+    append_rel(&mat, folder_rel, stem, ".lmat");
+    r.material = str.text(&mat);
+    r.timing.encode_ns = t5 - t4;
+    r.timing.write_ns = t6 - t5;
+    r.timing.total_ns = t6 - t0;
+    if (!ok) { return fail(&r, "a baked file could not be written"); }
+    r.ok = true;
+    return r;
+}
+
+fn append_rel(b: *str.Builder, folder: []const u8, stem: []const u8, suffix: []const u8)
+{
+    for (i in 0..len(folder))
+    {
+        let c = folder[i];
+        str.append_byte(b, select(c == '\\', u8('/'), c));
+    }
+    str.append(b, stem);
+    str.append(b, suffix);
+}
+
+fn write_beside(arena: *mem.Arena, base: []const u8, suffix: []const u8, bytes: []const u8) -> bool
+{
+    var p = str.builder(arena, len(base) + len(suffix) + 2);
+    str.append(&p, base);
+    str.append(&p, suffix);
+    return replace_file(arena, str.text(&p), bytes);
+}
+
+pub fn name_start(p: []const u8) -> u64
+{
+    var i = len(p);
+    while (i > 0 && p[i - 1] != '\\' && p[i - 1] != '/') { i -= 1; }
+    return i;
+}
+
+pub fn copy_text(arena: *mem.Arena, s: []const u8) -> []const u8
+{
+    let out = mem.alloc(arena, u8, max(len(s), u64(1)));
+    for (i in 0..len(s)) { out[i] = s[i]; }
+    return out[0..len(s)];
+}
