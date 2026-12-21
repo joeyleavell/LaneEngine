@@ -12,6 +12,11 @@ lane-out\editor\editor.exe [game.lproject | scene.lscene | model.glb | model.las
 
 Use `--secondary` to open on the first non-primary display only.
 
+A project can frame its startup scene by adding
+`"startup_camera": {"position": [0, 2, 10], "target": [0, 1, 0]}`
+to the `editor` object in its `.lproject`. Without a valid camera the usual
+scene framing applies. Opening other scenes leaves that setting unused.
+
 **Tools and AI agents.** The editor serves its commands on a named pipe for
 `tools/mcp` (an MCP server: see `tools/mcp/README.md`), so an agent can edit the
 open scene, make assets, take screenshots and build the game while you watch;
