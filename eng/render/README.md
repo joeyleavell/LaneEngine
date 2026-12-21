@@ -396,14 +396,17 @@ HDR, budget about 151 MiB at 1080p or 603 MiB at 4K before driver alignment.
 - The separate reflection history tracks the virtual image behind a static
   reflector using weighted ray length. Moving reflectors and failed candidates
   fall back to surface velocity. Depth, normal and roughness reject mismatches.
-  A 3x3 filter combines premultiplied radiance and confidence across similar
-  surfaces. Glossy surfaces sample two pixels apart to reuse more independent
-  rays. When jitter is the only motion, validate and sample at the pixel center
-  and accumulate up to 64 frames without clipping away intermittent highlights.
-  From zero to one pixel/frame of jitter-free motion, smoothly introduce
-  jitter correction and variance clipping and increase the EMA response to
-  1/12. Independently moving hits (velocity minus camera motion) always clip
-  and use a 1/4 response at rest. The sign of the resolved
+  The resolve reduces the weight of bright ray hits before reconstruction.
+  A dense 3x3 core and eight taps two pixels apart filter premultiplied
+  radiance and confidence. Weights fall with distance, luminance and changes
+  in depth, normal and roughness. Both stages normalize their weights to
+  preserve uniform highlights. Mirrors bypass this smoothing below 0.045
+  roughness and it reaches full strength at about 0.112.
+  Over the first pixel/frame of jitter-free motion, smoothly introduce
+  jitter correction and raise the trusted EMA response from 1/64 to 1/32.
+  Geometry disagreement and parallax lost on fallback increase both variance
+  clipping and the EMA response. Independently moving hits (velocity minus
+  camera motion) always clip and use a 1/4 response. The sign of the resolved
   distance carries the moving-hit flag. Camera cuts, resize, graph changes
   and source switches reset history.
 - The composite replaces specular IBL using deferred lighting's specular
@@ -414,10 +417,17 @@ HDR, budget about 151 MiB at 1080p or 603 MiB at 4K before driver alignment.
 For a stationary stability check, run
 `lane-out/sponza/sponza.exe --showroom --noise --view 0 --frames 32`.
 The reference row uses deterministic local lighting with SSR enabled. Repeat
-with `--no-ssr` for the residual from other effects. At 1080p, after 64 warm-up
-frames, the mean absolute luma change fell from 1.299 to 0.167 levels (0-255).
-The fraction of pixels changing by more than four levels fell from 8.62% to
-0.61%. SSR off measured 0.068 levels and 0.27%.
+with `--no-ssr` for the residual from other effects. For motion replace
+`--view 0` with `--move --time 8`. Motion includes real image changes.
+At 1080p after 64 warm-up frames, compared with f2b008f, the fraction of
+pixels changing by more than four luma levels fell from 6.62% to 5.43%
+on the moving path and from 0.62% to 0.60% at rest.
+
+On a Radeon RX 7900 XTX, `--showroom --bench --ssr` at 1080p (median of
+three runs per build, 120 warm-up and 2,880 measured frames each) measured
+2.321 to 2.522 ms for SSR excluding depth, 0.187 to 0.327 ms for the
+temporal pass and 5.224 to 5.452 ms for the frame. For the reflected
+light strips on the floor use `--showroom --move --frames 84 --shot floor.ppm`.
 
 `--polished` overrides Sponza's mat_9 in memory only. Drop it for the authored
 materials. Replace `--shot FILE` with `--bench` for the 2,880-frame flythrough.
