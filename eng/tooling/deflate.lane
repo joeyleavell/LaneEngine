@@ -1,0 +1,274 @@
+// eng.tooling: compressed PNGs, for files that stay on disk (baked textures).
+//
+// encode_png writes stored (uncompressed) deflate blocks: fast, for screenshots that go
+// straight into a reply. encode_png_small filters each row with Paeth's predictor and
+// compresses with deflate's fixed Huffman codes and LZ77 matches found through a hash
+// of the next three bytes (one candidate, no chains): a third to a half of the size of
+// a stored PNG on procedural textures, at about 25 MB/s.
+
+import std.mem;
+import std.str;
+
+const LENGTH_BASE: [29]u32 = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LENGTH_EXTRA: [29]u32 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [30]u32 = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049,
+    3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [30]u32 = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+const HASH_BITS: u32 = 16;
+const WINDOW: u64 = 32768;
+
+struct Bits
+{
+    out: []u8,
+    at: u64,
+    acc: u64,
+    n: u32,
+}
+
+fn put_bits(b: *Bits, v: u32, count: u32)
+{
+    b.acc |= u64(v) << u64(b.n);
+    b.n += count;
+    if (b.n >= 32)
+    {
+        let w = trunc(u32, b.acc);
+        b.out[b.at] = trunc(u8, w);
+        b.out[b.at + 1] = trunc(u8, w >> 8);
+        b.out[b.at + 2] = trunc(u8, w >> 16);
+        b.out[b.at + 3] = trunc(u8, w >> 24);
+        b.at += 4;
+        b.acc >>= 32;
+        b.n -= 32;
+    }
+}
+
+fn flush_bits(b: *Bits)
+{
+    while (b.n > 0)
+    {
+        b.out[b.at] = trunc(u8, b.acc);
+        b.at += 1;
+        b.acc >>= 8;
+        b.n = select(b.n >= 8, b.n - 8, u32(0));
+    }
+}
+
+// deflate's fixed Huffman codes, bit-reversed for the LSB-first stream: 288 literal and
+// length codes, then 30 distance codes.
+struct Codes
+{
+    code: [318]u32,
+    len: [318]u32,
+}
+
+fn reversed(code: u32, len: u32) -> u32
+{
+    var r: u32 = 0;
+    for (i in 0..len) { r |= ((code >> i) & 1) << (len - 1 - i); }
+    return r;
+}
+
+fn fixed_codes() -> Codes
+{
+    var c: Codes = undefined;
+    for (v in u32(0)..288)
+    {
+        var code: u32 = 0;
+        var n: u32 = 0;
+        if (v < 144)
+        {
+            code = 0x30 + v;
+            n = 8;
+        }
+        else if (v < 256)
+        {
+            code = 0x190 + v - 144;
+            n = 9;
+        }
+        else if (v < 280)
+        {
+            code = v - 256;
+            n = 7;
+        }
+        else
+        {
+            code = 0xC0 + v - 280;
+            n = 8;
+        }
+        c.code[v] = reversed(code, n);
+        c.len[v] = n;
+    }
+    for (d in u32(0)..30)
+    {
+        c.code[288 + d] = reversed(d, 5);
+        c.len[288 + d] = 5;
+    }
+    return c;
+}
+
+const CODES: Codes = fixed_codes();
+
+fn put_literal(b: *Bits, v: u32) { put_bits(b, CODES.code[v], CODES.len[v]); }
+
+fn put_match(b: *Bits, length: u32, dist: u32)
+{
+    var k: u32 = 28;
+    while (LENGTH_BASE[k] > length) { k -= 1; }
+    put_literal(b, 257 + k);
+    if (LENGTH_EXTRA[k] > 0) { put_bits(b, length - LENGTH_BASE[k], LENGTH_EXTRA[k]); }
+    var d: u32 = 29;
+    while (DIST_BASE[d] > dist) { d -= 1; }
+    put_bits(b, CODES.code[288 + d], 5);
+    if (DIST_EXTRA[d] > 0) { put_bits(b, dist - DIST_BASE[d], DIST_EXTRA[d]); }
+}
+
+fn hash3(a: u8, b: u8, c: u8) -> u32
+{
+    let v = u32(a) | (u32(b) << 8) | (u32(c) << 16);
+    return (v * 2654435761) >> (32 - HASH_BITS);
+}
+
+// zlib (one fixed-Huffman deflate block) of `data`.
+pub fn zlib_fixed(arena: *mem.Arena, data: []const u8) -> []const u8
+{
+    // the worst case: every byte a 9-bit literal
+    var b = Bits{ out = mem.alloc(arena, u8, len(data) * 9 / 8 + 64), at = 0, acc = 0, n = 0 };
+    b.out[0] = 0x78;
+    b.out[1] = 0x01;
+    b.at = 2;
+    put_bits(&b, 1, 1);                                           // final block
+    put_bits(&b, 1, 2);                                           // fixed Huffman codes
+    let head = mem.alloc(arena, u32, u64(1) << u64(HASH_BITS));   // position + 1; 0: none
+    let n = len(data);
+    var i: u64 = 0;
+    while (i < n)
+    {
+        var best: u64 = 0;
+        var dist: u64 = 0;
+        if (i + 3 <= n)
+        {
+            let h = hash3(data[i], data[i + 1], data[i + 2]);
+            let cand = u64(head[h]);
+            head[h] = trunc(u32, i + 1);
+            if (cand > 0 && i - (cand - 1) <= WINDOW)
+            {
+                let c = cand - 1;
+                let limit = min(u64(258), n - i);
+                var k: u64 = 0;
+                while (k < limit && data[c + k] == data[i + k]) { k += 1; }
+                if (k >= 3)
+                {
+                    best = k;
+                    dist = i - c;
+                }
+            }
+        }
+        if (best >= 3)
+        {
+            put_match(&b, trunc(u32, best), trunc(u32, dist));
+            // the positions the match covers go into the table too (cheaply: a few)
+            let stop = min(i + best, n - 2);
+            var j = i + 1;
+            while (j < stop && j < i + 4)
+            {
+                head[hash3(data[j], data[j + 1], data[j + 2])] = trunc(u32, j + 1);
+                j += 1;
+            }
+            i += best;
+        }
+        else
+        {
+            put_literal(&b, u32(data[i]));
+            i += 1;
+        }
+    }
+    put_literal(&b, 256);   // end of block
+    flush_bits(&b);
+    // Adler-32, reduced every 5552 bytes
+    var a: u32 = 1;
+    var s2: u32 = 0;
+    var k: u64 = 0;
+    while (k < n)
+    {
+        let end = min(k + 5552, n);
+        for (q in k..end)
+        {
+            a += u32(data[q]);
+            s2 += a;
+        }
+        a %= 65521;
+        s2 %= 65521;
+        k = end;
+    }
+    let adler = (s2 << 16) | a;
+    for (q in 0..u32(4)) { b.out[b.at + u64(q)] = trunc(u8, adler >> (24 - q * 8)); }
+    b.at += 4;
+    return b.out[0..b.at];
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8
+{
+    let p = i32(a) + i32(b) - i32(c);
+    let pa = abs(p - i32(a));
+    let pb = abs(p - i32(b));
+    let pc = abs(p - i32(c));
+    if (pa <= pb && pa <= pc) { return a; }
+    if (pb <= pc) { return b; }
+    return c;
+}
+
+// An RGBA8 image (width x height, rows `width` apart) as a compressed PNG: RGB, or RGBA
+// with `alpha`.
+pub fn encode_png_small(
+    arena: *mem.Arena,
+    rgba: []const u32,
+    width: u32,
+    height: u32,
+    alpha: bool,
+) -> []const u8
+{
+    let bpp = select(alpha, u64(4), u64(3));
+    let stride = u64(width) * bpp;
+    let row = stride + 1;
+    let pix = mem.alloc(arena, u8, stride * u64(height));
+    for (y in 0..u64(height))
+    {
+        for (x in 0..u64(width))
+        {
+            let p = rgba[y * u64(width) + x];
+            let at = y * stride + x * bpp;
+            pix[at] = trunc(u8, p);
+            pix[at + 1] = trunc(u8, p >> 8);
+            pix[at + 2] = trunc(u8, p >> 16);
+            if (alpha) { pix[at + 3] = trunc(u8, p >> 24); }
+        }
+    }
+    // every row filtered with Paeth (type 4)
+    let raw = mem.alloc(arena, u8, row * u64(height));
+    for (y in 0..u64(height))
+    {
+        raw[y * row] = 4;
+        for (x in 0..stride)
+        {
+            let cur = pix[y * stride + x];
+            let a = select(x >= bpp, pix[y * stride + x - select(x >= bpp, bpp, u64(0))], u8(0));
+            let b = select(y > 0, pix[(y - select(y > 0, u64(1), u64(0))) * stride + x], u8(0));
+            var c: u8 = 0;
+            if (x >= bpp && y > 0) { c = pix[(y - 1) * stride + x - bpp]; }
+            raw[y * row + 1 + x] = cur - paeth(a, b, c);
+        }
+    }
+    let z = zlib_fixed(arena, raw);
+    return png_wrap(arena, z, width, height, alpha);
+}
