@@ -93,6 +93,33 @@ Fog fields are optional. Missing `fog_density` defaults to zero (off).
 `fog_albedo` uses normalized sRGB channels like `ambient`. See
 [Volumetric fog](../render/README.md#volumetric-fog) for units and filtering.
 
+## Local fog volumes
+
+An entity can have a `fog` object alongside a mesh or light. The scene holds up
+to 32 volumes, including hidden ones. Use `set_fog`, `fog_of`, `has_fog_of` and
+`clear_fog`. A new component starts from `default_fog(.box)` or
+`default_fog(.sphere)`. After updating transforms, call `apply_environment` as
+for global fog. The volume inherits world position, rotation, uniform scale and
+visibility. Play snapshots include all volume settings.
+
+```json
+{
+  "name": "Low mist", "parent": -1, "position": [0, 0.1, 0],
+  "fog": {
+    "shape": "box", "half": [11, 1.45, 2.5], "density": 0.28,
+    "edge": 0.55, "subtract": false, "albedo": [0.52, 0.75, 1],
+    "emission": [0, 0, 0], "strength": 1, "period": 6,
+    "wind": [0.45, 0.04, 0.13], "erosion": 0.15, "turbulence": 0.35
+  }
+}
+```
+
+A sphere uses `radius` in place of the box's `half` dimensions. Both use local
+units. `edge` is a fraction of each half dimension. Local albedo and emission
+are linear RGB. Density and emission are per world unit. Noise repeats every
+`period` world units and `wind` is world units per second. A missing `strength`
+defaults to zero. A subtractive shape removes density and ignores its color.
+
 ## Colliders
 
 ```lane
