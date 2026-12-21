@@ -67,9 +67,11 @@ tab, drawn from `eng.assetdb`'s live preview:
   B, A), sRGB or linear, the compressed image or its source, the PSNR of the
   compression;
 - **material:** a lit sphere, cube or plane; base color, normal scale,
-  roughness and metalness as constants, each texture slot picked from the
-  project's textures or cleared, the sampler; Save writes the `.lmat`, Revert
-  reads it again; edits reach the scene live through the shared row;
+  roughness, metalness, emission with HDR intensity and ambient occlusion.
+  Pick the same ORM texture for roughness/metalness and occlusion. Adjust UV
+  tiling, offset and rotation globally or per texture. Surface controls include
+  Unlit, Double sided, Opaque and Masked with a cutoff. Changes appear live.
+  Save writes the `.lmat` and Revert reloads it.
 - **audio:** the waveform, Play, Stop and Loop with a playhead, its length,
   rate and channels;
 - **scene:** its thumbnail, entity and asset counts, Open.
