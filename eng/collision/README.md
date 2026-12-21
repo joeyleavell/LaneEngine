@@ -137,6 +137,18 @@ itself may rest on the step's rounded edge), and it gets further than the plain 
 It keeps `skin` from what it touches. Scalar, no allocation; the game keeps feet,
 velocity and grounded in its own rows and gravity in its own step.
 
+## From a scene (`authoring/`)
+
+`eng.collision.authoring` turns an eng.scene's colliders into level primitives:
+`add_scene(level, world)` adds every visible entity's box, sphere and capsule collider
+where its world transform puts it (owner: the entity's slot; layers: the collider's
+layer bit, or `TRIGGER` for triggers) and returns how many mesh colliders there are;
+`add_mesh(level, world, entity, asset)` adds one entity's mesh, its full-detail LOD, as
+triangles from the loaded model. Then `build`. The editor's `raycast` and `overlap`
+tool commands do this per call ([tools/mcp](../../tools/mcp/README.md)). Colliders are
+a built-in scene component, not a reflected one; [eng/scene](../scene/README.md#colliders)
+says why.
+
 ## Determinism
 
 The tree, the grid and every answer are functions of the inputs and their order, not of

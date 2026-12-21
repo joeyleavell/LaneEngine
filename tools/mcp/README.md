@@ -44,9 +44,21 @@ in step.
   editor's overlays, scaled to `max_width`).
 - **Editing the scene:** `create_entity` (empty, cube, sphere, a project model, a light),
   `delete_entities`, `set_transform`, `rename_entity`, `set_parent`, `set_visible`,
-  `set_material`, `set_light`, `remove_light`, `set_component`, `remove_component`,
+  `set_material`, `set_light`, `remove_light`, `set_component`, `remove_component`
+  (gameplay components and the built-in `collider`),
   `set_environment` (every render setting), `batch`, `undo`, `redo`, `select`,
   `save_scene`, `open_scene`.
+- **Collision:** `raycast` (a ray, or a sphere with `radius`, through the scene's
+  colliders: entity, distance, point and normal, the first hit or `all` of them nearest
+  first) and `overlap` (the entities whose colliders a sphere or upright capsule at
+  `center` touches). Both build an [eng.collision](../../eng/collision/README.md) level
+  from the visible entities' colliders (mesh colliders from their models' data; a reply
+  says `meshes_skipped` when a model could not be loaded); triggers count only with
+  `triggers: true`. Colliders themselves are set with `set_component` and
+  `remove_component` on the built-in component `"collider"`: fields `shape` (box,
+  sphere, capsule, mesh), `center` and `half` ([x, y, z]), `radius`, `height`, `trigger`
+  and `layer` (0-30); a new one fits the entity's mesh. `get_entity` shows an entity's
+  collider and `list_component_types` lists it.
 - **Assets:** `write_material` (a `.lmat`), `write_texture` (RGBA pixels as a PNG:
   procedural textures), `import_asset` (copies a .png, .jpg, .glb, .wav, .lmat or
   .lscene into the project), `rescan_assets`. These wait until the asset database has

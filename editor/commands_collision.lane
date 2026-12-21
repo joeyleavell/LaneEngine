@@ -1,0 +1,234 @@
+// editor/commands_collision.lane: the tools' raycast and overlap commands.
+// Each builds an eng.collision level from the scene's colliders (visible
+// entities only), mesh colliders from their models' data, and queries it.
+
+import std.bits;
+import std.mem;
+import std.str;
+import eng.asset;
+import eng.asset.json;
+import eng.scene;
+import eng.tooling;
+import eng.collision;
+import eng.collision.authoring;
+
+const MAX_MODELS: u32 = 16;   // distinct models a query loads for mesh colliders
+
+// The scene's colliders as a level in `arena` (models for mesh colliders are
+// loaded there too), and how many mesh colliders were left out (their model
+// could not be loaded).
+fn scene_level(c: *Ctx, arena: *mem.Arena) -> (collision.Level, u32)
+{
+    let w = &c.ed.world;
+    // Models for mesh colliders, loaded once each.
+    var models: [16]asset.Asset = undefined;
+    var model_of: [16]u32 = undefined;
+    var loaded: [16]bool = undefined;
+    var model_count: u32 = 0;
+    var triangles: u64 = 0;
+    var skipped: u32 = 0;
+    var it = bits.iter_and(&w.has_collider, &w.world_visible);
+    while (bits.next(&it))
+    {
+        let e = scene.entity_at(w, it.index);
+        if (scene.collider_of(w, e).shape != .mesh) { continue; }
+        if (!scene.has_mesh_of(w, e) || c.ed.assets == null)
+        {
+            skipped += 1;
+            continue;
+        }
+        let ai = w.meshes[w.mesh[e.index]].asset;
+        if (ai < w.asset_count && w.assets[ai].kind == .builtin) { continue; }   // add_scene's
+        var k = model_index(model_of[..], model_count, ai);
+        if (k == model_count && model_count < MAX_MODELS && ai < w.asset_count)
+        {
+            let l = load_scene_asset(c.ed.assets, arena, c.pool, scene.asset_path(w, ai));
+            models[k] = l.asset;
+            loaded[k] = l.ok;
+            model_of[k] = ai;
+            model_count += 1;
+        }
+        let rec = w.meshes[w.mesh[e.index]];
+        if (k < model_count && loaded[k] && u64(rec.asset_mesh) < len(models[k].meshes))
+        {
+            triangles += u64(models[k].meshes[rec.asset_mesh].lods[0].index_count / 3);
+        }
+        else
+        {
+            skipped += 1;
+        }
+    }
+    let cap = trunc(u32, min(u64(scene.collider_count(w)) + triangles, u64(4) << 20));
+    var level = collision.make(arena, cap);
+    authoring.add_scene(&level, w);
+    var it2 = bits.iter_and(&w.has_collider, &w.world_visible);
+    while (bits.next(&it2))
+    {
+        let e = scene.entity_at(w, it2.index);
+        if (scene.collider_of(w, e).shape != .mesh || !scene.has_mesh_of(w, e)) { continue; }
+        let k = model_index(model_of[..], model_count, w.meshes[w.mesh[e.index]].asset);
+        if (k < model_count && loaded[k]) { authoring.add_mesh(&level, w, e, &models[k]); }
+    }
+    collision.build(&level);
+    return (level, skipped);
+}
+
+fn model_index(ids: []const u32, n: u32, asset_id: u32) -> u32
+{
+    for (k in 0..n)
+    {
+        if (ids[k] == asset_id) { return k; }
+    }
+    return n;
+}
+
+fn append_hit(c: *Ctx, out: *str.Builder, h: collision.Hit, origin: f32x3, dir: f32x3)
+{
+    let w = &c.ed.world;
+    let e = scene.entity_at(w, h.owner);
+    str.append(out, "{\"entity\":");
+    append_entity(out, e);
+    str.append(out, ",\"name\":");
+    tooling.append_string(out, scene.name_of(w, e));
+    str.append(out, ",\"distance\":");
+    tooling.append_number(out, f64(h.t));
+    str.append(out, ",\"point\":");
+    tooling.append_vec3(out, origin + dir * h.t);
+    str.append(out, ",\"normal\":");
+    tooling.append_vec3(out, h.normal);
+    str.append_byte(out, '}');
+}
+
+fn mask_of(j: *const json.Json, args: u32) -> u32
+{
+    let (t, has) = tooling.bool_at(j, arg(j, args, "triggers"));
+    return select(has && t, collision.BLOCKING | collision.TRIGGER, collision.BLOCKING);
+}
+
+fn raycast_command(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let (origin, has_o) = tooling.vec3_at(j, arg(j, args, "origin"));
+    let (dir0, has_d) = tooling.vec3_at(j, arg(j, args, "direction"));
+    if (!has_o || !has_d)
+    {
+        return fail(out, "raycast needs origin and direction, [x, y, z] each");
+    }
+    let l2 = dot(dir0, dir0);
+    if (!(l2 > 1.0e-12)) { return fail(out, "The direction is zero"); }
+    let dir = dir0 / sqrt(l2);
+    let dist = f32(max(number_arg(j, args, "max_distance", 1000.0), 0.0));
+    let radius = f32(max(number_arg(j, args, "radius", 0.0), 0.0));
+    let (all, _) = tooling.bool_at(j, arg(j, args, "all"));
+    let mask = mask_of(j, args);
+    // The level and its models can be large (a whole level's triangles): an
+    // arena of the query's own.
+    var query_arena = mem.arena_reserve(u64(4) << 30);
+    defer mem.arena_release(&query_arena);
+    var (level, skipped) = scene_level(c, &query_arena);
+    let shape = collision.sphere_shape(radius);
+    var hits: [64]collision.Hit = undefined;
+    var n: u32 = 0;
+    var total: u32 = 0;
+    if (all)
+    {
+        total = collision.all_hits(&level, origin, dir, dist, shape, mask, hits[..]);
+        n = min(total, 64);
+    }
+    else
+    {
+        hits[0] = collision.nearest(&level, origin, dir, dist, shape, mask);
+        n = select(hits[0].prim != collision.NONE, u32(1), u32(0));
+        total = n;
+    }
+    str.append(out, "{\"hits\":[");
+    for (k in 0..n)
+    {
+        if (k > 0) { str.append_byte(out, ','); }
+        append_hit(c, out, hits[k], origin, dir);
+    }
+    str.append(out, "],\"colliders\":");
+    str.append_uint(out, u64(level.count));
+    if (total > n)
+    {
+        str.append(out, ",\"more\":");
+        str.append_uint(out, u64(total - n));
+    }
+    if (skipped > 0)
+    {
+        str.append(out, ",\"meshes_skipped\":");
+        str.append_uint(out, u64(skipped));
+    }
+    str.append_byte(out, '}');
+    return good();
+}
+
+fn overlap_command(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let (centre, has_c) = tooling.vec3_at(j, arg(j, args, "center"));
+    if (!has_c) { return fail(out, "overlap needs center, [x, y, z]"); }
+    var kind_buf: [16]u8 = undefined;
+    let kind = text_arg(j, args, "shape", kind_buf[..]);
+    let radius = f32(max(number_arg(j, args, "radius", 0.5), 0.0));
+    let height = f32(max(number_arg(j, args, "height", 1.0), 0.0));
+    let mask = mask_of(j, args);
+    // The level and its models can be large (a whole level's triangles): an
+    // arena of the query's own.
+    var query_arena = mem.arena_reserve(u64(4) << 30);
+    defer mem.arena_release(&query_arena);
+    var (level, skipped) = scene_level(c, &query_arena);
+    var hits: [256]collision.Hit = undefined;
+    var total: u32 = 0;
+    if (len(kind) == 0 || str.equal(kind, "sphere"))
+    {
+        total = collision.overlap_all(
+            &level,
+            centre,
+            collision.sphere_shape(radius),
+            mask,
+            hits[..],
+        );
+    }
+    else if (str.equal(kind, "capsule"))
+    {
+        let base = centre - f32x3(0.0, height * 0.5, 0.0);
+        total = collision.overlap_all(
+            &level,
+            base,
+            collision.capsule_shape(f32x3(0.0, height, 0.0), radius),
+            mask,
+            hits[..],
+        );
+    }
+    else
+    {
+        return fail(out, "shape is sphere or capsule");
+    }
+    // One entry per entity (a mesh collider has many triangles), in hit order.
+    str.append(out, "{\"entities\":[");
+    var shown: u32 = 0;
+    for (k in 0..min(total, 256))
+    {
+        var seen = false;
+        for (q in 0..k)
+        {
+            if (hits[q].owner == hits[k].owner) { seen = true; }
+        }
+        if (seen) { continue; }
+        if (shown > 0) { str.append_byte(out, ','); }
+        let e = scene.entity_at(&c.ed.world, hits[k].owner);
+        str.append(out, "{\"entity\":");
+        append_entity(out, e);
+        str.append(out, ",\"name\":");
+        tooling.append_string(out, scene.name_of(&c.ed.world, e));
+        str.append_byte(out, '}');
+        shown += 1;
+    }
+    str.append(out, "]");
+    if (skipped > 0)
+    {
+        str.append(out, ",\"meshes_skipped\":");
+        str.append_uint(out, u64(skipped));
+    }
+    str.append_byte(out, '}');
+    return good();
+}
