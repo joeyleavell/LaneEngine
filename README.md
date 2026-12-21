@@ -100,21 +100,20 @@ a repeatable still. The sample adds these components in memory.
 For the benchmark run `--bench --fog`, then add `--volumes` or `--mist`.
 Repeat with `--4k`. Radeon RX 7900 XTX, 43 lights, reference lighting, one
 2,880-frame loop after 120 warm-up frames each, 240 x 135 x 64 froxels.
-Measured on the fog branch based on `51f54ba`, before the concurrent material
-changes. Each pair is median / p95 in ms.
+Measured at `187d274`. Each pair is median / p95 in ms.
 
 | Resolution | Fog | Fog lighting | Three fog passes | GPU frame |
 |---|---|---:|---:|---:|
-| 1080p | Global | 0.550 / 0.599 | 0.735 / 2.267 | 6.607 / 7.605 |
-| 1080p | Global + volumes | 0.562 / 0.614 | 0.700 / 2.288 | 6.618 / 7.648 |
-| 1080p | Global + animated volumes | 0.585 / 0.634 | 0.714 / 2.320 | 6.515 / 7.651 |
-| 4K | Global | 0.563 / 0.612 | 0.986 / 2.401 | 12.062 / 13.481 |
-| 4K | Global + volumes | 0.578 / 0.629 | 1.051 / 2.432 | 12.243 / 13.515 |
-| 4K | Global + animated volumes | 0.599 / 0.650 | 1.029 / 2.596 | 12.100 / 13.628 |
+| 1080p | Global | 0.549 / 0.598 | 0.682 / 2.322 | 6.670 / 7.817 |
+| 1080p | Global + volumes | 0.562 / 0.613 | 0.707 / 2.318 | 6.698 / 7.899 |
+| 1080p | Global + animated volumes | 0.584 / 0.636 | 0.719 / 2.325 | 6.736 / 7.889 |
+| 4K | Global | 0.565 / 0.616 | 0.786 / 2.466 | 12.628 / 13.967 |
+| 4K | Global + volumes | 0.576 / 0.631 | 0.951 / 2.508 | 12.531 / 13.889 |
+| 4K | Global + animated volumes | 0.600 / 0.652 | 1.203 / 2.472 | 12.633 / 14.046 |
 
-The volume tests and noise lookups run in fog lighting. Its median rose by
-0.035 ms at 1080p and 0.036 ms at 4K from global to animated. Other passes
-varied enough between runs to mask that difference in the totals.
+The volume tests and noise lookups run in fog lighting. Compare that pass
+directly to isolate their cost. Frame timings also include variation in other
+passes across runs.
 
 ### Stochastic local light benchmark
 
