@@ -153,6 +153,22 @@ What was awkward:
 - **A trap, now fixed.** `render.add_light` in a game's `reserve` crashed the editor with an access violation. `reserve` runs before the first frame, and lights are written into the frame's upload slot, which didn't exist yet. `set_light` now refuses (false) before the first frame; Breach makes its rows in its first `draw`. Games have object rows in `reserve` but no light rows there: a `reserve_lights` would make it symmetric.
 - **Measuring the cost.** The engine's GPU profiler is an editor overlay that tool screenshots leave out. `eng.player --gpu-stats` now prints the median GPU time of a frame and of each pass. Per-pass medians agree between runs to a few microseconds, but whole-frame medians of identical runs swung from 2.2 to 5.2 ms (the GPU's clocks), so compare passes, not frames: fog 0.14 ms, the mist 0.003 ms of it.
 
+### "Click to play", and models re-baked on every open
+
+The user, on a build from before the mouse fixes, thought aiming was broken: nothing said a click was needed first ("thats kinda weird").
+- **What had already changed (`325d716`).** The exe took the mouse when focused, and Breach drew "Click to aim" when its host had no mouse.
+- **The gap.** The prompt was the game's, so every other first-person game would have had to draw its own.
+- **What changed now.** The hosts draw the prompt themselves (`game.draw_mouse_prompt`): the editor over its viewport until a click takes the mouse, and again after Escape; the player after Escape or while not in front. The player also takes the mouse again when its window comes back to the front, even after an Escape.
+- **Verified:**
+  - a non-scripted Play screenshot shows the prompt over the editor's viewport;
+  - `breach.exe --frames 240` reports that it held the mouse for 176 of 240 frames with no click (every frame after its window came to the front).
+- **Not verified:** Alt+Tab and Escape with a real keyboard and mouse.
+
+The user's checkout also couldn't fast-forward, because opening Breach in the editor had rewritten its 17 committed `.glb` files.
+- **The cause.** A baked model's stamp was a hash of the recipe library's DLL bytes. Those bytes are the same for the same source, compiler and folder, but the editor's coordinator builds into `lane-out/builds/N` and the DLL holds its debug file's path. So every new build number, and any other compiler (the user's editor uses `C:\Development\Lane\bin\lane.exe`), re-stamped and rewrote every model, unchanged.
+- **The fix.** Built mesh recipes are now stamped with a hash of what they build from their defaults, computed once per library load (Breach's 22 in a few milliseconds). Four library builds gave byte-identical models; a real edit to the crate re-stamped only `crate.glb`.
+- **Still open.** SDF recipes keep the library hash. Committing bakes at all is a choice to revisit: textures and meshes are deterministic, so they could be baked on open like the `.wav` files.
+
 ## 4. The top 10 improvements, ranked
 
 1. **Hosts should present between steps by default, and the play tools should see real frames.** Breach shipped flickering on any display not at a multiple of 120 Hz, because nothing interpolated, the editor read the camera a frame early, and every tool test ran on whole ticks. `Game.frame` and `play_run` input now exist; a default interpolation of the game's `View` and posed entities would make every game smooth without each writing its own.
@@ -176,6 +192,7 @@ All committed separately, with the samples' checks passing:
 - `eng.app`: mouse motion from the window's relative motion while locked.
 - `eng.player`: mouse look and buttons; mouse lock (click to take, Escape to give back, then quit); `.lmat` materials with textures; `--screenshot F`.
 - `editor`: Play takes the mouse on a click when the game asks for mouse look, and the first Escape gives it back. `set_light` replies with one JSON object.
+- For the prompt and the bakes: `game.draw_mouse_prompt`, drawn by the editor and the player; the player taking the mouse back when it comes to the front; built mesh recipes stamped by what they build.
 - For the mist: `render.set_light` refuses before the first frame instead of crashing, and the player's `--gpu-stats`.
 - For sound: deferred lookups and their counts and warnings in eng.game's sound host, the editor's resolver falling back to the file, `game_state`'s `sound`, and the player's `--sound-stats` numbers.
 - Later, for smoothness and the mouse: `Game.frame` and `Frame` in eng.game. The editor calls it after a frame's steps and reads the camera after `pose`; the player passes `alpha` and the pending look. Raw mouse input and a null pointer while locked; look only while locked; the player taking the mouse on focus; the taking click not a shot. `play_run` takes an input, and the player has `--walk`.

@@ -27,7 +27,7 @@ A small, fast arena shooter at night. Hold a walled yard against waves of drones
 
 ## Playing
 
-Open `Breach.lproject` in the editor (File > Samples > Breach) and press Play, then click in the viewport to take the mouse (Escape gives it back; a second Escape stops Play). Or run `lane-out\breach\breach.exe` after `lane request build` in this folder: it takes the mouse when its window has the focus (Escape lets go, a click takes it again, Escape with the mouse free quits).
+Open `Breach.lproject` in the editor (File > Samples > Breach), press Play, and click the viewport where it says "Click to play" (Escape gives the mouse back; a second Escape stops Play). Or run `lane-out\breach\breach.exe` after `lane request build` in this folder: it takes the mouse when its window comes to the front, no click needed (Escape or Alt+Tab lets go, a click or coming back takes it again, Escape with the mouse free quits).
 
 | Input | Does |
 |---|---|
@@ -86,7 +86,7 @@ The game steps at 120 Hz; a 165 Hz display shows a step in some frames and none 
 
 Before, the frames that held no step stood still, and the editor drew the camera from before its frame's steps but the rifle from after them. The test "a 165 Hz display over 120 Hz steps" replays that frame pattern: the camera's travel varied 62% from frame to frame and the rifle jumped up to 51 mm against the view (the flicker); now it is 0.2% and 1.2 mm, the rifle's walk bob. The same test fails if either comes back.
 
-**The mouse.** In the editor, a click in the viewport takes the mouse; in `breach.exe` the window takes it when it has the focus. While taken, the pointer is hidden (no pointer at all over the window, not only Windows' show count), confined to the window and held at its middle, and look comes from raw mouse input (WM_INPUT: no pointer acceleration, no screen edge). Escape gives it back with a normal pointer where the mouse is; the HUD says "Click to aim", and the view does not turn until it is taken again (it used to turn from the visible pointer's travel, which wandered off and stopped at the screen's edge). The click that takes the mouse does not fire.
+**The mouse.** `breach.exe` takes the mouse as soon as its window is in front, with no click: the pointer is hidden, confined and held at the window's middle, and look comes from raw mouse input (WM_INPUT: no pointer acceleration, no screen edge). Escape gives it back, and so does Alt+Tab; coming back to the window, or a click after Escape, takes it again, and that click does not fire. In the editor's Play a click in the viewport takes it, since the editor's panels are still in use. Whenever a host doesn't have the mouse it draws "Click to play" over the view (eng.game's `draw_mouse_prompt`, in the hosts, so every first-person game gets it), and the view does not turn until it has the mouse.
 
 ## How it is made
 
