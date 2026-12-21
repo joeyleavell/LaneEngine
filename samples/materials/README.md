@@ -39,9 +39,15 @@ lane request samples\materials build      # or: lane build samples\materials
 lane-out\sponza\sponza.exe --fog --volumes --materials samples\materials --custom 7
 lane-out\sponza\sponza.exe --materials samples\materials --post "haze@lighting,grade,vignette,fringe"
 lane-out\sponza\sponza.exe --materials samples\materials --surfaces 4
+lane-out\sponza\sponza.exe --materials samples\materials --post "grade,vignette@ui"
 ```
 
-It is also an editor project: `scenes/volumes.lscene` puts each material in a fog box
+`@ui` runs a post material before UI, after anti-aliasing.
+
+It is also an editor project, opening `scenes/showcase.lscene`: the volumes, the post chain,
+and spheres with `wet` (bricks), `posterize`, `hologram` and `marble` as scene materials and
+two `.lmat` instances (`assets/materials/wet_bricks.lmat`, `hologram_red.lmat`).
+`scenes/volumes.lscene` puts each volume material in a fog box
 beside a pillar and a lamp. Select a box to see its material's parameters in the Inspector,
 edit `assets/shaders/media.lane` and save to see it rebuild, and open the **Shaders** panel.
 Embers stay coarse: froxel fog cannot draw specks smaller than a froxel, which is the

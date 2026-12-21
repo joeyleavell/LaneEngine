@@ -1401,6 +1401,26 @@ Checked:
   - `editor` (40): undo of pick, drag and reset.
   - Also `eng/material`, the culling, local shadow and deferred shader tests, and `eng/render/data`.
 
+### After Phase 4: polish
+
+- **Inspector controls for every parameter kind.**
+  - int and uint, vec2, vec4 and color4 get controls in every domain.
+  - A surface material's textures are picked from the project's textures. Scenes save them as texture asset records, and the editor gives them their images.
+- **Surface instances as `.lmat` files.** A file names a definition, with values and textures by name. The asset database builds the row when it has the library. The Details panel edits a file instance, and the Content pane's New material makes one.
+- **Stages in every host.** The editor and the player now make the library's surface stages (only Sponza did). A definition without a stage draws as Standard Surface.
+- **View buckets live as long as the renderer.** Resetting them with the scene broke rows the asset database had written.
+- **Play mode.** Stopping Play restores surface materials and the post chain.
+- **A fourth post point, before UI.**
+  - It runs after TAA/FXAA, on gamma-out variants that write sdr_alt, and ends with a display pass into the output.
+  - Two AA pipelines and one display pipeline are added. A post stage needs no new pipeline.
+- **Fog.** The built-in injection skips a volume no froxel of a group is inside: identical pixels, 0.571 → 0.550 ms with 3 volumes.
+- **Still not done.**
+  - E1, generic entry points (the 17-line stub per surface).
+  - The player loading `.lmat` files and textures.
+  - Material previews and thumbnails of surface instances: they show Standard Surface.
+  - Compute fog injection.
+  - A pipeline cache.
+
 ### Phase 5: later
 
 Decals, light functions (baked), sky, UI materials, the extension API, a visual graph that writes Lane definitions (the graph compiles to the same `.lane` + registration), and E6.
