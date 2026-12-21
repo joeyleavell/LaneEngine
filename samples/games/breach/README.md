@@ -27,7 +27,7 @@ A small, fast arena shooter at night. Hold a walled yard against waves of drones
 
 ## Playing
 
-Open `Breach.lproject` in the editor (File > Samples > Breach) and press Play, then click in the viewport to take the mouse (Escape gives it back; a second Escape stops Play). Or run `lane-out\breach\breach.exe` after `lane request build` in this folder (click to take the mouse, Escape to let go, Escape again to quit).
+Open `Breach.lproject` in the editor (File > Samples > Breach) and press Play, then click in the viewport to take the mouse (Escape gives it back; a second Escape stops Play). Or run `lane-out\breach\breach.exe` after `lane request build` in this folder: it takes the mouse when its window has the focus (Escape lets go, a click takes it again, Escape with the mouse free quits).
 
 | Input | Does |
 |---|---|
@@ -58,6 +58,22 @@ The red dot is drawn by the HUD at the screen position of the aim direction a ki
 
 The engine draws the viewmodel with the scene's FOV (it has no viewmodel pass), so the rifle is scaled about the eye by tan(hip/2)/tan(fov/2): projected, that is the same as drawing it at the hip FOV, so it does not grow as the view zooms.
 
+## Smooth at any frame rate
+
+The game steps at 120 Hz; a 165 Hz display shows a step in some frames and none in others (66 of 240 frames hold none). Each frame the host tells the game where it falls between the last two steps and how far the mouse moved since the last one (eng.game's `Frame`). The game draws the camera, the rifle, the drones, bolts, sparks and tracers between their last two steps, and turns the view by the mouse at once, every frame. [tools/smooth.py](tools/smooth.py) measures it on real frames from the game's own log of its last 240 frames:
+
+| Run (2 s each) | Frame rate | Camera speed vs the steps' (p95 off) | Turn per frame (p95 off) | Rifle's jump in view |
+|---|---|---|---|---|
+| Editor: walking while turning | 165 Hz | 0.3% | 0 | 1.3 mm |
+| Editor: circle-strafing round cover | 165 Hz | 1.5% | 0 | 1.4 mm |
+| Editor: pushing into a wall | 165 Hz | 0.4% | 0 | 1.4 mm |
+| Editor: jumping | 165 Hz | 0.6% | 0 | 1.3 mm |
+| breach.exe `--walk` | 160 Hz | 0.3% | | 1.4 mm |
+
+Before, the frames that held no step stood still, and the editor drew the camera from before its frame's steps but the rifle from after them. The test "a 165 Hz display over 120 Hz steps" replays that frame pattern: the camera's travel varied 62% from frame to frame and the rifle jumped up to 51 mm against the view (the flicker); now it is 0.2% and 1.2 mm, the rifle's walk bob. The same test fails if either comes back.
+
+**The mouse.** In the editor, a click in the viewport takes the mouse; in `breach.exe` the window takes it when it has the focus. While taken, the pointer is hidden (no pointer at all over the window, not only Windows' show count), confined to the window and held at its middle, and look comes from raw mouse input (WM_INPUT: no pointer acceleration, no screen edge). Escape gives it back with a normal pointer where the mouse is; the HUD says "Click to aim", and the view does not turn until it is taken again (it used to turn from the visible pointer's travel, which wandered off and stopped at the screen's edge). The click that takes the mouse does not fire.
+
 ## How it is made
 
 | Part | Where | Engine |
@@ -80,12 +96,13 @@ Conventions the scene follows:
 
 ## Tests
 
-`lane test src` in this folder: 14 tests at lane counts 4, 8, 16 and 64, about 40 s.
+`lane test src` in this folder: 16 tests at lane counts 4, 8, 16 and 64, about 50 s.
 
 - The rifle: ADS eases in over 120 ms and narrows FOV, sensitivity and speed; the rate is exact and recoil climbs then recovers to its kept part; the first shot is tight, sustained fire and movement bloom it, aiming tightens it; a reload is faster with a round chambered, the magazine goes in part way and nothing fires meanwhile.
 - The camera's frame and `atan2` agree.
 - A yard built in code: a perfect aim clears a wave and the next is bigger; bolts hurt, health comes back after a while, death ends the run and R restarts it; the same inputs give the same digests.
 - The ways up, on the balcony's shapes built in code: up the stairs and back down without leaving the ground a single step; up the ramp and down without bouncing off it; a 0.8 m block stops a walk and a jump climbs it, block by block to the balcony; a drop off the edge lands with a cue and a dip that settles, and no damage; drones come over and under a player on the balcony.
+- Smoothness: frames of a 165 Hz display over 120 Hz steps give even camera travel and turn and hold the rifle still in view (and the old way fails both); in the steps themselves, standing does not move the feet, sliding along a wall never bounces off it, and a corner holds the player still.
 - The shipped scene: it configures with every template found, the start is clear, a perfect aim clears two waves, and the posed viewmodel sits in front of the eye.
 
 ## Tools
@@ -93,6 +110,8 @@ Conventions the scene follows:
 Scripts in [tools](tools) play the game through the editor's pipe, on an editor of their own:
 - `fight.py [SECONDS] [--die] [--balcony]`: an agent's game: aims with `look_to_drone`, aims down the sights, fires in bursts, reloads, and screenshots the moments that matter; it reports where the drones were over or under the player. `--die` stops fighting after wave 1 to check death and restart; `--balcony` walks up the stairs and fights from there. 45 s of play takes about 9 s.
 - `feel.py`: the measurements above.
+- `smooth.py`: the frame-rate measurements, in the editor (`play_run` with input) and in `breach.exe --walk`.
+- `cursor_check.py`: starts `breach.exe`, clicks, moves the mouse with SendInput and presses Escape, printing Windows' view of the pointer (shown, where, confined). It takes the mouse for a few seconds.
 - `yard.py`: the level's commands.
 
 ## Build, test, play

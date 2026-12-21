@@ -99,20 +99,37 @@ A second pass gave the yard a balcony 3.2 m up, with stairs, a ramp, jump-up led
 - **`asset_status` says ready a few frames before `create_entity` can place the model.** 10 of 197 scene commands failed with "not converted yet" after the poll. The runner now retries that error.
 - **Timing scripted walks in ticks is easy to get wrong** (100 ticks at 6.2 m/s is 5.2 m, not 10). I chased a "stuck at the stairs" bug that was my arithmetic. A `play_step` option to run until a value condition (`until: {"feet.y": ">= 3.1"}`) would make scripted routes robust.
 
+### After the user played it: flicker, judder and the mouse
+
+The user played the pushed build on a 165 Hz display and found moving "extremely glitchy", "like flickering", and the pointer not following the mouse. My tool-driven play had seen none of it: `play_step` runs whole ticks on a paused clock, so every frame I looked at held exactly the steps I asked for. The play tools had a blind spot over the very thing a player sees first.
+
+Measured, then fixed:
+
+- **The flicker: the editor drew the camera from before its frame's steps and the scene from after them.** `game_frame` read the game's view (`game_camera`), then ran the steps the clock owed, then called `pose`. At 165 Hz over 120 Hz a frame holds a step or none, so on every frame that stepped, the viewmodel (posed from the new state) sat up to a step's travel away from a camera still at the old one, and on the frames that didn't step they agreed. Replayed in a test with that frame pattern, the rifle jumped up to 51 mm against the view from one frame to the next. The editor now reads the view after `pose`.
+- **The judder: nothing drew between steps.** eng.game had no way to tell a game where a frame falls between steps (eng.app computed `alpha`, and nothing used it), so 27% of frames repeated the last one: the camera's travel varied 62% from frame to frame, and mouse look only landed on frames that stepped. eng.game now has `Game.frame(Frame)`, called once a frame before `pose`, with `alpha`, the mouse movement since the last step, the frame's time and whether the host has the mouse. Breach keeps its last step's camera and viewmodel, draws between them, turns the view by the look at once, and draws rows back along their velocity. On real 165 Hz frames, measured by its own 240-frame log through `inspect`: the camera's speed stays within 0.3 to 1.5% of the steps' on 95% of frames, turning is exact, and the rifle moves at most 1.4 mm in view. That was in the editor (walking, circle-strafing, into a wall, jumping); `breach.exe` gave the same at 160 Hz.
+- **A buzz along walls: my velocity feedback again.** After a blocked step I took the move as the velocity, acceleration crept it back into the wall's skin without touching, and the controller pushed it out: 5 mm in and out every three steps. The walk now keeps the velocity the input asks for and lets the controller slide the whole of it each step. A test checks that a wall slide holds within 1 mm and a corner holds within 0.5 mm.
+- **The pointer:**
+  - **The cause.** The lock only engaged on a click, nothing on screen said so, and until then both hosts turned the view from the visible pointer's travel, so the pointer wandered across the screen and stopped at its edge. The lock itself hid the pointer with `ShowCursor` alone and read motion from warping it back to the middle, so pointer acceleration applied.
+  - **The fix.** Raw mouse input (WM_INPUT) while locked, a null pointer over the window, look only while locked, a "Click to aim" prompt (`Frame.mouse_locked`), `breach.exe` taking the mouse when focused, and the click that takes the mouse not firing.
+  - **Not verified with a real mouse.** My `SendInput` check ran while the user was moving their mouse and couldn't engage the lock, so I stopped driving their mouse.
+- **The tools now see frames.** `play_run` takes an input (held through the run, look in pixels each frame), so an agent can walk and turn in real time at the display's own rate. `breach.exe --walk --frames N` walks and prints `inspect` at exit. With the game logging its own frames, smoothness is a number an agent can check.
+- **Still open:** `breach.exe` has one 60 to 70 ms frame about 1.8 s in (always near step 215), with no sounds baked and nothing in the game happening then. I didn't find it.
+- **Measurement pitfalls I hit:** timing frames from after the vsync wait instead of the clock's own reading (9% "jitter" that wasn't there), a scripted walk that ran into a barrier, and a standard deviation swamped by that one hitch. Percentiles against the median, of the camera's speed over the steps' own, are the measure that held.
+
 ## 4. The top 10 improvements, ranked
 
-1. **Character controller: snap to ground when walking down, and a sphere slide for flyers.** Real step colliders sail off at speed, and every flying AI has to write its own slide (mine froze drones for a whole wave until a balcony exposed it).
-2. **A first-person camera path:** view roll, a configurable near plane, interpolated `pose`/`view` (pass `alpha`), and a viewmodel pass with its own FOV and depth range. Every FPS needs this, and the workaround here (scaling the rifle about the eye) only goes so far.
-3. **Reload the whole game DLL, or say plainly that only the step reloaded.** Presentation is where feel gets tuned, and a silent "ok" on a reload that changed nothing costs the most time.
-4. **Rebuild a stale game when the editor opens a project, and make `lane build` and the editor agree on which build is current.** Opening the editor should never run yesterday's code.
-5. **Make `--commands` (and every tool) wait for the asset database, or add `wait_assets`.** Headless scene building failed 85% of its commands for this reason.
-6. **One input layer shared by the editor and the player, with game-declared actions** (reload, sprint, crouch, wheel). It prevents player/editor drift like the missing mouse look and gives games keys beyond the fixed six.
-7. **Particles, decals and transparency in the renderer.** Sparks, holes, smoke, glass and soft flashes are the vocabulary of a shooter; rows of opaque boxes are a stand-in.
-8. **`scene.row_refs(world, entity)`** that resolves a model's child mesh and binds hidden templates. Every sample reimplements it, and two of its failure modes are silent.
-9. **Lift the per-entity cap on reflected components, or report it clearly** ("Gun needs 10 numbers; this entity has 9 of 12"). Tuning a weapon wants one entity with all its knobs.
-10. **Let `fn` code call `spmd fn`s with uniform arguments (uniform result), and add a pointer dereference.** These remove the duplicated pack/quaternion helpers and the `slice(p, 1)[0]` idiom.
+1. **Hosts should present between steps by default, and the play tools should see real frames.** Breach shipped flickering on any display not at a multiple of 120 Hz, because nothing interpolated, the editor read the camera a frame early, and every tool test ran on whole ticks. `Game.frame` and `play_run` input now exist; a default interpolation of the game's `View` and posed entities would make every game smooth without each writing its own.
+2. **Character controller: snap to ground when walking down, and a sphere slide for flyers.** Real step colliders sail off at speed, and every flying AI has to write its own slide (mine froze drones for a whole wave until a balcony exposed it).
+3. **A first-person camera path:** view roll, a configurable near plane, interpolated `pose`/`view` (pass `alpha`), and a viewmodel pass with its own FOV and depth range. Every FPS needs this, and the workaround here (scaling the rifle about the eye) only goes so far.
+4. **Reload the whole game DLL, or say plainly that only the step reloaded.** Presentation is where feel gets tuned, and a silent "ok" on a reload that changed nothing costs the most time.
+5. **Rebuild a stale game when the editor opens a project, and make `lane build` and the editor agree on which build is current.** Opening the editor should never run yesterday's code.
+6. **Make `--commands` (and every tool) wait for the asset database, or add `wait_assets`.** Headless scene building failed 85% of its commands for this reason.
+7. **One input layer shared by the editor and the player, with game-declared actions** (reload, sprint, crouch, wheel). It prevents player/editor drift like the missing mouse look and gives games keys beyond the fixed six.
+8. **Particles, decals and transparency in the renderer.** Sparks, holes, smoke, glass and soft flashes are the vocabulary of a shooter; rows of opaque boxes are a stand-in.
+9. **`scene.row_refs(world, entity)`** that resolves a model's child mesh and binds hidden templates. Every sample reimplements it, and two of its failure modes are silent.
+10. **Lift the per-entity cap on reflected components, or report it clearly** ("Gun needs 10 numbers; this entity has 9 of 12"). Tuning a weapon wants one entity with all its knobs.
 
-Also worth doing, below the cut: `atan2` and `fract` in Lane, more than one HUD font size, `table.remove_row`, a stamp per recipe for baked assets, and a `play_step` that runs until a condition.
+Also worth doing, below the cut: letting `fn` code call `spmd fn`s with uniform arguments and a pointer dereference in Lane, `atan2` and `fract` in Lane, more than one HUD font size, `table.remove_row`, a stamp per recipe for baked assets, and a `play_step` that runs until a condition.
 
 ## What I changed in the engine along the way
 
@@ -122,5 +139,6 @@ All committed separately, with the samples' checks passing:
 - `eng.app`: mouse motion from the window's relative motion while locked.
 - `eng.player`: mouse look and buttons; mouse lock (click to take, Escape to give back, then quit); `.lmat` materials with textures; `--screenshot F`.
 - `editor`: Play takes the mouse on a click when the game asks for mouse look, and the first Escape gives it back. `set_light` replies with one JSON object.
+- Later, for smoothness and the mouse: `Game.frame` and `Frame` in eng.game. The editor calls it after a frame's steps and reads the camera after `pose`; the player passes `alpha` and the pending look. Raw mouse input and a null pointer while locked; look only while locked; the player taking the mouse on focus; the taking click not a shot. `play_run` takes an input, and the player has `--walk`.
 
 Not verified by hand: the mouse lock itself (it needs a real mouse; the tools' scripted look bypasses it), and the sounds' quality (judged from procbake's numbers and pictures, not by ear).
