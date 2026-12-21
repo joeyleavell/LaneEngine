@@ -7,7 +7,7 @@ The contract between a host and a game. A `Game` is a value: the game's own stat
 | `register(state, world)` | Before loading the project's scenes: put the game's components in the world's schema (the host clears the schema first, so switching projects switches components) |
 | `configure(state, world)` | Play: read the authored world and reset; "" or why not (shown in the status bar) |
 | `retune(state, world)` | At a step boundary in Play, when authored data changed: take new tuning without resetting; "" or why not, and then the game is unchanged |
-| `step(state, Input)` | Each fixed step. `Input` is movement axes in screen space and buttons (`RESTART`); games map them |
+| `step(state, Input)` | Each fixed step. `Input` is movement axes in screen space and buttons (`RESTART` on R, `USE` on E, `USE_BACK` on Q); games map them |
 | `seed`, `ticks`, `digest`, `summary` | Replays (seed and per-tick digests), the Play clock, end-of-run reports |
 | `reserve(state, arena, renderer)` | Once per renderer: render rows of its own, if it draws any |
 | `pose(state, world)` | After the steps of a frame: write the game's state into authored entities |
