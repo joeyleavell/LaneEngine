@@ -175,6 +175,23 @@ Set it to zero to freeze the pattern. **Erosion** opens gaps and **Turbulence**
 adds finer detail. Local volumes work with global density at zero. Save with
 Ctrl+S. A scene supports up to 32 volumes.
 
+**Volume materials.** In a project with a material library (`build.dll("materials", ...)`
+in its `project.lane`; `samples\materials\Materials.lproject` is one, see
+`eng/material/README.md`), a fog volume's **Material** picks Standard or one of the
+library's volume materials. A material shows its own parameters, made from its
+parameter struct's fields and attributes (`@label`, `@range`, `@color`, `@tooltip`,
+`@category`); edits undo like the volume's other fields. **Density** scales the
+material's medium, and the shape, **Soft edge** and **Subtract fog** apply to every
+material. The editor builds the library when the project opens, when a `.lane` file
+under an asset root is saved, and from **Rebuild** in the **Shaders** panel. Any
+working build reloads it within a second. A build that fails, or a library over its
+budgets, leaves the loaded one running. The **Shaders** panel (a tab beside **Details**,
+or **Window** > **Shaders**) shows the library's build, each domain's slots against its
+budget and hard maximum, the pipelines materials cost now and at full budgets, every
+definition, and the build's errors with their file and line. Scenes save a volume's
+material by name, its parameters by name and as bytes. A volume whose material the
+library lacks is kept, and not drawn.
+
 In **Render Settings** > **Volumetric fog**, set **Density** to 0.022 to try the
 Sponza sample's fog, or to zero to turn fog off. **Base height** is world Y.
 Set **Height falloff** to zero for uniform fog. **Fog distance** limits how far

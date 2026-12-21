@@ -1,0 +1,487 @@
+// editor/materials.lane: the open project's material library (eng.material,
+// docs/materials/PROPOSAL.md) and the Shaders panel.
+//
+// A project whose project.lane has build.dll("materials", ...) gets its library built
+// by the Lane build coordinator (at open, from the Shaders panel, and when a .lane file
+// under an asset root is saved) and loaded from the working build. Any build of the
+// project (Build game, a terminal's `lane request build`) also reloads it: the editor
+// checks the working build once a second. A library that fails to build or is refused
+// leaves the loaded one running; the panel says why.
+
+import std.mem;
+import std.str;
+import std.fs;
+import std.time;
+import eng.ui;
+import eng.render;
+import eng.scene;
+import eng.project;
+import eng.material;
+import eng.game;
+import eng.asset.json;
+import eng.assetdb;
+
+pub struct MaterialHost
+{
+    loaded: *material.Loaded,
+    staging: *material.Library,
+    arena: mem.Arena,    // scratch for loading and builds
+    has_library: bool,   // the project declares build.dll("materials", ...)
+    dir: [520]u8,
+    dir_len: u32,
+    process: u64,        // a coordinator build running (0: none)
+    out_path: [520]u8,
+    out_len: u32,
+    last_poll: u64,
+    builds: u32,
+    build_ms: u32,
+    build_started: u64,
+    // the last build's diagnostics, or why the library was refused
+    problem: [2048]u8,
+    problem_len: u32,
+}
+
+pub fn new_material_host(arena: *mem.Arena) -> *MaterialHost
+{
+    let h = &mem.alloc(arena, MaterialHost, 1)[0];
+    h.loaded = &mem.alloc(arena, material.Loaded, 1)[0];
+    h.staging = &mem.alloc(arena, material.Library, 1)[0];
+    h.arena = mem.arena_reserve(u64(64) << 20);
+    material.init_loaded(h.loaded, { .. }, true);
+    return h;
+}
+
+// The library fog volumes resolve against.
+pub fn material_library(ed: *Editor) -> *const material.Library { return &ed.materials.loaded.lib; }
+
+fn say_problem(h: *MaterialHost, text: []const u8)
+{
+    let n = min(len(text), u64(2048));
+    for (i in 0..n) { h.problem[i] = text[i]; }
+    h.problem_len = trunc(u32, n);
+}
+
+fn host_dir(h: *const MaterialHost) -> []const u8 { return h.dir[0..h.dir_len]; }
+
+// A project opened: no library until its own loads.
+pub fn materials_open_project(ed: *Editor, r: *render.Renderer)
+{
+    let h = ed.materials;
+    let a = ed.assets;
+    h.arena.used = 0;
+    material.init_loaded(h.loaded, { .. }, true);
+    render.clear_volume_stage(r);
+    h.problem_len = 0;
+    h.has_library = false;
+    let dir = project.dir_of(a.proj);
+    let n = min(len(dir), u64(520));
+    for (i in 0..n) { h.dir[i] = dir[i]; }
+    h.dir_len = trunc(u32, n);
+    var file = str.builder(&h.arena, 600);
+    str.append(&file, dir);
+    str.append(&file, "\\project.lane");
+    let (manifest, e) = fs.read_file(&h.arena, str.text(&file));
+    if (e == .ok)
+    {
+        let (_, has) = str.find(manifest, "build.dll(\"materials\"");
+        h.has_library = has;
+    }
+    scene.bind_materials(&ed.world, material_library(ed));
+    if (!h.has_library) { return; }
+    if (!load(ed, r)) { start_materials_build(ed); }
+}
+
+// The working build's library, when it is new: its volume stage and the scene's
+// materials bound again. False when there is none to load or it was refused.
+fn load(ed: *Editor, r: *render.Renderer) -> bool
+{
+    let h = ed.materials;
+    h.arena.used = 0;
+    let generation = h.loaded.generation;
+    let refused = h.loaded.refused_id;
+    if (!material.load_current(h.loaded, h.staging, &h.arena, host_dir(h)))
+    {
+        if (h.loaded.refused_id != refused)
+        {
+            say_problem(h, material.loaded_message(h.loaded));
+            set_status(ed, "The material library was refused: see the Shaders panel");
+        }
+        return false;
+    }
+    if (h.loaded.generation == generation) { return true; }
+    let lib = &h.loaded.lib;
+    var stage = true;
+    if (len(lib.volume_code) > 0)
+    {
+        stage = render.set_volume_stage(
+            r,
+            lib.volume_code,
+            lib.volume_entry,
+            material.volume_cases(lib),
+        );
+    }
+    else
+    {
+        render.clear_volume_stage(r);
+    }
+    if (!stage)
+    {
+        say_problem(h, "The library's volume stage did not make a pipeline (the log says why)");
+    }
+    else
+    {
+        h.problem_len = 0;
+    }
+    scene.bind_materials(&ed.world, lib);
+    var b = str.builder(&h.arena, 200);
+    str.append(&b, "Material library loaded (build ");
+    str.append_uint(&b, h.loaded.build_id);
+    str.append(&b, ")");
+    set_status(ed, str.text(&b));
+    return true;
+}
+
+// Builds the project with its coordinator, in the background.
+pub fn start_materials_build(ed: *Editor) -> bool
+{
+    let h = ed.materials;
+    if (!h.has_library || h.process != 0) { return false; }
+    let lane = game.host_compiler_path(&h.arena);
+    if (len(lane) == 0)
+    {
+        say_problem(h, "This editor does not know its lane.exe (no .compiler-path beside it)");
+        return false;
+    }
+    var ob = str.Builder{ buf = h.out_path[..], .. };
+    str.append(&ob, host_dir(h));
+    str.append(&ob, "\\lane-out");
+    make_dirs(str.text(&ob));
+    str.append(&ob, "\\materials-build.json");
+    h.out_len = trunc(u32, ob.len);
+    fs.write_file(str.text(&ob), "");
+    var cmd = str.builder(&h.arena, 4096);
+    str.append(&cmd, "cmd.exe /d /c \"\"");
+    str.append(&cmd, str.trim(lane));
+    str.append(&cmd, "\" request --json \"");
+    str.append(&cmd, host_dir(h));
+    str.append(&cmd, "\" build > \"");
+    str.append(&cmd, str.text(&ob));
+    str.append(&cmd, "\" 2>&1\"");
+    let line = str.text(&cmd);
+    let wide = mem.alloc(&h.arena, u16, len(line) * 2 + 2);
+    let wn = MultiByteToWideChar(
+        65001,
+        0,
+        line.ptr,
+        trunc(i32, len(line)),
+        &wide[0],
+        trunc(i32, len(wide) - 1),
+    );
+    if (wn <= 0) { return false; }
+    wide[u64(bitcast(u32, wn))] = 0;
+    var startup: [104]u8 = undefined;
+    for (i in 0..u64(104)) { startup[i] = 0; }
+    startup[0] = 104;
+    var info: [24]u8 = undefined;
+    for (i in 0..u64(24)) { info[i] = 0; }
+    // CREATE_NO_WINDOW
+    if (CreateProcessW(null, &wide[0], null, null, 0, 0x08000000, null, null, &startup[0], &info[0])
+        == 0)
+    {
+        say_problem(h, "Could not start lane.exe");
+        return false;
+    }
+    var process: u64 = 0;
+    var thread: u64 = 0;
+    for (k in 0..u64(8))
+    {
+        process |= u64(info[k]) << (k * 8);
+        thread |= u64(info[8 + k]) << (k * 8);
+    }
+    CloseHandle(thread);
+    h.process = process;
+    h.build_started = time.now_ns();
+    return true;
+}
+
+// The build's answer: its diagnostics, when it failed.
+fn finish_build(h: *MaterialHost)
+{
+    h.builds += 1;
+    h.build_ms = trunc(u32, (time.now_ns() - h.build_started) / 1000000);
+    let (text, e) = fs.read_file(&h.arena, h.out_path[0..h.out_len]);
+    if (e != .ok) { return; }
+    let (j, ok) = json.parse(&h.arena, str.trim(text));
+    if (!ok || !json.is(&j, 0, .object))
+    {
+        say_problem(h, str.trim(text));
+        return;
+    }
+    let diags = json.get(&j, 0, "diagnostics");
+    if (diags == json.NONE || json.length(&j, diags) == 0) { return; }
+    var b = str.builder(&h.arena, 2048);
+    str.append(&b, "The build failed; the loaded library keeps running.\n");
+    for (i in 0..min(json.length(&j, diags), u32(8)))
+    {
+        let d = json.at(&j, diags, i);
+        str.append(&b, json.text_of(&j, json.get(&j, d, "file")));
+        str.append(&b, ":");
+        str.append_uint(&b, u64(json.uint_or(&j, json.get(&j, d, "line"), 0)));
+        str.append(&b, ": ");
+        str.append(&b, json.text_of(&j, json.get(&j, d, "message")));
+        str.append(&b, "\n");
+    }
+    say_problem(h, str.text(&b));
+}
+
+// Each frame: a finished build, a saved .lane file, and once a second the working build.
+pub fn materials_poll(ed: *Editor, r: *render.Renderer)
+{
+    let h = ed.materials;
+    if (!ed.assets.has_project || !h.has_library) { return; }
+    if (h.process != 0 && WaitForSingleObject(h.process, 0) == 0)
+    {
+        CloseHandle(h.process);
+        h.process = 0;
+        finish_build(h);
+        h.last_poll = 0;
+    }
+    if (ed.assets.has_db && assetdb.take_lane_change(ed.assets.db)) { start_materials_build(ed); }
+    let now = time.now_ns();
+    if (now - h.last_poll < 1000000000) { return; }
+    h.last_poll = now;
+    load(ed, r);
+}
+
+// ---------------------------------------------------------------------------
+// The Shaders panel
+
+fn domain_row(
+    gui: *ui.Context,
+    h: *MaterialHost,
+    name: []const u8,
+    used: u32,
+    budget: u32,
+    hard: u32,
+)
+{
+    var b = str.builder(&h.arena, 120);
+    str.append(&b, name);
+    str.append(&b, ": ");
+    str.append_uint(&b, u64(used));
+    str.append(&b, " of ");
+    str.append_uint(&b, u64(budget));
+    str.append(&b, " slots (hard maximum ");
+    str.append_uint(&b, u64(hard));
+    str.append(&b, ")");
+    ui.label(gui, str.text(&b));
+}
+
+pub fn draw_shaders_panel(ed: *Editor, gui: *ui.Context)
+{
+    if (!ui.begin_dock_panel(gui, "Shaders")) { return; }
+    let h = ed.materials;
+    h.arena.used = 0;
+    let lib = &h.loaded.lib;
+    let reg = &lib.registry;
+    if (!h.has_library)
+    {
+        ui.label(gui, "This project has no material library.");
+        ui.label_small(
+            gui,
+            "Add build.dll(\"materials\", \"assets/shaders\") to its project.lane.",
+        );
+    }
+    else
+    {
+        var b = str.builder(&h.arena, 200);
+        if (h.loaded.build_id > 0)
+        {
+            str.append(&b, "Library: build ");
+            str.append_uint(&b, h.loaded.build_id);
+        }
+        else
+        {
+            str.append(&b, "Library: not loaded yet");
+        }
+        if (h.process != 0) { str.append(&b, " (building...)"); }
+        ui.label(gui, str.text(&b));
+        if (ui.button(gui, "Rebuild")) { start_materials_build(ed); }
+    }
+    ui.separator(gui);
+    ui.label_small(gui, "Budgets");
+    domain_row(
+        gui,
+        h,
+        "Surface",
+        material.count(reg, .surface),
+        reg.budgets.surface,
+        material.HARD.surface,
+    );
+    domain_row(
+        gui,
+        h,
+        "Geometry programs",
+        material.geometry_count(reg),
+        reg.budgets.geometry,
+        material.HARD.geometry,
+    );
+    domain_row(
+        gui,
+        h,
+        "Volume",
+        material.count(reg, .volume),
+        reg.budgets.volume,
+        material.HARD.volume,
+    );
+    domain_row(
+        gui,
+        h,
+        "Post process",
+        material.count(reg, .post),
+        reg.budgets.post,
+        material.HARD.post,
+    );
+    ui.separator(gui);
+    ui.label_small(gui, "Pipelines");
+    ui.value(gui, "Materials", f64(material.pipelines(reg)), 0);
+    ui.value(gui, "Materials at full budgets", f64(material.worst_case(reg.budgets, true)), 0);
+    ui.value(gui, "Engine", f64(material.ENGINE_PIPELINES), 0);
+    ui.value(gui, "Device limit", 512.0, 0);
+    ui.separator(gui);
+    ui.label_small(gui, "Definitions");
+    if (lib.count == 0) { ui.label(gui, "Built-ins only: Standard Surface, Standard Volume"); }
+    for (k in 0..lib.count)
+    {
+        let d = &lib.definitions[k];
+        var b = str.builder(&h.arena, 200);
+        str.append(&b, d.schema.name);
+        str.append(&b, ": Volume, slot ");
+        str.append_uint(&b, u64(d.slot));
+        str.append(&b, ", case ");
+        str.append_uint(&b, u64(d.case_));
+        str.append(&b, ", ");
+        str.append_uint(&b, u64(d.schema.count));
+        str.append(&b, " parameters, ");
+        str.append_uint(&b, u64(d.schema.size));
+        str.append(&b, " of 96 bytes");
+        ui.label(gui, str.text(&b));
+    }
+    if (h.problem_len > 0)
+    {
+        ui.separator(gui);
+        ui.label_small(gui, "Problems");
+        var start: u32 = 0;
+        for (i in 0..h.problem_len + 1)
+        {
+            if (i == h.problem_len || h.problem[i] == '\n')
+            {
+                if (i > start) { ui.label(gui, h.problem[start..i]); }
+                start = i + 1;
+            }
+        }
+    }
+    ui.end_dock_panel(gui);
+}
+
+// ---------------------------------------------------------------------------
+// A fog volume's material in the Inspector (panel_fog.lane)
+
+// The material picker and the material's parameters, generated from its schema.
+// `c` is edited in place; true when it changed (drags call track_fog for undo).
+pub fn draw_fog_material(
+    ed: *Editor,
+    gui: *ui.Context,
+    e: scene.Entity,
+    c: *scene.Fog,
+) -> (bool, bool)
+{
+    let h = ed.materials;
+    let lib = &h.loaded.lib;
+    var change = false;
+    var click = false;
+    // the choices: Standard, then the library's volume definitions
+    var names: [17][]const u8 = undefined;
+    names[0] = "Standard";
+    var n: u32 = 1;
+    var current: u32 = 0;
+    for (k in 0..lib.count)
+    {
+        let d = &lib.definitions[k];
+        if (d.domain != .volume || n >= 17) { continue; }
+        names[n] = d.schema.name;
+        if (str.equal(d.schema.name, scene.fog_material(c))) { current = n; }
+        n += 1;
+    }
+    let missing = c.material_len > 0 && current == 0;
+    var pick = current;
+    if (ui.combo(gui, "Material", names[0..n], &pick) && pick != current)
+    {
+        if (pick == 0)
+        {
+            scene.standard_fog_material(c);
+        }
+        else
+        {
+            let def = material.definition(lib, .volume, names[pick]);
+            if (def != null) { scene.use_fog_material(c, def); }
+        }
+        click = true;
+    }
+    if (missing)
+    {
+        var b = str.builder(&h.arena, 120);
+        str.append(&b, "\"");
+        str.append(&b, scene.fog_material(c));
+        str.append(&b, "\" is not in the loaded library: not drawn");
+        ui.label_small(gui, str.text(&b));
+    }
+    if (c.material_len == 0 || missing) { return (change, click); }
+    let def = material.definition(lib, .volume, scene.fog_material(c));
+    if (def == null) { return (change, click); }
+    var category: []const u8 = "";
+    for (k in 0..def.schema.count)
+    {
+        let p = def.schema.params[k];
+        if (!str.equal(p.category, category) && len(p.category) > 0)
+        {
+            ui.label_small(gui, p.category);
+        }
+        category = p.category;
+        let at = p.offset / 4;
+        switch (p.kind)
+        {
+            case .float:
+            {
+                let v = &slice(ptr_cast(f32, &c.params[at]), 1)[0];
+                change = ui.drag_f32(gui, p.label, v, (p.hi - p.lo) / 200.0, p.lo, p.hi) || change;
+            }
+            case .color3:
+            {
+                let v = &slice(ptr_cast(f32x3, &c.params[at]), 1)[0];
+                change = ui.color_edit3(gui, p.label, v, .linear) || change;
+            }
+            case .vec3:
+            {
+                let v = &slice(ptr_cast(f32x3, &c.params[at]), 1)[0];
+                change = ui.drag_f32x3(gui, p.label, v, 0.01, 0.0, 0.0) || change;
+            }
+            case .bool:
+            {
+                var on = (c.params[at] & 0xFF) != 0;
+                if (ui.checkbox(gui, p.label, &on))
+                {
+                    c.params[at] = select(on, u32(1), u32(0));
+                    click = true;
+                }
+            }
+            case .int, .uint, .vec2, .vec4, .color4, .texture:
+            {
+                ui.label_small(gui, p.label);   // not editable here yet
+            }
+        }
+        track_fog(ed, gui, e);
+        if (len(p.tooltip) > 0) { ui.tooltip(gui, p.tooltip); }
+    }
+    return (change, click);
+}
