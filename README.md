@@ -26,6 +26,13 @@ has an FPS's effects, two songs and a walk among emitters.
 
 [Running gameplay handoff](docs/gameplay.md) | [Sample games: Arena and Spin](samples/games/README.md)
 
+## Reflection showroom
+
+Open [Reflections](samples/reflections/README.md) in the editor or use
+`lane-out/sponza/sponza.exe --showroom` for six views and a repeatable moving
+reflection test. The gallery is self-contained and starts with SSR enabled.
+For the polished floor in Sponza itself, use `--polished --ssr` without `--showroom`.
+
 ## Showcase: Sponza at night
 
 `samples/sponza` is the engine's flagship scene: Crytek's Sponza atrium at night, an editor
