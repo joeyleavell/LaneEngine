@@ -1,10 +1,11 @@
 # eng.material
 
 Material definitions, instances and the bounded shader registry. The design, its budgets and
-the plan are [`docs/materials/PROPOSAL.md`](../../docs/materials/PROPOSAL.md). This module is
-Phase 1 of it: the layouts, parameter schemas, the registry and its pipeline accounting. The
-renderer does not read these rows yet: it still draws `data.Material` rows, sorted into draw
-buckets by coverage (`eng/render/README.md`, Culling and LOD).
+the plan are [`docs/materials/PROPOSAL.md`](../../docs/materials/PROPOSAL.md). Done so far:
+the layouts, parameter schemas, the registry and its pipeline accounting (Phase 1), and the
+Volume domain with material libraries and their hot reload (Phase 2). Surfaces still draw
+`data.Material` rows, sorted into draw buckets by coverage (`eng/render/README.md`, Culling
+and LOD); the 128-byte rows are for them, in Phase 4.
 
 | What | Where |
 |---|---|
@@ -12,7 +13,9 @@ buckets by coverage (`eng/render/README.md`, Culling and LOD).
 | `Texture` (`packed struct : u32`): bindless image, sampler, UV transform | `material.lane` |
 | `describe(comptime T, name, defaults, out)`: a parameter struct into a `Schema` | `material.lane` |
 | `Budgets`, `HARD`, `check_budgets`, `worst_case` | `material.lane` |
-| `Registry`: `init` (built-ins), `register`, `register_geometry`, `retire`, `slot_of`, `pipelines` | `material.lane` |
+| `Registry`: `init` (built-ins), `register`, `register_geometry`, `retire`, `retire_all`, `slot_of`, `pipelines` | `material.lane` |
+| The Volume domain: `VolumeInput`, `VolumeOutput`, `Noise`, `perlin_worley`, `smoothstep` | `volume.lane` |
+| Libraries: `Library`, `budgets`, `volume`, `volume_stage`, `definition`, `volume_cases`; instances (`instance`, `set_floats`); loading (`Loaded`, `load_current`, `load_library`, `load_entry`) | `library.lane` |
 
 ## Parameters
 
@@ -57,5 +60,40 @@ programs 0 and 1 are `rigid` and `rigid_masked`.
   budgets: 74 pipelines at the defaults in the editor, 146 at `HARD`, plus the engine's 41
   (`ENGINE_PIPELINES`).
 
-`lane test eng/material` checks the layouts, the reflection, refusals, slot lifetime and the
-formula against 200 random registered sets.
+## Libraries
+
+A project's definitions are a material library: `build.dll("materials", "assets/shaders")` in
+its `project.lane`, whose root exports `@export pub fn lane_materials(lib: *material.Library)`.
+[`samples/materials`](../../samples/materials/README.md) is one, with seven volume materials.
+
+```lane
+@export pub fn lane_materials(lib: *material.Library)
+{
+    material.budgets(lib, { .. });
+    material.volume(Mist, lib, "mist", mist_defaults(), 1);   // its case in the stage's switch
+    material.volume_stage(lib, gpu.spirv(volume_inject_fs), gpu.stage_info(volume_inject_fs).name);
+}
+```
+
+- **A volume material** is a parameter struct and an `spmd fn (input: varying VolumeInput,
+  p: uniform T, n: uniform Noise) -> varying VolumeOutput`. The library's injection stage is
+  the engine's steps (`eng.render.shaders.fog`: `froxel`, `global_medium`, `shape`,
+  `add_standard`, `add_custom`, `light`) with a `switch` on each volume's case. Lane has no
+  function values in GPU code, so the stage names each case's function; registration says
+  which case a definition is. The switch is on a uniform value, so it branches: a volume runs
+  only its own material.
+- **Instances** of volume materials are a slot and 96 parameter bytes on the CPU (`Instance`,
+  a fog component's `material` and `params`), copied into the frame's fog volume records: at
+  most 32 volumes a frame, so they need no GPU table and no update queue.
+- **Loading.** `load_current(l, staging, scratch, dir)` loads the working build of the project
+  in `dir` (`lane-out\builds\current.json`, which `lane request build` writes) when it is
+  not the one loaded. Definitions register into a copy of the loaded registry with every
+  definition retired, so a name registered again keeps its slot, and a slot never named is
+  used before a retired one. A library that is refused (over its budgets, a parameter struct
+  that does not fit, two volumes with one case, volumes without a stage) leaves the loaded one
+  in place, and that build is not tried again (`refused_id`). `render.set_volume_stage` makes
+  the new pipeline; the one before is destroyed once no frame in flight uses it.
+
+`lane test eng/material` checks the layouts, the reflection, refusals, slot lifetime, the
+formula against 200 random registered sets, and libraries loading, reloading and being refused
+(`load_entry`, with registration functions of the test).

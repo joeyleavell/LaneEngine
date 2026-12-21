@@ -1,0 +1,356 @@
+// A project's material library: build.dll("materials", "assets/shaders") in its
+// project.lane, whose root exports
+//
+//     @export pub fn lane_materials(lib: *material.Library)
+//
+// and registers its definitions there (volume(), volume_stage()). The host loads
+// the working build's library (load_current, as eng.procgen's baker loads recipes),
+// keeps each definition's slot across reloads (register by name), and refuses a
+// library over its budgets or with a bad definition as a whole: the library loaded
+// before stays (last known good).
+
+import std.lib as dylib;
+import std.fs;
+import std.mem;
+import std.str;
+import eng.asset.json;
+
+pub const MAX_DEFINITIONS: u32 = 64;
+
+pub struct Definition
+{
+    domain: Domain,
+    slot: u32,    // the registry's: stable across reloads, what instances name
+    case_: u32,   // the library stage's case for it (volume(): its `case_` argument)
+    schema: Schema,
+}
+
+pub struct Library
+{
+    registry: Registry,
+    definitions: [MAX_DEFINITIONS]Definition,
+    count: u32,
+    // The Volume domain's injection stage (volume_stage): SPIR-V and entry point.
+    volume_code: []const u32,
+    volume_entry: []const u8,
+    errors: u32,
+    message: [256]u8,
+    message_len: u32,
+}
+
+fn fail(lib: *Library, parts: []const []const u8)
+{
+    lib.errors += 1;
+    var n: u32 = 0;
+    for (k in 0..len(parts))
+    {
+        for (i in 0..len(parts[k]))
+        {
+            if (n < 256) { lib.message[n] = parts[k][i]; n += 1; }
+        }
+    }
+    lib.message_len = n;
+}
+
+// What went wrong registering the library (empty: nothing).
+pub fn library_message(lib: *const Library) -> []const u8
+{
+    return lib.message[0..lib.message_len];
+}
+
+// A library's budgets, before its definitions (else the defaults hold).
+pub fn budgets(lib: *Library, b: Budgets)
+{
+    let why = check_budgets(b);
+    if (len(why) > 0)
+    {
+        let parts: [2][]const u8 = ["budgets: ", why];
+        fail(lib, parts[..]);
+        return;
+    }
+    lib.registry.budgets = b;
+}
+
+// A volume definition: parameters T (their defaults `defaults`), evaluated by the
+// library's volume stage in its `case case_:` (1..15; the stage switches on
+// FogVolume.material.y, which the renderer sets from the volume's slot). Returns the
+// definition's slot (-1: refused, see library_message).
+pub fn volume(comptime T: type, lib: *Library, name: []const u8, defaults: T, case_: u32) -> i32
+{
+    if (case_ == 0 || case_ >= 16)
+    {
+        let parts: [3][]const u8 = ["material \"", name, "\": its case is 1..15"];
+        fail(lib, parts[..]);
+        return -1;
+    }
+    for (k in 0..lib.count)
+    {
+        if (lib.definitions[k].domain == .volume && lib.definitions[k].case_ == case_)
+        {
+            let parts: [3][]const u8 = ["material \"", name, "\": another volume has its case"];
+            fail(lib, parts[..]);
+            return -1;
+        }
+    }
+    if (lib.count == MAX_DEFINITIONS)
+    {
+        let parts: [3][]const u8 = [
+            "material \"",
+            name,
+            "\": more than 64 definitions in the library",
+        ];
+        fail(lib, parts[..]);
+        return -1;
+    }
+    let d = &lib.definitions[lib.count];
+    if (!describe(T, name, &defaults, &d.schema))
+    {
+        let parts: [4][]const u8 = ["material \"", name, "\": ", d.schema.why];
+        fail(lib, parts[..]);
+        return -1;
+    }
+    let slot = register(&lib.registry, name, { domain = .volume });
+    if (slot < 0)
+    {
+        let m = message(&lib.registry);
+        let parts: [1][]const u8 = [m];
+        fail(lib, parts[..]);
+        return -1;
+    }
+    d.domain = .volume;
+    d.slot = bitcast(u32, slot);
+    d.case_ = case_;
+    lib.count += 1;
+    return slot;
+}
+
+// The library's fog injection stage: gpu.spirv(stage) and gpu.stage_info(stage).name.
+pub fn volume_stage(lib: *Library, code: []const u32, entry: []const u8)
+{
+    lib.volume_code = code;
+    lib.volume_entry = entry;
+}
+
+// Per volume slot, its case in the library's stage (0: none): render.set_volume_stage's.
+pub fn volume_cases(lib: *const Library) -> [16]u32
+{
+    var out: [16]u32 = undefined;
+    for (k in 0..16) { out[k] = 0; }
+    for (k in 0..lib.count)
+    {
+        let d = lib.definitions[k];
+        if (d.domain == .volume && d.slot < 16) { out[d.slot] = d.case_; }
+    }
+    return out;
+}
+
+// The definition called `name` in domain d, or null.
+pub fn definition(lib: *Library, d: Domain, name: []const u8) -> *Definition
+{
+    for (k in 0..lib.count)
+    {
+        let x = &lib.definitions[k];
+        if (x.domain == d && str.equal(x.schema.name, name)) { return x; }
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// Instances on the CPU: a definition's slot and its parameter bytes.
+
+pub struct Instance
+{
+    slot: u32,
+    params: [24]u32,
+}
+
+// An instance of `def` with its defaults.
+pub fn instance(def: *const Definition) -> Instance
+{
+    var out = Instance{ slot = def.slot, .. };
+    let bytes = slice(ptr_cast(u8, &out.params[0]), u64(PAYLOAD));
+    for (k in 0..PAYLOAD) { bytes[k] = def.schema.defaults[k]; }
+    return out;
+}
+
+// Sets parameter `name` (an f32, or f32 components of a vector or color, from
+// `v`): false when the definition has no such parameter or it is not a float kind.
+pub fn set_floats(i: *Instance, def: *const Definition, name: []const u8, v: []const f32) -> bool
+{
+    let k = find(&def.schema, name);
+    if (k < 0) { return false; }
+    let p = def.schema.params[bitcast(u32, k)];
+    let n = p.size / 4;
+    let floats = p.kind == .float
+        || p.kind == .vec2
+        || p.kind == .vec3
+        || p.kind == .vec4
+        || p.kind == .color3
+        || p.kind == .color4;
+    if (!floats || u64(n) != len(v)) { return false; }
+    let at = slice(ptr_cast(f32, &i.params[p.offset / 4]), u64(n));
+    for (c in 0..n) { at[c] = v[c]; }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Loading
+
+// (Registry and Library are too large to copy as values.)
+fn copy_bytes(dst: *void, src: *const void, n: u64)
+{
+    let d = slice(ptr_cast(u8, dst), n);
+    let s = slice(ptr_cast(u8, src), n);
+    for (i in 0..n) { d[i] = s[i]; }
+}
+
+pub struct Loaded
+{
+    lib: Library,
+    handle: dylib.Library,
+    open: bool,
+    build_id: u64,
+    refused_id: u64,   // the working build last refused (not loaded again until another)
+    generation: u32,   // bumped by every library that loads
+    message: [256]u8,
+    message_len: u32,
+}
+
+fn say_loaded(l: *Loaded, text: []const u8)
+{
+    let n = min(len(text), u64(256));
+    for (i in 0..n) { l.message[i] = text[i]; }
+    l.message_len = trunc(u32, n);
+}
+
+pub fn loaded_message(l: *const Loaded) -> []const u8 { return l.message[0..l.message_len]; }
+
+// Starts empty: the built-ins only, at budgets b.
+pub fn init_loaded(l: *Loaded, b: Budgets, editor: bool) -> bool
+{
+    l.open = false;
+    l.build_id = 0;
+    l.refused_id = 0;
+    l.generation = 0;
+    l.message_len = 0;
+    l.lib.count = 0;
+    l.lib.errors = 0;
+    l.lib.message_len = 0;
+    l.lib.volume_code = l.lib.volume_code[0..0];
+    l.lib.volume_entry = "";
+    return init(&l.lib.registry, b, editor);
+}
+
+// Loads the material library at `path` (a build.dll output exporting lane_materials)
+// into `l`, replacing the one loaded, or keeps the one loaded and returns false (the
+// reason: loaded_message). `staging` is scratch memory for one Library.
+pub fn load_library(l: *Loaded, staging: *Library, path: []const u8, id: u64) -> bool
+{
+    let (h, ok) = dylib.open(path);
+    if (!ok)
+    {
+        say_loaded(l, "The material library did not open");
+        return false;
+    }
+    let (entry, found) = dylib.symbol(fn (*Library), &h, "lane_materials");
+    if (!found)
+    {
+        var copy = h;
+        dylib.close(&copy);
+        say_loaded(l, "The material library exports no lane_materials");
+        return false;
+    }
+    if (!register_staged(l, staging, entry))
+    {
+        var copy = h;
+        dylib.close(&copy);
+        return false;
+    }
+    // The new library's strings and SPIR-V live in it: the old one closes now that
+    // nothing will read its own.
+    if (l.open) { dylib.close(&l.handle); }
+    l.handle = h;
+    l.open = true;
+    take(l, staging, id);
+    return true;
+}
+
+// Registers `entry`'s definitions into `staging`, from a copy of the loaded registry
+// with every definition retired (so names registered again keep their slots), and
+// checks them. False, with the reason in l, when the library is refused: l is unchanged.
+fn register_staged(l: *Loaded, staging: *Library, entry: fn (*Library)) -> bool
+{
+    copy_bytes(&staging.registry, &l.lib.registry, size_of(Registry));
+    retire_all(&staging.registry);
+    staging.count = 0;
+    staging.errors = 0;
+    staging.message_len = 0;
+    staging.volume_code = staging.volume_code[0..0];
+    staging.volume_entry = "";
+    entry(staging);
+    if (staging.errors == 0
+        && count(&staging.registry, .volume) > 1
+        && len(staging.volume_code) == 0)
+    {
+        let parts: [1][]const u8 = ["the library has volume definitions but no volume_stage"];
+        fail(staging, parts[..]);
+    }
+    if (staging.errors > 0)
+    {
+        say_loaded(l, library_message(staging));
+        return false;
+    }
+    return true;
+}
+
+fn take(l: *Loaded, staging: *Library, id: u64)
+{
+    copy_bytes(&l.lib, staging, size_of(Library));
+    l.build_id = id;
+    l.generation += 1;
+    l.message_len = 0;
+}
+
+// The same as load_library, for definitions registered by a function of this program
+// (tests, tools) instead of a library: `entry` is its lane_materials.
+pub fn load_entry(l: *Loaded, staging: *Library, entry: fn (*Library), id: u64) -> bool
+{
+    if (!register_staged(l, staging, entry)) { return false; }
+    if (l.open) { dylib.close(&l.handle); }
+    l.open = false;
+    take(l, staging, id);
+    return true;
+}
+
+// Loads <dir>\lane-out\builds\<id>\materials\materials.dll, the working build of the
+// project in `dir` (its current.json), when it is not the one loaded. True when the
+// working build's library is loaded (already or now).
+pub fn load_current(l: *Loaded, staging: *Library, scratch: *mem.Arena, dir: []const u8) -> bool
+{
+    var p = str.builder(scratch, len(dir) + 64);
+    str.append(&p, dir);
+    str.append(&p, "\\lane-out\\builds\\current.json");
+    let (text, e) = fs.read_file(scratch, str.text(&p));
+    if (e != .ok)
+    {
+        say_loaded(l, "No working build of the project yet");
+        return false;
+    }
+    let (j, ok) = json.parse(scratch, text);
+    if (!ok)
+    {
+        say_loaded(l, "lane-out\\builds\\current.json is not JSON");
+        return false;
+    }
+    let id = json.uint_or(&j, json.get(&j, 0, "id"), 0);
+    if (l.open && u64(id) == l.build_id) { return true; }
+    if (u64(id) == l.refused_id) { return false; }   // its reason stays in l
+    var dll = str.builder(scratch, len(dir) + 128);
+    str.append(&dll, dir);
+    str.append(&dll, "\\lane-out\\builds\\");
+    str.append_uint(&dll, u64(id));
+    str.append(&dll, "\\materials\\materials.dll");
+    let loaded = load_library(l, staging, str.text(&dll), u64(id));
+    if (!loaded) { l.refused_id = u64(id); }
+    return loaded;
+}
