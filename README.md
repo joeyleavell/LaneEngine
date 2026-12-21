@@ -89,6 +89,33 @@ frames. Times are median / p95 in ms. Both resolutions use 240 x 135 x 64 froxel
 Fog total sums the three timestamps per frame before taking percentiles.
 The frame rows come from separate runs and include changes in other passes.
 
+### Local fog and animated noise
+
+Run `lane-out\sponza\sponza.exe --mist` for a low bank of animated courtyard
+mist, a spherical clearing and a blue emissive sphere following the wisp.
+`--volumes` gives the same three volumes without noise. Either works alone
+or with `--fog` for global haze. Use `--shot mist.ppm --mist --time 4` for
+a repeatable still. The sample adds these components in memory.
+
+For the benchmark run `--bench --fog`, then add `--volumes` or `--mist`.
+Repeat with `--4k`. Radeon RX 7900 XTX, 43 lights, reference lighting, one
+2,880-frame loop after 120 warm-up frames each, 240 x 135 x 64 froxels.
+Measured on the fog branch based on `51f54ba`, before the concurrent material
+changes. Each pair is median / p95 in ms.
+
+| Resolution | Fog | Fog lighting | Three fog passes | GPU frame |
+|---|---|---:|---:|---:|
+| 1080p | Global | 0.550 / 0.599 | 0.735 / 2.267 | 6.607 / 7.605 |
+| 1080p | Global + volumes | 0.562 / 0.614 | 0.700 / 2.288 | 6.618 / 7.648 |
+| 1080p | Global + animated volumes | 0.585 / 0.634 | 0.714 / 2.320 | 6.515 / 7.651 |
+| 4K | Global | 0.563 / 0.612 | 0.986 / 2.401 | 12.062 / 13.481 |
+| 4K | Global + volumes | 0.578 / 0.629 | 1.051 / 2.432 | 12.243 / 13.515 |
+| 4K | Global + animated volumes | 0.599 / 0.650 | 1.029 / 2.596 | 12.100 / 13.628 |
+
+The volume tests and noise lookups run in fog lighting. Its median rose by
+0.035 ms at 1080p and 0.036 ms at 4K from global to animated. Other passes
+varied enough between runs to mask that difference in the totals.
+
 ### Stochastic local light benchmark
 
 Build Sponza as above. The default is the existing clustered reference. Add
