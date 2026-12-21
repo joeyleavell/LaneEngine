@@ -12,13 +12,25 @@ It is a sample game behind [eng.game](../../../eng/game/README.md), like [Spin](
 - [src/lantern.lane](src/lantern.lane): the Game the editor and the player call: posing the player, the dimming lantern, the flickering braziers and the shades; the HUD; the camera.
 - [src/tests.lane](src/tests.lane): the rules on a level built in code, and the saved maze.
 - [scenes/lantern.lscene](scenes/lantern.lscene): the maze, 96 hedge blocks under the `Maze` entity, with 6 braziers, 4 shades and the exit.
-- `assets/`: procedural textures (from [tools/textures.py](tools/textures.py)) and materials.
+- [assets/recipes](assets/recipes): the art as Lane recipes (eng.procgen), built as the project's `procgen` library: textures `boxwood`, `garden_gravel`, `forged_iron` and `dressed_stone`, and meshes `garden_floor`, `brazier_plinth` and `fire_basket`.
+- `assets/materials/*.lproc` and `assets/meshes/*.lproc`: what to bake from them; the PNGs, `.lmat` and `.glb` files beside them are the bakes.
 - [tools/maze.py](tools/maze.py): the maze generator (6 x 6 rooms, fixed seed) that printed the editor commands for the hedges.
+
+## Art
+
+Everything but the player, the flames and the shades is baked from the recipes. The editor re-bakes a `.lproc` when it or the recipe's Lane file is saved, and its parameters are sliders in the asset viewer. Before and after the procedural pass:
+
+| Before | After |
+|---|---|
+| ![](docs/before_overview.jpg) | ![](docs/after_overview.jpg) |
+| ![](docs/before_corridor.jpg) | ![](docs/after_corridor.jpg) |
+| ![](docs/before_brazier.jpg) | ![](docs/after_brazier.jpg) |
+| ![](docs/before_exit.jpg) | ![](docs/after_exit.jpg) |
 
 ## Conventions the scene follows
 
 - The player is the one entity with a **Lantern**. Its light is its own, or its first child's.
-- A **Brazier**'s flame light is its own, or its first child's. Its relight radius fills the lantern; its safe radius keeps you out of the dark.
+- A **Brazier**'s flame light is its own, or its first child with a light. The braziers are drawn as a baked stone plinth (`set_mesh`) with the iron fire basket on a child. Its relight radius fills the lantern; its safe radius keeps you out of the dark.
 - Every entity with a mesh under a **Maze** entity is a hedge block: a box of half-size its world scale, less the inset. Built-in cubes span -1 to 1.
 - The game's camera looks at the scene origin, so the maze is centred there.
 
