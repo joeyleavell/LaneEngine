@@ -188,11 +188,11 @@ written with `std.str.Builder`:
   "environment": {
     "sun_toward": [0.37, 0.74, 0.56], "sun_color": [1.0, 0.97, 0.92], "sun_intensity": 2.7,
     "sky": [0.463, 0.51, 0.584], "ambient": [1, 1, 1], "ambient_intensity": 1.0, "exposure": 1.0,
-    "ssgi": false, "ssr": false, "ssr_current": false, "ssr_min_lanes": 4,
+    "ssgi": false, "ssr": false,
     "fog_density": 0.022, "fog_height": 0, "fog_falloff": 0.1, "fog_distance": 64,
-    "fog_albedo": [0.917647, 0.917647, 0.917647], "fog_anisotropy": 0.35, "fog_history": 0.875,
+    "fog_albedo": [0.917647, 0.917647, 0.917647], "fog_anisotropy": 0.35,
     "shadows": true, "shadow_distance": 120, "split_lambda": 0.75, "shadow_back": 200,
-    "shadow_lod_px": 1, "cluster_near": 0.5, "cluster_far": 500, "stochastic": false
+    "cluster_near": 0.5, "cluster_far": 500
   },
   "assets": [{ "kind": "file", "path": "samples/model/data/cases.glb", "bounds": [0, 0, 0, 1] }],
   "materials": [{ "name": "Mat", "base_color": [0.8, 0.8, 0.8, 1.0], "roughness": 0.5, "metallic": 0.0 }],
@@ -222,7 +222,9 @@ written with `std.str.Builder`:
 ```
 
 `environment` and `light` are optional (files from before lights load with the defaults and
-no lights; the version is still 1). `sky` and `ambient` are sRGB in 0..1 (stored as RGBA8:
+no lights; the version is still 1). Quality settings (`render.Quality`: anti-aliasing,
+shadow resolution, stochastic lights and so on) are not the scene's: older files' keys are
+ignored, and `dropped_settings(&w)` names those that were not at their default. `sky` and `ambient` are sRGB in 0..1 (stored as RGBA8:
 they round trip exactly); light colors are linear. `range` is written for point and spot
 lights, `inner`/`outer` (radians) for spots; `kind` is `point`, `spot` or `directional` (an
 unknown kind loads as a point light).

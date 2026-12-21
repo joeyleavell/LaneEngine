@@ -261,7 +261,7 @@ only the pass time is reliable here.
 two levels, 600 coloured washes with intensities spread over a factor of 30, 256 narrow
 spots (32 shadowed), 6 bright shadowed heroes and a swarm of 512 small lights that
 `samples/sponza` flies around the courtyard (`--animate`; they stand still in the editor).
-The floors are glossy and the scene turns `Lighting.stochastic` on. Run any mode with it:
+The floors are glossy. Pass `--stochastic` for 4+4 (it is a quality setting, not the scene's):
 
 ```powershell
 .\lane-out\sponza\sponza.exe --scene scenes/stress.lscene --noise --view 0

@@ -5,11 +5,13 @@ Runs a project's game the way the editor's Play does, in a window or headless, a
 - `player.run(make)` is a game's own executable: every new project's `app/main.lane` is `return player.run(game.make);`, with the game compiled in (no DLL, no Lane compiler needed to run it). Edit that file or replace the call to own the loop.
 - `player.run_dll()` is the engine's `player.exe` ([player/main.lane](../../player/main.lane)): the game from the project's working build, built first with the player's compiler when needed ([eng/game/host.lane](../game/host.lane), as in the editor), or from `game\game.dll` beside the executable in a packaged game.
 
-Both take a project (default: the first `.lproject` beside the executable or in a folder above it), `--ticks N [--patrol]` (headless), `--record F`, `--replay F` (exit 3 at the first step that differs), `--scene S`, `--validation` and `--frames N`. In a window: WASD moves, R restarts, Escape quits.
+Both take a project (default: the first `.lproject` beside the executable or in a folder above it), `--ticks N [--patrol]` (headless), `--record F`, `--replay F` (exit 3 at the first step that differs), `--scene S`, `--validation`, `--quality low|medium|high|ultra` (default high) and `--frames N`. In a window: WASD moves, R restarts, Escape quits.
 
 In a window the player plays sound through the default device: the game's (`game.Audio`) and the scenes' autoplay sound emitters, with the listener at the game camera ([eng.game](../game/README.md#sound)); headless runs and replays are silent. Sound files load from the project's folder (a package has every `.wav` of the project at the same paths).
 
 Scenes may use the built-in meshes and `.glb` or `.lasset` files: from `cooked/` in a package, else through the project's cache. Material files (`kind: "material"`) are not loaded yet.
+
+**Quality options.** The player starts at `--quality`; the scene's own look never changes it. A game's options menu calls `render.set_quality(r, render.quality_preset(.medium))` from its `draw` hook, and can keep the choice with [eng.quality](../quality/README.md).
 
 ## Packaging
 

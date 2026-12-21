@@ -53,7 +53,7 @@ test `every eng.tooling command has a handler` keeps that list and `editor/comma
 in step.
 
 - **Reading:** `status`, `list_entities`, `get_entity`, `list_component_types`,
-  `list_assets`, `get_environment`, `get_log`, `asset_status`.
+  `list_assets`, `get_environment`, `get_quality`, `get_log`, `asset_status`.
 - **Seeing:** `set_camera`, `focus`, `screenshot` (the viewport's scene, without the
   editor's overlays, scaled to `max_width`; in Play with the game's HUD unless `hud:
   false`, and the reply carries `state`, as `game_state`). A screenshot waits until the
@@ -63,7 +63,8 @@ in step.
   `delete_entities`, `set_transform`, `rename_entity`, `set_parent`, `set_visible`,
   `set_material`, `set_light`, `remove_light`, `set_component`, `remove_component`
   (gameplay components and the built-in `collider`),
-  `set_environment` (every render setting), `batch`, `undo`, `redo`, `select`,
+  `set_environment` (the scene's render settings), `set_quality` (a preset or single
+  settings, for this run only: no undo step, and the user's saved choice stays), `batch`, `undo`, `redo`, `select`,
   `save_scene`, `open_scene`.
 - **Collision:** `raycast` (a ray, or a sphere with `radius`, through the scene's
   colliders: entity, distance, point and normal, the first hit or `all` of them nearest

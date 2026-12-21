@@ -1,8 +1,8 @@
 # Reflection showroom
 
 Open [Reflections.lproject](Reflections.lproject) to edit the gallery. All assets
-are included. The normal project camera frames the display. Under **Render Settings**
-open **Screen Space Reflections** to change the source or traversal cutoff.
+are included. The normal project camera frames the display. Under **Quality**
+open **Advanced** to change the source or traversal cutoff.
 
 From the engine root, build and run the shared sample viewer:
 

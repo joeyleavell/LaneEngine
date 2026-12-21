@@ -109,8 +109,8 @@ any entity; spots and suns shine along their entity's local -Y, so the Rotate
 gizmo aims them. With two suns, the first in the hierarchy lights the scene
 (the other's icon is dim). The Render Settings panel (a tab behind the
 Inspector; Window menu) edits the scene's environment: the sun used when there is
-no directional light, sky and ambient colors, exposure, shadows, cascades
-and clusters. All of it is saved in the `.lscene` (see
+no directional light, sky and ambient colors, exposure, fog, shadows, reflections and
+the rest of the look. What only costs frame time is in the **Quality** menu (below). All of it is saved in the `.lscene` (see
 `eng/scene/README.md`) and undoable.
 
 The Inspector and Render Settings use `eng.ui`'s value fields: Position,
@@ -204,14 +204,19 @@ In **Render Settings** > **Volumetric fog**, set **Density** to 0.022 to try the
 Sponza sample's fog, or to zero to turn fog off. **Base height** is world Y.
 Set **Height falloff** to zero for uniform fog. **Fog distance** limits how far
 fog accumulates. **Albedo** colors the scattered light. Positive **Anisotropy**
-brightens fog toward lights. Lower **History weight** to reduce trails from moving
-lights. Right-click a field to reset it. Save the scene with Ctrl+S.
+brightens fog toward lights. Right-click a field to reset it. Save the scene with Ctrl+S.
 
-Open **Render Settings** beside the Inspector. Its groups: **Sun**; **Lighting** (environment and ambient, then point and spot lights: stochastic sampling and the cluster range); **Volumetric fog**; **Shadows** (the sun's cascades and filtering, then the point and spot lights' atlas); **Ambient Occlusion**; **Screen Space Global Illumination**; **Screen Space Reflections**; and **Post Processing** (exposure, bloom, the tone curve and **Anti-aliasing**: None, FXAA with a quality preset and a subpixel amount, or SMAA with a quality preset and **Temporal**, which turns SMAA 1x into SMAA T2x: jittered frames resolved in pairs). **Ambient Occlusion** has an **Enabled** checkbox (off drops the GTAO passes from the frame), independent temporal filtering, strength and world-space radius. **AO only** shows visibility without scene AA. Scene files and undo history include the AA settings.
+Open **Render Settings** beside the Inspector. It holds the scene's look, saved in the scene, with undo: **Sun**, **Lighting** (environment and ambient), **Volumetric fog**, **Shadows** (distance and softness), **Ambient Occlusion** (strength, radius, power), **Screen Space Global Illumination** and **Screen Space Reflections** (whether the scene wants them), **Post Processing** (exposure, bloom, the tone curve), and **Advanced** (cascade splits, caster reach, the cluster range).
 
-In **Screen Space Global Illumination**, enable one bounce of diffuse light from visible surfaces. Off-screen directions keep the environment lighting. The scene saves this setting independently of reflections.
+### Quality
 
-In **Screen Space Reflections**, turn on **Enabled** to trace reflections against visible surfaces. **Radiance source** defaults to **Recursive**, which includes reflections from the previous frame. Choose **Current frame** to compare against lighting before reflections. **Min active lanes** (0–32, default 4) stops long traces when too few rays remain active. Higher values can lose detail. Zero disables the cutoff. The scene keeps both settings when you switch SSR off.
+The toolbar's **Quality** button shows the current preset and opens its menu: **Low**, **Medium**, **High** (the default) or **Ultra** for everything, then one setting per group (anti-aliasing, sun shadows, local shadows, fog, ambient occlusion, global illumination, reflections, stochastic lights) and **Advanced**. A mix shows as **Custom**.
+
+Quality is yours, not the scene's: it is kept in `%APPDATA%\LaneEngine\quality.json`, makes no undo step and does not mark the scene unsaved. The rule for a new setting: if an artist would be upset that it changed, it belongs to the scene; if only frame time and noise change, it is quality. Where both have a say, the scene says what it wants and quality can only scale it down (`render.combine`, `eng/render/quality.lane`).
+
+`--quality LEVEL` starts the editor at a preset without saving it. Runs for tools (`--commands`, `--frames`, `--pipe`) start at High and never read or write your choice. The `set_quality` command changes the running editor and leaves the saved choice alone.
+
+A scene saved with quality settings in it still loads: they are ignored, and the log names the ones that were not at their default. The next save leaves them out.
 
 ## Selecting entities
 
@@ -261,6 +266,7 @@ duplicate or delete is one undo step.
 - `gizmo.lane`: interactive 3D→2D Translate / Rotate / Scale gizmo with hover highlight, parent-local delta conversion, and undo coalescing.
 - `overlay_lights.lane`: light icons, the selected light's range / cone / direction, picking by icon (`pick_light_icon`).
 - `history.lane`: fixed-capacity POD undo/redo ring buffer with drag coalescing; light, environment and Add > Light (`spawn_light`) steps; a dropped-in model (`spawn`): undo keeps its subtree (names, parents, transforms, meshes, materials, lights) and redo makes it again, pointing the history at the new handles.
+- `quality.lane`: the Quality menu, and the user's choice (kept with `eng.quality`).
 - `panel_light.lane`: the Inspector's Light section and the Render Settings panel.
 - `sounds.lane`: Play's sound (eng.game's `SoundHost` on the asset previews' mixer: the
   game's sounds and the scene's emitters, the listener at the camera, everything stopped

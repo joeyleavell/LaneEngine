@@ -44,6 +44,18 @@ LaneEngine is a game engine written in Lane (`C:\Development\Lane`). Read
   "sRGB". Only a line that continues the sentence of the line above it starts
   lower case.
 
+## Scene settings and quality
+
+- If an artist would be upset that a render setting changed, it belongs to the scene
+  (`render.Lighting`, Render Settings, `.lscene`). If only frame time and noise change,
+  it is quality (`render.Quality`, `eng/render/quality.lane`, the editor's Quality menu,
+  per user). Where both have a say, the scene says what it wants and quality can only
+  scale it down (`render.combine`). A new quality field needs a value in every preset
+  and an entry in the field table.
+- High is the default and what `--bench`, `--shot`, `--commands` runs and tests use;
+  pass `--quality low|medium|high|ultra` for another. Tools never read or write the
+  user's saved choice. In an editor: `get_quality` and `set_quality`.
+
 ## Driving the running editor
 
 - `lane-out\mcp\mcp.exe` (`tools/mcp`, registered in `.mcp.json`) gives agents the
