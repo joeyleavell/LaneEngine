@@ -25,9 +25,16 @@ evaluates them.
   per definition (its case in the switch) and `material.volume_stage`.
 
 ```powershell
+lane-out\editor\editor.exe samples\materials\Materials.lproject
 lane request samples\materials build      # or: lane build samples\materials
 lane-out\sponza\sponza.exe --fog --volumes --materials samples\materials --custom 7
 ```
+
+It is also an editor project: `scenes/volumes.lscene` puts each material in a fog box
+beside a pillar and a lamp. Select a box to see its material's parameters in the Inspector,
+edit `assets/shaders/media.lane` and save to see it rebuild, and open the **Shaders** panel.
+Embers stay coarse: froxel fog cannot draw specks smaller than a froxel, which is the
+Particle domain's job.
 
 In Sponza's window the library reloads within a second of a new working build: edit a
 material, `lane request samples\materials build`, and the volumes change. A build that fails

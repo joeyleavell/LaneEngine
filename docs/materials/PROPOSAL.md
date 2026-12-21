@@ -1290,12 +1290,25 @@ Checked:
 - **Shots.** Without volume materials, Sponza is bit-identical to the baseline, with fog and noise and without.
 - **Tests.** `lane test` passes for `eng/material` (9: libraries loading, reloading and being refused), `eng/scene`, `eng/render/shaders/fog` and `editor` (36).
 
-Not done yet in Phase 2:
-- **Editor:** instance controls generated from schemas with undo, a Material field on fog volumes, the diagnostics panel, and Content Browser entries.
-- **Files:** volume instances as `.lmat` version 2, and scenes saving a fog volume's material.
-- **The player** loading the library.
+Then:
+- **Editor** (`editor/materials.lane`):
+  - the project's library is built in the background by the coordinator: at open, on a saved `.lane`, and from **Rebuild**;
+  - it is loaded and hot-reloaded from any working build;
+  - a fog volume gets a **Material** picker and controls generated from the schema, with undo through the volume's existing undo;
+  - a **Shaders** panel shows the build, slots per domain against budgets and hard maxima, pipelines now and at full budgets, definitions, and build errors with file and line.
+- **Scenes:** a fog volume stores its material's name, and the slot is resolved against the bound library (`scene.bind_materials`). Files carry the name, the parameter bytes and the values by name. Values by name win when the library knows the definition, so a reordered struct keeps them; an unknown material is kept and not drawn.
+- **The player** loads the library: a package carries `materials\materials.dll`, otherwise the working build is used.
+- **`samples/materials`** is an editor project too (`scenes/volumes.lscene`).
+- **Checked.** The editor ran on that project under sync validation with 0 messages. It loaded the library at open, resolved the scene's materials with their defaults, drew the Inspector's generated controls and the Shaders panel, and saved the material by name. `eng/scene` has a round-trip test: same library, a library with the struct reordered, and no library.
+
+Not done in Phase 2:
+- **Volume instances as `.lmat` version 2.** Instances live in scenes, so a volume material cannot yet be shared between scenes as a file.
+- **Content Browser entries** for definitions.
+- **Integer, vector and texture parameters' controls.** Floats, colors, `f32x3` and `bool` have them.
+- **The player is untested.** It is built but not run: no sample game uses volume materials.
+- **Migrating loaded instances across a reload whose struct changed.** Reopening the scene does it, by name; live instances keep their bytes.
 - **std.gpu:** the pipeline cache and pipeline statistics (E4, E5).
-- **The compute injection experiment.**
+- **The compute injection experiment**, and the built-in loop's `any()` skip.
 
 ### Phase 3: post-process materials
 
