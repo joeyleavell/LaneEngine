@@ -93,6 +93,36 @@ Fog fields are optional. Missing `fog_density` defaults to zero (off).
 `fog_albedo` uses normalized sRGB channels like `ambient`. See
 [Volumetric fog](../render/README.md#volumetric-fog) for units and filtering.
 
+## Colliders
+
+```lane
+var c = scene.default_collider(.capsule);   // .box, .sphere, .capsule, .mesh
+c.radius = 0.4;
+scene.set_collider(&w, e, c);               // clamped; clear_collider takes it off
+let p = scene.place_collider(&w, e);        // where it is in the world (centre, half, a..b, radius)
+```
+
+- **The component** (`collider.lane`): `Collider{ shape, center, half, radius, height, trigger,
+  layer }` by slot (`has_collider`, `colliders`), one per entity, like a light. `center` is in
+  the entity's space; the entity's world transform places it and its uniform scale scales it.
+  A capsule stands along local Y, `height` between its sphere centres. `.mesh` uses the
+  entity's own mesh as static triangles. A trigger reports what enters and leaves and blocks
+  nothing; `layer` (0..30) is the bit queries mask by.
+- **Why built in, not reflected.** Reflected components hold up to 12 numbers per entity,
+  with no enums, vectors or bools, and only the game that registers them knows them. A
+  collider needs a shape enum, vectors and a flag, and the engine itself must read it: the
+  editor draws it, `eng.collision.authoring` builds a level from it, and tools query it
+  without a game loaded. So it is a built-in component with its own storage, Inspector
+  section, gizmos and undo, as lights are. Games read colliders through `eng.collision`, never
+  through the scene inside their fixed step.
+- **Prefabs.** An instance takes its prefab's collider (or lack of one) until it changes it;
+  the change is one override bit for the whole collider, `OVER_COLLIDER`. Snapshots, undo
+  and duplicates copy it.
+- **Files.** `"collider": { "shape": "box", "center": [0, 0.5, 0], "half": [2, 0.5, 1],
+  "trigger": false, "layer": 0 }`; `radius` for spheres and capsules, `height` for
+  capsules. An unknown shape or a layer above 30 is `bad_schema`. Files without colliders load
+  as before (still version 1).
+
 ## `.lscene` format
 
 Human-readable JSON (`SCENE_VERSION = 1`) parsed with `eng.asset.json` and
@@ -177,6 +207,7 @@ first, then parented).
 - `scene.lane`: `World`, `Entity`, side tables, ordered hierarchy, visibility, meshes, materials, assets, snapshots.
 - `transform.lane`: quaternion wrappers, YXZ Euler conversion, transform access, world/scene bounds.
 - `sync.lane`: `pack_material`, `object_of`, `bind_render`, `mount_asset`, `spawn_asset_instances`, `sync_render`.
+- `collider.lane`: `Collider`, `set_collider`/`clear_collider`/`collider_of`, `place_collider`.
 - `light.lane`: `Light`, `Environment`, `set_light`/`clear_light`/`light_of`, `active_sun`, the light sync, `apply_environment`.
 - `io.lane`: `.lscene` JSON `write_json` / `read_json` and `save_file` / `load_file`.
 - `tests.lane`, `tests_lights.lane`, `tests_models.lane`: `lane test eng/scene` and `lane test --native eng/scene` (the light sync test makes a headless lit renderer and reads a frame back; the model tests convert `samples/model/data/textures.glb` and save and load its materials, and cut an alpha-tested block out of a frame and its shadow).
@@ -198,7 +229,7 @@ Use component_id and has_component, add_component, remove_component and set_fiel
 
 ## Prefabs
 
-prefab.lane. set_prefab marks an entity as a definition others can be based on. set_base(w, e, base) bases e on a prefab: e takes its components (mask and values) and its look (mesh, material, scale) with no overrides, and NO_ENTITY unlinks it. A prefab based on another is a variant; cycles are refused (derives_from). Edit instances with the ordinary setters and call apply_prefabs once per frame and after loading: it copies each base into its instances where they do not override it, bases before instances, and notes new overrides. An override is any change to an instance's value (Components.over: bit i for values[i], then OVER_MESH, OVER_MATERIAL, OVER_SCALE); setting it back to the base's value ends it. revert drops every override. field_overridden and base_value serve the Inspector. Components follow the base: an instance cannot add or remove them.
+prefab.lane. set_prefab marks an entity as a definition others can be based on. set_base(w, e, base) bases e on a prefab: e takes its components (mask and values) and its look (mesh, material, scale) with no overrides, and NO_ENTITY unlinks it. A prefab based on another is a variant; cycles are refused (derives_from). Edit instances with the ordinary setters and call apply_prefabs once per frame and after loading: it copies each base into its instances where they do not override it, bases before instances, and notes new overrides. An override is any change to an instance's value (Components.over: bit i for values[i], then OVER_MESH, OVER_MATERIAL, OVER_SCALE, OVER_COLLIDER); setting it back to the base's value ends it. revert drops every override. field_overridden and base_value serve the Inspector. Components follow the base: an instance cannot add or remove them.
 
 apply_prefabs tells an edit from a base change by what each instance last copied, World.seen, kept outside Components so snapshots and undo entries stay small. Put a whole Components back with set_components (undo, duplicate), which resyncs it; restore_snapshot and read_json resync too.
 
