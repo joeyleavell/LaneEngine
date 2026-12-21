@@ -78,6 +78,11 @@ in step.
   `seed`, `device`; `rebuild: true` compiles the recipes first (after editing their
   `.lane` files) and, when they do not compile, returns `{"compiled": false,
   "diagnostics": [...]}` with the compiler's file, line, column, code and message.
+  - A sound recipe's ([eng.synth](../../eng/synth/README.md)) picture is its waveform, its
+    spectrogram (30 Hz to 20 kHz, log) and its loudness over time; the reply has its
+    numbers (`seconds`, `peak_db`, `rms_db`, `lufs`, `clipped_samples`, `onset_s`,
+    `tail_s`, `centroid_hz`, `energy` bands, `lr_correlation`, `loop_seam`) and what each
+    row of the picture shows.
   - A texture recipe's sheet is 4 x 2 tiles of 256: base color, normal, roughness,
     metalness; occlusion, emissive, the material on a lit sphere, on a lit plane (the
     material viewer's preview renderer).

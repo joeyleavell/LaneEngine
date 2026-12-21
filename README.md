@@ -13,6 +13,15 @@ Build with `..\Lane\bin\lane.exe build <project dir>`.
 The pre-commit hook in `.githooks` runs `lane fmt` on the staged `.lane` files (Lane's canonical
 layout) and stages the result. Turn it on in a clone with `git config core.hooksPath .githooks`.
 
+## Sound
+
+[eng.audio](eng/audio/README.md) mixes 256 voices (3D: distance, pan, cones, Doppler) through
+WASAPI; [eng.synth](eng/synth/README.md) makes sound effects and songs from Lane recipes,
+baked to `.wav` by the asset database; games play them through `game.Audio` and scenes
+place them with sound emitters ([eng.game](eng/game/README.md#sound),
+[eng.scene](eng/scene/README.md#sound-emitters)). [samples/sound](samples/sound/README.md)
+has an FPS's effects, two songs and a walk among emitters.
+
 ## Gameplay and Arena
 
 [Running gameplay handoff](docs/gameplay.md) | [Sample games: Arena and Spin](samples/games/README.md)

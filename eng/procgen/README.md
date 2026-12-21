@@ -283,6 +283,29 @@ the files):
 - With Vulkan's validation layer and synchronization validation on (`procbake
   --validation`, the editor's `--validation`), baking and the previews report nothing.
 
+## Sound recipes
+
+Sounds and music are recipes too (`pg.sound`): an `fn` that writes a sound with
+[eng.synth](../synth/README.md), with parameters in a struct as texture recipes declare
+theirs (f32 and u32 with `@range`, shown as sliders). The baker gives it a `synth.Sound` at
+48 kHz with the `.lproc`'s seed and an arena; it calls `synth.begin` with its length and
+channels and writes samples (or builds a song and renders it).
+
+```lane
+fn shot_sound(s: *synth.Sound, p: *const void) { shot(s, ptr_cast(Shot, p)); }
+pg.sound(Shot, r, "gunshot", Shot{ .. }, shot_sound);
+```
+
+Baking `<stem>.lproc` writes `<stem>.wav` beside it (16-bit PCM, mono or stereo; the bake's
+stamp in an `lprc` chunk, which eng.assetdb reads to know it is current; a `smpl` loop for
+songs that loop). `synth.fail(s, why)` (a pattern that does not parse, say) makes the bake
+fail with that message. Sounds bake on the CPU, on the baker's thread. `bake_asset` answers
+with the sound's numbers (length, peak, LUFS, clipping, onset, tail, brightness, bands) and
+a picture (waveform, spectrogram, loudness); `procbake` prints the same numbers and writes
+the picture to `<project>\.cache\sound-previews\<stem>_preview.png`. The examples are in
+[samples/sound](../../samples/sound/README.md). A library built before sound recipes (its
+registry's api is not `REGISTRY_API`) is refused with "build it again" rather than read.
+
 ## Mesh recipes
 
 Meshes come from code too, two ways, both recipes with parameters (`.lproc` files, live

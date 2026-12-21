@@ -167,6 +167,31 @@ mix, is a few microseconds (one `GetCurrentPadding`).
   inconsistent files are refused (`WavError`).
 - `tests.lane`: `lane test eng/audio`.
 
+## OGG Vorbis
+
+Evaluated for the audio milestone, not written. What it would take, in Lane, with no
+libraries:
+
+- **A decoder** (to load `.ogg`): Ogg pages and CRC, the three Vorbis headers, codebook
+  unpacking (Huffman trees and lattice/tessellated VQ), floor type 1, residue types 0–2,
+  channel coupling, the inverse MDCT and windowed overlap-add. stb_vorbis does it in about
+  5,000 lines of C, a third of them for seeking and push-mode APIs we would not need: about
+  2,000–2,500 lines of Lane, a few days of work. The hard part is testing: it needs
+  reference files from another encoder, and there is none here without downloading one.
+- **An encoder** (to bake `.ogg`): everything above in reverse, plus the part that makes
+  Vorbis good: a psychoacoustic model, floor fitting, residue quantisation against tuned
+  codebooks and bitrate management. libvorbis is about 20,000 lines; a minimal encoder with
+  fixed codebooks and a crude floor would be 1,500–2,500 lines and sound worse than a
+  reference encoder at the same size. Weeks to make it good.
+- **What it buys**: size. A minute of 48 kHz stereo is 11.5 MB as 16-bit WAV, about 1 MB as
+  Vorbis. An FPS with a few loops of music and a hundred effects is tens of MB of WAV:
+  acceptable today. The mixer decodes every sound whole into its pool, so Vorbis would not
+  save memory until streaming exists.
+
+So it is not reasonable for this milestone. Cheaper steps, in order: IMA ADPCM in `.wav`
+(4:1, a page of Lane for each direction, decoded at load), then streaming long sounds from
+disk, then a Vorbis decoder if packaged size matters.
+
 ## Limits
 
 - 256 voices, 3 groups, stereo output; sounds are mono or stereo.
@@ -180,7 +205,7 @@ mix, is a few microseconds (one `GetCurrentPadding`).
 - A shorter device buffer (now `buffer_ms` 100) and latency, measured against underruns.
 - Streaming: music and long ambiences decoded a block ahead into a ring per voice instead
   of the pool, so a sound need not fit in memory.
-- OGG Vorbis and Opus decoding in Lane (in the asset baker, or streamed).
+- Smaller files (see OGG Vorbis below): IMA ADPCM first.
 - 3D: distance filtering (a one-pole low-pass per voice), occlusion, HRTF.
 - Effects: per-group filters (biquads), a send to a reverb, ducking music under dialogue.
 - Voice stealing by priority and audibility, and virtual voices that keep their cursor
