@@ -161,6 +161,20 @@ Viewport clicks and material drops use the unjittered object ID at the pointer.
 The result arrives two frames later. Empty space clears selection. Light icons
 and transform handles still respond immediately.
 
+Use **Add** > **Fog volume** for a box at the camera target, or expand
+**Fog volume** in an entity's Inspector to attach one to a moving object.
+Select a box or sphere, then adjust its bounds with the transform gizmo and
+**Half size** or **Radius**. The selected wireframe is blue for added fog and
+orange for **Subtract fog**, which carves a clearing. **Soft edge** blends
+the boundary. Albedo controls scattered light and emission adds light within
+the volume.
+
+Raise **Strength** under **Animated 3D noise** to see variation. **Tile size**
+sets the repeat distance. **Wind** controls motion along the three world axes.
+Set it to zero to freeze the pattern. **Erosion** opens gaps and **Turbulence**
+adds finer detail. Local volumes work with global density at zero. Save with
+Ctrl+S. A scene supports up to 32 volumes.
+
 In **Render Settings** > **Volumetric fog**, set **Density** to 0.022 to try the
 Sponza sample's fog, or to zero to turn fog off. **Base height** is world Y.
 Set **Height falloff** to zero for uniform fog. **Fog distance** limits how far
