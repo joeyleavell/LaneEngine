@@ -153,9 +153,11 @@ With `Desc.procgen` (the editor sets it for a project whose `project.lane` build
   every `.lproc` is asked again. `Desc.recipes` registers recipes of the program itself
   instead (tests, tools): nothing is built.
 - **A `.lproc` job** bakes it (`bake.bake_file`). The `.lmat` it writes holds a
-  `"procgen"` member with the recipe, the library's hash and the `.lproc`'s hash; a job
-  whose output already says so bakes nothing (`ProcInfo.baked` false), so opening a
-  project re-bakes only what changed. A failed bake (an unknown recipe or parameter, no
+  `"procgen"` member with the recipe, its code's hash (`bake.recipe_hash`: a texture
+  recipe's SPIR-V, which is the same function as its CPU code, its defaults, size and
+  depth; a mesh recipe's library) and the `.lproc`'s hash; a job whose output already says
+  so bakes nothing (`ProcInfo.baked` false), so opening a project, or saving one recipe,
+  re-bakes only what changed. A failed bake (an unknown recipe or parameter, no
   library) fails the record with the reason.
 - `recipe_status(db)`: the last build (ok, errors, its time, the coordinator's
   diagnostics JSON); `rebuild_recipes(db)`; `recipe_desc(db, name, out)` and
