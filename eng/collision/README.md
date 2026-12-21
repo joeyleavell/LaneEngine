@@ -240,4 +240,28 @@ enemies the whole crowd converges on the player, where every shot starts.
 The grid batch's two loops cost the slowest lane: a lane whose shape reaches more cells,
 or crowded ones, holds the gang. The tree's walk is one uniform loop for the gang.
 
+## Not yet: rigid bodies (design note)
+
+Dynamics (stacking, joints, a solver) are out of this milestone. When a game needs them,
+build them on this module, in the same style:
+
+- **Bodies are rows**: position, rotation, linear and angular velocity, inverse mass and
+  inverse inertia (diagonal, local) as eng.table columns; shapes are this module's
+  (spheres, capsules, boxes; static level geometry as the level).
+- **Step order**, all fixed-step and allocation-free: integrate velocities (gravity),
+  broad phase (the grid, bodies' swept bounds so fast bodies are caught), narrow phase
+  into a contact buffer (point, normal, depth, the two rows), sorted by (row, row,
+  feature) so solving order is a function of the state, then a sequential-impulse
+  solver (a fixed number of iterations, warm-started from the last step's contacts
+  matched by that key), integrate positions, then push out what is left over (split
+  impulses or a small position correction).
+- **Determinism** is the same contract as the queries: contacts in a defined order and a
+  fixed iteration count give the same bits at every lane count. Solving is sequential by
+  nature; batch it by graph colouring (contacts that share no body in one SPMD pass),
+  with the colouring itself computed in a defined order.
+- **What it needs first**: contact generation with depth and a contact point (these
+  tests give the first time of contact and a normal, not penetration depth), a box
+  query shape, and sleeping (bodies at rest leave the solver).
+- Joints come after contacts, as more rows in the same solver.
+
 Run `lane test eng/collision`.
