@@ -1,12 +1,25 @@
 # Breach
 
-A small, fast arena shooter at night. Hold a walled yard against waves of drones that circle, charge their eye, and fire bolts at you. The rifle is the centrepiece: hip fire and a red dot sight, layered recoil, spread that blooms, sway, bob, a landing dip, a muzzle flash that lights the yard, tracers, sparks, bullet holes, hit markers and a reload with real timing. It was built by an AI agent in one session as a test of LaneEngine and Lane for making games; [FEEDBACK.md](FEEDBACK.md) is what it found.
+A small, fast arena shooter at night. Hold a walled yard against waves of drones that circle, climb and dive, charge their eye, and fire bolts at you. A balcony runs along the yard's north wall, 3.2 m up: take the stairs, the ramp or a stack of ledges to it, fight from above, and drop off its edge when it gets hot. The rifle is the centrepiece: hip fire and a red dot sight, layered recoil, spread that blooms, sway, bob, a landing dip, a muzzle flash that lights the yard, tracers, sparks, bullet holes, hit markers and a reload with real timing. It was built by an AI agent in one session as a test of LaneEngine and Lane for making games; [FEEDBACK.md](FEEDBACK.md) is what it found.
 
 | | |
 |---|---|
 | ![Hip fire](docs/hip_fire.jpg) Hip fire at a crate: tracer, sparks, the muzzle flash lighting it, the crosshair opened by bloom. | ![Red dot](docs/red_dot.jpg) Down the sights: the dot drawn at infinity over a drone, seen only through the glass. |
 | ![Aimed fire](docs/aimed_fire.jpg) Aimed fire: the flash, its light on the rifle, a hit marker. | ![Reload](docs/reload.jpg) An empty reload: the rifle cants, the magazine drops out of frame. |
 | ![Hurt](docs/hurt.jpg) Hit by a bolt: the red edge, and a mark toward where it came from. | ![Dead](docs/dead.jpg) Taken down. R or a click plays again. |
+
+## The yard
+
+![The yard](docs/yard.jpg)
+
+| | |
+|---|---|
+| ![Stairs](docs/stairs.jpg) Up the stairs to the balcony. | ![Balcony](docs/balcony.jpg) The yard from the balcony, a drone below. |
+| ![From above](docs/from_above.jpg) A kill below the balcony; a bolt comes up at you. | ![Drop](docs/drop.jpg) Off the edge: a 3.2 m drop. |
+
+- **The balcony:** a 24 m deck 3.2 m up along the north wall, on columns, with room to fight underneath it. Rails flank the stairs' head; the rest of its edge is open to drop from (no fall damage; the landing dips the view 5 cm).
+- **Ways up:** stairs in the middle (13 steps; they collide as their slope, see below), a 20-degree ramp at the east end, and at the west end stacks of one, two and three 0.8 m blocks against the deck: ledges a jump (5.6 m/s, 0.92 m high) climbs and a walk does not.
+- **Drones** hold a height relative to the player's feet, from 2.5 m below to 4.5 m above, and pick a new one after every shot. On the ground they come from above; on the balcony they come from both sides of it. Measured by `tools/fight.py --balcony` (the bot fighting from the balcony): the nearest drone was below the player's feet 32 to 41% of the time, from 2.2 m under to 4.8 m over. They circle a point of open air in front of the player, kept off the walls and out from under the deck, so the balcony never pins them where they cannot be shot.
 
 ![The standalone game](docs/player.jpg)
 
@@ -39,7 +52,7 @@ These numbers come from the running game through the editor's tools ([tools/feel
 | Viewmodel kick | the rifle snaps back 3.9 cm and rises 3.9 degrees on its own critically damped spring (24/s), apart from the camera. |
 | Spread | the first shot after 0.3 s of rest is tight (0.28 degrees at the hip, 0.01 aimed); full auto blooms 0.3 degrees a shot to 4.4 at the hip, 0.95 aimed; moving adds up to 1.6 (0.4 aimed), the air 3.0. It settles in about a second. |
 | Reload | from 1 round: the magazine is in at 1.18 s, done at 1.91 s, 31 rounds (30 + the chambered one). From empty: in at 1.55 s, done at 2.50 s, 30 rounds. A trigger pull on an empty magazine clicks and starts it. |
-| Movement | full speed (6.2 m/s) in 0.09 s; walk bob 4.4 cm of head travel; a jump peaks at 0.78 m and lands after 0.59 s with a 2.5 cm dip that settles in 0.38 s; a 96-pixel flick leaves the rifle 5.8 degrees behind the mouse, back within 0.27 s. |
+| Movement | full speed (6.2 m/s) in 0.09 s; walk bob 4.4 cm of head travel; a jump peaks at 0.92 m; a landing from a jump dips the view about 2.5 cm, from the balcony 5 cm, settling in under 0.4 s; stairs and the ramp climb at about 5.4 m/s along the ground and are walked down without leaving them; a 96-pixel flick leaves the rifle 5.8 degrees behind the mouse, back within 0.27 s. |
 
 The red dot is drawn by the HUD at the screen position of the aim direction a kilometre out, and only while that point lies inside the projected glass of the sight, so the dot holds on target while the rifle sways, bobs and kicks around it (a parallax-free sight).
 
@@ -58,6 +71,8 @@ The engine draws the viewmodel with the scene's FOV (it has no viewmodel pass), 
 | Level | [scenes/breach.lscene](scenes/breach.lscene) | Made through the editor's tool commands: [tools/yard.py](tools/yard.py) prints them, [tools/editor_pipe.py](tools/editor_pipe.py) runs them on an editor of its own (`--pipe breach`). |
 
 Conventions the scene follows:
+- The balcony, stairs, ramp, rails and blocks are under the **Upper** entity, their box colliders on them or on children (the stairs' and the ramp's slopes are turned children).
+- The stairs collide as their slope, as most games' stairs do. With a box a step, eng.collision's character climbs them, but walking down at speed it rides each step's edge, whose normal is too steep to stand on, and leaves the stairs like a ski jump: from the top it landed 3 m down the flight ([FEEDBACK.md](FEEDBACK.md)).
 - One entity has the **Player** component (where the player starts and faces). **Gun**, **Recoil** and **Spread** sit on entities of their own (under it): an entity holds at most 12 numbers of components.
 - **Spawn** entities are where drones come in; **Waves** tunes them.
 - The **Viewmodel** entity is posed by the game; its children are found by name: `Magazine`, `Flash`, `Muzzle light` (its intensity is the flash's peak), `Lens` (the sight's centre).
@@ -65,17 +80,18 @@ Conventions the scene follows:
 
 ## Tests
 
-`lane test src` in this folder: 9 tests at lane counts 4, 8, 16 and 64, about 16 s.
+`lane test src` in this folder: 14 tests at lane counts 4, 8, 16 and 64, about 40 s.
 
 - The rifle: ADS eases in over 120 ms and narrows FOV, sensitivity and speed; the rate is exact and recoil climbs then recovers to its kept part; the first shot is tight, sustained fire and movement bloom it, aiming tightens it; a reload is faster with a round chambered, the magazine goes in part way and nothing fires meanwhile.
 - The camera's frame and `atan2` agree.
 - A yard built in code: a perfect aim clears a wave and the next is bigger; bolts hurt, health comes back after a while, death ends the run and R restarts it; the same inputs give the same digests.
+- The ways up, on the balcony's shapes built in code: up the stairs and back down without leaving the ground a single step; up the ramp and down without bouncing off it; a 0.8 m block stops a walk and a jump climbs it, block by block to the balcony; a drop off the edge lands with a cue and a dip that settles, and no damage; drones come over and under a player on the balcony.
 - The shipped scene: it configures with every template found, the start is clear, a perfect aim clears two waves, and the posed viewmodel sits in front of the eye.
 
 ## Tools
 
 Scripts in [tools](tools) play the game through the editor's pipe, on an editor of their own:
-- `fight.py [SECONDS] [--die]`: an agent's game: aims with `look_to_drone`, aims down the sights, fires in bursts, reloads, and screenshots the moments that matter. `--die` stops fighting after wave 1 to check death and restart. 45 s of play takes about 9 s.
+- `fight.py [SECONDS] [--die] [--balcony]`: an agent's game: aims with `look_to_drone`, aims down the sights, fires in bursts, reloads, and screenshots the moments that matter; it reports where the drones were over or under the player. `--die` stops fighting after wave 1 to check death and restart; `--balcony` walks up the stairs and fights from there. 45 s of play takes about 9 s.
 - `feel.py`: the measurements above.
 - `yard.py`: the level's commands.
 

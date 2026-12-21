@@ -86,18 +86,33 @@ No compiler bugs and no refusals of valid code, so there is no repro to file.
   - The `save_scene` description says relative paths go to `scenes/`.
   - The comment that Lane has no `tan`.
 
+### Verticality: the balcony, stairs, ramp, ledges and drops
+
+A second pass gave the yard a balcony 3.2 m up, with stairs, a ramp, jump-up ledges and open edges, and made the drones use the height. Tests on the balcony's shapes built in code (`stage` in src/tests.lane) and tool-driven walks found these:
+
+- **Stairs down are a ski jump with a box per step.** `move_character` climbs 13 steps of 0.246 m without leaving the ground. Walking down at 6.2 m/s, though, the capsule rides the top step's edge. The edge's normal is steeper than `slope`, so the controller reports not grounded and stops settling, and the player sails down the flight: airborne from z -11.8 to -6.9, landing 3 m below. It settles only a step's worth (0.35 m), and only while grounded. A "stick to ground" probe in the game (`move_character` straight down 0.45 m) didn't help, because it lands on the same edge. The fix that works is the one most games use: the steps are visual and the collider is the slope. A built-in snap-to-ground for walking down, one that treats a step edge under the capsule as ground when there is walkable ground within `step` below it, would make real step colliders usable.
+- **My own velocity feedback slowed every climb.** I took the next step's velocity from the distance the controller actually moved, so every step or slope that cost some ground fed back, and the player crawled up stairs at 2 to 4 m/s. Keeping the walk's velocity unless `Move.blocked` gives a steady 5.4 m/s up stairs and ramps. The controller's README could say that `feet` delta is not a velocity to feed back.
+- **A sweep that starts in contact hits at t = 0, and my drone slide stopped dead there.** A drone that touched the top of a barrier froze in place for the rest of the wave (in the flat yard too; the balcony fight exposed it: a bot shot at it 301 times through the deck). Sliding the rest of the motion along the contact plane, and moving freely when a sweep starts inside something, fixed it. A `collision.slide_sphere`, the character controller's slide for spheres without the walking rules, would save every game writing this.
+- **Drones orbiting the player get pinned when the player is against a wall.** On the balcony, half of each drone's orbit is behind the north wall or under the deck. They now circle a point of open air in front of the player and are kept out from under the deck. This is game logic, but an "open air" query (the nearest point not inside the level, or a coarse occupancy grid) would help any flying AI.
+- **The ramp worked first time** both ways, grounded every tick, using a rotated box collider on a turned child entity. So did jumping onto 0.8 m blocks and the 3.2 m drop, whose landing cue and dip settled as expected.
+- **Authoring slopes is arithmetic.** A sloped box collider needs its centre pushed down along the turned normal by half its thickness, a child entity for the rotation (a collider takes its entity's rotation), and the same numbers again in the test's level. The editor has no "box from these corners" or "slope between two points".
+- **`asset_status` says ready a few frames before `create_entity` can place the model.** 10 of 197 scene commands failed with "not converted yet" after the poll. The runner now retries that error.
+- **Timing scripted walks in ticks is easy to get wrong** (100 ticks at 6.2 m/s is 5.2 m, not 10). I chased a "stuck at the stairs" bug that was my arithmetic. A `play_step` option to run until a value condition (`until: {"feet.y": ">= 3.1"}`) would make scripted routes robust.
+
 ## 4. The top 10 improvements, ranked
 
-1. **A first-person camera path:** view roll, a configurable near plane, interpolated `pose`/`view` (pass `alpha`), and a viewmodel pass with its own FOV and depth range. Every FPS needs this, and the workaround here (scaling the rifle about the eye) only goes so far.
-2. **Reload the whole game DLL, or say plainly that only the step reloaded.** Presentation is where feel gets tuned, and a silent "ok" on a reload that changed nothing costs the most time.
-3. **Rebuild a stale game when the editor opens a project, and make `lane build` and the editor agree on which build is current.** Opening the editor should never run yesterday's code.
-4. **Make `--commands` (and every tool) wait for the asset database, or add `wait_assets`.** Headless scene building failed 85% of its commands for this reason.
-5. **One input layer shared by the editor and the player, with game-declared actions** (reload, sprint, crouch, wheel). It prevents player/editor drift like the missing mouse look and gives games keys beyond the fixed six.
-6. **Particles, decals and transparency in the renderer.** Sparks, holes, smoke, glass and soft flashes are the vocabulary of a shooter; rows of opaque boxes are a stand-in.
-7. **`scene.row_refs(world, entity)`** that resolves a model's child mesh and binds hidden templates. Every sample reimplements it, and two of its failure modes are silent.
-8. **Lift the per-entity cap on reflected components, or report it clearly** ("Gun needs 10 numbers; this entity has 9 of 12"). Tuning a weapon wants one entity with all its knobs.
-9. **Let `fn` code call `spmd fn`s with uniform arguments (uniform result), and add a pointer dereference.** These remove the duplicated pack/quaternion helpers and the `slice(p, 1)[0]` idiom.
-10. **Small library gaps:** `atan2` and `fract` in Lane, more than one font size for HUDs, `table.remove_row`, and a stamp per recipe (not per library) for baked assets, so editing one recipe doesn't churn every `.glb`.
+1. **Character controller: snap to ground when walking down, and a sphere slide for flyers.** Real step colliders sail off at speed, and every flying AI has to write its own slide (mine froze drones for a whole wave until a balcony exposed it).
+2. **A first-person camera path:** view roll, a configurable near plane, interpolated `pose`/`view` (pass `alpha`), and a viewmodel pass with its own FOV and depth range. Every FPS needs this, and the workaround here (scaling the rifle about the eye) only goes so far.
+3. **Reload the whole game DLL, or say plainly that only the step reloaded.** Presentation is where feel gets tuned, and a silent "ok" on a reload that changed nothing costs the most time.
+4. **Rebuild a stale game when the editor opens a project, and make `lane build` and the editor agree on which build is current.** Opening the editor should never run yesterday's code.
+5. **Make `--commands` (and every tool) wait for the asset database, or add `wait_assets`.** Headless scene building failed 85% of its commands for this reason.
+6. **One input layer shared by the editor and the player, with game-declared actions** (reload, sprint, crouch, wheel). It prevents player/editor drift like the missing mouse look and gives games keys beyond the fixed six.
+7. **Particles, decals and transparency in the renderer.** Sparks, holes, smoke, glass and soft flashes are the vocabulary of a shooter; rows of opaque boxes are a stand-in.
+8. **`scene.row_refs(world, entity)`** that resolves a model's child mesh and binds hidden templates. Every sample reimplements it, and two of its failure modes are silent.
+9. **Lift the per-entity cap on reflected components, or report it clearly** ("Gun needs 10 numbers; this entity has 9 of 12"). Tuning a weapon wants one entity with all its knobs.
+10. **Let `fn` code call `spmd fn`s with uniform arguments (uniform result), and add a pointer dereference.** These remove the duplicated pack/quaternion helpers and the `slice(p, 1)[0]` idiom.
+
+Also worth doing, below the cut: `atan2` and `fract` in Lane, more than one HUD font size, `table.remove_row`, a stamp per recipe for baked assets, and a `play_step` that runs until a condition.
 
 ## What I changed in the engine along the way
 
