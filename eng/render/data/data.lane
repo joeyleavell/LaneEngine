@@ -110,11 +110,11 @@ pub struct Object
 }
 
 // ---------------------------------------------------------------------------
-// Materials: 16 bytes. Factors, and bindless texture and sampler indices.
+// Materials: 96 bytes. Factors, and bindless texture and sampler indices.
 //
 // A texture index is gpu.texture(image) (the bindless array's index, never
 // 0); 0 means none. The renderer replaces 0 before a row reaches the GPU
-// (render.add_materials, add_asset): base color and metallic-roughness by a
+// (render.add_materials, add_asset): color, emission, ORM and occlusion by a
 // 1x1 white texture, the normal map by a flat one, the sampler by its
 // default (linear, repeat, anisotropic). So the G-buffer stage samples every
 // map of every material without a branch.
@@ -128,10 +128,74 @@ pub packed struct MaterialParams : u32
     roughness: u8,   // factors, as glTF's roughnessFactor and metallicFactor
     metalness: u8,
     sampler: u8,     // bindless sampler index (0: the renderer's default)
-    // 0: opaque. Otherwise alpha-tested (glTF's alphaMode MASK) and drawn with both
-    // faces: a fragment whose base color alpha is below alpha_cutoff / 255 is discarded
-    // (in the G-buffer and in every shadow map)
+    // 0: opaque. Otherwise alpha-tested (glTF alphaMode MASK): a fragment whose base color alpha is
+    // below alpha_cutoff / 255 is discarded (in the G-buffer and in every shadow map)
     alpha_cutoff: u8,
+}
+
+// RGBA16_UNORM. R stores 8 bits of metalness, 7 of baked visibility and an unlit bit.
+// GBA store HDR emission as square roots, with a range of 0..65536.
+pub spmd fn metallic(pixel: varying f32x4) -> varying f32
+{
+    return f32(u32(round(pixel.x * 65535.0)) & 255) / 255.0;
+}
+
+pub spmd fn baked_visibility(pixel: varying f32x4) -> varying f32
+{
+    return f32((u32(round(pixel.x * 65535.0)) >> 8) & 127) / 127.0;
+}
+
+pub const TWO_SIDED: u32 = 1;
+pub const UNLIT: u32 = 2;
+
+// Each map has its own KHR_texture_transform. Scale and offset are half pairs.
+pub struct MapUV
+{
+    scale: u32 = 0x3C003C00,
+    offset: u32 = 0,
+    rotation: f32 = 0.0,
+}
+
+pub fn map_uv(scale: f32x2, offset: f32x2, rotation: f32) -> MapUV
+{
+    return { scale = pack_half2(scale), offset = pack_half2(offset), rotation = rotation };
+}
+
+pub spmd fn mapped_uv(t: varying MapUV, uv: varying f32x2) -> varying f32x2
+{
+    let p = uv * unpack_half2(t.scale);
+    return p * cos(t.rotation) + f32x2(-p.y, p.x) * sin(t.rotation) + unpack_half2(t.offset);
+}
+
+pub struct Surface
+{
+    emissive_map: u16 = 0,
+    occlusion_map: u16 = 0,
+    emissive: u32 = 0,   // linear RGB9E5
+    intensity: f32 = 1.0,
+    normal_scale: f32 = 1.0,
+    strength: f32 = 1.0,
+    base_uv: MapUV,
+    normal_uv: MapUV,
+    mr_uv: MapUV,
+    emissive_uv: MapUV,
+    ao_uv: MapUV,
+}
+
+pub fn default_surface() -> Surface
+{
+    let uv = map_uv(f32x2(1.0), f32x2(0.0), 0.0);
+    return {
+        base_uv = uv,
+        normal_uv = uv,
+        mr_uv = uv,
+        emissive_uv = uv,
+        ao_uv = uv,
+        normal_scale = 1.0,
+        strength = 1.0,
+        intensity = 1.0,
+        ..
+    };
 }
 
 pub struct Material
@@ -140,22 +204,24 @@ pub struct Material
     params: MaterialParams,
     base_color_map: u16,    // sRGB color (BC7): times base_color
     normal_map: u16,        // tangent-space X and Y (BC5); Z is rebuilt
-    metal_rough_map: u16,   // roughness in X, metalness in Y (BC5 of glTF's G and B)
-    _pad: u16,
+    metal_rough_map: u16,   // linear ORM, roughness in G and metalness in B
+    flags: u16 = 0,
+    surface: Surface,
 }
 
-// Alpha-tested materials (MaterialParams.alpha_cutoff) draw both faces and
-// discard, which the rest should not pay for: when any is loaded, each pass
+// Masked and double-sided materials use the no-cull pipeline with discard.
+// When any is loaded, each pass
 // that draws objects draws its list twice, once per kind, and each draw's
 // vertex stage sends the other kind's triangles outside the view (outside_clip).
-pub const DRAW_ALL: u32 = 0;      // no alpha-tested materials: one draw
+pub const DRAW_ALL: u32 = 0;      // only single-sided opaque materials
 pub const DRAW_OPAQUE: u32 = 1;   // back faces culled, no discard
-pub const DRAW_MASKED: u32 = 2;   // both faces, discarding below the cutoff
+pub const DRAW_MASKED: u32 = 2;   // face and alpha tests in the fragment stage
 
 // Whether draw `draw` leaves out an object with material m.
 pub spmd fn skips(draw: uniform u32, m: varying Material) -> varying bool
 {
-    return draw != DRAW_ALL && (m.params.alpha_cutoff != 0) != (draw == DRAW_MASKED);
+    return draw != DRAW_ALL
+        && (m.params.alpha_cutoff != 0 || (u32(m.flags) & TWO_SIDED) != 0) != (draw == DRAW_MASKED);
 }
 
 // A clip-space position outside every clip plane but the near and far ones: a
@@ -165,18 +231,20 @@ pub spmd fn outside_clip() -> varying f32x4 { return f32x4(2.0, 2.0, 0.5, 1.0); 
 
 // The base color's alpha at uv (fragment stages: implicit LOD) is below the
 // material's cutoff: the fragment is cut out.
-pub spmd fn cut_out(m: varying Material, uv: varying f32x2) -> varying bool
+pub spmd fn cut_out(m: varying Material, uv: varying f32x2, front: varying bool) -> varying bool
 {
     let smp = bitcast(sampler, u32(m.params.sampler));
     let base = bitcast(tex2d<f32x4>, u32(m.base_color_map));
-    let alpha = unpack_rgba8(m.base_color).w * sample(base, smp, uv).w;
-    return alpha * 255.0 < f32(u32(m.params.alpha_cutoff));
+    let alpha = unpack_rgba8(m.base_color).w
+        * sample(base, smp, mapped_uv(m.surface.base_uv, uv)).w;
+    return (!front && (u32(m.flags) & TWO_SIDED) == 0)
+        || alpha * 255.0 < f32(u32(m.params.alpha_cutoff));
 }
 
 // A material with factors only (the renderer gives it its default maps).
 pub fn material(base_color: f32x4, roughness: f32, metalness: f32) -> Material
 {
-    var m = Material{ base_color = pack_rgba8(base_color), .. };
+    var m = Material{ base_color = pack_rgba8(base_color), surface = default_surface(), .. };
     m.params.roughness = trunc(u8, u32(round(clamp(roughness, 0.0, 1.0) * 255.0)));
     m.params.metalness = trunc(u8, u32(round(clamp(metalness, 0.0, 1.0) * 255.0)));
     return m;
@@ -575,12 +643,12 @@ test "layouts"
     static_assert(size_of(Drawn) == 4, "Drawn");
     static_assert(size_of(DrawStats) == 32, "DrawStats");
     static_assert(size_of(Object) == 32, "Object");
-    static_assert(size_of(Material) == 16, "Material");
+    static_assert(size_of(Material) == 96, "Material");
     static_assert(size_of(LocalView) == 80, "LocalView");
     static_assert(size_of(LocalLight) == 32, "LocalLight");
     static_assert(size_of(MaterialParams) == 4, "MaterialParams");
     static_assert(offset_of(Material, base_color_map) == 8, "Material: maps after the factors");
-    static_assert(size_of(MaterialUpdate) == 24, "MaterialUpdate");
+    static_assert(size_of(MaterialUpdate) == 104, "MaterialUpdate");
     static_assert(
         size_of(DrawIndexed) == 20,
         "DrawIndexed is the GPU's indexed indirect draw: 5 u32",

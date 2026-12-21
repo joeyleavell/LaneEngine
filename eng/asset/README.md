@@ -15,7 +15,7 @@ let (first_row, placed) = render.add_instances(&r, &arena, &loaded.asset, first_
 | `format.lane` | The header, section table and records; `layout`; `open`, which validates a file's bytes and returns views into them (`Asset`) |
 | `convert.lane` | `.glb` → `.lasset` in memory: `convert(arena, pool, glb_bytes) -> Result` (bytes, stats) |
 | `textures.lane` | The converter's textures: which images the materials use, decoded, mip-mapped and compressed into the textures section |
-| `image_asset.lane` | Texture assets, a `.lasset` holding only a textures section: `convert_image(arena, pool, png_or_jpeg, role)` (BC7 sRGB for color, BC5 for normal and metallic-roughness maps, the full mip chain, PSNR of level 0 from sampled blocks) and `extract_texture(arena, asset, k)` (one texture of an asset, its blocks copied). `eng.assetdb` uses both |
+| `image_asset.lane` | Texture assets, a `.lasset` holding only a textures section: `convert_image(arena, pool, png_or_jpeg, role)` (BC7 sRGB for color, BC5 for normals and linear BC7 for ORM, the full mip chain, PSNR of level 0 from sampled blocks) and `extract_texture(arena, asset, k)` (one texture of an asset, its blocks copied). `eng.assetdb` uses both |
 | `cache.lane` | `load(arena, path)` for a `.lasset`; `load_or_convert(arena, pool, glb_path)`, `load_or_convert_in(..., dir)`, `load_or_convert_to(..., cache_path)`; `cache_path`, `make_dirs` |
 | `hash.lane` | The source hash a cache is checked with |
 | `verify.lane` | `verify(arena, pool, glb, asset)`: every triangle decoded (with the vertex stage's functions) against the source |
@@ -36,8 +36,8 @@ Little-endian. A header, a section table right after it, then sections, each at 
 | Offset | Type | Field | |
 |---|---|---|---|
 | 0 | u32 | magic | `0x5453414C`, the bytes `LAST` |
-| 4 | u32 | version | 2: this layout (1 had 8-byte materials and no textures) |
-| 8 | u32 | converter | 3: the converter's output version (3 writes alpha cutoffs). A cache from another converter is converted again |
+| 4 | u32 | version | 3 (96-byte materials). Reconvert older standalone assets from source |
+| 8 | u32 | converter | 4. A version mismatch rebuilds the source cache |
 | 12 | u32 | section_count | entries in the section table |
 | 16 | u32 × 2 | source_hash | the source `.glb`'s hash (`hash.lane`), low word first |
 | 24 | u32 × 2 | source_size | the source's size in bytes, low word first |
@@ -101,19 +101,23 @@ The first three are the renderer's vertex and index streams byte for byte (`eng.
 | 40 | u32 × 2 | _pad | 0 |
 | 48 | `data.Lod` × 4 | lods | each 12 bytes: first_index (u32, in the index section), index_count (u32), error (f32: object-space geometric error; 0 for LOD 0). Entries past lod_count are zero |
 
-**5. materials**: `data.Material` (16 bytes) per material, the renderer's row with the asset's own references in the map and sampler fields (`render.add_asset` rewrites them to bindless indices):
+**5. materials**: `data.Material` (96 bytes) per material, the renderer's row with the asset's own references in the map and sampler fields (`render.add_asset` rewrites them to bindless indices):
 
 | Offset | Type | Field | |
 |---|---|---|---|
 | 0 | u32 | base_color | RGBA8 factor (linear; R in bits 0–7, A in 24–31), from `baseColorFactor` |
 | 4 | u8 | params.roughness | `roughnessFactor` × 255 |
 | 5 | u8 | params.metalness | `metallicFactor` × 255 |
-| 6 | u8 | params.sampler | a `SamplerMode`: bits 0–1 wrap u, 2–3 wrap v (0 repeat, 1 clamp, 2 mirror), bit 4 nearest filtering; 5–7 zero. From the base color map's glTF sampler, else the normal map's, else the metallic-roughness map's; 0 (repeat, linear) without one |
-| 7 | u8 | params.alpha_cutoff | 0: opaque. glTF's `alphaMode` `MASK`: `alphaCutoff` (0.5 when absent) × 255, at least 1; the renderer discards fragments whose base color alpha is below it and draws both faces. `BLEND` converts as opaque |
+| 6 | u8 | params.sampler | a `SamplerMode`: bits 0–1 wrap u, 2–3 wrap v (0 repeat, 1 clamp, 2 mirror), bit 4 nearest filtering; 5–7 zero. From the base color map's glTF sampler, else the normal map's, then metallic-roughness, emission or occlusion in that order; 0 (repeat, linear) without one |
+| 7 | u8 | params.alpha_cutoff | 0: opaque. glTF's `alphaMode` `MASK`: `alphaCutoff` (0.5 when absent) × 255, at least 1; the renderer discards fragments whose base color alpha is below it. `BLEND` converts as opaque |
 | 8 | u16 | base_color_map | texture k + 1 in the textures section, 0: none (`baseColorTexture`) |
 | 10 | u16 | normal_map | the same (`normalTexture`) |
 | 12 | u16 | metal_rough_map | the same (`metallicRoughnessTexture`) |
-| 14 | u16 | _pad | 0 |
+| 14 | u16 | flags | bit 0 double sided, bit 1 unlit |
+| 16 | u16 x 2 | surface maps | emissive and occlusion, same indexing |
+| 20 | u32 | emissive | linear factor in RGB9E5 |
+| 24 | f32 x 3 | factors | emissive intensity, normal scale and occlusion strength |
+| 36 | 12 B x 5 | UV transforms | base, normal, metallic-roughness, emissive, occlusion. Each has half2 scale, half2 offset and f32 rotation in radians |
 
 A primitive without a material gets glTF's default (white, roughness 1, metallic 1, no maps), added as the last material.
 
@@ -130,7 +134,7 @@ A primitive without a material gets glTF's default (white, roughness 1, metallic
 
 | Offset | Type | Field | |
 |---|---|---|---|
-| 0 | u32 | format | 1 BC7 sRGB (base color), 2 BC7 linear (not written yet), 3 BC5 (normal maps; metallic-roughness) |
+| 0 | u32 | format | 1 BC7 sRGB (base color), 2 BC7 linear (ORM), 3 BC5 (normal maps) |
 | 4 | u32 | width | 1..16384 |
 | 8 | u32 | height | 1..16384 |
 | 12 | u32 | mip_count | 1..16, at most down to 1×1 (the converter writes every level) |
@@ -138,9 +142,9 @@ A primitive without a material gets glTF's default (white, roughness 1, metallic
 
 Level m is `max(width >> m, 1)` × `max(height >> m, 1)` texels: `ceil(w / 4) × ceil(h / 4)` 16-byte blocks, rows of blocks top to bottom (what `copy_buffer_to_image` reads with a zero row length). The converter writes the records, then every level of every texture in order, with no gaps; records are 80 bytes, so the first block is 16-aligned.
 
-- **BC7 sRGB** (base color): RGBA. The GPU decodes it to linear.
+- **BC7 sRGB** (base color and emission): RGBA. The GPU decodes it to linear.
 - **BC5** of a normal map: X and Y of the tangent-space normal (glTF's R and G), as unorm; Z is rebuilt (`sqrt(1 − x² − y²)`).
-- **BC5** of a metallic-roughness map: roughness (glTF's G) in the first channel, metalness (glTF's B) in the second; glTF's R (unused, or occlusion) is dropped.
+- **BC7 linear** preserves occlusion in R, roughness in G and metallic in B. A shared ORM image takes one texture. A separate occlusion map uses its red channel.
 
 ### Loading and validation
 
@@ -160,7 +164,7 @@ Level m is `max(width >> m, 1)` × `max(height >> m, 1)` texels: `ceil(w / 4) ×
 
 ### Textures
 
-The textures materials use (`baseColorTexture`, `normalTexture`, `metallicRoughnessTexture`) become the textures section, one texture per image and role (an image used as two roles is two textures). An image comes from its `bufferView`; its bytes decide PNG or JPEG (the `mimeType` is not trusted).
+The textures materials use (`baseColorTexture`, `normalTexture`, `metallicRoughnessTexture`, `emissiveTexture`, `occlusionTexture`) become the textures section, one texture per image and role (an image used as two roles is two textures). An image comes from its `bufferView`; its bytes decide PNG or JPEG (the `mimeType` is not trusted).
 
 ```
 plan     the materials' maps: probe each image's header (size, the memory decoding needs)
@@ -180,7 +184,8 @@ encode   one dispatch for every block of every level of every texture, straight 
 - **BC7** (`bc/bc7.lane`), for base color: mode 6 (one subset, RGBA endpoints of 7 bits + a p-bit, 4-bit indices) for every block: endpoints from the block's principal axis (power iteration on the 4×4 covariance), quantized with the better p-bit, indices by projection checked against the neighboring index, then two least-squares refits kept when better. An opaque block whose mode 6 error is above 256 (squared, summed over its 16 texels) also tries **mode 1** (two subsets of RGB, 6 bits + a shared p-bit, 3-bit indices) over the 4 partitions closest, in Hamming distance, to the split of its texels by its principal axis, each subset fitted the same way, and keeps the better. The bitstream is checked against the GPU: an RX 7900 XTX decodes every block within 1 of the CPU decoder (`bc/decode.lane`).
 - **BC5** (`bc/bc5.lane`), for normal maps (X, Y) and metallic-roughness maps (roughness, metalness): each channel's endpoints at its extremes in the 8-value mode, indices by rounding, one least-squares refit kept when better.
 - An image that cannot be read (no `bufferView`: a `uri`; neither PNG nor JPEG; a bad header) is dropped: its materials use the renderer's default for that map. One that fails to decode is filled with the map's neutral value (white; a flat normal). Both are counted in `Stats` (`textures_dropped`, `textures_failed`, `texture_message`); conversion goes on.
-- **Not converted:** `occlusionTexture`, `emissiveTexture`, `KHR_texture_transform`, `BLEND` (converted as opaque: the G-buffer has no blending; `MASK` is converted, see the materials section), `doubleSided` (alpha-tested materials draw both faces, others the front), and texture coordinates other than `TEXCOORD_0` (a map on `texCoord` 1 is sampled with `TEXCOORD_0` and counted). `TANGENT` is not stored: the G-buffer stage builds the tangent frame from screen-space derivatives (`eng/render/README.md`).
+- Supports `KHR_texture_transform` per map, `KHR_materials_unlit`, `KHR_materials_emissive_strength`, normal scale, occlusion strength and `doubleSided`. Masked and opaque materials can each be single or double sided.
+- `BLEND` still converts as opaque. All maps use `TEXCOORD_0`. Other requested UV sets are counted. Tangents are reconstructed in the G-buffer.
 
 ### How it runs
 
@@ -255,7 +260,7 @@ Measured on a Ryzen 9 5900X (12 cores, 24 threads), the `.glb` in memory (disk e
 
 ### Textures
 
-The Siamese Cat (68.4 MB `.glb`, `C:\Users\joeyl\Documents\Models\Cat\Siamese Cat`): three 4096² maps the material uses, a base color PNG (RGBA, 18.1 MB), a normal map PNG (RGB, 26.5 MB) and a metallic-roughness PNG (RGB, 10.5 MB); its fourth image, a 4096² baseline 4:2:0 JPEG, is the emissive map, which is not converted. 67.1 Mpixels with their mips (268 MB as RGBA8) become 67.1 MB of BC7 / BC5. `assetc --repeat 9`, medians, the `.glb` in memory; the machine was shared with other work, so times vary by ±20%.
+The Siamese Cat (68.4 MB `.glb`, `C:\Users\joeyl\Documents\Models\Cat\Siamese Cat`): three 4096² maps the material uses, a base color PNG (RGBA, 18.1 MB), a normal map PNG (RGB, 26.5 MB) and a metallic-roughness PNG (RGB, 10.5 MB); its fourth image, a 4096² baseline 4:2:0 JPEG, is the emissive map, which was excluded from this historical benchmark. 67.1 Mpixels with their mips (268 MB as RGBA8) become 67.1 MB of BC7 / BC5. `assetc --repeat 9`, medians, the `.glb` in memory; the machine was shared with other work, so times vary by ±20%.
 
 | Stage | Lane, 24 threads | Lane, 1 thread | C, 1 thread |
 |---|---|---|---|

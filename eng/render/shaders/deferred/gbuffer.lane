@@ -7,7 +7,7 @@
 //
 // Materials are sampled bindlessly: every material row holds a texture index
 // for each map and a sampler index (the renderer puts 1x1 defaults where a
-// material has none), so every fragment samples all three maps, with no
+// material has none), so every fragment samples all five maps, with no
 // branch on what the material has.
 //
 // Normal maps use a tangent frame from screen-space derivatives of the
@@ -33,7 +33,7 @@ pub struct GTargets
     @target(0) albedo: f32x4,     // RGBA8_UNORM: base color (linear), roughness
     @target(1) normal: f32x2,     // RG16_SNORM: octahedral world normal (normal-mapped)
     @target(3) velocity: f32x2,   // previous minus current, in unjittered pixels
-    @target(2) material: f32x4,   // R8_UNORM: metalness (the other channels are dropped)
+    @target(2) material: f32x4,   // RGBA16_UNORM: packed metalness/AO/unlit and HDR emission
 }
 
 // Both stages take the same uniform parameters: one push-constant block of
@@ -97,6 +97,7 @@ spmd fn perturb(
     world: varying f32x3,
     uv: varying f32x2,
     ts: varying f32x2,
+    strength: varying f32,
     dpx: varying f32x3,
     dpy: varying f32x3,
     duvx: varying f32x2,
@@ -113,7 +114,7 @@ spmd fn perturb(
     // no UV derivatives (no UVs, or a degenerate triangle): no frame, no perturbation
     let ok = scale > 1.0e-24;
     let inv = select(ok, 1.0 / sqrt(select(ok, scale, 1.0)), 0.0);
-    let mapped = t * (xy.x * inv) - b * (xy.y * inv) + n * z;
+    let mapped = (t * (xy.x * inv) - b * (xy.y * inv)) * strength + n * max(z, 0.00001);
     return select(ok, normalize(mapped), n);
 }
 
@@ -131,8 +132,7 @@ pub fragment gbuffer_fs(
     return surface(frame, materials, input, false);
 }
 
-// The alpha-tested draw: both faces (a back face's normal turned toward the
-// view), and fragments below the material's cutoff discarded.
+// Masked and double-sided draw. Turn back-face normals toward the view.
 pub fragment gbuffer_masked_fs(
     frame: *const data.FrameHeader,
     positions: []const u32x2,
@@ -144,8 +144,13 @@ pub fragment gbuffer_masked_fs(
     input: GVaryings,
 ) -> GTargets
 {
-    if (data.cut_out(gather(materials, input.material & 0x7FFFFFFF), input.uv)) { discard; }
-    return surface(frame, materials, input, !front_facing);
+    // Finish the implicit-LOD samples and derivatives before diverging at the cutoff.
+    let targets = surface(frame, materials, input, !front_facing);
+    if (data.cut_out(gather(materials, input.material & 0x7FFFFFFF), input.uv, front_facing))
+    {
+        discard;
+    }
+    return targets;
 }
 
 // The G-buffer's values for a fragment; `back`: of a back face.
@@ -162,18 +167,30 @@ spmd fn surface(
     let base_tex = bitcast(tex2d<f32x4>, u32(m.base_color_map));
     let normal_tex = bitcast(tex2d<f32x4>, u32(m.normal_map));
     let mr_tex = bitcast(tex2d<f32x4>, u32(m.metal_rough_map));
-    let base = data.unpack_rgba8(m.base_color) * sample(base_tex, smp, input.uv);
-    let mr = sample(mr_tex, smp, input.uv);   // x roughness, y metalness
-    let ts = sample(normal_tex, smp, input.uv).xy;
+    let s = m.surface;
+    let uv = data.mapped_uv(s.normal_uv, input.uv);
+    let base = data.unpack_rgba8(m.base_color)
+        * sample(base_tex, smp, data.mapped_uv(s.base_uv, input.uv));
+    let em = bitcast(tex2d<f32x4>, u32(s.emissive_map));
+    let ao = bitcast(tex2d<f32x4>, u32(s.occlusion_map));
+    let emission = data.unpack_rgb9e5(s.emissive)
+        * s.intensity
+        * sample(em, smp, data.mapped_uv(s.emissive_uv, input.uv)).xyz;
+    let visibility = 1.0
+        - s.strength * (1.0 - sample(ao, smp, data.mapped_uv(s.ao_uv, input.uv)).x);
+    // x roughness, y metalness
+    let mr = sample(mr_tex, smp, data.mapped_uv(s.mr_uv, input.uv)).yz;
+    let ts = sample(normal_tex, smp, uv).xy;
     let n = perturb(
         normalize(select(back, -input.normal, input.normal)),
         input.world,
-        input.uv,
+        uv,
         ts,
+        s.normal_scale,
         ddx(input.world),
         ddy(input.world),
-        ddx(input.uv),
-        ddy(input.uv),
+        ddx(uv),
+        ddy(uv),
     );
     let roughness = f32(u32(m.params.roughness)) / 255.0 * mr.x;
     // Filter the GGX lobe where the shaded normal varies within a pixel.
@@ -185,6 +202,9 @@ spmd fn surface(
     let alpha = roughness * roughness;
     let filtered = sqrt(sqrt(min(1.0, alpha * alpha + variance)));
     let metalness = f32(u32(m.params.metalness)) / 255.0 * mr.y;
+    let bits = u32(round(metalness * 255.0))
+        | (u32(round(visibility * 127.0)) << 8)
+        | select((u32(m.flags) & data.UNLIT) != 0, u32(32768), u32(0));
     let size = f32x2(f32(frame.view.size.x), f32(frame.view.size.y));
     // Static objects reproject from fragment world position to avoid float32
     // vertex-clipping interpolation drift on very large triangles (e.g. ground).
@@ -203,6 +223,6 @@ spmd fn surface(
         ),
         albedo = f32x4(base.xyz, filtered),
         normal = data.fold_normal(n),
-        material = f32x4(metalness, 0.0, 0.0, 0.0),
+        material = f32x4(f32(bits) / 65535.0, sqrt(emission) / 256.0),
     };
 }

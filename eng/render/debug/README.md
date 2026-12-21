@@ -27,7 +27,7 @@ module, with its pipeline, from `shaders/views.lane`.
 | `.world_normals` | normals mapped from signed to unsigned |
 | `.depth` | 10 / (10 + view distance) |
 | `.motion` | previous minus current pixel position in red and green, centered on 0.5, speed in blue saturating at 16 pixels per frame (the G-buffer writes motion vectors while it is shown) |
-| `.ao` | GTAO's resolved visibility (1 with AO off) |
+| `.ao` | Baked material visibility multiplied by GTAO when enabled |
 | `.cascades` | the lit frame, unexposed, tinted by shadow cascade |
 | `.clusters` | the lit frame, unexposed, under a heat map of each cluster's light count (64 = white) |
 | `.sampled` | `Lighting.stochastic`: this frame's four sampled local lights, unexposed (black where none are sampled or 4+4 is off) |
