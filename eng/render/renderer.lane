@@ -270,6 +270,12 @@ pub struct ViewPass
 
 pub enum ToneMap : u8 { aces, reinhard, }
 
+// The anti-aliasing after tone mapping (Lighting.aa).
+pub enum AntiAliasing : u8 { none, fxaa, smaa, }
+
+// An anti-aliasing quality preset (Lighting.smaa_quality, fxaa_quality; FXAA has no ultra).
+pub enum AaQuality : u8 { low, medium, high, ultra, }
+
 pub type SunShadowMode = shadows.SunShadowMode;
 
 // How the frame is lit; change it between frames with set_lighting.
@@ -294,7 +300,13 @@ pub struct Lighting
     // lookup and the multi-bounce and specular occlusion math (strength 0 does the same)
     ao: bool = true,
     ao_radius: f32 = 1.5,
+    aa: AntiAliasing = .smaa,
+    // SMAA's temporal part (T2x): the camera jitters a quarter pixel each frame and pairs of
+    // frames are resolved; off, SMAA 1x (no jitter, no history). Only with aa == .smaa.
     taa: bool = true,
+    smaa_quality: AaQuality = .high,
+    fxaa_quality: AaQuality = .high,
+    fxaa_subpixel: f32 = 0.75,   // 0 sharp, 1 softest: blending toward features under a pixel
     temporal_ao: bool = true,
     ao_strength: f32 = 1.0,
     // XeGTAO's thin-occluder compensation (0 off, up to about 0.7): depth differences along the
@@ -489,6 +501,7 @@ pub struct Renderer
     smaa_area: gpu.Image,
     smaa_search: gpu.Image,
     taa: gpu.Pipeline,
+    fxaa: gpu.Pipeline,
     taa_valid: bool,
     prev_jitter: f32x2,
     prev_count: u32,
@@ -1181,7 +1194,14 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                 bitcast(
                     tex2d<f32x4>,
                     gpu.texture(
-                        target(r, select(r.graph_cfg.taa, frame.Res.sdr_aa, frame.Res.sdr_raw)),
+                        target(
+                            r,
+                            select(
+                                r.graph_cfg.taa || r.graph_cfg.smaa,
+                                frame.Res.sdr_aa,
+                                frame.Res.sdr_raw,
+                            ),
+                        ),
                     ),
                 ),
                 bitcast(tex2d<f32x4>, gpu.texture(target(r, .sdr_previous))),
@@ -1193,6 +1213,20 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             gpu.push(dev, cmd, push[..]);
             gpu.draw(dev, cmd, 3, 1, 0, 0);
             // The window overlay continues this attachment after the timestamp.
+            if (!r.presenting) { gpu.end_rendering(dev, cmd); }
+        }
+        case .fxaa:
+        {
+            let dst = target(r, select(r.presenting, frame.Res.swapchain, frame.Res.lit));
+            begin_screen(r, cmd, r.fxaa, dst, u32x2(r.width, r.height));
+            var push = gpu.push_constants(
+                aa.fxaa_vs,
+                lights_header,
+                bitcast(tex2d<f32x4>, gpu.texture(target(r, .sdr_raw))),
+                bitcast(sampler, r.linear_clamp),
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.draw(dev, cmd, 3, 1, 0, 0);
             if (!r.presenting) { gpu.end_rendering(dev, cmd); }
         }
         case .stochastic_sample:
@@ -1663,6 +1697,31 @@ fn record_frame(r: *Renderer, cmd: gpu.CommandBuffer, s: u32) -> bool
     return ok(r.dev, gpu.end(r.dev, cmd), "end");
 }
 
+// LightingHeader.aa for the preset in use. SMAA (High is the original fixed setting):
+// threshold, search steps, diagonal steps, corner rounding factor. FXAA: relative and
+// absolute contrast thresholds, search steps per side, subpixel amount.
+pub fn aa_params(l: Lighting, fxaa: bool) -> f32x4
+{
+    if (fxaa)
+    {
+        let sub = clamp(l.fxaa_subpixel, 0.0, 1.0);
+        switch (l.fxaa_quality)
+        {
+            case .low: { return f32x4(0.25, 4.0, sub, 0.0833); }
+            case .medium: { return f32x4(0.166, 8.0, sub, 0.0625); }
+            case .high, .ultra: { return f32x4(0.125, 12.0, sub, 0.0312); }
+        }
+    }
+    switch (l.smaa_quality)
+    {
+        case .low: { return f32x4(0.15, 4.0, 0.0, 0.0); }
+        case .medium: { return f32x4(0.1, 8.0, 0.0, 0.0); }
+        case .high: { return f32x4(0.05, 16.0, 8.0, 0.75); }
+        case .ultra: { return f32x4(0.05, 32.0, 16.0, 0.75); }
+    }
+    return f32x4(0.05, 16.0, 8.0, 0.75);
+}
+
 fn update_graph(r: *Renderer)
 {
     let l = r.lighting;
@@ -1678,7 +1737,9 @@ fn update_graph(r: *Renderer)
         ao = lit && l.ao && l.ao_strength > 0.0 && l.ao_radius > 0.0,
         bloom = lit && l.bloom > 0.0 && r.view_pass == null,
         view = lit && r.view_pass != null,
-        taa = lit && l.taa && r.view_pass == null,
+        taa = lit && l.aa == AntiAliasing.smaa && l.taa && r.view_pass == null,
+        smaa = lit && l.aa == AntiAliasing.smaa && r.view_pass == null,
+        fxaa = lit && l.aa == AntiAliasing.fxaa && r.view_pass == null,
         local_shadows = lit && l.local_shadows && r.local_size > 0,
         fog = lit
             && l.fog_density > 0.0
@@ -2342,6 +2403,16 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         );
         if (!ok(dev, taa_error, "taa pipeline")) { return (r, false); }
         r.taa = taa;
+        gpu.check_pipeline(aa.fxaa_vs, aa.fxaa_fs);
+        let (fxaa, fxaa_error) = screen_pipeline(
+            dev,
+            "fxaa",
+            format,
+            { code = gpu.spirv(aa.fxaa_vs), entry = gpu.stage_info(aa.fxaa_vs).name },
+            { code = gpu.spirv(aa.fxaa_fs), entry = gpu.stage_info(aa.fxaa_fs).name },
+        );
+        if (!ok(dev, fxaa_error, "fxaa pipeline")) { return (r, false); }
+        r.fxaa = fxaa;
         gpu.check_pipeline(ao.ao_vs, ao.ao_fs);
         gpu.check_pipeline(post.post_vs, post.post_fs);
         let (smp, se) = gpu.create_sampler(dev, { wrap_u = .clamp, wrap_v = .clamp, .. });
@@ -3545,6 +3616,7 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
     let enabled = r.graph_cfg.taa;
     flags.taa_history = u1(r.taa_valid && enabled);
     flags.taa_enabled = u1(enabled);
+    flags.smaa = u1(r.graph_cfg.smaa || enabled);
     let jitter = select(enabled, taa_jitter(trunc(u32, r.frame)), f32x2(0.0));
     up.header.jitter = jitter;
     up.header.motion = select(
@@ -3601,6 +3673,7 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
             f32x4(max(l.ao_radius, 0.0), max(l.ao_strength, 0.0), select(reuse, 0.875, 0.0), 0.0),
             f32x4(0.0),
         ),
+        aa = aa_params(l, r.graph_cfg.fxaa && !r.graph_cfg.smaa),
         ao_shape = f32x4(
             clamp(l.ao_thin_occluders, 0.0, 4.0),
             clamp(l.ao_power, 0.1, 8.0),
