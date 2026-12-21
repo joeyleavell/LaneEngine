@@ -1,0 +1,814 @@
+// The collision benchmark's Lane harness: eng.collision on the shared scenarios.
+//
+//   collision_bench export SPONZA.glb scenarios.bin        writes the scenarios
+//   collision_bench run scenarios.bin results.json [--threads N] [--only NAME]
+//
+// `run` runs each scenario on one thread, then on N (0: every core), warmed
+// up (2 frames, or 1 for the slowest), and writes each frame's time per phase
+// and the one-thread run's answers (hits, overlap sets, final positions) as
+// JSON for compare.py.
+
+import std.mem;
+import std.cpu;
+import std.fs;
+import std.io;
+import std.os;
+import std.str;
+import std.time;
+import eng.asset;
+import eng.collision;
+
+const CHUNK: u32 = 32;          // queries (or characters) a work item
+const MAX_OVERLAPS: u32 = 64;   // ids kept per overlap query
+const GRAVITY: f32 = -9.81;
+// Sweeps run one query at a time over its candidates (nearest_each): on
+// Sponza's scattered sweeps that beat the gang walking the tree together.
+const SWEEP_EACH: bool = true;
+
+// ---------------------------------------------------------------------------
+// Work shared by the one-thread loop and the pooled kernels
+
+struct Rays
+{
+    level: *const collision.Level,
+    q: collision.Queries,
+    shape: collision.Shape,
+    tmax: f32,
+    out: collision.Hits,
+    count: u32,
+    // Each query on its own over its candidates (nearest_each) instead of the
+    // gang walking the tree with several (nearest_batch): for scattered sweeps.
+    each: bool,
+    scratch: []collision.Scratch,   // one per chunk, when each
+    size: u32,                      // queries a chunk
+}
+
+fn part(q: collision.Queries, first: u32, last: u32) -> collision.Queries
+{
+    let a = u64(first);
+    let b = u64(last);
+    return {
+        count = last - first,
+        x = q.x[a..b],
+        y = q.y[a..b],
+        z = q.z[a..b],
+        dx = q.dx[a..b],
+        dy = q.dy[a..b],
+        dz = q.dz[a..b],
+    };
+}
+
+fn part_hits(h: collision.Hits, first: u32, last: u32) -> collision.Hits
+{
+    let a = u64(first);
+    let b = u64(last);
+    let none: []f32 = h.t[0..0];
+    return { t = h.t[a..b], prim = h.prim[a..b], nx = none, ny = none, nz = none };
+}
+
+spmd fn rays_chunk(j: uniform *const Rays, c: uniform u32)
+{
+    let first = c * j.size;
+    let last = min(first + j.size, j.count);
+    if (first >= last) { return; }
+    if (j.each)
+    {
+        collision.nearest_each(
+            j.level,
+            &j.scratch[c],
+            part(j.q, first, last),
+            j.shape,
+            j.tmax,
+            collision.BLOCKING,
+            part_hits(j.out, first, last),
+        );
+    }
+    else
+    {
+        collision.nearest_batch(
+            j.level,
+            part(j.q, first, last),
+            j.shape,
+            j.tmax,
+            collision.BLOCKING,
+            part_hits(j.out, first, last),
+        );
+    }
+}
+
+kernel rays_kernel(j: *const Rays) grid(1) group(64)
+{
+    let g = reduce_min(global_id.x);
+    if (g % LANES == 0) { rays_chunk(j, g / LANES); }
+}
+
+struct Overlaps
+{
+    level: *const collision.Level,
+    queries: []const Query,
+    scratch: []collision.Scratch,   // one per chunk
+    hits: []collision.Hit,          // CHUNK * MAX_OVERLAPS per chunk
+    count: []u32,                   // per query
+    ids: []u32,                     // MAX_OVERLAPS per query
+    n: u32,
+    size: u32,                      // queries a chunk
+}
+
+fn overlaps_chunk(j: *const Overlaps, c: u32)
+{
+    let first = c * j.size;
+    let last = min(first + j.size, j.n);
+    let room = j.hits[u64(c) * u64(MAX_OVERLAPS)..u64(c + 1) * u64(MAX_OVERLAPS)];
+    for (i in first..last)
+    {
+        let q = j.queries[i];
+        var shape = collision.sphere_shape(q.radius);
+        var at = q.origin;
+        if (q.shape == CAPSULE)
+        {
+            shape = collision.capsule_shape(f32x3(0.0, q.half * 2.0, 0.0), q.radius);
+            at = q.origin - f32x3(0.0, q.half, 0.0);
+        }
+        let n = collision.overlap_all_in(
+            j.level,
+            &j.scratch[c],
+            at,
+            shape,
+            collision.BLOCKING,
+            room,
+        );
+        let k = min(n, MAX_OVERLAPS);
+        j.count[i] = k;
+        for (h in 0..k) { j.ids[u64(i) * u64(MAX_OVERLAPS) + u64(h)] = room[h].owner; }
+    }
+}
+
+kernel overlaps_kernel(j: *const Overlaps) grid(1) group(64)
+{
+    let g = reduce_min(global_id.x);
+    if (g % LANES == 0 && (g / LANES) * j.size < j.n) { overlaps_chunk(j, g / LANES); }
+}
+
+struct Walkers
+{
+    level: *const collision.Level,
+    start: []const Body,
+    feet: []f32x3,
+    vy: []f32,
+    grounded: []bool,
+    frame: u32,
+    dt: f32,
+    n: u32,
+}
+
+fn walkers_chunk(j: *const Walkers, c: u32)
+{
+    let first = c * CHUNK;
+    let last = min(first + CHUNK, j.n);
+    let ch = collision.Character{
+        radius = 0.3,
+        height = 1.0,
+        step = 0.3,
+        slope = 0.7,
+        skin = 0.01,
+        ..
+    };
+    for (i in first..last)
+    {
+        let v = walk_velocity(j.start[i].vel, i, j.frame);
+        let vy = select(j.grounded[i], 0.0, j.vy[i] + GRAVITY * j.dt);
+        let m = collision.move_character(
+            j.level,
+            ch,
+            j.feet[i],
+            f32x3(v.x, vy, v.z) * j.dt,
+            j.grounded[i],
+        );
+        j.feet[i] = m.feet;
+        j.vy[i] = select(m.grounded, 0.0, vy);
+        j.grounded[i] = m.grounded;
+    }
+}
+
+kernel walkers_kernel(j: *const Walkers) grid(1) group(64)
+{
+    let g = reduce_min(global_id.x);
+    if (g % LANES == 0 && (g / LANES) * CHUNK < j.n) { walkers_chunk(j, g / LANES); }
+}
+
+fn chunks(n: u32) -> u32 { return (n + CHUNK - 1) / CHUNK; }
+
+// Work that needs a scratch per chunk (a level's worth of candidates) uses at
+// most SCRATCH_CHUNKS chunks, larger ones when there are many queries.
+const SCRATCH_CHUNKS: u32 = 96;
+
+fn chunk_size(n: u32, scratched: bool) -> u32
+{
+    if (!scratched) { return CHUNK; }
+    return max(CHUNK, (n + SCRATCH_CHUNKS - 1) / SCRATCH_CHUNKS);
+}
+
+// Kernel lanes per work item. std.cpu's pool takes a helper thread per 1024
+// lanes of a dispatch (lanes are usually light): a work item here is many
+// queries, so it is given 1024 lanes, and the gang holding its first lane
+// does the work while the others return at once.
+const LANES: u32 = 1024;
+
+fn items(n: u32) -> u32 { return chunks(n) * LANES; }
+
+// ---------------------------------------------------------------------------
+// Scenarios
+
+struct Columns
+{
+    x: []f32,
+    y: []f32,
+    z: []f32,
+    dx: []f32,
+    dy: []f32,
+    dz: []f32,
+}
+
+fn columns(arena: *mem.Arena, n: u32) -> Columns
+{
+    let m = u64(max(n, 1));
+    return {
+        x = mem.alloc(arena, f32, m),
+        y = mem.alloc(arena, f32, m),
+        z = mem.alloc(arena, f32, m),
+        dx = mem.alloc(arena, f32, m),
+        dy = mem.alloc(arena, f32, m),
+        dz = mem.alloc(arena, f32, m),
+    };
+}
+
+fn queries_of(c: *const Columns, n: u32) -> collision.Queries
+{
+    return { count = n, x = c.x, y = c.y, z = c.z, dx = c.dx, dy = c.dy, dz = c.dz };
+}
+
+// Query i's origin and direction into the columns; a capsule's origin is its
+// lower sphere's centre.
+fn fill(c: *const Columns, i: u32, q: Query)
+{
+    var o = q.origin;
+    if (q.shape == CAPSULE) { o -= f32x3(0.0, q.half, 0.0); }
+    c.x[i] = o.x;
+    c.y[i] = o.y;
+    c.z[i] = o.z;
+    c.dx[i] = q.dir.x;
+    c.dy[i] = q.dir.y;
+    c.dz[i] = q.dir.z;
+}
+
+fn add_body(l: *collision.Level, b: Body, at: f32x3, owner: u32)
+{
+    if (b.kind == SPHERE)
+    {
+        collision.add_sphere(l, at, b.size.x, owner, collision.SOLID);
+    }
+    else if (b.kind == BOX)
+    {
+        collision.add_box(l, at, b.size, b.rot, owner, collision.SOLID);
+    }
+    else
+    {
+        let h = f32x3(0.0, b.size.y, 0.0);
+        collision.add_capsule(l, at - h, at + h, b.size.x, owner, collision.SOLID);
+    }
+}
+
+fn sponza_level(arena: *mem.Arena, t: []const f32x3) -> collision.Level
+{
+    let n = trunc(u32, len(t) / 3);
+    var l = collision.make(arena, n);
+    for (i in 0..n)
+    {
+        collision.add_triangle(
+            &l,
+            t[u64(i) * 3],
+            t[u64(i) * 3 + 1],
+            t[u64(i) * 3 + 2],
+            i,
+            collision.SOLID,
+        );
+    }
+    collision.build(&l);
+    return l;
+}
+
+// A run's record: each frame's nanoseconds per phase.
+struct Record
+{
+    phases: u32,
+    frames: u32,
+    ns: []u64,   // frames * phases
+    setup_ns: u64,
+}
+
+fn record(arena: *mem.Arena, phases: u32, frames: u32) -> Record
+{
+    return {
+        phases = phases,
+        frames = frames,
+        ns = mem.alloc(arena, u64, u64(phases * frames)),
+        setup_ns = 0,
+    };
+}
+
+struct Run
+{
+    pool: *cpu.Pool,
+    threaded: bool,
+}
+
+fn run_rays(r: Run, j: *const Rays)
+{
+    let nc = (j.count + j.size - 1) / j.size;
+    if (r.threaded)
+    {
+        cpu.dispatch(r.pool, rays_kernel, nc * LANES, j);
+    }
+    else
+    {
+        for (c in 0..nc) { rays_chunk(j, c); }
+    }
+}
+
+// Rays or sweeps against a built level: one phase, the batch (sweeps: the
+// spheres' batch and the capsules', each a uniform shape).
+fn static_queries(
+    arena: *mem.Arena,
+    r: Run,
+    l: *const collision.Level,
+    s: *const Scenario,
+    warm: u32,
+    out_t: []f32,
+    out_p: []u32,
+) -> Record
+{
+    let n = trunc(u32, len(s.queries));
+    var rec = record(arena, 1, s.frames);
+    let cols = columns(arena, n);
+    for (i in 0..n) { fill(&cols, i, s.queries[i]); }
+    let none: []f32 = out_t[0..0];
+    let half = select(s.kind == SWEEPS, n / 2, n);
+    let q = queries_of(&cols, n);
+    let tmax = select(s.kind == SWEEPS, 1.0, 200.0);
+    let first = select(s.kind == SWEEPS, collision.sphere_shape(0.25), collision.ray_shape());
+    let each = s.kind == SWEEPS && SWEEP_EACH;
+    var scratch = mem.alloc(arena, collision.Scratch, 0);
+    if (each)
+    {
+        // The spheres' chunks, then the capsules'.
+        let k = SCRATCH_CHUNKS * 2;
+        scratch = mem.alloc(arena, collision.Scratch, u64(k));
+        for (c in 0..k) { scratch[c] = collision.make_scratch(arena, min(l.count, 65536)); }
+    }
+    let a = Rays{
+        level = l,
+        q = part(q, 0, half),
+        shape = first,
+        tmax = tmax,
+        out = part_hits({ t = out_t, prim = out_p, nx = none, ny = none, nz = none }, 0, half),
+        count = half,
+        each = each,
+        scratch = scratch,
+        size = chunk_size(half, each),
+    };
+    let b = Rays{
+        level = l,
+        q = part(q, half, n),
+        shape = collision.capsule_shape(f32x3(0.0, 1.0, 0.0), 0.25),
+        tmax = tmax,
+        out = part_hits({ t = out_t, prim = out_p, nx = none, ny = none, nz = none }, half, n),
+        count = n - half,
+        each = each,
+        scratch = scratch[select(each, u64(SCRATCH_CHUNKS), u64(0))..],
+        size = chunk_size(n - half, each),
+    };
+    for (f in 0..warm + s.frames)
+    {
+        let t0 = time.now_ns();
+        run_rays(r, &a);
+        if (b.count > 0) { run_rays(r, &b); }
+        let t1 = time.now_ns();
+        if (f >= warm) { rec.ns[f - warm] = t1 - t0; }
+    }
+    return rec;
+}
+
+// Rays against moving spheres and boxes: each frame the bodies move and the
+// level is built again (eng.collision's grid holds only spheres and upright
+// capsules, so boxes go in a rebuilt tree), then the rays. Answers are frame 0's.
+fn moving_rays(
+    arena: *mem.Arena,
+    r: Run,
+    s: *const Scenario,
+    warm: u32,
+    out_t: []f32,
+    out_p: []u32,
+) -> Record
+{
+    let n = trunc(u32, len(s.queries));
+    let nb = trunc(u32, len(s.bodies));
+    var rec = record(arena, 2, s.frames);
+    let cols = columns(arena, n);
+    for (i in 0..n) { fill(&cols, i, s.queries[i]); }
+    var l = collision.make(arena, nb);
+    let none: []f32 = out_t[0..0];
+    let scratch_t = mem.alloc(arena, f32, u64(n));
+    let scratch_p = mem.alloc(arena, u32, u64(n));
+    for (f in 0..warm + s.frames)
+    {
+        // Frame 0 (the answers) at the start positions; timed frames move on.
+        let k = select(f == 0, 0.0, f32(f));
+        let t0 = time.now_ns();
+        collision.clear(&l);
+        for (i in 0..nb)
+        {
+            let b = s.bodies[i];
+            add_body(&l, b, b.pos + b.vel * (s.dt * k), i);
+        }
+        collision.build(&l);
+        let t1 = time.now_ns();
+        var j = Rays{
+            level = &l,
+            q = queries_of(&cols, n),
+            shape = collision.ray_shape(),
+            tmax = 50.0,
+            out = { t = scratch_t, prim = scratch_p, nx = none, ny = none, nz = none },
+            count = n,
+            size = CHUNK,
+            ..
+        };
+        if (f == 0) { j.out = { t = out_t, prim = out_p, nx = none, ny = none, nz = none }; }
+        run_rays(r, &j);
+        let t2 = time.now_ns();
+        if (f >= warm)
+        {
+            rec.ns[(f - warm) * 2] = t1 - t0;
+            rec.ns[(f - warm) * 2 + 1] = t2 - t1;
+        }
+    }
+    return rec;
+}
+
+// The broad phase's update alone: spheres and upright capsules move, then
+// the grid is built again over them.
+fn broad_phase(arena: *mem.Arena, s: *const Scenario, warm: u32) -> Record
+{
+    let n = trunc(u32, len(s.bodies));
+    var rec = record(arena, 1, s.frames);
+    let x = mem.alloc(arena, f32, u64(n));
+    let y = mem.alloc(arena, f32, u64(n));
+    let z = mem.alloc(arena, f32, u64(n));
+    let rad = mem.alloc(arena, f32, u64(n));
+    let half = mem.alloc(arena, f32, u64(n));
+    var lo = f32x3(3.0e38);
+    var hi = f32x3(-3.0e38);
+    for (i in 0..n)
+    {
+        let b = s.bodies[i];
+        x[i] = b.pos.x;
+        y[i] = b.pos.y;
+        z[i] = b.pos.z;
+        rad[i] = b.size.x;
+        half[i] = select(b.kind == CAPSULE, b.size.y, 0.0);
+        lo = min(lo, b.pos);
+        hi = max(hi, b.pos);
+    }
+    var g = collision.make_grid(
+        arena,
+        { lo = lo - f32x3(5.0), hi = hi + f32x3(5.0), cell = 2.0, cap = n },
+    );
+    for (f in 0..warm + s.frames)
+    {
+        let t0 = time.now_ns();
+        for (i in 0..n)
+        {
+            let v = s.bodies[i].vel * s.dt;
+            x[i] += v.x;
+            y[i] += v.y;
+            z[i] += v.z;
+        }
+        collision.build_grid(&g, { count = n, x = x, y = y, z = z, radius = rad, half = half });
+        let t1 = time.now_ns();
+        if (f >= warm) { rec.ns[f - warm] = t1 - t0; }
+    }
+    return rec;
+}
+
+fn overlaps(
+    arena: *mem.Arena,
+    r: Run,
+    s: *const Scenario,
+    warm: u32,
+    count: []u32,
+    ids: []u32,
+) -> Record
+{
+    let nb = trunc(u32, len(s.bodies));
+    let n = trunc(u32, len(s.queries));
+    var rec = record(arena, 1, s.frames);
+    let t0 = time.now_ns();
+    var l = collision.make(arena, nb);
+    for (i in 0..nb) { add_body(&l, s.bodies[i], s.bodies[i].pos, i); }
+    collision.build(&l);
+    rec.setup_ns = time.now_ns() - t0;
+    let size = chunk_size(n, true);
+    let nc = (n + size - 1) / size;
+    var j = Overlaps{
+        level = &l,
+        queries = s.queries,
+        scratch = mem.alloc(arena, collision.Scratch, u64(nc)),
+        hits = mem.alloc(arena, collision.Hit, u64(nc) * u64(MAX_OVERLAPS)),
+        count = count,
+        ids = ids,
+        n = n,
+        size = size,
+    };
+    for (c in 0..nc) { j.scratch[c] = collision.make_scratch(arena, nb); }
+    for (f in 0..warm + s.frames)
+    {
+        let a = time.now_ns();
+        if (r.threaded)
+        {
+            cpu.dispatch(r.pool, overlaps_kernel, nc * LANES, &j);
+        }
+        else
+        {
+            for (c in 0..nc) { overlaps_chunk(&j, c); }
+        }
+        let b = time.now_ns();
+        if (f >= warm) { rec.ns[f - warm] = b - a; }
+    }
+    return rec;
+}
+
+fn characters(arena: *mem.Arena, r: Run, s: *const Scenario, warm: u32, feet: []f32x3) -> Record
+{
+    let n = trunc(u32, len(s.bodies));
+    var rec = record(arena, 1, s.frames);
+    let t0 = time.now_ns();
+    var l = collision.make(arena, trunc(u32, len(s.walls)));
+    for (i in 0..len(s.walls)) { add_body(&l, s.walls[i], s.walls[i].pos, trunc(u32, i)); }
+    collision.build(&l);
+    rec.setup_ns = time.now_ns() - t0;
+    var j = Walkers{
+        level = &l,
+        start = s.bodies,
+        feet = feet,
+        vy = mem.alloc(arena, f32, u64(n)),
+        grounded = mem.alloc(arena, bool, u64(n)),
+        frame = 0,
+        dt = s.dt,
+        n = n,
+    };
+    for (i in 0..n) { feet[i] = s.bodies[i].pos; }
+    // The warm-up frames are the walk's first frames: both harnesses walk
+    // warm + frames steps from the same start.
+    for (f in 0..warm + s.frames)
+    {
+        j.frame = f;
+        let a = time.now_ns();
+        if (r.threaded)
+        {
+            cpu.dispatch(r.pool, walkers_kernel, items(n), &j);
+        }
+        else
+        {
+            for (c in 0..chunks(n)) { walkers_chunk(&j, c); }
+        }
+        let b = time.now_ns();
+        if (f >= warm) { rec.ns[f - warm] = b - a; }
+    }
+    return rec;
+}
+
+// ---------------------------------------------------------------------------
+// Results as JSON
+
+fn append_record(b: *str.Builder, name: []const u8, rec: *const Record)
+{
+    str.append(b, f"\"{name}\":{{\"setup_ns\":{rec.setup_ns},\"phases\":{rec.phases},\"ns\":[");
+    for (i in 0..u64(rec.phases * rec.frames))
+    {
+        if (i > 0) { str.append_byte(b, ','); }
+        str.append_uint(b, rec.ns[i]);
+    }
+    str.append(b, "]}");
+}
+
+fn append_f32(b: *str.Builder, v: f32)
+{
+    if (v >= 1.0e30) { str.append(b, "-1"); return; }
+    str.append(b, f"{v:.6}");
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(u64(32) << 30);
+    defer mem.arena_release(&arena);
+    let args = os.args(&arena);
+    if (len(args) >= 3 && str.equal(args[0], "export"))
+    {
+        var pool = cpu.create_pool(&arena, { .. });
+        let loaded = asset.load_or_convert(&arena, &pool, args[1]);
+        if (!loaded.ok)
+        {
+            io.print(f"cannot load {args[1]}: {loaded.message}\n");
+            return 1;
+        }
+        let tris = sponza_triangles(&arena, &loaded.asset);
+        let sizes: [3]u32 = [1000, 10000, 100000];
+        let suite = generate(&arena, tris, sizes[..]);
+        let bytes = encode(&arena, &suite);
+        if (fs.write_file(args[2], bytes) != .ok) { return 1; }
+        io.print(
+            f"{len(tris) / 3} triangles, {suite.count} scenarios, {len(bytes)} bytes -> {args[2]}\n",
+        );
+        return 0;
+    }
+    if (len(args) < 3 || !str.equal(args[0], "run"))
+    {
+        io.print(
+            "collision_bench export SPONZA.glb scenarios.bin | run scenarios.bin results.json [--threads N] [--only NAME]\n",
+        );
+        return 2;
+    }
+    var threads: u32 = 0;
+    var only: []const u8 = "";
+    for (k in 3..len(args))
+    {
+        if (str.equal(args[k], "--threads") && k + 1 < len(args))
+        {
+            let (v, ok) = str.parse_uint(args[k + 1]);
+            if (ok) { threads = trunc(u32, v); }
+        }
+        if (str.equal(args[k], "--only") && k + 1 < len(args)) { only = args[k + 1]; }
+    }
+    let (bytes, fe) = fs.read_file(&arena, args[1]);
+    if (fe != .ok) { return 1; }
+    let (suite, ok) = decode_bench(&arena, bytes);
+    if (!ok) { io.print("bad scenario file\n"); return 1; }
+    var pool = cpu.create_pool(&arena, { threads = threads });
+    let t0 = time.now_ns();
+    var sponza = sponza_level(&arena, suite.triangles);
+    let sponza_ns = time.now_ns() - t0;
+    io.print(
+        f"Sponza: {len(suite.triangles) / 3} triangles, BVH built in {f64(sponza_ns) / 1.0e6:.1} ms; {pool.threads} threads\n",
+    );
+    var out = str.builder(&arena, u64(64) << 20);
+    str.append(
+        &out,
+        f"{{\"engine\":\"eng.collision\",\"threads\":{pool.threads},\"sponza_build_ns\":{sponza_ns},\"scenarios\":[",
+    );
+    var first = true;
+    for (k in 0..suite.count)
+    {
+        let s = &suite.scenarios[k];
+        if (len(only) > 0 && !str.equal(s.name, only)) { continue; }
+        var scratch = mem.arena_reserve(u64(8) << 30);
+        let nq = u64(max(len(s.queries), len(s.bodies)));
+        let ht = mem.alloc(&scratch, f32, nq);
+        let hp = mem.alloc(&scratch, u32, nq);
+        let cnt = mem.alloc(&scratch, u32, nq);
+        let ids = mem.alloc(&scratch, u32, nq * u64(MAX_OVERLAPS));
+        let feet = mem.alloc(&scratch, f32x3, nq);
+        let warm = select(s.n >= 100000, u32(1), u32(2));
+        var one = Record{ .. };
+        var many = Record{ .. };
+        let r1 = Run{ pool = &pool, threaded = false };
+        let rn = Run{ pool = &pool, threaded = true };
+        if (s.kind == SPONZA_RAYS || s.kind == SWEEPS)
+        {
+            one = static_queries(&scratch, r1, &sponza, s, warm, ht, hp);
+            many = static_queries(
+                &scratch,
+                rn,
+                &sponza,
+                s,
+                warm,
+                mem.alloc(&scratch, f32, nq),
+                mem.alloc(&scratch, u32, nq),
+            );
+        }
+        else if (s.kind == MOVING_RAYS)
+        {
+            one = moving_rays(&scratch, r1, s, warm, ht, hp);
+            many = moving_rays(
+                &scratch,
+                rn,
+                s,
+                warm,
+                mem.alloc(&scratch, f32, nq),
+                mem.alloc(&scratch, u32, nq),
+            );
+        }
+        else if (s.kind == BROAD_PHASE)
+        {
+            one = broad_phase(&scratch, s, warm);
+            many = one;   // the grid's build is one thread
+        }
+        else if (s.kind == OVERLAPS)
+        {
+            one = overlaps(&scratch, r1, s, warm, cnt, ids);
+            many = overlaps(
+                &scratch,
+                rn,
+                s,
+                warm,
+                mem.alloc(&scratch, u32, nq),
+                mem.alloc(&scratch, u32, nq * u64(MAX_OVERLAPS)),
+            );
+        }
+        else if (s.kind == CHARACTERS)
+        {
+            one = characters(&scratch, r1, s, warm, feet);
+            many = characters(&scratch, rn, s, warm, mem.alloc(&scratch, f32x3, nq));
+        }
+        if (!first) { str.append_byte(&out, ','); }
+        first = false;
+        str.append(&out, f"{{\"name\":\"{s.name}\",\"kind\":{s.kind},\"n\":{s.n},\"warm\":{warm},");
+        append_record(&out, "one", &one);
+        str.append_byte(&out, ',');
+        append_record(&out, "many", &many);
+        // The one-thread run's answers.
+        str.append(&out, ",\"answers\":[");
+        if (s.kind == SPONZA_RAYS || s.kind == SWEEPS || s.kind == MOVING_RAYS)
+        {
+            for (i in 0..len(s.queries))
+            {
+                if (i > 0) { str.append_byte(&out, ','); }
+                str.append_byte(&out, '[');
+                append_f32(&out, ht[i]);
+                str.append(&out, f",{select(hp[i] == collision.NONE, i64(-1), i64(hp[i]))}]");
+            }
+        }
+        else if (s.kind == OVERLAPS)
+        {
+            for (i in 0..len(s.queries))
+            {
+                if (i > 0) { str.append_byte(&out, ','); }
+                str.append_byte(&out, '[');
+                for (h in 0..cnt[i])
+                {
+                    if (h > 0) { str.append_byte(&out, ','); }
+                    str.append_uint(&out, u64(ids[i * u64(MAX_OVERLAPS) + u64(h)]));
+                }
+                str.append_byte(&out, ']');
+            }
+        }
+        else if (s.kind == CHARACTERS)
+        {
+            for (i in 0..len(s.bodies))
+            {
+                if (i > 0) { str.append_byte(&out, ','); }
+                str.append_byte(&out, '[');
+                append_f32(&out, feet[i].x);
+                str.append_byte(&out, ',');
+                append_f32(&out, feet[i].y);
+                str.append_byte(&out, ',');
+                append_f32(&out, feet[i].z);
+                str.append_byte(&out, ']');
+            }
+        }
+        str.append(&out, "]}");
+        let m1 = median(&one, 0);
+        let mn = median(&many, 0);
+        io.print(
+            f"{s.name:<20} one thread {m1 / 1.0e6:>9.3} ms   {pool.threads} threads {mn / 1.0e6:>9.3} ms\n",
+        );
+        mem.arena_release(&scratch);
+    }
+    str.append(&out, "]}\n");
+    if (fs.write_file(args[2], str.text(&out)) != .ok) { return 1; }
+    return 0;
+}
+
+// The median frame time of a run, all phases summed.
+fn median(rec: *const Record, unused: u32) -> f64
+{
+    if (rec.frames == 0) { return 0.0; }
+    var v: [64]u64 = undefined;
+    let n = min(rec.frames, 64);
+    for (f in 0..n)
+    {
+        var s: u64 = 0;
+        for (p in 0..rec.phases) { s += rec.ns[f * rec.phases + p]; }
+        v[f] = s;
+    }
+    for (i in 1..n)
+    {
+        var k = i;
+        while (k > 0 && v[k - 1] > v[k])
+        {
+            let t = v[k];
+            v[k] = v[k - 1];
+            v[k - 1] = t;
+            k -= 1;
+        }
+    }
+    return f64(v[n / 2]);
+}

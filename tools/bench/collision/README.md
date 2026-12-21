@@ -1,0 +1,18 @@
+# Collision benchmark: eng.collision against Jolt Physics
+
+Not part of the engine's build. One scenario file, two harnesses, one comparison:
+
+- `lane/` (its own Lane project): `collision_bench export Sponza.glb scenarios.bin` writes
+  the scenarios (Sponza's 262,267 triangles in world space, bodies, queries, a maze; format
+  in [lane/scenarios.lane](lane/scenarios.lane)); `collision_bench run scenarios.bin
+  lane.json` runs them on [eng.collision](../../../eng/collision/README.md).
+- `jolt/`: `jolt_bench scenarios.bin jolt.json` runs the same file on Jolt Physics, collision
+  only (no simulation step). Jolt's source goes in `third_party/` (untracked, never
+  committed; [run.ps1](run.ps1) says how).
+- `compare.py lane.json jolt.json table.md`: checks that both found the same things, then
+  tables the medians and 95th percentiles.
+
+Each scenario runs on one thread, then on every core (Lane: std.cpu's pool; Jolt: its
+JobSystemThreadPool), work handed out in chunks of 32 queries or characters, after 2
+warm-up frames (1 at 100k). `run.ps1` runs everything. The results and what they mean are in
+[eng/collision/README.md](../../../eng/collision/README.md#against-jolt-physics).
