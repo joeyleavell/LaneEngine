@@ -25,7 +25,7 @@ def check(p):
     (p / "project.lane").write_text("""import std.build;
 pub const project = build.Project{
     name = "reload-check",
-    outputs = [build.exe("host", "tests/reload"), build.dll("game", "native")],
+    outputs = [build.exe("host", "tests/reload"), build.dll("game", "src")],
     cpu_targets = [build.avx2],
     gpu_lane_count = 32,
 };

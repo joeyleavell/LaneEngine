@@ -1,10 +1,10 @@
 # Sample games
 
-Games bundled with LaneEngine. Each folder is a Lane project of its own, outside the engine's build: its `project.lane` builds the standalone and headless game (`app`) and `game.dll` (`native`), which the editor loads from the project's working build. `project.imports` maps `eng` to the engine's modules, the only thing a sample may import besides `std` and its own modules (not `editor`, not another sample).
+Games bundled with LaneEngine. Each folder is a Lane project of its own, outside the engine's build: its `project.lane` builds `game.dll` from `src/`, which the editor and the engine's player load from the project's working build. A game's folder holds its code (`src/`), its scenes and its tests; the engine runs it (`lane-out\player\player.exe Game.lproject`, windowed or headless; see [the player](../../player/main.lane)). `project.imports` maps `eng` to the engine's modules, the only thing a sample may import besides `std` and its own modules (not `editor`, not another sample).
 
 | Sample | Shows |
 |---|---|
-| [arena](arena/README.md) | Reflected components, prefabs and variants, eng.table rows in SIMD passes, replays, stress timing, native reload |
+| [arena](arena/README.md) | Reflected components, prefabs and variants, eng.table rows in SIMD passes, replays, native reload |
 | [spin](spin/README.md) | The smallest game behind eng.game: one component, posing scene entities |
 
 To start a game of your own, copy a sample's folder anywhere and set its `project.imports` to the engine's `eng` folder (an absolute path, or relative to the copy). `python tools/samples/check.py` does exactly that for every sample in a temporary folder outside the engine, then builds it and runs its tests, so a sample that leans on anything but `eng` fails there.

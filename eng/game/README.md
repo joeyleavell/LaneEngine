@@ -1,6 +1,6 @@
 # eng.game
 
-The contract between a host and a game. A `Game` is a value: the game's own state behind a pointer and the functions a host calls on it. The host owns the frame clock, input, Play/Stop, snapshots, live tuning and replays; the game owns its components, systems and presentation. The editor hosts games this way ([editor/play.lane](../../editor/play.lane)); games start statically linked and picked by the project's `editor.gameplay` setting from games/catalog.
+The contract between a host and a game. A `Game` is a value: the game's own state behind a pointer and the functions a host calls on it. The host owns the frame clock, input, Play/Stop, snapshots, live tuning and replays; the game owns its components, systems and presentation. The editor ([editor/play.lane](../../editor/play.lane)) and the player ([player/main.lane](../../player/main.lane)) host games this way, loading the game named by the project's `editor.gameplay` setting from the project's working build.
 
 | Function | When the host calls it |
 |---|---|
@@ -16,6 +16,16 @@ The contract between a host and a game. A `Game` is a value: the game's own stat
 
 Replays record `Input` with `encode_input` (12 bytes per step), so recordings are the host's, not a game's. Live tuning makes a Play unrepeatable from its recording, so the editor does not keep such a Play for Replay.
 
-[Step reload](reload.lane) can replace the single fixed-step callback in an opted-in editor. See [the launch instructions and contract](../../docs/gameplay.md#native-fixed-step-reload). The module must retain no jobs, callbacks or pointers into DLL data across steps. Keep the catalog contract, game layout and API version current when adding fields or systems.
+[Step reload](reload.lane) can replace the single fixed-step callback in an opted-in editor. See [the launch instructions and contract](../../docs/gameplay.md#native-fixed-step-reload). The module must retain no jobs, callbacks or pointers into DLL data across steps. Keep the game's layout and the API version current when adding fields or systems.
 
-([module/arena.lane](../../samples/games/arena/module/arena.lane)) adapts Arena; ([Spin](../../samples/games/spin/README.md)) is a minimal second game that keeps the host honest (its own component, posing scene entities, no render rows of its own).
+([src/arena.lane](../../samples/games/arena/src/arena.lane)) adapts Arena; ([Spin](../../samples/games/spin/README.md)) is a minimal second game that keeps the host honest (its own component, posing scene entities, no render rows of its own).
+
+## A game's DLL
+
+A game is a project whose `project.lane` builds `build.dll("game", "src")`. Its root module exports one function, filled in by `entry`:
+
+~~~lane
+@export pub fn lane_game(out: *game.Module) { game.entry(out, make, destroy, step_layout(), step); }
+~~~
+
+`Module` carries the interface hash (`interface_id`, so a host refuses a game built against another engine), the step API, the reload contract (`layout`) and the create, destroy and fixed-step functions. [host.lane](host.lane) loads a project's game for any host: `load_working` reads `lane-out/builds/current.json` and loads that build's `game/game.dll`. When there is no working build, or another Lane compiler made it, it first runs `lane request <project> build` with the compiler that built the host (`.compiler-path` beside the host's build), since a game must come from the host's compiler.

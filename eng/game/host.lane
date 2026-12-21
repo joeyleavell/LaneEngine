@@ -1,0 +1,202 @@
+// Hosting a project's game: find this host's build, then load the project's
+// working game build (lane-out/builds/<id>), building it first with this
+// host's compiler when it has none or another compiler made it. The editor
+// and the player both load games this way.
+import std.fs;
+import std.mem;
+import std.str;
+import eng.project;
+
+@link("kernel32") extern "C" fn GetModuleFileNameA(module: *void, out: *u8, size: u32) -> u32;
+@link("kernel32") extern "C" fn CloseHandle(h: u64) -> i32;
+@link("kernel32") extern "C" fn MultiByteToWideChar(
+    code_page: u32,
+    flags: u32,
+    text: *const u8,
+    bytes: i32,
+    wide: *u16,
+    units: i32,
+) -> i32;
+@link("kernel32") extern "C" fn CreateProcessW(
+    app: *const u16,
+    cmd: *u16,
+    process_attrs: *void,
+    thread_attrs: *void,
+    inherit: i32,
+    flags: u32,
+    env: *void,
+    dir: *const u16,
+    startup: *u8,
+    info: *u8,
+) -> i32;
+@link("kernel32") extern "C" fn WaitForSingleObject(h: u64, ms: u32) -> u32;
+@link("kernel32") extern "C" fn GetExitCodeProcess(h: u64, code: *u32) -> i32;
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+// Where this executable's build keeps .compiler and .compiler-path: its own
+// folder, or for a coordinator snapshot (lane-out\builds\<id>\<output>\x.exe)
+// the snapshot's folder. Written to out; its length, 0 when unknown.
+pub fn host_dir(out: []u8) -> u64
+{
+    var exe: [520]u8 = undefined;
+    let n = GetModuleFileNameA(null, &exe[0], 520);
+    if (n == 0 || n >= 520) { return 0; }
+    let path = exe[0..u64(n)];
+    var dir = project.parent_of(path);
+    let (_, snapshot) = str.find(path, "\\lane-out\\builds\\");
+    if (snapshot) { dir = project.parent_of(dir); }
+    if (len(dir) > len(out)) { return 0; }
+    for (i in 0..len(dir)) { out[i] = dir[i]; }
+    return len(dir);
+}
+
+// The identity of the compiler that built this executable ("" when unknown):
+// games must come from the same one.
+pub fn host_compiler(arena: *mem.Arena) -> []const u8
+{
+    let dir = mem.alloc(arena, u8, 520);
+    let n = host_dir(dir);
+    return compiler_id(arena, dir[0..n]);
+}
+
+// The lane.exe that built this executable, or "".
+pub fn host_compiler_path(arena: *mem.Arena) -> []const u8
+{
+    var dir: [520]u8 = undefined;
+    let d = host_dir(dir[..]);
+    if (d == 0) { return ""; }
+    var p: [560]u8 = undefined;
+    let k = project.absolute_in(dir[0..d], ".compiler-path", p[..]);
+    if (k == 0 || !project.exists(p[0..k])) { return ""; }
+    let (text, err) = fs.read_file(arena, p[0..k]);
+    if (err != .ok || !project.exists(text)) { return ""; }
+    return text;
+}
+
+// Loads the game named `name` from the working build of the project in `dir`
+// into p and g, building it first with this host's compiler when there is no
+// working build or another compiler made it. The build id and "", or 0 and why not.
+pub fn load_working(
+    p: *Plugin,
+    g: *Game,
+    compiler: []const u8,
+    dir: []const u8,
+    name: []const u8,
+    scratch: *mem.Arena,
+) -> (u32, []const u8)
+{
+    let (id, why) = load_current(p, g, compiler, dir, name, scratch);
+    let missing = str.starts_with(why, "No working game build");
+    let other = str.starts_with(why, "Build game and editor with the same Lane compiler");
+    if (!missing && !other) { return (id, why); }
+    let lane = host_compiler_path(scratch);
+    if (len(lane) == 0) { return (0, why); }
+    var b = str.builder(scratch, 2400);
+    str.append(&b, "\"");
+    str.append(&b, lane);
+    str.append(&b, "\" request \"");
+    str.append(&b, dir);
+    str.append(&b, "\" build");
+    let (code, finished) = run_and_wait(str.text(&b), 180000);
+    if (!finished || code != 0)
+    {
+        return (0, "The game did not build: run lane request build in its folder for the errors");
+    }
+    return load_current(p, g, compiler, dir, name, scratch);
+}
+
+// <dir>\lane-out\builds\<id>
+pub fn snapshot_dir(b: *str.Builder, dir: []const u8, id: u32) -> []const u8
+{
+    str.clear(b);
+    str.append(b, dir);
+    str.append(b, "\\lane-out\\builds\\");
+    str.append_uint(b, u64(id));
+    return str.text(b);
+}
+
+// The working build lane-out/builds/current.json names.
+fn load_current(
+    p: *Plugin,
+    g: *Game,
+    compiler: []const u8,
+    dir: []const u8,
+    name: []const u8,
+    scratch: *mem.Arena,
+) -> (u32, []const u8)
+{
+    var path: [1040]u8 = undefined;
+    let n = project.absolute_in(dir, "lane-out/builds/current.json", path[..]);
+    let (json, err) = fs.read_file(scratch, path[0..n]);
+    if (err != .ok)
+    {
+        return (0, "No working game build. Run lane request build in the game folder");
+    }
+    let id = json_number(json, "\"id\":");
+    if (id == 0) { return (0, "Invalid game build identity"); }
+    var b = str.builder(scratch, 1100);
+    let why = load(p, g, compiler, snapshot_dir(&b, dir, id), name);
+    return (select(len(why) == 0, id, u32(0)), why);
+}
+
+fn json_number(json: []const u8, key: []const u8) -> u32
+{
+    let (at, found) = str.find(json, key);
+    if (!found) { return 0; }
+    var v: u64 = 0;
+    var i = at + len(key);
+    while (i < len(json) && json[i] == ' ') { i += 1; }
+    while (i < len(json) && str.is_digit(json[i]) && v < 0xFFFFFFFF)
+    {
+        v = v * 10 + u64(json[i] - '0');
+        i += 1;
+    }
+    return trunc(u32, v);
+}
+
+// The exit code of `cmdline`, or false when it could not start or ran past `ms`.
+pub fn run_and_wait(cmdline: []const u8, ms: u32) -> (u32, bool)
+{
+    var wide: [2048]u16 = undefined;
+    if (len(cmdline) == 0 || len(cmdline) > 2000) { return (0, false); }
+    let n = MultiByteToWideChar(65001, 0, cmdline.ptr, trunc(i32, len(cmdline)), &wide[0], 2047);
+    if (n <= 0) { return (0, false); }
+    wide[u64(bitcast(u32, n))] = 0;
+    var startup: [104]u8 = undefined;   // STARTUPINFOW, cb first
+    for (i in 0..u64(104)) { startup[i] = 0; }
+    startup[0] = 104;
+    var info: [24]u8 = undefined;       // PROCESS_INFORMATION: process, thread, ids
+    for (i in 0..u64(24)) { info[i] = 0; }
+    if (CreateProcessW(
+        null,
+        &wide[0],
+        null,
+        null,
+        0,
+        CREATE_NO_WINDOW,
+        null,
+        null,
+        &startup[0],
+        &info[0],
+    )
+        == 0)
+    {
+        return (0, false);
+    }
+    let process = handle_at(info[..], 0);
+    let thread = handle_at(info[..], 8);
+    let done = WaitForSingleObject(process, ms) == 0;
+    var code: u32 = 1;
+    if (done) { GetExitCodeProcess(process, &code); }
+    CloseHandle(thread);
+    CloseHandle(process);
+    return (code, done);
+}
+
+fn handle_at(b: []const u8, at: u64) -> u64
+{
+    var v: u64 = 0;
+    for (k in 0..u64(8)) { v |= u64(b[at + k]) << (k * 8); }
+    return v;
+}

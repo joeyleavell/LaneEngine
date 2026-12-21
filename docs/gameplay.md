@@ -18,7 +18,7 @@ Everything in this roadmap is proposed unless described as current. The sections
 
 ### Delivery sequence
 
-1. **Inspector to source** (FastIDE and LaneEngine; landed, line/column still open). Extend FastIDE's path handoff to accept a project, file and symbol or line/column, both cold and already running. Start with module-relative paths and symbols supplied by Arena registration. Link the Weapon header to Weapon ([sim/components.lane](../samples/games/arena/sim/components.lane)), the interval field to its declaration and the associated system to fire ([sim/game.lane](../samples/games/arena/sim/game.lane)). Declare associations explicitly, since field reflection alone cannot tell which systems use a component. Test paths with spaces, two open projects, unsaved buffers, missing symbols and a missing IDE. Fall back to opening the file or showing its path. Editing and Play must work without FastIDE.
+1. **Inspector to source** (FastIDE and LaneEngine; landed, line/column still open). Extend FastIDE's path handoff to accept a project, file and symbol or line/column, both cold and already running. Start with module-relative paths and symbols supplied by Arena registration. Link the Weapon header to Weapon ([sim/components.lane](../samples/games/arena/src/sim/components.lane)), the interval field to its declaration and the associated system to fire ([sim/game.lane](../samples/games/arena/src/sim/game.lane)). Declare associations explicitly, since field reflection alone cannot tell which systems use a component. Test paths with spaces, two open projects, unsaved buffers, missing symbols and a missing IDE. Fall back to opening the file or showing its path. Editing and Play must work without FastIDE.
 2. **Replay and profiling** (LaneEngine; landed in arena.exe and editor Play). Record seed, input per tick, scene and build identity. Compare periodic state digests and report the first mismatching tick. Include RNG, timers and queued events in checkpoints. Separate correctness runs from a stress scenario with per-system timings and row counts. Verify that replaying a recorded Arena run in headless mode reproduces the same state on the same build. Use this path for restart-and-replay while code reload is unavailable.
 3. **Runtime tables and queries** (LaneEngine; landed as eng.table, Arena ported; Arena still resolves hits immediately rather than through the event buffer). Keep the current reflected authoring data separate from live storage. Start with a second enemy configuration. Group compatible rows by component composition, generate typed SoA columns where useful and resolve queries per table. Keep stable generational handles across swap-removes. Buffer hit events and structural commands, then commit in a defined order. Test conflicting hits, stale handles and aligned columns. Compare results and cost with the current dense Arena implementation before expanding the abstraction.
 4. **Prefabs and composition** (LaneEngine; scene prefabs, variants and overrides landed). Add reusable definitions, instance overrides and prefab spawning. Introduce enum, bool, vector and stable asset/entity references as features need them. Version schemas before changing persisted field semantics. Replace Arena's singleton enemy template with three editable variants. Test save/load, duplication, undo and Play/Stop. Changing a prefab should change a headless scenario without recompiling gameplay code.
@@ -38,7 +38,7 @@ Everything in this roadmap is proposed unless described as current. The sections
 Single-player gameplay is compiled Lane. The game owns its state and explicit system order. Keep simulation independent of platform input, wall time, graphics and editor code. No per-entity callbacks or per-step heap allocation. Add to the engine when the game demonstrates reusable behavior.
 
 - [eng/gameplay](../eng/gameplay/README.md) owns the fixed rate, arena-backed motion columns, integration and nearest-row reduction. Rows are temporary. Swap-remove between passes. An exact distance tie chooses the lowest row across SIMD widths.
-- ([sim/game.lane](../samples/games/arena/sim/game.lane)) owns the seed, player, enemies and projectiles. Each step spawns a wave when due, moves the player, steers and integrates enemies, fires, advances shots, resolves impacts and applies contact damage. Restart reuses memory. Scalar code controls the schedule and resolves conflicting hits in a defined order.
+- ([sim/game.lane](../samples/games/arena/src/sim/game.lane)) owns the seed, player, enemies and projectiles. Each step spawns a wave when due, moves the player, steers and integrates enemies, fires, advances shots, resolves impacts and applies contact damage. Restart reuses memory. Scalar code controls the schedule and resolves conflicting hits in a defined order.
 - ([Arena](../samples/games/arena/README.md)) feeds plain input to that step from eng.app or a repeatable patrol. The 3D view reads planar positions into renderer rows in an SPMD pass. It has no persistent entity IDs, interpolation or editor dependency. The editor also calls the shared simulation through its Arena adapter.
 - Keep editor last in project.lane so the default startup target stays unchanged.
 
@@ -50,22 +50,20 @@ Since phase 8, Arena's commands run in its own folder (`samples\games\arena`); e
 $env:LANE = 'C:\Development\Lane-stages\bin\lane.exe'
 & $env:LANE test --lanes 4,8,16,64 eng/gameplay   # engine root
 & $env:LANE test eng/replay                       # engine root
-cd samples\games\arena
-& $env:LANE test --lanes 4,8,16,64 sim
-& $env:LANE test --lanes 4,8,16,64 level
-& $env:LANE test --lanes 4,8,16,64 app
-& $env:LANE request build
-.\lane-out\arena\arena.exe --headless --ticks 3600 --seed 42
-.\lane-out\arena\arena.exe --headless --ticks 3600 --seed 42 --record patrol.lreplay
-.\lane-out\arena\arena.exe --replay patrol.lreplay
-.\lane-out\arena\arena.exe --stress
+& $env:LANE build --target player                 # engine root
 & $env:LANE explain eng/gameplay integrate
 & $env:LANE explain eng/gameplay closest
-& $env:LANE explain sim pursue
-& $env:LANE explain level sprites
+cd samples\games\arena
+& $env:LANE test --lanes 4,8,16,64 src             # src, src/sim and src/level
+& $env:LANE request build
+..\..\..\lane-out\player\player.exe Arena.lproject --ticks 3600 --patrol
+..\..\..\lane-out\player\player.exe Arena.lproject --ticks 3600 --patrol --record patrol.lreplay
+..\..\..\lane-out\player\player.exe Arena.lproject --replay patrol.lreplay
+& $env:LANE explain src/sim pursue
+& $env:LANE explain src/level sprites
 $env:VK_LAYER_PATH = "$env:VULKAN_SDK\Bin"
 $env:VK_KHRONOS_VALIDATION_VALIDATE_SYNC = 'true'
-.\lane-out\arena\arena.exe --validation --frames 360
+..\..\..\lane-out\player\player.exe Arena.lproject --validation --frames 360
 ~~~
 
 Five distinct tests across the runtime and game cover masked tails, ties, capacity, swap removal, seeded restart, movement, contacts, immunity, death, shots and a two-wave patrol. The arena directory includes the sim tests. Native AVX2 seed 42 repeated at 3,600 ticks with wave 6, HP 3, 129 kills, 3 enemies and 0 shots. Seed 7 died at tick 4,141 with a 12,000 tick budget. Treat these as local observations, not cross-platform determinism guarantees.
@@ -85,13 +83,13 @@ Open games/arena/Arena.lproject ([Arena.lproject](../samples/games/arena/Arena.l
 ~~~
 
 - [editor/arena.lane](../editor/arena.lane) uses the app clock at 120 Hz, latches restart, handles pause and single-step, and restores the previous camera and Game View on Stop via toggle_play. The scene snapshot protects unsaved edits. Each Play resets the separate game tables and seed. Other projects keep their preview.
-- ([level/README.md](../samples/games/arena/level/README.md)) binds the live scene in editor Play and the saved scene in standalone and headless modes. All three call sim.step. Both graphical hosts share the SPMD draw pass and HUD. Headless skips graphics startup.
+- ([level/README.md](../samples/games/arena/src/level/README.md)) binds the live scene in editor Play and the saved scene in standalone and headless modes. All three call sim.step. Both graphical hosts share the SPMD draw pass and HUD. Headless skips graphics startup.
 - The adapter is compiled into the editor. Arena now uses reflected components on roots. Names are display labels. The arena bounds and collision radii are still fixed. Imported file assets need the editor asset pipeline. Standalone rendering handles built-ins only.
 - Verification on Windows: 24 editor tests, five Arena tests including the level test, and one runtime test passed at 4/8/16/64 lanes. Lane explain reported no gathers or scatters in pursue and sprites. The default patrol still produced 129 kills and 3 HP. Moving the player to (11,10) and the east spawn to (8,0) in a temporary scene yielded 124 kills and 4 HP on two runs. Editor Edit, Play and standalone exited 0 without Vulkan sync-validation messages. The final 75-frame editor Play smoke test reported 219 ticks and four kills. Keyboard and toolbar behavior was tested through the state functions, without a manual playthrough.
 
 ## Reflected gameplay components
 
-- Structs ([sim/components.lane](../samples/games/arena/sim/components.lane)) define the six Arena component types. Registration and binding ([level/level.lane](../samples/games/arena/level/level.lane)) happen before scene load and at Play respectively. The player also carries a Weapon. Each spawn has an explicit side and half-width. The default scene was converted. Follow the migration guide ([README.md#edit-and-play](../samples/games/arena/README.md#edit-and-play)) for custom copies. Use the rebuilt editor when saving.
+- Structs ([sim/components.lane](../samples/games/arena/src/sim/components.lane)) define the six Arena component types. Registration and binding ([level/level.lane](../samples/games/arena/src/level/level.lane)) happen before scene load and at Play respectively. The player also carries a Weapon. Each spawn has an explicit side and half-width. The default scene was converted. Follow the migration guide ([README.md#edit-and-play](../samples/games/arena/README.md#edit-and-play)) for custom copies. Use the rebuilt editor when saving.
 - [Scene storage](../eng/scene/components.lane) uses std.meta to reflect field names, numeric types, defaults, ranges and labels. Stable component keys and field names go into JSON. Current limits are 32 registered types and 12 attached f32 or bounded u32 fields per entity. Runtime tables are still dense. No schema lookup happens in sim.step.
 - [Inspector](../editor/panel_components.lane) supports adding, editing and removing components, with coalesced drag history. Scene snapshots, duplication and undo of deletion preserve component data. Standalone and headless use the same loader. Disposable asset thumbnails intentionally skip gameplay.
 - Tests cover renaming every root to the same string, save/load, unknown fields, defaults, slot reuse, restored handles and a real headless Inspector drag followed by Undo. The native renamed scene reproduced 129 kills and 3 HP at tick 3,600. Two runs with health 21 and fire interval 60 gave 60 kills and 2 HP. Interval zero failed to load. Lane explain still reports no gathers or scatters in integrate, closest, pursue and sprites.
@@ -104,7 +102,7 @@ Direct startup missed a device loss when switching from Sample to Arena. The edi
 
 ## Inspector to source landed
 
-In Arena, each component header in the Inspector ends in two small icons. The code icon opens the struct in sim/components.lane ([sim/components.lane](../samples/games/arena/sim/components.lane)). The ⋯ icon, or a right click on the header, opens a menu with Open definition, the systems that use the component (Weapon: fire and impacts in sim/game.lane ([sim/game.lane](../samples/games/arena/sim/game.lane)), plus level.configure) and Remove component. Ctrl+click a field name (it underlines while Ctrl is held) to open that field (Weapon.interval). Other projects keep only ⋯ with Remove component. Associations are explicit in [editor/source.lane](../editor/source.lane), keyed by the same stable component keys as level.register. They stay in editor tooling, outside sim.step. Other projects show no buttons.
+In Arena, each component header in the Inspector ends in two small icons. The code icon opens the struct in sim/components.lane ([sim/components.lane](../samples/games/arena/src/sim/components.lane)). The ⋯ icon, or a right click on the header, opens a menu with Open definition, the systems that use the component (Weapon: fire and impacts in sim/game.lane ([sim/game.lane](../samples/games/arena/src/sim/game.lane)), plus level.configure) and Remove component. Ctrl+click a field name (it underlines while Ctrl is held) to open that field (Weapon.interval). Other projects keep only ⋯ with Remove component. Associations are explicit in [editor/source.lane](../editor/source.lane), keyed by the same stable component keys as level.register. They stay in editor tooling, outside sim.step. Other projects show no buttons.
 
 - The editor runs `fastide.exe --symbol Name|Type.field <root> <file>`. The root is the nearest folder above the project holding project.lane, so the engine checkout's FastIDE window takes it. FastIDE is `%FASTIDE%`, else `FastIDE\build\release` (then `build\debug`) beside any folder above the editor build. Without one, or without the file, the status bar says "Cannot open in FastIDE" with the file and symbol.
 - FastIDE (9e1d193) hands `--symbol` to the window whose folder is that root, else opens a new window. It resolves the name in the live buffer, so unsaved edits that move the declaration still land on it. A missing name opens the file and shows "Declaration not found".
@@ -115,7 +113,7 @@ Next: replace the explicit association table and symbol names with compiler sour
 
 ## Replay and profiling landed
 
-- [eng/replay](../eng/replay/README.md) stores the seed, scene and executable hashes, one input record per tick and a digest of the state after every tick. Replaying compares each tick, so the first mismatching step is exact. Arena's sim ([sim/game.lane](../samples/games/arena/sim/game.lane)) supplies a 9-byte input encoding and a digest covering tuning, the RNG, timers (shield, cooldown, ticks), counters and every live enemy and shot row. Arena has no queued events yet; add any to the digest when it gets them.
+- [eng/replay](../eng/replay/README.md) stores the seed, scene and executable hashes, one input record per tick and a digest of the state after every tick. Replaying compares each tick, so the first mismatching step is exact. Arena's sim ([sim/game.lane](../samples/games/arena/src/sim/game.lane)) supplies a 9-byte input encoding and a digest covering tuning, the RNG, timers (shield, cooldown, ticks), counters and every live enemy and shot row. Arena has no queued events yet; add any to the digest when it gets them.
 - arena.exe takes --record (headless or windowed), --replay (headless, exit 3 at the first mismatching step) and --stress. See Replays and stress ([README.md#replays-and-stress](../samples/games/arena/README.md#replays-and-stress)).
 - step_profiled is step with a per-system timer when given a Profile, so the timed and plain paths cannot drift. A test checks that their digests agree for 700 ticks.
 - Verified on Windows: a 3,600-tick seed-42 patrol records and replays with 129 kills and 3 HP, the same as before. Changing one input diverges at that step, and changing one stored digest is reported at its step. A windowed run under validation and sync validation recorded 1,118 steps with no messages and replayed them headless. Tests: eng/replay 3, Arena 7 (including a recorded patrol with a restart), sim 4, level 1, editor 26.
@@ -156,7 +154,7 @@ Next: step 6, the game module boundary (the editor hosting a project-selected ga
 
 - [eng/game](../eng/game/README.md): a game is a value, its state and the functions a host calls (register, configure, retune, step, seed, ticks, digest, summary, reserve, pose, draw, clear, hud, view) plus its development links. Input is the host's: screen-space movement and buttons, 12 bytes per step in replays.
 - The editor's compiled Arena adapter is gone: [editor/play.lane](../editor/play.lane) hosts whichever game the project's editor.gameplay names, from games/catalog. The game's components replace the scene schema before the project's scenes load (scene.clear_schema), so the editor no longer registers Arena's components for every project. The Inspector's source links come from the game's declarations.
-- ([module/arena.lane](../samples/games/arena/module/arena.lane)) adapts Arena; ([Spin](../samples/games/spin/README.md)) is a second minimal game with its own component that poses scene entities and draws nothing of its own.
+- ([module/arena.lane](../samples/games/arena/src/arena.lane)) adapts Arena; ([Spin](../samples/games/spin/README.md)) is a second minimal game with its own component that poses scene entities and draws nothing of its own.
 - Validated data at step boundaries: an Inspector edit during Play is taken by the game's retune before the next steps (Arena: player, weapon, shot and enemy stats including rows in play, spawn gates, camera; Spin: speeds and heights). An edit that would not configure, or that adds or removes enemy kinds or spinners, is refused with the reason in the status bar and the game carries on. A retuned Play is not kept for Replay.
 - Verified: editor 29 tests (the host switching between both games, live tuning and a refused edit), Spin 1, Arena 9 with unchanged headless digests, eng/scene 20. Editor Play of each project and project switches in both directions under validation and sync validation: no messages. Spin looked at in a running editor.
 - Limits: arena.exe (standalone and headless) still drives Arena's sim directly rather than through eng.game. Editor recordings made before this (9-byte inputs) no longer load.
@@ -210,8 +208,8 @@ File > Samples is a side menu of the bundled games and samples. A game whose wor
 LaneEngine/
   eng/  editor/  project.lane        engine modules and the editor; no game targets
   samples/games/
-    arena/   project.lane  project.imports (eng=../../../eng)  Arena.lproject  sim/ level/ module/ native/ app/ scenes/ tests/ integration/
-    spin/    project.lane  project.imports  Spin.lproject  spin/ native/ app/ scenes/ tests/
+    arena/   project.lane  project.imports (eng=../../../eng)  Arena.lproject  src/ (sim/ level/ inside)  scenes/  tests/
+    spin/    project.lane  project.imports  Spin.lproject  src/  scenes/  tests/
 ~~~
 
 Arena and Spin first moved to sibling folders outside the engine, then came back as bundled [sample games](../samples/games/README.md): still projects of their own (Lane finds the nearest project.lane, so each builds only itself, with its own coordinator), versioned and tested with the engine, and the starting point for a new game. `python tools/samples/check.py` copies each sample to a folder outside the engine, points its project.imports at the engine, builds it and runs its tests.
@@ -219,7 +217,7 @@ Arena and Spin first moved to sibling folders outside the engine, then came back
 The editor's File menu lists the bundled projects under **Samples** (Arena, Spin, Sample, Sponza: the `.lproject` files of `samples/games/*` and `samples/*` in the engine folder above the editor), each opened with one click.
 
 - **Lane (f67f67a):** an optional `project.imports` beside `project.lane` maps top-level modules to folders, `eng=../../../eng` for the bundled samples, so `import eng.scene` loads the engine's module. Native outputs record the compiler identity next to their binaries.
-- **Each game builds itself:** its `project.lane` declares `build.exe` (the standalone and headless game, `app/`) and `build.dll("game", "native")`, the module the editor loads. `native/step.lane` exports `game_create`, `game_destroy`, `game_api` (the hash of the [eng.game](../eng/game/README.md) contract), and the step exports native reload uses. Each game has its own `lane serve`, so saving one game's code never builds another.
+- **Each game builds itself:** its `project.lane` declares `build.dll("game", "src")`, the module the editor and the player load. Its one export, `lane_game`, hands over the [eng.game](../eng/game/README.md) entry (see the engine player below). Each game has its own `lane serve`, so saving one game's code never builds another.
 - **The editor loads a project's game** from `lane-out/builds/<id>/game/game.dll` of the project's working build ([eng/game/plugin.lane](../eng/game/plugin.lane), [editor/play.lane](../editor/play.lane)). It checks the compiler identity, the interface hash and the game's name against `editor.gameplay` before using it. It preflights the next project's game before closing the current one, and reuses the tail of the renderer's object rows for the game's rows on each switch. The hard-coded `games/catalog` and every game file are gone from LaneEngine. Its project builds the editor and samples only.
 - **Unchanged:** the SIMD passes. Lane explain on Arena's pursue, sprites and kind_sprites and eng.gameplay closest_within reports no gathers or scatters. Headless runs and tests run in each game's folder. Native fixed-step reload works per project.
 - **Verified:**
@@ -232,5 +230,15 @@ The editor's File menu lists the bundled projects under **Samples** (Arena, Spin
   - `project.imports` names the engine by relative path. There is no versioned engine dependency or install location yet.
   - No New Game wizard. The acceptance test, an agent creating a game in a fresh folder that the editor opens without any engine change, has not been run.
   - FastIDE's Inspector links resolve against the game project's folder; worth a hand check across repositories.
+
+## Engine player landed
+
+The engine owns how a game starts; a game is its code (`src/`), its scenes and its tests.
+
+- **One export.** A game's root module ends with `@export pub fn lane_game(out: *game.Module) { game.entry(out, make, destroy, layout(), step); }`. [game.entry](../eng/game/plugin.lane) fills in the interface hash, the step API, the reload contract and the create, destroy and step functions; hosts look up nothing else. The per-game `native/` folder and its six exports are gone.
+- **The player** ([player/main.lane](../player/main.lane), `lane-out/player/player.exe`) runs a project's game outside the editor, the way Play runs it: `player.exe Game.lproject` opens a window (WASD, R restarts, Esc quits); `--ticks N` runs headless (`--patrol` for a repeatable square), `--record` and `--replay` as in the old arena.exe, `--scene` for another scene. It loads the game from the project's working build with [eng/game/host.lane](../eng/game/host.lane), the same code the editor uses, building it first with the player's own compiler when needed. Scenes may use the built-in cube and sphere only, as Arena's standalone did.
+- **The games:** Arena's `app/` (standalone, headless, record, replay) and Spin's `app/` are gone; the player does it through eng.game for both. Arena's patrol and replay tests moved into `src/sim`. `--stress` (per-system timing) went with arena.exe; `step_profiled` and its test remain in the sim.
+- **Layout:** each game has one `src/` module, its DLL root. Arena keeps `sim` and `level` as modules nested in it (`import src.sim;`), since they share names like `make` and `step` with the adapter; its editor integration test moved to `tests/editor/`.
+- **Verified:** Arena 9 tests (sim 7, level 2), Spin 1, editor 25, Arena's editor integration 30 (the File > Samples test now only runs from the engine root), `tools/samples/check.py`, `tools/reload/check.py` on both games. Headless player: Arena and Spin record 3,600 patrol steps and replay them exactly, repeat runs agree, and with no working build the player built each game first. Windowed player and editor Play of both games under validation and sync validation: no messages; Arena looked at in a running player.
 
 Next: New Game from a sample (copy a sample folder and rewrite its project.imports, what tools/samples/check.py already does), then the agent acceptance test.

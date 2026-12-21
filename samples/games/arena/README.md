@@ -2,19 +2,22 @@
 
 Survive on the tiled platform. Move the cyan player with WASD. Shots automatically target the nearest red enemy. Each hit kills one enemy. Contact costs one of five HP and triggers one second of immunity. Waves arrive every five seconds. R restarts with the same seed and Escape exits.
 
-Arena is a sample game bundled with LaneEngine and a Lane project of its own: it imports only the engine's modules, through `project.imports` (`eng=../../../eng`). Copy the folder anywhere and point that line at the engine's `eng` folder to start your own game ([sample games](../README.md)). In this folder, build with `lane request build` (or `lane build`) and run lane-out\arena\arena.exe. Add --seed N to change spawns. The graphical host supports --frames N and --validation.
+Arena is a sample game bundled with LaneEngine and a Lane project of its own: it imports only the engine's modules, through `project.imports` (`eng=../../../eng`). Copy the folder anywhere and point that line at the engine's `eng` folder to start your own game ([sample games](../README.md)). The code is one module, `src/` (the game's DLL): [src/arena.lane](src/arena.lane) puts Arena behind eng.game and exports it, [src/sim](src/sim/README.md) is the simulation (no scenes or rendering, so it runs headless and replays exactly) and [src/level](src/level/README.md) binds it to a scene and draws it. In this folder, build with `lane request build`, then play it in the engine's player:
 
-Run lane-out\arena\arena.exe --headless --ticks 3600 --seed 42 for a fixed square patrol without creating a window or renderer. It prints one JSON object and exits at the tick budget or death. Death is a valid result. A missing or invalid unsigned seed or tick argument returns 2. Run `lane test sim`, `lane test level` and `lane test app` here for the mechanics and patrol tests, and `python integration/check.py` for the editor tests that use Arena (they run against the engine's editor sources).
+~~~powershell
+..\..\..\lane-out\player\player.exe Arena.lproject
+..\..\..\lane-out\player\player.exe Arena.lproject --ticks 3600 --patrol
+~~~
+
+The first opens a window (--frames N and --validation as usual); the second runs a fixed square patrol headless and prints the summary and the final digest. Death is a valid result. Run `lane test src` here for the mechanics, level and patrol tests, and `python tests/editor/check.py` for the editor tests that use Arena (they run against the engine's editor sources).
 
 ### Edit gameplay during Play
 
 Use native fixed-step reload ([native fixed-step reload](../../../docs/gameplay.md#native-fixed-step-reload); from the engine root, `tools/reload/play.ps1 samples\games\arena\Arena.lproject`) to change fire, pursuit or other simulation code during Play. Schema and presentation changes require restarting the editor from a new build.
 
-### Replays and stress
+### Replays
 
-Add --record run.lreplay to a headless run or a windowed game to save each tick's input and a digest of the state after it ([eng/replay](../../../eng/replay/README.md)). lane-out\arena\arena.exe --replay run.lreplay replays it headless from the recorded seed. It prints whether the build and scene match the recording, then either the final state and "replay matched every step" (exit 0) or the first mismatching step with both digests (exit 3). The digest covers tuning, the RNG, timers, counters and every live enemy and shot row.
-
---stress runs the patrol for 36,000 ticks (or --ticks) with an invulnerable player, so waves fill the 512-enemy cap, and prints time per system and enemy and shot rows. Each timer read costs about 30 ns, which dominates the cheap systems. Use replays and the scenario for correctness and --stress only for timings.
+Add --record run.lreplay to a player run, headless or windowed, to save each tick's input and a digest of the state after it ([eng/replay](../../../eng/replay/README.md)). `player.exe Arena.lproject --replay run.lreplay` replays it headless. It prints whether the starting state matches the recording, then either the final state and "replay matched every step" (exit 0) or the first mismatching step (exit 3). The digest covers tuning, the RNG, timers, counters and every live enemy and shot row. Per-system timing (`step_profiled`) is in the sim; its test checks that timed and plain steps agree.
 
 See [the running handoff](../../../docs/gameplay.md) for architectural constraints and next steps.
 
@@ -55,4 +58,4 @@ Base an entity that is not a prefab on an enemy prefab (the button next to Prefa
 
 The shipped scene has been converted. For older custom scenes, attach the components above and set each spawn half-width to its former transform scale. Rebuild the editor before saving component scenes. Older editors discard unknown JSON fields.
 
-The standalone game reads the project startup scene. Pass --scene path/to/file.lscene to test a different saved scene in a window or with --headless. Its renderer currently supports built-in meshes and inline materials. The editor can also mount imported assets.
+The player reads the project startup scene. Pass --scene path/to/file.lscene to play a different saved scene, in a window or with --ticks. It supports built-in meshes and inline materials; the editor can also mount imported assets.
