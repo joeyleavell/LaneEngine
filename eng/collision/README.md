@@ -444,7 +444,45 @@ against triangles report false hits at t = 0. `sweep_triangle` avoids that form,
 `lane test --native eng/collision` runs a batch walk as native code against the interpreter
 to catch it.
 
-**Next:** measure the code generation with an LLVM backend for Lane; dedicated sphere and
-capsule tests against triangles; capsules against boxes they are not aligned with.
+### Lane's code generation: the native backend against LLVM
+
+Lane can now build executables through LLVM (`lane build --backend llvm`, Lane 0f4b964:
+varying values as `<8 x T>`, masks as `<8 x i1>`, compiled by clang -O2 for x86-64-v3), so
+the same eng.collision code runs through both backends. Run back to back on the machine
+above: Lane's own x86 backend, the LLVM build, then Jolt. Median ms per frame; first one
+thread, then 24. Every answer agrees with Jolt's as before.
+
+| scenario | Lane x86 | Lane LLVM | Jolt | Jolt faster than LLVM | Lane x86 | Lane LLVM | Jolt | Jolt faster than LLVM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| sponza_rays_1k | 0.836 | 0.646 | 0.634 | 1.02x | 0.093 | 0.071 | 0.179 | 0.40x |
+| sponza_rays_10k | 8.942 | 6.810 | 6.827 | 1.00x | 0.657 | 0.558 | 1.460 | 0.38x |
+| sponza_rays_100k | 93.748 | 69.674 | 67.362 | 1.03x | 7.206 | 5.111 | 14.469 | 0.35x |
+| moving_rays_1k | 0.963 | 0.901 | 0.563 | 1.60x | 0.611 | 0.570 | 0.554 | 1.03x |
+| moving_rays_10k | 18.428 | 16.449 | 8.518 | 1.93x | 6.082 | 6.237 | 5.102 | 1.22x |
+| moving_rays_100k | 278.943 | 240.988 | 155.569 | 1.55x | 76.350 | 75.820 | 78.525 | 0.97x |
+| broad_phase_1k | 0.035 | 0.020 | 0.288 | 0.07x | 0.035 | 0.020 | 0.288 | 0.07x |
+| broad_phase_10k | 0.302 | 0.201 | 3.370 | 0.06x | 0.302 | 0.201 | 3.370 | 0.06x |
+| broad_phase_100k | 3.506 | 2.914 | 45.352 | 0.06x | 3.506 | 2.914 | 45.352 | 0.06x |
+| sweeps_1k | 17.744 | 14.075 | 14.008 | 1.00x | 2.378 | 2.532 | 1.521 | 1.66x |
+| sweeps_10k | 163.761 | 168.026 | 123.205 | 1.36x | 12.555 | 10.059 | 7.865 | 1.28x |
+| sweeps_100k | 1675.153 | 1403.944 | 1276.482 | 1.10x | 123.418 | 106.098 | 80.280 | 1.32x |
+| overlaps_1k | 0.672 | 0.477 | 0.358 | 1.33x | 0.112 | 0.115 | 0.164 | 0.70x |
+| overlaps_10k | 7.793 | 5.424 | 4.206 | 1.29x | 0.668 | 0.440 | 1.577 | 0.28x |
+| overlaps_100k | 89.428 | 61.554 | 61.869 | 0.99x | 7.680 | 5.160 | 12.896 | 0.40x |
+| characters_100 | 0.268 | 0.138 | 0.161 | 0.86x | 0.095 | 0.052 | 0.095 | 0.55x |
+| characters_1k | 2.721 | 1.592 | 1.615 | 0.99x | 0.320 | 0.199 | 0.866 | 0.23x |
+| characters_10k | 29.615 | 18.029 | 18.070 | 1.00x | 2.487 | 1.539 | 8.574 | 0.18x |
+
+On one thread LLVM makes the same code 1.1-1.9x faster, and with it Jolt's lead is gone on
+rays against Sponza, overlaps at 100k and characters (level, or eng.collision ahead), down to
+1.1-1.4x on sweeps and 1.3x on overlaps at 1k and 10k; rays against moving bodies stay 1.6-1.9x
+behind (each frame rebuilds a BVH of boxes, one thread). The broad phase is 15-17x faster
+than Jolt's. On 24 threads eng.collision is ahead or level everywhere but sweeps (Jolt
+1.3-1.7x). So most of the single-thread gap that was left was Lane's code generation (the
+stack traffic and call overhead seen in the disassembly), not the algorithms; the LLVM
+build still gathers from vector arrays one lane at a time, so it has some to give.
+
+**Next:** native code as good as LLVM's (or LLVM as the release backend); rays against moving
+boxes without a full rebuild; dedicated sphere and capsule tests against triangles; capsules against boxes they are not aligned with.
 
 Run `lane test eng/collision`.
