@@ -66,7 +66,7 @@ for i, (x, z) in enumerate([(-16.3, -16.3), (16.3, -16.3), (-16.3, 16.3), (16.3,
 
 # Cover.
 empty("Cover")
-for i, (p, r) in enumerate([((-10, 0, 9.5), 0), ((10, 0, -9.5), 90)]):
+for i, (p, r) in enumerate([((-10, 0, 9.5), 0), ((-12, 0, 4), 90)]):
     name = f"Container {i + 1}"
     model(name, "container", p, (0, r, 0), parent="Cover")
     box_collider(name, (0, 1.3, 0), (3.05, 1.3, 1.2))
@@ -82,9 +82,47 @@ for i, (x, z, r) in enumerate(barriers):
     model(name, "barrier", (x, 0, z), (0, r, 0), parent="Cover")
     box_collider(name, (0, 0.5, 0), (1.2, 0.5, 0.32))
 
+# Up: a balcony 3.2 m up along the north wall, stairs up its middle, a ramp at its east
+# end, a stack of blocks to jump up at its west end, and open edges to drop from.
+import math
+empty("Upper")
+model("Balcony", "balcony", (0, 0, -16), parent="Upper")
+box_collider("Balcony", (0, 3.075, 1.6), (12, 0.125, 1.6))
+for i, x in enumerate([-12, -6, 6, 12]):
+    empty(f"Balcony column {i + 1}", (x, 0, -13.1), parent="Balcony")
+    box_collider(f"Balcony column {i + 1}", (0, 1.475, 0), (0.22, 1.475, 0.22))
+# stairs: they collide as their slope (a slab under the steps), as games do: with a box a
+# step the capsule rides each step's edge going down and sails off (see FEEDBACK.md)
+model("Stairs", "stairs", (0, 0, -6.95), parent="Upper")
+sa = math.atan2(3.2, 5.85)
+sn = (0, math.cos(sa), math.sin(sa))
+empty("Stairs slope", (0, 1.6 - sn[1] * 0.15, -2.925 - sn[2] * 0.15), (math.degrees(sa), 0, 0), parent="Stairs")
+box_collider("Stairs slope", (0, 0, 0), (1.2, 0.15, math.hypot(3.2, 5.85) / 2))
+# the ramp: its slab's collider on a child turned with it (20 degrees)
+a = math.atan2(3.2, 8.8)
+half = math.hypot(3.2, 8.8) / 2
+model("Ramp", "ramp", (10.5, 0, -4.0), parent="Upper")
+n = (0, math.cos(a), math.sin(a))      # the slab's up after the turn
+mid = (0, 1.6 - n[1] * 0.15, -4.4 - n[2] * 0.15)
+empty("Ramp slab", mid, (math.degrees(a), 0, 0), parent="Ramp")
+box_collider("Ramp slab", (0, 0, 0), (1.2, 0.15, half))
+empty("Ramp post", (0, 0, -8.4), parent="Ramp")
+box_collider("Ramp post", (0, 1.45, 0), (1.0, 1.45, 0.3))
+# rails each side of the stairs' head; the rest of the edge is open to drop from
+for i, x in enumerate([-2.6, 2.6]):
+    model(f"Railing {i + 1}", "railing", (x, 3.2, -12.9), parent="Upper")
+    box_collider(f"Railing {i + 1}", (0, 0.5, 0), (1.3, 0.5, 0.06))
+# ledges to jump up: stacks of 1, 2 and 3 blocks (0.8 m each) against the balcony
+k = 0
+for j, z in enumerate([-8.8, -10.4, -12.0]):
+    for h in range(j + 1):
+        k += 1
+        model(f"Block {k}", "block", (-9.5, 0.8 * h, z), parent="Upper")
+        box_collider(f"Block {k}", (0, 0.4, 0), (0.8, 0.4, 0.8))
+
 # Lamps on the walls' inner faces, a warm light under each.
 empty("Lamps")
-lamps = [((-8, 3.8, -15.94), 0), ((8, 3.8, -15.94), 0), ((-8, 3.8, 15.94), 180), ((8, 3.8, 15.94), 180),
+lamps = [((-8, 4.6, -15.94), 0), ((8, 4.6, -15.94), 0), ((-8, 3.8, 15.94), 180), ((8, 3.8, 15.94), 180),
          ((15.94, 3.8, -8), -90), ((15.94, 3.8, 8), -90), ((-15.94, 3.8, -8), 90), ((-15.94, 3.8, 8), 90)]
 for i, (p, r) in enumerate(lamps):
     name = f"Lamp {i + 1}"
@@ -101,8 +139,8 @@ for name, c in [("Gun", "gun"), ("Recoil", "recoil"), ("Spread", "spread")]:
     cmd("set_component", entity=name, component=c, fields={})
 empty("Waves")
 cmd("set_component", entity="Waves", component="waves", fields={})
-for i, (x, z) in enumerate([(-13, -13), (13, -13), (13, 13), (-13, 13)]):
-    empty(f"Spawn {i + 1}", (x, 6, z))
+for i, (x, y, z) in enumerate([(-13, 6, -13), (13, 6, -13), (13, 6, 13), (-13, 6, 13), (0, 8, -14), (0, 1.5, 0)]):
+    empty(f"Spawn {i + 1}", (x, y, z))
     cmd("set_component", entity=f"Spawn {i + 1}", component="spawn", fields={})
 
 # The rifle in the player's hands: posed by the game in front of the eye every frame.

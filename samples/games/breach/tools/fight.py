@@ -6,6 +6,7 @@ reloads when low, and takes screenshots (with the HUD) on the way. Prints a time
     python tools/fight.py [SECONDS] [--die] [--out DIR]
 
 --die stands still and never shoots after the first wave, to check death and restart.
+--balcony walks up the stairs first and fights from the balcony (drones come from below too).
 """
 import json, math, os, sys
 from editor_pipe import Editor, SAMPLE
@@ -22,12 +23,17 @@ os.makedirs(out, exist_ok=True)
 ed = Editor()
 ed.raw("stop")
 v = step(ed, 1, {})
+if "--balcony" in args:   # round the barrier, up the stairs, turn to face the yard
+    for ticks, inp in [(30, {"hold": ["a"]}), (190, {"hold": ["w"]}), (30, {"hold": ["d"]}), (10, {}),
+                       (330, {"hold": ["w"]}), (30, {"look": [47.6, 4]})]:
+        v = step(ed, ticks, inp)
 CHUNK = 4             # ticks between looks at the state
 MAX_PX = 22.0         # the fastest the "hand" turns, pixels a tick
 shots_taken = {}
 log = []
-tick = 1
+tick = int(v.get("feet", [0, 0])[1] > 1.0) * 650 + 1
 burst = 0
+heights = []
 
 
 def shot(name, inp, ticks=1):
@@ -89,6 +95,8 @@ while tick < seconds * 120:
         shot("hurt", inp)
     v = step(ed, CHUNK, inp)
     tick += CHUNK
+    if v.get("drone") and v["phase"] == "playing":
+        heights.append(v["drone"][1] - v["feet"][1])
     if tick % 240 < CHUNK:
         log.append((tick, v["phase"], round(v["health"]), v["wave"], v["kills"], v["shots"], v["hits"], v["score"]))
 
@@ -96,3 +104,8 @@ for row in log:
     print(row)
 print(json.dumps({k: v[k] for k in ["phase", "health", "wave", "kills", "shots", "hits", "score", "rounds"]}))
 print("shots:", sorted(shots_taken))
+if heights:
+    hs = sorted(heights)
+    below = sum(1 for h in hs if h < 0.0) / len(hs)
+    print(f"nearest drone over the player's feet: {hs[0]:.1f} to {hs[-1]:.1f} m, median {hs[len(hs) // 2]:.1f}; "
+          f"below the feet {100 * below:.0f}% of the time, below the eye {100 * sum(1 for h in hs if h < 1.6) / len(hs):.0f}%")

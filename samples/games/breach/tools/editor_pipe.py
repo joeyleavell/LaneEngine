@@ -84,6 +84,12 @@ if __name__ == "__main__" and len(sys.argv) >= 3 and sys.argv[1] == "run":
     bad = 0
     for r in reqs:
         reply = ed.raw(r["command"], **r["args"])
+        # asset_status can say ready a few frames before create_entity can place the model
+        for _ in range(100):
+            if reply["ok"] or "not converted yet" not in reply.get("error", ""):
+                break
+            time.sleep(0.05)
+            reply = ed.raw(r["command"], **r["args"])
         if not reply["ok"]:
             bad += 1
             print(r["command"], r["args"].get("name", r["args"].get("entity", "")), reply["error"], file=sys.stderr)
