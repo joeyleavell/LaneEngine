@@ -76,7 +76,7 @@ for i, (x, y, z, r) in enumerate(crates):
     name = f"Crate {i + 1}"
     model(name, "crate", (x, y, z), (0, r, 0), parent="Cover")
     box_collider(name, (0, 0.6, 0), (0.6, 0.6, 0.6))
-barriers = [(0, 4, 0), (-5, -3, 90), (6.5, 2, 35), (-7, -10, 0), (8, 10, -20), (-1, 12, 0)]
+barriers = [(0, 4, 0), (-5, -3, 90), (6.5, 2, 35), (-7, -10, 0), (8, 10, -20), (3, 7.5, 0)]
 for i, (x, z, r) in enumerate(barriers):
     name = f"Barrier {i + 1}"
     model(name, "barrier", (x, 0, z), (0, r, 0), parent="Cover")
