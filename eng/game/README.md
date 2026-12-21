@@ -20,6 +20,42 @@ Replays record `Input` with `encode_input` (12 bytes per step), so recordings ar
 
 ([src/arena.lane](../../samples/games/arena/src/arena.lane)) adapts Arena; ([Spin](../../samples/games/spin/README.md)) is a minimal second game that keeps the host honest (its own component, posing scene entities, no render rows of its own).
 
+## Sound
+
+A game makes sound through the `game.Audio` its host hands it once (`Game.bind_audio`, set
+it in `make`; `null`, the default, is a silent game), before `configure`. Keep the pointer
+in the game's state and call [sound.lane](sound.lane)'s functions with it:
+
+~~~lane
+fn bind_audio(p: *void, a: *const game.Audio) { me(p).audio = a; }
+
+// configure: look sounds up once by project path (a missing file plays nothing)
+s.shot = game.find_sound(s.audio, "assets/sounds/gunshot.wav");
+// step or pose
+game.play_at(s.audio, s.shot, muzzle, 1.0);                                 // a 3D one-shot
+let hum = game.play_sound(s.audio, s.motor, { spatial = true, position = p, looping = true, .. });
+game.move_sound(s.audio, hum, p, velocity);                                // velocity: Doppler
+game.play_emitter(s.audio, door);                                           // an entity's emitter
+game.set_listener(s.audio, { position = head, forward = look, .. });        // this frame only
+~~~
+
+Any `audio.PlayParams` work (volume, pitch, looping, group, fade-in, 3D: position, radius,
+cone, Doppler; [eng.audio](../audio/README.md#3d)). Sounds are presentation: they never
+change the game's state, so digests and replays do not depend on them.
+
+The host's side is `SoundHost` (sound.lane), the same in the editor's Play and in
+[eng.player](../player/README.md): `start_play` starts the scene's autoplay [sound
+emitters](../scene/README.md#sound-emitters) where their entities are, `play_frame` (once a
+frame, after `pose`) puts the listener at the camera the host shows (unless the game set it
+that frame; its velocity from the camera's motion, a cut of more than 60 m/s counting as no
+motion), moves emitters with their entities (velocity for Doppler), takes live edits (volume
+and pitch at once; a new sound, loop, 3D, group, near or radius restarts the emitter) and
+stops emitters whose entity or component went away, and `stop_play` fades out every voice
+Play started, the game's included (50 ms). A muted host (replays, headless runs) plays
+nothing. Sounds come from a `Resolver`: the editor asks its asset database (a `.wav` loaded
+once per version), the player loads the project's files (cached by path). `lane test
+eng/game` checks the host with a mixer and no device.
+
 ## A game's DLL
 
 A game is a project whose `project.lane` builds `build.dll("game", "src")`. Its root module exports one function, filled in by `entry`:

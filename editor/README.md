@@ -253,6 +253,11 @@ duplicate or delete is one undo step.
 - `overlay_lights.lane`: light icons, the selected light's range / cone / direction, picking by icon (`pick_light_icon`).
 - `history.lane`: fixed-capacity POD undo/redo ring buffer with drag coalescing; light, environment and Add > Light (`spawn_light`) steps; a dropped-in model (`spawn`): undo keeps its subtree (names, parents, transforms, meshes, materials, lights) and redo makes it again, pointing the history at the new handles.
 - `panel_light.lane`: the Inspector's Light section and the Render Settings panel.
+- `sounds.lane`: Play's sound (eng.game's `SoundHost` on the asset previews' mixer: the
+  game's sounds and the scene's emitters, the listener at the camera, everything stopped
+  with Stop, replays muted) and the Inspector's Sound section (the sound from the
+  project's `.wav` files, volume, pitch, near and radius, Loop, Autoplay, 3D, the group,
+  Preview); `commands_sound.lane`: `set_component "sound"` and `play_sound` for tools.
 - `titlebar.lane`: the title bar (menus, project and scene name, caption buttons) and what it tells the window for hit-testing (`window.set_title_bar`).
 - `toolbar.lane`: the tool row (Save, Play/Pause/Stop, + Add, settings), the Add menu, the viewport's floating tool bar and play mode's frame, the W/E/R/Space keys, recent scenes.
 - `panel_hierarchy.lane`: `draw_toolbar` (title bar, tool row, viewport bar), the File/Edit/Window menus, the hierarchy tree and the scene context menu shared with the viewport.

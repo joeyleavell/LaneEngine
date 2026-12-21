@@ -59,6 +59,14 @@ in step.
   sphere, capsule, mesh), `center` and `half` ([x, y, z]), `radius`, `height`, `trigger`
   and `layer` (0-30); a new one fits the entity's mesh. `get_entity` shows an entity's
   collider and `list_component_types` lists it.
+- **Sound:** sound emitters are the built-in component `"sound"` of `set_component` and
+  `remove_component`: fields `sound` (a `.wav` of the project, e.g.
+  `assets/sounds/hum.wav`), `volume`, `pitch`, `loop`, `autoplay` (starts with Play),
+  `spatial` (3D at the entity), `near` and `radius` (metres: full volume up to `near`,
+  silent from `radius`), `group` (`music`, `sfx`, `ui`). `get_entity` shows it and
+  `list_entities` names its sound. `play_sound` plays a `.wav` of the project in the
+  editor for the user to hear (`stop: true` stops it); to judge a sound yourself, bake
+  its recipe with `bake_asset` (its waveform, spectrogram and loudness).
 - **Assets:** `write_material` (a `.lmat`), `write_texture` (RGBA pixels as a PNG:
   procedural textures), `import_asset` (copies a .png, .jpg, .glb, .wav, .lmat or
   .lscene into the project), `rescan_assets`. These wait until the asset database has

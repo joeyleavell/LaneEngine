@@ -7,6 +7,8 @@ Runs a project's game the way the editor's Play does, in a window or headless, a
 
 Both take a project (default: the first `.lproject` beside the executable or in a folder above it), `--ticks N [--patrol]` (headless), `--record F`, `--replay F` (exit 3 at the first step that differs), `--scene S`, `--validation` and `--frames N`. In a window: WASD moves, R restarts, Escape quits.
 
+In a window the player plays sound through the default device: the game's (`game.Audio`) and the scenes' autoplay sound emitters, with the listener at the game camera ([eng.game](../game/README.md#sound)); headless runs and replays are silent. Sound files load from the project's folder (a package has every `.wav` of the project at the same paths).
+
 Scenes may use the built-in meshes and `.glb` or `.lasset` files: from `cooked/` in a package, else through the project's cache. Material files (`kind: "material"`) are not loaded yet.
 
 ## Packaging

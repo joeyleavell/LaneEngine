@@ -150,6 +150,33 @@ let p = scene.place_collider(&w, e);        // where it is in the world (centre,
   capsules. An unknown shape or a layer above 30 is `bad_schema`. Files without colliders load
   as before (still version 1).
 
+## Sound emitters
+
+```lane
+var s = scene.default_sound();                                   // loop, autoplay, 3D, radius 30
+s.sound = scene.add_sound_asset(&w, "assets/sounds/hum.wav");    // an asset record of kind .sound
+s.radius = 12.0;
+scene.set_sound(&w, e, s);                                       // clamped; clear_sound takes it off
+```
+
+- **The component** (`sound.lane`): `SoundEmitter{ sound, volume, pitch, looping, autoplay,
+  spatial, near, radius, group }` by slot (`has_sound`, `sounds`), one per entity, built in
+  like a collider (it names an asset and has flags and an enum, and hosts and tools read it
+  with no game loaded). `sound` is an asset record of kind `.sound` (a `.wav`; `NONE` when
+  none is chosen; `set_sound` refuses records of other kinds). `spatial` places it at the
+  entity (3D: full volume up to `near` metres, silent from `radius`); otherwise it is heard
+  everywhere, like music. `group` is `music`, `sfx` or `ui` (eng.audio's groups).
+- **Who plays it.** The scene only stores emitters. Hosts play them: eng.game's `SoundHost`
+  in the editor's Play and the player starts `autoplay` ones with Play, moves them with their
+  entities and stops them with Stop; games start the others with `game.play_emitter`.
+- **Prefabs** follow their base's emitter with one override bit, `OVER_SOUND`. Snapshots,
+  undo, duplicates and delete-undo carry it.
+- **Files.** `"sound": { "asset": 2, "volume": 1, "pitch": 1, "loop": true, "autoplay": true,
+  "spatial": true, "near": 1, "radius": 30, "group": "sfx" }` (no `asset` when none is
+  chosen) and `{ "kind": "sound", "path": "assets/sounds/hum.wav" }` in `assets`. An asset
+  that is not a sound, or an unknown group, is `bad_schema`. Packages ship every `.wav` of
+  the project as it is.
+
 ## `.lscene` format
 
 Human-readable JSON (`SCENE_VERSION = 1`) parsed with `eng.asset.json` and
@@ -235,6 +262,7 @@ first, then parented).
 - `transform.lane`: quaternion wrappers, YXZ Euler conversion, transform access, world/scene bounds.
 - `sync.lane`: `pack_material`, `object_of`, `bind_render`, `mount_asset`, `spawn_asset_instances`, `sync_render`.
 - `collider.lane`: `Collider`, `set_collider`/`clear_collider`/`collider_of`, `place_collider`.
+- `sound.lane`: `SoundEmitter`, `set_sound`/`clear_sound`/`sound_of`, `add_sound_asset`, `sound_path`.
 - `light.lane`: `Light`, `Environment`, `set_light`/`clear_light`/`light_of`, `active_sun`, the light sync, `apply_environment`.
 - `io.lane`: `.lscene` JSON `write_json` / `read_json` and `save_file` / `load_file`.
 - `tests.lane`, `tests_lights.lane`, `tests_models.lane`: `lane test eng/scene` and `lane test --native eng/scene` (the light sync test makes a headless lit renderer and reads a frame back; the model tests convert `samples/model/data/textures.glb` and save and load its materials, and cut an alpha-tested block out of a frame and its shadow).
