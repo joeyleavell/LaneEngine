@@ -181,6 +181,16 @@ Fixed:
 
 The lesson for the tools: anything temporal (history, TAA, flashes) must be judged on real frames. `play_step` screenshots can't show it, and they made a weak effect look fine to me. The player's `--hold` and `--captures` exist now for this.
 
+### "I still can't see the flashlight beam"
+
+There was no flashlight. The gun's light was the muzzle flash's point light, which glows round the barrel for 75 ms a shot and never makes a beam. The user expected a weapon light, so the rifle now has one: a shadowed spot under the barrel, Q to switch it.
+
+Its first try left almost nothing in the air (+3 points of brightness ahead; it lit the barrier and little else). The reason is the fog's phase function. A beam pointing away is seen only by light scattered back toward the viewer, and the scene's anisotropy of 0.5 (strongly forward) makes that about 4 to 5 times weaker than isotropic fog. Measured on real frames: anisotropy 0.1 with the light at 60 gave +18, and at 150 gave +28 but bloomed near the gun. The scene is now at 0.1 with the light at 80: +19 standing still, and a burst still peaks at +95 to +125.
+
+For the engine:
+- Anisotropy is one number for all the fog. Per-volume or per-light scattering (a light that "shows its beam") would let lamps keep forward halos while weapon lights read from behind.
+- The inverse-square falloff puts most of a beam's glow right at the gun. Real weapon lights look like shafts because they are seen from the side, or because games cheat the falloff in fog. A per-light fog intensity or falloff multiplier is the knob that's missing.
+
 ## 4. The top 10 improvements, ranked
 
 1. **Hosts should present between steps by default, and the play tools should see real frames.** Breach shipped flickering on any display not at a multiple of 120 Hz, because nothing interpolated, the editor read the camera a frame early, and every tool test ran on whole ticks. `Game.frame` and `play_run` input now exist; a default interpolation of the game's `View` and posed entities would make every game smooth without each writing its own.

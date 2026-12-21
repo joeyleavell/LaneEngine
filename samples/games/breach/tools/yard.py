@@ -157,6 +157,11 @@ cmd("set_component", entity="Viewmodel", component="viewmodel", fields={})
 model("Rifle", "rifle", (0, 0, 0), parent="Viewmodel")
 model("Magazine", "magazine", (0, -0.03, -0.12), parent="Viewmodel")
 model("Flash", "muzzle_flash", (0, 0, -0.64), parent="Viewmodel")
+# the flashlight: a spot under the barrel shining along it (a spot shines down its local
+# -y: turned 90 degrees about x, along -z); its beam shows in the mist
+cmd("create_entity", name="Flashlight", light="spot", parent="Viewmodel", position=[0.03, -0.005, -0.47], rotation=[90, 0, 0])
+cmd("set_light", entity="Flashlight", color=[0.92, 0.95, 1.0], intensity=80, range=30, inner=8, outer=16, shadows=True)
+cmd("set_environment", environment={"fog_anisotropy": 0.1})   # near isotropic: a beam pointing away still shows
 cmd("create_entity", name="Muzzle light", light="point", parent="Viewmodel", position=[0, 0.05, -1.0])
 cmd("set_light", entity="Muzzle light", color=[1.0, 0.6, 0.28], intensity=16, range=13, shadows=False)
 empty("Lens", (0, 0.075, -0.08), parent="Viewmodel")

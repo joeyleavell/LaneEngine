@@ -37,6 +37,7 @@ Open `Breach.lproject` in the editor (File > Samples > Breach), press Play, and 
 | Left button | Fire (full auto) |
 | Right button (held) | Aim down the sights |
 | R or E | Reload; when dead, play again |
+| Q | Flashlight on or off |
 
 Waves get bigger (3, 5, 7, ... drones, at most 8 at once) and the drones tougher and quicker to fire. Health comes back after 4 s without a hit. Score: 100 a drone (+10 a wave), 250 a wave cleared.
 
@@ -70,6 +71,13 @@ A low bank of noisy fog lies over the yard (the **Mist** entity: an eng.scene fo
 - the **muzzle light**: a scene light, 16 at 13 m, a metre ahead of the muzzle, that the game holds for 75 ms a shot, falling off fast;
 - 24 light rows the game owns for the **bolts** (violet) and the **drones' eyes** (dim red, flaring as they charge).
 
+- the **flashlight**: a spot light under the barrel (80, 30 m, a 16-degree cone, shadowed), on from the start; Q switches it.
+
+![Flashlight](docs/flashlight.jpg)
+*Standing still in the mist at real time, the flashlight off and on: its beam leaves the barrel and widens into the mist, and lights the barrier ahead.*
+
+A beam that points away from you shows only by light the mist scatters back toward you. Fog that scatters mostly forward (the anisotropy the scene had, 0.5) sends little back, so the scene's fog is now nearly isotropic (0.1). The flashlight adds about 19 points of brightness to the air ahead (49 to 68), and a burst still peaks 95 to 125 points over standing.
+
 An emissive material on its own lights neither the yard nor the fog.
 
 Measured on real frames (`breach.exe --frames 62 --captures 60 DIR --hold primary` against `--hold none`, compared by [tools/glow.py](tools/glow.py): the mean brightness, 0-255, of the air in front of the gun, firing minus idle at the same frame):
@@ -83,7 +91,7 @@ Two things made the difference:
 - **The mist.** It is four times denser, with more contrast in its noise.
 - **The engine's fog history.** It kept 60% of each cell's last value, so a 50 ms flash reached a fraction of its light before it was gone, then trailed. A cell whose light changes sharply now drops its history in proportion, so a flash shows at once and leaves no trail, while the steady glow of the lamps stays smooth. The scene is back at the default history (0.875).
 
-The cost, measured with `breach.exe --walk --frames 600 --gpu-stats` at 2560 x 1440 on an RX 7900 XTX: the fog passes take 0.134 ms a frame (inject 0.093, integrate 0.033, apply 0.008); without the mist, 0.130 ms. The history test costs nothing measurable.
+The cost, measured with `breach.exe --walk --frames 600 --gpu-stats` at 2560 x 1440 on an RX 7900 XTX: the fog passes take 0.134 ms a frame (inject 0.093, integrate 0.033, apply 0.008); without the mist, 0.130 ms. The history test costs nothing measurable. The flashlight adds about 0.025 ms (fog injection 0.093 to 0.101 ms; local shadows 0.060 to 0.076 ms, for its shadowed beam).
 
 ## Smooth at any frame rate
 
