@@ -105,7 +105,7 @@ A file that appears for the first time, such as a texture converted after its ma
 |---|---|---|---|
 | model (`.glb`) | its cache checked, converted when stale (`asset.convert`); its materials written out as `.lmat` files and its textures as texture `.lasset` files beside the cache (`<cache stem>-m<k>.lmat`, `-t<k>.lasset`), registered as generated records | rendered: 3/4 view from the bounds, the sun with shadows | converted again (`Change.ready` with `converted`); its generated files written again |
 | model (`.lasset`) | its header | rendered | read again |
-| texture (`.png`, `.jpg`, texture `.lasset`) | the cache checked, converted when stale (`asset.convert_image`: the full mip chain, BC7 sRGB for color, BC5 for normal and metallic-roughness maps) | its level nearest 128 texels, decoded on the CPU and fitted into the square (normal maps as their normals' colors, metallic-roughness as glTF shows it) | converted again; resident on the GPU, it streams in again, and every material using it writes its row again |
+| texture (`.png`, `.jpg`, texture `.lasset`) | the cache checked, converted when stale (`asset.convert_image`: the full mip chain, BC7 sRGB for color, BC5 for normals and BC7 linear for ORM) | its level nearest 128 texels, decoded on the CPU and fitted into the square (normal maps as their normals' colors, metallic-roughness as glTF shows it) | converted again; resident on the GPU, it streams in again, and every material using it writes its row again |
 | material (`.lmat`) | read: its constants, its textures (dependencies), how many are missing | rendered: a sphere with the material, its textures loaded into the thumbnail renderer | read again; its row is written again, so every object using it changes in that frame |
 | audio (`.wav`) | its header (`eng.audio`'s parser): length, rate, channels, bits | its waveform (lowest and highest sample per column) | read again; its preview sound loads again at its next play |
 | procedural (`.lproc`) | with `Desc.procgen`: baked by the converter's `eng.procgen.bake` baker (see below), unless its output carries the current stamp; its output (`<stem>.lmat`, or `<stem>.glb` for a mesh recipe) is a dependency | its output's: the material on a sphere, or the model | baked again; the watcher then converts the PNGs and the `.lmat`, so every object using the material changes |
@@ -113,7 +113,7 @@ A file that appears for the first time, such as a texture converted after its ma
 
 **Texture usage.** A texture's usage is color, normal or data (glTF's metallic-roughness: roughness in G, metalness in B). It comes from its name, unless a sidecar file overrides it:
 - A stem ending in `_n`, `_nrm`, `_norm` or `_normal` is a normal map.
-- A stem ending in `_mr`, `_rm`, `_orm`, `_arm`, `_metalrough` or `_roughness` is metallic-roughness.
+- A stem ending in `_mr`, `_rm`, `_orm`, `_arm`, `_metalrough`, `_roughness`, `_ao` or `_occlusion` uses linear data.
 - Anything else is color.
 - A sidecar `<texture>.ltex` holding `{ "usage": "color" | "normal" | "data" }` overrides the name, and the watcher watches it.
 
@@ -130,14 +130,18 @@ JSON, like `.lscene`, so materials diff in git. Every member may be left out:
   "normal": { "texture": "textures/wood_n.png", "scale": 1 },
   "metal_rough": { "roughness": 1, "metalness": 0, "texture": "textures/wood_mr.png" },
   "sampler": { "filter": "linear", "wrap_u": "repeat", "wrap_v": "repeat" },
-  "emissive": { "factor": [0, 0, 0], "texture": "" },
+  "emissive": { "factor": [0, 0, 0], "intensity": 1, "texture": "" },
+  "occlusion": { "strength": 1, "texture": "" },
+  "unlit": false,
   "alpha": { "mode": "opaque", "cutoff": 0.5 },
   "double_sided": false,
-  "uv": { "scale": [1, 1], "offset": [0, 0] }
+  "uv": { "scale": [1, 1], "offset": [0, 0], "rotation": 0 }
 }
 ```
 
-The slots match the GPU `Material` row. Each slot is a constant, or a texture times the constant (glTF's rules): base color is a linear RGBA factor with an sRGB texture, the normal map is a texture, and roughness and metalness are factors with a metallic-roughness texture (glTF's G and B). `emissive`, `alpha`, `double_sided` and `uv` are read and written but not drawn yet: the renderer has no slots for them.
+Base and emission colors are linear factors multiplied by sRGB textures. Emissive intensity can exceed one. Normal scale changes tangent-space X and Y. Occlusion uses R, roughness G and metalness B. For packed ORM, give `occlusion` and `metal_rough` the same texture path. Set `alpha.mode` to `cutout` for a mask. Double sided works independently. Blend remains opaque.
+
+The shared UV transform applies scale, rotation in radians and offset in order. Any texture slot can override it with its own `uv` object. Imported materials preserve independent transforms in these overrides.
 
 Textures are paths to texture assets (a `.png`, `.jpg` or texture `.lasset`), relative to the project's folder (the working folder) or absolute. A missing texture is its constant alone. Unknown members are skipped. A file that is not JSON, is of another version, or has a member of the wrong type is refused with a message, and its record fails.
 

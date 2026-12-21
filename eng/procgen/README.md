@@ -175,7 +175,7 @@ fn moss_cpu(job: pg.Rows, p: *const void) { moss_rows(job, pg.params(Moss, p)); 
 
 - **`pg.Texel`**: `base_color` (linear), `height` ([0, 1]; the normal map and the ambient
   occlusion are derived from it), `roughness`, `metalness`, `occlusion` (how much the
-  baked AO darkens the base color) and `emissive`. `pg.surface(color, height, roughness)`
+  baked AO reduces indirect light) and `emissive`. `pg.surface(color, height, roughness)`
   makes one with no metal, emission or occlusion.
 - **Parameters** are `f32` and `u32` fields with `@range` (and `@label`), and `f32x3`
   colors; at most 24, in 88 bytes (they travel to the GPU as push constants). A field
@@ -218,9 +218,9 @@ Baking `<dir>/<stem>.lproc` writes beside it:
 
 | File | What | Its usage (from the name) |
 |---|---|---|
-| `<stem>_color.png` | base color, sRGB, darkened by `occlusion` x AO | color (BC7 sRGB) |
+| `<stem>_color.png` | base color, sRGB | color (BC7 sRGB) |
 | `<stem>_n.png` | the tangent-space normal map from the height (glTF's convention) | normal (BC5) |
-| `<stem>_mr.png` | glTF's occlusion, roughness, metalness in R, G, B | data (BC5 of G and B) |
+| `<stem>_mr.png` | glTF's occlusion, roughness, metalness in R, G, B | data (BC7 linear, weighted AO in R) |
 | `<stem>_e.png` | emissive, when any texel emits | color |
 | `<stem>.lmat` | the material: those textures, repeat sampling, and a `procgen` stamp | |
 
