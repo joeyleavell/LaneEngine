@@ -62,6 +62,14 @@ pub struct Level
     lo: []f32x3,
     hi: []f32x3,
     mid: []f32x3,
+    scratch: Scratch,   // all_hits' (all_hits_in takes the caller's)
+}
+
+// What one all-hits query works in: candidates, hits and the sort's room.
+// A level has one (all_hits); threads querying one level at once each pass
+// their own to all_hits_in.
+pub struct Scratch
+{
     cand: []u32,
     hit_t: []f32,
     hit_p: []u32,
@@ -69,6 +77,21 @@ pub struct Level
     sort_t: []f32,
     sort_p: []u32,
     sort_n: []f32x3,
+}
+
+// Room for `cap` candidates (a level's primitive count is always enough).
+pub fn make_scratch(arena: *mem.Arena, cap: u32) -> Scratch
+{
+    let n = u64(max(cap, 1));
+    return {
+        cand = mem.alloc(arena, u32, n),
+        hit_t = mem.alloc(arena, f32, n),
+        hit_p = mem.alloc(arena, u32, n),
+        hit_n = mem.alloc(arena, f32x3, n),
+        sort_t = mem.alloc(arena, f32, n),
+        sort_p = mem.alloc(arena, u32, n),
+        sort_n = mem.alloc(arena, f32x3, n),
+    };
 }
 
 // The moving shape of a query: the capsule from its origin to origin + seg.
@@ -140,13 +163,7 @@ pub fn make(arena: *mem.Arena, cap: u32) -> Level
         lo = mem.alloc(arena, f32x3, n),
         hi = mem.alloc(arena, f32x3, n),
         mid = mem.alloc(arena, f32x3, n),
-        cand = mem.alloc(arena, u32, n),
-        hit_t = mem.alloc(arena, f32, n),
-        hit_p = mem.alloc(arena, u32, n),
-        hit_n = mem.alloc(arena, f32x3, n),
-        sort_t = mem.alloc(arena, f32, n),
-        sort_p = mem.alloc(arena, u32, n),
-        sort_n = mem.alloc(arena, f32x3, n),
+        scratch = make_scratch(arena, max(cap, 1)),
     };
 }
 
@@ -470,6 +487,30 @@ fn before(l: *const Level, p: u32, v: f32, q: u32, axis: u32) -> bool
 // ---------------------------------------------------------------------------
 // Queries
 
+// When a shape moving along d from o is inside the box lo..hi: (enters,
+// leaves) in units of d. An axis it does not move along is inside the box's
+// slab for every t or for none, decided exactly (a point on the face counts).
+pub spmd fn box_span(
+    o: varying f32x3,
+    d: varying f32x3,
+    inv: varying f32x3,
+    lo: varying f32x3,
+    hi: varying f32x3,
+) -> varying (f32, f32)
+{
+    let t0 = (lo - o) * inv;
+    let t1 = (hi - o) * inv;
+    var near = min(t0, t1);
+    var far = max(t0, t1);
+    let still = abs(d) < f32x3(1.0e-30);
+    let a = o >= lo;
+    let b = o <= hi;
+    let inside = boolx3(a.x && b.x, a.y && b.y, a.z && b.z);
+    near = select(still, select(inside, f32x3(-MISS), f32x3(MISS)), near);
+    far = select(still, select(inside, f32x3(MISS), f32x3(-MISS)), far);
+    return (max(max(near.x, near.y), near.z), min(min(far.x, far.y), far.z));
+}
+
 // The first hit of each query row: out.t, out.prim and (when given) the
 // normal. Only primitives whose layers meet `mask` count.
 pub spmd fn nearest_batch(
@@ -485,6 +526,10 @@ pub spmd fn nearest_batch(
     let grow_hi = f32x3(shape.radius) - min(shape.seg, f32x3(0.0));
     let normals = len(out.nx) > 0 && len(out.ny) > 0 && len(out.nz) > 0;
     let empty = l.node_count == 0 || !l.built;
+    let point_ray = shape.radius == 0.0
+        && shape.seg.x == 0.0
+        && shape.seg.y == 0.0
+        && shape.seg.z == 0.0;
     foreach (i in 0..q.count)
     {
         let o = f32x3(q.x[i], q.y[i], q.z[i]);
@@ -500,12 +545,7 @@ pub spmd fn nearest_batch(
         {
             sp -= 1;
             let node = l.nodes[stack[sp]];
-            let t0 = (node.lo - grow_lo - o) * inv;
-            let t1 = (node.hi + grow_hi - o) * inv;
-            let near = min(t0, t1);
-            let far = max(t0, t1);
-            let tn = max(max(near.x, near.y), near.z);
-            let tf = min(min(far.x, far.y), far.z);
+            let (tn, tf) = box_span(o, d, inv, node.lo - grow_lo, node.hi + grow_hi);
             let reach = tn <= tf && tf >= 0.0 && tn <= min(best_t, tmax);
             if (!any(reach)) { continue; }
             if (node.count == 0)
@@ -519,6 +559,15 @@ pub spmd fn nearest_batch(
             {
                 let p = l.order[j];
                 if ((l.layers[p] & mask) == 0) { continue; }
+                // The primitive's own box first: the exact test only when a
+                // lane's swept shape reaches it before that lane's best hit.
+                // (A ray's triangle test is as cheap as the box: no box then.)
+                let (pnear, pfar) = box_span(o, d, inv, l.lo[p] - grow_lo, l.hi[p] + grow_hi);
+                let boxed = !(point_ray && l.kind[p] == TRIANGLE);
+                if (boxed && !any(pnear <= pfar && pfar >= 0.0 && pnear <= min(best_t, tmax)))
+                {
+                    continue;
+                }
                 let (t, n) = sweep_prim(
                     l.kind[p],
                     l.a[p],
@@ -595,7 +644,8 @@ pub fn sweep(l: *const Level, origin: f32x3, motion: f32x3, shape: Shape, mask: 
 
 // The candidates of one query: primitives in leaves its swept shape reaches.
 spmd fn candidates(
-    l: uniform *Level,
+    l: uniform *const Level,
+    sc: uniform *Scratch,
     o: uniform f32x3,
     d: uniform f32x3,
     tmax: uniform f32,
@@ -615,12 +665,9 @@ spmd fn candidates(
     {
         sp -= 1;
         let node = l.nodes[stack[sp]];
-        let t0 = (node.lo - grow_lo - o) * inv;
-        let t1 = (node.hi + grow_hi - o) * inv;
-        let near = min(t0, t1);
-        let far = max(t0, t1);
-        let tn = max(max(near.x, near.y), near.z);
-        let tf = min(min(far.x, far.y), far.z);
+        let (vn, vf) = box_span(o, d, inv, node.lo - grow_lo, node.hi + grow_hi);
+        let tn = broadcast_first(vn);
+        let tf = broadcast_first(vf);
         if (!(tn <= tf && tf >= 0.0 && tn <= tmax)) { continue; }
         if (node.count == 0)
         {
@@ -633,16 +680,188 @@ spmd fn candidates(
         {
             let p = l.order[j];
             if ((l.layers[p] & mask) == 0) { continue; }
-            l.cand[n] = p;
+            let (pn, pf) = box_span(o, d, inv, l.lo[p] - grow_lo, l.hi[p] + grow_hi);
+            let a = broadcast_first(pn);
+            let b = broadcast_first(pf);
+            if (!(a <= b && b >= 0.0 && a <= tmax)) { continue; }
+            if (n < trunc(u32, len(sc.cand))) { sc.cand[n] = p; }
             n += 1;
         }
     }
     return n;
 }
 
+// Keeps the candidates the shape can touch, compacted in order at the front
+// of sc.cand: a triangle only when the swept shape reaches within its
+// radius of the triangle's plane (most do not). Returns how many are kept.
+spmd fn plane_filter(
+    l: uniform *const Level,
+    sc: uniform *Scratch,
+    n: uniform u32,
+    o: uniform f32x3,
+    d: uniform f32x3,
+    tmax: uniform f32,
+    shape: uniform Shape,
+) -> uniform u32
+{
+    let travel = d * min(tmax, 1.0e30);
+    var kept: uniform u32 = 0;
+    foreach (k in 0..n)
+    {
+        let p = sc.cand[k];
+        let tri = gather(l.kind, p) == TRIANGLE;
+        let v0 = gather(l.a, p);
+        let cr = cross(gather(l.b, p) - v0, gather(l.c, p) - v0);
+        let area2 = dot(cr, cr);
+        let pn = cr / sqrt(max(area2, 1.0e-30));
+        let h0 = dot(pn, o - v0);
+        let h1 = dot(pn, o + shape.seg - v0);
+        let h2 = dot(pn, o + travel - v0);
+        let h3 = dot(pn, o + shape.seg + travel - v0);
+        let lo = min(min(h0, h1), min(h2, h3));
+        let hi = max(max(h0, h1), max(h2, h3));
+        let away = tri && area2 > 1.0e-20 && (lo > shape.radius || hi < -shape.radius);
+        let keep = !away;
+        // In order: candidates are read before any is written over (slot <= k).
+        let slot = kept + prefix_add(select(keep, u32(1), u32(0)));
+        if (keep) { scatter(sc.cand, slot, p); }
+        kept += reduce_add(select(keep, u32(1), u32(0)));
+    }
+    return kept;
+}
+
+// The earliest hit among the candidates (ties: the lowest primitive), the
+// gang over the candidates.
+spmd fn first_candidate(
+    l: uniform *const Level,
+    sc: uniform *Scratch,
+    n: uniform u32,
+    o: uniform f32x3,
+    d: uniform f32x3,
+    tmax: uniform f32,
+    shape: uniform Shape,
+) -> uniform (f32, u32)
+{
+    var best_t: varying f32 = MISS;
+    var best_p: varying u32 = NONE;
+    foreach (k in 0..n)
+    {
+        let p = sc.cand[k];
+        let (t, _) = sweep_prim(
+            gather(l.kind, p),
+            gather(l.a, p),
+            gather(l.b, p),
+            gather(l.c, p),
+            gather(l.r, p),
+            gather(l.q, p),
+            o,
+            shape.seg,
+            shape.radius,
+            d,
+            tmax,
+        );
+        let better = t <= tmax && (t < best_t || (t == best_t && p < best_p));
+        best_t = select(better, t, best_t);
+        best_p = select(better, p, best_p);
+    }
+    let bt = reduce_min(best_t);
+    let bp = reduce_min(select(best_t == bt, best_p, NONE));
+    return (bt, bp);
+}
+
+// Primitive p's normal where the shape meets it.
+spmd fn normal_of(
+    l: uniform *const Level,
+    p: uniform u32,
+    o: uniform f32x3,
+    d: uniform f32x3,
+    tmax: uniform f32,
+    shape: uniform Shape,
+) -> uniform f32x3
+{
+    let (_, n) = sweep_prim(
+        l.kind[p],
+        l.a[p],
+        l.b[p],
+        l.c[p],
+        l.r[p],
+        l.q[p],
+        o,
+        shape.seg,
+        shape.radius,
+        d,
+        tmax,
+    );
+    return broadcast_first(n);
+}
+
+// The first hit of one query, the gang testing its candidates together
+// rather than walking the tree with other queries: faster than a batch when
+// the queries of a batch share little of the tree (scattered sweeps), slower
+// for long rays (no candidate is skipped for being past an earlier hit). The
+// same answer as nearest_batch. Several threads at once: one scratch each.
+pub fn nearest_in(
+    l: *const Level,
+    sc: *Scratch,
+    origin: f32x3,
+    dir: f32x3,
+    tmax: f32,
+    shape: Shape,
+    mask: u32,
+) -> Hit
+{
+    let n = candidates(l, sc, origin, dir, tmax, shape, mask);
+    // More candidates than the scratch holds: the tree walk instead (same answer).
+    if (n > trunc(u32, len(sc.cand))) { return nearest(l, origin, dir, tmax, shape, mask); }
+    let near = plane_filter(l, sc, n, origin, dir, tmax, shape);
+    let (t, p) = first_candidate(l, sc, near, origin, dir, tmax, shape);
+    if (p == NONE) { return { .. }; }
+    return {
+        t = t,
+        prim = p,
+        owner = l.owner[p],
+        normal = normal_of(l, p, origin, dir, tmax, shape),
+    };
+}
+
+// nearest_in for every row of a batch, into out like nearest_batch.
+pub fn nearest_each(
+    l: *const Level,
+    sc: *Scratch,
+    q: Queries,
+    shape: Shape,
+    tmax: f32,
+    mask: u32,
+    out: Hits,
+)
+{
+    let normals = len(out.nx) > 0 && len(out.ny) > 0 && len(out.nz) > 0;
+    for (i in 0..q.count)
+    {
+        let h = nearest_in(
+            l,
+            sc,
+            f32x3(q.x[i], q.y[i], q.z[i]),
+            f32x3(q.dx[i], q.dy[i], q.dz[i]),
+            tmax,
+            shape,
+            mask,
+        );
+        out.t[i] = h.t;
+        out.prim[i] = h.prim;
+        if (normals)
+        {
+            out.nx[i] = h.normal.x;
+            out.ny[i] = h.normal.y;
+            out.nz[i] = h.normal.z;
+        }
+    }
+}
+
 // Tests the candidates together and compacts the hits into hit_t/p/n.
 spmd fn test_candidates(
-    l: uniform *Level,
+    l: uniform *const Level,
+    sc: uniform *Scratch,
     n: uniform u32,
     o: uniform f32x3,
     d: uniform f32x3,
@@ -653,7 +872,7 @@ spmd fn test_candidates(
     var found: uniform u32 = 0;
     foreach (k in 0..n)
     {
-        let p = l.cand[k];
+        let p = sc.cand[k];
         let (t, nn) = sweep_prim(
             gather(l.kind, p),
             gather(l.a, p),
@@ -671,9 +890,9 @@ spmd fn test_candidates(
         let slot = found + prefix_add(select(hit, u32(1), u32(0)));
         if (hit)
         {
-            scatter(l.hit_t, slot, t);
-            scatter(l.hit_p, slot, p);
-            scatter(l.hit_n, slot, nn);
+            scatter(sc.hit_t, slot, t);
+            scatter(sc.hit_p, slot, p);
+            scatter(sc.hit_n, slot, nn);
         }
         found += reduce_add(select(hit, u32(1), u32(0)));
     }
@@ -693,14 +912,30 @@ pub fn all_hits(
     out: []Hit,
 ) -> u32
 {
-    let n = candidates(l, origin, dir, tmax, shape, mask);
-    let found = test_candidates(l, n, origin, dir, tmax, shape);
-    sort_hits(l, found);
+    return all_hits_in(l, &l.scratch, origin, dir, tmax, shape, mask, out);
+}
+
+// all_hits in the caller's scratch: one level can answer several threads at
+// once, each with its own.
+pub fn all_hits_in(
+    l: *const Level,
+    sc: *Scratch,
+    origin: f32x3,
+    dir: f32x3,
+    tmax: f32,
+    shape: Shape,
+    mask: u32,
+    out: []Hit,
+) -> u32
+{
+    let n = min(candidates(l, sc, origin, dir, tmax, shape, mask), trunc(u32, len(sc.cand)));
+    let found = test_candidates(l, sc, n, origin, dir, tmax, shape);
+    sort_hits(sc, found);
     let keep = min(u64(found), len(out));
     for (k in 0..keep)
     {
-        let p = l.hit_p[k];
-        out[k] = { t = l.hit_t[k], prim = p, owner = l.owner[p], normal = l.hit_n[k] };
+        let p = sc.hit_p[k];
+        out[k] = { t = sc.hit_t[k], prim = p, owner = l.owner[p], normal = sc.hit_n[k] };
     }
     return found;
 }
@@ -710,10 +945,22 @@ pub fn overlap_all(l: *Level, centre: f32x3, shape: Shape, mask: u32, out: []Hit
     return all_hits(l, centre, f32x3(0.0), 0.0, shape, mask, out);
 }
 
+pub fn overlap_all_in(
+    l: *const Level,
+    sc: *Scratch,
+    centre: f32x3,
+    shape: Shape,
+    mask: u32,
+    out: []Hit,
+) -> u32
+{
+    return all_hits_in(l, sc, centre, f32x3(0.0), 0.0, shape, mask, out);
+}
+
 fn hit_before(t: f32, p: u32, t2: f32, p2: u32) -> bool { return t < t2 || (t == t2 && p < p2); }
 
 // Bottom-up merge sort of hit_t/p/n[0..n] by (t, primitive), through sort_*.
-fn sort_hits(l: *Level, n: u32)
+fn sort_hits(l: *Scratch, n: u32)
 {
     var width: u32 = 1;
     var in_hits = true;   // the run is in hit_*, else in sort_*
@@ -741,7 +988,10 @@ fn sort_hits(l: *Level, n: u32)
                         take_left = !hit_before(l.sort_t[j], l.sort_p[j], l.sort_t[i], l.sort_p[i]);
                     }
                 }
-                let from = select(take_left && i < mid, i, j);
+                // Which run it comes from: i and j can be equal (the left run
+                // used up at j == mid), so the side is kept, not compared.
+                let left = take_left && i < mid;
+                let from = select(left, i, j);
                 if (in_hits)
                 {
                     l.sort_t[k] = l.hit_t[from];
@@ -754,7 +1004,7 @@ fn sort_hits(l: *Level, n: u32)
                     l.hit_p[k] = l.sort_p[from];
                     l.hit_n[k] = l.sort_n[from];
                 }
-                if (from == i) { i += 1; } else { j += 1; }
+                if (left) { i += 1; } else { j += 1; }
                 k += 1;
             }
             start = end;
