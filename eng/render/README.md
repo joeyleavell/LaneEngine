@@ -401,8 +401,12 @@ specular highlights, so the trace limits peak radiance to 16 while retaining hue
 A 5×5 bilateral filter combines radiance and hit coverage at one third of
 each screen dimension. The trace caches decoded normals and depth at this
 resolution. Each tap is compared with the depth the receiver's plane has on
-that tap's view ray, so walls seen at a grazing angle are still filtered. Velocity reprojects the block center independently of ray phase.
-Each of the four bilinear taps is checked against stored view depth and normal.
+that tap's view ray, so walls seen at a grazing angle are still filtered. Each cell's history stands for one fixed pixel of its block (`gi_pixel`), staggered
+between cells so that faces a pixel or two wide still own cells. A frame in which
+no ray reached a cell's surface counts as no sample, not as darkness. Velocity
+reprojects the block independently of ray phase. Each of the four bilinear taps is
+checked against stored view depth and normal. When none matches, because jitter
+flipped a cell on an edge to its other surface, the 3×3 cells around it are searched.
 History settles over 256 frames while still and 32 in fast motion. A lighting
 change must shorten that, but one frame can't tell a change from noise: a
 sparse emitter can drop out of the whole 5×5 window. `gi_drift` (RG16F) keeps
@@ -414,6 +418,7 @@ darkened the bounce near emitters.
 A 3×3 joint bilateral upsample applies the receiver's diffuse albedo. Hit coverage
 replaces the corresponding diffuse probe contribution, accounting for the
 same material occlusion and GTAO as deferred lighting. Misses keep the probe.
+Pixels with no matching cell take a rough average of the cells around them.
 Metallic surfaces receive no diffuse bounce. SSR runs afterwards when enabled.
 
 Only visible surfaces can contribute. Occlusion changes and screen edges can
@@ -432,7 +437,8 @@ HDR, budget about 87 MiB at 1080p or 341 MiB at 4K before driver alignment.
   far-weighted linear depths. SSR stores nearest reverse Z (max) in a separate
   atlas at levels 1 through 5 and reads level zero from the G-buffer. Either
   reduction can run alone.
-- Each 2x2 block cycles through four origins. Two offset STBN samples select a
+- Each 2x2 block traces from its first pixel (`block_pixel`). Rotating the origin
+  made blocks on edges alternate between surfaces and sparkle. Two offset STBN samples select a
   visible GGX normal. Roughness up to 0.05 uses the mirror direction. The
   shared traversal clips each ray to the frustum once and walks at most 64
   cells. Only candidate 2×2 cells trigger full-resolution validation at both
@@ -448,6 +454,8 @@ HDR, budget about 87 MiB at 1080p or 341 MiB at 4K before driver alignment.
 - The separate reflection history tracks the virtual image behind a static
   reflector using weighted ray length. Moving reflectors and failed candidates
   fall back to surface velocity. Depth, normal and roughness reject mismatches.
+  Where nothing in the 3×3 neighbourhood moves, history from any surface in it is
+  accepted, because jitter alone flips which one a block on an edge shows.
   The resolve reduces the weight of bright ray hits before reconstruction.
   A 3×3 filter on the ray grid combines premultiplied
   radiance and confidence. Weights fall with distance, luminance and changes
