@@ -141,6 +141,18 @@ The user could not hear Breach in the editor; `breach.exe` played fine. Measured
   ```
   Worked around with one flat buffer.
 
+### Mist the gun lights
+
+The user asked for some noisy fog that the gun's light shines through. The engine had all of it:
+- `set_fog` added a box volume with noise, wind, erosion and turbulence the first time;
+- the froxel fog scatters every point light in the cluster, so the muzzle light (a scene light the game drives for 50 ms) lit the mist on the first try.
+
+What was awkward:
+- **Short-lived lights trail.** The fog's history (0.875 by default) smears a 50 ms flash over many frames. The scene sets 0.6. A per-light "transient" flag that bypassed history in its froxels would be better than lowering history everywhere.
+- **Emissive is not light.** Drone eyes and bolts are emissive rows and light nothing, fog included. Making them scatter meant 24 light rows of the game's own (`render.add_light` / `set_light` each frame).
+- **A trap, now fixed.** `render.add_light` in a game's `reserve` crashed the editor with an access violation. `reserve` runs before the first frame, and lights are written into the frame's upload slot, which didn't exist yet. `set_light` now refuses (false) before the first frame; Breach makes its rows in its first `draw`. Games have object rows in `reserve` but no light rows there: a `reserve_lights` would make it symmetric.
+- **Measuring the cost.** The engine's GPU profiler is an editor overlay that tool screenshots leave out. `eng.player --gpu-stats` now prints the median GPU time of a frame and of each pass. Per-pass medians agree between runs to a few microseconds, but whole-frame medians of identical runs swung from 2.2 to 5.2 ms (the GPU's clocks), so compare passes, not frames: fog 0.14 ms, the mist 0.003 ms of it.
+
 ## 4. The top 10 improvements, ranked
 
 1. **Hosts should present between steps by default, and the play tools should see real frames.** Breach shipped flickering on any display not at a multiple of 120 Hz, because nothing interpolated, the editor read the camera a frame early, and every tool test ran on whole ticks. `Game.frame` and `play_run` input now exist; a default interpolation of the game's `View` and posed entities would make every game smooth without each writing its own.
@@ -164,6 +176,7 @@ All committed separately, with the samples' checks passing:
 - `eng.app`: mouse motion from the window's relative motion while locked.
 - `eng.player`: mouse look and buttons; mouse lock (click to take, Escape to give back, then quit); `.lmat` materials with textures; `--screenshot F`.
 - `editor`: Play takes the mouse on a click when the game asks for mouse look, and the first Escape gives it back. `set_light` replies with one JSON object.
+- For the mist: `render.set_light` refuses before the first frame instead of crashing, and the player's `--gpu-stats`.
 - For sound: deferred lookups and their counts and warnings in eng.game's sound host, the editor's resolver falling back to the file, `game_state`'s `sound`, and the player's `--sound-stats` numbers.
 - Later, for smoothness and the mouse: `Game.frame` and `Frame` in eng.game. The editor calls it after a frame's steps and reads the camera after `pose`; the player passes `alpha` and the pending look. Raw mouse input and a null pointer while locked; look only while locked; the player taking the mouse on focus; the taking click not a shot. `play_run` takes an input, and the player has `--walk`.
 

@@ -130,6 +130,15 @@ for i, (p, r) in enumerate(lamps):
     cmd("create_entity", name=f"Lamp light {i + 1}", light="point", parent=name, position=[0, -0.3, 0.45])
     cmd("set_light", entity=f"Lamp light {i + 1}", color=[1.0, 0.62, 0.32], intensity=9, range=15)
 
+# Mist: a low bank of noisy fog over the yard, drifting on the wind, that the lamps, the
+# muzzle flash and the drones' lights shine through.
+MIST = {"shape": "box", "half": [16, 1.9, 16], "density": 0.09, "edge": 0.4, "subtract": False,
+        "albedo": [0.62, 0.66, 0.75], "emission": [0, 0, 0], "strength": 0.85, "period": 7,
+        "wind": [0.35, 0.02, 0.12], "erosion": 0.35, "turbulence": 0.45}
+empty("Mist", (0, 1.5, 0))
+cmd("set_fog", entity="Mist", fog=MIST)
+cmd("set_environment", environment={"fog_history": 0.6})
+
 # The game: the player, the waves, the spawn points.
 empty("Player", (0, 0, 12))
 cmd("set_component", entity="Player", component="player", fields={})

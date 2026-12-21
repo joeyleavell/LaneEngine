@@ -58,6 +58,20 @@ The red dot is drawn by the HUD at the screen position of the aim direction a ki
 
 The engine draws the viewmodel with the scene's FOV (it has no viewmodel pass), so the rifle is scaled about the eye by tan(hip/2)/tan(fov/2): projected, that is the same as drawing it at the hip FOV, so it does not grow as the view zooms.
 
+## Mist
+
+| | |
+|---|---|
+| ![A shot in the mist](docs/fog_shot.jpg) A shot in the mist: the muzzle flash lights it around the gun for the few frames it burns. | ![Hip fire in the mist](docs/fog_flash.jpg) The same down the yard: the flash's light on the floor and in the mist, a drone's red eye glowing over the barrier. |
+
+A low bank of noisy fog lies over the yard (the **Mist** entity: an eng.scene fog volume, a box 32 x 3.8 x 32 m with drifting Perlin-Worley noise, density 0.09, its edge fading over 40% of the box), over the thin global fog the scene had. The engine's froxel fog scatters every point light in the cluster, short-lived ones included:
+- the **muzzle light** (a scene light the game drives for 50 ms a shot);
+- 24 light rows the game owns for the **bolts** (violet) and the **drones' eyes** (dim red, flaring as they charge).
+
+An emissive material on its own lights neither the yard nor the fog. The scene's fog history is 0.6 rather than the default 0.875, so a flash fades in a few frames instead of trailing.
+
+The cost, measured with `breach.exe --walk --frames 600 --gpu-stats`, medians at 2560 x 1440 on an RX 7900 XTX: the fog passes take 0.14 ms a frame (inject 0.097, integrate 0.036, apply 0.008), against 0 without fog. The mist itself adds about 0.003 ms over the thin global fog alone. Light selection was 0.40 to 0.46 ms in every run, the bolts' and eyes' lights included; I didn't isolate their share (the eight shadowed wall lamps are most of it).
+
 ## Smooth at any frame rate
 
 The game steps at 120 Hz; a 165 Hz display shows a step in some frames and none in others (66 of 240 frames hold none). Each frame the host tells the game where it falls between the last two steps and how far the mouse moved since the last one (eng.game's `Frame`). The game draws the camera, the rifle, the drones, bolts, sparks and tracers between their last two steps, and turns the view by the mouse at once, every frame. [tools/smooth.py](tools/smooth.py) measures it on real frames from the game's own log of its last 240 frames:
@@ -111,6 +125,7 @@ Scripts in [tools](tools) play the game through the editor's pipe, on an editor 
 - `fight.py [SECONDS] [--die] [--balcony]`: an agent's game: aims with `look_to_drone`, aims down the sights, fires in bursts, reloads, and screenshots the moments that matter; it reports where the drones were over or under the player. `--die` stops fighting after wave 1 to check death and restart; `--balcony` walks up the stairs and fights from there. 45 s of play takes about 9 s.
 - `feel.py`: the measurements above.
 - `smooth.py`: the frame-rate measurements, in the editor (`play_run` with input) and in `breach.exe --walk`.
+- `breach.exe --gpu-stats`: the player's median GPU time a frame and a pass when it closes (with `--walk --frames N` for a repeatable run; `--scene` for a variant).
 - `sound_check.py`: plays in real time in an editor and reads `game_state`'s `sound` (voices started, plays that found no sound, the loudest peak); exits 1 when the game was silent.
 - `cursor_check.py`: starts `breach.exe`, clicks, moves the mouse with SendInput and presses Escape, printing Windows' view of the pointer (shown, where, confined). It takes the mouse for a few seconds.
 - `yard.py`: the level's commands.
