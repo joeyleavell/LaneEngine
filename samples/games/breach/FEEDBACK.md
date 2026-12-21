@@ -116,6 +116,31 @@ Measured, then fixed:
 - **Still open:** `breach.exe` has one 60 to 70 ms frame about 1.8 s in (always near step 215), with no sounds baked and nothing in the game happening then. I didn't find it.
 - **Measurement pitfalls I hit:** timing frames from after the vsync wait instead of the clock's own reading (9% "jitter" that wasn't there), a scripted walk that ran into a barrier, and a standard deviation swamped by that one hitch. Percentiles against the median, of the camera's speed over the steps' own, are the measure that held.
 
+### No sound in the editor's Play
+
+The user could not hear Breach in the editor; `breach.exe` played fine. Measured, not by ear:
+
+- **The cause.** The editor hands a game its audio when it loads the game's DLL, while the project is still opening. Breach looks its 16 sounds up right then, in `bind_audio`, as eng.game's README suggests. The editor resolves a path through its asset database, which answers only for records already marked ready, and at that moment none were. So all 16 lookups returned `NO_SOUND`, the game kept those handles for good, and every play was dropped with no voice, no count and no message.
+- **The measurement.** A new `sound` object in the editor's `game_state` showed `device: true, finds: 16, unresolved: 16, plays: 0, peak: 0` after a second of firing in real time. `breach.exe --sound-stats` showed 19 voices in a 4 s walk, peak 0.30, all 16 found: the player reads the files from disk, so the exe was audible all along.
+- **The fix, in the engine:**
+  - A lookup that cannot load yet now returns a deferred sound that the host looks up again each time it plays, so it starts playing once the file is loaded.
+  - The editor's resolver also loads the `.wav` from disk when the database hasn't got it yet, as the player does.
+  - A cold editor now finds all 16 when it binds the game: 93 voices in 2 s of firing, no silent plays, loudest peak 0.96.
+- **Silence is now loud:**
+  - The host counts lookups, unresolved lookups, plays of no sound and the loudest peak, and tells each failure once through `Resolver.warn`. The editor shows it in the status bar and log; the player prints it, and `--sound-stats` now prints those numbers too.
+  - A Play with no audio device says so.
+  - `game.play_sound` used to drop `NO_SOUND` before the host saw it, so even a counter there would have read zero. It now passes it through to be counted.
+  - `tools/sound_check.py` plays the game in real time and exits 1 when it was silent.
+- **Two pitfalls while measuring:**
+  - The mixer's `peak` is the last block's, so a report at the end of a run reads 0. The host now keeps the loudest peak since Play began.
+  - The editor's tests depend on the working folder: run from a sample's folder, two fail.
+- **Compiler refusal (x86 backend):** a struct literal that zero-fills a two-dimensional array field fails with L0701, "not supported by the x86 backend yet: a make of this type (make [128][160]u8)"; the interpreter accepts it. Repro:
+  ```lane
+  struct Paths { path: [4][8]u8, count: u32 }
+  pub fn main() -> i32 { let p = Paths{ count = 1, .. }; return i32(p.count); }   // lane build: L0701
+  ```
+  Worked around with one flat buffer.
+
 ## 4. The top 10 improvements, ranked
 
 1. **Hosts should present between steps by default, and the play tools should see real frames.** Breach shipped flickering on any display not at a multiple of 120 Hz, because nothing interpolated, the editor read the camera a frame early, and every tool test ran on whole ticks. `Game.frame` and `play_run` input now exist; a default interpolation of the game's `View` and posed entities would make every game smooth without each writing its own.
@@ -129,7 +154,7 @@ Measured, then fixed:
 9. **`scene.row_refs(world, entity)`** that resolves a model's child mesh and binds hidden templates. Every sample reimplements it, and two of its failure modes are silent.
 10. **Lift the per-entity cap on reflected components, or report it clearly** ("Gun needs 10 numbers; this entity has 9 of 12"). Tuning a weapon wants one entity with all its knobs.
 
-Also worth doing, below the cut: letting `fn` code call `spmd fn`s with uniform arguments and a pointer dereference in Lane, `atan2` and `fract` in Lane, more than one HUD font size, `table.remove_row`, a stamp per recipe for baked assets, and a `play_step` that runs until a condition.
+Also worth doing, below the cut: hosts that resolve a game's sounds lazily by design (the editor's silent Play), letting `fn` code call `spmd fn`s with uniform arguments and a pointer dereference in Lane, `atan2` and `fract` in Lane, more than one HUD font size, `table.remove_row`, a stamp per recipe for baked assets, and a `play_step` that runs until a condition.
 
 ## What I changed in the engine along the way
 
@@ -139,6 +164,7 @@ All committed separately, with the samples' checks passing:
 - `eng.app`: mouse motion from the window's relative motion while locked.
 - `eng.player`: mouse look and buttons; mouse lock (click to take, Escape to give back, then quit); `.lmat` materials with textures; `--screenshot F`.
 - `editor`: Play takes the mouse on a click when the game asks for mouse look, and the first Escape gives it back. `set_light` replies with one JSON object.
+- For sound: deferred lookups and their counts and warnings in eng.game's sound host, the editor's resolver falling back to the file, `game_state`'s `sound`, and the player's `--sound-stats` numbers.
 - Later, for smoothness and the mouse: `Game.frame` and `Frame` in eng.game. The editor calls it after a frame's steps and reads the camera after `pose`; the player passes `alpha` and the pending look. Raw mouse input and a null pointer while locked; look only while locked; the player taking the mouse on focus; the taking click not a shot. `play_run` takes an input, and the player has `--walk`.
 
 Not verified by hand: the mouse lock itself (it needs a real mouse; the tools' scripted look bypasses it), and the sounds' quality (judged from procbake's numbers and pictures, not by ear).
