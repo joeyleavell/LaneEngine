@@ -1,0 +1,612 @@
+// editor: bake_asset, the procedural assets' tool (eng.procgen, eng.assetdb's recipes).
+//
+// It writes the .lproc when asked (a recipe, parameters, size, seed), builds the recipe
+// library first when asked (returning the compiler's diagnostics if it fails), waits for
+// the converter's bake and for its outputs' conversion, then takes the preview thread
+// for its pictures and replies with a contact sheet: a texture recipe's channels and its
+// material on a lit sphere and plane, or a mesh recipe's model turned four ways, as
+// wires and as normals; with the bake's times, its device, triangles and bounds.
+
+import std.mem;
+import std.str;
+import std.fs;
+import std.time;
+import eng.asset.json;
+import eng.asset.image;
+import eng.assetdb;
+import eng.project;
+import eng.tooling;
+
+const TILE: u32 = 256;
+const MAX_SHOTS: u32 = 6;
+
+pub struct BakeWait
+{
+    stage: u32,                     // 0 the build, 1 the bake, 2 its outputs, 3 the pictures
+    path: [520]u8,                  // the .lproc, absolute
+    path_len: u64,
+    rebuild: bool,
+    recipe_gen: u32,                // the database's recipe_generation when asked
+    id: u32,
+    min_gen: u32,                   // the record's generation the bake must reach
+    wrote: bool,                    // the tool wrote the .lproc (the watcher brings it)
+    forced: bool,
+    baked_at: u64,
+    mesh: bool,
+    target: u32,                    // its output's record
+    req: *assetdb.PreviewRequest,   // in the request's arena
+    shot: u32,
+    shots: u32,
+    asked: bool,
+    frames: u32,
+    pixels: []u32,                  // MAX_SHOTS shots of PREVIEW_RENDER / 2 squared
+    shot_w: u32,
+    shot_h: u32,
+}
+
+fn bake_state(c: *Ctx) -> *BakeWait
+{
+    let r = c.ed.remote;
+    return r.bake;
+}
+
+// The text of member `k` of object `obj` as written ("" when absent).
+fn raw_member(j: *const json.Json, obj: u32, k: []const u8) -> []const u8
+{
+    let t = json.get(j, obj, k);
+    if (t == json.NONE) { return ""; }
+    let tok = j.tokens[t];
+    if (tok.kind == .string) { return j.text[tok.start - 1..tok.end + 1]; }
+    return j.text[tok.start..tok.end];
+}
+
+// A .lproc from the old file (if any) and the request's recipe, size, seed, device and
+// params (merged over the file's).
+fn compose_lproc(
+    c: *Ctx,
+    j: *const json.Json,
+    args: u32,
+    old: []const u8,
+    out: *str.Builder,
+) -> (bool, []const u8)
+{
+    let (oj, has_old) = json.parse(c.scratch, old);
+    var recipe: [64]u8 = undefined;
+    var rn = text_arg(j, args, "recipe", recipe[..]);
+    if (len(rn) == 0 && has_old)
+    {
+        let t = json.get(&oj, 0, "recipe");
+        if (json.is(&oj, t, .string)) { rn = json.text_of(&oj, t); }
+    }
+    if (len(rn) == 0) { return (false, "recipe is needed for a new .lproc"); }
+    str.append(out, "{\n  \"version\": 1,\n  \"recipe\": \"");
+    str.append(out, rn);
+    str.append(out, "\"");
+    let names: [3][]const u8 = ["size", "seed", "device"];
+    for (k in 0..3)
+    {
+        var v = "";
+        if (has_arg(j, args, names[k])) { v = json.text_of(j, arg(j, args, names[k])); }
+        if (k == 2 && has_arg(j, args, names[k])) { v = raw_member(j, args, names[k]); }
+        if (len(v) == 0 && has_old) { v = raw_member(&oj, 0, names[k]); }
+        if (len(v) == 0) { continue; }
+        str.append(out, ",\n  \"");
+        str.append(out, names[k]);
+        str.append(out, "\": ");
+        str.append(out, v);
+    }
+    str.append(out, ",\n  \"params\": {");
+    var first = true;
+    let np = arg(j, args, "params");
+    if (np != json.NONE && !json.is(j, np, .object)) { return (false, "params must be an object"); }
+    let op = select(has_old, json.get(&oj, 0, "params"), json.NONE);
+    // the file's, unless the request sets them
+    if (has_old && json.is(&oj, op, .object))
+    {
+        var k = json.first_member(&oj, op);
+        while (k != json.NONE)
+        {
+            let key = json.text_of(&oj, k);
+            if (np == json.NONE || json.get(j, np, key) == json.NONE)
+            {
+                str.append(out, select(first, "\n    \"", ",\n    \""));
+                str.append(out, key);
+                str.append(out, "\": ");
+                let tok = oj.tokens[k + 1];
+                str.append(out, oj.text[tok.start..tok.end]);
+                first = false;
+            }
+            k = json.next_member(&oj, op, k);
+        }
+    }
+    if (np != json.NONE)
+    {
+        var k = json.first_member(j, np);
+        while (k != json.NONE)
+        {
+            str.append(out, select(first, "\n    \"", ",\n    \""));
+            str.append(out, json.text_of(j, k));
+            str.append(out, "\": ");
+            let tok = j.tokens[k + 1];
+            if (tok.kind == .string)
+            {
+                return (false, "a parameter is a number, or [r, g, b] for a color");
+            }
+            str.append(out, j.text[tok.start..tok.end]);
+            first = false;
+            k = json.next_member(j, np, k);
+        }
+    }
+    str.append(out, "\n  }\n}\n");
+    return (true, "");
+}
+
+fn bake_asset(c: *Ctx, id: i64, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let a = c.ed.assets;
+    if (!a.has_db) { return fail(out, "No project is open"); }
+    let db = a.db;
+    if (!assetdb.recipe_status(db).enabled)
+    {
+        return fail(
+            out,
+            "This project has no recipe library: add build.dll(\"procgen\", \"<folder>\") to its project.lane and open it again",
+        );
+    }
+    var rel: [520]u8 = undefined;
+    var abs: [520]u8 = undefined;
+    let given = text_arg(j, args, "path", rel[..]);
+    if (!project.has_extension(given, ".lproc"))
+    {
+        return fail(out, "path must be a .lproc in the project");
+    }
+    let full = project_path(c, given, abs[..]);
+    let w = bake_state(c);
+    w.path_len = assetdb.copy_text(w.path[..], full);
+    let (rb, has_rb) = tooling.bool_at(j, arg(j, args, "rebuild"));
+    w.rebuild = has_rb && rb;
+    w.recipe_gen = db.recipe_generation;
+    w.wrote = false;
+    w.forced = false;
+    w.stage = 0;
+    w.shot = 0;
+    w.asked = false;
+    w.frames = 0;
+    w.target = assetdb.NONE;
+    let writes = has_arg(j, args, "recipe")
+        || has_arg(j, args, "params")
+        || has_arg(j, args, "size")
+        || has_arg(j, args, "seed")
+        || has_arg(j, args, "device");
+    let before = assetdb.find(db, full);
+    w.min_gen = 0;
+    if (before != assetdb.NONE)
+    {
+        let (r0, _) = assetdb.get(db, before);
+        w.min_gen = r0.generation + 1;
+    }
+    if (writes)
+    {
+        let (old, _) = fs.read_file(c.scratch, full);
+        var text = str.builder(c.scratch, 4096);
+        let (ok, why) = compose_lproc(c, j, args, old, &text);
+        if (!ok) { return fail(out, why); }
+        make_dirs(full);
+        if (fs.write_file(full, str.text(&text)) != .ok)
+        {
+            return fail(out, "Could not write the .lproc");
+        }
+        w.wrote = true;
+        assetdb.rescan(db);
+    }
+    if (w.rebuild) { assetdb.rebuild_recipes(db); }
+    let r = c.ed.remote;
+    r.waiting = .bake;
+    r.wait_id = id;
+    r.wait_until = time.now_ns() + 180000000000;
+    log_line(r, "A tool is baking a procedural asset");
+    set_status(c.ed, "Baking a procedural asset for a tool...");
+    return later();
+}
+
+fn finish_error(c: *Ctx, why: []const u8)
+{
+    let r = c.ed.remote;
+    r.waiting = .none;
+    if (c.ed.assets.has_db) { assetdb.preview_hold(c.ed.assets.db, false); }
+    reply_error(r, r.wait_id, why);
+}
+
+// One frame of bake_asset's wait.
+pub fn poll_bake(c: *Ctx)
+{
+    let r = c.ed.remote;
+    let w = bake_state(c);
+    if (!c.ed.assets.has_db)
+    {
+        finish_error(c, "The project was closed");
+        return;
+    }
+    let db = c.ed.assets.db;
+    if (time.now_ns() > r.wait_until)
+    {
+        finish_error(c, "The bake did not finish in three minutes: asset_status shows its state");
+        return;
+    }
+    let path = w.path[0..w.path_len];
+    if (w.stage == 0)
+    {
+        let st = assetdb.recipe_status(db);
+        if (w.rebuild && (db.recipe_generation == w.recipe_gen || st.pending)) { return; }
+        if (w.rebuild && !st.ok)
+        {
+            var o = str.builder(&r.arena, 16384);
+            str.append(&o, "{\"compiled\":false,\"message\":");
+            tooling.append_string(&o, assetdb.status_message(st));
+            str.append(&o, ",\"diagnostics\":");
+            str.append(&o, assetdb.status_diagnostics(st));
+            str.append(&o, "}");
+            r.waiting = .none;
+            reply_ok(r, r.wait_id, str.text(&o), "");
+            log_line(r, "Tool: the recipes did not compile");
+            return;
+        }
+        w.stage = 1;
+    }
+    let id = assetdb.find(db, path);
+    if (w.stage == 1)
+    {
+        if (id == assetdb.NONE)
+        {
+            w.frames += 1;
+            if (w.frames % 60 == 0) { assetdb.rescan(db); }
+            return;
+        }
+        let (rec, _) = assetdb.get(db, id);
+        if (!w.wrote && !w.forced)
+        {
+            // nothing changed on disk: bake it again for a fresh measurement
+            assetdb.convert(db, id, true);
+            w.forced = true;
+            w.min_gen = rec.generation + 1;
+            return;
+        }
+        if (rec.generation < w.min_gen) { return; }
+        if (rec.state == .failed)
+        {
+            finish_error(c, rec.message);
+            return;
+        }
+        if (rec.state != .ready || !rec.meta_valid) { return; }
+        w.id = id;
+        w.mesh = rec.proc.mesh;
+        w.baked_at = time.now_ns();
+        w.stage = 2;
+    }
+    if (w.stage == 2)
+    {
+        // its outputs: written, seen by the watcher, converted
+        if (time.now_ns() - w.baked_at < 300000000) { return; }
+        var ob: [520]u8 = undefined;
+        let target = assetdb.find(db, assetdb.proc_output(path, w.mesh, ob[..]));
+        if (target == assetdb.NONE) { return; }
+        let (t, _) = assetdb.get(db, target);
+        if (t.state == .failed)
+        {
+            finish_error(c, t.message);
+            return;
+        }
+        if (t.state != .ready) { return; }
+        var deps: [16]u32 = undefined;
+        let (n, _) = assetdb.dependencies(db, target, deps[..]);
+        for (k in 0..u64(n))
+        {
+            let (d, ok) = assetdb.get(db, deps[k]);
+            if (ok && d.state != .ready && d.state != .failed) { return; }
+        }
+        w.target = target;
+        w.req = assetdb.new_request(db, &r.arena, target);
+        w.shots = select(w.mesh, MAX_SHOTS, u32(2));
+        w.shot = 0;
+        w.asked = false;
+        assetdb.preview_hold(db, true);
+        w.stage = 3;
+    }
+    if (w.stage == 3)
+    {
+        let q = w.req;
+        if (!w.asked)
+        {
+            q.zoom = 1.0;
+            q.pitch = 0.35;
+            q.mode = .lit;
+            if (w.mesh)
+            {
+                q.yaw = 0.6 + f32(min(w.shot, u32(3))) * 1.5707963;
+                if (w.shot == 4) { q.mode = .wire; q.yaw = 0.6; }
+                if (w.shot == 5) { q.mode = .normals; q.yaw = 0.6; }
+            }
+            else
+            {
+                q.yaw = 0.6;
+                q.shape = select(
+                    w.shot == 0,
+                    assetdb.PreviewShape.sphere,
+                    assetdb.PreviewShape.plane,
+                );
+                if (w.shot == 1) { q.pitch = 0.6; }
+            }
+            q.revision += 1;   // drawn again even when it matches the last
+            assetdb.preview_request_held(db, q);
+            w.asked = true;
+            w.frames = 0;
+            return;
+        }
+        let img = assetdb.preview_image(db);
+        w.frames += 1;
+        if (!img.ready || !img.current)
+        {
+            if (w.frames > 600) { finish_error(c, "The preview did not draw"); }
+            return;
+        }
+        if (!img.info.ok)
+        {
+            finish_error(c, "The preview failed to draw the baked asset");
+            return;
+        }
+        let (px, pw, ph) = assetdb.preview_pixels(db);
+        let side = assetdb.PREVIEW_RENDER / 2;
+        let at = u64(w.shot) * u64(side) * u64(side);
+        for (y in 0..min(ph, side))
+        {
+            for (x in 0..min(pw, side))
+            {
+                w.pixels[at + u64(y * side + x)] = px[u64(y * assetdb.PREVIEW_IMAGE + x)];
+            }
+        }
+        w.shot_w = min(pw, side);
+        w.shot_h = min(ph, side);
+        w.shot += 1;
+        w.asked = false;
+        if (w.shot < w.shots) { return; }
+        assetdb.preview_hold(db, false);
+        reply_sheet(c, w);
+    }
+}
+
+// A w x h RGBA8 image scaled to the TILE square at (tx, ty) of the sheet (nearest of a
+// box: averages of whole source pixels), over a dark background where it is clear.
+fn put_tile(
+    sheet: []u32,
+    sheet_w: u32,
+    tx: u32,
+    ty: u32,
+    src: []const u32,
+    w: u32,
+    h: u32,
+    stride: u32,
+)
+{
+    if (w == 0 || h == 0) { return; }
+    for (y in 0..TILE)
+    {
+        for (x in 0..TILE)
+        {
+            let x0 = x * w / TILE;
+            let x1 = max((x + 1) * w / TILE, x0 + 1);
+            let y0 = y * h / TILE;
+            let y1 = max((y + 1) * h / TILE, y0 + 1);
+            var sum = f32x4(0.0);
+            var n: f32 = 0.0;
+            for (sy in y0..y1)
+            {
+                for (sx in x0..x1)
+                {
+                    let p = src[u64(sy * stride + sx)];
+                    sum += f32x4(
+                        f32(p & 255),
+                        f32((p >> 8) & 255),
+                        f32((p >> 16) & 255),
+                        f32(p >> 24),
+                    );
+                    n += 1.0;
+                }
+            }
+            let c = sum / n;
+            // straight alpha over the background grey
+            let al = c.w / 255.0;
+            let bg = 38.0;
+            let rgb = c.xyz * al + f32x3(bg) * (1.0 - al);
+            let px = u32(rgb.x + 0.5)
+                | (u32(rgb.y + 0.5) << 8)
+                | (u32(rgb.z + 0.5) << 16)
+                | 0xFF000000;
+            sheet[u64((ty * TILE + y) * sheet_w + tx * TILE + x)] = px;
+        }
+    }
+}
+
+// Remote's: made with its buffers (start_remote).
+pub fn new_bake_wait(arena: *mem.Arena) -> *BakeWait
+{
+    let w = &mem.alloc(arena, BakeWait, 1)[0];
+    let side = u64(assetdb.PREVIEW_RENDER / 2);
+    w.pixels = mem.alloc(arena, u32, u64(MAX_SHOTS) * side * side);
+    return w;
+}
+
+// One channel of an image as grey: shift 0 R, 8 G, 16 B.
+fn channel(arena: *mem.Arena, src: []const u32, shift: u32) -> []u32
+{
+    let out = mem.alloc(arena, u32, len(src));
+    for (i in 0..len(src))
+    {
+        let v = (src[i] >> shift) & 255;
+        out[i] = v | (v << 8) | (v << 16) | 0xFF000000;
+    }
+    return out;
+}
+
+fn load_png(c: *Ctx, base: []const u8, suffix: []const u8) -> (image.Image, bool)
+{
+    var p = str.builder(c.scratch, len(base) + 16);
+    str.append(&p, base);
+    str.append(&p, suffix);
+    let (bytes, e) = fs.read_file(c.scratch, str.text(&p));
+    if (e != .ok)
+    {
+        return ({ width = 0, height = 0, texels = mem.alloc(c.scratch, u32, 1)[0..0] }, false);
+    }
+    let (img, ie) = image.decode(c.scratch, c.pool, bytes);
+    return (img, ie == .ok);
+}
+
+fn reply_sheet(c: *Ctx, w: *BakeWait)
+{
+    let r = c.ed.remote;
+    let db = c.ed.assets.db;
+    let (rec, _) = assetdb.get(db, w.id);
+    let (out_rec, _) = assetdb.get(db, w.target);
+    let side = assetdb.PREVIEW_RENDER / 2;
+    let cols: u32 = select(w.mesh, u32(3), u32(4));
+    let sheet_w = cols * TILE;
+    let sheet_h = 2 * TILE;
+    let sheet = mem.alloc(&r.arena, u32, u64(sheet_w) * u64(sheet_h));
+    for (i in 0..len(sheet)) { sheet[i] = 0xFF262626; }
+    var o = str.builder(&r.arena, 4096);
+    let path = w.path[0..w.path_len];
+    let base = path[0..len(path) - 6];
+    if (w.mesh)
+    {
+        for (k in 0..u32(6))
+        {
+            let at = u64(k) * u64(side) * u64(side);
+            put_tile(
+                sheet,
+                sheet_w,
+                k % 3,
+                k / 3,
+                w.pixels[at..at + u64(side) * u64(side)],
+                w.shot_w,
+                w.shot_h,
+                side,
+            );
+        }
+    }
+    else
+    {
+        let (color, has_c) = load_png(c, base, "_color.png");
+        let (normal, has_n) = load_png(c, base, "_n.png");
+        let (orm, has_o) = load_png(c, base, "_mr.png");
+        let (emit, has_e) = load_png(c, base, "_e.png");
+        if (has_c)
+        {
+            put_tile(sheet, sheet_w, 0, 0, color.texels, color.width, color.height, color.width);
+        }
+        if (has_n)
+        {
+            put_tile(
+                sheet,
+                sheet_w,
+                1,
+                0,
+                normal.texels,
+                normal.width,
+                normal.height,
+                normal.width,
+            );
+        }
+        if (has_o)
+        {
+            put_tile(
+                sheet,
+                sheet_w,
+                2,
+                0,
+                channel(c.scratch, orm.texels, 8),
+                orm.width,
+                orm.height,
+                orm.width,
+            );
+            put_tile(
+                sheet,
+                sheet_w,
+                3,
+                0,
+                channel(c.scratch, orm.texels, 16),
+                orm.width,
+                orm.height,
+                orm.width,
+            );
+            put_tile(
+                sheet,
+                sheet_w,
+                0,
+                1,
+                channel(c.scratch, orm.texels, 0),
+                orm.width,
+                orm.height,
+                orm.width,
+            );
+        }
+        if (has_e)
+        {
+            put_tile(sheet, sheet_w, 1, 1, emit.texels, emit.width, emit.height, emit.width);
+        }
+        let n = u64(side) * u64(side);
+        put_tile(sheet, sheet_w, 2, 1, w.pixels[0..n], w.shot_w, w.shot_h, side);
+        put_tile(sheet, sheet_w, 3, 1, w.pixels[n..n * 2], w.shot_w, w.shot_h, side);
+    }
+    let png = tooling.encode_png(&r.arena, sheet, sheet_w, sheet_h, sheet_w, 1, false);
+    let p = &rec.proc;
+    str.append(&o, "{\"path\":");
+    var relb: [520]u8 = undefined;
+    tooling.append_string(&o, relative_path(c, path, relb[..]));
+    str.append(&o, ",\"recipe\":");
+    tooling.append_string(&o, p.recipe[0..u64(p.recipe_len)]);
+    str.append(&o, ",\"kind\":");
+    str.append(&o, select(w.mesh, "\"mesh\"", "\"texture\""));
+    str.append(&o, ",\"output\":");
+    var relo: [520]u8 = undefined;
+    tooling.append_string(&o, relative_path(c, out_rec.path, relo[..]));
+    str.append(
+        &o,
+        f",\"bake_ms\":{f64(p.total_ns) / 1000000.0:.2},\"recipe_ms\":{f64(p.eval_ns) / 1000000.0:.2}",
+    );
+    str.append(&o, f",\"derive_ms\":{f64(p.derive_ns) / 1000000.0:.2}");
+    str.append(&o, ",\"device\":");
+    if (p.on_gpu)
+    {
+        var dev = str.builder(c.scratch, 96);
+        str.append(&dev, "GPU: ");
+        str.append(&dev, assetdb.bake_device(db));
+        tooling.append_string(&o, str.text(&dev));
+    }
+    else
+    {
+        str.append(&o, f"\"CPU: {assetdb.bake_threads(db)} threads\"");
+    }
+    if (w.mesh)
+    {
+        str.append(&o, f",\"triangles\":{p.triangles},\"bounds\":{{\"center\":");
+        tooling.append_vec3(&o, p.bounds.xyz);
+        str.append(&o, f",\"radius\":{p.bounds.w:.3}}}");
+        str.append(
+            &o,
+            ",\"sheet\":[[\"lit 0\",\"lit 90\",\"lit 180\"],[\"lit 270\",\"wireframe\",\"normals\"]]",
+        );
+    }
+    else
+    {
+        str.append(&o, f",\"size\":{p.size}");
+        str.append(
+            &o,
+            ",\"sheet\":[[\"base color\",\"normal\",\"roughness\",\"metalness\"],[\"occlusion\",\"emissive\",\"lit sphere\",\"lit plane\"]]",
+        );
+    }
+    str.append(&o, ",\"compiled\":true}");
+    r.waiting = .none;
+    reply_ok(r, r.wait_id, str.text(&o), png);
+    log_line(r, "Tool: baked a procedural asset");
+    set_status(c.ed, "Baked a procedural asset for a tool");
+}

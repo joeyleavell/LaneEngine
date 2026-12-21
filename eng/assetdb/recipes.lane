@@ -1,0 +1,570 @@
+// eng.assetdb: procedural assets (.lproc) and the project's recipe library.
+//
+// With Desc.procgen, the converter thread owns an eng.procgen.bake baker. A rebuild job
+// builds the project with its Lane build coordinator (lane request --json <project>
+// build) and loads the recipe library (build.dll("procgen", ...)) from the working
+// build; opening the database queues one, and so does any .lane file saved under a root.
+// A .lproc's job bakes it: its recipe on the GPU (or CPU), its PNGs and .lmat (or .glb)
+// written beside it, which the watcher then converts like any texture, so every object
+// using the material changes. A bake is stamped into its output with the library's and
+// the .lproc's hashes; a job whose output carries the current stamp bakes nothing.
+//
+// The main thread reads the library's recipes (recipe_desc, for parameter sliders)
+// through a lock the converter holds only while it loads a library; it never waits for it.
+
+import std.cpu;
+import std.mem;
+import std.str;
+import std.fs;
+import std.time;
+import eng.asset;
+import eng.asset.json;
+import eng.procgen as pg;
+import eng.procgen.bake;
+
+pub const MAX_RECIPE_LIST: u32 = 64;
+
+// What a build of the recipe library did.
+pub struct RecipeStatus
+{
+    enabled: bool,    // Desc.procgen
+    pending: bool,    // a rebuild is queued or running
+    ran: bool,        // the coordinator answered
+    ok: bool,         // the last build compiled and its library loaded
+    loaded: bool,     // a library is loaded (perhaps an older one)
+    builds: u32,
+    errors: u32,
+    ms: u32,          // the last build's time
+    build_id: u32,
+    recipes: u32,
+    message_len: u32,
+    message: [256]u8,
+    diag_len: u32,
+    diag: [8192]u8,   // the coordinator's diagnostics: a JSON array
+}
+
+pub fn status_message(s: *const RecipeStatus) -> []const u8
+{
+    return s.message[0..u64(s.message_len)];
+}
+
+pub fn status_diagnostics(s: *const RecipeStatus) -> []const u8
+{
+    if (s.diag_len == 0) { return "[]"; }
+    return s.diag[0..u64(s.diag_len)];
+}
+
+pub struct ParamDesc
+{
+    name: [32]u8,
+    name_len: u32,
+    label: [48]u8,
+    label_len: u32,
+    kind: pg.ParamKind,
+    offset: u32,
+    lo: f32,
+    hi: f32,
+}
+
+// A recipe as the main thread sees it: a copy, valid after the library changes.
+pub struct RecipeDesc
+{
+    name: [32]u8,
+    name_len: u32,
+    mesh: bool,
+    size: u32,
+    generation: u32,   // the library load it was copied from
+    param_count: u32,
+    params: [pg.MAX_PARAMS]ParamDesc,
+    param_size: u32,
+    defaults: [pg.PARAM_BYTES]u8,
+}
+
+pub fn param_name(p: *const ParamDesc) -> []const u8 { return p.name[0..u64(p.name_len)]; }
+
+pub fn param_label(p: *const ParamDesc) -> []const u8 { return p.label[0..u64(p.label_len)]; }
+
+pub fn recipe_name(d: *const RecipeDesc) -> []const u8 { return d.name[0..u64(d.name_len)]; }
+
+fn fill_text(dst: []u8, src: []const u8) -> u32
+{
+    let n = min(len(src), len(dst));
+    for (i in 0..n) { dst[i] = src[i]; }
+    return trunc(u32, n);
+}
+
+fn try_lock(w: *Worker) -> bool
+{
+    let (_, got) = cpu.atomic_cas(&w.lib_lock, 0, 1, .acq_rel);
+    return got;
+}
+
+fn lock_lib(w: *Worker)
+{
+    while (!try_lock(w)) { sleep_ms(1); }
+}
+
+fn unlock_lib(w: *Worker) { cpu.atomic_store(&w.lib_lock, 0, .release); }
+
+// ---------------------------------------------------------------------------
+// The converter thread
+
+fn note_status(w: *Worker)
+{
+    let b = w.baker;
+    let s = &w.status;
+    s.enabled = true;
+    s.ran = b.built.ran;
+    s.ok = b.built.ok;
+    s.loaded = b.loaded;
+    s.errors = b.built.errors;
+    s.ms = b.built.ms;
+    s.build_id = b.build_id;
+    s.recipes = select(b.loaded, b.registry.count, u32(0));
+    s.message_len = fill_text(s.message[..], b.built.message);
+    s.diag_len = fill_text(
+        s.diag[..],
+        select(len(b.built.diagnostics) > 0, b.built.diagnostics, "[]"),
+    );
+}
+
+fn rebuild_now(w: *Worker, arena: *mem.Arena)
+{
+    lock_lib(w);
+    bake.rebuild(w.baker, arena, root_path(&w.compiler), root_path(&w.cwd));
+    unlock_lib(w);
+    w.rebuilt = true;
+    w.status.builds += 1;
+    note_status(w);
+}
+
+// A rebuild job: build, load, and say whether the library changed (then the main
+// thread asks every .lproc again).
+pub fn rebuild_job(w: *Worker, job: *const Job)
+{
+    let t0 = time.now_ns();
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var r = JobResult{ rebuild = true, slot = NONE, id = NONE, kind = .procedural, .. };
+    if (!w.procgen)
+    {
+        fail(w, &r, "recipes are off (eng.assetdb Desc.procgen)", t0);
+        return;
+    }
+    let before = w.baker.library_hash;
+    let was = w.baker.loaded;
+    if (w.recipes != null)
+    {
+        lock_lib(w);
+        bake.use_recipes(w.baker, w.recipes);
+        unlock_lib(w);
+        w.rebuilt = true;
+        w.baker.built.ok = true;
+        w.baker.built.ran = true;
+        w.status.builds += 1;
+        note_status(w);
+    }
+    else if (len(root_path(&w.compiler)) == 0)
+    {
+        // no compiler: load the working build as it is
+        lock_lib(w);
+        bake.load_current(w.baker, &arena, root_path(&w.cwd));
+        unlock_lib(w);
+        note_status(w);
+    }
+    else
+    {
+        rebuild_now(w, &arena);
+    }
+    // a first load needs nothing asked again: the .lproc jobs come after this one
+    r.library_changed = was && w.baker.loaded && w.baker.library_hash != before;
+    if (!w.status.ok && !w.baker.loaded)
+    {
+        fail(w, &r, w.baker.built.message, t0);
+        return;
+    }
+    done(w, &r, t0);
+}
+
+fn hex64(b: *str.Builder, v: u64) { str.append(b, f"{v:016x}"); }
+
+// A .lproc's job: bake it unless its output carries the current stamp.
+pub fn bake_lproc(
+    w: *Worker,
+    pool: *cpu.Pool,
+    job: *const Job,
+    r: *JobResult,
+    path: []const u8,
+    t0: u64,
+)
+{
+    var arena = mem.arena_reserve(1 << 32);
+    defer mem.arena_release(&arena);
+    r.kind = .procedural;
+    if (!w.procgen)
+    {
+        fail(w, r, "recipes are off (eng.assetdb Desc.procgen)", t0);
+        return;
+    }
+    let b = w.baker;
+    if (!b.loaded)
+    {
+        lock_lib(w);
+        bake.load_current(b, &arena, root_path(&w.cwd));
+        unlock_lib(w);
+        note_status(w);
+    }
+    if (!b.loaded && w.recipes != null)
+    {
+        lock_lib(w);
+        bake.use_recipes(b, w.recipes);
+        unlock_lib(w);
+    }
+    if (!b.loaded && !w.rebuilt && len(root_path(&w.compiler)) > 0) { rebuild_now(w, &arena); }
+    if (!b.loaded)
+    {
+        fail(
+            w,
+            r,
+            select(
+                len(b.built.message) > 0,
+                b.built.message,
+                "no recipe library: build the project",
+            ),
+            t0,
+        );
+        return;
+    }
+    let (bytes, ok) = read_whole(w, pool, r, &arena, path, t0);
+    if (!ok) { return; }
+    var l = bake.Lproc{ .. };
+    if (!bake.read_header(&arena, bytes, &l))
+    {
+        fail(w, r, bake.message_of(&l), t0);
+        return;
+    }
+    let name = bake.recipe_of(&l);
+    let rec = bake.find(b, name);
+    if (rec == null)
+    {
+        var m = str.builder(&arena, 128);
+        str.append(&m, "the recipe library has no recipe ");
+        str.append(&m, name);
+        fail(w, r, str.text(&m), t0);
+        return;
+    }
+    r.proc.recipe_len = fill_text(r.proc.recipe[..], name);
+    r.proc.mesh = rec.kind == .mesh;
+    // what the output must say to be current
+    var stamp = str.builder(&arena, 256);
+    str.append(&stamp, "\"procgen\": { \"recipe\": \"");
+    str.append(&stamp, name);
+    str.append(&stamp, "\", \"library\": \"");
+    hex64(&stamp, b.library_hash);
+    str.append(&stamp, "\", \"source\": \"");
+    hex64(&stamp, (u64(r.hash.x) << 32) | u64(r.hash.y));
+    str.append(&stamp, "\" }");
+    let base = path[0..len(path) - len(".lproc")];
+    var out = str.builder(&arena, len(base) + 16);
+    str.append(&out, base);
+    str.append(&out, select(r.proc.mesh, ".glb", ".lmat"));
+    let output = str.text(&out);
+    var current = false;
+    if (!job.force)
+    {
+        let (old, e) = fs.read_file(&arena, output);
+        if (e == .ok)
+        {
+            let (_, has) = str.find(old[0..min(len(old), u64(1 << 16))], str.text(&stamp));
+            current = has;
+        }
+    }
+    if (!current)
+    {
+        r.cache = .stale;
+        let rep = bake.bake_file(b, &arena, root_path(&w.cwd), path, "", str.text(&stamp));
+        if (!rep.ok)
+        {
+            fail(w, r, rep.message, t0);
+            return;
+        }
+        r.proc.baked = true;
+        r.proc.size = rep.size;
+        r.proc.on_gpu = rep.timing.on_gpu;
+        r.proc.eval_ns = rep.timing.eval_ns;
+        r.proc.derive_ns = rep.timing.derive_ns;
+        r.proc.total_ns = rep.timing.total_ns;
+        r.proc.triangles = rep.triangles;
+        r.proc.bounds = rep.bounds;
+        r.converted = true;
+        r.convert_ns = rep.timing.total_ns;
+        w.converted += 1;
+    }
+    else
+    {
+        r.proc.size = select(l.size != 0, l.size, rec.size);
+    }
+    r.cache = .current;
+    send_dep(w, r, output);
+    r.meta_valid = true;
+    done(w, r, t0);
+}
+
+// ---------------------------------------------------------------------------
+// The main thread
+
+// The recipe library's state: its last build, its diagnostics.
+pub fn recipe_status(db: *const Db) -> *const RecipeStatus { return &db.recipes; }
+
+// Builds the recipe library again (as saving a .lane under a root does).
+pub fn rebuild_recipes(db: *Db) -> bool
+{
+    if (!db.desc.procgen) { return false; }
+    let (j, room) = reserve(Job, &db.jobs);
+    if (!room) { return false; }
+    j.rebuild = true;
+    j.format = .lproc;
+    j.slot = NONE;
+    j.id = NONE;
+    j.path_len = 0;
+    commit(&db.jobs);
+    signal(db.worker.wake);
+    db.recipes.pending = true;
+    db.recipe_queued = true;
+    return true;
+}
+
+fn handle_rebuild(db: *Db, r: *const JobResult)
+{
+    // the worker wrote its status before sending this
+    let builds = db.recipes.builds;
+    // a byte copy: the status is too large a value for the x86 backend (L0701)
+    let src = slice(ptr_cast(u8, &db.worker.status), size_of(RecipeStatus));
+    let dst = slice(ptr_cast(u8, &db.recipes), size_of(RecipeStatus));
+    for (i in 0..len(dst)) { dst[i] = src[i]; }
+    db.recipes.builds = max(builds + 1, db.worker.status.builds);
+    db.recipes.pending = false;
+    db.recipe_queued = false;
+    db.recipe_generation += 1;
+    if (r.library_changed)
+    {
+        for (s in 0..db.count)
+        {
+            if (db.alive[s] && db.kind[s] == .procedural) { queue_job(db, s, false); }
+        }
+    }
+}
+
+// The recipe `name` of the loaded library, copied: false when there is none, or the
+// converter is loading a library right now (ask again next frame).
+pub fn recipe_desc(db: *Db, name: []const u8, out: *RecipeDesc) -> bool
+{
+    if (!db.desc.procgen) { return false; }
+    let w = &db.worker;
+    if (!try_lock(w)) { return false; }
+    let b = w.baker;
+    var found = false;
+    if (b.loaded)
+    {
+        let rec = pg.find(b.registry, name);
+        if (rec != null)
+        {
+            found = true;
+            out.name_len = fill_text(out.name[..], rec.name);
+            out.mesh = rec.kind == .mesh;
+            out.size = rec.size;
+            out.generation = b.generation;
+            out.param_count = rec.param_count;
+            out.param_size = rec.param_size;
+            for (i in 0..u64(pg.PARAM_BYTES)) { out.defaults[i] = rec.defaults[i]; }
+            for (i in 0..rec.param_count)
+            {
+                let p = &rec.params[i];
+                let d = &out.params[i];
+                d.name_len = fill_text(d.name[..], p.name);
+                d.label_len = fill_text(d.label[..], p.label);
+                d.kind = p.kind;
+                d.offset = p.offset;
+                d.lo = p.lo;
+                d.hi = p.hi;
+            }
+        }
+    }
+    unlock_lib(w);
+    return found;
+}
+
+// The names of the loaded library's recipes (into `names`, 32 bytes each): how many.
+pub fn recipe_list(db: *Db, names: [][32]u8, lens: []u32, mesh: []bool) -> u32
+{
+    if (!db.desc.procgen) { return 0; }
+    let w = &db.worker;
+    if (!try_lock(w)) { return 0; }
+    let b = w.baker;
+    var n: u32 = 0;
+    if (b.loaded)
+    {
+        for (i in 0..b.registry.count)
+        {
+            if (u64(n) >= len(names)) { break; }
+            let rec = &b.registry.recipes[i];
+            lens[n] = fill_text(names[n][..], rec.name);
+            mesh[n] = rec.kind == .mesh;
+            n += 1;
+        }
+    }
+    unlock_lib(w);
+    return n;
+}
+
+// A record's procedural metadata (its recipe, its last bake).
+pub fn proc_info(db: *const Db, id: u32) -> (ProcInfo, bool)
+{
+    let s = find_slot(db, id);
+    if (s == NONE || db.kind[s] != .procedural || !db.meta_valid[s]) { return ({ .. }, false); }
+    return (db.proc_info[s], true);
+}
+
+// The output a .lproc bakes: <stem>.lmat (textures) or <stem>.glb (meshes), into out.
+pub fn proc_output(p: []const u8, mesh: bool, out: []u8) -> []const u8
+{
+    if (!ends_with_nocase(p, ".lproc")) { return out[0..0]; }
+    var n = copy_text(out, p[0..len(p) - 6]);
+    n += copy_text(out[n..], select(mesh, ".glb", ".lmat"));
+    return out[0..n];
+}
+
+// The baker's CPU threads.
+pub fn bake_threads(db: *const Db) -> u32
+{
+    if (!db.desc.procgen) { return 0; }
+    return db.worker.baker.desc.threads;
+}
+
+// The baker's GPU, for reports ("" when it bakes on the CPU).
+pub fn bake_device(db: *const Db) -> []const u8
+{
+    if (!db.desc.procgen) { return ""; }
+    return bake.gpu_name(db.worker.baker);
+}
+
+// ---------------------------------------------------------------------------
+// A .lproc's parameters, for editors
+
+fn lproc_text(db: *Db, arena: *mem.Arena, id: u32) -> ([]const u8, []const u8, bool)
+{
+    let s = find_slot(db, id);
+    if (s == NONE || db.kind[s] != .procedural) { return ("", "", false); }
+    let p = path_at(db, s);
+    let (text, e) = fs.read_file(arena, p);
+    return (p, text, e == .ok);
+}
+
+// The .lproc's parameters as bytes of the recipe's struct (its defaults where the file
+// says nothing), into out (PARAM_BYTES).
+pub fn read_lproc_params(db: *Db, id: u32, d: *const RecipeDesc, out: []u8) -> bool
+{
+    var arena = mem.arena_reserve(1 << 22);
+    defer mem.arena_release(&arena);
+    let (_, text, ok) = lproc_text(db, &arena, id);
+    if (!ok) { return false; }
+    for (i in 0..u64(pg.PARAM_BYTES)) { out[i] = d.defaults[i]; }
+    let (j, parsed) = json.parse(&arena, text);
+    if (!parsed) { return false; }
+    let ps = json.get(&j, 0, "params");
+    for (i in 0..d.param_count)
+    {
+        let p = &d.params[i];
+        let t = json.get(&j, ps, param_name(p));
+        if (t == json.NONE) { continue; }
+        switch (p.kind)
+        {
+            case .float:
+            {
+                bake.set_param_f32(out, p.offset, clamp(json.float_or(&j, t, 0.0), p.lo, p.hi));
+            }
+            case .uint:
+            {
+                let v = clamp(json.float_or(&j, t, 0.0), max(p.lo, 0.0), max(p.hi, 0.0));
+                bake.set_param_u32(out, p.offset, u32(v + 0.5));
+            }
+            case .color:
+            {
+                var c: [3]f32 = [0.0, 0.0, 0.0];
+                if (json.floats(&j, t, c[..]) == 3)
+                {
+                    for (k in 0..u32(3))
+                    {
+                        bake.set_param_f32(out, p.offset + k * 4, max(c[k], 0.0));
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Writes the .lproc again with these parameters (its recipe, size, seed and device kept):
+// the watcher sees it and the converter bakes it, without building anything.
+pub fn write_lproc_params(db: *Db, id: u32, d: *const RecipeDesc, params: []const u8) -> bool
+{
+    var arena = mem.arena_reserve(1 << 22);
+    defer mem.arena_release(&arena);
+    let (path, text, ok) = lproc_text(db, &arena, id);
+    if (!ok) { return false; }
+    var l = bake.Lproc{ .. };
+    if (!bake.read_header(&arena, text, &l)) { return false; }
+    var b = str.builder(&arena, 2048);
+    str.append(&b, "{\n  \"version\": 1,\n  \"recipe\": \"");
+    str.append(&b, bake.recipe_of(&l));
+    str.append(&b, "\",\n");
+    if (l.size != 0) { str.append(&b, f"  \"size\": {l.size},\n"); }
+    str.append(&b, f"  \"seed\": {l.seed},\n");
+    if (l.device != .auto) { str.append(&b, f"  \"device\": \"{l.device}\",\n"); }
+    str.append(&b, "  \"params\": {");
+    for (i in 0..d.param_count)
+    {
+        let p = &d.params[i];
+        str.append(&b, select(i == 0, "\n    \"", ",\n    \""));
+        str.append(&b, param_name(p));
+        str.append(&b, "\": ");
+        switch (p.kind)
+        {
+            case .float: { bake.append_num(&b, bake.get_f32(params, p.offset)); }
+            case .uint: { str.append_uint(&b, u64(bake.get_u32(params, p.offset))); }
+            case .color:
+            {
+                str.append_byte(&b, '[');
+                for (k in 0..u32(3))
+                {
+                    if (k > 0) { str.append(&b, ", "); }
+                    bake.append_num(&b, bake.get_f32(params, p.offset + k * 4));
+                }
+                str.append_byte(&b, ']');
+            }
+        }
+    }
+    str.append(&b, "\n  }\n}\n");
+    return bake.replace_file(&arena, path, str.text(&b));
+}
+
+// A .lproc's recipe name as its file says (for an editor, before the record is ready).
+pub fn lproc_recipe(db: *Db, id: u32, out: []u8) -> u32
+{
+    var arena = mem.arena_reserve(1 << 22);
+    defer mem.arena_release(&arena);
+    let (_, text, ok) = lproc_text(db, &arena, id);
+    if (!ok) { return 0; }
+    var l = bake.Lproc{ .. };
+    if (!bake.read_header(&arena, text, &l)) { return 0; }
+    return fill_text(out, bake.recipe_of(&l));
+}
+
+// A parameter's value in a recipe's parameter bytes.
+pub fn param_f32(params: []const u8, at: u32) -> f32 { return bake.get_f32(params, at); }
+
+pub fn param_u32(params: []const u8, at: u32) -> u32 { return bake.get_u32(params, at); }
+
+pub fn set_param_f32(params: []u8, at: u32, v: f32) { bake.set_param_f32(params, at, v); }
+
+pub fn set_param_u32(params: []u8, at: u32, v: u32) { bake.set_param_u32(params, at, v); }

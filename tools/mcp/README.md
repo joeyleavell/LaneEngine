@@ -51,6 +51,24 @@ in step.
   procedural textures), `import_asset` (copies a .png, .jpg, .glb, .wav, .lmat or
   .lscene into the project), `rescan_assets`. These wait until the asset database has
   the file converted, and fail with its message when the conversion does.
+- **Procedural assets:** `bake_asset` bakes a `.lproc` (a recipe from the project's Lane
+  recipe library, [eng/procgen](../../eng/procgen/README.md#texture-recipes), and its
+  parameters) and returns a contact sheet image with the bake's numbers. Give `recipe` and
+  `params` to write or change the file first (params merge over the file's), `size`,
+  `seed`, `device`; `rebuild: true` compiles the recipes first (after editing their
+  `.lane` files) and, when they do not compile, returns `{"compiled": false,
+  "diagnostics": [...]}` with the compiler's file, line, column, code and message.
+  - A texture recipe's sheet is 4 x 2 tiles of 256: base color, normal, roughness,
+    metalness; occlusion, emissive, the material on a lit sphere, on a lit plane (the
+    material viewer's preview renderer).
+  - A mesh recipe's is 3 x 2: the model lit from four sides, as wires, as normals; the
+    reply adds its triangles and bounds.
+  - The reply: `path`, `recipe`, `kind`, `output` (the `.lmat` or `.glb` written),
+    `bake_ms`, `recipe_ms` (the recipe over every texel), `derive_ms` (normals and
+    occlusion), `device` (`GPU: <name>` or `CPU: 8 threads`), `size`, `sheet` (the tiles'
+    names, row by row).
+  - It waits for the bake, the outputs' conversion and the pictures: about 0.5 s on a
+    512² recipe.
 - **Code:** `build_game` builds the project's game through its Lane build coordinator
   (`lane request --json <project> build`) and returns its diagnostics (file, line,
   column, message). A working build reloads into Play by itself (native reload).
@@ -69,5 +87,5 @@ On the sample project, through `mcp.exe` and the pipe: most tools 10 to 20 ms a 
 (one editor frame), a 420 x 245 screenshot 33 ms, a 64 x 64 `write_texture` with its
 conversion 27 ms, `build_game` of Spin about half a second.
 
-Not done: a mesh made from data (procedural meshes), audio placement, prefab tools,
+Not done: audio placement, prefab tools,
 reading the Inspector's selection-driven UI as text.

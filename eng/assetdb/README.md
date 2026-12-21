@@ -1,6 +1,6 @@
 # eng.assetdb: the engine side of an asset browser
 
-An index of the assets under a few folders (the roots), of five kinds: **models** (`.glb`, `.lasset`), **textures** (`.png`, `.jpg`, texture `.lasset`s), **materials** (`.lmat`), **audio** (`.wav`) and **scenes** (`.lscene`). A watcher thread keeps it current. A converter thread converts sources to `.lasset` caches and reads every kind's metadata and dependencies. A thumbnail thread draws a picture of each asset with a renderer of its own. A loader thread streams textures to the GPU.
+An index of the assets under a few folders (the roots), of six kinds: **models** (`.glb`, `.lasset`), **textures** (`.png`, `.jpg`, texture `.lasset`s), **materials** (`.lmat`), **audio** (`.wav`), **scenes** (`.lscene`) and **procedural** assets (`.lproc`: a recipe and its parameters, baked by [eng.procgen](../procgen/README.md#texture-recipes)). A watcher thread keeps it current. A converter thread converts sources to `.lasset` caches and reads every kind's metadata and dependencies. A thumbnail thread draws a picture of each asset with a renderer of its own. A loader thread streams textures to the GPU.
 
 The main thread only coordinates. Once a frame, `poll` does the following, without waiting for a file, a conversion or the GPU:
 - takes what the threads sent through lock-free rings;
@@ -61,7 +61,8 @@ while (frame)
 | `preview.lane` | Live previews for viewers: the preview thread, its staging slots and image on the main renderer |
 | `atlas.lane` | The thumbnail atlas on the main renderer's device, uploads without waiting |
 | `win32.lane`, `paths.lane` | The Win32 calls (UTF-16 paths, listing, file times, partial reads, atomic replace, events, Explorer) and path helpers |
-| `tests.lane`, `tests_kinds.lane`, `tests_preview.lane` | `lane test --lanes 8 eng/assetdb` from the repository's root (or every lane count) |
+| `recipes.lane` | Procedural assets: the rebuild and bake jobs, the recipe library's status and parameters for editors |
+| `tests.lane`, `tests_kinds.lane`, `tests_preview.lane`, `tests_procgen.lane` | `lane test --lanes 8 eng/assetdb` from the repository's root (or every lane count) |
 
 `eng.asset` gained `convert_image` (one PNG or JPEG to a texture `.lasset`) and `extract_texture` (one texture of an asset to its own file), in `eng/asset/image_asset.lane`.
 
@@ -107,6 +108,7 @@ A file that appears for the first time, such as a texture converted after its ma
 | texture (`.png`, `.jpg`, texture `.lasset`) | the cache checked, converted when stale (`asset.convert_image`: the full mip chain, BC7 sRGB for color, BC5 for normal and metallic-roughness maps) | its level nearest 128 texels, decoded on the CPU and fitted into the square (normal maps as their normals' colors, metallic-roughness as glTF shows it) | converted again; resident on the GPU, it streams in again, and every material using it writes its row again |
 | material (`.lmat`) | read: its constants, its textures (dependencies), how many are missing | rendered: a sphere with the material, its textures loaded into the thumbnail renderer | read again; its row is written again, so every object using it changes in that frame |
 | audio (`.wav`) | its header (`eng.audio`'s parser): length, rate, channels, bits | its waveform (lowest and highest sample per column) | read again; its preview sound loads again at its next play |
+| procedural (`.lproc`) | with `Desc.procgen`: baked by the converter's `eng.procgen.bake` baker (see below), unless its output carries the current stamp; its output (`<stem>.lmat`, or `<stem>.glb` for a mesh recipe) is a dependency | its output's: the material on a sphere, or the model | baked again; the watcher then converts the PNGs and the `.lmat`, so every object using the material changes |
 | scene (`.lscene`) | read: entity, asset, mesh and material counts; its file assets (dependencies) | rendered through `eng.scene`: loaded, its assets' caches and the builtin shapes mounted, materials uploaded, rows bound and synced, framed from `scene_bounds` | read again, and told (`Change.modified`, and `Change.dependency` when a model it uses changes); the editor decides |
 
 **Texture usage.** A texture's usage is color, normal or data (glTF's metallic-roughness: roughness in G, metalness in B). It comes from its name, unless a sidecar file overrides it:
@@ -138,6 +140,33 @@ JSON, like `.lscene`, so materials diff in git. Every member may be left out:
 The slots match the GPU `Material` row. Each slot is a constant, or a texture times the constant (glTF's rules): base color is a linear RGBA factor with an sRGB texture, the normal map is a texture, and roughness and metalness are factors with a metallic-roughness texture (glTF's G and B). `emissive`, `alpha`, `double_sided` and `uv` are read and written but not drawn yet: the renderer has no slots for them.
 
 Textures are paths to texture assets (a `.png`, `.jpg` or texture `.lasset`), relative to the project's folder (the working folder) or absolute. A missing texture is its constant alone. Unknown members are skipped. A file that is not JSON, is of another version, or has a member of the wrong type is refused with a message, and its record fails.
+
+### Procedural assets (`recipes.lane`)
+
+With `Desc.procgen` (the editor sets it for a project whose `project.lane` builds
+`build.dll("procgen", ...)`), the converter thread owns an `eng.procgen.bake` baker:
+
+- **A rebuild job** builds the project with its Lane build coordinator (`Desc.compiler`,
+  the editor's own `lane.exe`) and loads the recipe library from the working build. Opening
+  the database queues one; so does a `.lane` file saved under a root (the watcher passes
+  `.lane` events on), however many are saved at once. When the library's bytes changed,
+  every `.lproc` is asked again. `Desc.recipes` registers recipes of the program itself
+  instead (tests, tools): nothing is built.
+- **A `.lproc` job** bakes it (`bake.bake_file`). The `.lmat` it writes holds a
+  `"procgen"` member with the recipe, the library's hash and the `.lproc`'s hash; a job
+  whose output already says so bakes nothing (`ProcInfo.baked` false), so opening a
+  project re-bakes only what changed. A failed bake (an unknown recipe or parameter, no
+  library) fails the record with the reason.
+- `recipe_status(db)`: the last build (ok, errors, its time, the coordinator's
+  diagnostics JSON); `rebuild_recipes(db)`; `recipe_desc(db, name, out)` and
+  `recipe_list`: copies of the loaded recipes' parameters for an editor (a lock the
+  converter holds only while it loads a library; the main thread never waits for it);
+  `read_lproc_params`, `write_lproc_params`: a `.lproc`'s parameters as the recipe's bytes,
+  and written back (the watcher then re-bakes without building); `proc_info(db, id)`,
+  `Record.proc`: the recipe, the size, where and how long the last bake took.
+- `convert(db, id, true)` bakes a `.lproc` again.
+- For a tool's pictures, `preview_hold`, `preview_request_held` and `preview_pixels` take
+  the preview thread from the viewers for a moment and read its image back.
 
 ## The API for a browser panel and its viewers
 
@@ -289,6 +318,7 @@ Everything runs clean under the Khronos validation layer with synchronization va
   - a texture's change reaching its material as `Change.dependency`.
 - **On a headless renderer:** three textures streamed in; one row per material; the row holds the textures' bindless indices, and white where the texture is missing; an edit in code rewritten in the next frame; a texture changed on disk replaced, with its old image destroyed.
 - **Thumbnails of a texture, a material, a sound and a scene**, with pixel checks. A sound previewed through a mixer with no device: loaded once, mixed, stopped.
+- **Procedural assets:** a `.lproc` baked by built-in recipes into a `.lmat` and three PNGs, found and converted with their usages (the material's three textures present), the `.lmat` its dependency; a bad `.lproc` failing with the recipe it names; the editor's view of the recipe's parameters, one written back and baked again without a build; another run baking nothing (the stamp is current).
 - **Previews:** a model lit, as normals, as wires and turned (each image differs, the info lists its meshes); a material on a cube, then with a constant edited; a constants-only material is not black; a texture at mip 1 with channel R is grey; source and compressed images agree within 6 levels on average; no record draws nothing.
 
 ## Previews

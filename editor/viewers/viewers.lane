@@ -16,6 +16,12 @@
 //   audio     its waveform, Play / Stop / Loop through eng.audio, its
 //             length, rate and channels
 //   scene     its thumbnail and counts, Open
+//   procedural  (a .lproc) what it bakes: the material on a lit sphere, cube or
+//             plane (or the model, turned), how long the bake took and where,
+//             the recipe library's build and its errors, and a slider per
+//             parameter: a change writes the .lproc (at most every 0.12 s while
+//             dragging) and the converter bakes it again, without compiling;
+//             each finished edit is one undo step (Action.proc_*)
 //
 //   var v = new_viewer(&arena, db);
 //   viewer_set(v, db, id);
@@ -61,6 +67,17 @@ pub struct Viewer
     wave_hi: [WAVE_COLUMNS]f32,
     wave_ok: bool,
     sb: str.Builder,
+    // procedural
+    proc_desc: assetdb.RecipeDesc,
+    proc_has: bool,
+    proc_gen: u32,        // the recipe library build the description is from
+    proc_rev: u32,        // the record revision the parameters were read at
+    proc_params: [88]u8,
+    proc_before: [88]u8,
+    proc_editing: bool,
+    proc_pending: bool,   // changed, not written yet
+    proc_written: f32,
+    proc_target: u32,     // what it bakes: its .lmat or .glb record
 }
 
 // What a viewer needs from its program.
@@ -80,6 +97,11 @@ pub struct Action
     select: u32,        // another record (a material a model uses), assetdb.NONE
     edited: bool,       // a material changed (its row is written in the next poll)
     saved: bool,
+    // a .lproc's parameters changed and the edit is finished: one undo step
+    proc_done: bool,
+    proc_id: u32,
+    proc_before: [88]u8,
+    proc_after: [88]u8,
 }
 
 pub fn new_viewer(arena: *mem.Arena, db: *assetdb.Db) -> *Viewer
@@ -88,6 +110,7 @@ pub fn new_viewer(arena: *mem.Arena, db: *assetdb.Db) -> *Viewer
     v.id = assetdb.NONE;
     v.picking = assetdb.NONE;
     v.wave_id = assetdb.NONE;
+    v.proc_target = assetdb.NONE;
     v.tex_zoom = 1.0;
     v.req = assetdb.new_request(db, arena, assetdb.NONE);
     v.sb = str.builder(arena, 512);
@@ -101,6 +124,11 @@ pub fn viewer_set(v: *Viewer, db: *assetdb.Db, id: u32)
     v.id = id;
     v.mat_dirty = false;
     v.picking = assetdb.NONE;
+    v.proc_has = false;
+    v.proc_rev = 0;
+    v.proc_editing = false;
+    v.proc_pending = false;
+    v.proc_target = assetdb.NONE;
     v.tex_zoom = 1.0;
     v.tex_center = f32x2(-1.0, -1.0);
     v.req.mip = 0;
@@ -151,6 +179,7 @@ pub fn viewer_draw(v: *Viewer, env: *const Env, gui: *ui.Context, height: f32) -
         case .material: { draw_material(v, env, gui, &r, height, &act); }
         case .audio: { draw_audio(v, env, gui, &r, height); }
         case .scene: { draw_scene(v, env, gui, &r, height, &act); }
+        case .procedural: { draw_procedural(v, env, gui, &r, height, &act); }
     }
     return act;
 }
@@ -695,6 +724,256 @@ fn draw_material(
         str.append(sb, "no GPU row yet");
     }
     ui.label_small(gui, str.text(sb));
+}
+
+// ---------------------------------------------------------------------------
+// Procedural (.lproc)
+
+fn proc_output(v: *Viewer, r: *const assetdb.Record, mesh: bool) -> []const u8
+{
+    let p = r.path;
+    str.clear(&v.sb);
+    str.append(&v.sb, p[0..len(p) - 6]);
+    str.append(&v.sb, select(mesh, ".glb", ".lmat"));
+    return str.text(&v.sb);
+}
+
+fn ms(ns: u64) -> f64 { return f64(ns) / 1000000.0; }
+
+fn proc_write(v: *Viewer, env: *const Env)
+{
+    if (assetdb.write_lproc_params(env.db, v.id, &v.proc_desc, v.proc_params[..]))
+    {
+        v.proc_written = env.time;
+        v.proc_pending = false;
+    }
+}
+
+fn draw_procedural(
+    v: *Viewer,
+    env: *const Env,
+    gui: *ui.Context,
+    r: *const assetdb.Record,
+    height: f32,
+    act: *Action,
+)
+{
+    let db = env.db;
+    // what it bakes, shown as that asset is
+    let mesh = r.meta_valid && r.proc.mesh;
+    let target = assetdb.find(db, proc_output(v, r, mesh));
+    if (target != v.proc_target)
+    {
+        v.proc_target = target;
+        if (target != assetdb.NONE)
+        {
+            assetdb.set_request_record(db, v.req, target);
+            v.req.mode = .lit;
+        }
+    }
+    let (out, has_out) = assetdb.get(db, target);
+    if (has_out && out.state == .ready)
+    {
+        if (out.kind == .material)
+        {
+            let q = v.req;
+            if (ui.button_active(gui, "Sphere", q.shape == .sphere)) { q.shape = .sphere; }
+            ui.same_line(gui);
+            if (ui.button_active(gui, "Cube", q.shape == .cube)) { q.shape = .cube; }
+            ui.same_line(gui);
+            if (ui.button_active(gui, "Plane", q.shape == .plane)) { q.shape = .plane; }
+        }
+        else
+        {
+            mode_buttons(v, gui);
+        }
+        // follow both: a new bake changes the output's revision
+        v.revision = r.revision + out.revision * 65536;
+        orbit_area(v, env, gui, side_of(gui, height));
+    }
+    else
+    {
+        ui.label_dim(gui, select(r.state == .failed, "Not baked", "Baking..."));
+    }
+
+    // the bake
+    let sb = &v.sb;
+    str.clear(sb);
+    if (r.state == .failed)
+    {
+        ui.label(gui, r.message);
+    }
+    else if (r.state == .ready && r.meta_valid)
+    {
+        str.append(sb, r.proc.recipe[0..u64(r.proc.recipe_len)]);
+        if (!mesh)
+        {
+            str.append(sb, f", {r.proc.size} x {r.proc.size}");
+        }
+        if (r.proc.baked)
+        {
+            str.append(
+                sb,
+                f": baked in {ms(r.proc.total_ns):.1} ms (the recipe {ms(r.proc.eval_ns):.1} ms on the ",
+            );
+            str.append(sb, select(r.proc.on_gpu, "GPU)", "CPU)"));
+        }
+        else
+        {
+            str.append(sb, ": its bake is current");
+        }
+        ui.label_dim(gui, str.text(sb));
+    }
+    else
+    {
+        ui.label_dim(gui, "Baking...");
+    }
+    // the recipe library
+    let st = assetdb.recipe_status(db);
+    if (st.pending)
+    {
+        ui.label_dim(gui, "Building the recipes...");
+    }
+    else if (st.ran && !st.ok)
+    {
+        ui.label(gui, assetdb.status_message(st));
+        let diag = assetdb.status_diagnostics(st);
+        ui.label_small(gui, diag[0..min(len(diag), u64(400))]);
+    }
+    if (ui.icon_button(gui, "Build recipes", .refresh, false)) { assetdb.rebuild_recipes(db); }
+    ui.tooltip(
+        gui,
+        "Compile the project's recipes again and bake what changed (saving a .lane does this too)",
+    );
+
+    // the parameters
+    var name: [32]u8 = undefined;
+    var name_len: u32 = 0;
+    if (r.meta_valid)
+    {
+        name_len = r.proc.recipe_len;
+        for (i in 0..u64(name_len)) { name[i] = r.proc.recipe[i]; }
+    }
+    else
+    {
+        name_len = assetdb.lproc_recipe(db, v.id, name[..]);
+    }
+    if (name_len == 0) { return; }
+    let gen = db.recipe_generation;
+    if (!v.proc_has || v.proc_gen != gen)
+    {
+        if (assetdb.recipe_desc(db, name[0..u64(name_len)], &v.proc_desc))
+        {
+            v.proc_has = true;
+            v.proc_gen = gen;
+            v.proc_rev = 0;
+        }
+    }
+    if (!v.proc_has)
+    {
+        ui.label_dim(gui, "The recipe library has no such recipe (yet)");
+        return;
+    }
+    if (v.proc_rev != r.revision && !v.proc_editing && !v.proc_pending)
+    {
+        if (assetdb.read_lproc_params(db, v.id, &v.proc_desc, v.proc_params[..]))
+        {
+            v.proc_rev = r.revision;
+        }
+    }
+    if (!ui.header(gui, "Parameters", true)) { return; }
+    let d = &v.proc_desc;
+    var changed = false;
+    var ended = false;
+    for (i in 0..d.param_count)
+    {
+        let p = &d.params[i];
+        ui.push_id_u32(gui, 1200 + i);
+        let at = p.offset;
+        var moved = false;
+        switch (p.kind)
+        {
+            case .float:
+            {
+                var f = assetdb.param_f32(v.proc_params[..], at);
+                ui.next_default(gui, f32x4(assetdb.param_f32(d.defaults[..], at)));
+                if (ui.slider(gui, assetdb.param_label(p), &f, p.lo, p.hi))
+                {
+                    assetdb.set_param_f32(v.proc_params[..], at, clamp(f, p.lo, p.hi));
+                    moved = true;
+                }
+            }
+            case .uint:
+            {
+                var f = f32(assetdb.param_u32(v.proc_params[..], at));
+                ui.next_default(gui, f32x4(f32(assetdb.param_u32(d.defaults[..], at))));
+                if (ui.slider(gui, assetdb.param_label(p), &f, p.lo, p.hi))
+                {
+                    let n = u32(clamp(f, max(p.lo, 0.0), max(p.hi, 0.0)) + 0.5);
+                    if (n != assetdb.param_u32(v.proc_params[..], at))
+                    {
+                        assetdb.set_param_u32(v.proc_params[..], at, n);
+                        moved = true;
+                    }
+                }
+            }
+            case .color:
+            {
+                var c = f32x3(
+                    assetdb.param_f32(v.proc_params[..], at),
+                    assetdb.param_f32(v.proc_params[..], at + 4),
+                    assetdb.param_f32(v.proc_params[..], at + 8),
+                );
+                if (ui.color_edit3(gui, assetdb.param_label(p), &c, .linear))
+                {
+                    assetdb.set_param_f32(v.proc_params[..], at, c.x);
+                    assetdb.set_param_f32(v.proc_params[..], at + 4, c.y);
+                    assetdb.set_param_f32(v.proc_params[..], at + 8, c.z);
+                    moved = true;
+                }
+            }
+        }
+        if (ui.item_activated(gui) && !v.proc_editing)
+        {
+            v.proc_before = v.proc_params;
+            v.proc_editing = true;
+        }
+        if (moved)
+        {
+            if (!v.proc_editing)
+            {
+                // a typed value or a reset: before is what was written last
+                v.proc_editing = true;
+            }
+            changed = true;
+        }
+        if (ui.item_deactivated(gui) && v.proc_editing) { ended = true; }
+        ui.pop_id(gui);
+    }
+    if (ui.button(gui, "Defaults"))
+    {
+        v.proc_before = v.proc_params;
+        for (i in 0..u64(88)) { v.proc_params[i] = d.defaults[i]; }
+        v.proc_editing = true;
+        changed = true;
+        ended = true;
+    }
+    ui.tooltip(gui, "Every parameter back to the recipe's default");
+    if (changed)
+    {
+        v.proc_pending = true;
+        if (env.time - v.proc_written > 0.12) { proc_write(v, env); }
+    }
+    if (ended)
+    {
+        if (v.proc_pending) { proc_write(v, env); }
+        v.proc_editing = false;
+        act.proc_done = true;
+        act.proc_id = v.id;
+        act.proc_before = v.proc_before;
+        act.proc_after = v.proc_params;
+        v.proc_before = v.proc_params;
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -20,6 +20,8 @@ import eng.asset;
 import eng.render;
 import eng.scene;
 import eng.project;
+import eng.procgen as pg;
+import eng.procgen.bake;
 
 const LOOKUP: u32 = MAX_ASSETS * 2;    // hash table slots (a power of two)
 const JOB_RING: u32 = 1024;
@@ -50,6 +52,13 @@ pub struct Desc
     // The project's folder: relative paths in .lmat and .lscene files start
     // here (eng.project's folder). Empty: the working folder.
     project_dir: []const u8,
+    // Procedural assets (.lproc, recipes.lane): bake them with the project's recipe
+    // library, built with `compiler` (lane.exe; empty: only load the working build).
+    procgen: bool = false,
+    compiler: []const u8,
+    // Recipes registered by this program instead of a library (tests, tools): no build.
+    recipes: fn (*pg.Registry) = null,
+    bake_threads: u32 = 0,   // the baker's CPU threads; 0: 8
 }
 
 pub struct Stats
@@ -117,6 +126,7 @@ pub struct Db
     material: []MaterialInfo,
     audio_info: []AudioInfo,
     scene_info: []SceneInfo,
+    proc_info: []ProcInfo,
     revision: []u32,        // goes up with the generation, and when something it uses changes
     ready_before: []bool,   // it has been ready (a change since is worth telling its users)
     state: []State,
@@ -205,6 +215,9 @@ pub struct Db
     cwd: Root,
     scratch_pixels: []u32,
     stats: Stats,
+    recipes: RecipeStatus,
+    recipe_queued: bool,
+    recipe_generation: u32,   // goes up with every build answered
 }
 
 // ---------------------------------------------------------------------------
@@ -480,7 +493,7 @@ fn thumb_key(db: *const Db, slot: u32) -> u32x2
         );
     }
     h.x ^= u32(bitcast(u8, db.kind[slot])) * 0x85EBCA6B;
-    if (db.kind[slot] == .material || db.kind[slot] == .scene)
+    if (db.kind[slot] == .material || db.kind[slot] == .scene || db.kind[slot] == .procedural)
     {
         for (e in 0..db.dep_count)
         {
@@ -999,6 +1012,7 @@ pub fn open_with(arena: *mem.Arena, roots: []const []const u8, desc: Desc) -> (*
     db.material = mem.alloc(arena, MaterialInfo, n);
     db.audio_info = mem.alloc(arena, AudioInfo, n);
     db.scene_info = mem.alloc(arena, SceneInfo, n);
+    db.proc_info = mem.alloc(arena, ProcInfo, n);
     db.revision = mem.alloc(arena, u32, n);
     db.ready_before = mem.alloc(arena, bool, n);
     db.dep_gen = mem.alloc(arena, u32, n);
@@ -1066,6 +1080,21 @@ pub fn open_with(arena: *mem.Arena, roots: []const []const u8, desc: Desc) -> (*
     let all = (u32(1) << db.root_count) - 1;
     // Jobs go into the ring before the converter starts: nothing waits.
     db.worker.wake = make_event(false);
+    if (desc.procgen)
+    {
+        // the recipe library first, so .lproc jobs see the newest one
+        db.worker.procgen = true;
+        db.worker.baker = bake.create(
+            arena,
+            { threads = desc.bake_threads, validation = desc.validation, .. },
+        );
+        make_root(&db.worker.compiler, desc.compiler);
+        if (len(desc.compiler) == 0) { db.worker.compiler.len = 0; }
+        db.recipes.enabled = true;
+        db.worker.status.enabled = true;
+        db.worker.recipes = desc.recipes;
+        rebuild_recipes(db);
+    }
     scan(db, all);
     save_index(db);
     db.stats.open_ns = time.now_ns() - t0;
@@ -1170,6 +1199,8 @@ pub fn close(db: *Db)
     }
     // Results that came in meanwhile (hashes for the index).
     drain_results(db);
+    if (db.worker.procgen) { bake.destroy(db.worker.baker); }
+    db.worker.procgen = false;
     save_index(db);
     destroy_preview(db);
     destroy_gpu(db);
@@ -1258,6 +1289,12 @@ fn drain_events(db: *Db)
 fn handle_event(db: *Db, e: *const Event)
 {
     let p = e.path[0..u64(e.path_len)];
+    // Lane source under a root: the recipe library is built again (once, however many saved)
+    if (ends_with_nocase(p, ".lane"))
+    {
+        if (db.desc.procgen && !db.recipe_queued) { rebuild_recipes(db); }
+        return;
+    }
     // A texture's sidecar (<texture>.ltex): check the texture again (its usage may differ).
     let side_from = e.from[0..u64(e.from_len)];
     if (ends_with_nocase(p, ".ltex") || ends_with_nocase(side_from, ".ltex"))
@@ -1386,6 +1423,11 @@ fn drain_results(db: *Db)
 fn handle_result(db: *Db, r: *const JobResult)
 {
     drain_deps(db);   // the converter sends a result's dependencies before it
+    if (r.rebuild)
+    {
+        handle_rebuild(db, r);
+        return;
+    }
     let s = r.slot;
     if (s >= db.count || !db.alive[s] || db.id[s] != r.id || db.generation[s] != r.generation)
     {
@@ -1431,6 +1473,7 @@ fn handle_result(db: *Db, r: *const JobResult)
                 case .material: { db.material[s] = r.material; }
                 case .audio: { db.audio_info[s] = r.audio; }
                 case .scene: { db.scene_info[s] = r.scene; }
+                case .procedural: { db.proc_info[s] = r.proc; }
                 case .model: {}
             }
         }
@@ -1784,6 +1827,7 @@ pub struct Record
     material: MaterialInfo,
     audio: AudioInfo,
     scene: SceneInfo,
+    proc: ProcInfo,     // procedural assets: the recipe, the last bake
     revision: u32,      // the generation, plus changes of what it uses
     message: []const u8,
     latency_ns: u64,    // its last change, first file event -> ready
@@ -1821,6 +1865,7 @@ pub fn get(db: *const Db, id: u32) -> (Record, bool)
             material = db.material[s],
             audio = db.audio_info[s],
             scene = db.scene_info[s],
+            proc = db.proc_info[s],
             revision = db.revision[s],
             message = db.message[at..at + u64(db.message_len[s])],
             latency_ns = db.latency_ns[s],
@@ -2047,16 +2092,27 @@ pub fn request_thumbnail(db: *Db, id: u32) -> bool
     let s = find_slot(db, id);
     if (s == NONE || !db.thumbing || db.state[s] != .ready) { return false; }
     if (db.thumb_req[s] == db.revision[s]) { return true; }   // asked already
+    // a .lproc looks like what it bakes: its material, or its model
+    var src = s;
+    if (db.kind[s] == .procedural)
+    {
+        let p = path_at(db, s);
+        var out: [PATH_CAP]u8 = undefined;
+        var n = copy_text(out[..], p[0..len(p) - 6]);
+        n += copy_text(out[n..], select(db.proc_info[s].mesh, ".glb", ".lmat"));
+        src = find_path_slot(db, out[0..n]);
+        if (src == NONE || db.state[src] != .ready) { return false; }
+    }
     let (j, room) = reserve(ThumbJob, &db.thumb_jobs);
     if (!room) { return false; }
-    j.kind = db.kind[s];
-    j.format = db.format[s];
-    j.usage = db.texture[s].usage;
+    j.kind = db.kind[src];
+    j.format = db.format[src];
+    j.usage = db.texture[src].usage;
     j.slot = s;
     j.id = id;
     j.generation = db.revision[s];
     j.key = thumb_key(db, s);
-    j.path_len = trunc(u16, cache_of(db, s, j.path[..]));
+    j.path_len = trunc(u16, cache_of(db, src, j.path[..]));
     j.thumb_len = trunc(u16, thumb_path_into(j.thumb[..], root_path(&db.thumb_dir), j.key));
     commit(&db.thumb_jobs);
     signal(db.thumbs.wake);
@@ -2106,7 +2162,7 @@ pub fn thumbnail(db: *Db, id: u32) -> Thumb
 pub fn convert(db: *Db, id: u32, force: bool) -> bool
 {
     let s = find_slot(db, id);
-    if (s == NONE || !is_source(db.format[s])) { return false; }
+    if (s == NONE || (!is_source(db.format[s]) && db.format[s] != .lproc)) { return false; }
     if (force)
     {
         db.generation[s] += 1;
