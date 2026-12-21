@@ -1,0 +1,111 @@
+# Building Breach: feedback on the tools, Lane and LaneEngine
+
+Breach was built in one session by an AI agent (Claude), from an empty folder to a playable first-person shooter with tests, through the compiler, the editor's tool pipe and the play tools. These notes were kept as the work went, not reconstructed afterwards. Timings are wall clock on the user's machine (Windows, release compiler `Lane-stages\bin\lane.exe`).
+
+Summary: the inner loop is excellent. Compiling, testing and playing through tools are all fast, and determinism makes tool-driven play reliable. The friction was nearly all in LaneEngine's coverage of first-person games: the camera, the player executable, input, rendering anything that isn't a static mesh. The editor's tooling also had sharp edges: async assets, presentation reload, hidden entities.
+
+## 1. Tooling
+
+### What was smooth
+
+- **Build speed.** The game DLL builds in 0.15 to 0.35 s and the whole project (game, recipes, exe) in about 0.35 s. `lane build --target editor` took 0.9 s wall (0.22 s of it the editor's own module). I never waited on a compile. `lane check` on the game is 0.07 to 0.12 s for 190 files and 68k lines including the engine.
+- **`lane test`.** The first version of the gun tests (8 tests × 4 lane counts) ran in 3.4 s. With a test that loads the shipped scene and plays two waves, it takes 16 s. Running every test at four lane counts costs nothing noticeable and is reassuring. On their first run the tests caught four real bugs:
+  1. 690 rpm came out as 654 rpm, because the cooldown was quantized to whole 120 Hz steps.
+  2. Bloom was decaying between shots of a burst.
+  3. A shot fired on the same tick a reload ended.
+  4. The regen test was being hit by drones.
+- **`tools/samples/check.py`** caught nothing, which is the point: the sample builds outside the engine (6.5 s for Breach; all five samples in 2 min 46 s, 112 s of that Prism's tests).
+- **The play tools are the standout.** `play_step` with scripted input plus `game_state` turned playing into a loop I could write. 45 s of game took 8.8 s of wall time in 4-tick chunks. Determinism held: two runs of the same script gave identical kills, shots and scores. Exposing `look_to_drone` (the mouse pixels that would put the aim on the nearest target) through `inspect` made aiming trivial. With `values` in every step's reply I could measure the gun's feel tick by tick (tools/feel.py) instead of eyeballing it. Screenshots with the HUD came back in the same call.
+- **procbake** baked 16 meshes, a texture and 16 sounds in 5.4 s. For each sound it prints numbers (LUFS, peak, centroid, energy bands), which is how I noticed the wave alarm at -3 LUFS, far louder than everything else, without hearing it.
+- **Error messages** from the compiler were consistently precise: file, line and column, and usually a fix (`use bitcast(i32, x)`, `declare it 'spmd fn' to call it per lane`).
+
+### What was friction, and what wasted time
+
+- **Native reload only reloads the fixed step.** The editor's `build_game` reported `"state": "ok"` after I changed `pose`, `draw` and `hud`, but Play kept running the old presentation code. I spent a round of identical screenshots finding this. The status string says "Build 6 ready (reopen project for full changes)", but nothing in `build_game`'s reply says so. Restarting my editor after every presentation change became routine, about ten times.
+- **The editor does not rebuild a stale game when it opens a project.** It only builds when there is no working build or the compiler changed. Opening it after editing `src/` loads the old DLL. `lane build --target game` writes `lane-out/game/`, but the editor loads `lane-out/builds/<n>/` from `lane request build`, so my plain builds never reached it. Twice my new `inspect` values were missing ("KeyError: 'rows_drawn'") for this reason.
+- **`--commands` runs before assets are converted.** My first headless scene build (154 commands) failed 130 of them with "That model is not converted yet". Running it again didn't help: the asset database loads its cache in the background and the first frames run commands at once. I wrote a pipe client that polls `asset_status` for every model first (tools/editor_pipe.py). A `wait_assets` command, or making `--commands` wait for the database, would remove this trap.
+- **Bug, fixed:** `set_light` replied with two JSON objects back to back (the light, then the entity), so a strict JSON parser failed. My first client hung on it.
+- **`save_scene` with a relative path** wrote `breach.lscene` into the project root, not into `scenes/` as the tool's description says. The stray file even made it into my first commit.
+- **"No room for that component on this entity".** The 12-number limit on reflected components is per entity, not per component (eng.scene's README says "Reflected components hold up to 12 numbers per entity", which I read as per component). Player (9 numbers) and Gun (10) could not share an entity, so the rifle's tuning lives on three child entities. The error doesn't say what the limit is or how close you are.
+- **Model instances keep their mesh on a child.** `create_entity` with a `.glb` makes the named entity plus an `inst_0` child that holds the mesh, so a template entity's own `mesh` is empty. `get_entity`'s `parts` shows this, but only once you know to look.
+- **Hidden entities get no GPU mesh or material ids.** The game draws drones, bolts and sparks as rows with the mesh and material of template entities. With the templates hidden, nothing was drawn and nothing was reported. I found it by counting found styles through `inspect`: 0 hidden, 8 visible. Prism's README suggests a hidden template works. The templates now sit visible under the floor.
+- **The baked assets' stamp is per library.** Changing one mesh recipe changed the code hash of every baked `.glb` (17 files churn in git for a muzzle-flash tweak).
+- **Starting the editor from a script:** my Python `Popen` inherited stdout, so `python ... | tail` waited for the editor to exit. My bug, but worth a line in tools/mcp's README ("start it detached").
+- **The debugger.** I never needed it. Nothing crashed: no trap in the interpreter, the native DLL, the editor or the exe in the whole session. Everything that went wrong was a logic or tooling issue, which tests, `inspect` values and screenshots found faster than stepping would have.
+
+## 2. The Lane language for gameplay code
+
+### What felt good
+
+- Plain structs of numbers and free functions are a very good fit for gun feel. `gun.lane` is 280 lines of `step_gun(g, r, p, *GunState, GunInput, dt) -> GunEvents`, testable without the engine.
+- Vector types (`f32x3`, swizzles, `dot`, `cross`, `select` on vectors) make movement and recoil code short.
+- `spmd fn` + `foreach` over eng.table columns is natural for swarms. Steering, bolt-vs-capsule, ray-vs-spheres (with `reduce_min`) and row writing were each a page, and the same code is the scalar fallback.
+- f-strings into `str.Builder` for the HUD; `@range`/`@label` on component fields giving the Inspector sliders for free; struct literals with `..` defaults.
+- Determinism by construction (no fast-math, fixed reduction order) made the replay-digest test pass the first time.
+
+### What fought me
+
+- **No dereference for pointers to scalars.** `fn rand(s: *u32)` cannot read or write `*s`. The engine's own code uses `slice(s, 1)[0]`. I wrapped the state in `struct Rng { state: u32 }`. Repro:
+  ```lane
+  fn bump(p: *u32) { p.* += 1; }   // no syntax for this; `slice(p, 1)[0] += 1` works
+  ```
+- **The `fn` / `spmd fn` split forces duplicates.** `eng.render.data.pack_quat` is a scalar `fn`, so a `foreach` writing render rows cannot call it ("'pack_quat' is a scalar fn, so its arguments must be uniform"). I copied it as an `spmd fn`, and wrote `quat_between` twice (spmd for rows, fn for the HUD). pack.lane's header says the engine does the same ("the pairs are written twice and tested against each other"). Being able to call an `spmd fn` with uniform arguments from `fn` code and get a uniform result (or an `inline`/generic-uniformity function kind) would remove most of this.
+- **Sign changes need `bitcast` even for small values.** `i32(w.width / 2)` with a `u32` is refused (L0201, "the sign differs; use bitcast(i32, x)"). This is correct but noisy in window and UI code.
+- **No shadowing between locals and functions.** In the recipe registry, `let drone_trim = "assets/materials/drone_trim.lmat";` followed by `pg.built_mesh(..., drone_trim, ...)` fails with "expected fn(*Mesh, *const void), found []const u8" at the call, not at the `let`. A note at the call saying "local `drone_trim` hides function `drone_trim`" would have saved a minute.
+- **Missing math:** no `atan2` (I wrote a polynomial one for headings), no `fract`. `tan` exists, though the engine's camera.lane comment still says "no tan() in Lane yet".
+- **`pg.params(T, p)` returns a value, not a pointer.** I guessed wrong once; the error was clear.
+
+No compiler bugs and no refusals of valid code, so there is no repro to file.
+
+## 3. LaneEngine as a game environment
+
+### What was missing or awkward
+
+- **First-person camera and viewmodel.** This was the biggest gap.
+  - `game.View` is eye, fov and target. It has no roll (shake and lean are pitch and yaw only) and no near plane (fixed at 0.1 in `app.view_of`).
+  - There is no viewmodel pass: no separate FOV or depth range for the weapon, and nothing to stop it clipping into walls. I pose scene entities in front of the eye every frame and scale them about the eye by tan(hip/2)/tan(fov/2), so the rifle doesn't grow when the view zooms.
+  - The camera moves at the 120 Hz step rate, because `pose` and `view` get no interpolation alpha even though eng.app has `alpha`.
+- **Mouse look did not exist.** There was no mouse lock or relative mode anywhere. The editor's Play derived look from the cursor's movement over the viewport, so the cursor ran off the viewport. The standalone player passed no look and no mouse buttons to the game at all. I added `window.lock_mouse` with relative motion, `View.mouse_look`, and lock-on-click / Escape-to-release in the editor and the player.
+- **eng.player was not at parity with Play.** Beyond mouse look:
+  - It skipped every `.lmat` ("material files are not supported yet"), so every sample with baked materials (Breach, Prism, Lantern) was grey in its own exe. I added `.lmat` loading with textures; surface-material instances still fall back to Standard.
+  - It had no way to take a screenshot. I added `--screenshot` so an agent can see it.
+  - The editor and the player each have their own input mapping code, so this drift will happen again. A shared "host input" module would prevent it.
+- **Input is a fixed button set.** RESTART is hardwired to R, so an FPS's reload has to reuse the button named RESTART. There is no Shift, Ctrl, mouse wheel or number keys, so sprint, crouch and weapon switching are out. eng.app already has named actions; games should be able to declare their own.
+- **Rendering anything dynamic is manual:**
+  - Uniform scale only, in transforms and render rows. Tracers, decals and walls need baked meshes of the right proportions; a cube can't be stretched into a streak or a wall.
+  - No particles, no decals, no transparency (opaque only). Sparks are rows of tiny emissive boxes and bullet holes are flat dark meshes that are hard to see on dark surfaces. A real muzzle flash, smoke or a red dot's glass can't be drawn.
+  - Rows need hand-built `ObjectRefs` from a template's mesh and material ids. I wrote the same `refs_of` as Prism and Arena, plus the "mesh is on a child" and "hidden has no ids" fixes. `scene.row_refs(world, entity)` would make this one line.
+- **HUD:** one font at one size (19 px), so ammo and score can't be big. The `draw2d` shapes (lines, circles, round rects) were enough for a crosshair, markers and bars.
+- **Audio** was easy: `bind_audio`, `find_sound`, `play_sound` with spatial params. Layering three bakes for a shot is just three calls. Sounds are presentation and never touch state, which kept replays exact.
+- **Collision** was the best-fitting API. `authoring.add_scene` gives the level from box colliders, `move_character` gives a solid walk with steps, `raycast` handles hitscan, and `nearest_batch` with table columns moves 32 drones and 128 bolts with sphere sweeps in one call each. The batch Queries/Hits column layout matches eng.table's directly. The one thing missing is a ray against a set of moving spheres without building a grid; I wrote a 20-line SPMD pass.
+- **eng.table** did its job (three tables, columns into passes). `table.destroy(entity_at(row))` plus a `recount` after every spawn or destroy is boilerplate a `remove_row(table, row)` would save.
+- **Docs that helped:** eng.game's README (the Game contract and sound), tools/mcp's "Playing the game", eng.collision's README, eng.procgen's mesh recipe table, and samples/sound's recipes.
+- **Docs that misled:**
+  - The 12-number limit reads as per component.
+  - Prism suggests hidden templates work.
+  - The `save_scene` description says relative paths go to `scenes/`.
+  - The comment that Lane has no `tan`.
+
+## 4. The top 10 improvements, ranked
+
+1. **A first-person camera path:** view roll, a configurable near plane, interpolated `pose`/`view` (pass `alpha`), and a viewmodel pass with its own FOV and depth range. Every FPS needs this, and the workaround here (scaling the rifle about the eye) only goes so far.
+2. **Reload the whole game DLL, or say plainly that only the step reloaded.** Presentation is where feel gets tuned, and a silent "ok" on a reload that changed nothing costs the most time.
+3. **Rebuild a stale game when the editor opens a project, and make `lane build` and the editor agree on which build is current.** Opening the editor should never run yesterday's code.
+4. **Make `--commands` (and every tool) wait for the asset database, or add `wait_assets`.** Headless scene building failed 85% of its commands for this reason.
+5. **One input layer shared by the editor and the player, with game-declared actions** (reload, sprint, crouch, wheel). It prevents player/editor drift like the missing mouse look and gives games keys beyond the fixed six.
+6. **Particles, decals and transparency in the renderer.** Sparks, holes, smoke, glass and soft flashes are the vocabulary of a shooter; rows of opaque boxes are a stand-in.
+7. **`scene.row_refs(world, entity)`** that resolves a model's child mesh and binds hidden templates. Every sample reimplements it, and two of its failure modes are silent.
+8. **Lift the per-entity cap on reflected components, or report it clearly** ("Gun needs 10 numbers; this entity has 9 of 12"). Tuning a weapon wants one entity with all its knobs.
+9. **Let `fn` code call `spmd fn`s with uniform arguments (uniform result), and add a pointer dereference.** These remove the duplicated pack/quaternion helpers and the `slice(p, 1)[0]` idiom.
+10. **Small library gaps:** `atan2` and `fract` in Lane, more than one font size for HUDs, `table.remove_row`, and a stamp per recipe (not per library) for baked assets, so editing one recipe doesn't churn every `.glb`.
+
+## What I changed in the engine along the way
+
+All committed separately, with the samples' checks passing:
+- `eng.platform.window`: `lock_mouse` and `Window.motion` (relative mouse while locked).
+- `eng.game`: `View.mouse_look`.
+- `eng.app`: mouse motion from the window's relative motion while locked.
+- `eng.player`: mouse look and buttons; mouse lock (click to take, Escape to give back, then quit); `.lmat` materials with textures; `--screenshot F`.
+- `editor`: Play takes the mouse on a click when the game asks for mouse look, and the first Escape gives it back. `set_light` replies with one JSON object.
+
+Not verified by hand: the mouse lock itself (it needs a real mouse; the tools' scripted look bypasses it), and the sounds' quality (judged from procbake's numbers and pictures, not by ear).

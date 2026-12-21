@@ -1,0 +1,95 @@
+# Breach
+
+A small, fast arena shooter at night. Hold a walled yard against waves of drones that circle, charge their eye, and fire bolts at you. The rifle is the centrepiece: hip fire and a red dot sight, layered recoil, spread that blooms, sway, bob, a landing dip, a muzzle flash that lights the yard, tracers, sparks, bullet holes, hit markers and a reload with real timing. It was built by an AI agent in one session as a test of LaneEngine and Lane for making games; [FEEDBACK.md](FEEDBACK.md) is what it found.
+
+| | |
+|---|---|
+| ![Hip fire](docs/hip_fire.jpg) Hip fire at a crate: tracer, sparks, the muzzle flash lighting it, the crosshair opened by bloom. | ![Red dot](docs/red_dot.jpg) Down the sights: the dot drawn at infinity over a drone, seen only through the glass. |
+| ![Aimed fire](docs/aimed_fire.jpg) Aimed fire: the flash, its light on the rifle, a hit marker. | ![Reload](docs/reload.jpg) An empty reload: the rifle cants, the magazine drops out of frame. |
+| ![Hurt](docs/hurt.jpg) Hit by a bolt: the red edge, and a mark toward where it came from. | ![Dead](docs/dead.jpg) Taken down. R or a click plays again. |
+
+![The standalone game](docs/player.jpg)
+
+*Its own executable, `breach.exe --frames 300 --screenshot docs/player.png`.*
+
+## Playing
+
+Open `Breach.lproject` in the editor (File > Samples > Breach) and press Play, then click in the viewport to take the mouse (Escape gives it back; a second Escape stops Play). Or run `lane-out\breach\breach.exe` after `lane request build` in this folder (click to take the mouse, Escape to let go, Escape again to quit).
+
+| Input | Does |
+|---|---|
+| Mouse | Aim |
+| W A S D | Move (slower down the sights) |
+| Space | Jump |
+| Left button | Fire (full auto) |
+| Right button (held) | Aim down the sights |
+| R or E | Reload; when dead, play again |
+
+Waves get bigger (3, 5, 7, ... drones, at most 8 at once) and the drones tougher and quicker to fire. Health comes back after 4 s without a hit. Score: 100 a drone (+10 a wave), 250 a wave cleared.
+
+## The rifle, measured
+
+These numbers come from the running game through the editor's tools ([tools/feel.py](tools/feel.py), one tick at a time with `play_step` and `game_state`), not from the code:
+
+| | |
+|---|---|
+| ADS | right button held: 0.01, 0.19, 0.48, 0.78, 0.97, 1.0 at 8, 33, 58, 83, 108, 133 ms (smoothstep over 120 ms). FOV 68.8 to 51.6 degrees; look sensitivity scaled by the ratio of the half-angle tangents (0.71) so the aim crosses the screen at the same rate; walking 0.6x. |
+| Rate | 690 rounds a minute: 12 shots in 0.958 s (the cooldown keeps what each step overshoots, so it is exact at 120 Hz). |
+| Camera recoil | a 12-shot burst climbs 8.4 degrees; a second after letting go 1.9 of them are left (78% recovered). Each shot climbs 0.6 degrees, 6% more each shot up to the eighth, and drifts right then left by a fixed pattern plus a little noise: learnable. 20% of each kick moves the aim for good; the rest follows a target on a 38/s spring that starts recovering 80 ms after the last shot. |
+| Viewmodel kick | the rifle snaps back 3.9 cm and rises 3.9 degrees on its own critically damped spring (24/s), apart from the camera. |
+| Spread | the first shot after 0.3 s of rest is tight (0.28 degrees at the hip, 0.01 aimed); full auto blooms 0.3 degrees a shot to 4.4 at the hip, 0.95 aimed; moving adds up to 1.6 (0.4 aimed), the air 3.0. It settles in about a second. |
+| Reload | from 1 round: the magazine is in at 1.18 s, done at 1.91 s, 31 rounds (30 + the chambered one). From empty: in at 1.55 s, done at 2.50 s, 30 rounds. A trigger pull on an empty magazine clicks and starts it. |
+| Movement | full speed (6.2 m/s) in 0.09 s; walk bob 4.4 cm of head travel; a jump peaks at 0.78 m and lands after 0.59 s with a 2.5 cm dip that settles in 0.38 s; a 96-pixel flick leaves the rifle 5.8 degrees behind the mouse, back within 0.27 s. |
+
+The red dot is drawn by the HUD at the screen position of the aim direction a kilometre out, and only while that point lies inside the projected glass of the sight, so the dot holds on target while the rifle sways, bobs and kicks around it (a parallax-free sight).
+
+The engine draws the viewmodel with the scene's FOV (it has no viewmodel pass), so the rifle is scaled about the eye by tan(hip/2)/tan(fov/2): projected, that is the same as drawing it at the hip FOV, so it does not grow as the view zooms.
+
+## How it is made
+
+| Part | Where | Engine |
+|---|---|---|
+| The rifle | [src/gun.lane](src/gun.lane) | Plain numbers a fixed step advances: `step_gun` (fire, reload, ADS, recoil springs, bloom), `spread`, `kick_of`, `scatter_dir`. Its tuning is three components (Gun, Recoil, Spread), live-tunable in Play. |
+| Rules | [src/rules.lane](src/rules.lane) | The components, `read` from the scene (colliders into an `eng.collision` level with `authoring.add_scene`), the fixed step `advance`: the player on `move_character`, mouse look, hitscan (`collision.raycast` against the level, a ray-sphere SIMD pass against the drones), waves, health, the viewmodel's pose, cues for sounds. |
+| Drones, bolts, sparks | [src/swarm.lane](src/swarm.lane) | Rows of three `eng.table` tables. SPMD passes steer the drones (keep range and height, circle, keep apart), move them with a `collision.nearest_batch` sphere sweep and slide, fly bolts (a capsule test against the player, a batch sweep against the level) and sparks (gravity, floor bounce), and write the render rows. |
+| Presentation | [src/breach.lane](src/breach.lane) | `pose`: the viewmodel in front of the eye, the magazine in a reload, the flash and its light. `draw`: rows for drones (body, trim, an eye that glows hot while charging), bolts, sparks, tracers (a 4 m streak running at 320 m/s from the muzzle) and bullet holes. `hud`: crosshair from the spread's cone, red dot, hit and kill markers, health, ammo, wave, the damage edge. `inspect`: what tools see, including `look_to_drone`, the mouse pixels that would put the aim on the nearest drone. Sounds via `game.Audio`. |
+| Art | [assets/recipes](assets/recipes) | `eng.procgen` built meshes (the yard's floor, walls, pillars, barriers, crates, a container, lamps; the rifle, magazine, muzzle flash; the drone, its trim and eye; bolt, spark, tracer, bullet hole) and a `concrete` texture recipe. |
+| Sound | [assets/recipes/sfx.lane](assets/recipes/sfx.lane) | `eng.synth` recipes. A shot is three played together: `shot_punch` (crack, blast and a falling thump), `shot_mech` (the action's clicks and steel rings) and `shot_tail` (the yard's slap and two echoes, stereo). Also the dry fire, magazine out and in, the bolt, a dry hit tick unlike anything else, a kill chime, impacts, the drones' zap, hurt, footsteps, landing, the wave alarm and death. |
+| Level | [scenes/breach.lscene](scenes/breach.lscene) | Made through the editor's tool commands: [tools/yard.py](tools/yard.py) prints them, [tools/editor_pipe.py](tools/editor_pipe.py) runs them on an editor of its own (`--pipe breach`). |
+
+Conventions the scene follows:
+- One entity has the **Player** component (where the player starts and faces). **Gun**, **Recoil** and **Spread** sit on entities of their own (under it): an entity holds at most 12 numbers of components.
+- **Spawn** entities are where drones come in; **Waves** tunes them.
+- The **Viewmodel** entity is posed by the game; its children are found by name: `Magazine`, `Flash`, `Muzzle light` (its intensity is the flash's peak), `Lens` (the sight's centre).
+- **Style** entities (kind 0 drone, 1 eye, 2 eye charging, 3 bolt, 4 spark, 5 tracer, 6 bullet hole, 7 drone trim) are templates the game draws its rows with. They sit out of sight under the floor: a hidden entity gets no GPU mesh.
+
+## Tests
+
+`lane test src` in this folder: 9 tests at lane counts 4, 8, 16 and 64, about 16 s.
+
+- The rifle: ADS eases in over 120 ms and narrows FOV, sensitivity and speed; the rate is exact and recoil climbs then recovers to its kept part; the first shot is tight, sustained fire and movement bloom it, aiming tightens it; a reload is faster with a round chambered, the magazine goes in part way and nothing fires meanwhile.
+- The camera's frame and `atan2` agree.
+- A yard built in code: a perfect aim clears a wave and the next is bigger; bolts hurt, health comes back after a while, death ends the run and R restarts it; the same inputs give the same digests.
+- The shipped scene: it configures with every template found, the start is clear, a perfect aim clears two waves, and the posed viewmodel sits in front of the eye.
+
+## Tools
+
+Scripts in [tools](tools) play the game through the editor's pipe, on an editor of their own:
+- `fight.py [SECONDS] [--die]`: an agent's game: aims with `look_to_drone`, aims down the sights, fires in bursts, reloads, and screenshots the moments that matter. `--die` stops fighting after wave 1 to check death and restart. 45 s of play takes about 9 s.
+- `feel.py`: the measurements above.
+- `yard.py`: the level's commands.
+
+## Build, test, play
+
+```text
+lane request build
+lane test src
+..\..\..\lane-out\editor\editor.exe Breach.lproject
+lane-out\breach\breach.exe
+```
+
+The `.wav` files are not committed: they are baked from their `.lproc` recipes when the project opens in the editor, or by `procbake` given their names (it bakes the files it is given; it does not expand wildcards):
+
+```powershell
+..\..\..\lane-out\procbake\procbake.exe . --build (Get-ChildItem assets\sounds\*.lproc | ForEach-Object { "assets\sounds\" + $_.Name })
+```
