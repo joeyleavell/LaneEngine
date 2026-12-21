@@ -26,22 +26,6 @@ Costs are the agent's: tool calls, tokens of JSON it had to write out, and round
    - A hedge can't be a long, thin, short box, so every wall is a 2 m cube: 96 entities where about 30 boxes would do, and hedges as tall as they are wide (sunk into the ground to look lower).
    - Fix: per-axis scale on transforms, or a `create_mesh`/box-with-size tool (procedural meshes).
 
-### Since: procedural assets
-
-Two of these gaps are closed by [eng/procgen](../../../eng/procgen/README.md): textures and
-meshes are Lane recipes (`.lproc`), baked by the asset database, previewed with
-`bake_asset`, and swapped onto existing entities with `set_mesh`. The art was redone that
-way (the README's "Procedural art" has before and after):
-- `write_texture` with inline pixels and Python scripts are no longer needed: a texture is a
-  recipe and its parameters, and the agent sees a contact sheet of every channel and the
-  material lit.
-- Gap 5's "no meshes from data" is a mesh recipe: the ground (its texture tiled every 2 m),
-  the braziers, the exit's arch and the rocks are baked meshes. Per-axis scale is still
-  missing, so the hedges are still 2 m cubes.
-- Found on the way: a second textured material could stay white for good (its textures
-  were never asked for again after the upload budget skipped them; fixed in eng.assetdb),
-  which is why the first screenshots of this sample had flat grey hedges.
-
 ## Everything else, in order of discovery
 
 ### Starting a project (small cost)

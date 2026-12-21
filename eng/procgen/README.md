@@ -17,6 +17,7 @@ spmd fn stone(uv: varying f32x2, seed: uniform u32) -> varying f32x3
 }
 ```
 
+[samples/procgen](../../samples/procgen/README.md) is an editor project of example recipes.
 Recipes, the baker, `.lproc` assets and the `bake_asset` tool are described under
 [Texture recipes](#texture-recipes) and [Mesh recipes](#mesh-recipes) below.
 
@@ -198,7 +199,7 @@ outputs = [build.dll("game", "src"), build.dll("procgen", "assets/recipes"), bui
 
 Keeping the module under an asset root (here `assets/recipes`) lets the asset database's
 watcher see its files: saving a `.lane` file there builds the library again and re-bakes
-what changed. [Lantern Run's recipes](../../samples/games/lantern/assets/recipes) are the
+what changed. [The procgen sample's recipes](../../samples/procgen/assets/recipes) are the
 examples: `hedge_leaves`, `cobblestone`, `mossy_brick`, `worn_metal`, `wood_planks` and
 `dirt_pebbles`.
 
@@ -272,8 +273,10 @@ the files):
   occlusion in the same submit; PNG encoding is then the largest part.
 - PNGs are compressed (Paeth filtering, LZ77, fixed Huffman codes: `eng.tooling.encode_png_small`):
   about 40% smaller than stored blocks, 0.45–0.65 MB a 512² channel.
-- Building the library: 0.3 s for Lantern Run's twelve recipes (the coordinator's `ms`);
+- Building the library: 0.3 s for the procgen sample's twelve recipes (the coordinator's `ms`);
   loading it 3–33 ms.
+- In the editor, saving a recipe's `.lane` file rebuilds the library and re-bakes that
+  recipe's assets: about 3 s from save to new textures.
 - In the editor, from saving a `.lproc` (or letting go of a slider) to the material
   changing: the watcher's 100 ms quiet period, the bake (40–70 ms), the PNGs' BC7/BC5
   conversion and the upload; `bake_asset` returns in about 0.5 s with its pictures.
@@ -337,7 +340,7 @@ for low-poly architecture and props:
 | `vertex`, `triangle`, `quad`, `use_material` | by hand |
 
 A staircase is `box` once and `array` once; a crate a `box`, two battens and an
-`array_radial` (`samples/games/lantern/assets/recipes/meshes.lane`):
+`array_radial` (`samples/procgen/assets/recipes/meshes.lane`):
 
 ```lane
 fn stairs(m: *pg.Mesh, pp: *const void)
@@ -358,7 +361,7 @@ it like any `.glb`. Mesh recipes bake on the CPU (no GPU kernel).
 
 In a scene, `create_entity` with the `.glb` and a `.lmat` gives every part that material;
 `set_mesh` swaps an existing entity's mesh for the model's (its components, children and
-transform stay), which is how Lantern Run's braziers and ground were replaced.
+transform stay): a gameplay entity drawn as a scaled cube can become a baked model.
 
 ### Why not polygon CSG
 
