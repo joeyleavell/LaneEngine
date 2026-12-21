@@ -16,6 +16,7 @@ and LOD); the 128-byte rows are for them, in Phase 4.
 | `Registry`: `init` (built-ins), `register`, `register_geometry`, `retire`, `retire_all`, `slot_of`, `pipelines` | `material.lane` |
 | The Volume domain: `VolumeInput`, `VolumeOutput`, `Noise`, `perlin_worley`, `smoothstep` | `volume.lane` |
 | The Post Process domain: `Payload`, `payload`, `post_pixel` | `post.lane` |
+| The Surface domain: `SurfaceInput`, `SurfaceOutput`, `surface_defaults`, `sample_texture` | `surface.lane` |
 | Libraries: `Library`, `budgets`, `volume`, `volume_stage`, `definition`, `volume_cases`; instances (`instance`, `set_floats`); loading (`Loaded`, `load_current`, `load_library`, `load_entry`) | `library.lane` |
 
 ## Parameters
@@ -96,6 +97,8 @@ its `project.lane`, whose root exports `@export pub fn lane_materials(lib: *mate
   the new pipeline; the one before is destroyed once no frame in flight uses it.
 
 - **A post-process material** is a parameter struct and a fragment stage of the library that runs with the engine's vertex stage (`eng.render.shaders.post`'s `material_vs`): the same uniform parameters (the lighting header, the point's `color`, `depth`, `normal`, a sampler) with its own struct last, where the engine pushes the instance's 96 bytes (`Payload`). `material.post(T, lib, name, defaults, hdr, gpu.spirv(stage), gpu.stage_info(stage).name)` registers it; `hdr` stages run after lighting or before tone mapping, the others after tone mapping. Each is a pipeline (`render.set_post_stage`, at its slot); a scene's chain (`scene.PostChain`, `World.post`) says which run where, in order, with their parameters (`render.set_post_chain`): at most 4 per point and 8 in all.
+
+- **A surface material** is a parameter struct (at most `SURFACE_PAYLOAD`, 80 bytes), an evaluation returning a `SurfaceOutput`, and the library's G-buffer fragment stage, which runs with the engine's `gbuffer_vs` and finishes with `deferred.gbuffer_targets` (the engine's normal filtering, packing and motion), discarding where `deferred.cut` says (masked instances). Its instances are ordinary material rows: a 16-byte header (cutoff, sampler, coverage map, flags with the definition's slot and the renderer's view bucket) and the parameters from byte 16 (`render.surface_row`). The stage reads its row as the library's own row struct (`struct WetRow { header: u32x4, p: Wet, _pad: [80 - size_of(Wet)]u8 }`). The renderer draws each (definition, coverage) pair in a bucket of its own with its own pipeline; shadows draw them like Standard Surface, by coverage (an `@coverage` texture becomes the row's coverage map). Scene materials name theirs (`scene.MaterialSurface`), saved by name and values.
 
 **Hosts.** The editor (`editor/materials.lane`) and the player (`eng/player`) load the
 project's library before its scene, build it in the background (the editor), and bind a
