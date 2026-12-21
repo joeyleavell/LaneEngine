@@ -346,9 +346,9 @@ Static Sponza setup: eng.collision BVH 149.9 ms, Jolt MeshShape 311.7 ms.
 | sponza_rays_1k | 1000 rays | 0.886 / 1.071 | 0.760 / 0.958 | 1.17x | 0.152 / 1.794 | 0.186 / 0.212 | 0.81x |
 | sponza_rays_10k | 10000 rays | 10.873 / 11.123 | 7.135 / 7.287 | 1.52x | 0.790 / 1.299 | 1.453 / 1.501 | 0.54x |
 | sponza_rays_100k | 100000 rays | 107.785 / 111.245 | 75.606 / 85.095 | 1.43x | 8.103 / 8.486 | 15.111 / 15.675 | 0.54x |
-| moving_rays_1k | move 1000 bodies, 1000 rays | 1.002 / 1.046 | 0.601 / 0.646 | 1.67x | 0.537 / 1.298 | 0.550 / 0.700 | 0.98x |
-| moving_rays_10k | move 10000 bodies, 10000 rays | 19.525 / 19.931 | 9.751 / 12.033 | 2.00x | 6.392 / 7.742 | 5.734 / 6.904 | 1.11x |
-| moving_rays_100k | move 100000 bodies, 100000 rays | 339.526 / 443.669 | 254.303 / 282.611 | 1.34x | 82.135 / 86.598 | 94.138 / 116.436 | 0.87x |
+| moving_rays_1k | 0.742 | 0.563 | 0.552 | 1.02x | 0.180 | 0.135 | 0.513 | 0.26x |
+| moving_rays_10k | 11.738 | 9.694 | 8.764 | 1.11x | 1.339 | 1.206 | 5.238 | 0.23x |
+| moving_rays_100k | 175.795 | 190.890 | 220.493 | 0.87x | 19.091 | 15.169 | 70.535 | 0.22x |
 | broad_phase_1k | move 1000 bodies, update | 0.037 / 0.038 | 0.218 / 0.226 | 0.17x | 0.037 / 0.038 | 0.218 / 0.226 | 0.17x |
 | broad_phase_10k | move 10000 bodies, update | 0.330 / 0.342 | 2.989 / 3.269 | 0.11x | 0.330 / 0.342 | 2.989 / 3.269 | 0.11x |
 | broad_phase_100k | move 100000 bodies, update | 3.916 / 4.162 | 59.653 / 63.482 | 0.07x | 3.916 / 4.162 | 59.653 / 63.482 | 0.07x |
@@ -490,9 +490,15 @@ and characters at 100 (level). Most of the single-thread gap left was Lane's cod
 **Rays against moving bodies** were rebuilding the whole tree every frame; now the bodies
 move (`set_sphere`, `set_box`) and the tree is refit (`refit`): the update went from 4.2 to
 0.3 ms at 10k and 55 to 3.4 ms at 100k, 6-15x faster than Jolt's (`SetPosition` and
-`OptimizeBroadPhase`), and the rays are no slower. What is left there is casting the rays:
-7.7 wide nodes and 6 primitives a ray at 10k, about 1.5 us a ray on Lane's backend against
-Jolt's 0.6, so per call, not per test: code generation again.
+`OptimizeBroadPhase`). The rays then go through the wide tree (a struct literal the formatter
+had split kept an earlier edit from ever selecting it, so the first comparison of the two
+walks measured the batch walk twice), and a ray against a sphere or a box takes its own short
+test. Measured (wide walk, 10k, per ray): 7.5 wide nodes and 6.5 candidates; the walk alone
+6.7 ms on x86 and 4.7 on LLVM, the tests the rest. The moving-body rows above are from three
+further rounds after those changes: level with Jolt at 1k and ahead at 100k on both backends,
+1.1x (LLVM) and 1.3x (x86) behind at 10k, and 3-5x ahead on 24 threads. What is left at 10k is
+about 60 ns a node and 60 ns a candidate, mostly gathers of vectors, which both backends still
+do one lane at a time.
 
 **Next:** native code as good as LLVM's (or LLVM as the release backend, and a much faster
 development backend: planned in Lane); dedicated sphere and capsule tests against triangles; capsules against boxes they are not aligned with.
