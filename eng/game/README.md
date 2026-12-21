@@ -12,7 +12,7 @@ The contract between a host and a game. A `Game` is a value: the game's own stat
 | `reserve(state, arena, renderer)` | Once per renderer: render rows of its own, if it draws any |
 | `pose(state, world)` | After the steps of a frame: write the game's state into authored entities |
 | `draw`, `clear`, `hud`, `view` | Presentation: its own rows, the overlay, the camera the host shows in Play |
-| `inspect(state, values)` | Tools: named values for the editor's `game_state` (and `play_step`'s replies), so an agent playing the game sees what a player would. `game.no_values` for none |
+| `inspect(state, values)` | Tools: named values for the editor's `game_state` (and `play_step`'s replies), so an agent playing the game sees what a player would. null (the default) for none |
 | `definitions`, `sources` | Development: the file that defines its components and the systems that use each (the Inspector's links to FastIDE) |
 
 Replays record `Input` with `encode_input` (24 bytes per step; `decode_input` reads older 12-byte recordings with nothing held and no look), so recordings are the host's, not a game's. Live tuning makes a Play unrepeatable from its recording, so the editor does not keep such a Play for Replay.
