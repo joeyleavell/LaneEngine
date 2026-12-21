@@ -60,17 +60,30 @@ The engine draws the viewmodel with the scene's FOV (it has no viewmodel pass), 
 
 ## Mist
 
-| | |
-|---|---|
-| ![A shot in the mist](docs/fog_shot.jpg) A shot in the mist: the muzzle flash lights it around the gun for the few frames it burns. | ![Hip fire in the mist](docs/fog_flash.jpg) The same down the yard: the flash's light on the floor and in the mist, a drone's red eye glowing over the barrier. |
+![Before](docs/mist_before.jpg)
+*Before: the mist as first shipped, idle and at the brightest frame of a burst, captured at real time. The mist barely shows, and a shot barely lights it.*
 
-A low bank of noisy fog lies over the yard (the **Mist** entity: an eng.scene fog volume, a box 32 x 3.8 x 32 m with drifting Perlin-Worley noise, density 0.09, its edge fading over 40% of the box), over the thin global fog the scene had. The engine's froxel fog scatters every point light in the cluster, short-lived ones included:
-- the **muzzle light** (a scene light the game drives for 50 ms a shot);
+![After](docs/mist_after.jpg)
+*After: the same frames now. The mist's noise drifts across the yard, and each shot lights the air around and ahead of the gun, gone again before the next.*
+
+A low bank of noisy fog lies over the yard (the **Mist** entity: an eng.scene fog volume, a box 32 x 4.4 x 32 m with drifting Perlin-Worley noise, density 0.2, eroded to billows, its edge fading over 35% of the box), over the thin global fog the scene had. The engine's froxel fog scatters every point light in the cluster:
+- the **muzzle light**: a scene light, 16 at 13 m, a metre ahead of the muzzle, that the game holds for 75 ms a shot, falling off fast;
 - 24 light rows the game owns for the **bolts** (violet) and the **drones' eyes** (dim red, flaring as they charge).
 
-An emissive material on its own lights neither the yard nor the fog. The scene's fog history is 0.6 rather than the default 0.875, so a flash fades in a few frames instead of trailing.
+An emissive material on its own lights neither the yard nor the fog.
 
-The cost, measured with `breach.exe --walk --frames 600 --gpu-stats`, medians at 2560 x 1440 on an RX 7900 XTX: the fog passes take 0.14 ms a frame (inject 0.097, integrate 0.036, apply 0.008), against 0 without fog. The mist itself adds about 0.003 ms over the thin global fog alone. Light selection was 0.40 to 0.46 ms in every run, the bolts' and eyes' lights included; I didn't isolate their share (the eight shadowed wall lamps are most of it).
+Measured on real frames (`breach.exe --frames 62 --captures 60 DIR --hold primary` against `--hold none`, compared by [tools/glow.py](tools/glow.py): the mean brightness, 0-255, of the air in front of the gun, firing minus idle at the same frame):
+
+| | A shot's peak, mist | Between shots, mist | A shot's peak, no mist | The mist's noise (spread in the box, idle) |
+|---|---|---|---|---|
+| As first shipped | +12 to +15 over the no-mist peak, smeared over several frames | | +7 to +10 | 32 |
+| Now | +100 to +117 | +6 to +18 | +31 to +44 (surfaces lit) | 28, in billows that drift |
+
+Two things made the difference:
+- **The mist.** It is four times denser, with more contrast in its noise.
+- **The engine's fog history.** It kept 60% of each cell's last value, so a 50 ms flash reached a fraction of its light before it was gone, then trailed. A cell whose light changes sharply now drops its history in proportion, so a flash shows at once and leaves no trail, while the steady glow of the lamps stays smooth. The scene is back at the default history (0.875).
+
+The cost, measured with `breach.exe --walk --frames 600 --gpu-stats` at 2560 x 1440 on an RX 7900 XTX: the fog passes take 0.134 ms a frame (inject 0.093, integrate 0.033, apply 0.008); without the mist, 0.130 ms. The history test costs nothing measurable.
 
 ## Smooth at any frame rate
 
@@ -125,6 +138,7 @@ Scripts in [tools](tools) play the game through the editor's pipe, on an editor 
 - `fight.py [SECONDS] [--die] [--balcony]`: an agent's game: aims with `look_to_drone`, aims down the sights, fires in bursts, reloads, and screenshots the moments that matter; it reports where the drones were over or under the player. `--die` stops fighting after wave 1 to check death and restart; `--balcony` walks up the stairs and fights from there. 45 s of play takes about 9 s.
 - `feel.py`: the measurements above.
 - `smooth.py`: the frame-rate measurements, in the editor (`play_run` with input) and in `breach.exe --walk`.
+- `breach.exe --hold KEYS --frames N --captures K DIR`: real-time frames with a scripted input (here `primary` to fire, `none` to stand), each of the last K saved; `glow.py DIR ...` measures them.
 - `breach.exe --gpu-stats`: the player's median GPU time a frame and a pass when it closes (with `--walk --frames N` for a repeatable run; `--scene` for a variant).
 - `sound_check.py`: plays in real time in an editor and reads `game_state`'s `sound` (voices started, plays that found no sound, the loudest peak); exits 1 when the game was silent.
 - `cursor_check.py`: starts `breach.exe`, clicks, moves the mouse with SendInput and presses Escape, printing Windows' view of the pointer (shown, where, confined). It takes the mouse for a few seconds.

@@ -132,12 +132,11 @@ for i, (p, r) in enumerate(lamps):
 
 # Mist: a low bank of noisy fog over the yard, drifting on the wind, that the lamps, the
 # muzzle flash and the drones' lights shine through.
-MIST = {"shape": "box", "half": [16, 1.9, 16], "density": 0.09, "edge": 0.4, "subtract": False,
-        "albedo": [0.62, 0.66, 0.75], "emission": [0, 0, 0], "strength": 0.85, "period": 7,
-        "wind": [0.35, 0.02, 0.12], "erosion": 0.35, "turbulence": 0.45}
-empty("Mist", (0, 1.5, 0))
+MIST = {"shape": "box", "half": [16, 2.2, 16], "density": 0.2, "edge": 0.35, "subtract": False,
+        "albedo": [0.74, 0.78, 0.88], "emission": [0, 0, 0], "strength": 1.0, "period": 5,
+        "wind": [0.55, 0.03, 0.22], "erosion": 0.5, "turbulence": 0.6}
+empty("Mist", (0, 1.7, 0))
 cmd("set_fog", entity="Mist", fog=MIST)
-cmd("set_environment", environment={"fog_history": 0.6})
 
 # The game: the player, the waves, the spawn points.
 empty("Player", (0, 0, 12))
@@ -158,8 +157,8 @@ cmd("set_component", entity="Viewmodel", component="viewmodel", fields={})
 model("Rifle", "rifle", (0, 0, 0), parent="Viewmodel")
 model("Magazine", "magazine", (0, -0.03, -0.12), parent="Viewmodel")
 model("Flash", "muzzle_flash", (0, 0, -0.64), parent="Viewmodel")
-cmd("create_entity", name="Muzzle light", light="point", parent="Viewmodel", position=[0, 0.05, -1.4])
-cmd("set_light", entity="Muzzle light", color=[1.0, 0.6, 0.28], intensity=14, range=11, shadows=False)
+cmd("create_entity", name="Muzzle light", light="point", parent="Viewmodel", position=[0, 0.05, -1.0])
+cmd("set_light", entity="Muzzle light", color=[1.0, 0.6, 0.28], intensity=16, range=13, shadows=False)
 empty("Lens", (0, 0.075, -0.08), parent="Viewmodel")
 # a weak, short light over the rifle so it reads at night (it reaches little else)
 cmd("create_entity", name="Fill light", light="point", parent="Viewmodel", position=[-0.12, 0.22, 0.1])

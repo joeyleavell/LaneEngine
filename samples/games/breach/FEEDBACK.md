@@ -169,6 +169,18 @@ The user's checkout also couldn't fast-forward, because opening Breach in the ed
 - **The fix.** Built mesh recipes are now stamped with a hash of what they build from their defaults, computed once per library load (Breach's 22 in a few milliseconds). Four library builds gave byte-identical models; a real edit to the crate re-stamped only `crate.glb`.
 - **Still open.** SDF recipes keep the library hash. Committing bakes at all is a choice to revisit: textures and meshes are deterministic, so they could be baked on open like the `.wav` files.
 
+### The mist and the flash were too weak to see
+
+The user, on the mist build: "the fog and/or spotlight for the gun is super weak, cant see any effect". They were right, and my own evidence had misled me:
+- **My screenshots overstated it.** The screenshots in the README came from `play_step`, which holds the clock while the editor keeps drawing, so the fog's temporal history converged on a flash that, in real play, lasts 50 ms.
+- **On real frames it was barely there.** With the player's new `--hold primary --captures` and [tools/glow.py](tools/glow.py), the mist added 4 points of brightness (of 255) to the air ahead, and a shot lifted it 12 to 15 points over the same shot without mist, smeared over several frames.
+
+Fixed:
+- **In the engine's fog.** Injection blended each froxel with its history at a fixed weight, so a short bright light never reached its level and then trailed. It now drops the history in proportion when a cell's light changes by more than about a factor of two (extinction still blends). A shot peaks at +100 to +117 and is back to +6 to +18 before the next; the lamps' steady glow keeps its smoothing at the default history.
+- **In the game.** The mist is four times denser, with eroded, drifting billows. The muzzle light is 16 at 13 m a metre ahead of the muzzle, and lives 75 ms with a fast falloff, interpolated between steps.
+
+The lesson for the tools: anything temporal (history, TAA, flashes) must be judged on real frames. `play_step` screenshots can't show it, and they made a weak effect look fine to me. The player's `--hold` and `--captures` exist now for this.
+
 ## 4. The top 10 improvements, ranked
 
 1. **Hosts should present between steps by default, and the play tools should see real frames.** Breach shipped flickering on any display not at a multiple of 120 Hz, because nothing interpolated, the editor read the camera a frame early, and every tool test ran on whole ticks. `Game.frame` and `play_run` input now exist; a default interpolation of the game's `View` and posed entities would make every game smooth without each writing its own.
@@ -192,6 +204,7 @@ All committed separately, with the samples' checks passing:
 - `eng.app`: mouse motion from the window's relative motion while locked.
 - `eng.player`: mouse look and buttons; mouse lock (click to take, Escape to give back, then quit); `.lmat` materials with textures; `--screenshot F`.
 - `editor`: Play takes the mouse on a click when the game asks for mouse look, and the first Escape gives it back. `set_light` replies with one JSON object.
+- For a mist you can see: the fog's history drops when a cell's light changes sharply; the player's `--hold` and `--captures`.
 - For the prompt and the bakes: `game.draw_mouse_prompt`, drawn by the editor and the player; the player taking the mouse back when it comes to the front; built mesh recipes stamped by what they build.
 - For the mist: `render.set_light` refuses before the first frame instead of crashing, and the player's `--gpu-stats`.
 - For sound: deferred lookups and their counts and warnings in eng.game's sound host, the editor's resolver falling back to the file, `game_state`'s `sound`, and the player's `--sound-stats` numbers.
