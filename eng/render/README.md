@@ -400,8 +400,10 @@ HDR, budget about 151 MiB at 1080p or 603 MiB at 4K before driver alignment.
   surfaces. Glossy surfaces sample two pixels apart to reuse more independent
   rays. When jitter is the only motion, validate and sample at the pixel center
   and accumulate up to 64 frames without clipping away intermittent highlights.
-  During motion a variance box clips history and the EMA age caps at 12, or 4
-  for a stationary reflector showing moving hits. The sign of the resolved
+  From zero to one pixel/frame of jitter-free motion, smoothly introduce
+  jitter correction and variance clipping and increase the EMA response to
+  1/12. Independently moving hits (velocity minus camera motion) always clip
+  and use a 1/4 response at rest. The sign of the resolved
   distance carries the moving-hit flag. Camera cuts, resize, graph changes
   and source switches reset history.
 - The composite replaces specular IBL using deferred lighting's specular
