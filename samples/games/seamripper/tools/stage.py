@@ -1,3 +1,4 @@
+import os
 """Writes everything about Seam Ripper that is laid out by numbers: the materials (.lmat), the
 bakes to make (.lproc) and the requests that build scenes/theatre.lscene.
 
@@ -138,5 +139,27 @@ def light(name, kind, color, intensity, reach=None, at=None, parent=None, aim=No
 
 exec(open("tools/layout.py", encoding="utf-8").read()) if os.path.exists("tools/layout.py") else None
 open(".cache/stage.txt", "w", newline="\n").write("".join(json.dumps(o) + "\n" for o in out))
+# --- sounds -----------------------------------------------------------------
+os.makedirs("assets/sounds", exist_ok=True)
+
+
+def sound(name, recipe=None, seed=1, **params):
+    lproc(f"assets/sounds/{name}.lproc", recipe or name, params, seed=seed)
+
+
+sound("shot", length=0.34); sound("shot_b", "shot", 2, length=0.34, pitch=1.06); sound("dry", length=0.12)
+sound("pull", length=0.36); sound("caught", length=0.16); sound("stick", length=0.24); sound("pierce", length=0.16)
+sound("head", length=0.4); sound("shears", length=0.34); sound("burst", length=0.75); sound("clank", length=0.35)
+sound("twang", length=0.8); sound("torn", length=0.9); sound("snip", length=0.4); sound("told", length=0.42)
+sound("swing", "swish", length=0.26); sound("jump", "swish", 2, length=0.2, pitch=0.7); sound("step", "boards_knock", length=0.16, body=0.6)
+sound("thump", "boards_knock", 2, length=0.24, pitch=0.75, body=1.6); sound("land", "boards_knock", 3, length=0.2, pitch=1.4)
+sound("gulp", length=0.18); sound("slap", length=0.32); sound("hurt", length=0.4); sound("zip", length=0.32)
+sound("bouquet", length=1.4); sound("heal", length=1.2); sound("choose", length=1.7); sound("roll", length=1.3)
+sound("applause", length=2.6); sound("ovation", "applause", 5, length=5.0, body=1.6); sound("drapes", length=2.0)
+sound("sewn", length=1.1); sound("death", length=1.8); sound("slam", length=1.2); sound("crash", length=2.4)
+for name, bpm in (("march", 134), ("shanty", 184), ("tarantella", 150)):
+    sound(f"{name}_ground", name, bpm=bpm, stem=0); sound(f"{name}_parade", name, bpm=bpm, stem=1)
+sound("waltz", bpm=112); sound("fanfare", bpm=126)
+
 open(".cache/bakes.txt", "w", newline="\n").write("\n".join(bakes) + "\n")
 print(len(bakes), "bakes,", len(out), "requests")

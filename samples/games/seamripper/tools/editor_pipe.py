@@ -33,6 +33,10 @@ class Editor:
                     break
         if self.f is None:
             raise SystemExit("no editor answered on " + self.path)
+        for _ in range(60):   # it answers before the scene is open
+            if self.raw("status").get("result", {}).get("entities"):
+                break
+            time.sleep(0.05)
 
     def _connect(self):
         try:
