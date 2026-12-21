@@ -10,7 +10,15 @@ runtime uses.
 lane-out\editor\editor.exe [game.lproject | scene.lscene | model.glb | model.lasset] [--validation] [--frames N] [--light] [--select name] [--secondary] [--gpu-profiler]
 ```
 
-Use `--secondary` to open on the first non-primary display only. If no secondary display is available the editor exits before creating a window.
+Use `--secondary` to open on the first non-primary display only.
+
+**Tools and AI agents.** The editor serves its commands on a named pipe for
+`tools/mcp` (an MCP server: see `tools/mcp/README.md`), so an agent can edit the
+open scene, make assets, take screenshots and build the game while you watch;
+each of its edits is one undo step, and `notify_user` shows its messages in a
+banner over the viewport. `--commands FILE` runs the same requests from a file
+(answers on stdout), `--exit-after-commands` quits after them, `--no-remote`
+leaves the pipe closed. If no secondary display is available the editor exits before creating a window.
 
 **Projects.** The editor works in a project (`eng/project/README.md`): a
 `.lproject` named on the command line, else the sample project

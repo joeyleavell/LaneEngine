@@ -1,0 +1,1776 @@
+// editor/commands.lane: what each eng.tooling command does in the editor. Every edit goes
+// through the history (remote.run_command makes each command one undo step), so the user
+// can undo what a tool did with Ctrl+Z, as their own edits.
+import std.mem;
+import std.str;
+import std.fs;
+import std.time;
+import std.cpu;
+import eng.asset.json;
+import eng.assetdb;
+import eng.render;
+import eng.scene;
+import eng.project;
+import eng.tooling;
+import eng.game;
+import eng.ui;
+import eng.render.shapes;
+
+@link("kernel32") extern "C" fn CreateDirectoryA(path: *const u8, security: *void) -> i32;
+@link("kernel32") extern "C" fn CreateProcessW(
+    app: *const u16,
+    cmdline: *u16,
+    process_attrs: *void,
+    thread_attrs: *void,
+    inherit: i32,
+    flags: u32,
+    env: *void,
+    dir: *const u16,
+    startup: *u8,
+    info: *u8,
+) -> i32;
+@link("kernel32") extern "C" fn WaitForSingleObject(h: u64, ms: u32) -> u32;
+@link("kernel32") extern "C" fn GetExitCodeProcess(h: u64, code: *u32) -> i32;
+
+const RAD: f32 = 0.01745329252;   // a degree in radians
+const DEG: f32 = 57.295779513;
+
+// What a command reaches in the editor.
+pub struct Ctx
+{
+    ed: *Editor,
+    r: *render.Renderer,
+    gui: *ui.Context,
+    arena: *mem.Arena,
+    scratch: *mem.Arena,
+    pool: *cpu.Pool,
+    bi: Builtins,
+}
+
+pub struct Done
+{
+    ok: bool,
+    waits: bool,         // answers on a later frame (remote.poll_wait)
+    image: []const u8,   // a PNG for the reply
+}
+
+fn good() -> Done { return { ok = true, waits = false, image = "" }; }
+
+fn fail(out: *str.Builder, why: []const u8) -> Done
+{
+    str.clear(out);
+    str.append(out, why);
+    return { ok = false, waits = false, image = "" };
+}
+
+fn later() -> Done { return { ok = true, waits = true, image = "" }; }
+
+// ---------------------------------------------------------------------------
+// Arguments
+
+fn arg(j: *const json.Json, args: u32, k: []const u8) -> u32
+{
+    if (args == json.NONE) { return json.NONE; }
+    return json.get(j, args, k);
+}
+
+fn has_arg(j: *const json.Json, args: u32, k: []const u8) -> bool
+{
+    return arg(j, args, k) != json.NONE;
+}
+
+fn text_arg(j: *const json.Json, args: u32, k: []const u8, out: []u8) -> []const u8
+{
+    let n = tooling.string_into(j, arg(j, args, k), out);
+    return out[0..n];
+}
+
+fn number_arg(j: *const json.Json, args: u32, k: []const u8, fallback: f64) -> f64
+{
+    let (v, ok) = tooling.number_at(j, arg(j, args, k));
+    return select(ok, v, fallback);
+}
+
+pub fn entity_id(e: scene.Entity) -> u64 { return u64(e.index) | (u64(e.generation) << 20); }
+
+fn append_entity(b: *str.Builder, e: scene.Entity)
+{
+    if (scene.is_valid(e)) { str.append_uint(b, entity_id(e)); } else { str.append(b, "null"); }
+}
+
+// An entity by id (a number) or by name (the first in tree order).
+fn entity_at(c: *Ctx, j: *const json.Json, t: u32) -> (scene.Entity, bool)
+{
+    let w = &c.ed.world;
+    if (t == json.NONE) { return (scene.NO_ENTITY, false); }
+    if (json.is(j, t, .number))
+    {
+        let (v, _) = tooling.number_at(j, t);
+        let id = u64(v);
+        let e = scene.entity_at(w, trunc(u32, id & 0xFFFFF));
+        if (scene.is_valid(e) && u64(e.generation) == (id >> 20)) { return (e, true); }
+        return (scene.NO_ENTITY, false);
+    }
+    var name: [64]u8 = undefined;
+    let n = tooling.string_into(j, t, name[..]);
+    if (n == 0) { return (scene.NO_ENTITY, false); }
+    // A number as text is an id too.
+    let (v, numeric) = str.parse_uint(name[0..n]);
+    if (numeric)
+    {
+        let e = scene.entity_at(w, trunc(u32, v & 0xFFFFF));
+        if (scene.is_valid(e) && u64(e.generation) == (v >> 20)) { return (e, true); }
+    }
+    var e = scene.first_root(w);
+    while (scene.is_valid(e))
+    {
+        if (str.equal(scene.name_of(w, e), name[0..n])) { return (e, true); }
+        e = scene.next_in_tree(w, e);
+    }
+    return (scene.NO_ENTITY, false);
+}
+
+fn entity_arg(c: *Ctx, j: *const json.Json, args: u32, k: []const u8) -> (scene.Entity, bool)
+{
+    return entity_at(c, j, arg(j, args, k));
+}
+
+fn no_entity(out: *str.Builder, j: *const json.Json, args: u32, k: []const u8) -> Done
+{
+    str.clear(out);
+    str.append(out, "No entity ");
+    let t = arg(j, args, k);
+    if (t != json.NONE) { str.append(out, json.text_of(j, t)); }
+    str.append(out, ": list_entities gives the ids and names");
+    return { ok = false, waits = false, image = "" };
+}
+
+// A path in the project (relative to its folder) or absolute, into out.
+fn project_path(c: *Ctx, rel: []const u8, out: []u8) -> []const u8
+{
+    let a = c.ed.assets;
+    if (project.is_absolute(rel)) { return out[0..assetdb.copy_text(out, rel)]; }
+    if (!a.has_project) { return out[0..assetdb.copy_text(out, rel)]; }
+    return out[0..project.absolute(a.proj, rel, out)];
+}
+
+fn relative_path(c: *Ctx, path: []const u8, out: []u8) -> []const u8
+{
+    let a = c.ed.assets;
+    var n: u64 = 0;
+    if (a.has_project) { n = project.relative(a.proj, path, out); }
+    if (n == 0) { n = assetdb.copy_text(out, path); }
+    for (i in 0..n)
+    {
+        if (out[i] == '\\') { out[i] = '/'; }
+    }
+    return out[0..n];
+}
+
+// The folders on the way to `path`, made where missing.
+fn make_dirs(path: []const u8)
+{
+    var buf: [600]u8 = undefined;
+    let n = min(len(path), u64(598));
+    for (i in 0..n)
+    {
+        let ch = path[i];
+        if ((ch == '\\' || ch == '/') && i > 2)
+        {
+            buf[i] = 0;
+            CreateDirectoryA(&buf[0], null);
+        }
+        buf[i] = ch;
+    }
+}
+
+// The 8 palette colors built-in shapes use (a starter scene has them; a scene loaded
+// from a file may not, and gets them now). False when the scene has no room.
+fn ensure_palette(c: *Ctx) -> bool
+{
+    let ed = c.ed;
+    let w = &ed.world;
+    if (ed.palette_count == 8
+        && ed.palette_first + 8 <= w.material_count
+        && str.equal(scene.material_name(w, ed.palette_first), "Palette 0"))
+    {
+        return true;
+    }
+    let first = w.material_count;
+    var nbuf: [32]u8 = undefined;
+    for (i in 0..u32(8))
+    {
+        let n = make_numbered_name(nbuf[..], "Palette ", i);
+        let (_, ok) = scene.add_material(w, nbuf[0..n], shapes.hue(f32(i) / 8.0), 0.45, 0.1);
+        if (!ok) { return false; }
+    }
+    ed.palette_first = first;
+    ed.palette_count = 8;
+    let mark = c.scratch.used;
+    let ok = scene.upload_materials(w, c.scratch, c.r);
+    c.scratch.used = mark;
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Math for the camera (atan2 and asin are not built in)
+
+fn atan_unit(x: f32) -> f32
+{
+    // |x| <= 1, error under 1e-5 rad
+    let x2 = x * x;
+    return x
+        * (0.99997726
+            + x2
+                * (-0.33262347
+                    + x2 * (0.19354346 + x2 * (-0.11643287 + x2 * (0.05265332 - x2 * 0.0117212)))));
+}
+
+fn atan2_of(y: f32, x: f32) -> f32
+{
+    let pi = 3.14159265;
+    if (abs(x) < 1.0e-12 && abs(y) < 1.0e-12) { return 0.0; }
+    if (abs(x) >= abs(y))
+    {
+        let a = atan_unit(y / x);
+        if (x > 0.0) { return a; }
+        return select(y >= 0.0, a + pi, a - pi);
+    }
+    let a = atan_unit(x / y);
+    return select(y > 0.0, pi * 0.5 - a, -pi * 0.5 - a);
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+
+// Every command execute answers (a test checks eng.tooling's list against it).
+pub fn handles(name: []const u8) -> bool
+{
+    let names: [38][]const u8 = [
+        "status",
+        "list_entities",
+        "get_entity",
+        "list_component_types",
+        "list_assets",
+        "get_environment",
+        "screenshot",
+        "get_log",
+        "create_entity",
+        "delete_entities",
+        "set_transform",
+        "rename_entity",
+        "set_parent",
+        "set_visible",
+        "set_material",
+        "set_light",
+        "remove_light",
+        "set_component",
+        "remove_component",
+        "set_environment",
+        "batch",
+        "undo",
+        "redo",
+        "select",
+        "focus",
+        "set_camera",
+        "save_scene",
+        "open_scene",
+        "play",
+        "stop",
+        "write_material",
+        "import_asset",
+        "write_texture",
+        "asset_status",
+        "rescan_assets",
+        "build_game",
+        "notify_user",
+        "status",
+    ];
+    for (i in 0..38)
+    {
+        if (str.equal(names[i], name)) { return true; }
+    }
+    return false;
+}
+
+pub fn execute(
+    c: *Ctx,
+    id: i64,
+    name: []const u8,
+    j: *const json.Json,
+    args: u32,
+    out: *str.Builder,
+) -> Done
+{
+    if (str.equal(name, "status")) { return status(c, out); }
+    if (str.equal(name, "list_entities")) { return list_entities(c, j, args, out); }
+    if (str.equal(name, "get_entity")) { return get_entity(c, j, args, out); }
+    if (str.equal(name, "list_component_types")) { return component_types(c, out); }
+    if (str.equal(name, "list_assets")) { return list_assets(c, j, args, out); }
+    if (str.equal(name, "get_environment"))
+    {
+        scene.environment_json(out, scene.environment(&c.ed.world));
+        return good();
+    }
+    if (str.equal(name, "screenshot")) { return screenshot(c, id, j, args, out); }
+    if (str.equal(name, "get_log")) { return get_log(c, j, args, out); }
+    if (str.equal(name, "create_entity")) { return create_entity(c, j, args, out); }
+    if (str.equal(name, "delete_entities")) { return delete_entities(c, j, args, out); }
+    if (str.equal(name, "set_transform")) { return set_transform(c, j, args, out); }
+    if (str.equal(name, "rename_entity")) { return rename_entity(c, j, args, out); }
+    if (str.equal(name, "set_parent")) { return set_parent(c, j, args, out); }
+    if (str.equal(name, "set_visible")) { return set_visible(c, j, args, out); }
+    if (str.equal(name, "set_material")) { return set_material(c, j, args, out); }
+    if (str.equal(name, "set_light")) { return set_light(c, j, args, out); }
+    if (str.equal(name, "remove_light")) { return remove_light(c, j, args, out); }
+    if (str.equal(name, "set_component")) { return set_component(c, j, args, out, false); }
+    if (str.equal(name, "remove_component")) { return set_component(c, j, args, out, true); }
+    if (str.equal(name, "set_environment")) { return set_environment(c, j, args, out); }
+    if (str.equal(name, "batch")) { return batch(c, id, j, args, out); }
+    if (str.equal(name, "undo") || str.equal(name, "redo"))
+    {
+        let redo = str.equal(name, "redo");
+        var done = false;
+        if (redo)
+        {
+            done = history_redo(&c.ed.history, &c.ed.world);
+        }
+        else
+        {
+            done = history_undo(&c.ed.history, &c.ed.world);
+        }
+        if (done) { set_status(c.ed, select(redo, "Redo", "Undo")); }
+        str.append(out, select(done, "{\"done\":true}", "{\"done\":false}"));
+        return good();
+    }
+    if (str.equal(name, "select")) { return select_entities(c, j, args, out, false); }
+    if (str.equal(name, "focus")) { return select_entities(c, j, args, out, true); }
+    if (str.equal(name, "set_camera")) { return set_camera(c, j, args, out); }
+    if (str.equal(name, "save_scene")) { return save(c, j, args, out); }
+    if (str.equal(name, "open_scene")) { return open(c, j, args, out); }
+    if (str.equal(name, "play") || str.equal(name, "stop"))
+    {
+        let want = str.equal(name, "play");
+        if (c.ed.playing != want) { toggle_play(c.ed); }
+        if (c.ed.playing != want) { return fail(out, "Play mode did not start: see get_log"); }
+        str.append(out, select(want, "{\"playing\":true}", "{\"playing\":false}"));
+        return good();
+    }
+    if (str.equal(name, "write_material")) { return write_material(c, id, j, args, out); }
+    if (str.equal(name, "import_asset")) { return import_asset(c, id, j, args, out); }
+    if (str.equal(name, "write_texture")) { return write_texture(c, id, j, args, out); }
+    if (str.equal(name, "asset_status")) { return asset_status(c, j, args, out); }
+    if (str.equal(name, "rescan_assets"))
+    {
+        if (!c.ed.assets.has_db) { return fail(out, "No project is open"); }
+        assetdb.rescan(c.ed.assets.db);
+        return good();
+    }
+    if (str.equal(name, "build_game")) { return build_game(c, id, out); }
+    if (str.equal(name, "notify_user"))
+    {
+        var msg: [400]u8 = undefined;
+        let m = text_arg(j, args, "message", msg[..]);
+        if (len(m) == 0) { return fail(out, "message is empty"); }
+        notify(c.ed.remote, m, f32(number_arg(j, args, "seconds", 12.0)));
+        return good();
+    }
+    return fail(out, "That command has no handler in this editor build");
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+fn status(c: *Ctx, out: *str.Builder) -> Done
+{
+    let ed = c.ed;
+    let a = ed.assets;
+    str.append_byte(out, '{');
+    tooling.key(out, true, "project");
+    if (a.has_project)
+    {
+        tooling.append_string(out, project.file_of(a.proj));
+    }
+    else
+    {
+        str.append(out, "null");
+    }
+    tooling.key(out, false, "scene");
+    tooling.append_string(out, scene_path_text(ed));
+    tooling.key(out, false, "unsaved");
+    str.append(out, select(scene_dirty(ed), "true", "false"));
+    tooling.key(out, false, "playing");
+    str.append(out, select(ed.playing, "true", "false"));
+    tooling.key(out, false, "game");
+    if (ed.host.active)
+    {
+        tooling.append_string(out, ed.host.game.name);
+    }
+    else
+    {
+        str.append(out, "null");
+    }
+    tooling.key(out, false, "entities");
+    str.append_uint(out, u64(ed.world.count));
+    tooling.key(out, false, "assets");
+    str.append_uint(out, select(a.has_db, u64(assetdb.record_count(a.db)), u64(0)));
+    tooling.key(out, false, "selection");
+    str.append_byte(out, '[');
+    for (i in 0..ed.selection.count)
+    {
+        if (i > 0) { str.append_byte(out, ','); }
+        append_entity(out, ed.selection.items[i]);
+    }
+    str.append_byte(out, ']');
+    tooling.key(out, false, "camera");
+    str.append(out, "{\"target\":");
+    tooling.append_vec3(out, ed.cam.target);
+    str.append(out, ",\"position\":");
+    tooling.append_vec3(out, camera_eye(&ed.cam));
+    str.append(out, "}");
+    tooling.key(out, false, "can_undo");
+    str.append(out, select(history_can_undo(&ed.history), "true", "false"));
+    tooling.key(out, false, "can_redo");
+    str.append(out, select(history_can_redo(&ed.history), "true", "false"));
+    tooling.key(out, false, "build");
+    tooling.append_string(out, ed.build.text[0..u64(ed.build.text_len)]);
+    str.append_byte(out, '}');
+    return good();
+}
+
+fn light_name(k: scene.LightKind) -> []const u8
+{
+    switch (k)
+    {
+        case .point: { return "point"; }
+        case .spot: { return "spot"; }
+        case .directional: { return "sun"; }
+    }
+    return "point";
+}
+
+fn list_entities(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let w = &c.ed.world;
+    let cap = u32(number_arg(j, args, "max", 500.0));
+    var e = scene.first_root(w);
+    var root = scene.NO_ENTITY;
+    if (has_arg(j, args, "root"))
+    {
+        let (found, ok) = entity_arg(c, j, args, "root");
+        if (!ok) { return no_entity(out, j, args, "root"); }
+        root = found;
+        e = found;
+    }
+    str.append(out, "{\"entities\":[");
+    var n: u32 = 0;
+    var more = false;
+    while (scene.is_valid(e))
+    {
+        if (scene.is_valid(root) && !scene.same(e, root) && !scene.is_descendant(w, e, root))
+        {
+            break;
+        }
+        if (n == cap)
+        {
+            more = true;
+            break;
+        }
+        if (n > 0) { str.append_byte(out, ','); }
+        str.append(out, "{\"id\":");
+        append_entity(out, e);
+        str.append(out, ",\"name\":");
+        tooling.append_string(out, scene.name_of(w, e));
+        str.append(out, ",\"parent\":");
+        append_entity(out, scene.parent_of(w, e));
+        str.append(out, ",\"depth\":");
+        str.append_uint(out, u64(scene.depth_of(w, e)));
+        if (scene.has_mesh_of(w, e)) { str.append(out, ",\"mesh\":true"); }
+        if (scene.has_light_of(w, e))
+        {
+            str.append(out, ",\"light\":");
+            tooling.append_string(out, light_name(scene.light_of(w, e).kind));
+        }
+        if (!scene.get_visible(w, e)) { str.append(out, ",\"visible\":false"); }
+        let comps = &w.components[e.index];
+        if (comps.mask != 0)
+        {
+            str.append(out, ",\"components\":[");
+            var first = true;
+            for (k in 0..w.schema.count)
+            {
+                if (!scene.has_component(w, e, k)) { continue; }
+                if (!first) { str.append_byte(out, ','); }
+                tooling.append_string(out, w.schema.types[k].key);
+                first = false;
+            }
+            str.append_byte(out, ']');
+        }
+        str.append_byte(out, '}');
+        n += 1;
+        e = scene.next_in_tree(w, e);
+    }
+    str.append(out, "],\"count\":");
+    str.append_uint(out, u64(n));
+    if (more) { str.append(out, ",\"truncated\":true"); }
+    str.append_byte(out, '}');
+    return good();
+}
+
+fn append_light(out: *str.Builder, l: scene.Light)
+{
+    str.append(out, "{\"kind\":");
+    tooling.append_string(out, light_name(l.kind));
+    str.append(out, ",\"color\":");
+    tooling.append_vec3(out, l.color);
+    str.append(out, ",\"intensity\":");
+    tooling.append_number(out, f64(l.intensity));
+    str.append(out, ",\"range\":");
+    tooling.append_number(out, f64(l.range));
+    str.append(out, ",\"inner\":");
+    tooling.append_number(out, f64(l.inner * DEG));
+    str.append(out, ",\"outer\":");
+    tooling.append_number(out, f64(l.outer * DEG));
+    str.append(out, ",\"shadows\":");
+    str.append(out, select(l.shadows, "true", "false"));
+    str.append_byte(out, '}');
+}
+
+fn get_entity(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let ed = c.ed;
+    let w = &ed.world;
+    let (e, ok) = entity_arg(c, j, args, "entity");
+    if (!ok) { return no_entity(out, j, args, "entity"); }
+    let t = scene.get_transform(w, e);
+    str.append(out, "{\"id\":");
+    append_entity(out, e);
+    str.append(out, ",\"name\":");
+    tooling.append_string(out, scene.name_of(w, e));
+    str.append(out, ",\"parent\":");
+    append_entity(out, scene.parent_of(w, e));
+    str.append(out, ",\"visible\":");
+    str.append(out, select(scene.get_visible(w, e), "true", "false"));
+    str.append(out, ",\"position\":");
+    tooling.append_vec3(out, t.position);
+    str.append(out, ",\"rotation\":");
+    tooling.append_vec3(out, scene.quat_to_euler(t.rotation) * DEG);
+    str.append(out, ",\"scale\":");
+    tooling.append_number(out, f64(t.scale));
+    str.append(out, ",\"world_position\":");
+    tooling.append_vec3(out, scene.world_transform(w, e).position);
+    if (scene.has_mesh_of(w, e))
+    {
+        let mesh = w.mesh[e.index];
+        let mat = w.material[e.index];
+        str.append(out, ",\"mesh\":");
+        if (mesh == ed.cube_mesh)
+        {
+            str.append(out, "\"cube\"");
+        }
+        else if (mesh == ed.sphere_mesh)
+        {
+            str.append(out, "\"sphere\"");
+        }
+        else
+        {
+            str.append_uint(out, u64(mesh));
+        }
+        str.append(out, ",\"material\":");
+        let file = scene.material_file(w, mat);
+        if (len(file) > 0)
+        {
+            tooling.append_string(out, file);
+        }
+        else if (mat >= ed.palette_first && mat < ed.palette_first + ed.palette_count)
+        {
+            str.append_uint(out, u64(mat - ed.palette_first));
+        }
+        else
+        {
+            tooling.append_string(out, scene.material_name(w, mat));
+        }
+    }
+    if (scene.has_light_of(w, e))
+    {
+        str.append(out, ",\"light\":");
+        append_light(out, scene.light_of(w, e));
+    }
+    str.append(out, ",\"components\":[");
+    var first = true;
+    for (k in 0..w.schema.count)
+    {
+        if (!scene.has_component(w, e, k)) { continue; }
+        let ct = w.schema.types[k];
+        if (!first) { str.append_byte(out, ','); }
+        first = false;
+        str.append(out, "{\"component\":");
+        tooling.append_string(out, ct.key);
+        str.append(out, ",\"fields\":{");
+        let start = scene.field_start(&w.schema, &w.components[e.index], k);
+        for (f in 0..ct.count)
+        {
+            tooling.key(out, f == 0, w.schema.fields[ct.first + f].key);
+            tooling.append_number(out, f64(w.components[e.index].values[start + f]));
+        }
+        str.append(out, "}}");
+    }
+    str.append(out, "],\"children\":[");
+    var ch = scene.first_child_of(w, e);
+    var k: u32 = 0;
+    while (scene.is_valid(ch) && k < 64)
+    {
+        if (k > 0) { str.append_byte(out, ','); }
+        append_entity(out, ch);
+        k += 1;
+        ch = scene.next_sibling_of(w, ch);
+    }
+    str.append(out, "]}");
+    return good();
+}
+
+fn component_types(c: *Ctx, out: *str.Builder) -> Done
+{
+    let w = &c.ed.world;
+    str.append(out, "{\"source\":");
+    if (c.ed.host.active)
+    {
+        tooling.append_string(out, c.ed.host.game.definitions);
+    }
+    else
+    {
+        str.append(out, "null");
+    }
+    str.append(out, ",\"components\":[");
+    for (k in 0..w.schema.count)
+    {
+        let t = w.schema.types[k];
+        if (k > 0) { str.append_byte(out, ','); }
+        str.append(out, "{\"key\":");
+        tooling.append_string(out, t.key);
+        str.append(out, ",\"label\":");
+        tooling.append_string(out, t.label);
+        str.append(out, ",\"type\":");
+        tooling.append_string(out, t.type_name);
+        str.append(out, ",\"fields\":[");
+        for (f in 0..t.count)
+        {
+            let fd = w.schema.fields[t.first + f];
+            if (f > 0) { str.append_byte(out, ','); }
+            str.append(out, "{\"key\":");
+            tooling.append_string(out, fd.key);
+            str.append(out, ",\"label\":");
+            tooling.append_string(out, fd.label);
+            str.append(out, ",\"default\":");
+            tooling.append_number(out, f64(fd.initial));
+            if (fd.lo < fd.hi)
+            {
+                str.append(out, ",\"min\":");
+                tooling.append_number(out, f64(fd.lo));
+                str.append(out, ",\"max\":");
+                tooling.append_number(out, f64(fd.hi));
+            }
+            if (fd.integer) { str.append(out, ",\"integer\":true"); }
+            str.append_byte(out, '}');
+        }
+        str.append(out, "]}");
+    }
+    str.append(out, "]}");
+    return good();
+}
+
+fn kind_name(k: assetdb.Kind) -> []const u8
+{
+    switch (k)
+    {
+        case .model: { return "model"; }
+        case .texture: { return "texture"; }
+        case .material: { return "material"; }
+        case .audio: { return "audio"; }
+        case .scene: { return "scene"; }
+    }
+    return "model";
+}
+
+fn state_name(s: assetdb.State) -> []const u8
+{
+    switch (s)
+    {
+        case .none: { return "not converted"; }
+        case .queued: { return "queued"; }
+        case .converting: { return "converting"; }
+        case .ready: { return "ready"; }
+        case .failed: { return "failed"; }
+    }
+    return "none";
+}
+
+fn append_asset(c: *Ctx, out: *str.Builder, rec: assetdb.Record)
+{
+    var rel: [520]u8 = undefined;
+    str.append(out, "{\"path\":");
+    tooling.append_string(out, relative_path(c, rec.path, rel[..]));
+    str.append(out, ",\"kind\":");
+    tooling.append_string(out, kind_name(rec.kind));
+    str.append(out, ",\"state\":");
+    tooling.append_string(out, state_name(rec.state));
+    str.append(out, ",\"bytes\":");
+    str.append_uint(out, rec.size);
+    if (rec.generated) { str.append(out, ",\"generated\":true"); }
+    if (len(rec.message) > 0)
+    {
+        str.append(out, ",\"message\":");
+        tooling.append_string(out, rec.message);
+    }
+    if (rec.kind == .texture && rec.meta_valid)
+    {
+        str.append(out, ",\"width\":");
+        str.append_uint(out, u64(rec.texture.width));
+        str.append(out, ",\"height\":");
+        str.append_uint(out, u64(rec.texture.height));
+    }
+    if (rec.kind == .model && rec.info_valid)
+    {
+        str.append(out, ",\"meshes\":");
+        str.append_uint(out, u64(rec.info.meshes));
+        str.append(out, ",\"materials\":");
+        str.append_uint(out, u64(rec.info.materials));
+    }
+    str.append_byte(out, '}');
+}
+
+fn list_assets(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let a = c.ed.assets;
+    if (!a.has_db) { return fail(out, "No project is open"); }
+    var text: [128]u8 = undefined;
+    var kind: [16]u8 = undefined;
+    var f = assetdb.Filter{ text = text_arg(j, args, "text", text[..]), .. };
+    let k = text_arg(j, args, "kind", kind[..]);
+    if (str.equal(k, "model")) { f.kind = .model; }
+    if (str.equal(k, "texture")) { f.kind = .texture; }
+    if (str.equal(k, "material")) { f.kind = .material; }
+    if (str.equal(k, "audio")) { f.kind = .audio; }
+    if (str.equal(k, "scene")) { f.kind = .scene; }
+    let (gen, _) = tooling.bool_at(j, arg(j, args, "generated"));
+    f.generated = gen;
+    let ids = assetdb.view(a.db, &f);
+    str.append(out, "{\"assets\":[");
+    var n: u32 = 0;
+    for (i in 0..len(ids))
+    {
+        let (rec, ok) = assetdb.get(a.db, ids[i]);
+        if (!ok) { continue; }
+        if (n > 0) { str.append_byte(out, ','); }
+        append_asset(c, out, rec);
+        n += 1;
+        if (n == 1000) { break; }
+    }
+    str.append(out, "],\"count\":");
+    str.append_uint(out, u64(n));
+    str.append_byte(out, '}');
+    return good();
+}
+
+fn get_log(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let r = c.ed.remote;
+    let want = min(u32(number_arg(j, args, "count", 50.0)), r.log_count);
+    str.append(out, "{\"lines\":[");
+    for (i in 0..want)
+    {
+        let k = (r.log_next + LOG_LINES - want + i) % LOG_LINES;
+        if (i > 0) { str.append_byte(out, ','); }
+        str.append(out, "{\"t\":");
+        tooling.append_number(out, f64(floor(r.log_time[k] * 100.0) / 100.0));
+        str.append(out, ",\"text\":");
+        tooling.append_string(out, r.log[k][0..u64(r.log_len[k])]);
+        str.append_byte(out, '}');
+    }
+    str.append(out, "]}");
+    return good();
+}
+
+fn screenshot(c: *Ctx, id: i64, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    if (!render.request_capture(c.r)) { return fail(out, "No memory for the capture"); }
+    let r = c.ed.remote;
+    r.waiting = .capture;
+    r.wait_id = id;
+    r.wait_frames = 0;
+    r.wait_arg = u32(max(number_arg(j, args, "max_width", 1024.0), 64.0));
+    return later();
+}
+
+// ---------------------------------------------------------------------------
+// Editing
+
+fn create_entity(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let ed = c.ed;
+    let w = &ed.world;
+    let a = ed.assets;
+    var name_buf: [64]u8 = undefined;
+    var mesh_buf: [520]u8 = undefined;
+    var mat_buf: [520]u8 = undefined;
+    var light_buf: [16]u8 = undefined;
+    var name = text_arg(j, args, "name", name_buf[..]);
+    let mesh = text_arg(j, args, "mesh", mesh_buf[..]);
+    let mat = text_arg(j, args, "material", mat_buf[..]);
+    let light = text_arg(j, args, "light", light_buf[..]);
+    var parent = scene.NO_ENTITY;
+    if (has_arg(j, args, "parent"))
+    {
+        let (p, ok) = entity_arg(c, j, args, "parent");
+        if (!ok) { return no_entity(out, j, args, "parent"); }
+        parent = p;
+    }
+    var auto: [32]u8 = undefined;
+    if (len(name) == 0)
+    {
+        var prefix: []const u8 = "Entity ";
+        if (str.equal(mesh, "cube")) { prefix = "Cube "; }
+        if (str.equal(mesh, "sphere")) { prefix = "Sphere "; }
+        if (len(light) > 0) { prefix = "Light "; }
+        let n = make_numbered_name(auto[..], prefix, ed.spawn_seq);
+        ed.spawn_seq += 1;
+        name = auto[0..u64(n)];
+    }
+    var e = scene.NO_ENTITY;
+    let builtin = str.equal(mesh, "cube") || str.equal(mesh, "sphere");
+    if (len(mesh) > 0 && !builtin)
+    {
+        // A model from the project: its root (and children) as the drop does it.
+        if (!a.has_db) { return fail(out, "No project is open"); }
+        var abs: [520]u8 = undefined;
+        let path = project_path(c, mesh, abs[..]);
+        let mid = assetdb.find(a.db, path);
+        if (mid == assetdb.NONE)
+        {
+            return fail(out, "No such model in the project: list_assets kind=model");
+        }
+        let (rec, _) = assetdb.get(a.db, mid);
+        if (rec.state != .ready)
+        {
+            return fail(out, "That model is not converted yet: asset_status shows its state");
+        }
+        let mark = c.scratch.used;
+        let (root, spawned) = assetdb.spawn(a.db, c.scratch, w, c.r, mid, scene.IDENTITY_TRANSFORM);
+        c.scratch.used = mark;
+        if (!spawned) { return fail(out, "The model could not be added (the scene is full)"); }
+        e = root;
+        scene.set_name(w, e, name);
+    }
+    else
+    {
+        let (made, ok) = scene.spawn(w, name);
+        if (!ok) { return fail(out, "The scene is full"); }
+        e = made;
+        if (builtin)
+        {
+            let m = select(str.equal(mesh, "cube"), ed.cube_mesh, ed.sphere_mesh);
+            if (m == scene.NONE)
+            {
+                scene.destroy(w, e);
+                return fail(out, "Built-in shapes are not loaded");
+            }
+            if (!ensure_palette(c))
+            {
+                scene.destroy(w, e);
+                return fail(out, "No room for the palette's materials");
+            }
+            var row = ed.palette_first + (ed.spawn_seq % max(ed.palette_count, u32(1)));
+            let (pi, numeric) = str.parse_uint(mat);
+            if (numeric && pi < u64(ed.palette_count)) { row = ed.palette_first + trunc(u32, pi); }
+            scene.set_mesh(w, e, m, row);
+        }
+    }
+    var t = scene.get_transform(w, e);
+    t.position = ed.cam.target;
+    if (scene.is_valid(parent))
+    {
+        scene.set_parent(w, e, parent);
+        t.position = f32x3(0.0);
+    }
+    let (pos, has_pos) = tooling.vec3_at(j, arg(j, args, "position"));
+    if (has_pos) { t.position = pos; }
+    let (rot, has_rot) = tooling.vec3_at(j, arg(j, args, "rotation"));
+    if (has_rot) { t.rotation = scene.quat_from_euler(rot * RAD); }
+    t.scale = f32(number_arg(j, args, "scale", f64(t.scale)));
+    if (len(light) > 0)
+    {
+        var kind = scene.LightKind.point;
+        if (str.equal(light, "spot")) { kind = .spot; }
+        if (str.equal(light, "sun") || str.equal(light, "directional")) { kind = .directional; }
+        scene.set_light(w, e, scene.default_light(kind));
+        if (kind == .directional && !has_rot)
+        {
+            t.rotation = scene.light_rotation_toward(-scene.environment(w).sun_toward);
+        }
+        else if (kind == .spot && !has_rot)
+        {
+            t.rotation = scene.light_rotation_toward(f32x3(0.0, -1.0, 0.0));
+        }
+    }
+    scene.set_transform(w, e, t);
+    scene.update_transforms(w);
+    if (len(mat) > 0 && !builtin && scene.has_mesh_of(w, e))
+    {
+        var abs: [520]u8 = undefined;
+        var rel: [520]u8 = undefined;
+        let r = relative_path(c, project_path(c, mat, abs[..]), rel[..]);
+        let (m, ok) = scene.add_file_material(w, r, project.stem_of(r));
+        if (ok) { scene.set_entity_material(w, e, m); }
+        a.unbound_materials = true;
+        bind_file_materials(a, w);
+    }
+    push_spawn_action(&ed.history, e, parent);
+    select_only(ed, e);
+    set_status(ed, "A tool added an entity (Ctrl+Z takes it away)");
+    str.append(out, "{\"id\":");
+    append_entity(out, e);
+    str.append(out, ",\"name\":");
+    tooling.append_string(out, scene.name_of(w, e));
+    str.append_byte(out, '}');
+    return good();
+}
+
+fn delete_entities(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let ed = c.ed;
+    let list = arg(j, args, "entities");
+    if (list == json.NONE || !json.is(j, list, .array))
+    {
+        return fail(out, "entities must be a list");
+    }
+    select_only(ed, scene.NO_ENTITY);
+    for (i in 0..json.length(j, list))
+    {
+        let (e, ok) = entity_at(c, j, json.at(j, list, trunc(u32, i)));
+        if (!ok)
+        {
+            str.clear(out);
+            str.append(out, "No entity ");
+            str.append(out, json.text_of(j, json.at(j, list, trunc(u32, i))));
+            return { ok = false, waits = false, image = "" };
+        }
+        append_selection(ed, e);
+    }
+    let n = ed.selection.count;
+    delete_selected(ed);
+    select_only(ed, scene.NO_ENTITY);
+    str.append(out, "{\"deleted\":");
+    str.append_uint(out, u64(n));
+    str.append_byte(out, '}');
+    return good();
+}
+
+fn set_transform(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let w = &c.ed.world;
+    let (e, ok) = entity_arg(c, j, args, "entity");
+    if (!ok) { return no_entity(out, j, args, "entity"); }
+    let before = scene.get_transform(w, e);
+    var t = before;
+    let (pos, has_pos) = tooling.vec3_at(j, arg(j, args, "position"));
+    if (has_pos) { t.position = pos; }
+    let (rot, has_rot) = tooling.vec3_at(j, arg(j, args, "rotation"));
+    if (has_rot) { t.rotation = scene.quat_from_euler(rot * RAD); }
+    t.scale = max(f32(number_arg(j, args, "scale", f64(t.scale))), 0.0001);
+    scene.set_transform(w, e, t);
+    scene.update_transforms(w);
+    push_transform_action(&c.ed.history, e, before, t);
+    return good();
+}
+
+fn rename_entity(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let w = &c.ed.world;
+    let (e, ok) = entity_arg(c, j, args, "entity");
+    if (!ok) { return no_entity(out, j, args, "entity"); }
+    var name: [64]u8 = undefined;
+    let n = text_arg(j, args, "name", name[..]);
+    if (len(n) == 0) { return fail(out, "name is empty"); }
+    var before: [64]u8 = undefined;
+    let old = scene.name_of(w, e);
+    let bn = min(len(old), u64(64));
+    for (i in 0..bn) { before[i] = old[i]; }
+    scene.set_name(w, e, n);
+    push_rename_action(&c.ed.history, e, before[0..bn], scene.name_of(w, e));
+    return good();
+}
+
+fn set_parent(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let w = &c.ed.world;
+    let (e, ok) = entity_arg(c, j, args, "entity");
+    if (!ok) { return no_entity(out, j, args, "entity"); }
+    var p = scene.NO_ENTITY;
+    if (has_arg(j, args, "parent"))
+    {
+        let (found, pok) = entity_arg(c, j, args, "parent");
+        if (!pok) { return no_entity(out, j, args, "parent"); }
+        p = found;
+        if (scene.same(p, e) || scene.is_descendant(w, p, e))
+        {
+            return fail(out, "An entity cannot go under itself");
+        }
+    }
+    let before = scene.parent_of(w, e);
+    if (!scene.set_parent(w, e, p)) { return fail(out, "Could not reparent it"); }
+    scene.update_transforms(w);
+    push_parent_action(&c.ed.history, e, before, p);
+    return good();
+}
+
+fn set_visible(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let w = &c.ed.world;
+    let (e, ok) = entity_arg(c, j, args, "entity");
+    if (!ok) { return no_entity(out, j, args, "entity"); }
+    let (v, vok) = tooling.bool_at(j, arg(j, args, "visible"));
+    if (!vok) { return fail(out, "visible must be true or false"); }
+    let before = scene.get_visible(w, e);
+    scene.set_visible(w, e, v);
+    push_visible_action(&c.ed.history, e, before, v);
+    return good();
+}
+
+fn set_material(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let ed = c.ed;
+    let w = &ed.world;
+    let (e, ok) = entity_arg(c, j, args, "entity");
+    if (!ok) { return no_entity(out, j, args, "entity"); }
+    if (!scene.has_mesh_of(w, e)) { return fail(out, "That entity draws no mesh"); }
+    var mat: [520]u8 = undefined;
+    let m = text_arg(j, args, "material", mat[..]);
+    let (pi, numeric) = str.parse_uint(m);
+    if (numeric)
+    {
+        if (pi >= 8) { return fail(out, "Palette indices are 0 to 7"); }
+        if (!ensure_palette(c)) { return fail(out, "No room for the palette's materials"); }
+        let before = w.material[e.index];
+        let row = ed.palette_first + trunc(u32, pi);
+        scene.set_entity_material(w, e, row);
+        push_entity_material_action(&ed.history, e, before, row);
+        return good();
+    }
+    var abs: [520]u8 = undefined;
+    var rel: [520]u8 = undefined;
+    let full = project_path(c, m, abs[..]);
+    if (!project.exists(full))
+    {
+        return fail(out, "No such .lmat file (write_material makes one)");
+    }
+    let r = relative_path(c, full, rel[..]);
+    if (!assign_file_material(ed, e, r, project.stem_of(r)))
+    {
+        return fail(out, "Could not assign it");
+    }
+    ed.assets.unbound_materials = true;
+    bind_file_materials(ed.assets, w);
+    return good();
+}
+
+fn set_light(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let w = &c.ed.world;
+    let (e, ok) = entity_arg(c, j, args, "entity");
+    if (!ok) { return no_entity(out, j, args, "entity"); }
+    let had = scene.has_light_of(w, e);
+    let before = scene.light_of(w, e);
+    var kind_buf: [16]u8 = undefined;
+    let k = text_arg(j, args, "kind", kind_buf[..]);
+    var l = select(had, before, scene.default_light(.point));
+    if (len(k) > 0)
+    {
+        var kind = scene.LightKind.point;
+        if (str.equal(k, "spot")) { kind = .spot; }
+        if (str.equal(k, "sun") || str.equal(k, "directional")) { kind = .directional; }
+        if (!had || kind != l.kind)
+        {
+            let keep = l;
+            l = scene.default_light(kind);
+            if (had) { l.color = keep.color; l.shadows = keep.shadows; }
+        }
+    }
+    let (col, has_col) = tooling.vec3_at(j, arg(j, args, "color"));
+    if (has_col) { l.color = max(col, f32x3(0.0)); }
+    l.intensity = f32(number_arg(j, args, "intensity", f64(l.intensity)));
+    l.range = f32(number_arg(j, args, "range", f64(l.range)));
+    l.inner = f32(number_arg(j, args, "inner", f64(l.inner * DEG))) * RAD;
+    l.outer = f32(number_arg(j, args, "outer", f64(l.outer * DEG))) * RAD;
+    let (sh, has_sh) = tooling.bool_at(j, arg(j, args, "shadows"));
+    if (has_sh) { l.shadows = sh; }
+    l = scene.clamp_light(l);
+    scene.set_light(w, e, l);
+    push_light_action(&c.ed.history, e, had, before, true, l);
+    append_light(out, l);
+    return good();
+}
+
+fn remove_light(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let w = &c.ed.world;
+    let (e, ok) = entity_arg(c, j, args, "entity");
+    if (!ok) { return no_entity(out, j, args, "entity"); }
+    if (!scene.has_light_of(w, e)) { return good(); }
+    let before = scene.light_of(w, e);
+    scene.clear_light(w, e);
+    push_light_action(&c.ed.history, e, true, before, false, before);
+    return good();
+}
+
+fn set_component(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder, remove: bool) -> Done
+{
+    let w = &c.ed.world;
+    let (e, ok) = entity_arg(c, j, args, "entity");
+    if (!ok) { return no_entity(out, j, args, "entity"); }
+    var key_buf: [64]u8 = undefined;
+    let k = text_arg(j, args, "component", key_buf[..]);
+    var id = scene.NONE;
+    for (i in 0..w.schema.count)
+    {
+        if (str.equal(w.schema.types[i].key, k)) { id = trunc(u32, i); }
+    }
+    if (id == scene.NONE)
+    {
+        return fail(
+            out,
+            "No such component: list_component_types lists them (a project's game defines them)",
+        );
+    }
+    let before = w.components[e.index];
+    if (remove)
+    {
+        if (!scene.has_component(w, e, id)) { return good(); }
+        scene.remove_component(w, e, id);
+    }
+    else
+    {
+        if (!scene.has_component(w, e, id) && !scene.add_component(w, e, id))
+        {
+            return fail(out, "No room for that component on this entity");
+        }
+        let fields = arg(j, args, "fields");
+        if (fields != json.NONE && json.is(j, fields, .object))
+        {
+            let t = w.schema.types[id];
+            var m = json.first_member(j, fields);
+            while (m != json.NONE)
+            {
+                var name: [64]u8 = undefined;
+                let n = tooling.string_into(j, m, name[..]);
+                var index = scene.NONE;
+                for (f in 0..t.count)
+                {
+                    if (str.equal(w.schema.fields[t.first + f].key, name[0..n]))
+                    {
+                        index = trunc(u32, f);
+                    }
+                }
+                let (v, vok) = tooling.number_at(j, m + 1);
+                if (index == scene.NONE || !vok)
+                {
+                    scene.set_components(w, e, before);
+                    str.clear(out);
+                    str.append(out, "No number field ");
+                    str.append(out, name[0..n]);
+                    str.append(out, " in ");
+                    str.append(out, k);
+                    return { ok = false, waits = false, image = "" };
+                }
+                scene.set_field(w, e, id, index, f32(v));
+                m = json.next_member(j, fields, m);
+            }
+        }
+    }
+    history_push(
+        &c.ed.history,
+        {
+            kind = .components,
+            entity = e,
+            before_components = before,
+            after_components = w.components[e.index],
+            ..
+        },
+    );
+    return good();
+}
+
+fn set_environment(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let w = &c.ed.world;
+    let t = arg(j, args, "environment");
+    if (t == json.NONE || !json.is(j, t, .object))
+    {
+        return fail(out, "environment must be an object");
+    }
+    let before = scene.environment(w);
+    let after = scene.read_environment_over(j, t, before);
+    scene.set_environment(w, after);
+    push_environment_action(&c.ed.history, before, after);
+    scene.environment_json(out, after);
+    return good();
+}
+
+// Commands that answer on a later frame cannot be part of a batch.
+fn waits(name: []const u8) -> bool
+{
+    return str.equal(name, "screenshot")
+        || str.equal(name, "write_material")
+        || str.equal(name, "import_asset")
+        || str.equal(name, "write_texture")
+        || str.equal(name, "build_game")
+        || str.equal(name, "batch")
+        || str.equal(name, "open_scene")
+        || str.equal(name, "play")
+        || str.equal(name, "stop");
+}
+
+fn batch(c: *Ctx, id: i64, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let list = arg(j, args, "commands");
+    if (list == json.NONE || !json.is(j, list, .array))
+    {
+        return fail(out, "commands must be a list");
+    }
+    let r = c.ed.remote;
+    str.append(out, "{\"results\":[");
+    for (i in 0..json.length(j, list))
+    {
+        let item = json.at(j, list, trunc(u32, i));
+        var name: [64]u8 = undefined;
+        let n = tooling.string_into(j, json.get(j, item, "command"), name[..]);
+        let (tool, known) = tooling.find_tool(r.tools, name[0..n]);
+        var sub = str.builder(&r.arena, 1 << 16);
+        var done = Done{ ok = false, waits = false, image = "" };
+        if (!known)
+        {
+            str.append(&sub, "Unknown command");
+        }
+        else if (waits(name[0..n]))
+        {
+            str.append(&sub, "This command cannot be in a batch");
+        }
+        else
+        {
+            done = execute(c, id, name[0..n], j, json.get(j, item, "args"), &sub);
+        }
+        if (!done.ok)
+        {
+            // What the batch did so far stays one undo step: undo takes it all back.
+            str.clear(out);
+            str.append(out, "Command ");
+            str.append_uint(out, i);
+            str.append(out, " (");
+            str.append(out, name[0..n]);
+            str.append(out, ") failed: ");
+            str.append(out, str.text(&sub));
+            str.append(out, ". The ones before it were done; undo takes them back.");
+            return { ok = false, waits = false, image = "" };
+        }
+        if (i > 0) { str.append_byte(out, ','); }
+        str.append(out, select(len(str.text(&sub)) > 0, str.text(&sub), "{}"));
+        if (!tool.edits) { continue; }
+    }
+    str.append(out, "]}");
+    return good();
+}
+
+fn select_entities(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder, focus: bool) -> Done
+{
+    let ed = c.ed;
+    let list = arg(j, args, "entities");
+    if (list == json.NONE || !json.is(j, list, .array))
+    {
+        return fail(out, "entities must be a list");
+    }
+    select_only(ed, scene.NO_ENTITY);
+    for (i in 0..json.length(j, list))
+    {
+        let (e, ok) = entity_at(c, j, json.at(j, list, trunc(u32, i)));
+        if (ok) { append_selection(ed, e); }
+    }
+    if (focus && ed.selection.count > 0) { focus_camera(ed); }
+    return good();
+}
+
+fn set_camera(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let cam = &c.ed.cam;
+    let (target, ok) = tooling.vec3_at(j, arg(j, args, "target"));
+    if (!ok) { return fail(out, "target must be [x, y, z]"); }
+    let (eye, has_eye) = tooling.vec3_at(j, arg(j, args, "position"));
+    if (has_eye)
+    {
+        let d = target - eye;
+        let dist = length(d);
+        if (dist < 0.001) { return fail(out, "position and target are the same point"); }
+        let f = d / dist;
+        cam.distance = dist;
+        cam.pitch = atan2_of(f.y, sqrt(max(1.0 - f.y * f.y, 0.0)));
+        cam.yaw = atan2_of(f.x, -f.z);
+    }
+    cam.target = target;
+    cam.orbit_vel = f32x2(0.0);
+    cam.pan_vel = f32x3(0.0);
+    cam.fly_vel = f32x3(0.0);
+    c.ed.camera_cut = true;
+    str.append(out, "{\"position\":");
+    tooling.append_vec3(out, camera_eye(cam));
+    str.append(out, ",\"target\":");
+    tooling.append_vec3(out, cam.target);
+    str.append_byte(out, '}');
+    return good();
+}
+
+fn save(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let ed = c.ed;
+    if (ed.playing) { return fail(out, "Stop Play mode first"); }
+    var rel: [520]u8 = undefined;
+    let p = text_arg(j, args, "path", rel[..]);
+    if (len(p) > 0)
+    {
+        var abs: [520]u8 = undefined;
+        var full = project_path(c, p, abs[..]);
+        if (!project.has_extension(full, ".lscene"))
+        {
+            return fail(out, "path must end in .lscene");
+        }
+        make_dirs(full);
+        set_scene_path(ed, full);
+    }
+    if (len(scene_path_text(ed)) == 0)
+    {
+        return fail(out, "The scene has no file yet: give a path");
+    }
+    save_scene(ed, c.scratch);
+    if (scene_dirty(ed)) { return fail(out, "Saving failed: see get_log"); }
+    note_recent_scene(ed, scene_path_text(ed));
+    str.append(out, "{\"path\":");
+    tooling.append_string(out, scene_path_text(ed));
+    str.append_byte(out, '}');
+    return good();
+}
+
+fn open(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let ed = c.ed;
+    var rel: [520]u8 = undefined;
+    var abs: [520]u8 = undefined;
+    let full = project_path(c, text_arg(j, args, "path", rel[..]), abs[..]);
+    if (!project.exists(full)) { return fail(out, "No such scene file"); }
+    let (discard, _) = tooling.bool_at(j, arg(j, args, "discard"));
+    if (scene_dirty(ed) && !discard)
+    {
+        return fail(
+            out,
+            "The open scene has unsaved changes: save_scene first, or pass discard: true",
+        );
+    }
+    open_scene_now(ed, c.arena, c.scratch, c.pool, c.r, c.bi, full);
+    str.append(out, "{\"path\":");
+    tooling.append_string(out, scene_path_text(ed));
+    str.append(out, ",\"entities\":");
+    str.append_uint(out, u64(ed.world.count));
+    str.append_byte(out, '}');
+    return good();
+}
+
+// ---------------------------------------------------------------------------
+// Assets
+
+fn wait_for_asset(c: *Ctx, id: i64, path: []const u8) -> Done
+{
+    let r = c.ed.remote;
+    if (c.ed.assets.has_db) { assetdb.rescan(c.ed.assets.db); }
+    r.waiting = .asset;
+    r.wait_id = id;
+    r.wait_until = time.now_ns() + 60000000000;
+    r.wait_path_len = assetdb.copy_text(r.wait_path[..], path);
+    return later();
+}
+
+fn write_file_in(
+    c: *Ctx,
+    rel: []const u8,
+    data: []const u8,
+    out: *str.Builder,
+    abs: []u8,
+) -> ([]const u8, bool)
+{
+    if (!c.ed.assets.has_project) { str.append(out, "No project is open"); return ("", false); }
+    let full = project_path(c, rel, abs);
+    make_dirs(full);
+    if (fs.write_file(full, data) != .ok)
+    {
+        str.append(out, "Could not write ");
+        str.append(out, full);
+        return ("", false);
+    }
+    return (full, true);
+}
+
+fn write_usage(full: []const u8, usage: []const u8)
+{
+    if (len(usage) == 0) { return; }
+    var p: [560]u8 = undefined;
+    let n = assetdb.copy_text(p[..], full);
+    let tail = ".ltex";
+    for (i in 0..len(tail)) { p[n + i] = tail[i]; }
+    var b: [96]u8 = undefined;
+    var t = str.Builder{ buf = b[..], .. };
+    str.append(&t, "{\"usage\": \"");
+    str.append(&t, usage);
+    str.append(&t, "\"}\n");
+    fs.write_file(p[0..n + len(tail)], str.text(&t));
+}
+
+fn write_material(c: *Ctx, id: i64, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    var path: [520]u8 = undefined;
+    let rel = text_arg(j, args, "path", path[..]);
+    if (!project.has_extension(rel, ".lmat")) { return fail(out, "path must end in .lmat"); }
+    let r = c.ed.remote;
+    var b = str.builder(&r.arena, 4096);
+    let (col, has_col) = tooling.vec3_at(j, arg(j, args, "base_color"));
+    let base = select(has_col, col, f32x3(1.0));
+    var tex: [520]u8 = undefined;
+    str.append(&b, "{\n  \"version\": 1,\n  \"base_color\": { \"factor\": [");
+    tooling.append_number(&b, f64(base.x));
+    str.append(&b, ", ");
+    tooling.append_number(&b, f64(base.y));
+    str.append(&b, ", ");
+    tooling.append_number(&b, f64(base.z));
+    str.append(&b, ", 1], \"texture\": ");
+    tooling.append_string(&b, text_arg(j, args, "base_color_texture", tex[..]));
+    str.append(&b, " },\n  \"normal\": { \"texture\": ");
+    tooling.append_string(&b, text_arg(j, args, "normal_texture", tex[..]));
+    str.append(&b, ", \"scale\": ");
+    tooling.append_number(&b, number_arg(j, args, "normal_scale", 1.0));
+    str.append(&b, " },\n  \"metal_rough\": { \"roughness\": ");
+    tooling.append_number(&b, clamp(number_arg(j, args, "roughness", 1.0), 0.0, 1.0));
+    str.append(&b, ", \"metalness\": ");
+    tooling.append_number(&b, clamp(number_arg(j, args, "metalness", 0.0), 0.0, 1.0));
+    str.append(&b, ", \"texture\": ");
+    tooling.append_string(&b, text_arg(j, args, "metal_rough_texture", tex[..]));
+    let uv = number_arg(j, args, "uv_scale", 1.0);
+    str.append(&b, " },\n  \"uv\": { \"scale\": [");
+    tooling.append_number(&b, uv);
+    str.append(&b, ", ");
+    tooling.append_number(&b, uv);
+    str.append(&b, "], \"offset\": [0, 0] }\n}\n");
+    var abs: [520]u8 = undefined;
+    let (full, ok) = write_file_in(c, rel, str.text(&b), out, abs[..]);
+    if (!ok) { return { ok = false, waits = false, image = "" }; }
+    return wait_for_asset(c, id, full);
+}
+
+fn import_asset(c: *Ctx, id: i64, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    var src: [520]u8 = undefined;
+    var dst: [520]u8 = undefined;
+    var use: [16]u8 = undefined;
+    let source = text_arg(j, args, "source", src[..]);
+    if (!project.exists(source))
+    {
+        return fail(out, "No such source file (give an absolute path)");
+    }
+    var dest = text_arg(j, args, "dest", dst[..]);
+    var auto: [520]u8 = undefined;
+    if (len(dest) == 0)
+    {
+        var folder: []const u8 = "";
+        if (project.has_extension(source, ".png")
+            || project.has_extension(source, ".jpg")
+            || project.has_extension(source, ".jpeg"))
+        {
+            folder = "assets/textures/";
+        }
+        if (project.has_extension(source, ".glb")) { folder = "assets/models/"; }
+        if (project.has_extension(source, ".wav")) { folder = "assets/audio/"; }
+        if (project.has_extension(source, ".lmat")) { folder = "assets/materials/"; }
+        if (project.has_extension(source, ".lscene")) { folder = "scenes/"; }
+        if (len(folder) == 0)
+        {
+            return fail(out, "Imports take .png, .jpg, .glb, .wav, .lmat and .lscene files");
+        }
+        var b = str.Builder{ buf = auto[..], .. };
+        str.append(&b, folder);
+        str.append(&b, project.file_name(source));
+        dest = str.text(&b);
+    }
+    let r = c.ed.remote;
+    let (bytes, e) = fs.read_file(&r.arena, source);
+    if (e != .ok) { return fail(out, "Could not read the source file"); }
+    var abs: [520]u8 = undefined;
+    let (full, ok) = write_file_in(c, dest, bytes, out, abs[..]);
+    if (!ok) { return { ok = false, waits = false, image = "" }; }
+    write_usage(full, text_arg(j, args, "usage", use[..]));
+    return wait_for_asset(c, id, full);
+}
+
+fn write_texture(c: *Ctx, id: i64, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    var path: [520]u8 = undefined;
+    var use: [16]u8 = undefined;
+    let rel = text_arg(j, args, "path", path[..]);
+    if (!project.has_extension(rel, ".png")) { return fail(out, "path must end in .png"); }
+    let w = u32(number_arg(j, args, "width", 0.0));
+    let h = u32(number_arg(j, args, "height", 0.0));
+    if (w == 0 || h == 0 || w > 4096 || h > 4096)
+    {
+        return fail(out, "width and height must be 1 to 4096");
+    }
+    let t = arg(j, args, "pixels");
+    if (t == json.NONE || !json.is(j, t, .string))
+    {
+        return fail(out, "pixels must be base64 text");
+    }
+    let r = c.ed.remote;
+    let px = mem.alloc(&r.arena, u32, u64(w) * u64(h));
+    let bytes = slice(ptr_cast(u8, px.ptr), len(px) * 4);
+    let n = tooling.decode_base64(json.text_of(j, t), bytes);
+    if (n != len(bytes))
+    {
+        str.append(out, "pixels must be width*height*4 bytes (");
+        str.append_uint(out, len(bytes));
+        str.append(out, "), got ");
+        str.append_uint(out, n);
+        return { ok = false, waits = false, image = "" };
+    }
+    let png = tooling.encode_png(&r.arena, px, w, h, w, 1, true);
+    var abs: [520]u8 = undefined;
+    let (full, ok) = write_file_in(c, rel, png, out, abs[..]);
+    if (!ok) { return { ok = false, waits = false, image = "" }; }
+    write_usage(full, text_arg(j, args, "usage", use[..]));
+    return wait_for_asset(c, id, full);
+}
+
+fn asset_status(c: *Ctx, j: *const json.Json, args: u32, out: *str.Builder) -> Done
+{
+    let a = c.ed.assets;
+    if (!a.has_db) { return fail(out, "No project is open"); }
+    var rel: [520]u8 = undefined;
+    var abs: [520]u8 = undefined;
+    let id = assetdb.find(a.db, project_path(c, text_arg(j, args, "path", rel[..]), abs[..]));
+    if (id == assetdb.NONE)
+    {
+        return fail(out, "The database has no such asset (yet): rescan_assets, or check the path");
+    }
+    let (rec, _) = assetdb.get(a.db, id);
+    append_asset(c, out, rec);
+    return good();
+}
+
+// ---------------------------------------------------------------------------
+// The game's build
+
+fn build_game(c: *Ctx, id: i64, out: *str.Builder) -> Done
+{
+    let ed = c.ed;
+    let a = ed.assets;
+    if (!a.has_project) { return fail(out, "No project is open"); }
+    let r = ed.remote;
+    if (r.build_process != 0) { return fail(out, "A build is running"); }
+    let lane = game.host_compiler_path(&r.arena);
+    if (len(lane) == 0)
+    {
+        return fail(out, "This editor does not know its lane.exe (no .compiler-path beside it)");
+    }
+    var cache: [520]u8 = undefined;
+    let cn = project.cache_path(a.proj, cache[..]);
+    make_dirs(cache[0..cn]);
+    var ob = str.Builder{ buf = r.build_out[..], .. };
+    str.append(&ob, cache[0..cn]);
+    str.append(&ob, "\\build_game.json");
+    r.build_out_len = ob.len;
+    fs.write_file(str.text(&ob), "");
+    var cmd = str.builder(&r.arena, 4096);
+    str.append(&cmd, "cmd.exe /d /c \"\"");
+    str.append(&cmd, str.trim(lane));
+    str.append(&cmd, "\" request --json \"");
+    str.append(&cmd, project.dir_of(a.proj));
+    str.append(&cmd, "\" build > \"");
+    str.append(&cmd, str.text(&ob));
+    str.append(&cmd, "\" 2>&1\"");
+    let line = str.text(&cmd);
+    let wide = mem.alloc(&r.arena, u16, len(line) * 2 + 2);
+    let wn = MultiByteToWideChar(
+        65001,
+        0,
+        line.ptr,
+        trunc(i32, len(line)),
+        &wide[0],
+        trunc(i32, len(wide) - 1),
+    );
+    if (wn <= 0) { return fail(out, "Bad command line"); }
+    wide[u64(bitcast(u32, wn))] = 0;
+    var startup: [104]u8 = undefined;
+    for (i in 0..u64(104)) { startup[i] = 0; }
+    startup[0] = 104;
+    var info: [24]u8 = undefined;
+    for (i in 0..u64(24)) { info[i] = 0; }
+    // CREATE_NO_WINDOW
+    if (CreateProcessW(null, &wide[0], null, null, 0, 0x08000000, null, null, &startup[0], &info[0])
+        == 0)
+    {
+        return fail(out, "Could not start lane.exe");
+    }
+    var process: u64 = 0;
+    var thread: u64 = 0;
+    for (k in 0..u64(8))
+    {
+        process |= u64(info[k]) << (k * 8);
+        thread |= u64(info[8 + k]) << (k * 8);
+    }
+    CloseHandle(thread);
+    r.build_process = process;
+    r.waiting = .build;
+    r.wait_id = id;
+    r.wait_until = time.now_ns() + 600000000000;
+    log_line(r, "A tool started a build of the game");
+    set_status(ed, "Building the game for a tool...");
+    return later();
+}
+
+// ---------------------------------------------------------------------------
+// Answers that wait
+
+pub fn poll_wait(c: *Ctx)
+{
+    let r = c.ed.remote;
+    let id = r.wait_id;
+    let now = time.now_ns();
+    var out = str.builder(&r.arena, 1 << 20);
+    if (r.waiting == .capture)
+    {
+        r.wait_frames += 1;
+        let (px, size, ok) = render.capture_pixels(c.r);
+        if (!ok)
+        {
+            if (r.wait_frames > 240)
+            {
+                r.waiting = .none;
+                reply_error(r, id, "No frame was captured (is the viewport showing the scene?)");
+            }
+            return;
+        }
+        r.waiting = .none;
+        // The viewport's part of the window.
+        let vp = c.ed.viewport;
+        let x0 = trunc(u32, u64(clamp(vp.x, 0.0, f32(size.x))));
+        let y0 = trunc(u32, u64(clamp(vp.y, 0.0, f32(size.y))));
+        let x1 = trunc(u32, u64(clamp(vp.z, f32(x0), f32(size.x))));
+        let y1 = trunc(u32, u64(clamp(vp.w, f32(y0), f32(size.y))));
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if (w < 2 || h < 2)
+        {
+            reply_error(r, id, "The viewport is too small to capture");
+            return;
+        }
+        let scale = (w + r.wait_arg - 1) / r.wait_arg;
+        let start = u64(y0) * u64(size.x) + u64(x0);
+        let png = tooling.encode_png(&r.arena, px[start..len(px)], w, h, size.x, scale, false);
+        str.append(&out, "{\"width\":");
+        str.append_uint(&out, u64(w / max(scale, u32(1))));
+        str.append(&out, ",\"height\":");
+        str.append_uint(&out, u64(h / max(scale, u32(1))));
+        str.append(&out, ",\"camera\":{\"position\":");
+        tooling.append_vec3(&out, camera_eye(&c.ed.cam));
+        str.append(&out, ",\"target\":");
+        tooling.append_vec3(&out, c.ed.cam.target);
+        str.append(&out, "}}");
+        reply_ok(r, id, str.text(&out), png);
+        log_line(r, "Tool: screenshot");
+        return;
+    }
+    if (r.waiting == .asset)
+    {
+        let a = c.ed.assets;
+        let path = r.wait_path[0..r.wait_path_len];
+        let aid = select(a.has_db, assetdb.find(a.db, path), assetdb.NONE);
+        if (aid != assetdb.NONE)
+        {
+            let (rec, _) = assetdb.get(a.db, aid);
+            let done = rec.state == .ready
+                || rec.state == .failed
+                || rec.kind == .material
+                || rec.kind == .scene;
+            if (done)
+            {
+                r.waiting = .none;
+                if (rec.state == .failed)
+                {
+                    var why = str.builder(&r.arena, 512);
+                    str.append(&why, "Conversion failed: ");
+                    str.append(&why, rec.message);
+                    reply_error(r, id, str.text(&why));
+                    return;
+                }
+                append_asset(c, &out, rec);
+                reply_ok(r, id, str.text(&out), "");
+                log_line(r, "Tool: asset ready");
+                return;
+            }
+        }
+        if (now > r.wait_until)
+        {
+            r.waiting = .none;
+            reply_error(
+                r,
+                id,
+                "The asset was not ready after a minute: asset_status shows its state",
+            );
+        }
+        return;
+    }
+    if (r.waiting == .build)
+    {
+        if (WaitForSingleObject(r.build_process, 0) != 0)
+        {
+            if (now > r.wait_until)
+            {
+                CloseHandle(r.build_process);
+                r.build_process = 0;
+                r.waiting = .none;
+                reply_error(r, id, "The build took over ten minutes");
+            }
+            return;
+        }
+        var code: u32 = 1;
+        GetExitCodeProcess(r.build_process, &code);
+        CloseHandle(r.build_process);
+        r.build_process = 0;
+        r.waiting = .none;
+        let (text, e) = fs.read_file(&r.arena, r.build_out[0..r.build_out_len]);
+        var body: []const u8 = "";
+        if (e == .ok) { body = str.trim(text); }
+        let (_, parsed) = json.parse(&r.arena, body);
+        if (len(body) > 0 && body[0] == '{' && parsed)
+        {
+            reply_ok(r, id, body, "");
+            let (_, failed) = str.find(body, "\"state\":\"failed\"");
+            set_status(c.ed, select(failed, "The tool's build failed", "The tool's build is done"));
+            log_line(r, select(failed, "Build failed", "Build done"));
+            return;
+        }
+        str.append(&out, "{\"exit\":");
+        str.append_uint(&out, u64(code));
+        str.append(&out, ",\"output\":");
+        tooling.append_string(&out, body);
+        str.append_byte(&out, '}');
+        if (code == 0)
+        {
+            reply_ok(r, id, str.text(&out), "");
+        }
+        else
+        {
+            reply_error(r, id, str.text(&out));
+        }
+    }
+}

@@ -1,0 +1,471 @@
+// editor/remote.lane: the editor's commands for programs (eng.tooling): served on a named
+// pipe to tools/mcp (an MCP server for AI agents), or read from a file (--commands FILE)
+// and answered on stdout. One request a line, one reply a line. Requests run between the
+// frame's UI and its submit, as the panels' own requests do; a screenshot, an import or
+// a build answers on a later frame. The log keeps the recent status lines and results;
+// notify_user's banner is drawn over the viewport.
+import std.mem;
+import std.str;
+import std.io;
+import std.fs;
+import std.time;
+import eng.asset.json;
+import eng.draw2d;
+import eng.tooling;
+import eng.ui;
+
+@link("kernel32") extern "C" fn CreateNamedPipeA(
+    name: *const u8,
+    open_mode: u32,
+    pipe_mode: u32,
+    instances: u32,
+    out_size: u32,
+    in_size: u32,
+    timeout: u32,
+    security: *void,
+) -> u64;
+@link("kernel32") extern "C" fn ConnectNamedPipe(h: u64, overlapped: *void) -> i32;
+@link("kernel32") extern "C" fn DisconnectNamedPipe(h: u64) -> i32;
+@link("kernel32") extern "C" fn GetLastError() -> u32;
+
+const PIPE_INVALID: u64 = 0xFFFFFFFFFFFFFFFF;
+const ERROR_BROKEN_PIPE: u32 = 109;
+const ERROR_NO_DATA: u32 = 232;
+const ERROR_PIPE_CONNECTED: u32 = 535;
+const ERROR_PIPE_LISTENING: u32 = 536;
+
+pub const LOG_LINES: u32 = 128;
+const LOG_WIDTH: u32 = 200;
+const IN_CAP: u64 = 8 << 20;     // a request (write_texture's pixels) fits
+const OUT_CAP: u64 = 32 << 20;   // a reply (a screenshot) fits
+
+pub enum Wait : u8
+{
+    none,
+    capture,   // screenshot: the renderer's capture of a frame
+    asset,     // import_asset, write_material, write_texture: the database has it ready
+    build,     // build_game: the build process
+}
+
+pub struct Remote
+{
+    pipe: u64,   // 0: no pipe (another editor serves it, or --commands)
+    connected: bool,
+    inbox: []u8,
+    in_len: u64,
+    outbox: []u8,
+    out_len: u64,
+    out_sent: u64,
+    // --commands FILE: its lines, answered on stdout; exit once done when asked.
+    script: []const u8,
+    script_at: u64,
+    script_exit: bool,
+    script_done: bool,
+    // The request being answered over several frames.
+    waiting: Wait,
+    wait_id: i64,
+    wait_until: u64,
+    wait_arg: u32,        // screenshot: max width
+    wait_path: [520]u8,   // the asset's path
+    wait_path_len: u64,
+    wait_frames: u32,
+    build_process: u64,
+    build_out: [520]u8,
+    build_out_len: u64,
+    from_script: bool,    // the waiting request came from the script
+    // The log: status lines and results, a ring.
+    log: [LOG_LINES][LOG_WIDTH]u8,
+    log_len: [LOG_LINES]u32,
+    log_time: [LOG_LINES]f32,
+    log_count: u32,
+    log_next: u32,
+    start_ns: u64,
+    // notify_user's banner.
+    banner: [400]u8,
+    banner_len: u32,
+    banner_until: u64,
+    tools: []const tooling.Tool,
+    ready: bool,        // start_remote ran
+    arena: mem.Arena,   // the buffers, then each request's scratch (reset to base per request)
+    base: u64,
+}
+
+pub fn new_remote(arena: *mem.Arena) -> *Remote
+{
+    // (arena memory starts zeroed: every other field's zero is its start)
+    let r = &mem.alloc(arena, Remote, 1)[0];
+    r.start_ns = time.now_ns();
+    r.tools = tooling.tools(arena);
+    return r;
+}
+
+// The buffers and the requests' arena, reserved once something sends requests.
+pub fn start_remote(r: *Remote)
+{
+    if (r.ready) { return; }
+    r.arena = mem.arena_reserve(u64(512) << 20);
+    r.inbox = mem.alloc(&r.arena, u8, IN_CAP);
+    r.outbox = mem.alloc(&r.arena, u8, OUT_CAP);
+    r.base = r.arena.used;
+    r.ready = true;
+}
+
+// Serves the pipe, unless another editor already does.
+pub fn open_remote(r: *Remote) -> bool
+{
+    start_remote(r);
+    var name: [64]u8 = undefined;
+    let n = min(len(tooling.pipe_name()), u64(63));
+    for (i in 0..n) { name[i] = tooling.pipe_name()[i]; }
+    name[n] = 0;
+    // PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE; byte mode, PIPE_NOWAIT
+    let h = CreateNamedPipeA(
+        &name[0],
+        0x3 | 0x80000,
+        0x1,
+        1,
+        trunc(u32, OUT_CAP),
+        trunc(u32, IN_CAP),
+        0,
+        null,
+    );
+    if (h == PIPE_INVALID || h == 0) { return false; }
+    r.pipe = h;
+    return true;
+}
+
+pub fn close_remote(r: *Remote)
+{
+    if (r.pipe != 0)
+    {
+        DisconnectNamedPipe(r.pipe);
+        CloseHandle(r.pipe);
+        r.pipe = 0;
+    }
+    if (r.ready) { mem.arena_release(&r.arena); }
+    r.ready = false;
+}
+
+// ---------------------------------------------------------------------------
+// The log and the banner
+
+pub fn log_line(r: *Remote, text: []const u8)
+{
+    let k = r.log_next;
+    let n = trunc(u32, min(len(text), u64(LOG_WIDTH)));
+    for (i in 0..n) { r.log[k][i] = select(text[i] == '\n', ' ', text[i]); }
+    r.log_len[k] = n;
+    r.log_time[k] = f32(f64(time.now_ns() - r.start_ns) / 1.0e9);
+    r.log_next = (k + 1) % LOG_LINES;
+    r.log_count = min(r.log_count + 1, LOG_LINES);
+}
+
+pub fn notify(r: *Remote, text: []const u8, seconds: f32)
+{
+    let n = trunc(u32, min(len(text), u64(400)));
+    for (i in 0..n) { r.banner[i] = text[i]; }
+    r.banner_len = n;
+    r.banner_until = time.now_ns() + u64(max(seconds, 1.0) * 1.0e9);
+    log_line(r, text);
+}
+
+// The banner over the top of the viewport while it lasts; a click on it shuts it.
+pub fn draw_banner(
+    r: *Remote,
+    b: *draw2d.Batch,
+    gui: *ui.Context,
+    vp: f32x4,
+    mouse: f32x2,
+    click: bool,
+)
+{
+    if (r.banner_len == 0 || time.now_ns() > r.banner_until) { return; }
+    let text = r.banner[0..u64(r.banner_len)];
+    let f = gui.fonts.body;
+    let tw = min(draw2d.text_width(f, text), vp.z - vp.x - 80.0);
+    let w = tw + 48.0;
+    let x = floor((vp.x + vp.z - w) * 0.5);
+    let y = vp.y + 44.0;
+    let h = 34.0;
+    if (click && mouse.x >= x && mouse.x < x + w && mouse.y >= y && mouse.y < y + h)
+    {
+        r.banner_until = 0;
+        return;
+    }
+    let st = &gui.style;
+    draw2d.shadow(b, x, y + 3.0, w, h, 8.0, 14.0, st.shadow);
+    draw2d.framed_rect(b, x, y, w, h, 7.0, st.window_bg, st.accent, 1.5);
+    draw2d.fill_circle(b, x + 16.0, y + h * 0.5, 4.0, st.accent);
+    draw2d.push_clip(b, x + 26.0, y, tw + 4.0, h);
+    draw2d.text(b, f, x + 28.0, floor(y + (h - f.line_height) * 0.5), text, st.text);
+    draw2d.pop_clip(b);
+}
+
+// ---------------------------------------------------------------------------
+// The pipe
+
+fn send_line(r: *Remote, text: []const u8)
+{
+    if (r.from_script)
+    {
+        // one line: raw line breaks are only whitespace between JSON tokens
+        let copy = mem.alloc(&r.arena, u8, len(text) + 1);
+        for (i in 0..len(text))
+        {
+            let ch = text[i];
+            copy[i] = select(ch == '\n' || ch == '\r', ' ', ch);
+        }
+        copy[len(text)] = '\n';
+        io.print(copy[0..len(copy)]);
+        return;
+    }
+    if (!r.connected) { return; }
+    if (r.out_len + len(text) + 1 > OUT_CAP)
+    {
+        log_line(r, "A reply was too large to send");
+        return;
+    }
+    // (raw line breaks are only ever whitespace between JSON tokens)
+    for (i in 0..len(text))
+    {
+        let ch = text[i];
+        r.outbox[r.out_len + i] = select(ch == '\n' || ch == '\r', ' ', ch);
+    }
+    r.out_len += len(text);
+    r.outbox[r.out_len] = '\n';
+    r.out_len += 1;
+}
+
+fn flush(r: *Remote)
+{
+    while (r.connected && r.out_sent < r.out_len)
+    {
+        var wrote: u32 = 0;
+        let n = trunc(u32, min(r.out_len - r.out_sent, u64(1) << 20));
+        if (WriteFile(r.pipe, &r.outbox[r.out_sent], n, &wrote, null) == 0)
+        {
+            let e = GetLastError();
+            if (e == ERROR_NO_DATA || e == ERROR_BROKEN_PIPE) { drop(r); }
+            return;
+        }
+        if (wrote == 0) { return; }   // the pipe is full: the rest next frame
+        r.out_sent += u64(wrote);
+    }
+    if (r.out_sent == r.out_len)
+    {
+        r.out_len = 0;
+        r.out_sent = 0;
+    }
+}
+
+fn drop(r: *Remote)
+{
+    DisconnectNamedPipe(r.pipe);
+    r.connected = false;
+    r.in_len = 0;
+    r.out_len = 0;
+    r.out_sent = 0;
+}
+
+// What arrived on the pipe since last frame; false when nothing new.
+fn receive(r: *Remote) -> bool
+{
+    if (r.pipe == 0) { return false; }
+    if (!r.connected)
+    {
+        if (ConnectNamedPipe(r.pipe, null) != 0)
+        {
+            r.connected = true;
+        }
+        else
+        {
+            let e = GetLastError();
+            if (e == ERROR_PIPE_CONNECTED) { r.connected = true; }
+            if (e == ERROR_NO_DATA) { DisconnectNamedPipe(r.pipe); }
+        }
+        if (!r.connected) { return false; }
+        log_line(r, "A tool connected to the editor");
+    }
+    var any = false;
+    while (r.in_len < IN_CAP)
+    {
+        var got: u32 = 0;
+        let room = trunc(u32, min(IN_CAP - r.in_len, u64(1) << 20));
+        if (ReadFile(r.pipe, &r.inbox[r.in_len], room, &got, null) == 0)
+        {
+            let e = GetLastError();
+            if (e == ERROR_BROKEN_PIPE)
+            {
+                drop(r);
+                log_line(r, "The tool disconnected");
+            }
+            break;
+        }
+        if (got == 0) { break; }
+        r.in_len += u64(got);
+        any = true;
+    }
+    return any;
+}
+
+// The first complete line in the inbox, taken out of it (copied into the request arena).
+fn take_line(r: *Remote) -> ([]const u8, bool)
+{
+    let (at, found) = str.find_byte(r.inbox[0..r.in_len], '\n');
+    if (!found) { return ("", false); }
+    let line = mem.alloc(&r.arena, u8, at);
+    for (i in 0..at) { line[i] = r.inbox[i]; }
+    let rest = r.in_len - at - 1;
+    for (i in 0..rest) { r.inbox[i] = r.inbox[at + 1 + i]; }
+    r.in_len = rest;
+    return (line, true);
+}
+
+// ---------------------------------------------------------------------------
+// Replies
+
+pub fn reply_ok(r: *Remote, id: i64, result: []const u8, image: []const u8)
+{
+    var b = str.builder(&r.arena, len(result) + len(image) * 2 + 64);
+    str.append(&b, "{\"id\":");
+    str.append_int(&b, id);
+    str.append(&b, ",\"ok\":true,\"result\":");
+    str.append(&b, select(len(result) > 0, result, "{}"));
+    if (len(image) > 0)
+    {
+        str.append(&b, ",\"image\":\"");
+        tooling.append_base64(&b, image);
+        str.append_byte(&b, '"');
+    }
+    str.append_byte(&b, '}');
+    send_line(r, str.text(&b));
+}
+
+pub fn reply_error(r: *Remote, id: i64, why: []const u8)
+{
+    var b = str.builder(&r.arena, len(why) * 2 + 64);
+    str.append(&b, "{\"id\":");
+    str.append_int(&b, id);
+    str.append(&b, ",\"ok\":false,\"error\":");
+    tooling.append_string(&b, why);
+    str.append_byte(&b, '}');
+    send_line(r, str.text(&b));
+    var l = str.builder(&r.arena, len(why) + 16);
+    str.append(&l, "Command failed: ");
+    str.append(&l, why);
+    log_line(r, str.text(&l));
+}
+
+// ---------------------------------------------------------------------------
+// Each frame
+
+// Answers what came in, between the UI and the frame's submit. False when --commands
+// asked to exit and every line has been answered.
+pub fn serve(c: *Ctx) -> bool
+{
+    let r = c.ed.remote;
+    if (!r.ready) { return true; }
+    if (r.waiting != .none)
+    {
+        r.arena.used = r.base;
+        poll_wait(c);
+        flush(r);
+        return true;
+    }
+    receive(r);
+    // One request a frame: what it changes is drawn before the next is read.
+    var line: []const u8 = "";
+    var have = false;
+    r.arena.used = r.base;
+    r.from_script = false;
+    if (r.script_at < len(r.script))
+    {
+        let rest = r.script[r.script_at..len(r.script)];
+        let (at, found) = str.find_byte(rest, '\n');
+        let n = select(found, at, len(rest));
+        line = str.trim(rest[0..n]);
+        r.script_at += n + select(found, u64(1), u64(0));
+        have = len(line) > 0;
+        r.from_script = true;
+    }
+    else if (len(r.script) > 0 && !r.script_done)
+    {
+        r.script_done = true;
+        if (r.script_exit) { return false; }
+    }
+    if (!have)
+    {
+        let (l, ok) = take_line(r);
+        line = l;
+        have = ok && len(str.trim(l)) > 0;
+    }
+    if (have) { handle(c, line); }
+    flush(r);
+    return true;
+}
+
+fn handle(c: *Ctx, line: []const u8)
+{
+    let r = c.ed.remote;
+    let (j, ok) = json.parse(&r.arena, line);
+    if (!ok || !json.is(&j, 0, .object))
+    {
+        reply_error(
+            r,
+            0,
+            "Not a JSON object: send {\"id\": 1, \"command\": \"status\", \"args\": {}}",
+        );
+        return;
+    }
+    let (idf, _) = tooling.number_at(&j, json.get(&j, 0, "id"));
+    let id = i64(idf);
+    var name: [64]u8 = undefined;
+    let n = tooling.string_into(&j, json.get(&j, 0, "command"), name[..]);
+    let args = json.get(&j, 0, "args");
+    run_command(c, id, name[0..n], &j, args, true);
+}
+
+// Runs one command and replies (now, or later for those that wait). `top`: not inside
+// a batch, so it is its own undo step.
+pub fn run_command(
+    c: *Ctx,
+    id: i64,
+    name: []const u8,
+    j: *const json.Json,
+    args: u32,
+    top: bool,
+) -> bool
+{
+    let r = c.ed.remote;
+    let (tool, known) = tooling.find_tool(r.tools, name);
+    if (!known)
+    {
+        var b = str.builder(&r.arena, 128);
+        str.append(&b, "Unknown command: ");
+        str.append(&b, name);
+        str.append(&b, " (the MCP tools list has them all; see eng/tooling)");
+        reply_error(r, id, str.text(&b));
+        return false;
+    }
+    if (tool.edits && c.ed.playing && !str.equal(name, "batch"))
+    {
+        reply_error(r, id, "The scene cannot be edited in Play mode: stop first");
+        return false;
+    }
+    var out = str.builder(&r.arena, 1 << 20);
+    if (top && tool.edits) { begin_group(&c.ed.history); }
+    let done = execute(c, id, name, j, args, &out);
+    if (top && tool.edits) { end_group(&c.ed.history); }
+    if (done.waits) { return true; }
+    if (!done.ok)
+    {
+        reply_error(r, id, str.text(&out));
+        return false;
+    }
+    reply_ok(r, id, str.text(&out), done.image);
+    var l = str.builder(&r.arena, 96);
+    str.append(&l, "Tool: ");
+    str.append(&l, name);
+    log_line(r, str.text(&l));
+    return true;
+}

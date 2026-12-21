@@ -43,3 +43,14 @@ LaneEngine is a game engine written in Lane (`C:\Development\Lane`). Read
   and keep the rest as written: "Cast shadows", "Cluster near", "LOD px",
   "sRGB". Only a line that continues the sentence of the line above it starts
   lower case.
+
+## Driving the running editor
+
+- `lane-out\mcp\mcp.exe` (`tools/mcp`, registered in `.mcp.json`) gives agents the
+  editor's commands as MCP tools: read and edit the scene, make materials and
+  textures, take screenshots, build the game and notify the user. See
+  `tools/mcp/README.md`. Every edit is one undo step for the user.
+- Without MCP, the same commands run from a file:
+  `editor.exe Project.lproject --commands FILE --exit-after-commands`.
+- A new editor command goes in `eng/tooling` (its schema) and
+  `editor/commands.lane` (what it does); the editor tests check they match.

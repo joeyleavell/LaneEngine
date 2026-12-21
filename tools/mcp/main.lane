@@ -1,0 +1,529 @@
+// mcp: the LaneEngine editor as an MCP server (stdio), for AI agents.
+//
+//   claude mcp add laneengine -- C:\Development\LaneEngine\lane-out\mcp\mcp.exe
+//
+// Speaks MCP's JSON-RPC on stdin and stdout, one message a line. Its tools are the
+// editor's commands (eng.tooling); each call goes to the running editor over its pipe
+// and comes back as the tool's result (a screenshot as an image). start_editor opens an
+// editor when none runs. Logs go to stderr, never stdout.
+import std.mem;
+import std.str;
+import std.os;
+import eng.asset.json;
+import eng.tooling;
+
+@link("kernel32") extern "C" fn GetStdHandle(which: i32) -> u64;
+@link("kernel32") extern "C" fn ReadFile(
+    h: u64,
+    data: *u8,
+    n: u32,
+    got: *u32,
+    overlapped: *void,
+) -> i32;
+@link("kernel32") extern "C" fn WriteFile(
+    h: u64,
+    data: *const u8,
+    n: u32,
+    wrote: *u32,
+    overlapped: *void,
+) -> i32;
+@link("kernel32") extern "C" fn CreateFileA(
+    name: *const u8,
+    access: u32,
+    share: u32,
+    security: *void,
+    disposition: u32,
+    flags: u32,
+    template: *void,
+) -> u64;
+@link("kernel32") extern "C" fn CloseHandle(h: u64) -> i32;
+@link("kernel32") extern "C" fn PeekNamedPipe(
+    h: u64,
+    data: *u8,
+    n: u32,
+    got: *u32,
+    available: *u32,
+    left: *u32,
+) -> i32;
+@link("kernel32") extern "C" fn Sleep(ms: u32);
+@link("kernel32") extern "C" fn GetLastError() -> u32;
+@link("kernel32") extern "C" fn GetModuleFileNameA(module: *void, out: *u8, size: u32) -> u32;
+@link("kernel32") extern "C" fn MultiByteToWideChar(
+    page: u32,
+    flags: u32,
+    text: *const u8,
+    n: i32,
+    out: *u16,
+    cap: i32,
+) -> i32;
+@link("kernel32") extern "C" fn CreateProcessW(
+    app: *const u16,
+    cmdline: *u16,
+    process_attrs: *void,
+    thread_attrs: *void,
+    inherit: i32,
+    flags: u32,
+    env: *void,
+    dir: *const u16,
+    startup: *u8,
+    info: *u8,
+) -> i32;
+
+const INVALID: u64 = 0xFFFFFFFFFFFFFFFF;
+const LINE_CAP: u64 = 64 << 20;
+
+struct Bridge
+{
+    stdin: u64,
+    stdout: u64,
+    stderr: u64,
+    input: []u8,
+    in_len: u64,
+    pipe: u64,   // the editor's pipe, 0 when not connected
+    reply: []u8,
+    reply_len: u64,
+    next_id: u64,
+    tools: []const tooling.Tool,
+}
+
+fn write_all(h: u64, data: []const u8)
+{
+    var at: u64 = 0;
+    while (at < len(data))
+    {
+        var wrote: u32 = 0;
+        let n = trunc(u32, min(len(data) - at, u64(1) << 24));
+        if (WriteFile(h, &data[at], n, &wrote, null) == 0 || wrote == 0) { return; }
+        at += u64(wrote);
+    }
+}
+
+fn log(b: *Bridge, text: []const u8)
+{
+    write_all(b.stderr, text);
+    write_all(b.stderr, "\n");
+}
+
+// The next line from stdin (without its line break); false at the end of input.
+fn read_line(b: *Bridge) -> ([]const u8, bool)
+{
+    while (true)
+    {
+        let (at, found) = str.find_byte(b.input[0..b.in_len], '\n');
+        if (found)
+        {
+            // The caller is done with the line before the next read: move the rest down then.
+            return (b.input[0..at], true);
+        }
+        if (b.in_len == LINE_CAP) { b.in_len = 0; }   // a line too long: dropped
+        var got: u32 = 0;
+        let room = trunc(u32, min(LINE_CAP - b.in_len, u64(1) << 20));
+        if (ReadFile(b.stdin, &b.input[b.in_len], room, &got, null) == 0 || got == 0)
+        {
+            return ("", false);
+        }
+        b.in_len += u64(got);
+    }
+    return ("", false);
+}
+
+fn consume_line(b: *Bridge, n: u64)
+{
+    let rest = b.in_len - n - 1;
+    for (i in 0..rest) { b.input[i] = b.input[n + 1 + i]; }
+    b.in_len = rest;
+}
+
+// ---------------------------------------------------------------------------
+// The editor's pipe
+
+fn connect(b: *Bridge) -> bool
+{
+    if (b.pipe != 0) { return true; }
+    var name: [64]u8 = undefined;
+    let p = tooling.pipe_name();
+    for (i in 0..len(p)) { name[i] = p[i]; }
+    name[len(p)] = 0;
+    // GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING
+    let h = CreateFileA(&name[0], 0xC0000000, 0, null, 3, 0, null);
+    if (h == INVALID || h == 0) { return false; }
+    b.pipe = h;
+    return true;
+}
+
+fn disconnect(b: *Bridge)
+{
+    if (b.pipe != 0) { CloseHandle(b.pipe); }
+    b.pipe = 0;
+}
+
+// Sends one request and waits for its reply line (into b.reply). False when the editor
+// is not there or went away.
+fn ask(b: *Bridge, arena: *mem.Arena, command: []const u8, args: []const u8) -> bool
+{
+    for (attempt in 0..2)
+    {
+        if (!connect(b)) { return false; }
+        b.next_id += 1;
+        var req = str.builder(arena, len(args) + 256);
+        str.append(&req, "{\"id\":");
+        str.append_uint(&req, b.next_id);
+        str.append(&req, ",\"command\":");
+        tooling.append_string(&req, command);
+        str.append(&req, ",\"args\":");
+        str.append(&req, select(len(args) > 0, args, "{}"));
+        str.append(&req, "}\n");
+        let text = str.text(&req);
+        var at: u64 = 0;
+        var sent = true;
+        while (at < len(text))
+        {
+            var wrote: u32 = 0;
+            let n = trunc(u32, min(len(text) - at, u64(1) << 20));
+            if (WriteFile(b.pipe, &text[at], n, &wrote, null) == 0)
+            {
+                sent = false;
+                break;
+            }
+            at += u64(wrote);
+        }
+        if (!sent)
+        {
+            disconnect(b);   // an editor that closed: try a new one once
+            continue;
+        }
+        // Its reply: the line with this id (an editor answers in order).
+        b.reply_len = 0;
+        var waited: u32 = 0;
+        while (true)
+        {
+            var avail: u32 = 0;
+            if (PeekNamedPipe(b.pipe, null, 0, null, &avail, null) == 0)
+            {
+                disconnect(b);
+                return false;
+            }
+            if (avail == 0)
+            {
+                Sleep(2);
+                waited += 2;
+                if (waited > 900000) { disconnect(b); return false; }   // 15 minutes
+                continue;
+            }
+            if (b.reply_len + u64(avail) > LINE_CAP) { disconnect(b); return false; }
+            var got: u32 = 0;
+            if (ReadFile(b.pipe, &b.reply[b.reply_len], avail, &got, null) == 0)
+            {
+                disconnect(b);
+                return false;
+            }
+            b.reply_len += u64(got);
+            if (b.reply_len > 0 && b.reply[b.reply_len - 1] == '\n') { return true; }
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// MCP
+
+fn send(b: *Bridge, text: []const u8)
+{
+    write_all(b.stdout, text);
+    write_all(b.stdout, "\n");
+}
+
+// The request's id as it was written (a number, or a string with its quotes).
+fn id_text(j: *const json.Json, arena: *mem.Arena) -> []const u8
+{
+    let t = json.get(j, 0, "id");
+    if (t == json.NONE) { return ""; }
+    if (json.is(j, t, .string))
+    {
+        var b = str.builder(arena, len(json.text_of(j, t)) + 8);
+        str.append_byte(&b, '"');
+        str.append(&b, json.text_of(j, t));
+        str.append_byte(&b, '"');
+        return str.text(&b);
+    }
+    return json.text_of(j, t);
+}
+
+fn respond(b: *Bridge, arena: *mem.Arena, id: []const u8, result: []const u8)
+{
+    var out = str.builder(arena, len(result) + len(id) + 64);
+    str.append(&out, "{\"jsonrpc\":\"2.0\",\"id\":");
+    str.append(&out, id);
+    str.append(&out, ",\"result\":");
+    str.append(&out, result);
+    str.append_byte(&out, '}');
+    send(b, str.text(&out));
+}
+
+fn respond_error(b: *Bridge, arena: *mem.Arena, id: []const u8, code: i64, message: []const u8)
+{
+    var out = str.builder(arena, len(message) + 128);
+    str.append(&out, "{\"jsonrpc\":\"2.0\",\"id\":");
+    str.append(&out, id);
+    str.append(&out, ",\"error\":{\"code\":");
+    str.append_int(&out, code);
+    str.append(&out, ",\"message\":");
+    tooling.append_string(&out, message);
+    str.append(&out, "}}");
+    send(b, str.text(&out));
+}
+
+fn tool_text(b: *Bridge, arena: *mem.Arena, id: []const u8, text: []const u8, error: bool)
+{
+    var r = str.builder(arena, len(text) * 2 + 128);
+    str.append(&r, "{\"content\":[{\"type\":\"text\",\"text\":");
+    tooling.append_string(&r, text);
+    str.append(&r, "}]");
+    if (error) { str.append(&r, ",\"isError\":true"); }
+    str.append_byte(&r, '}');
+    respond(b, arena, id, str.text(&r));
+}
+
+fn instructions() -> []const u8
+{
+    return "LaneEngine's editor, live. Call status first. Entities are named by the ids list_entities gives (or by name). Every edit is one undo step the user can take back with Ctrl+Z; batch makes several commands one step. Look at your work with set_camera and screenshot. Positions are in meters, y up; rotations in degrees. Materials are .lmat files (write_material); textures are PNGs (import_asset, write_texture). After changing the game's Lane code, call build_game: a working build reloads into Play. Tell the user what to try with notify_user. If no editor runs, call start_editor.";
+}
+
+fn tools_list(b: *Bridge, arena: *mem.Arena) -> []const u8
+{
+    var out = str.builder(arena, 256 << 10);
+    str.append(&out, "{\"tools\":[");
+    for (i in 0..len(b.tools))
+    {
+        if (i > 0) { str.append_byte(&out, ','); }
+        tooling.append_tool(&out, b.tools[i]);
+    }
+    str.append(
+        &out,
+        ",{\"name\":\"start_editor\",\"description\":\"Opens the LaneEngine editor (when none runs) on a project, and waits until it answers.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\",\"description\":\"A .lproject path (default: the editor's last project)\"}},\"required\":[]}}",
+    );
+    str.append(&out, "]}");
+    return str.text(&out);
+}
+
+fn start_editor(b: *Bridge, arena: *mem.Arena, project: []const u8) -> []const u8
+{
+    if (connect(b)) { return "An editor is already running"; }
+    // This exe is lane-out\mcp\mcp.exe: the editor is lane-out\editor\editor.exe.
+    var path: [520]u8 = undefined;
+    let n = u64(GetModuleFileNameA(null, &path[0], 520));
+    if (n == 0) { return "Cannot find this program's folder"; }
+    var cut = n;
+    var seps = 0;
+    while (cut > 0 && seps < 2)
+    {
+        cut -= 1;
+        if (path[cut] == '\\' || path[cut] == '/') { seps += 1; }
+    }
+    var cmd = str.builder(arena, 2048);
+    str.append_byte(&cmd, '"');
+    str.append(&cmd, path[0..cut]);
+    str.append(&cmd, "\\editor\\editor.exe\"");
+    if (len(project) > 0)
+    {
+        str.append(&cmd, " \"");
+        str.append(&cmd, project);
+        str.append_byte(&cmd, '"');
+    }
+    let line = str.text(&cmd);
+    let wide = mem.alloc(arena, u16, len(line) + 2);
+    let wn = MultiByteToWideChar(
+        65001,
+        0,
+        line.ptr,
+        trunc(i32, len(line)),
+        &wide[0],
+        trunc(i32, len(wide) - 1),
+    );
+    if (wn <= 0) { return "Bad path"; }
+    wide[u64(bitcast(u32, wn))] = 0;
+    var startup: [104]u8 = undefined;
+    for (i in 0..u64(104)) { startup[i] = 0; }
+    startup[0] = 104;
+    var info: [24]u8 = undefined;
+    for (i in 0..u64(24)) { info[i] = 0; }
+    // DETACHED_PROCESS: it outlives this server
+    if (CreateProcessW(null, &wide[0], null, null, 0, 0x8, null, null, &startup[0], &info[0]) == 0)
+    {
+        return "Could not start the editor (is it built? lane build --target editor)";
+    }
+    var process: u64 = 0;
+    var thread: u64 = 0;
+    for (k in 0..u64(8))
+    {
+        process |= u64(info[k]) << (k * 8);
+        thread |= u64(info[8 + k]) << (k * 8);
+    }
+    CloseHandle(thread);
+    CloseHandle(process);
+    for (i in 0..600)
+    {
+        Sleep(100);
+        if (connect(b)) { return ""; }
+    }
+    return "The editor started but did not answer within a minute";
+}
+
+fn call_tool(b: *Bridge, arena: *mem.Arena, j: *const json.Json, id: []const u8)
+{
+    let params = json.get(j, 0, "params");
+    var name: [64]u8 = undefined;
+    let n = tooling.string_into(j, json.get(j, params, "name"), name[..]);
+    let tool = name[0..n];
+    let args_t = json.get(j, params, "arguments");
+    var args: []const u8 = "{}";
+    if (args_t != json.NONE && json.is(j, args_t, .object)) { args = span_of(j, args_t); }
+    if (str.equal(tool, "start_editor"))
+    {
+        var proj: [520]u8 = undefined;
+        let pn = tooling.string_into(j, json.get(j, args_t, "project"), proj[..]);
+        let why = start_editor(b, arena, proj[0..pn]);
+        if (len(why) > 0 && !str.equal(why, "An editor is already running"))
+        {
+            tool_text(b, arena, id, why, true);
+            return;
+        }
+        tool_text(b, arena, id, select(len(why) > 0, why, "The editor is running"), false);
+        return;
+    }
+    let (_, known) = tooling.find_tool(b.tools, tool);
+    if (!known)
+    {
+        tool_text(b, arena, id, "No such tool", true);
+        return;
+    }
+    if (!ask(b, arena, tool, args))
+    {
+        tool_text(
+            b,
+            arena,
+            id,
+            "The LaneEngine editor is not running (or not answering). Call start_editor, or ask the user to open it.",
+            true,
+        );
+        return;
+    }
+    let line = b.reply[0..b.reply_len];
+    let (rj, ok) = json.parse(arena, line);
+    if (!ok)
+    {
+        tool_text(b, arena, id, "The editor's reply was not JSON", true);
+        return;
+    }
+    let (good, _) = tooling.bool_at(&rj, json.get(&rj, 0, "ok"));
+    if (!good)
+    {
+        var why: [4096]u8 = undefined;
+        let wn = tooling.string_into(&rj, json.get(&rj, 0, "error"), why[..]);
+        tool_text(b, arena, id, why[0..wn], true);
+        return;
+    }
+    let result_t = json.get(&rj, 0, "result");
+    let result = select(result_t != json.NONE, span_of(&rj, result_t), "{}");
+    let image_t = json.get(&rj, 0, "image");
+    var r = str.builder(arena, len(line) + 256);
+    str.append(&r, "{\"content\":[{\"type\":\"text\",\"text\":");
+    tooling.append_string(&r, result);
+    str.append_byte(&r, '}');
+    if (image_t != json.NONE)
+    {
+        str.append(&r, ",{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"");
+        str.append(&r, json.text_of(&rj, image_t));
+        str.append(&r, "\"}");
+    }
+    str.append(&r, "]}");
+    respond(b, arena, id, str.text(&r));
+}
+
+// A value's text as written: an object or array with its brackets.
+fn span_of(j: *const json.Json, t: u32) -> []const u8
+{
+    // (an object's or array's token runs from its opening bracket past its closing one)
+    let tok = j.tokens[t];
+    return j.text[u64(tok.start)..u64(tok.end)];
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(u64(1) << 30);
+    defer mem.arena_release(&arena);
+    var keep = mem.arena_reserve(u64(256) << 20);
+    defer mem.arena_release(&keep);
+    var b = Bridge{
+        stdin = GetStdHandle(-10),
+        stdout = GetStdHandle(-11),
+        stderr = GetStdHandle(-12),
+        input = mem.alloc(&keep, u8, LINE_CAP),
+        reply = mem.alloc(&keep, u8, LINE_CAP),
+        tools = tooling.tools(&keep),
+        ..
+    };
+    log(&b, "laneengine mcp: ready");
+    while (true)
+    {
+        let (line, ok) = read_line(&b);
+        if (!ok) { break; }
+        let n = len(line);
+        arena.used = 0;
+        let (j, parsed) = json.parse(&arena, line);
+        if (!parsed || !json.is(&j, 0, .object))
+        {
+            consume_line(&b, n);
+            continue;
+        }
+        var method: [64]u8 = undefined;
+        let mn = tooling.string_into(&j, json.get(&j, 0, "method"), method[..]);
+        let m = method[0..mn];
+        let id = id_text(&j, &arena);
+        if (len(id) == 0)
+        {
+            consume_line(&b, n);   // a notification: nothing to answer
+            continue;
+        }
+        if (str.equal(m, "initialize"))
+        {
+            var version: [32]u8 = undefined;
+            let vn = tooling.string_into(
+                &j,
+                json.get(&j, json.get(&j, 0, "params"), "protocolVersion"),
+                version[..],
+            );
+            var r = str.builder(&arena, 4096);
+            str.append(&r, "{\"protocolVersion\":");
+            var v: []const u8 = "2025-06-18";
+            if (vn > 0) { v = version[0..vn]; }
+            tooling.append_string(&r, v);
+            str.append(
+                &r,
+                ",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"laneengine\",\"version\":\"1.0\"},\"instructions\":",
+            );
+            tooling.append_string(&r, instructions());
+            str.append_byte(&r, '}');
+            respond(&b, &arena, id, str.text(&r));
+        }
+        else if (str.equal(m, "ping"))
+        {
+            respond(&b, &arena, id, "{}");
+        }
+        else if (str.equal(m, "tools/list"))
+        {
+            respond(&b, &arena, id, tools_list(&b, &arena));
+        }
+        else if (str.equal(m, "tools/call"))
+        {
+            call_tool(&b, &arena, &j, id);
+        }
+        else
+        {
+            respond_error(&b, &arena, id, -32601, "Method not found");
+        }
+        consume_line(&b, n);
+    }
+    disconnect(&b);
+    return 0;
+}
