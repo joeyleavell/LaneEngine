@@ -159,7 +159,9 @@ An agent plays through three tools, deterministically:
 - `game_state`: `playing`, `paused`, `scripted`, `tick`, `seconds`, `digest`, `summary`,
   `view` (the game's camera: eye, target, fov), `camera` (the editor's), and `values`,
   what the game shows tools through its `inspect` hook (player position, health, score,
-  flags; see eng/game's README). Prism Relay shows the player, the piece at hand, every
+  flags; see eng/game's README), and `sound`: the audio device, voices playing, the output's peak
+  and loudest peak since Play, and the game's sounds (voices started, `silent_plays` that found no
+  sound, lookups and `unresolved` ones, the last `warning`). A silent game shows why there. Prism Relay shows the player, the piece at hand, every
   mirror, crystal and door; Lantern Run the player, fuel, phase and nearest shade.
 
 `stop` ends Play and puts the scene back. A session that solves Prism Relay's first chamber

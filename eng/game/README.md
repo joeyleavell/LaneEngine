@@ -53,6 +53,12 @@ game.play_emitter(s.audio, door);                                           // a
 game.set_listener(s.audio, { position = head, forward = look, .. });        // this frame only
 ~~~
 
+A sound the host cannot load when it is looked up (the editor binds a game while its asset
+database is still reading the project) comes back deferred: the host looks it up again when it
+plays. One that never loads plays nothing, and the host counts it (`SoundHost.stats`: `finds`,
+`unresolved`, `silent_plays`, `loudest`) and tells it once (`Resolver.warn`: the editor's status
+bar and log, the player's console); the editor's `game_state` shows them as `sound`.
+
 Any `audio.PlayParams` work (volume, pitch, looping, group, fade-in, 3D: position, radius,
 cone, Doppler; [eng.audio](../audio/README.md#3d)). Sounds are presentation: they never
 change the game's state, so digests and replays do not depend on them.

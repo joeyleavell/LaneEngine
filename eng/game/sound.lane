@@ -42,9 +42,11 @@ pub const NO_SOUND = audio.Sound{ id = 0 };
 pub fn no_voice() -> audio.Voice { return { index = audio.NO_VOICE, generation = 0 }; }
 
 // The sound of a project file ("assets/sounds/shot.wav", relative to the
-// project's folder), loaded the first time it is asked for. A missing file
-// is NO_SOUND, which plays nothing. Look sounds up once (in configure) and
-// keep them.
+// project's folder), loaded the first time it is asked for. Look sounds up once (in
+// bind_audio or configure) and keep them. A file the host cannot load yet (the editor's
+// asset database still reading the project when the game is bound) gives a deferred
+// sound that loads when it first plays; one that never loads plays nothing, counts in the
+// host's stats and is named in its warning. NO_SOUND only without audio or a path.
 pub fn find_sound(a: *const Audio, path: []const u8) -> audio.Sound
 {
     if (a == null) { return NO_SOUND; }
@@ -55,8 +57,8 @@ pub fn find_sound(a: *const Audio, path: []const u8) -> audio.Sound
 // with index audio.NO_VOICE when muted, every voice is busy or there is no sound.
 pub fn play_sound(a: *const Audio, s: audio.Sound, p: audio.PlayParams) -> audio.Voice
 {
-    if (a == null || s.id == 0) { return no_voice(); }
-    return a.play(a.host, s, p);
+    if (a == null) { return no_voice(); }
+    return a.play(a.host, s, p);   // the host counts plays of NO_SOUND (stats.silent_plays)
 }
 
 // A 3D one-shot at `position`.
@@ -120,7 +122,14 @@ pub struct Resolver
 {
     state: *void,
     resolve: fn (*void, *audio.Audio, []const u8) -> audio.Sound,
+    // Told once about each sound that does not play (no such sound, or no audio device):
+    // a host shows it (the editor's log and status bar, the player's console). null: quiet.
+    warn: fn (*void, []const u8) = null,
 }
+
+// Sounds a game asked for that did not load yet: found by path when they first play.
+pub const MAX_DEFERRED: u32 = 128;
+pub const DEFERRED: u32 = 0x80000000;   // a Sound id with this bit is a deferred lookup
 
 pub struct SoundHost
 {
@@ -147,6 +156,25 @@ pub struct SoundHost
     eye: f32x3,
     has_eye: bool,
     stats: SoundStats,
+    // Deferred lookups: each one's path, what it resolved to (0: not yet), whether its
+    // failure was told.
+    deferred_path: []u8,   // MAX_DEFERRED paths of up to 160 bytes, one after another
+    deferred_len: [128]u32,
+    deferred_sound: [128]u32,
+    deferred_warned: [128]bool,
+    deferred_count: u32,
+    warned_device: bool,
+    // Warnings told (also through Resolver.warn): how many, and the last one's text, for
+    // hosts that poll (the editor's status bar).
+    warnings: u32,
+    last_warning: [240]u8,
+    last_warning_len: u32,
+}
+
+// The last warning the host told ("" for none); `warnings` counts them.
+pub fn last_warning(h: *const SoundHost) -> []const u8
+{
+    return h.last_warning[0..u64(h.last_warning_len)];
 }
 
 pub struct SoundStats
@@ -154,6 +182,21 @@ pub struct SoundStats
     plays: u32,      // voices started since start_play
     emitters: u32,   // emitters playing
     missing: u32,    // emitters whose sound did not resolve
+    // The game's sounds (find_sound, play_sound): lookups, those that found nothing, and
+    // plays that went nowhere because their sound is NO_SOUND. A game that plays and is
+    // silent shows here first.
+    finds: u32,
+    unresolved: u32,
+    silent_plays: u32,
+    last_unresolved: [160]u8,   // the path of the last lookup that found nothing
+    last_unresolved_len: u32,
+    loudest: f32,               // the output's highest peak since start_play (play_frame)
+}
+
+// The path of the last lookup that found nothing ("" when none did).
+pub fn last_unresolved(st: *const SoundStats) -> []const u8
+{
+    return st.last_unresolved[0..u64(st.last_unresolved_len)];
 }
 
 pub const STOP_FADE: f32 = 0.05;   // seconds: Stop fades every voice out this fast
@@ -193,6 +236,8 @@ pub fn make_sound_host(arena: *mem.Arena, cap: u32, mixer: *audio.Audio, r: Reso
         eye = f32x3(0.0),
         has_eye = false,
         stats = { .. },
+        deferred_path = mem.alloc(arena, u8, u64(MAX_DEFERRED) * 160),
+        ..
     };
     for (i in 0..audio.MAX_VOICES) { h.started[i] = no_voice(); }
     return h;
@@ -205,8 +250,64 @@ fn live(h: *const SoundHost) -> bool { return h.mixer != null && !h.muted; }
 fn host_find(p: *void, path: []const u8) -> audio.Sound
 {
     let h = me(p);
+    h.stats.finds += 1;
     if (h.mixer == null || len(path) == 0) { return NO_SOUND; }
-    return h.resolver.resolve(h.resolver.state, h.mixer, path);
+    let found = h.resolver.resolve(h.resolver.state, h.mixer, path);
+    if (found.id != 0) { return found; }
+    note_unresolved(h, path);
+    // not loadable now: a deferred sound, looked up again when it first plays
+    let k = h.deferred_count;
+    if (k >= MAX_DEFERRED || len(path) > 160) { return NO_SOUND; }
+    for (i in 0..len(path)) { h.deferred_path[u64(k) * 160 + i] = path[i]; }
+    h.deferred_len[k] = trunc(u32, len(path));
+    h.deferred_sound[k] = 0;
+    h.deferred_warned[k] = false;
+    h.deferred_count += 1;
+    return { id = DEFERRED | k };
+}
+
+fn warn(h: *SoundHost, text: []const u8)
+{
+    let n = min(len(text), u64(240));
+    for (i in 0..n) { h.last_warning[i] = text[i]; }
+    h.last_warning_len = trunc(u32, n);
+    h.warnings += 1;
+    if (h.resolver.warn != null) { h.resolver.warn(h.resolver.state, text); }
+}
+
+// A deferred sound resolved now if it can be: the sound, or 0 (told once; it is asked
+// again at every play, so one that finishes loading plays from then on).
+fn resolve_deferred(h: *SoundHost, id: u32) -> u32
+{
+    let k = id & ~DEFERRED;
+    if (k >= h.deferred_count) { return 0; }
+    if (h.deferred_sound[k] != 0) { return h.deferred_sound[k]; }
+    let at = u64(k) * 160;
+    let path = h.deferred_path[at..at + u64(h.deferred_len[k])];
+    let found = h.resolver.resolve(h.resolver.state, h.mixer, path);
+    h.deferred_sound[k] = found.id;
+    if (found.id == 0 && !h.deferred_warned[k])
+    {
+        h.deferred_warned[k] = true;
+        var b: [240]u8 = undefined;
+        var n: u64 = 0;
+        let head = "No sound for ";
+        let tail =
+            " yet: not loaded (still loading, or no such .wav: bake its .lproc or check the path)";
+        for (i in 0..len(head)) { b[n] = head[i]; n += 1; }
+        for (i in 0..len(path)) { if (n < 240) { b[n] = path[i]; n += 1; } }
+        for (i in 0..len(tail)) { if (n < 240) { b[n] = tail[i]; n += 1; } }
+        warn(h, b[0..n]);
+    }
+    return found.id;
+}
+
+fn note_unresolved(h: *SoundHost, path: []const u8)
+{
+    h.stats.unresolved += 1;
+    let n = min(len(path), u64(160));
+    for (i in 0..n) { h.stats.last_unresolved[i] = path[i]; }
+    h.stats.last_unresolved_len = trunc(u32, n);
 }
 
 fn remember(h: *SoundHost, v: audio.Voice)
@@ -219,8 +320,15 @@ fn remember(h: *SoundHost, v: audio.Voice)
 fn host_play(p: *void, s: audio.Sound, params: audio.PlayParams) -> audio.Voice
 {
     let h = me(p);
-    if (!live(h) || s.id == 0) { return no_voice(); }
-    let v = audio.play(h.mixer, s, params);
+    if (!live(h)) { return no_voice(); }
+    var id = s.id;
+    if ((id & DEFERRED) != 0) { id = resolve_deferred(h, id); }
+    if (id == 0)
+    {
+        h.stats.silent_plays += 1;
+        return no_voice();
+    }
+    let v = audio.play(h.mixer, { id = id }, params);
     remember(h, v);
     return v;
 }
@@ -323,8 +431,20 @@ pub fn start_play(h: *SoundHost, w: *const scene.World)
 {
     h.world = w;
     h.playing = true;
+    if (h.mixer == null && !h.muted && !h.warned_device)
+    {
+        h.warned_device = true;
+        warn(h, "Play has no sound: no audio device opened");
+    }
     h.has_eye = false;
+    // the game's lookups happened when it was bound (before Play): they stay
+    let kept = h.stats;
     h.stats = { .. };
+    h.stats.finds = kept.finds;
+    h.stats.unresolved = kept.unresolved;
+    h.stats.last_unresolved = kept.last_unresolved;
+    h.stats.last_unresolved_len = kept.last_unresolved_len;
+    h.last_warning_len = 0;   // a new Play tells its own (each sound's failure is told once)
     bits.clear_all(&h.has_voice);
     var it = bits.iter(&w.has_sound);
     while (bits.next(&it))
@@ -343,6 +463,11 @@ pub fn start_play(h: *SoundHost, w: *const scene.World)
 // whose entity went away stopped. `dt` is the frame's seconds (velocities).
 pub fn play_frame(h: *SoundHost, eye: f32x3, forward: f32x3, up: f32x3, dt: f32)
 {
+    if (h.mixer != null)
+    {
+        let pk = audio.stats(h.mixer).peak;
+        h.stats.loudest = max(h.stats.loudest, max(pk.x, pk.y));
+    }
     if (!h.playing || h.mixer == null) { return; }
     let w = h.world;
     let step = max(dt, 0.001);
