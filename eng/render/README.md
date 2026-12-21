@@ -27,7 +27,7 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one Lane m
 | `shaders/common` | Fullscreen triangle and stage types, view transforms, reprojection and sRGB conversion | yes |
 | `shaders/deferred` | `gbuffer.lane` writes material attributes. `shade.lane` reads them and evaluates `brdf.lane` in the frame graph's `compose` pass | yes, light falloff tested |
 | `shaders/clustered` | `light_cull.lane` compacts visible lights and `clusters.lane` assigns them to clusters. `common.lane` maps pixels and depths to clusters | yes, tested |
-| `shaders/ssr` | Stochastic reflections, spatial and temporal resolve, HDR composite and downsampling | yes, coordinates tested |
+| `shaders/ssr` | Shared Hi-Z tracing, stochastic reflections, diffuse GI and HDR filtering | yes, coordinates tested |
 | `shaders/ao` | Ground-truth ambient occlusion in `gtao.lane`, its prefiltered depth levels in `depth.lane` and history accumulation in `temporal.lane` | yes, projection tested |
 | `shaders/aa` | Spatial and temporal anti-aliasing in `fxaa.lane`, `smaa.lane` and `taa.lane` | yes |
 | `shaders/post` | `bloom.lane` runs the reduction and reconstruction passes and calls `tonemap.lane` for display through the same pipeline | yes |
@@ -132,7 +132,7 @@ local_select    compute    one workgroup: the shadowed lights in view, their til
 local_cull      compute    every object × scheduled tiles → the local atlas's draws (an atomic append)
 gbuffer         graphics   albedo, normal, material, depth ← one indirect multi-draw, `count` draws
 depth_range     compute    per 64² tile, the nearest and farthest covered depth → stats (the split range)
-ao_depth        compute    depth → weighted linear AO depths and nearest reverse Z for SSR in separate R32F images
+ao_depth        compute    depth → weighted linear AO depths and nearest reverse Z for SSR and SSGI in separate R32F images
 shadow × 4      graphics   the shadow atlas, one quarter per cascade ← the cascade's draws, positions only
 local_shadow    graphics   the local atlas, scheduled tiles in one indirect multi-draw, positions only
 gtao            graphics   depth, normals, STBN and the depth levels -> visibility and view depth
@@ -371,6 +371,40 @@ its own shaders and pipelines that only tools import. It hooks in through
 in place of `tonemap` (bloom and TAA off) that reads the frame's targets
 (`render.ViewInputs`) and writes the SDR image. A build that never sets one
 compiles none of it and records the same frame as before.
+
+### Screen-space diffuse global illumination
+
+Enable `Lighting.ssgi` for one diffuse bounce. The default is off. The editor
+saves the setting as `environment.ssgi`. Press **G** in the sample viewer to
+toggle it. With the Sponza model installed, compare the same view and run
+the full camera path with these commands.
+
+```
+lane-out/sponza/sponza.exe --view 4 --shot off.ppm
+lane-out/sponza/sponza.exe --view 4 --ssgi --shot on.ppm
+lane-out/sponza/sponza.exe --ssgi --bench
+```
+
+The approach follows [Shubham Sachdeva's screen-space diffuse GI](https://gamehacker1999.github.io/posts/SSGI/).
+It shares the nearest-depth pyramid and traversal with SSR. One cosine-weighted
+ray per 2×2 block rotates through the four receiver pixels using two shifted
+STBN samples. A hit reads current HDR lighting before either screen-space
+effect or fog. This avoids recursively accumulating light. The source includes
+specular highlights, so the trace limits peak radiance to 16 while retaining hue.
+
+A half-resolution 5×5 bilateral filter combines radiance and hit coverage.
+Velocity reprojects the receiver into the previous half-resolution image.
+Each of the four bilinear taps is checked against stored view depth and normal.
+Variance clipping and a 10–20 frame history limit bound stale light. A 3×3
+joint bilateral upsample applies the receiver's diffuse albedo. Hit coverage
+replaces the corresponding diffuse probe contribution, accounting for the
+same material occlusion and GTAO as deferred lighting. Misses keep the probe.
+Metallic surfaces receive no diffuse bounce. SSR runs afterwards when enabled.
+
+Only visible surfaces can contribute. Occlusion changes and screen edges can
+change the bounce as the camera moves. Use the GPU profiler's SSGI passes
+to time trace, temporal filtering and composite. The depth pass is shared
+with AO and SSR and excluded from the sample's SSGI total.
 
 ### Stochastic screen-space reflections
 
