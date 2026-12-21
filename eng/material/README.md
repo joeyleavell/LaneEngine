@@ -15,6 +15,7 @@ and LOD); the 128-byte rows are for them, in Phase 4.
 | `Budgets`, `HARD`, `check_budgets`, `worst_case` | `material.lane` |
 | `Registry`: `init` (built-ins), `register`, `register_geometry`, `retire`, `retire_all`, `slot_of`, `pipelines` | `material.lane` |
 | The Volume domain: `VolumeInput`, `VolumeOutput`, `Noise`, `perlin_worley`, `smoothstep` | `volume.lane` |
+| The Post Process domain: `Payload`, `payload`, `post_pixel` | `post.lane` |
 | Libraries: `Library`, `budgets`, `volume`, `volume_stage`, `definition`, `volume_cases`; instances (`instance`, `set_floats`); loading (`Loaded`, `load_current`, `load_library`, `load_entry`) | `library.lane` |
 
 ## Parameters
@@ -93,6 +94,8 @@ its `project.lane`, whose root exports `@export pub fn lane_materials(lib: *mate
   that does not fit, two volumes with one case, volumes without a stage) leaves the loaded one
   in place, and that build is not tried again (`refused_id`). `render.set_volume_stage` makes
   the new pipeline; the one before is destroyed once no frame in flight uses it.
+
+- **A post-process material** is a parameter struct and a fragment stage of the library that runs with the engine's vertex stage (`eng.render.shaders.post`'s `material_vs`): the same uniform parameters (the lighting header, the point's `color`, `depth`, `normal`, a sampler) with its own struct last, where the engine pushes the instance's 96 bytes (`Payload`). `material.post(T, lib, name, defaults, hdr, gpu.spirv(stage), gpu.stage_info(stage).name)` registers it; `hdr` stages run after lighting or before tone mapping, the others after tone mapping. Each is a pipeline (`render.set_post_stage`, at its slot); a scene's chain (`scene.PostChain`, `World.post`) says which run where, in order, with their parameters (`render.set_post_chain`): at most 4 per point and 8 in all.
 
 **Hosts.** The editor (`editor/materials.lane`) and the player (`eng/player`) load the
 project's library before its scene, build it in the background (the editor), and bind a
