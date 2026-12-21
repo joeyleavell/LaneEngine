@@ -1,0 +1,556 @@
+// eng.material: material definitions, instances and the bounded shader registry.
+// The design and its budgets are docs/materials/PROPOSAL.md.
+//
+// A definition is Lane code: a parameter struct whose fields carry attributes
+// (@range, @label, @color, @texture, @coverage, @category, @tooltip) and an
+// evaluation function for its domain. describe() reflects the struct into a
+// Schema at compile time. An instance is one Row: a 32-byte header and the
+// parameter struct's bytes as its 96-byte payload.
+//
+// The Registry gives each definition a slot in its domain, refuses what goes
+// over the domain's budget, and counts the pipelines the registered set costs
+// with the proposal's formula (pipelines()); worst_case() is the formula at a
+// set of budgets.
+//
+// Phase 1 (this module today): the layouts, schemas, the registry and the
+// pipeline accounting. The renderer still draws data.Material rows; slot 0 of
+// each domain is the engine's built-in.
+
+import std.meta;
+import std.str;
+
+// ---------------------------------------------------------------------------
+// Rows
+
+pub const ROW_BYTES: u32 = 128;
+pub const HEADER_BYTES: u32 = 32;
+pub const PAYLOAD: u32 = 96;       // parameter bytes per instance
+pub const MAX_TEXTURES: u32 = 8;   // texture parameters per definition
+pub const MAX_PARAMS: u32 = 32;    // parameters per definition
+
+pub enum Domain : u3 { surface, volume, post, decal, light_function, sky, ui, reserved }
+pub const DOMAINS: u32 = 8;
+
+pub enum Coverage : u2 { opaque, masked }
+
+pub packed struct RowInfo : u32
+{
+    slot: u5,       // the definition's slot in its domain (HARD.surface at most)
+    domain: u3,     // Domain
+    coverage: u2,   // Coverage
+    two_sided: u1,
+    geometry: u4,   // geometry program (HARD.geometry at most)
+    live: u1,       // 0: a free row, drawn as its domain's fallback
+    cutoff: u8,     // alpha cutoff x 255, for the masked coverage
+    _: u8,
+}
+
+// A KHR_texture_transform for one texture: scale and offset as half pairs.
+pub struct MapUV
+{
+    scale: u32 = 0x3C003C00,
+    offset: u32 = 0,
+    rotation: f32 = 0.0,
+}
+
+pub struct Header
+{
+    info: RowInfo,
+    coverage_map: u16,      // bindless image of the @coverage texture (0: none)
+    coverage_sampler: u8,
+    coverage_channel: u8,   // which channel is the coverage (3: alpha)
+    coverage_uv: MapUV,     // that texture's UV transform
+    revision: u32,          // the definition's schema revision, for reload checks
+    object_data: u32,       // reserved (per-object data, PROPOSAL.md D2)
+    _pad: u32,
+}
+
+pub struct Row
+{
+    header: Header,
+    payload: [24]u32,   // the parameter struct's bytes
+}
+
+// A texture parameter: a bindless image index, a sampler index and which UV
+// transform of the row it uses.
+pub packed struct Texture : u32
+{
+    image: u16,
+    sampler: u8,
+    uv: u8,
+}
+
+// ---------------------------------------------------------------------------
+// Schemas
+
+pub enum ParamKind : u8 { float, int, uint, bool, vec2, vec3, vec4, color3, color4, texture }
+pub enum TextureKind : u8 { none, srgb, linear, normal }
+
+pub struct Param
+{
+    name: []const u8,       // the field's name: the stable id in files
+    label: []const u8,      // @label, else the name
+    category: []const u8,   // @category, else ""
+    tooltip: []const u8,    // @tooltip, else ""
+    kind: ParamKind,
+    texture: TextureKind,   // @texture("srgb" | "linear" | "normal")
+    coverage: bool,         // @coverage: the masked coverage reads this texture's alpha
+    offset: u32,            // byte offset in the payload
+    size: u32,
+    lo: f32,                // @range, else 0 and 1
+    hi: f32,
+}
+
+pub struct Schema
+{
+    name: []const u8,
+    params: [MAX_PARAMS]Param,
+    count: u32,
+    size: u32,         // bytes of the parameter struct
+    textures: u32,
+    coverage: i32,     // the @coverage parameter, or -1
+    defaults: [PAYLOAD]u8,
+    why: []const u8,   // what describe refused, if it did
+}
+
+fn refuse(out: *Schema, why: []const u8) -> bool
+{
+    out.why = why;
+    return false;
+}
+
+fn kind_of(type_name: []const u8, color: bool) -> (ParamKind, bool)
+{
+    if (str.equal(type_name, "f32")) { return (.float, true); }
+    if (str.equal(type_name, "i32")) { return (.int, true); }
+    if (str.equal(type_name, "u32")) { return (.uint, true); }
+    if (str.equal(type_name, "bool")) { return (.bool, true); }
+    if (str.equal(type_name, "f32x2")) { return (.vec2, true); }
+    if (str.equal(type_name, "f32x3"))
+    {
+        return (select(color, ParamKind.color3, ParamKind.vec3), true);
+    }
+    if (str.equal(type_name, "f32x4"))
+    {
+        return (select(color, ParamKind.color4, ParamKind.vec4), true);
+    }
+    if (str.equal(type_name, "Texture")) { return (.texture, true); }
+    return (.float, false);
+}
+
+fn texture_kind(s: []const u8) -> (TextureKind, bool)
+{
+    if (str.equal(s, "srgb")) { return (.srgb, true); }
+    if (str.equal(s, "linear")) { return (.linear, true); }
+    if (str.equal(s, "normal")) { return (.normal, true); }
+    return (.none, false);
+}
+
+// T's parameters, from its fields and their attributes, into `out`. False, with
+// the reason in out.why, when T does not fit a row or uses a field type a
+// material cannot have.
+pub fn describe(comptime T: type, name: []const u8, defaults: *const T, out: *Schema) -> bool
+{
+    out.name = name;
+    out.count = 0;
+    out.textures = 0;
+    out.coverage = -1;
+    out.why = "";
+    if (meta.kind(T) != .struct_) { return refuse(out, "parameters are a struct"); }
+    if (size_of(T) > u64(PAYLOAD))
+    {
+        return refuse(out, "parameters over 96 bytes (a row's payload)");
+    }
+    if (meta.field_count(T) > u64(MAX_PARAMS)) { return refuse(out, "more than 32 parameters"); }
+    comptime for (i in 0..meta.field_count(T))
+    {
+        let type_name = meta.type_name(meta.field_type(T, i));
+        let (kind, known) = kind_of(type_name, meta.has_attr(T, i, "color"));
+        if (!known)
+        {
+            return refuse(
+                out,
+                "a parameter is not f32, i32, u32, bool, f32x2, f32x3, f32x4 or material.Texture",
+            );
+        }
+        var p = Param{
+            name = meta.field_name(T, i),
+            label = meta.field_name(T, i),
+            category = "",
+            tooltip = "",
+            kind = kind,
+            texture = .none,
+            coverage = false,
+            offset = trunc(u32, meta.field_offset(T, i)),
+            size = trunc(u32, size_of(meta.field_type(T, i))),
+            lo = 0.0,
+            hi = 1.0,
+        };
+        comptime if (meta.has_attr(T, i, "label"))
+        {
+            p.label = meta.attr(T, i, "label", 0, []const u8);
+        }
+        comptime if (meta.has_attr(T, i, "category"))
+        {
+            p.category = meta.attr(T, i, "category", 0, []const u8);
+        }
+        comptime if (meta.has_attr(T, i, "tooltip"))
+        {
+            p.tooltip = meta.attr(T, i, "tooltip", 0, []const u8);
+        }
+        comptime if (meta.has_attr(T, i, "range"))
+        {
+            p.lo = f32(meta.attr(T, i, "range", 0, f32));
+            p.hi = f32(meta.attr(T, i, "range", 1, f32));
+        }
+        if (kind == .texture)
+        {
+            out.textures += 1;
+            p.texture = .srgb;
+            comptime if (meta.has_attr(T, i, "texture"))
+            {
+                let (tk, ok) = texture_kind(meta.attr(T, i, "texture", 0, []const u8));
+                if (!ok) { return refuse(out, "@texture is \"srgb\", \"linear\" or \"normal\""); }
+                p.texture = tk;
+            }
+            comptime if (meta.has_attr(T, i, "coverage"))
+            {
+                if (out.coverage >= 0) { return refuse(out, "more than one @coverage texture"); }
+                p.coverage = true;
+                out.coverage = bitcast(i32, out.count);
+            }
+        }
+        else
+        {
+            comptime if (meta.has_attr(T, i, "coverage"))
+            {
+                return refuse(out, "@coverage is for a texture parameter");
+            }
+        }
+        out.params[out.count] = p;
+        out.count += 1;
+    }
+    if (out.textures > MAX_TEXTURES) { return refuse(out, "more than 8 texture parameters"); }
+    out.size = trunc(u32, size_of(T));
+    for (k in 0..PAYLOAD) { out.defaults[k] = 0; }
+    let bytes = slice(ptr_cast(u8, defaults), size_of(T));
+    for (k in 0..size_of(T)) { out.defaults[k] = bytes[k]; }
+    return true;
+}
+
+// The parameter called `name`, or -1.
+pub fn find(s: *const Schema, name: []const u8) -> i32
+{
+    for (k in 0..s.count)
+    {
+        if (str.equal(s.params[k].name, name)) { return bitcast(i32, k); }
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Budgets
+
+pub struct Budgets
+{
+    surface: u32 = 16,        // surface definitions, Standard Surface included
+    geometry: u32 = 8,        // geometry programs, rigid and rigid_masked included
+    volume: u32 = 8,          // volume definitions, Standard Volume included
+    post: u32 = 16,           // post-process definitions
+    post_passes: u32 = 8,     // active post passes in all
+    post_per_point: u32 = 4,
+    instances: u32 = 16384,   // GPU rows
+}
+
+// The engine's maxima: a project's budgets are checked against these.
+pub const HARD = Budgets{
+    surface = 32,
+    geometry = 16,
+    volume = 16,
+    post = 32,
+    post_passes = 16,
+    post_per_point = 8,
+    instances = 65536,
+};
+
+// The engine's pipelines that never depend on a material (PROPOSAL.md §7.1: eng.render's
+// 49 less gbuffer x 2, shadow x 2, local shadow x 2, ids and fog_inject).
+pub const ENGINE_PIPELINES: u32 = 41;
+
+// Depth pass classes a geometry program has a pipeline for: sun cascades and the
+// local atlas, and the editor's picking ids.
+pub fn depth_classes(editor: bool) -> u32 { return select(editor, u32(3), u32(2)); }
+
+// Why budgets are refused (empty: they hold).
+pub fn check_budgets(b: Budgets) -> []const u8
+{
+    if (b.surface < 1 || b.surface > HARD.surface) { return "surface budget outside 1..32"; }
+    if (b.geometry < 2 || b.geometry > HARD.geometry) { return "geometry budget outside 2..16"; }
+    if (b.volume < 1 || b.volume > HARD.volume) { return "volume budget outside 1..16"; }
+    if (b.post > HARD.post) { return "post budget over 32"; }
+    if (b.post_passes > HARD.post_passes) { return "post pass budget over 16"; }
+    if (b.post_per_point > HARD.post_per_point) { return "post passes per point over 8"; }
+    if (b.instances < 1024 || b.instances > HARD.instances)
+    {
+        return "instances outside 1024..65536";
+    }
+    return "";
+}
+
+// The most pipelines materials can cost at budgets `b`:
+//   2S (two coverage modes per surface definition) + G x D + 2 (volume injection) + Q.
+pub fn worst_case(b: Budgets, editor: bool) -> u32
+{
+    return 2 * b.surface + b.geometry * depth_classes(editor) + 2 + b.post;
+}
+
+// ---------------------------------------------------------------------------
+// The registry
+
+pub const NAME_CAP: u32 = 48;
+
+pub enum PostClass : u8 { hdr, sdr }
+
+// What a definition asks of the renderer, which sets its pipelines.
+pub struct Features
+{
+    domain: Domain,
+    masked: bool = false,     // surface: has the masked coverage mode too (2 G-buffer pipelines)
+    geometry: u32 = 0,        // surface: its geometry program (0 rigid, 1 rigid_masked, ...)
+    post: PostClass = .hdr,   // post: the kind of point it runs at
+}
+
+pub struct Slot
+{
+    live: bool,
+    name: [NAME_CAP]u8,
+    name_len: u32,
+    features: Features,
+    generation: u32,   // bumped when a reload replaces the implementation
+}
+
+pub struct Registry
+{
+    budgets: Budgets,
+    editor: bool,
+    surface: [32]Slot,    // HARD.surface
+    geometry: [16]Slot,   // HARD.geometry
+    volume: [16]Slot,     // HARD.volume
+    post: [32]Slot,       // HARD.post
+    message: [160]u8,
+    message_len: u32,
+}
+
+fn slots(r: *Registry, d: Domain) -> []Slot
+{
+    switch (d)
+    {
+        case .surface: { return r.surface[..]; }
+        case .volume: { return r.volume[..]; }
+        case .post: { return r.post[..]; }
+        case .decal, .light_function, .sky, .ui, .reserved: { return r.post[0..0]; }
+    }
+    return r.post[0..0];
+}
+
+fn budget_of(r: *const Registry, d: Domain) -> u32
+{
+    switch (d)
+    {
+        case .surface: { return r.budgets.surface; }
+        case .volume: { return r.budgets.volume; }
+        case .post: { return r.budgets.post; }
+        case .decal, .light_function, .sky, .ui, .reserved: { return 0; }
+    }
+    return 0;
+}
+
+fn say(r: *Registry, parts: []const []const u8)
+{
+    var n: u32 = 0;
+    for (k in 0..len(parts))
+    {
+        for (i in 0..len(parts[k]))
+        {
+            if (n < 160) { r.message[n] = parts[k][i]; n += 1; }
+        }
+    }
+    r.message_len = n;
+}
+
+// The last refusal's reason.
+pub fn message(r: *const Registry) -> []const u8 { return r.message[0..r.message_len]; }
+
+fn named(s: *const Slot, name: []const u8) -> bool
+{
+    return s.live && str.equal(s.name[0..s.name_len], name);
+}
+
+fn fill(s: *Slot, name: []const u8, f: Features)
+{
+    let n = min(len(name), u64(NAME_CAP));
+    for (i in 0..n) { s.name[i] = name[i]; }
+    s.name_len = trunc(u32, n);
+    s.features = f;
+    s.live = true;
+}
+
+// A registry with the engine's built-ins in slot 0 of each domain: Standard Surface
+// (opaque and masked, rigid), Standard Volume, and the geometry programs rigid and
+// rigid_masked. False, with the reason, when `b` does not hold (check_budgets).
+pub fn init(r: *Registry, b: Budgets, editor: bool) -> bool
+{
+    r.budgets = b;
+    r.editor = editor;
+    r.message_len = 0;
+    for (k in 0..32) { r.surface[k] = { .. }; r.post[k] = { .. }; }
+    for (k in 0..16) { r.geometry[k] = { .. }; r.volume[k] = { .. }; }
+    let why = check_budgets(b);
+    if (len(why) > 0)
+    {
+        let bad_budgets: [1][]const u8 = [why];
+
+        say(r, bad_budgets[..]);
+        return false;
+    }
+    fill(&r.surface[0], "standard_surface", { domain = .surface, masked = true, geometry = 0 });
+    fill(&r.volume[0], "standard_volume", { domain = .volume });
+    fill(&r.geometry[0], "rigid", { domain = .surface });
+    fill(&r.geometry[1], "rigid_masked", { domain = .surface });
+    return true;
+}
+
+// The slot of definition `name` in domain d, or -1.
+pub fn slot_of(r: *Registry, d: Domain, name: []const u8) -> i32
+{
+    let s = slots(r, d);
+    for (k in 0..len(s))
+    {
+        if (named(&s[k], name)) { return trunc(i32, k); }
+    }
+    return -1;
+}
+
+// A geometry program: its index, a new one when the budget allows. -1 when not.
+pub fn register_geometry(r: *Registry, name: []const u8) -> i32
+{
+    for (k in 0..u32(16))
+    {
+        if (named(&r.geometry[k], name)) { return bitcast(i32, k); }
+    }
+    for (k in 0..min(r.budgets.geometry, u32(16)))
+    {
+        if (!r.geometry[k].live)
+        {
+            fill(&r.geometry[k], name, { domain = .surface });
+            return bitcast(i32, k);
+        }
+    }
+    let geometry_full: [3][]const u8 = [
+        "geometry program \"",
+        name,
+        "\": the geometry budget is full; raise Budgets.geometry (hard maximum 16) or remove one",
+    ];
+
+    say(r, geometry_full[..]);
+    return -1;
+}
+
+// Definition `name`'s slot: the slot it had (a reload replaces the implementation
+// there: generation + 1), else the lowest free slot within the domain's budget.
+// -1, with the reason in message(r), when the domain is full or the features are
+// not the domain's.
+pub fn register(r: *Registry, name: []const u8, f: Features) -> i32
+{
+    let d = f.domain;
+    let s = slots(r, d);
+    if (len(s) == 0)
+    {
+        let unavailable: [3][]const u8 = [
+            "material \"",
+            name,
+            "\": its domain is not available yet",
+        ];
+
+        say(r, unavailable[..]);
+        return -1;
+    }
+    if (d == .surface && (f.geometry >= 16 || !r.geometry[f.geometry].live))
+    {
+        let no_geometry: [3][]const u8 = [
+            "material \"",
+            name,
+            "\": its geometry program is not registered",
+        ];
+
+        say(r, no_geometry[..]);
+        return -1;
+    }
+    for (k in 0..len(s))
+    {
+        if (named(&s[k], name))
+        {
+            s[k].features = f;
+            s[k].generation += 1;
+            return trunc(i32, k);
+        }
+    }
+    let budget = min(budget_of(r, d), trunc(u32, len(s)));
+    for (k in 0..budget)
+    {
+        if (!s[k].live)
+        {
+            fill(&s[k], name, f);
+            return bitcast(i32, k);
+        }
+    }
+    let domain_full: [3][]const u8 = [
+        "material \"",
+        name,
+        "\": the domain's budget is full; raise its Budgets field (hard maximum in material.HARD) or remove a definition",
+    ];
+
+    say(r, domain_full[..]);
+    return -1;
+}
+
+// Retires definition `name` (a library rebuilt without it). Its slot is free for
+// reuse once the caller knows no row and no frame in flight uses it. Built-ins stay.
+pub fn retire(r: *Registry, d: Domain, name: []const u8) -> bool
+{
+    let k = slot_of(r, d, name);
+    if (k <= 0) { return false; }
+    slots(r, d)[bitcast(u32, k)].live = false;
+    return true;
+}
+
+// Definitions registered in domain d.
+pub fn count(r: *Registry, d: Domain) -> u32
+{
+    var n: u32 = 0;
+    let s = slots(r, d);
+    for (k in 0..len(s)) { if (s[k].live) { n += 1; } }
+    return n;
+}
+
+pub fn geometry_count(r: *const Registry) -> u32
+{
+    var n: u32 = 0;
+    for (k in 0..u32(16)) { if (r.geometry[k].live) { n += 1; } }
+    return n;
+}
+
+// The pipelines the registered definitions cost (PROPOSAL.md §7.3):
+//   sum of surface coverage modes + geometry programs x depth classes
+//   + volume injection (1, 2 with a custom volume) + post definitions.
+pub fn pipelines(r: *Registry) -> u32
+{
+    var surface: u32 = 0;
+    for (k in 0..u32(32))
+    {
+        if (r.surface[k].live) { surface += select(r.surface[k].features.masked, u32(2), u32(1)); }
+    }
+    let volumes = count(r, .volume);
+    let inject = select(volumes > 1, u32(2), u32(1));
+    return surface + geometry_count(r) * depth_classes(r.editor) + inject + count(r, .post);
+}
