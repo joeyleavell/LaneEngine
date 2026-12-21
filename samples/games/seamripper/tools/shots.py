@@ -43,7 +43,7 @@ act = lambda n, w: lambda v: v["phase"] == "act" and v["act"] == n and v["wave"]
 show("title", lambda v: True, 150, demo=60)
 show("act1", lambda v: act(1, 4)(v) and v["on_stage"] >= 6 and v["crossing"] >= 1)
 show("act2", lambda v: act(2, 4)(v) and v["on_stage"] >= 8 and v["crossing"] >= 1)
-show("interval", lambda v: v["phase"] == "interval", 290)
+show("interval", lambda v: v["phase"] == "interval", 325)
 show("boss", lambda v: v["phase"] == "act" and v["act"] == 3, 840)
 show("boss2", lambda v: v["phase"] == "act" and v["act"] == 3, 2400)
 show("notices", lambda v: v["phase"] == "won", 540)

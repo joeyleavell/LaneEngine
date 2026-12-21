@@ -47,7 +47,15 @@ The sounds are baked from their recipes when the project opens in the editor. Fo
 
 `lane test src` in this folder: 13 tests at lane counts 4, 8, 16 and 64, about 25 s. They cover piercing, pulling and cutting, buttons, snips, the zip, scoring, patches, death and restart, the marionette through to the notices and the encore, attract mode, equal digests for equal inputs, and the shipped scene.
 
-`lane-out\playtest\playtest.exe --runs 5 --skill 0.5` plays whole evenings of the shipped scene natively and returns 1 if one does not finish. MEASURE
+`lane-out\playtest\playtest.exe --runs 5 --skill 0.5` plays whole evenings of the shipped scene natively and returns 1 if one does not finish. `tools/shots.py` plays the shipped scene to a win and to a loss and a restart in the editor.
+
+| Measured in its own exe | |
+|---|---|
+| GPU, 1280 x 720, Radeon RX 7900 XTX | 2.8 ms a frame (median) in act one, 5.1 ms over the busiest half-minute of act two |
+| Frame rate over 19,000 frames | about 142 fps on a display that shows 144 |
+| Vulkan validation with sync validation | 0 messages: the editor from prologue to notices, the exe in acts one and two |
+
+Not measured: larger windows, other graphics cards.
 
 ## Making it again
 
