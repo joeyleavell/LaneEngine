@@ -1,0 +1,398 @@
+// Lantern Run's rules: its components, the state a Play runs on, reading that
+// state from the authored scene and the fixed step. Nothing here draws.
+//
+// The player carries a lantern that burns down. Standing by a brazier fills it
+// again. While the player is in the dark (the lantern low and no brazier near),
+// the shades drift toward them; in the light they back away. Reaching the exit
+// wins; a shade's touch, or the lantern going out, loses.
+import std.mem;
+import eng.game;
+import eng.gameplay;
+import eng.scene;
+import eng.replay;
+
+// ---------------------------------------------------------------------------
+// Components (the Inspector shows them; scenes save them)
+
+// On the player. Its lantern's light is the player's own, or its first child's.
+pub struct Lantern
+{
+    @range(0.5, 10.0) @label("Speed (m/s)") speed: f32 = 3.5,
+    @range(0.1, 1.0) @label("Radius (m)") radius: f32 = 0.35,
+    @range(5.0, 300.0) @label("Burn time (s)") burn: f32 = 45.0,
+    @range(0.0, 400.0) @label("Light intensity") intensity: f32 = 24.0,
+    @range(1.0, 30.0) @label("Light range (m)") range: f32 = 9.0,
+    @range(0.0, 1.0) @label("Dark below") dark: f32 = 0.4,
+}
+
+// A fire that fills the lantern. Its light (its own or its first child's) flickers.
+pub struct Brazier
+{
+    @range(0.3, 10.0) @label("Relight radius (m)") relight: f32 = 1.6,
+    @range(0.0, 15.0) @label("Safe radius (m)") safe: f32 = 3.5,
+    @range(0.0, 1.0) @label("Flicker") flicker: f32 = 0.3,
+}
+
+// A dark shape. It drifts through hedges.
+pub struct Shade
+{
+    @range(0.0, 10.0) @label("Speed (m/s)") speed: f32 = 1.5,
+    @range(0.0, 10.0) @label("Flee speed (m/s)") flee: f32 = 1.0,
+    @range(0.1, 3.0) @label("Reach (m)") reach: f32 = 0.5,
+}
+
+pub struct Exit
+{
+    @range(0.2, 5.0) @label("Radius (m)") radius: f32 = 1.0,
+}
+
+// Every entity under a Maze entity that draws a mesh is a hedge block: a box of
+// half-size its world scale (the built-in cube spans -1 to 1).
+pub struct Maze
+{
+    @range(0.0, 2.0) @label("Hedge inset (m)") inset: f32 = 0.05,
+}
+
+pub fn register_components(w: *scene.World) -> bool
+{
+    let l = Lantern{ .. };
+    let b = Brazier{ .. };
+    let s = Shade{ .. };
+    let e = Exit{ .. };
+    let m = Maze{ .. };
+    return scene.register_component(Lantern, w, "lantern", "Lantern", &l)
+        && scene.register_component(Brazier, w, "brazier", "Brazier", &b)
+        && scene.register_component(Shade, w, "shade", "Shade", &s)
+        && scene.register_component(Exit, w, "exit", "Exit", &e)
+        && scene.register_component(Maze, w, "maze", "Maze", &m);
+}
+
+// ---------------------------------------------------------------------------
+// State
+
+pub const MAX_WALLS: u32 = 1024;
+pub const MAX_BRAZIERS: u32 = 32;
+pub const MAX_SHADES: u32 = 32;
+
+pub enum Phase : u8
+{
+    playing,
+    escaped,
+    caught,
+    burnt_out,
+}
+
+pub struct State
+{
+    // Read from the scene
+    player: scene.Entity,
+    lamp: scene.Entity,   // the entity whose light is the lantern's
+    lamp_light: scene.Light,
+    lantern: Lantern,
+    start: f32x3,
+    exit: f32x3,
+    exit_tune: Exit,
+    wall_count: u32,
+    walls: [1024]f32x4,   // x, z, half x, half z
+    brazier_count: u32,
+    brazier: [32]scene.Entity,
+    brazier_lamp: [32]scene.Entity,
+    brazier_light: [32]scene.Light,
+    brazier_tune: [32]Brazier,
+    brazier_at: [32]f32x3,
+    shade_count: u32,
+    shade: [32]scene.Entity,
+    shade_tune: [32]Shade,
+    shade_home: [32]f32x3,
+    extent: f32,          // the maze's half-width, for the camera
+    error: []const u8,
+
+    // Play
+    position: f32x3,
+    fuel: f32,   // 1 full, 0 out
+    lit: bool,
+    shade_at: [32]f32x3,
+    phase: Phase,
+    ticks: u32,
+    end_tick: u32,
+}
+
+// The light on e, or on its first child that has one.
+fn light_entity(w: *const scene.World, e: scene.Entity) -> scene.Entity
+{
+    if (scene.has_light_of(w, e)) { return e; }
+    var c = scene.first_child_of(w, e);
+    while (scene.is_valid(c))
+    {
+        if (scene.has_light_of(w, c)) { return c; }
+        c = scene.next_sibling_of(w, c);
+    }
+    return c;
+}
+
+// Whether e is under an entity with a Maze component; its inset when so.
+fn maze_inset(w: *const scene.World, e: scene.Entity) -> (f32, bool)
+{
+    var p = scene.parent_of(w, e);
+    while (scene.is_valid(p))
+    {
+        var m = Maze{ .. };
+        if (scene.component(Maze, w, p, &m)) { return (m.inset, true); }
+        p = scene.parent_of(w, p);
+    }
+    return (0.0, false);
+}
+
+// The authored scene into s (not its Play state); false with s.error when it
+// cannot be played.
+pub fn read(s: *State, w: *const scene.World) -> bool
+{
+    s.wall_count = 0;
+    s.brazier_count = 0;
+    s.shade_count = 0;
+    s.extent = 0.0;
+    var players: u32 = 0;
+    var exits: u32 = 0;
+    var e = scene.first_root(w);
+    while (scene.is_valid(e))
+    {
+        let at = scene.world_transform(w, e);
+        var l = Lantern{ .. };
+        var b = Brazier{ .. };
+        var sh = Shade{ .. };
+        var x = Exit{ .. };
+        if (scene.component(Lantern, w, e, &l))
+        {
+            players += 1;
+            s.player = e;
+            s.lantern = l;
+            s.start = scene.get_transform(w, e).position;
+            s.lamp = light_entity(w, e);
+            if (scene.is_valid(s.lamp)) { s.lamp_light = scene.light_of(w, s.lamp); }
+        }
+        if (scene.component(Brazier, w, e, &b))
+        {
+            if (s.brazier_count >= MAX_BRAZIERS)
+            {
+                s.error = "At most 32 braziers";
+                return false;
+            }
+            let k = s.brazier_count;
+            s.brazier[k] = e;
+            s.brazier_tune[k] = b;
+            s.brazier_at[k] = at.position;
+            s.brazier_lamp[k] = light_entity(w, e);
+            s.brazier_light[k] = scene.light_of(w, s.brazier_lamp[k]);
+            s.brazier_count += 1;
+        }
+        if (scene.component(Shade, w, e, &sh))
+        {
+            if (s.shade_count >= MAX_SHADES)
+            {
+                s.error = "At most 32 shades";
+                return false;
+            }
+            s.shade[s.shade_count] = e;
+            s.shade_tune[s.shade_count] = sh;
+            s.shade_home[s.shade_count] = scene.get_transform(w, e).position;
+            s.shade_count += 1;
+        }
+        if (scene.component(Exit, w, e, &x))
+        {
+            exits += 1;
+            s.exit = at.position;
+            s.exit_tune = x;
+        }
+        if (scene.has_mesh_of(w, e))
+        {
+            let (inset, hedge) = maze_inset(w, e);
+            if (hedge)
+            {
+                if (s.wall_count >= MAX_WALLS)
+                {
+                    s.error = "At most 1024 hedge blocks";
+                    return false;
+                }
+                let h = max(at.scale - inset, 0.01);
+                s.walls[s.wall_count] = f32x4(at.position.x, at.position.z, h, h);
+                s.wall_count += 1;
+                s.extent = max(s.extent, max(abs(at.position.x), abs(at.position.z)) + at.scale);
+            }
+        }
+        e = scene.next_in_tree(w, e);
+    }
+    if (players != 1)
+    {
+        s.error = "Give exactly one entity (the player) a Lantern component";
+        return false;
+    }
+    if (exits != 1)
+    {
+        s.error = "Give exactly one entity an Exit component";
+        return false;
+    }
+    s.error = "";
+    return true;
+}
+
+pub fn reset(s: *State)
+{
+    s.position = s.start;
+    s.fuel = 1.0;
+    s.lit = true;
+    for (k in 0..s.shade_count) { s.shade_at[k] = s.shade_home[k]; }
+    s.phase = .playing;
+    s.ticks = 0;
+    s.end_tick = 0;
+}
+
+// New tuning takes effect now; positions and fuel carry on. False (and s
+// unchanged) when entities were added or removed.
+pub fn retune_from(s: *State, staged: *const State) -> bool
+{
+    if (staged.brazier_count != s.brazier_count || staged.shade_count != s.shade_count)
+    {
+        return false;
+    }
+    s.lantern = staged.lantern;
+    s.exit_tune = staged.exit_tune;
+    s.exit = staged.exit;
+    s.brazier_tune = staged.brazier_tune;
+    s.brazier_at = staged.brazier_at;
+    s.shade_tune = staged.shade_tune;
+    s.walls = staged.walls;
+    s.wall_count = staged.wall_count;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// The step
+
+fn flat(a: f32x3, b: f32x3) -> f32 { return length(f32x2(a.x - b.x, a.z - b.z)); }
+
+// Whether a circle of radius r at p overlaps a hedge block.
+pub fn blocked(s: *const State, p: f32x3, r: f32) -> bool
+{
+    for (k in 0..s.wall_count)
+    {
+        let b = s.walls[k];
+        if (abs(p.x - b.x) < b.z + r && abs(p.z - b.y) < b.w + r) { return true; }
+    }
+    return false;
+}
+
+// Whether the player at p stands in a brazier's safe light.
+fn by_fire(s: *const State, p: f32x3) -> bool
+{
+    for (k in 0..s.brazier_count)
+    {
+        if (flat(p, s.brazier_at[k]) < s.brazier_tune[k].safe) { return true; }
+    }
+    return false;
+}
+
+fn near_brazier(s: *const State, p: f32x3) -> bool
+{
+    for (k in 0..s.brazier_count)
+    {
+        if (flat(p, s.brazier_at[k]) < s.brazier_tune[k].relight) { return true; }
+    }
+    return false;
+}
+
+fn finish(s: *State, p: Phase)
+{
+    s.phase = p;
+    s.end_tick = s.ticks;
+}
+
+// One fixed step. Input moves the player in screen space (x right, y down),
+// which is the maze's x and z under the game's camera.
+pub fn advance(s: *State, i: game.Input)
+{
+    if ((i.buttons & game.RESTART) != 0)
+    {
+        reset(s);
+        return;
+    }
+    s.ticks += 1;
+    if (s.phase != .playing) { return; }
+    let dt = gameplay.DT;
+    let lt = s.lantern;
+
+    // Walk, sliding along hedges one axis at a time.
+    let mv = i.move * (lt.speed * dt / max(1.0, length(i.move)));
+    var p = s.position;
+    let px = f32x3(p.x + mv.x, p.y, p.z);
+    if (!blocked(s, px, lt.radius)) { p = px; }
+    let pz = f32x3(p.x, p.y, p.z + mv.y);
+    if (!blocked(s, pz, lt.radius)) { p = pz; }
+    s.position = p;
+
+    // The lantern burns down; a brazier fills it.
+    if (near_brazier(s, p))
+    {
+        s.fuel = min(1.0, s.fuel + 2.0 * dt);
+    }
+    else
+    {
+        s.fuel = max(0.0, s.fuel - dt / lt.burn);
+    }
+    s.lit = s.fuel >= lt.dark || by_fire(s, p);
+
+    // Shades: toward the player in the dark; away from the light, else home.
+    let reach_light = lt.range * (0.3 + 0.7 * s.fuel) * 0.6;
+    for (k in 0..s.shade_count)
+    {
+        let t = s.shade_tune[k];
+        let a = s.shade_at[k];
+        let to = f32x2(p.x - a.x, p.z - a.z);
+        let d = max(length(to), 0.0001);
+        var v = f32x2(0.0, 0.0);
+        if (!s.lit)
+        {
+            v = to * (t.speed / d);
+        }
+        else if (d < reach_light)
+        {
+            v = to * (-t.flee / d);
+        }
+        else
+        {
+            let h = s.shade_home[k];
+            let back = f32x2(h.x - a.x, h.z - a.z);
+            let hd = length(back);
+            if (hd > 0.05) { v = back * (min(t.flee * 0.5, hd / dt) / hd); }
+        }
+        s.shade_at[k] = f32x3(a.x + v.x * dt, a.y, a.z + v.y * dt);
+        if (flat(p, s.shade_at[k]) < t.reach + lt.radius) { finish(s, .caught); }
+    }
+
+    if (s.phase != .playing) { return; }
+    if (flat(p, s.exit) < s.exit_tune.radius)
+    {
+        finish(s, .escaped);
+    }
+    else if (s.fuel <= 0.0)
+    {
+        finish(s, .burnt_out);
+    }
+}
+
+// Everything the step changes, for replays.
+pub fn state_digest(s: *const State) -> u64
+{
+    var h = replay.hash_u32(replay.SEED, s.ticks);
+    h = replay.hash_u32(h, u32(bitcast(u8, s.phase)));
+    h = replay.hash_f32(h, s.position.x);
+    h = replay.hash_f32(h, s.position.z);
+    h = replay.hash_f32(h, s.fuel);
+    for (k in 0..s.shade_count)
+    {
+        h = replay.hash_f32(h, s.shade_at[k].x);
+        h = replay.hash_f32(h, s.shade_at[k].z);
+    }
+    return h;
+}
+
+pub fn make_state(arena: *mem.Arena) -> *State { return &mem.alloc(arena, State, 1)[0]; }
