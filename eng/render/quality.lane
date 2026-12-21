@@ -1,0 +1,620 @@
+// Quality: what a frame may cost, apart from how the scene looks.
+//
+// render.Lighting is the scene's look: saved in its file, the artist's to change. Quality is
+// the user's: anti-aliasing, shadow and fog resolution, the passes that may run. The rule for
+// a new setting: if an artist would be upset that it changed, it is Lighting's; if only frame
+// time and noise should change, it is Quality's. Where they overlap the scene says what it
+// wants and quality can only scale it down (combine).
+//
+// High is the default, and the look every scene is judged at. A game's options menu:
+//
+//     render.set_quality(r, render.quality_preset(.medium));
+//     var q = render.quality_of(r);          // or one group of settings...
+//     render.copy_group(&q, render.quality_preset(.low), .fog);
+//     render.set_quality(r, q);              // render.quality_level(q) is now .custom
+//
+// eng.quality reads and writes it as JSON, and keeps a user's choice in a file.
+
+import std.str;
+import eng.asset.json;
+
+// `custom` is what quality_level says of a mix; as a preset it is High.
+pub enum QualityLevel : u8 { low, medium, high, ultra, custom, }
+
+// Settings that change together: a row of an options menu each.
+pub enum QualityGroup : u8
+{
+    anti_aliasing,
+    sun_shadows,
+    local_shadows,
+    fog,
+    ambient_occlusion,
+    stochastic,
+}
+
+pub const QUALITY_GROUPS: u32 = 6;
+
+pub struct Quality
+{
+    // Anti-aliasing after tone mapping
+    aa: AntiAliasing = .smaa,
+    // SMAA's temporal part (T2x): the camera jitters a quarter pixel each frame and pairs of
+    // frames are resolved; off, SMAA 1x (no jitter, no history). Only with aa == .smaa.
+    taa: bool = true,
+    smaa_quality: AaQuality = .high,
+    fxaa_quality: AaQuality = .high,
+    fxaa_subpixel: f32 = 0.75,   // 0 sharp, 1 softest: blending toward features under a pixel
+
+    // The sun's shadows
+    sun_shadow_mode: SunShadowMode = .pcss,
+    shadow_distance_scale: f32 = 1.0,   // of the scene's shadow_distance, at most 1
+    // the LODs of every shadow's casters: the coarsest whose error covers at most this many texels
+    shadow_lod_px: f32 = 1.0,
+
+    // Point and spot lights' shadows: a tile's side is about the light's size on screen in
+    // pixels times local_shadow_scale, a power of two up to local_shadow_max
+    local_shadow_max: u32 = 1024,
+    local_shadow_budget: u32 = 16,   // faces per frame (0 unlimited, minimum one cube)
+    local_shadow_scale: f32 = 1.0,
+
+    // Volumetric fog's froxels: a tile of the screen by a depth slice, with at most
+    // fog_max_columns x fog_max_rows tiles (then they grow). fog_slices is 32, 64 or 128.
+    fog_tile: u32 = 8,
+    fog_slices: u32 = 64,
+    fog_max_columns: u32 = 240,
+    fog_max_rows: u32 = 135,
+    fog_history: f32 = 0.875,   // the temporal filter's weight: noise against trails
+
+    ao: bool = true,            // may the scene's ambient occlusion run
+    temporal_ao: bool = true,   // accumulated over frames
+
+    // Froxels with more than 8 local lights shade 4 exact and 4 sampled ones, and the sampled
+    // light accumulates over frames (stochastic_resolve). Its pipelines and targets are made
+    // the first time it is on.
+    stochastic: bool = false,
+}
+
+pub fn quality_preset(level: QualityLevel) -> Quality
+{
+    var q = Quality{ .. };   // High
+    switch (level)
+    {
+        case .low:
+        {
+            q.aa = .fxaa;
+            q.taa = false;
+            q.smaa_quality = .low;
+            q.fxaa_quality = .medium;
+            q.sun_shadow_mode = .pcf;
+            q.shadow_distance_scale = 0.6;
+            q.shadow_lod_px = 4.0;
+            q.local_shadow_max = 256;
+            q.local_shadow_budget = 6;
+            q.local_shadow_scale = 0.5;
+            q.fog_tile = 16;
+            q.fog_slices = 32;
+            q.fog_max_columns = 120;
+            q.fog_max_rows = 68;
+            q.ao = false;
+            q.temporal_ao = false;
+        }
+        case .medium:
+        {
+            q.smaa_quality = .medium;
+            q.fxaa_quality = .medium;
+            q.sun_shadow_mode = .pcf;
+            q.shadow_distance_scale = 0.8;
+            q.shadow_lod_px = 2.0;
+            q.local_shadow_max = 512;
+            q.local_shadow_budget = 8;
+            q.local_shadow_scale = 0.75;
+            q.fog_tile = 16;
+            q.fog_slices = 64;
+            q.fog_max_columns = 120;
+            q.fog_max_rows = 68;
+        }
+        case .high, .custom: {}
+        case .ultra:
+        {
+            q.smaa_quality = .ultra;
+            q.shadow_lod_px = 0.5;
+            q.local_shadow_max = 2048;
+            q.local_shadow_budget = 32;
+            q.local_shadow_scale = 1.5;
+            q.fog_slices = 128;
+            q.fog_max_columns = 480;
+            q.fog_max_rows = 270;
+        }
+    }
+    return q;
+}
+
+// ---------------------------------------------------------------------------
+// The settings as a table: what compares, copies, reads and writes them walks it, so a
+// new field needs its line here (and a value in the presets) and nothing else.
+
+pub enum QualityKind : u8 { flag, count, number, aa, aa_quality, shadow_mode, }
+
+pub struct QualityField
+{
+    name: []const u8,   // its key in JSON; before there was a Quality, its key in scene files
+    group: QualityGroup,
+    kind: QualityKind,
+    lo: f32,            // count and number: the range it is held in
+    hi: f32,
+    at: *void,          // in the Quality quality_fields was given
+}
+
+pub const QUALITY_FIELDS: u32 = 19;
+
+pub fn quality_fields(q: *Quality) -> [QUALITY_FIELDS]QualityField
+{
+    return [
+        { name = "aa", group = .anti_aliasing, kind = .aa, at = &q.aa, .. },
+        { name = "taa", group = .anti_aliasing, kind = .flag, at = &q.taa, .. },
+        {
+            name = "smaa_quality",
+            group = .anti_aliasing,
+            kind = .aa_quality,
+            at = &q.smaa_quality,
+            ..
+        },
+        {
+            name = "fxaa_quality",
+            group = .anti_aliasing,
+            kind = .aa_quality,
+            at = &q.fxaa_quality,
+            ..
+        },
+        {
+            name = "fxaa_subpixel",
+            group = .anti_aliasing,
+            kind = .number,
+            lo = 0.0,
+            hi = 1.0,
+            at = &q.fxaa_subpixel,
+        },
+        {
+            name = "sun_shadow_mode",
+            group = .sun_shadows,
+            kind = .shadow_mode,
+            at = &q.sun_shadow_mode,
+            ..
+        },
+        {
+            name = "shadow_distance_scale",
+            group = .sun_shadows,
+            kind = .number,
+            lo = 0.05,
+            hi = 1.0,
+            at = &q.shadow_distance_scale,
+        },
+        {
+            name = "shadow_lod_px",
+            group = .sun_shadows,
+            kind = .number,
+            lo = 0.0,
+            hi = 16.0,
+            at = &q.shadow_lod_px,
+        },
+        {
+            name = "local_shadow_max",
+            group = .local_shadows,
+            kind = .count,
+            lo = 64.0,
+            hi = 4096.0,
+            at = &q.local_shadow_max,
+        },
+        {
+            name = "local_shadow_budget",
+            group = .local_shadows,
+            kind = .count,
+            lo = 0.0,
+            hi = 4096.0,
+            at = &q.local_shadow_budget,
+        },
+        {
+            name = "local_shadow_scale",
+            group = .local_shadows,
+            kind = .number,
+            lo = 0.05,
+            hi = 16.0,
+            at = &q.local_shadow_scale,
+        },
+        { name = "fog_tile", group = .fog, kind = .count, lo = 4.0, hi = 64.0, at = &q.fog_tile },
+        {
+            name = "fog_slices",
+            group = .fog,
+            kind = .count,
+            lo = 32.0,
+            hi = 128.0,
+            at = &q.fog_slices,
+        },
+        {
+            name = "fog_max_columns",
+            group = .fog,
+            kind = .count,
+            lo = 16.0,
+            hi = 960.0,
+            at = &q.fog_max_columns,
+        },
+        {
+            name = "fog_max_rows",
+            group = .fog,
+            kind = .count,
+            lo = 16.0,
+            hi = 960.0,
+            at = &q.fog_max_rows,
+        },
+        {
+            name = "fog_history",
+            group = .fog,
+            kind = .number,
+            lo = 0.0,
+            hi = 0.98,
+            at = &q.fog_history,
+        },
+        { name = "ao", group = .ambient_occlusion, kind = .flag, at = &q.ao, .. },
+        { name = "temporal_ao", group = .ambient_occlusion, kind = .flag, at = &q.temporal_ao, .. },
+        { name = "stochastic", group = .stochastic, kind = .flag, at = &q.stochastic, .. },
+    ];
+}
+
+fn field_bytes(f: *const QualityField) -> []u8
+{
+    let wide = f.kind == .count || f.kind == .number;
+    return slice(ptr_cast(u8, f.at), select(wide, u64(4), u64(1)));
+}
+
+pub fn same_field(a: *const QualityField, b: *const QualityField) -> bool
+{
+    let x = field_bytes(a);
+    let y = field_bytes(b);
+    for (i in 0..len(x)) { if (x[i] != y[i]) { return false; } }
+    return true;
+}
+
+pub fn copy_field(to: *const QualityField, from: *const QualityField)
+{
+    let x = field_bytes(to);
+    let y = field_bytes(from);
+    for (i in 0..len(x)) { x[i] = y[i]; }
+}
+
+// Whether a and b set group g alike.
+pub fn same_group(a: Quality, b: Quality, g: QualityGroup) -> bool
+{
+    var qa = a;
+    var qb = b;
+    let fa = quality_fields(&qa);
+    let fb = quality_fields(&qb);
+    for (i in 0..QUALITY_FIELDS)
+    {
+        if (fa[i].group == g && !same_field(&fa[i], &fb[i])) { return false; }
+    }
+    return true;
+}
+
+pub fn same_quality(a: Quality, b: Quality) -> bool
+{
+    for (g in 0..QUALITY_GROUPS)
+    {
+        if (!same_group(a, b, bitcast(QualityGroup, trunc(u8, g)))) { return false; }
+    }
+    return true;
+}
+
+// Group g of `to` set as `from` has it.
+pub fn copy_group(to: *Quality, from: Quality, g: QualityGroup)
+{
+    var q = from;
+    let ft = quality_fields(to);
+    let ff = quality_fields(&q);
+    for (i in 0..QUALITY_FIELDS)
+    {
+        if (ft[i].group == g) { copy_field(&ft[i], &ff[i]); }
+    }
+}
+
+// The preset q is, or .custom when it is none.
+pub fn quality_level(q: Quality) -> QualityLevel
+{
+    for (k in 0..4)
+    {
+        let level = bitcast(QualityLevel, trunc(u8, k));
+        if (same_quality(q, quality_preset(level))) { return level; }
+    }
+    return .custom;
+}
+
+// The preset whose group g is q's, or .custom. Presets can share a group's settings: then
+// it is q's own level if that has them, else High, else the lowest that does.
+pub fn group_level(q: Quality, g: QualityGroup) -> QualityLevel
+{
+    let whole = quality_level(q);
+    if (whole != .custom) { return whole; }
+    if (same_group(q, quality_preset(.high), g)) { return .high; }
+    for (k in 0..4)
+    {
+        let level = bitcast(QualityLevel, trunc(u8, k));
+        if (same_group(q, quality_preset(level), g)) { return level; }
+    }
+    return .custom;
+}
+
+// q with every number in range, and what must be a power of two one.
+pub fn clamp_quality(q: Quality) -> Quality
+{
+    var c = q;
+    let fields = quality_fields(&c);
+    for (i in 0..QUALITY_FIELDS)
+    {
+        let f = &fields[i];
+        if (f.kind == .count)
+        {
+            let v = ptr_cast(u32, f.at);
+            slice(v, 1)[0] = clamp(slice(v, 1)[0], u32(f.lo), u32(f.hi));
+        }
+        if (f.kind == .number)
+        {
+            let v = ptr_cast(f32, f.at);
+            slice(v, 1)[0] = clamp(slice(v, 1)[0], f.lo, f.hi);
+        }
+    }
+    c.fog_slices = select(
+        c.fog_slices < 64,
+        u32(32),
+        select(c.fog_slices < 128, u32(64), u32(128)),
+    );
+    return c;
+}
+
+// ---------------------------------------------------------------------------
+// Names
+
+pub fn level_name(l: QualityLevel) -> []const u8
+{
+    switch (l)
+    {
+        case .low: { return "low"; }
+        case .medium: { return "medium"; }
+        case .high: { return "high"; }
+        case .ultra: { return "ultra"; }
+        case .custom: { return "custom"; }
+    }
+}
+
+// The preset of that name ("low", "medium", "high", "ultra"); false for any other.
+pub fn level_named(name: []const u8) -> (QualityLevel, bool)
+{
+    for (k in 0..4)
+    {
+        let level = bitcast(QualityLevel, trunc(u8, k));
+        if (str.equal(name, level_name(level))) { return (level, true); }
+    }
+    return (.high, false);
+}
+
+pub fn group_name(g: QualityGroup) -> []const u8
+{
+    switch (g)
+    {
+        case .anti_aliasing: { return "anti_aliasing"; }
+        case .sun_shadows: { return "sun_shadows"; }
+        case .local_shadows: { return "local_shadows"; }
+        case .fog: { return "fog"; }
+        case .ambient_occlusion: { return "ambient_occlusion"; }
+        case .stochastic: { return "stochastic_lights"; }
+    }
+}
+
+fn choice_name(kind: QualityKind, k: u32) -> []const u8
+{
+    if (kind == .aa_quality)
+    {
+        return select(k < 4, level_name(bitcast(QualityLevel, trunc(u8, min(k, u32(3))))), "");
+    }
+    if (kind == .aa)
+    {
+        if (k == 0) { return "none"; }
+        if (k == 1) { return "fxaa"; }
+        return select(k == 2, "smaa", "");
+    }
+    if (kind == .shadow_mode)
+    {
+        if (k == 0) { return "hard"; }
+        if (k == 1) { return "pcf"; }
+        return select(k == 2, "pcss", "");
+    }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// JSON values
+
+// f's value as JSON.
+pub fn append_field(b: *str.Builder, f: *const QualityField)
+{
+    switch (f.kind)
+    {
+        case .flag:
+        {
+            str.append(b, select(slice(ptr_cast(u8, f.at), 1)[0] != 0, "true", "false"));
+        }
+        case .count: { str.append_uint(b, u64(slice(ptr_cast(u32, f.at), 1)[0])); }
+        case .number: { str.append_fixed(b, f64(slice(ptr_cast(f32, f.at), 1)[0]), 4); }
+        case .aa, .aa_quality, .shadow_mode:
+        {
+            str.append_byte(b, '"');
+            str.append(b, choice_name(f.kind, u32(slice(ptr_cast(u8, f.at), 1)[0])));
+            str.append_byte(b, '"');
+        }
+    }
+}
+
+// f set from token t; false, leaving it, when t does not hold such a value.
+pub fn read_field(j: *const json.Json, t: u32, f: *const QualityField) -> bool
+{
+    if (t == json.NONE) { return false; }
+    switch (f.kind)
+    {
+        case .flag:
+        {
+            let v = json.bool_or(j, t, false);
+            if (v != json.bool_or(j, t, true)) { return false; }
+            slice(ptr_cast(u8, f.at), 1)[0] = select(v, u8(1), u8(0));
+            return true;
+        }
+        case .count:
+        {
+            let v = json.uint_or(j, t, 0xFFFFFFFF);
+            if (v == 0xFFFFFFFF) { return false; }
+            slice(ptr_cast(u32, f.at), 1)[0] = v;
+            return true;
+        }
+        case .number:
+        {
+            let v = json.float_or(j, t, -1.0e30);
+            if (v == -1.0e30) { return false; }
+            slice(ptr_cast(f32, f.at), 1)[0] = v;
+            return true;
+        }
+        case .aa, .aa_quality, .shadow_mode:
+        {
+            for (k in 0..u32(4))
+            {
+                let name = choice_name(f.kind, k);
+                if (len(name) > 0 && json.string_is(j, t, name))
+                {
+                    slice(ptr_cast(u8, f.at), 1)[0] = trunc(u8, k);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// The two together
+
+// What the renderer reads (Renderer.lighting): the scene's look at a quality.
+pub struct FrameLighting
+{
+    ssgi: bool,
+    ssr: bool,
+    ssr_current: bool,
+    ssr_min_lanes: u32,
+    ambient: u32,
+    ambient_intensity: f32,
+    exposure: f32,
+    fog_density: f32,
+    fog_height: f32,
+    fog_falloff: f32,
+    fog_distance: f32,
+    fog_anisotropy: f32,
+    fog_albedo: u32,
+    fog_history: f32,
+    fog_tile: u32,
+    fog_slices: u32,
+    fog_max: u32x2,
+    bloom: f32,
+    tone_map: ToneMap,
+    environment_intensity: f32,
+    ao: bool,
+    ao_radius: f32,
+    ao_strength: f32,
+    ao_thin_occluders: f32,
+    ao_power: f32,
+    ao_multibounce: bool,
+    specular_occlusion: bool,
+    temporal_ao: bool,
+    aa: AntiAliasing,
+    taa: bool,
+    smaa_quality: AaQuality,
+    fxaa_quality: AaQuality,
+    fxaa_subpixel: f32,
+    shadows: bool,
+    shadow_distance: f32,
+    split_lambda: f32,
+    sdsm: bool,
+    shadow_back: f32,
+    shadow_lod_px: f32,
+    sun_shadow_mode: SunShadowMode,
+    shadow_softness: f32,
+    local_shadows: bool,
+    local_shadow_max: u32,
+    local_shadow_budget: u32,
+    local_shadow_scale: f32,
+    cluster_near: f32,
+    cluster_far: f32,
+    stochastic: bool,
+}
+
+// The scene's look `l` at quality `quality`: quality only takes away. (Every field by name,
+// none left to a default, so a new one cannot be forgotten here.)
+pub fn combine(l: Lighting, quality: Quality) -> FrameLighting
+{
+    let q = clamp_quality(quality);
+    return {
+        ssgi = l.ssgi,
+        ssr = l.ssr,
+        ssr_current = l.ssr_current,
+        ssr_min_lanes = l.ssr_min_lanes,
+        ambient = l.ambient,
+        ambient_intensity = l.ambient_intensity,
+        exposure = l.exposure,
+        fog_density = l.fog_density,
+        fog_height = l.fog_height,
+        fog_falloff = l.fog_falloff,
+        fog_distance = l.fog_distance,
+        fog_anisotropy = l.fog_anisotropy,
+        fog_albedo = l.fog_albedo,
+        fog_history = q.fog_history,
+        fog_tile = q.fog_tile,
+        fog_slices = q.fog_slices,
+        fog_max = u32x2(q.fog_max_columns, q.fog_max_rows),
+        bloom = l.bloom,
+        tone_map = l.tone_map,
+        environment_intensity = l.environment_intensity,
+        ao = q.ao && l.ao_strength > 0.0 && l.ao_radius > 0.0,
+        ao_radius = l.ao_radius,
+        ao_strength = l.ao_strength,
+        ao_thin_occluders = l.ao_thin_occluders,
+        ao_power = l.ao_power,
+        ao_multibounce = l.ao_multibounce,
+        specular_occlusion = l.specular_occlusion,
+        temporal_ao = q.temporal_ao,
+        aa = q.aa,
+        taa = q.taa,
+        smaa_quality = q.smaa_quality,
+        fxaa_quality = q.fxaa_quality,
+        fxaa_subpixel = q.fxaa_subpixel,
+        shadows = l.shadows,
+        shadow_distance = l.shadow_distance * q.shadow_distance_scale,
+        split_lambda = l.split_lambda,
+        sdsm = l.sdsm,
+        shadow_back = l.shadow_back,
+        shadow_lod_px = q.shadow_lod_px,
+        sun_shadow_mode = q.sun_shadow_mode,
+        shadow_softness = l.shadow_softness,
+        local_shadows = l.local_shadows,
+        local_shadow_max = q.local_shadow_max,
+        local_shadow_budget = q.local_shadow_budget,
+        local_shadow_scale = q.local_shadow_scale,
+        cluster_near = l.cluster_near,
+        cluster_far = l.cluster_far,
+        stochastic = q.stochastic,
+    };
+}
+
+// What frames cost from the next end_frame on; the scene's look (set_lighting) stays. A game
+// calls it from its options menu, between frames or in its draw hook. Fog targets of another
+// size are made in the next frame, after a wait for the GPU.
+pub fn set_quality(r: *Renderer, q: Quality)
+{
+    r.quality = clamp_quality(q);
+    r.lighting = combine(r.look, r.quality);
+}
+
+pub fn quality_of(r: *const Renderer) -> Quality { return r.quality; }

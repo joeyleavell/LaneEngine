@@ -30,7 +30,7 @@ module, with its pipeline, from `shaders/views.lane`.
 | `.ao` | Baked material visibility multiplied by GTAO when enabled |
 | `.cascades` | the lit frame, unexposed, tinted by shadow cascade |
 | `.clusters` | the lit frame, unexposed, under a heat map of each cluster's light count (64 = white) |
-| `.sampled` | `Lighting.stochastic`: this frame's four sampled local lights, unexposed (black where none are sampled or 4+4 is off) |
+| `.sampled` | `Quality.stochastic`: this frame's four sampled local lights, unexposed (black where none are sampled or 4+4 is off) |
 | `.accumulated` | their accumulation over frames, as `stochastic_resolve` adds it to the lit frame |
 | `.history` | the lit frame, unexposed, under a heat map of the accumulation's age (white at 16 frames; dark where nothing is sampled) |
 

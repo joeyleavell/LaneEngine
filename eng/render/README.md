@@ -140,7 +140,7 @@ temporal_ao     graphics   current AO, depth and previous AO -> resolved AO and 
 sun_shadow      graphics   PCSS only, RG8 visibility and width
 shadow_blur     compute    PCSS only, both bilateral filter axes -> R8 visibility
 compose         graphics   G-buffer, shadow atlas or PCSS mask, lights, clusters, AO, environment -> linear HDR
-stochastic_resolve graphics   Lighting.stochastic: the sampled lights' history -> added into HDR
+stochastic_resolve graphics   Quality.stochastic: the sampled lights' history -> added into HDR
 gi_trace        compute    one diffuse ray per 3x3 pixels, plus receiver normal and depth
 gi_temporal     compute    bilateral filter and temporally accumulate incoming radiance and coverage
 gi_composite    compute    joint bilateral upsample and replace the covered part of diffuse IBL
@@ -222,7 +222,7 @@ At a million objects the LOD split is about 44,600 / 300 / 2,200 / 266,500 draws
 
 Lane has no GPU atomics yet, so a cluster's list is a fixed slot of its own rather than a range of one shared pool: 7 MB for every cluster at 1,024 lights (and with stochastic lighting 14 MB more for the running sums, below). A cluster with more lights keeps its first 1,024. At 256 the stress scene's froxels lost most of their light, in the exact reference too.
 
-**Stochastic local lights.** Set `Lighting.stochastic` (the editor's Render Settings >
+**Stochastic local lights.** Set `Quality.stochastic` (the editor's Render Settings >
 Local Lights, saved with the scene; `samples/sponza --stochastic` or L). Its cost per pixel
 stays flat as lights grow: froxels with more than eight lights shade four exact and four
 sampled lights, accumulated over frames, in the spirit of Epic's MegaLights (Narkowicz and
@@ -309,7 +309,7 @@ block matched, held its registers for every pixel (0.6 ms) for no measurable gai
   resampled importance sampling, unbiased.
 
 **Stochastic history.** SMAA T2x averages at most two frames, after tone mapping,
-and none in fast motion, so it is no accumulator. With `Lighting.stochastic`, compose
+and none in fast motion, so it is no accumulator. With `Quality.stochastic`, compose
 writes the four sampled lights to their own RGBA16F target (`stoch_tail`) instead of
 HDR, divided by the surface's reflectance (`deferred.reflectance`: diffuse albedo
 plus F0), so the history holds light rather than texture. The exact lights, the
@@ -583,7 +583,7 @@ The lights sample accepts `--rgba16f` and `--float-probe` independently. Use `--
 
 **Local shadows.** Point and spot lights whose `LightInfo.shadows` is set (`data.with_shadows`; a scene light's "casts shadows") cast shadows through one `d16_unorm` atlas, `Desc.local_shadow_size` on a side (8192 by default: 128 MiB; 0 turns them off). Atlas capacity and redraw work have separate limits.
 
-- **Tile sizes from importance.** Each frame `local_select` (one workgroup, after `light_cull`) lists each visible shadowed light with the square tile it wants: its side about the light's sphere's diameter on screen in pixels, times the share a face sees (half for a cube face, the cone's tangent for a spot), times `Lighting.local_shadow_scale` and a global scale (below), rounded up to a power of two from 64 to `Lighting.local_shadow_max` (1024 by default). Far lights and narrow spots get small tiles. A spot light is one tile; a point light six, a cube's faces, consecutive in Morton order over the atlas's 64² cells, so every tile is aligned to its own size. Lights past `MAX_LOCAL_LIGHTS` (1,024) or `MAX_LOCAL_VIEWS` (4,096 faces), the smallest, get none.
+- **Tile sizes from importance.** Each frame `local_select` (one workgroup, after `light_cull`) lists each visible shadowed light with the square tile it wants: its side about the light's sphere's diameter on screen in pixels, times the share a face sees (half for a cube face, the cone's tangent for a spot), times `Lighting.local_shadow_scale` and a global scale (below), rounded up to a power of two from 64 to `Quality.local_shadow_max` (1024 by default). Far lights and narrow spots get small tiles. A spot light is one tile; a point light six, a cube's faces, consecutive in Morton order over the atlas's 64² cells, so every tile is aligned to its own size. Lights past `MAX_LOCAL_LIGHTS` (1,024) or `MAX_LOCAL_VIEWS` (4,096 faces), the smallest, get none.
 - **A light keeps its tile.** The `schedule` dispatch gives each light its own cells for as long as it stays in view: nothing another light does moves it, so a light entering or leaving view costs only its own tile. (The tiles used to be repacked every frame and matched back to the previous frame's slots; on Sponza's stress scene, with the atlas nearly full, one light entering view shifted the layout under many others, which then went unshadowed until the face budget redrew them: shadows and their reflections on the glossy floor popped.) A light whose wanted size differs gets a new tile, and until that tile is drawn it keeps sampling its old one with the projection and cube center it was drawn from: a stale shadow, never none. Its old cells stay its own until then. New tiles go where the cells are free (a 2,048-word bitmap in workgroup memory; large tiles from the atlas's start, small from its end); a light that shrinks may reuse its own cells, so a shrink always fits; a growth that does not fit keeps the smaller tile and tries again later.
 - **Hysteresis.** A tile changes size when the wanted level differs by two or more, or by one for `LEVEL_HOLD` (16) frames running, so a light whose size on screen sits at a power of two does not flip between sizes.
 - **The atlas never runs out.** When the tiles the lights want would cover more than 85% of the atlas, a global scale on their sizes (`LocalShadows.scale`) shrinks 3% a frame, and below 65% it grows back 1% a frame up to 1: the smallest lights drop a level first, through the same hysteresis and budget, instead of the least important lights losing their shadow. A new light that finds no room even at 64² stays unshadowed (it never had a shadow), and later new lights with as many faces do not search that frame. On the stress scene (84 shadowed lights, ~80 in view, nearly all wanting 512² at scale 1) the scale settles between about 0.27 and 0.6.
