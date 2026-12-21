@@ -1,0 +1,246 @@
+// 3D audio: a listener and emitters in the world.
+//
+// A voice played with PlayParams{ spatial = true, .. } has a position (and a
+// velocity, a facing and a cone) in the world. Before every block the
+// `spatialize` kernel runs over the whole voice table, one lane per voice,
+// and gives each voice three numbers from the listener and its emitter:
+//
+//   gain    distance attenuation x cone x a small dip behind the listener
+//   pan     -1..1 from the direction to the emitter in the listener's frame
+//   shift   the Doppler pitch factor
+//
+// prepare_block then folds them into the voice's gains and step like any
+// other volume, pan or pitch, so they ramp across the block without clicks.
+// Like the mixer, the pass is fixed work: every row is computed, and a voice
+// that is not spatial (or not playing) gets gain 1, its own pan and shift 1
+// through selects. Each lane reads only its own row and the uniform
+// listener, with nothing but + - * / sqrt min max, so the result does not
+// depend on the lane count or the target (tests: a scalar copy, bit for bit).
+
+import std.mem;
+import std.cpu;
+
+// The listener: the ears, usually the game camera.
+pub struct Listener
+{
+    position: f32x3,
+    forward: f32x3,    // where the listener looks (zero: -Z)
+    up: f32x3,         // (zero: +Y)
+    velocity: f32x3,   // metres per second, for Doppler
+}
+
+pub const SPEED_OF_SOUND: f32 = 343.0;   // metres per second
+const MIN_DISTANCE: f32 = 0.0001;
+const REAR_DIP: f32 = 0.25;              // gain lost straight behind the listener (-2.5 dB)
+const FADE_PART: f32 = 0.25;             // the last quarter of the radius fades to silence
+const MAX_SHIFT: f32 = 2.0;              // Doppler factor limits
+const MIN_SHIFT: f32 = 0.5;
+
+// The per-voice columns of 3D voices (part of the Mixer).
+pub struct Spatial
+{
+    on: []u32,         // 1: the voice is placed in the world
+    position: []f32x3,
+    velocity: []f32x3,
+    facing: []f32x3,   // the cone's axis (unit); zero: no cone
+    near: []f32,       // full volume up to this distance
+    far: []f32,        // silent from this distance (the radius)
+    rolloff: []f32,    // how fast it falls off past `near` (1: inverse distance)
+    doppler: []f32,    // scales both velocities for Doppler (0: off)
+    cone: []f32x3,     // cos(inner half angle), cos(outer half angle), gain outside
+    // The pass's outputs, per voice.
+    gain: []f32,
+    pan: []f32,
+    shift: []f32,
+    listener: Listener,
+}
+
+pub fn create_spatial(arena: *mem.Arena, voices: u32) -> Spatial
+{
+    let n = u64(voices);
+    var s = Spatial{
+        on = mem.alloc(arena, u32, n),
+        position = mem.alloc(arena, f32x3, n),
+        velocity = mem.alloc(arena, f32x3, n),
+        facing = mem.alloc(arena, f32x3, n),
+        near = mem.alloc(arena, f32, n),
+        far = mem.alloc(arena, f32, n),
+        rolloff = mem.alloc(arena, f32, n),
+        doppler = mem.alloc(arena, f32, n),
+        cone = mem.alloc(arena, f32x3, n),
+        gain = mem.alloc(arena, f32, n),
+        pan = mem.alloc(arena, f32, n),
+        shift = mem.alloc(arena, f32, n),
+        listener = { .. },
+    };
+    for (v in 0..voices) { flat_voice(&s, v); }
+    return s;
+}
+
+// Back to a voice that is not placed in the world.
+pub fn flat_voice(s: *Spatial, v: u32)
+{
+    s.on[v] = 0;
+    s.position[v] = f32x3(0.0);
+    s.velocity[v] = f32x3(0.0);
+    s.facing[v] = f32x3(0.0);
+    s.near[v] = 1.0;
+    s.far[v] = 50.0;
+    s.rolloff[v] = 1.0;
+    s.doppler[v] = 1.0;
+    s.cone[v] = f32x3(-1.0, -1.0, 1.0);
+    s.gain[v] = 1.0;
+    s.pan[v] = 0.0;
+    s.shift[v] = 1.0;
+}
+
+// A cone from full angles in radians (inner <= outer) and the gain outside it.
+pub fn cone_of(inner: f32, outer: f32, outside: f32) -> f32x3
+{
+    let o = clamp(outer, 0.0, 6.2831853);
+    let i = clamp(inner, 0.0, o);
+    return f32x3(cos(i * 0.5), cos(o * 0.5), clamp(outside, 0.0, 1.0));
+}
+
+// The listener with a unit forward and an up at right angles to it (a
+// degenerate one keeps the default frame).
+pub fn tidy_listener(l: Listener) -> Listener
+{
+    var t = l;
+    let fl = length(l.forward);
+    if (!(fl > 1.0e-6))
+    {
+        return {
+            position = l.position,
+            forward = f32x3(0.0, 0.0, -1.0),
+            up = f32x3(0.0, 1.0, 0.0),
+            velocity = l.velocity,
+        };
+    }
+    t.forward = l.forward / fl;
+    var right = cross(t.forward, select(length(l.up) > 1.0e-6, l.up, f32x3(0.0, 1.0, 0.0)));
+    if (!(length(right) > 1.0e-6)) { right = cross(t.forward, f32x3(0.0, 0.0, 1.0)); }
+    if (!(length(right) > 1.0e-6)) { right = cross(t.forward, f32x3(1.0, 0.0, 0.0)); }
+    right = normalize(right);
+    t.up = cross(right, t.forward);
+    return t;
+}
+
+// Gain from distance: 1 up to `near`, then near / (near + rolloff (d - near))
+// (inverse distance; rolloff 0 keeps it at 1), and a smooth fade over the
+// last FADE_PART of the radius to exactly 0 at `far`.
+pub spmd fn distance_gain(
+    d: varying f32,
+    near: varying f32,
+    far: varying f32,
+    rolloff: varying f32,
+) -> varying f32
+{
+    let n = max(near, MIN_DISTANCE);
+    let f = max(far, n);
+    let past = max(d - n, 0.0);
+    let inv = n / (n + rolloff * past);
+    let span = max(f * FADE_PART, MIN_DISTANCE);
+    let e = clamp((f - d) / span, 0.0, 1.0);
+    let edge = e * e * (3.0 - 2.0 * e);
+    return inv * edge;
+}
+
+// One lane per voice: its gain, pan and Doppler shift from the listener.
+// right, forward and up are the listener's frame (tidy_listener).
+kernel spatialize(
+    on: []const u32,
+    position: []const f32x3,
+    velocity: []const f32x3,
+    facing: []const f32x3,
+    near: []const f32,
+    far: []const f32,
+    rolloff: []const f32,
+    doppler: []const f32,
+    cone: []const f32x3,
+    voice_pan: []const f32,
+    gain: []f32,
+    pan: []f32,
+    shift: []f32,
+    voices: u32,
+    ear: f32x3,
+    right: f32x3,
+    forward: f32x3,
+    ear_velocity: f32x3,
+) grid(1) group(64)
+{
+    let v = global_id.x;
+    if (v >= voices) { return; }
+    let rel = position[v] - ear;
+    let d = sqrt(rel.x * rel.x + rel.y * rel.y + rel.z * rel.z);
+    let dd = max(d, MIN_DISTANCE);
+    let dir = rel / dd;   // listener -> emitter, unit
+    // Distance.
+    var g = distance_gain(d, near[v], far[v], rolloff[v]);
+    // The cone: full gain within the inner angle, `cone.z` outside the outer.
+    let c = cone[v];
+    let axis = facing[v];
+    // cos(axis, emitter -> listener)
+    let toward = -(axis.x * dir.x + axis.y * dir.y + axis.z * dir.z);
+    let has_cone = axis.x != 0.0 || axis.y != 0.0 || axis.z != 0.0;
+    let span = max(c.x - c.y, 1.0e-6);
+    let k = clamp((toward - c.y) / span, 0.0, 1.0);
+    g = g * select(has_cone, c.z + (1.0 - c.z) * k, 1.0);
+    // Where it is around the listener: pan from the side, a dip behind,
+    // both fading to the middle as the emitter comes within `near` (no flip
+    // when it passes through the listener's head).
+    let side = right.x * dir.x + right.y * dir.y + right.z * dir.z;
+    let ahead = forward.x * dir.x + forward.y * dir.y + forward.z * dir.z;
+    let close = clamp(d / max(near[v], MIN_DISTANCE), 0.0, 1.0);
+    let behind = max(-ahead, 0.0) * close;
+    g = g * (1.0 - REAR_DIP * behind);
+    let p = clamp(side * close, -1.0, 1.0);
+    // Doppler: f' = f (c - v_listener . u) / (c - v_emitter . u), with u
+    // from the emitter to the listener, speeds held under half of c.
+    let u = -dir;
+    let k_d = max(doppler[v], 0.0);
+    let half = SPEED_OF_SOUND * 0.5;
+    let ve = velocity[v];
+    let vs = clamp((ve.x * u.x + ve.y * u.y + ve.z * u.z) * k_d, -half, half);
+    let vl = clamp(
+        (ear_velocity.x * u.x + ear_velocity.y * u.y + ear_velocity.z * u.z) * k_d,
+        -half,
+        half,
+    );
+    let sh = clamp((SPEED_OF_SOUND - vl) / (SPEED_OF_SOUND - vs), MIN_SHIFT, MAX_SHIFT);
+    let placed = on[v] != 0;
+    gain[v] = select(placed, g, 1.0);
+    pan[v] = select(placed, p, voice_pan[v]);
+    shift[v] = select(placed, sh, 1.0);
+}
+
+// The 3D pass over the whole voice table, before prepare_block.
+pub fn spatial_pass(m: *Mixer, pool: *cpu.Pool)
+{
+    let s = &m.spatial;
+    let l = tidy_listener(s.listener);
+    let right = cross(l.forward, l.up);
+    cpu.dispatch(
+        pool,
+        spatialize,
+        MAX_VOICES,
+        s.on[..],
+        s.position[..],
+        s.velocity[..],
+        s.facing[..],
+        s.near[..],
+        s.far[..],
+        s.rolloff[..],
+        s.doppler[..],
+        s.cone[..],
+        m.pan[..],
+        s.gain,
+        s.pan,
+        s.shift,
+        MAX_VOICES,
+        l.position,
+        right,
+        l.forward,
+        l.velocity,
+    );
+}

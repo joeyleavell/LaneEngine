@@ -48,6 +48,20 @@ pub struct PlayParams
     looping: bool = false,
     fade_in: f32 = 0.0,   // seconds
     group: Group = .sfx,
+    // 3D: with `spatial` the voice sits at `position` in the world and the
+    // listener (set_listener) decides its gain, pan and Doppler; `pan` is
+    // then ignored. See spatial.lane.
+    spatial: bool = false,
+    position: f32x3,
+    velocity: f32x3,               // metres per second (Doppler)
+    near: f32 = 1.0,               // full volume up to here (metres)
+    radius: f32 = 50.0,            // silent from here
+    rolloff: f32 = 1.0,   // 1: inverse distance past `near`; 0: no falloff (only the edge fade)
+    doppler: f32 = 1.0,            // 0: no Doppler
+    facing: f32x3,                 // a cone's axis; zero: the same in every direction
+    cone_inner: f32 = 6.2831853,   // full angles (radians) of the cone at full gain ...
+    cone_outer: f32 = 6.2831853,   // ... and where it reaches cone_gain
+    cone_gain: f32 = 1.0,
 }
 
 pub struct Stats
@@ -80,6 +94,15 @@ enum Op : u32
     pitch,
     group_volume,
     master,
+    place,      // a 3D voice: near, far, rolloff, doppler
+    position,   // x, y, z
+    velocity,
+    facing,
+    cone,       // cos inner, cos outer, gain outside
+    listener_position,
+    listener_forward,
+    listener_up,
+    listener_velocity,
 }
 
 struct Command
@@ -284,6 +307,32 @@ fn push(a: *Audio, c: Command) -> bool
     return true;
 }
 
+// Several commands that the mixer must see together (a 3D voice and its
+// place, the listener's frame): every slot is written, then the head moves once.
+fn push_all(a: *Audio, cs: []const Command) -> bool
+{
+    let head = a.command_head;
+    let n = trunc(u32, len(cs));
+    if (head + n - cpu.atomic_load(&a.command_tail, .acquire) > RING)
+    {
+        a.stats.commands_dropped += u64(n);
+        return false;
+    }
+    for (k in 0..n) { a.commands[(head + k) & (RING - 1)] = cs[k]; }
+    cpu.atomic_store(&a.command_head, head + n, .release);
+    return true;
+}
+
+fn command3(op: Op, v: Voice, x: f32x3, w: f32) -> Command
+{
+    var c = command(op, v);
+    c.x = x.x;
+    c.y = x.y;
+    c.z = x.z;
+    c.w = w;
+    return c;
+}
+
 fn command(op: Op, v: Voice) -> Command
 {
     return {
@@ -327,7 +376,19 @@ pub fn play(a: *Audio, s: Sound, p: PlayParams) -> Voice
     c.y = p.pan;
     c.z = p.pitch;
     c.w = p.fade_in;
-    if (!push(a, c)) { return none; }
+    var cs: [6]Command = undefined;
+    cs[0] = c;
+    var n: u64 = 1;
+    if (p.spatial)
+    {
+        cs[1] = command3(.place, voice, f32x3(p.near, p.radius, p.rolloff), p.doppler);
+        cs[2] = command3(.position, voice, p.position, 0.0);
+        cs[3] = command3(.velocity, voice, p.velocity, 0.0);
+        cs[4] = command3(.facing, voice, p.facing, 0.0);
+        cs[5] = command3(.cone, voice, cone_of(p.cone_inner, p.cone_outer, p.cone_gain), 0.0);
+        n = 6;
+    }
+    if (!push_all(a, cs[0..n])) { return none; }
     a.busy[v] = true;
     a.next_voice = (v + 1) % MAX_VOICES;
     return voice;
@@ -393,6 +454,37 @@ pub fn set_pitch(a: *Audio, v: Voice, pitch: f32) -> bool
     return push(a, c);
 }
 
+// Moves a 3D voice (and its velocity, for Doppler).
+pub fn set_position(a: *Audio, v: Voice, position: f32x3, velocity: f32x3) -> bool
+{
+    if (!valid(a, v)) { return false; }
+    let cs: [2]Command = [
+        command3(.position, v, position, 0.0),
+        command3(.velocity, v, velocity, 0.0),
+    ];
+    return push_all(a, cs[..]);
+}
+
+// Turns a 3D voice's cone (`facing` zero: no cone).
+pub fn set_facing(a: *Audio, v: Voice, facing: f32x3) -> bool
+{
+    if (!valid(a, v)) { return false; }
+    return push(a, command3(.facing, v, facing, 0.0));
+}
+
+// Where the ears are: usually the game camera. Velocity is for Doppler.
+pub fn set_listener(a: *Audio, l: Listener) -> bool
+{
+    let none = Voice{ index = 0, generation = 0 };
+    let cs: [4]Command = [
+        command3(.listener_position, none, l.position, 0.0),
+        command3(.listener_forward, none, l.forward, 0.0),
+        command3(.listener_up, none, l.up, 0.0),
+        command3(.listener_velocity, none, l.velocity, 0.0),
+    ];
+    return push_all(a, cs[..]);
+}
+
 pub fn set_group_volume(a: *Audio, g: Group, volume: f32) -> bool
 {
     var c = command(.group_volume, { index = 0, generation = 0 });
@@ -444,6 +536,16 @@ fn apply_commands(a: *Audio)
             m.master = max(c.x, 0.0);
             continue;
         }
+        let xyz = f32x3(c.x, c.y, c.z);
+        let sp = &m.spatial;
+        switch (c.op)
+        {
+            case .listener_position: { sp.listener.position = finite3(xyz); continue; }
+            case .listener_forward: { sp.listener.forward = finite3(xyz); continue; }
+            case .listener_up: { sp.listener.up = finite3(xyz); continue; }
+            case .listener_velocity: { sp.listener.velocity = finite3(xyz); continue; }
+            default: {}
+        }
         if (v >= MAX_VOICES) { continue; }
         if (c.op == Op.play)
         {
@@ -471,10 +573,32 @@ fn apply_commands(a: *Audio)
             case .volume: { m.volume[v] = max(c.x, 0.0); }
             case .pan: { m.pan[v] = clamp(c.x, -1.0, 1.0); }
             case .pitch: { m.pitch[v] = c.x; }
+            case .place:
+            {
+                sp.on[v] = 1;
+                sp.near[v] = max(finite(c.x), 0.0);
+                sp.far[v] = max(finite(c.y), sp.near[v]);
+                sp.rolloff[v] = max(finite(c.z), 0.0);
+                sp.doppler[v] = max(finite(c.w), 0.0);
+            }
+            case .position: { sp.position[v] = finite3(xyz); }
+            case .velocity: { sp.velocity[v] = finite3(xyz); }
+            case .facing:
+            {
+                let f = finite3(xyz);
+                let fl = length(f);
+                sp.facing[v] = select(fl > 1.0e-6, f / max(fl, 1.0e-6), f32x3(0.0));
+            }
+            case .cone: { sp.cone[v] = finite3(xyz); }
             default: {}
         }
     }
 }
+
+// NaN and infinities from a game become 0 (they would poison the mix).
+fn finite(x: f32) -> f32 { return select(abs(x) <= 3.0e38, x, 0.0); }
+
+fn finite3(x: f32x3) -> f32x3 { return f32x3(finite(x.x), finite(x.y), finite(x.z)); }
 
 fn report_ended(a: *Audio, v: u32)
 {
@@ -492,6 +616,7 @@ pub fn mix_block(a: *Audio, frames: u32) -> []const f32x2
     let t0 = time.now_ns();
     let m = &a.mixer;
     let n = min(frames, MAX_BLOCK);
+    spatial_pass(m, &a.pool);
     prepare_block(m, n);
     cpu.dispatch(
         &a.pool,

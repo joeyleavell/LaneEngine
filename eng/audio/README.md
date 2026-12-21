@@ -11,6 +11,9 @@ let (boom, _) = audio.load_wav(&a, &scratch, "boom.wav");      // or add_wav(byt
 let v = audio.play(&a, boom, audio.PlayParams{ pan = -0.5, pitch = 1.2, .. });
 audio.set_volume(&a, v, 0.5);                                  // set_pan, set_pitch, stop(&a, v, fade_seconds)
 audio.set_group_volume(&a, audio.Group.music, 0.3);            // music, sfx, ui; set_master_volume
+let hum = audio.play(&a, motor, { spatial = true, position = p, radius = 30.0, looping = true, .. });
+audio.set_position(&a, hum, p, velocity);                      // a 3D voice moves (velocity: Doppler)
+audio.set_listener(&a, { position = eye, forward = look, up = f32x3(0.0, 1.0, 0.0), velocity = v });
 ...
 audio.update(&a);                                              // once a frame
 ```
@@ -18,7 +21,7 @@ audio.update(&a);                                              // once a frame
 `samples/audio` plays generated sounds (and any .wav named on its command line), with
 sliders for the volumes, pan and pitch, a button that starts all 256 voices, a scope and
 meters drawn with draw2d, and the mixer's cost and the device's underruns live.
-`audio.exe --bench` times the mixer alone.
+`audio.exe --bench` times the mixer alone (`--3d`: every voice in 3D and moving).
 
 ## Design
 
@@ -71,6 +74,36 @@ meters drawn with draw2d, and the mixer's cost and the device's underruns live.
   device. These paths have not been tried with a real unplug or a change of default device
   yet, only read through.
 
+## 3D
+
+A voice played with `spatial = true` sits in the world; `pan` is ignored and the listener
+(`set_listener`: position, forward, up, velocity; usually the game camera) decides three
+numbers per voice, computed before every block by `spatialize` (`spatial.lane`), a kernel
+with one lane per row of the voice table:
+
+| | |
+|---|---|
+| **gain** | 1 up to `near`, then `near / (near + rolloff (d - near))` (inverse distance; `rolloff = 0` keeps 1), times a smoothstep over the last quarter of `radius` to exactly 0 at `radius`; times the cone; times a dip of up to 25 % (-2.5 dB) straight behind the listener |
+| **pan** | the sine of the direction's angle off the listener's forward axis (the dot with its right vector), fading to the middle as the emitter comes within `near`, so passing through the listener never flips sides |
+| **shift** | Doppler: `(c - v_listener . u) / (c - v_emitter . u)`, `u` from the emitter to the listener, `c` = 343 m/s, both speeds scaled by `doppler` (0: off) and held under c/2; the factor is clamped to 0.5..2 |
+| **cone** | `facing` (zero: none), full angles `cone_inner` (full gain) and `cone_outer` (`cone_gain` beyond), linear in the cosine between them |
+
+`prepare_block` folds them into the voice's gains (`level x fade x gain`, panned with the same
+constant-power law) and its step (`pitch x shift`), so they ramp across the block like any
+other volume change: moving voices never click. A 3D voice's first block starts at its place
+(not from the middle). The pass is fixed work like the mixer: every row is computed, and a
+voice that is not spatial keeps gain 1, its own pan and shift 1 through selects, so a
+non-spatial mix is bit for bit what it was. It uses only `+ - * / sqrt min max`, each lane
+reads only its own row and the uniform listener, so it is bit-exact at every lane count;
+`tests.lane` checks it against a scalar copy at lane counts 4, 8, 16 and 64 and natively.
+
+`play` sends a 3D voice's place, position, velocity, facing and cone with its start as one
+batch (`push_all`: every slot written, then the head moves once), so the mixer never mixes a
+block of it at the origin; `set_listener` is one batch too. NaN and infinities from a game
+become 0. Stereo sounds work in 3D (balanced, as with `pan`), but mono sounds are what 3D
+emitters should use. There is no HRTF, no distance filtering (air absorption) and no
+occlusion: a gain and a pan per voice.
+
 ### Calling COM from Lane
 
 A COM method is an address in the object's vtable; `com.lane` reads it as an
@@ -105,6 +138,11 @@ AMD Ryzen 9 5900X (Zen 3), 48 kHz, 10 ms blocks of 480 frames, 256 voices playin
 | linear interpolation | ≈ 500 µs | ≈ 600 µs | ≈ 5 % |
 | cubic (Catmull-Rom) | ≈ 830 µs | ≈ 1.0–1.5 ms | ≈ 8 % |
 
+With 3D (`audio.exe --bench --3d`: all 256 voices spatial, every voice and the listener moved
+before every block, 257 commands a block) the median block is the same within run-to-run noise
+(740–890 µs on a busy machine that measured 750–820 µs without); the 3D pass alone is
+2.5–2.7 µs a block (≈ 0.3 % of the mix).
+
 The cost does not depend on how many voices play: that is the fixed-work design. In the
 sample, next to the renderer, the same blocks average 800–950 µs (caches shared with
 drawing); the worst blocks and the p99 vary with what else the machine runs. About half
@@ -119,6 +157,7 @@ mix, is a few microseconds (one `GetCurrentPadding`).
 ## Files
 
 - `audio.lane`: the API, the command and ended rings, `update` and `mix_block`.
+- `spatial.lane`: 3D: the listener, the per-voice emitter columns and the `spatialize` kernel.
 - `mixer.lane`: the voice table, the sound pool, the `mix_voices` and `limit` kernels, pan,
   pitch and the limiter's gain.
 - `device.lane`: WASAPI (device enumerator, `IAudioClient`, `IAudioRenderClient`).
@@ -142,8 +181,7 @@ mix, is a few microseconds (one `GetCurrentPadding`).
 - Streaming: music and long ambiences decoded a block ahead into a ring per voice instead
   of the pool, so a sound need not fit in memory.
 - OGG Vorbis and Opus decoding in Lane (in the asset baker, or streamed).
-- 3D: distance attenuation, cone and Doppler as per-voice gain and pitch computed from
-  listener and emitter positions each block (an SPMD pass over the voice table).
+- 3D: distance filtering (a one-pole low-pass per voice), occlusion, HRTF.
 - Effects: per-group filters (biquads), a send to a reverb, ducking music under dialogue.
 - Voice stealing by priority and audibility, and virtual voices that keep their cursor
   while silent.
