@@ -407,6 +407,10 @@ no ray reached a cell's surface counts as no sample, not as darkness. Velocity
 reprojects the block independently of ray phase. Each of the four bilinear taps is
 checked against stored view depth and normal. When none matches, because jitter
 flipped a cell on an edge to its other surface, the 3×3 cells around it are searched.
+At rest a cell keeps to its surface: it looks for it among the block's nine pixels,
+and if jitter hid the surface altogether, holds its history for one frame (negative
+age). Depth tolerances grow with the surface's slope (`gi_slack`), because the depth of
+a nearly edge-on face changes by far more than 2.5% within one cell.
 History settles over 256 frames while still and 32 in fast motion. A lighting
 change must shorten that, but one frame can't tell a change from noise: a
 sparse emitter can drop out of the whole 5×5 window. `gi_drift` (RG16F) keeps

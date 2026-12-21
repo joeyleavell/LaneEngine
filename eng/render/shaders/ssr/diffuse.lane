@@ -104,10 +104,11 @@ spmd fn gi_similarity(
     z: varying f32,
     m: varying f32x3,
     other: varying f32,
+    slack: varying f32,
 ) -> varying f32
 {
     let angle = clamp((dot(n, m) - 0.85) / 0.15, 0.0, 1.0);
-    let depth_weight = clamp(1.0 - abs(other - z) / (0.025 * z + 0.015), 0.0, 1.0);
+    let depth_weight = clamp(1.0 - abs(other - z) / (0.025 * z + 0.015 + slack), 0.0, 1.0);
     return angle * angle * depth_weight;
 }
 
@@ -135,9 +136,31 @@ spmd fn gi_plane(z: varying f32, slope: varying f32x2, diff: varying f32x2) -> v
     return select(s > 0.05, z / s, 0.0);
 }
 
+// Extra depth tolerance for a surface seen at a grazing angle: its depth
+// changes a lot within one cell.
+spmd fn gi_slack(z: varying f32, slope: varying f32x2) -> varying f32
+{
+    return z * min(length(slope), 0.6) * 0.5;
+}
+
 spmd fn gi_z(l: uniform *const data.LightingHeader, d: varying f32) -> varying f32
 {
     return select(d > 0.0, min(l.camera.w / max(d, 1.0e-20), 65504.0), 0.0);
+}
+
+// How well a pixel matches a stored surface.
+spmd fn gi_match(
+    l: uniform *const data.LightingHeader,
+    at: varying f32x2,
+    d: varying f32,
+    n: varying f32x3,
+    m: varying f32x3,
+    stored: varying f32,
+) -> varying f32
+{
+    let z = gi_z(l, d);
+    let w = gi_similarity(n, z, m, stored, gi_slack(z, gi_slope(l, n, at)));
+    return select(d > 0.0, w, 0.0);
 }
 
 // Filter incoming light before applying the receiver's material. Include
@@ -163,13 +186,46 @@ pub kernel gi_temporal(
     if (b.x >= extent.x || b.y >= extent.y) { return; }
     // Trace origins rotate, but the filter and history always represent
     // one pixel of the block. This keeps silhouettes from changing each frame.
-    let p = gi_pixel(b, l.size);
+    var p = gi_pixel(b, l.size);
+    var d = load(depth, p);
+    var encoded = load(normal, p);
+    let rest = load(velocity, p);
+    let last_geo = load(old_geometry, b);
+    if ((control & 32) != 0 && last_geo.w != 0.0 && dot(rest, rest) < 0.0025)
+    {
+        // At rest, a cell on an edge keeps to its surface though jitter moves it.
+        let m = data.unfold_normal(last_geo.xy);
+        let lost = gi_match(l, center(p), d, data.unfold_normal(encoded), m, last_geo.z) <= 0.05;
+        if (any(lost))
+        {
+            if (lost)
+            {
+                var best = 0.05;
+                for (i in u32(0)..9)
+                {
+                    let q = min(b * 3 + u32x2(i % 3, i / 3), l.size - 1);
+                    let dq = load(depth, q);
+                    let e = load(normal, q);
+                    let w = gi_match(l, center(q), dq, data.unfold_normal(e), m, last_geo.z);
+                    if (w > best) { best = w; p = q; d = dq; encoded = e; }
+                }
+                // Jitter has two phases, so a thin face may be gone for one frame.
+                // Hold the cell that long. A negative age marks it as held.
+                if (best <= 0.05 && last_geo.w > 0.0)
+                {
+                    write_color(history, b, load(previous, b));
+                    write_color(geometry, b, f32x4(last_geo.xyz, -last_geo.w));
+                    write_pair(drift, b, load(old_drift, b));
+                    return;
+                }
+            }
+        }
+    }
     let mid = center(p) / 3.0;
-    let d = load(depth, p);
-    let encoded = load(normal, p);
     let n = data.unfold_normal(encoded);
     let z = gi_z(l, d);
     let slope = gi_slope(l, n, center(p));
+    let slack = gi_slack(z, slope);
     var value = f32x4(0.0);
     var age = 0.0;
     var trend = f32x2(0.0, 1.0);
@@ -182,7 +238,7 @@ pub kernel gi_temporal(
             let q = min(max(b + u32x2(i % 5, i / 5), u32x2(2)) - 2, extent - 1);
             let geo = load(surface, q);
             let diff = center(q) - mid;
-            let w = gi_similarity(n, gi_plane(z, slope, diff), geo.xyz, geo.w)
+            let w = gi_similarity(n, gi_plane(z, slope, diff), geo.xyz, geo.w, slack)
                 / (1.0 + dot(diff, diff) * 0.25);
             let c = load(raw, q);
             value += c * w;
@@ -210,10 +266,11 @@ pub kernel gi_temporal(
             {
                 let q = min(base + u32x2(i & 1, i >> 1), extent - 1);
                 let delta = abs(center(q) - old);
-                let geo = load(old_geometry, q);
+                var geo = load(old_geometry, q);
+                geo.w = abs(geo.w);
                 let w = (1.0 - delta.x)
                     * (1.0 - delta.y)
-                    * gi_similarity(n, clip.w, data.unfold_normal(geo.xy), geo.z)
+                    * gi_similarity(n, clip.w, data.unfold_normal(geo.xy), geo.z, slack)
                     * min(geo.w, 1.0);
                 prior += load(previous, q) * w;
                 count += geo.w * w;
@@ -229,8 +286,9 @@ pub kernel gi_temporal(
                     for (i in u32(0)..9)
                     {
                         let q = min(max(at + u32x2(i % 3, i / 3), u32x2(1)) - 1, extent - 1);
-                        let geo = load(old_geometry, q);
-                        let w = gi_similarity(n, clip.w, data.unfold_normal(geo.xy), geo.z)
+                        var geo = load(old_geometry, q);
+                        geo.w = abs(geo.w);
+                        let w = gi_similarity(n, clip.w, data.unfold_normal(geo.xy), geo.z, slack)
                             * min(geo.w, 1.0);
                         prior += load(previous, q) * w;
                         count += geo.w * w;
@@ -298,6 +356,7 @@ pub kernel gi_composite(
         let n = data.unfold_normal(load(normal, p));
         let z = gi_z(l, d);
         let extent = (l.size + 2) / 3;
+        let slack = gi_slack(z, gi_slope(l, n, center(p)));
         var sum = f32x4(0.0);
         var total = 0.0;
         // The constant is a last resort: with no tap on this surface, a rough
@@ -305,9 +364,10 @@ pub kernel gi_composite(
         for (i in u32(0)..9)
         {
             let q = min(max(p / 3 + u32x2(i % 3, i / 3), u32x2(1)) - 1, extent - 1);
-            let geo = load(geometry, q);
+            var geo = load(geometry, q);
+            geo.w = abs(geo.w);
             let diff = center(q) - center(p) / 3.0;
-            let w = gi_similarity(n, z, data.unfold_normal(geo.xy), geo.z)
+            let w = gi_similarity(n, z, data.unfold_normal(geo.xy), geo.z, slack)
                 * min(geo.w, 1.0)
                 / (1.0 + dot(diff, diff))
                 + 0.005 * min(geo.w, 1.0);
