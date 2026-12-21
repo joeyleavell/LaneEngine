@@ -1,0 +1,297 @@
+// eng.collision: an 8-wide tree over the level, for one query at a time.
+//
+// nearest_batch gives each lane its own query and walks the binary tree for
+// the gang: good when a batch's queries go the same way (shots from one gun),
+// wasteful when they are scattered (each lane pays for the others' paths).
+// For one query at a time the gang works across the tree instead: build
+// collapses the binary tree into nodes of up to 8 children, stored as
+// columns, so one pass tests all 8 child boxes, one per lane. The walk visits
+// children nearest first and skips any that starts after the best hit so far;
+// the leaves among a node's children are tested together, one primitive a
+// lane. Answers are nearest_batch's: the earliest t, ties to the lowest
+// primitive.
+
+pub const WIDTH: u32 = 8;
+const WIDE_STACK: u32 = 512;   // 7 a level for at most MAX_DEPTH levels, and the root
+const LEAF_ROOM: u32 = 64;     // a node's leaf primitives tested together (8 leaves of LEAF)
+
+pub struct WideNode
+{
+    lo_x: [8]f32,
+    lo_y: [8]f32,
+    lo_z: [8]f32,
+    hi_x: [8]f32,
+    hi_y: [8]f32,
+    hi_z: [8]f32,
+    child: [8]u32,   // NONE: an empty slot
+    count: [8]u32,   // 0: child is a wide node; else a leaf of `count` primitives from order[child]
+}
+
+// The wide tree from the binary one (build calls it). Each wide node takes a
+// binary node's subtree down to 8 children, opening the child of largest
+// surface area first. Deterministic: the same tree gives the same wide tree.
+fn collapse(l: *Level)
+{
+    l.wide_count = 0;
+    if (l.node_count == 0) { return; }
+    // A queue of binary nodes, one per wide node, in wide-node order.
+    let queue = l.scratch.cand;
+    queue[0] = 0;
+    var made: u32 = 1;
+    var at: u32 = 0;
+    while (at < made)
+    {
+        let b = queue[at];
+        var list: [8]u32 = undefined;
+        var n: u32 = 1;
+        list[0] = b;
+        if (l.nodes[b].count == 0)
+        {
+            list[0] = l.nodes[b].first;
+            list[1] = l.nodes[b].first + 1;
+            n = 2;
+            while (n < WIDTH)
+            {
+                var pick = NONE;
+                var most: f32 = -1.0;
+                for (k in 0..n)
+                {
+                    let nd = l.nodes[list[k]];
+                    if (nd.count != 0) { continue; }
+                    let a = area(nd.lo, nd.hi);
+                    if (a > most)
+                    {
+                        most = a;
+                        pick = k;
+                    }
+                }
+                if (pick == NONE) { break; }
+                let inner = list[pick];
+                list[pick] = l.nodes[inner].first;
+                list[n] = l.nodes[inner].first + 1;
+                n += 1;
+            }
+        }
+        let w = &l.wide[at];
+        for (k in 0..WIDTH)
+        {
+            if (k >= n)
+            {
+                w.child[k] = NONE;
+                w.count[k] = 0;
+                w.lo_x[k] = 0.0;
+                w.lo_y[k] = 0.0;
+                w.lo_z[k] = 0.0;
+                w.hi_x[k] = 0.0;
+                w.hi_y[k] = 0.0;
+                w.hi_z[k] = 0.0;
+                continue;
+            }
+            let nd = l.nodes[list[k]];
+            w.lo_x[k] = nd.lo.x;
+            w.lo_y[k] = nd.lo.y;
+            w.lo_z[k] = nd.lo.z;
+            w.hi_x[k] = nd.hi.x;
+            w.hi_y[k] = nd.hi.y;
+            w.hi_z[k] = nd.hi.z;
+            if (nd.count > 0)
+            {
+                w.child[k] = nd.first;
+                w.count[k] = nd.count;
+            }
+            else
+            {
+                queue[made] = list[k];
+                w.child[k] = made;
+                w.count[k] = 0;
+                made += 1;
+            }
+        }
+        at += 1;
+    }
+    l.wide_count = made;
+}
+
+// Where the shape enters each child box of wide node `node` (MISS: it does
+// not, or not before `limit`), into ts[0..WIDTH].
+spmd fn child_entries(
+    l: uniform *const Level,
+    node: uniform u32,
+    o: uniform f32x3,
+    d: uniform f32x3,
+    inv: uniform f32x3,
+    grow_lo: uniform f32x3,
+    grow_hi: uniform f32x3,
+    limit: uniform f32,
+    ts: uniform []f32,
+)
+{
+    let w = &l.wide[node];
+    foreach (k in 0..WIDTH)
+    {
+        let lo = f32x3(w.lo_x[k], w.lo_y[k], w.lo_z[k]) - grow_lo;
+        let hi = f32x3(w.hi_x[k], w.hi_y[k], w.hi_z[k]) + grow_hi;
+        let (a, b) = box_span(o, d, inv, lo, hi);
+        let ok = w.child[k] != NONE && a <= b && b >= 0.0 && a <= limit;
+        ts[k] = select(ok, max(a, 0.0), MISS);
+    }
+}
+
+// Keeps the primitives of cand[0..n] whose own box the shape reaches before
+// `limit`, compacted in order at the front: the exact tests (a capsule
+// against a box is dozens of pieces) only for those. Returns how many. Not
+// for triangles: their tests reject cheaply on their own (plane first).
+spmd fn box_filter(
+    l: uniform *const Level,
+    cand: uniform []u32,
+    n: uniform u32,
+    o: uniform f32x3,
+    d: uniform f32x3,
+    inv: uniform f32x3,
+    grow_lo: uniform f32x3,
+    grow_hi: uniform f32x3,
+    limit: uniform f32,
+) -> uniform u32
+{
+    var kept: uniform u32 = 0;
+    foreach (k in 0..n)
+    {
+        let p = cand[k];
+        let (a, b) = box_span(o, d, inv, gather(l.lo, p) - grow_lo, gather(l.hi, p) + grow_hi);
+        let keep = a <= b && b >= 0.0 && a <= limit;
+        // In order: slots never pass the candidate being read (slot <= k).
+        let slot = kept + prefix_add(select(keep, u32(1), u32(0)));
+        if (keep) { scatter(cand, slot, p); }
+        kept += reduce_add(select(keep, u32(1), u32(0)));
+    }
+    return kept;
+}
+
+// The earliest hit among primitives cand[0..n] (ties: the lowest), the gang
+// over them.
+spmd fn first_of(
+    l: uniform *const Level,
+    cand: uniform []const u32,
+    n: uniform u32,
+    o: uniform f32x3,
+    d: uniform f32x3,
+    tmax: uniform f32,
+    shape: uniform Shape,
+) -> uniform (f32, u32)
+{
+    var best_t: varying f32 = MISS;
+    var best_p: varying u32 = NONE;
+    foreach (k in 0..n)
+    {
+        let p = cand[k];
+        let (t, _) = sweep_prim(
+            gather(l.kind, p),
+            gather(l.a, p),
+            gather(l.b, p),
+            gather(l.c, p),
+            gather(l.r, p),
+            gather(l.q, p),
+            o,
+            shape.seg,
+            shape.radius,
+            d,
+            tmax,
+        );
+        let better = t <= tmax && (t < best_t || (t == best_t && p < best_p));
+        best_t = select(better, t, best_t);
+        best_p = select(better, p, best_p);
+    }
+    let bt = reduce_min(best_t);
+    let bp = reduce_min(select(best_t == bt, best_p, NONE));
+    return (bt, bp);
+}
+
+// The first hit of one query through the wide tree: (t, primitive), or
+// (MISS, NONE).
+fn wide_first(l: *const Level, o: f32x3, d: f32x3, tmax: f32, shape: Shape, mask: u32) -> (f32, u32)
+{
+    var best_t = MISS;
+    var best_p = NONE;
+    if (!l.built || l.wide_count == 0) { return (best_t, best_p); }
+    let grow_lo = max(shape.seg, f32x3(0.0)) + f32x3(shape.radius);
+    let grow_hi = f32x3(shape.radius) - min(shape.seg, f32x3(0.0));
+    let still = abs(d) < f32x3(1.0e-30);
+    let inv = 1.0 / select(still, f32x3(1.0e-30), d);
+    var stack: [512]u32 = undefined;
+    var stack_t: [512]f32 = undefined;
+    var sp: u32 = 1;
+    stack[0] = 0;
+    stack_t[0] = 0.0;
+    var ts: [8]f32 = undefined;
+    var cand: [64]u32 = undefined;
+    var inner: [8]u32 = undefined;
+    var inner_t: [8]f32 = undefined;
+    while (sp > 0)
+    {
+        sp -= 1;
+        let limit = min(best_t, tmax);
+        if (stack_t[sp] > limit) { continue; }
+        let node = stack[sp];
+        child_entries(l, node, o, d, inv, grow_lo, grow_hi, limit, ts[..]);
+        let w = &l.wide[node];
+        var nc: u32 = 0;
+        var ni: u32 = 0;
+        for (k in 0..WIDTH)
+        {
+            if (ts[k] >= MISS) { continue; }
+            let c = w.count[k];
+            if (c == 0)
+            {
+                // Inner children in order of entry, nearest last (popped first).
+                var j = ni;
+                while (j > 0 && inner_t[j - 1] < ts[k])
+                {
+                    inner[j] = inner[j - 1];
+                    inner_t[j] = inner_t[j - 1];
+                    j -= 1;
+                }
+                inner[j] = w.child[k];
+                inner_t[j] = ts[k];
+                ni += 1;
+                continue;
+            }
+            for (q in w.child[k]..w.child[k] + c)
+            {
+                let p = l.order[q];
+                if ((l.layers[p] & mask) == 0) { continue; }
+                cand[nc] = p;
+                nc += 1;
+            }
+        }
+        if (nc > 0 && !all_triangles(l, cand[..], nc))
+        {
+            nc = box_filter(l, cand[..], nc, o, d, inv, grow_lo, grow_hi, limit);
+        }
+        if (nc > 0)
+        {
+            let (t, p) = first_of(l, cand[..], nc, o, d, tmax, shape);
+            if (p != NONE && (t < best_t || (t == best_t && p < best_p)))
+            {
+                best_t = t;
+                best_p = p;
+            }
+        }
+        for (k in 0..ni)
+        {
+            if (sp >= WIDE_STACK) { break; }
+            stack[sp] = inner[k];
+            stack_t[sp] = inner_t[k];
+            sp += 1;
+        }
+    }
+    return (best_t, best_p);
+}
+
+fn all_triangles(l: *const Level, cand: []const u32, n: u32) -> bool
+{
+    for (k in 0..n)
+    {
+        if (l.kind[cand[k]] != TRIANGLE) { return false; }
+    }
+    return true;
+}

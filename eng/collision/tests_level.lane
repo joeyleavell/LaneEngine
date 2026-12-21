@@ -1,5 +1,6 @@
 // The tree against a scan of every primitive, ties, layers and all-hits order.
 import std.mem;
+import std.cpu;
 
 struct Rng
 {
@@ -275,12 +276,11 @@ test "many queries: all-hits agrees with the batch's nearest"
     }
 }
 
-test "one query at a time over its candidates gives the batch's answers"
+test "one query at a time through the wide tree gives the batch's answers"
 {
     var arena = mem.arena_reserve(16 << 20);
     defer mem.arena_release(&arena);
     var l = jumble(&arena, 240, 33);
-    var sc = make_scratch(&arena, l.count);
     let n: u32 = 50;
     let shapes: [3]Shape = [
         ray_shape(),
@@ -307,7 +307,6 @@ test "one query at a time over its candidates gives the batch's answers"
         );
         nearest_each(
             &l,
-            &sc,
             queries(&b, n),
             shapes[k],
             limits[k],
@@ -339,4 +338,143 @@ test "all hits: runs already in order merge without losing or repeating one"
         expect(overlap_all(&l, f32x3(0.5, 0.0, 0.0), sphere_shape(0.5), BLOCKING, out[..]) == n);
         for (i in 0..n) { expect(out[i].prim == i); }
     }
+}
+
+test "the wide tree holds every primitive once, also when many share a centroid"
+{
+    var arena = mem.arena_reserve(32 << 20);
+    defer mem.arena_release(&arena);
+    let n: u32 = 2000;
+    var l = make(&arena, n);
+    var s = Rng{ s = 5 };
+    for (i in 0..n)
+    {
+        // Clusters with equal centroids force median splits and deep chains.
+        var p = rand3(&s, -50.0, 50.0);
+        if (i % 3 == 0) { p = f32x3(1.0, 2.0, 3.0); }
+        if (i % 7 == 0) { p.x = 5.0; }
+        add_sphere(&l, p, 0.5, i, SOLID);
+    }
+    build(&l);
+    expect(l.wide_count > 0 && l.wide_count < l.node_count);
+    let seen = mem.alloc(&arena, u32, u64(n));
+    for (k in 0..l.wide_count)
+    {
+        for (c in 0..WIDTH)
+        {
+            let w = l.wide[k];
+            if (w.child[c] == NONE || w.count[c] == 0) { continue; }
+            for (j in w.child[c]..w.child[c] + w.count[c]) { seen[l.order[j]] += 1; }
+        }
+    }
+    for (i in 0..n) { expect(seen[i] == 1); }
+    // Single queries through it agree with the batch walk.
+    let b = batch(&arena, 40, 77, 1.0);
+    let t1 = mem.alloc(&arena, f32, 40);
+    let p1 = mem.alloc(&arena, u32, 40);
+    let none: []f32 = t1[0..0];
+    nearest_batch(
+        &l,
+        queries(&b, 40),
+        sphere_shape(0.2),
+        80.0,
+        BLOCKING,
+        { t = t1, prim = p1, nx = none, ny = none, nz = none },
+    );
+    var hits: u32 = 0;
+    for (i in 0..u32(40))
+    {
+        let h = nearest_wide(
+            &l,
+            f32x3(b.x[i], b.y[i], b.z[i]),
+            f32x3(b.dx[i], b.dy[i], b.dz[i]),
+            80.0,
+            sphere_shape(0.2),
+            BLOCKING,
+        );
+        expect(h.t == t1[i] && h.prim == p1[i]);
+        if (h.prim != NONE) { hits += 1; }
+    }
+    expect(hits > 0);
+}
+
+// A batch walk as a kernel: lane test --native runs it as native code and
+// compares every answer with the interpreter's (sweeps against triangles
+// once came back wrong natively in lanes past the first).
+kernel batch_rows(l: *const Level, q: Queries, shape: Shape, tmax: f32, out: Hits) grid(1) group(64)
+{
+    let g = reduce_min(global_id.x);
+    if (g % 64 == 0 && g < q.count)
+    {
+        let last = min(g + 64, q.count);
+        let a = u64(g);
+        let b = u64(last);
+        nearest_batch(
+            l,
+            {
+                count = last - g,
+                x = q.x[a..b],
+                y = q.y[a..b],
+                z = q.z[a..b],
+                dx = q.dx[a..b],
+                dy = q.dy[a..b],
+                dz = q.dz[a..b],
+            },
+            shape,
+            tmax,
+            BLOCKING,
+            {
+                t = out.t[a..b],
+                prim = out.prim[a..b],
+                nx = out.nx[0..0],
+                ny = out.ny[0..0],
+                nz = out.nz[0..0],
+            },
+        );
+    }
+}
+
+test "the batch walk as native code: sphere and capsule sweeps against triangles"
+{
+    var arena = mem.arena_reserve(16 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    var l = make(&arena, 300);
+    var s = Rng{ s = 17 };
+    for (i in 0..u32(300))
+    {
+        let p = rand3(&s, -10.0, 10.0);
+        add_triangle(&l, p, p + rand3(&s, -2.0, 2.0), p + rand3(&s, -2.0, 2.0), i, SOLID);
+    }
+    build(&l);
+    let n: u32 = 128;
+    let b = batch(&arena, n, 23, 4.0);
+    let t = mem.alloc(&arena, f32, u64(n));
+    let p = mem.alloc(&arena, u32, u64(n));
+    let none: []f32 = t[0..0];
+    cpu.dispatch(
+        &pool,
+        batch_rows,
+        n,
+        &l,
+        queries(&b, n),
+        sphere_shape(0.25),
+        1.0,
+        { t = t, prim = p, nx = none, ny = none, nz = none },
+    );
+    var hits: u32 = 0;
+    for (i in 0..n)
+    {
+        let h = nearest_wide(
+            &l,
+            f32x3(b.x[i], b.y[i], b.z[i]),
+            f32x3(b.dx[i], b.dy[i], b.dz[i]),
+            1.0,
+            sphere_shape(0.25),
+            BLOCKING,
+        );
+        expect(h.t == t[i] && h.prim == p[i]);
+        if (h.prim != NONE) { hits += 1; }
+    }
+    expect(hits > 0 && hits < n);
 }

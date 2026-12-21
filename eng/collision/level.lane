@@ -53,9 +53,11 @@ pub struct Level
     built: bool,
     nodes: []Node,
     node_count: u32,
-    order: []u32,      // primitives by leaf
+    order: []u32,       // primitives by leaf
     depth: u32,
-    triggers: []u32,   // primitives with the TRIGGER layer, ascending (as of build)
+    wide: []WideNode,   // the 8-wide tree (wide.lane), for one query at a time
+    wide_count: u32,
+    triggers: []u32,    // primitives with the TRIGGER layer, ascending (as of build)
     trigger_count: u32,
     // Each primitive's bounds (kept after build), then scratch: centroids while
     // building, candidates and hits while querying.
@@ -158,6 +160,8 @@ pub fn make(arena: *mem.Arena, cap: u32) -> Level
         node_count = 0,
         order = mem.alloc(arena, u32, n),
         depth = 0,
+        wide = mem.alloc(arena, WideNode, n),
+        wide_count = 0,
         triggers = mem.alloc(arena, u32, n),
         trigger_count = 0,
         lo = mem.alloc(arena, f32x3, n),
@@ -286,6 +290,7 @@ pub fn build(l: *Level)
     l.node_count = 0;
     l.depth = 0;
     l.trigger_count = 0;
+    l.wide_count = 0;
     l.built = true;
     if (l.count == 0) { return; }
     for (i in 0..l.count)
@@ -341,6 +346,7 @@ pub fn build(l: *Level)
         depths[sp + 1] = depth + 1;
         sp += 2;
     }
+    collapse(l);
 }
 
 // Partitions order[first..first + count] and returns where the right half
@@ -598,7 +604,10 @@ pub spmd fn nearest_batch(
     }
 }
 
-// The first hit of one query (a batch of one row).
+// The first hit of one query (a batch of one row). Short queries, such as a
+// character's sweeps, are faster this way than through the wide tree (1,000
+// characters a step: 11 ms against 20 ms on one thread); nearest_each takes
+// the wide tree for long or scattered ones.
 pub fn nearest(
     l: *const Level,
     origin: f32x3,
@@ -629,6 +638,27 @@ pub fn nearest(
     );
     if (p[0] == NONE) { return { .. }; }
     return { t = t[0], prim = p[0], owner = l.owner[p[0]], normal = f32x3(nx[0], ny[0], nz[0]) };
+}
+
+// The first hit of one query through the wide tree (wide.lane): faster than
+// nearest for long or scattered queries (a ray across a level). The same answer.
+pub fn nearest_wide(
+    l: *const Level,
+    origin: f32x3,
+    dir: f32x3,
+    tmax: f32,
+    shape: Shape,
+    mask: u32,
+) -> Hit
+{
+    let (t, p) = wide_first(l, origin, dir, tmax, shape, mask);
+    if (p == NONE) { return { .. }; }
+    return {
+        t = t,
+        prim = p,
+        owner = l.owner[p],
+        normal = normal_of(l, p, origin, dir, tmax, shape),
+    };
 }
 
 pub fn raycast(l: *const Level, origin: f32x3, dir: f32x3, max_dist: f32, mask: u32) -> Hit
@@ -691,84 +721,6 @@ spmd fn candidates(
     return n;
 }
 
-// Keeps the candidates the shape can touch, compacted in order at the front
-// of sc.cand: a triangle only when the swept shape reaches within its
-// radius of the triangle's plane (most do not). Returns how many are kept.
-spmd fn plane_filter(
-    l: uniform *const Level,
-    sc: uniform *Scratch,
-    n: uniform u32,
-    o: uniform f32x3,
-    d: uniform f32x3,
-    tmax: uniform f32,
-    shape: uniform Shape,
-) -> uniform u32
-{
-    let travel = d * min(tmax, 1.0e30);
-    var kept: uniform u32 = 0;
-    foreach (k in 0..n)
-    {
-        let p = sc.cand[k];
-        let tri = gather(l.kind, p) == TRIANGLE;
-        let v0 = gather(l.a, p);
-        let cr = cross(gather(l.b, p) - v0, gather(l.c, p) - v0);
-        let area2 = dot(cr, cr);
-        let pn = cr / sqrt(max(area2, 1.0e-30));
-        let h0 = dot(pn, o - v0);
-        let h1 = dot(pn, o + shape.seg - v0);
-        let h2 = dot(pn, o + travel - v0);
-        let h3 = dot(pn, o + shape.seg + travel - v0);
-        let lo = min(min(h0, h1), min(h2, h3));
-        let hi = max(max(h0, h1), max(h2, h3));
-        let away = tri && area2 > 1.0e-20 && (lo > shape.radius || hi < -shape.radius);
-        let keep = !away;
-        // In order: candidates are read before any is written over (slot <= k).
-        let slot = kept + prefix_add(select(keep, u32(1), u32(0)));
-        if (keep) { scatter(sc.cand, slot, p); }
-        kept += reduce_add(select(keep, u32(1), u32(0)));
-    }
-    return kept;
-}
-
-// The earliest hit among the candidates (ties: the lowest primitive), the
-// gang over the candidates.
-spmd fn first_candidate(
-    l: uniform *const Level,
-    sc: uniform *Scratch,
-    n: uniform u32,
-    o: uniform f32x3,
-    d: uniform f32x3,
-    tmax: uniform f32,
-    shape: uniform Shape,
-) -> uniform (f32, u32)
-{
-    var best_t: varying f32 = MISS;
-    var best_p: varying u32 = NONE;
-    foreach (k in 0..n)
-    {
-        let p = sc.cand[k];
-        let (t, _) = sweep_prim(
-            gather(l.kind, p),
-            gather(l.a, p),
-            gather(l.b, p),
-            gather(l.c, p),
-            gather(l.r, p),
-            gather(l.q, p),
-            o,
-            shape.seg,
-            shape.radius,
-            d,
-            tmax,
-        );
-        let better = t <= tmax && (t < best_t || (t == best_t && p < best_p));
-        best_t = select(better, t, best_t);
-        best_p = select(better, p, best_p);
-    }
-    let bt = reduce_min(best_t);
-    let bp = reduce_min(select(best_t == bt, best_p, NONE));
-    return (bt, bp);
-}
-
 // Primitive p's normal where the shape meets it.
 spmd fn normal_of(
     l: uniform *const Level,
@@ -795,65 +747,27 @@ spmd fn normal_of(
     return broadcast_first(n);
 }
 
-// The first hit of one query, the gang testing its candidates together
-// rather than walking the tree with other queries: faster than a batch when
-// the queries of a batch share little of the tree (scattered sweeps), slower
-// for long rays (no candidate is skipped for being past an earlier hit). The
-// same answer as nearest_batch. Several threads at once: one scratch each.
-pub fn nearest_in(
-    l: *const Level,
-    sc: *Scratch,
-    origin: f32x3,
-    dir: f32x3,
-    tmax: f32,
-    shape: Shape,
-    mask: u32,
-) -> Hit
-{
-    let n = candidates(l, sc, origin, dir, tmax, shape, mask);
-    // More candidates than the scratch holds: the tree walk instead (same answer).
-    if (n > trunc(u32, len(sc.cand))) { return nearest(l, origin, dir, tmax, shape, mask); }
-    let near = plane_filter(l, sc, n, origin, dir, tmax, shape);
-    let (t, p) = first_candidate(l, sc, near, origin, dir, tmax, shape);
-    if (p == NONE) { return { .. }; }
-    return {
-        t = t,
-        prim = p,
-        owner = l.owner[p],
-        normal = normal_of(l, p, origin, dir, tmax, shape),
-    };
-}
-
-// nearest_in for every row of a batch, into out like nearest_batch.
-pub fn nearest_each(
-    l: *const Level,
-    sc: *Scratch,
-    q: Queries,
-    shape: Shape,
-    tmax: f32,
-    mask: u32,
-    out: Hits,
-)
+// The first hit of each row of a batch, one at a time through the wide tree
+// (nearest), into out like nearest_batch: faster than nearest_batch when the
+// batch's queries are scattered, slower when they go the same way. The same
+// answers. Threads can share a level: it takes no scratch.
+pub fn nearest_each(l: *const Level, q: Queries, shape: Shape, tmax: f32, mask: u32, out: Hits)
 {
     let normals = len(out.nx) > 0 && len(out.ny) > 0 && len(out.nz) > 0;
     for (i in 0..q.count)
     {
-        let h = nearest_in(
-            l,
-            sc,
-            f32x3(q.x[i], q.y[i], q.z[i]),
-            f32x3(q.dx[i], q.dy[i], q.dz[i]),
-            tmax,
-            shape,
-            mask,
-        );
-        out.t[i] = h.t;
-        out.prim[i] = h.prim;
+        let o = f32x3(q.x[i], q.y[i], q.z[i]);
+        let d = f32x3(q.dx[i], q.dy[i], q.dz[i]);
+        let (t, p) = wide_first(l, o, d, tmax, shape, mask);
+        out.t[i] = t;
+        out.prim[i] = p;
         if (normals)
         {
-            out.nx[i] = h.normal.x;
-            out.ny[i] = h.normal.y;
-            out.nz[i] = h.normal.z;
+            var n = f32x3(0.0);
+            if (p != NONE) { n = normal_of(l, p, o, d, tmax, shape); }
+            out.nx[i] = n.x;
+            out.ny[i] = n.y;
+            out.nz[i] = n.z;
         }
     }
 }
