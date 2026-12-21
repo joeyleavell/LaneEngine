@@ -1,0 +1,280 @@
+// The rifle as numbers a fixed step advances: its rate of fire, the magazine and its
+// reload, aiming down sights, recoil in layers and spread. Nothing here reads the scene
+// or draws: rules.lane drives it each step, breach.lane shows it, tests.lane checks it.
+//
+// Recoil comes in three layers, each with its own clock:
+// - the camera's kick: each shot climbs a learnable amount (a little more each shot of a
+//   burst) and kicks a little sideways (a fixed drift plus some noise). `kept` of it moves
+//   the aim for good; the rest is an offset that follows its target on a fast spring and
+//   whose target recovers after a short delay, so letting go returns most of the way;
+// - the viewmodel's kick: the gun snaps back and rotates up on its own critically damped
+//   spring, separate from the camera;
+// - shake: trauma that each shot adds and that decays, squared into a small jitter.
+
+pub const DEG: f32 = 0.017453293;
+pub const E: f32 = 2.7182818;
+
+// Component: the rifle's handling (on the player's entity).
+pub struct Gun
+{
+    @range(300.0, 1200.0) @label("Rate (rounds/min)") rate: f32 = 690.0,
+    @range(1, 60) @label("Magazine") magazine: u32 = 30,
+    @range(5.0, 100.0) @label("Damage") damage: f32 = 34.0,
+    @range(0.5, 4.0) @label("Reload (s)") reload: f32 = 1.9,
+    @range(0.5, 5.0) @label("Empty reload (s)") reload_empty: f32 = 2.5,
+    @range(0.05, 0.5) @label("ADS time (s)") ads_time: f32 = 0.12,
+    @range(0.6, 1.8) @label("Hip FOV (rad)") hip_fov: f32 = 1.2,
+    @range(0.3, 1.4) @label("ADS FOV (rad)") ads_fov: f32 = 0.9,
+    @range(0.2, 1.0) @label("ADS move") ads_move: f32 = 0.6,
+    @range(0.0005, 0.01) @label("Sensitivity (rad/px)") sensitivity: f32 = 0.0022,
+}
+
+// Component: how the rifle kicks (on the player's entity).
+pub struct Recoil
+{
+    @range(0.0, 3.0) @label("Climb (deg)") climb: f32 = 0.6,
+    @range(0.0, 2.0) @label("Side (deg)") side: f32 = 0.2,
+    @range(0.0, 1.0) @label("Kept") kept: f32 = 0.2,
+    @range(2.0, 30.0) @label("Recovery (1/s)") recovery: f32 = 8.0,
+    @range(0.0, 0.5) @label("Recovery delay (s)") delay: f32 = 0.08,
+    @range(10.0, 80.0) @label("Kick spring (1/s)") snap: f32 = 38.0,
+    @range(0.0, 0.2) @label("Gun kick (m)") gun_back: f32 = 0.04,
+    @range(0.0, 20.0) @label("Gun rise (deg)") gun_rise: f32 = 4.0,
+    @range(5.0, 60.0) @label("Gun spring (1/s)") gun_spring: f32 = 24.0,
+    @range(0.0, 1.0) @label("Shake") shake: f32 = 0.12,
+}
+
+// Component: where the shots go (on the player's entity). Angles are the cone's half angle.
+pub struct Spread
+{
+    @range(0.0, 6.0) @label("Hip (deg)") hip: f32 = 1.4,
+    @range(0.0, 2.0) @label("Aimed (deg)") aimed: f32 = 0.05,
+    @range(0.0, 2.0) @label("Bloom per shot (deg)") bloom: f32 = 0.3,
+    @range(0.0, 10.0) @label("Bloom max (deg)") bloom_max: f32 = 3.0,
+    @range(0.5, 20.0) @label("Bloom recovery (1/s)") settle: f32 = 5.0,
+    @range(0.0, 6.0) @label("Moving (deg)") moving: f32 = 1.6,
+    @range(0.0, 8.0) @label("Airborne (deg)") air: f32 = 3.0,
+    @range(0.0, 1.0) @label("First shot") first: f32 = 0.2,
+    @range(0.05, 1.0) @label("Rest (s)") rest: f32 = 0.3,
+}
+
+// The rifle's state in a Play. Bloom holds through a burst and settles once it stops.
+pub struct GunState
+{
+    rounds: u32,          // in the magazine, the chambered one included
+    cooldown: f32,        // seconds until the next shot may fire
+    reload_left: f32,     // seconds left of a reload; 0 when not reloading
+    reload_length: f32,   // that reload's whole length
+    reload_rounds: u32,   // rounds once its new magazine is in
+    swapped: bool,        // its new magazine is in
+    ads_t: f32,           // 0..1: linear progress toward aimed (ads() eases it)
+    since_shot: f32,      // seconds since the last shot
+    burst: u32,           // shots since the last rest
+    bloom: f32,           // radians
+    kick_target: f32x2,   // the recoverable camera kick's target (yaw, pitch up), radians
+    kick: f32x2,          // the camera kick as seen: follows the target on a spring
+    kick_v: f32x2,
+    gun: f32x3,           // viewmodel spring: back (m), rise (rad), side (rad)
+    gun_v: f32x3,
+    trauma: f32,          // 0..1, shake is its square
+    shots: u32,           // fired this Play
+    rng: Rng,
+}
+
+// One step's controls, as the rifle sees them.
+pub struct GunInput
+{
+    fire: bool,     // the trigger is held
+    aim: bool,      // aim down sights is held
+    reload: bool,   // reload was pressed
+    moving: f32,    // horizontal speed over full speed, 0..1
+    airborne: bool,
+}
+
+// What one step did.
+pub struct GunEvents
+{
+    fired: bool,
+    kept: f32x2,      // the part of the kick that moves the aim for good (yaw, pitch up)
+    spread: f32,      // the cone the shot left in (radians)
+    dry: bool,        // the trigger was pulled on an empty magazine
+    reload_started: bool,
+    swapped: bool,    // the new magazine went in this step
+    reloaded: bool,   // the reload ended this step
+}
+
+pub fn make_gun(g: Gun, seed: u32) -> GunState
+{
+    return { rounds = g.magazine + 1, since_shot = 10.0, rng = { state = seed | 1 }, .. };
+}
+
+// A small deterministic generator: xorshift32.
+pub struct Rng
+{
+    state: u32,
+}
+
+// Uniform in [0, 1).
+pub fn rand(r: *Rng) -> f32
+{
+    var x = r.state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    r.state = x;
+    return f32(x >> 8) * 5.9604645e-8;
+}
+
+pub fn smooth(t: f32) -> f32
+{
+    let x = clamp(t, 0.0, 1.0);
+    return x * x * (3.0 - 2.0 * x);
+}
+
+pub fn mix(a: f32, b: f32, t: f32) -> f32 { return a + (b - a) * t; }
+
+// How far down the sights, 0 (hip) to 1 (aimed), on an ease in and out.
+pub fn ads(s: *const GunState) -> f32 { return smooth(s.ads_t); }
+
+pub fn reloading(s: *const GunState) -> bool { return s.reload_left > 0.0; }
+
+// How far through its reload, 0..1 (0 when not reloading).
+pub fn reload_phase(s: *const GunState) -> f32
+{
+    if (s.reload_length <= 0.0 || s.reload_left <= 0.0) { return 0.0; }
+    return 1.0 - s.reload_left / s.reload_length;
+}
+
+// Where in a reload the new magazine goes in.
+pub const SWAP_AT: f32 = 0.62;
+
+// The vertical field of view now (radians).
+pub fn fov(g: Gun, s: *const GunState) -> f32 { return mix(g.hip_fov, g.ads_fov, ads(s)); }
+
+// What look sensitivity is multiplied by, so the aim moves across the screen at the same
+// rate at every zoom: the ratio of the half-angle tangents.
+pub fn look_scale(g: Gun, s: *const GunState) -> f32
+{
+    return tan(fov(g, s) * 0.5) / tan(g.hip_fov * 0.5);
+}
+
+// How fast the player may move, as a fraction of full speed.
+pub fn move_scale(g: Gun, s: *const GunState) -> f32 { return mix(1.0, g.ads_move, ads(s)); }
+
+// The cone the next shot leaves in (half angle, radians): the hip or aimed base, more
+// when moving or in the air, plus bloom; the first shot after a rest is tighter still.
+pub fn spread(p: Spread, s: *const GunState, moving: f32, airborne: bool) -> f32
+{
+    let a = ads(s);
+    var c = mix(p.hip, p.aimed, a) * DEG;
+    c += p.moving * DEG * clamp(moving, 0.0, 1.0) * mix(1.0, 0.25, a);
+    c += select(airborne, p.air * DEG, 0.0);
+    c += s.bloom * mix(1.0, 0.3, a);
+    if (s.since_shot >= p.rest) { c *= p.first; }
+    return c;
+}
+
+// The camera kick of shot n of a burst (yaw, pitch up), radians: it climbs a little more
+// each shot up to the eighth, and drifts right then left, with some noise on top.
+pub fn kick_of(r: Recoil, n: u32, noise: f32) -> f32x2
+{
+    let up = r.climb * DEG * (1.0 + 0.06 * f32(min(n, u32(8))));
+    let drift = 0.6 * sin(f32(n) * 0.45 + 0.5);
+    let side = r.side * DEG * (drift + (noise * 2.0 - 1.0) * 0.6);
+    return f32x2(side, up);
+}
+
+fn start_reload(g: Gun, s: *GunState) -> bool
+{
+    if (reloading(s) || s.rounds > g.magazine) { return false; }
+    let chambered = s.rounds > 0;
+    s.reload_length = select(chambered, g.reload, g.reload_empty);
+    s.reload_left = s.reload_length;
+    s.reload_rounds = g.magazine + select(chambered, u32(1), u32(0));
+    s.swapped = false;
+    return true;
+}
+
+// One fixed step of dt seconds.
+pub fn step_gun(g: Gun, r: Recoil, p: Spread, s: *GunState, i: GunInput, dt: f32) -> GunEvents
+{
+    var ev = GunEvents{ .. };
+    // Reload: R, or pulling the trigger on an empty magazine.
+    if (i.reload && start_reload(g, s)) { ev.reload_started = true; }
+    if (reloading(s))
+    {
+        s.reload_left = max(0.0, s.reload_left - dt);
+        if (!s.swapped && reload_phase(s) >= SWAP_AT || s.reload_left == 0.0 && !s.swapped)
+        {
+            s.rounds = s.reload_rounds;
+            s.swapped = true;
+            ev.swapped = true;
+        }
+        if (s.reload_left == 0.0)
+        {
+            ev.reloaded = true;
+            s.reload_length = 0.0;
+        }
+    }
+    // Aim down sights (not while reloading): linear progress, eased by ads().
+    let aiming = i.aim && !reloading(s);
+    let rate = dt / max(g.ads_time, 0.001);
+    s.ads_t = clamp(s.ads_t + select(aiming, rate, -rate), 0.0, 1.0);
+    // Fire. The cooldown keeps what it overshot while the trigger is held, so the rate is
+    // exact at any step length (690 a minute at 120 steps a second is not a whole number
+    // of steps a shot).
+    s.cooldown -= dt;
+    if (!i.fire) { s.cooldown = max(0.0, s.cooldown); }
+    s.since_shot += dt;
+    if (s.since_shot >= p.rest) { s.burst = 0; }
+    if (i.fire && s.cooldown <= 0.0 && !reloading(s) && !ev.reloaded)
+    {
+        if (s.rounds == 0)
+        {
+            ev.dry = true;
+            s.cooldown = max(s.cooldown, 0.0) + 0.25;
+            if (start_reload(g, s)) { ev.reload_started = true; }
+        }
+        else
+        {
+            ev.spread = spread(p, s, i.moving, i.airborne);
+            ev.fired = true;
+            s.rounds -= 1;
+            s.shots += 1;
+            s.cooldown = max(s.cooldown, -dt) + 60.0 / g.rate;
+            s.since_shot = 0.0;
+            let k = kick_of(r, s.burst, rand(&s.rng));
+            s.burst += 1;
+            ev.kept = k * r.kept;
+            s.kick_target += k * (1.0 - r.kept);
+            // the viewmodel: an impulse whose peak on a critically damped spring of rate
+            // w is v / (w e), so v = peak * w * e
+            let w = r.gun_spring * E;
+            let side = (rand(&s.rng) * 2.0 - 1.0) * 0.6 * DEG;
+            s.gun_v += f32x3(r.gun_back, r.gun_rise * DEG, side) * w;
+            s.trauma = min(1.0, s.trauma + r.shake);
+            s.bloom = min(p.bloom_max * DEG, s.bloom + p.bloom * DEG);
+        }
+    }
+    // Recovery: the kick's target eases back after the delay; the kick follows it on a
+    // critically damped spring; the viewmodel's spring settles; bloom and trauma decay.
+    if (s.since_shot >= r.delay) { s.kick_target *= exp(-r.recovery * dt); }
+    let w = r.snap;
+    s.kick_v += ((s.kick_target - s.kick) * (w * w) - s.kick_v * (2.0 * w)) * dt;
+    s.kick += s.kick_v * dt;
+    let gw = r.gun_spring;
+    s.gun_v += (-s.gun * (gw * gw) - s.gun_v * (2.0 * gw)) * dt;
+    s.gun += s.gun_v * dt;
+    if (s.since_shot >= 0.12) { s.bloom *= exp(-p.settle * dt); }
+    s.trauma = max(0.0, s.trauma - 1.6 * dt);
+    return ev;
+}
+
+// The direction a shot leaves in: `forward` turned by a random point of the cone of half
+// angle `cone` (uniform over its disc). right and up complete forward's frame.
+pub fn scatter_dir(forward: f32x3, right: f32x3, up: f32x3, cone: f32, s: *Rng) -> f32x3
+{
+    let a = rand(s) * 6.2831853;
+    let r = sqrt(rand(s)) * tan(cone);
+    return normalize(forward + right * (cos(a) * r) + up * (sin(a) * r));
+}

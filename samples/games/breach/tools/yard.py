@@ -1,0 +1,134 @@
+"""Prints the editor commands that built Breach's yard (scenes/breach.lscene), one JSON
+request a line, for `editor.exe Breach.lproject --commands FILE --exit-after-commands`.
+The scene file is the level since then; this is a record of how it was laid out.
+
+    python tools/yard.py > .cache/yard.txt
+    ..\\..\\..\\lane-out\\editor\\editor.exe Breach.lproject --commands .cache/yard.txt --exit-after-commands --no-remote
+"""
+import json
+
+out = []
+
+
+def cmd(command, **args):
+    out.append({"id": len(out) + 1, "command": command, "args": args})
+
+
+def model(name, mesh, position, rotation=(0, 0, 0), parent=None, material=None, scale=None):
+    a = {"name": name, "mesh": f"assets/meshes/{mesh}.glb", "position": list(position), "rotation": list(rotation)}
+    if parent:
+        a["parent"] = parent
+    if material:
+        a["material"] = f"assets/materials/{material}.lmat"
+    if scale:
+        a["scale"] = scale
+    cmd("create_entity", **a)
+
+
+def empty(name, position=(0, 0, 0), rotation=(0, 0, 0), parent=None):
+    a = {"name": name, "position": list(position), "rotation": list(rotation)}
+    if parent:
+        a["parent"] = parent
+    cmd("create_entity", **a)
+
+
+def box_collider(name, center, half):
+    cmd("set_component", entity=name, component="collider",
+        fields={"shape": "box", "center": list(center), "half": list(half)})
+
+
+# The night: a dim blue moon, a dark sky, a little fog for the lamps to light.
+cmd("set_environment", environment={
+    "sun_toward": [-0.35, 0.75, 0.55], "sun_color": [0.55, 0.65, 1.0], "sun_intensity": 0.45,
+    "sky": [0.012, 0.016, 0.035], "ambient": [0.45, 0.55, 1.0], "ambient_intensity": 0.12,
+    "exposure": 1.35, "bloom": 0.14, "fog_density": 0.018, "fog_height": 0.5, "fog_falloff": 0.4,
+    "fog_distance": 60, "fog_albedo": [0.7, 0.75, 0.9], "fog_anisotropy": 0.5,
+})
+
+# The yard: a 32 m square, walls 5 m high.
+empty("Yard")
+model("Floor", "yard_floor", (0, 0, 0), parent="Yard")
+box_collider("Floor", (0, -0.25, 0), (18, 0.25, 18))
+k = 0
+for side, (axis, sign) in enumerate([("z", -1), ("z", 1), ("x", -1), ("x", 1)]):
+    for i, c in enumerate([-12, -4, 4, 12]):
+        k += 1
+        name = f"Wall {k}"
+        if axis == "z":
+            model(name, "yard_wall", (c, 0, sign * 16.3), (0, 0, 0), parent="Yard")
+        else:
+            model(name, "yard_wall", (sign * 16.3, 0, c), (0, 90, 0), parent="Yard")
+        box_collider(name, (0, 2.5, 0), (4, 2.5, 0.3))
+for i, (x, z) in enumerate([(-16.3, -16.3), (16.3, -16.3), (-16.3, 16.3), (16.3, 16.3), (-6, -6), (6, -6), (-6, 6), (6, 6)]):
+    name = f"Pillar {i + 1}"
+    model(name, "pillar", (x, 0, z), parent="Yard")
+    box_collider(name, (0, 2.7, 0), (0.6, 2.7, 0.6))
+
+# Cover.
+empty("Cover")
+for i, (p, r) in enumerate([((-10, 0, 9.5), 0), ((10, 0, -9.5), 90)]):
+    name = f"Container {i + 1}"
+    model(name, "container", p, (0, r, 0), parent="Cover")
+    box_collider(name, (0, 1.3, 0), (3.05, 1.3, 1.2))
+crates = [(3, 0, -11, 0), (4.25, 0, -11.3, 12), (3.5, 1.2, -11.1, 40), (-12, 0, -2, 0), (-12, 0, -0.75, 8),
+          (12, 0, 5, 20), (12.2, 1.2, 5.1, 5), (-3, 0, 9.5, 30), (1, 0, -3, 0)]
+for i, (x, y, z, r) in enumerate(crates):
+    name = f"Crate {i + 1}"
+    model(name, "crate", (x, y, z), (0, r, 0), parent="Cover")
+    box_collider(name, (0, 0.6, 0), (0.6, 0.6, 0.6))
+barriers = [(0, 4, 0), (-5, -3, 90), (6.5, 2, 35), (-7, -10, 0), (8, 10, -20), (-1, 12, 0)]
+for i, (x, z, r) in enumerate(barriers):
+    name = f"Barrier {i + 1}"
+    model(name, "barrier", (x, 0, z), (0, r, 0), parent="Cover")
+    box_collider(name, (0, 0.5, 0), (1.2, 0.5, 0.32))
+
+# Lamps on the walls' inner faces, a warm light under each.
+empty("Lamps")
+lamps = [((-8, 3.8, -15.94), 0), ((8, 3.8, -15.94), 0), ((-8, 3.8, 15.94), 180), ((8, 3.8, 15.94), 180),
+         ((15.94, 3.8, -8), -90), ((15.94, 3.8, 8), -90), ((-15.94, 3.8, -8), 90), ((-15.94, 3.8, 8), 90)]
+for i, (p, r) in enumerate(lamps):
+    name = f"Lamp {i + 1}"
+    model(name, "wall_lamp", p, (0, r, 0), parent="Lamps")
+    cmd("create_entity", name=f"Lamp light {i + 1}", light="point", parent=name, position=[0, -0.3, 0.45])
+    cmd("set_light", entity=f"Lamp light {i + 1}", color=[1.0, 0.62, 0.32], intensity=9, range=15)
+
+# The game: the player, the waves, the spawn points.
+empty("Player", (0, 0, 12))
+cmd("set_component", entity="Player", component="player", fields={})
+# the rifle's tuning, an entity each (an entity holds at most 12 numbers of components)
+for name, c in [("Gun", "gun"), ("Recoil", "recoil"), ("Spread", "spread")]:
+    empty(name, parent="Player")
+    cmd("set_component", entity=name, component=c, fields={})
+empty("Waves")
+cmd("set_component", entity="Waves", component="waves", fields={})
+for i, (x, z) in enumerate([(-13, -13), (13, -13), (13, 13), (-13, 13)]):
+    empty(f"Spawn {i + 1}", (x, 6, z))
+    cmd("set_component", entity=f"Spawn {i + 1}", component="spawn", fields={})
+
+# The rifle in the player's hands: posed by the game in front of the eye every frame.
+empty("Viewmodel", (0, 1.45, 11.7))
+cmd("set_component", entity="Viewmodel", component="viewmodel", fields={})
+model("Rifle", "rifle", (0, 0, 0), parent="Viewmodel")
+model("Magazine", "magazine", (0, -0.03, -0.12), parent="Viewmodel")
+model("Flash", "muzzle_flash", (0, 0, -0.64), parent="Viewmodel")
+cmd("create_entity", name="Muzzle light", light="point", parent="Viewmodel", position=[0, 0.05, -1.4])
+cmd("set_light", entity="Muzzle light", color=[1.0, 0.6, 0.28], intensity=14, range=11, shadows=False)
+empty("Lens", (0, 0.075, -0.08), parent="Viewmodel")
+# a weak, short light over the rifle so it reads at night (it reaches little else)
+cmd("create_entity", name="Fill light", light="point", parent="Viewmodel", position=[-0.12, 0.22, 0.1])
+cmd("set_light", entity="Fill light", color=[0.75, 0.8, 1.0], intensity=0.35, range=1.4, shadows=False)
+
+# Styles: templates the game draws its rows with, out of sight under the floor (a hidden
+# entity gets no GPU mesh, so the game could not draw with it).
+empty("Styles", (0, -5, 0))
+styles = [("Drone style", "drone", None, 0), ("Eye style", "drone_eye", None, 1),
+          ("Eye hot style", "drone_eye", "eye_hot", 2), ("Bolt style", "bolt", None, 3),
+          ("Spark style", "spark", None, 4), ("Tracer style", "tracer", None, 5),
+          ("Decal style", "bullet_hole", None, 6), ("Trim style", "drone_trim", None, 7)]
+for name, mesh, mat, kind in styles:
+    model(name, mesh, (0, 0, 0), parent="Styles", material=mat)
+    cmd("set_component", entity=name, component="style", fields={"kind": kind})
+
+cmd("save_scene", path="scenes/breach.lscene")
+for o in out:
+    print(json.dumps(o))
