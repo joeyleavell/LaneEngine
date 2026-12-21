@@ -407,6 +407,7 @@ or capture a repeatable frame. The default follows the renderer's clock.
   default history weight is 0.875. Reduce `fog_history` for fast lights that leave
   trails, or set it to zero to disable history and jitter. A camera cut, resize, graph
   change or fog distance change resets history.
+- **Volume materials.** A material library's injection stage (`render.set_volume_stage`; `eng/material/README.md`) replaces `fog_inject` in frames that have a volume whose `FogVolume.material.x` (its definition's slot) is not 0, Standard Volume. The stage is built from the same steps as the built-in one (`froxel`, `global_medium`, `shape`, `add_standard`, `add_custom`, `light` in `shaders/fog`), so the built-in frame is bit for bit what it was. Each volume record carries its material instance's 96 parameter bytes. With volume materials the anisotropy is the scattering-weighted mean of each volume's `g` and the global one. A volume whose slot the library does not have is left out.
 - **Fog composition** samples the integrated volume at the surface depth with two
   bilinear taps clamped inside their slices. HDR blending adds the scattered radiance
   to the attenuated scene after stochastic lighting and before bloom.

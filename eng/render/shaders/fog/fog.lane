@@ -6,6 +6,7 @@ import eng.render.shaders.deferred;
 import eng.render.shaders.clustered;
 import eng.render.shaders.local_shadows;
 import eng.render.shaders.shadows;
+import eng.material;
 
 pub fn grid_size(w: u32, h: u32) -> u32x2
 {
@@ -35,7 +36,7 @@ spmd fn lookup(
 }
 
 // Henyey-Greenstein, with both directions pointing away from the camera/sample.
-spmd fn phase(g: uniform f32, cosine: varying f32) -> varying f32
+spmd fn phase(g: varying f32, cosine: varying f32) -> varying f32
 {
     let q = max(1.0 + g * g - 2.0 * g * cosine, 0.0001);
     return 0.07957747 * (1.0 - g * g) / (q * sqrt(q));
@@ -60,98 +61,214 @@ spmd fn coverage(q: varying f32x3, sphere: varying f32, edge: varying f32) -> va
     return t * t * (3.0 - 2.0 * t);
 }
 
-pub vertex inject_vs(
-    l: *const data.LightingHeader,
-    volumes: []const data.FogVolume,
-    noise: tex2d<f32>,
-    lights: []const data.Light,
-    counts: []const u32,
-    rows: []const u16,
-    cascades: []const data.Cascade,
-    shadow: tex2d<f32>,
-    local: *const data.LocalShadows,
-    atlas: tex2d<f32>,
-    cmp: sampler,
-    previous: tex2d<f32x4>,
-    smp: sampler,
-) -> common.FullscreenVaryings
+// ---------------------------------------------------------------------------
+// Injection: one fragment per froxel. The built-in stage (inject_fs) and a
+// material library's (eng.material, docs/materials/PROPOSAL.md) are made of the
+// same steps: froxel(), global_medium(), then per volume shape() and either
+// add_standard() (slot 0, Standard Volume) or add_custom() with the volume
+// material's own evaluation, and last light().
+
+// The froxel this fragment shades: its sample position and view ray.
+pub struct Froxel
 {
-    return { clip = common.triangle(vertex_id) };
+    pixel: f32x2,     // the froxel's center on the screen, in pixels
+    ray: f32x3,       // from the camera through it, at view depth 1
+    forward: f32x3,   // the ray, unit length
+    world: f32x3,     // the (jittered) sample
+    depth: f32,       // its view depth
+    k: f32,           // its slice
 }
 
-pub fragment inject_fs(
-    l: *const data.LightingHeader,
-    volumes: []const data.FogVolume,
-    noise: tex2d<f32>,
-    lights: []const data.Light,
-    counts: []const u32,
-    rows: []const u16,
-    cascades: []const data.Cascade,
-    shadow: tex2d<f32>,
-    local: *const data.LocalShadows,
-    atlas: tex2d<f32>,
-    cmp: sampler,
-    previous: tex2d<f32x4>,
-    smp: sampler,
-    input: common.FullscreenVaryings,
-) -> common.FullscreenTargets
+// The medium summed at a froxel's sample.
+pub struct Medium
+{
+    extinction: f32,
+    scatter: f32x3,   // scattering coefficient
+    emission: f32x3,
+    removed: f32,     // extinction carved away by subtractive volumes
+    phase_g: f32,     // custom volumes: the scattering-weighted sum of g (see light())
+    phase_w: f32,     // and its weight
+}
+
+// Where a volume is at a sample: the sample in the volume's unit shape and the
+// shape's edge fade (0 outside).
+pub struct Shape
+{
+    rel: f32x3,     // sample minus the volume's center, world axes
+    local: f32x3,   // in the volume's unit box or sphere
+    weight: f32,
+}
+
+pub spmd fn froxel(l: uniform *const data.LightingHeader, clip: varying f32x4) -> varying Froxel
 {
     let size = l.fog_grid.xy;
-    let p = u32x2(u32(input.clip.x), u32(input.clip.y));
+    let p = u32x2(u32(clip.x), u32(clip.y));
     let k = (p.y / u32(size.y)) * 8 + p.x / u32(size.x);
     let cell = p - origin(size, k);
     let uv = (f32x2(f32(cell.x), f32(cell.y)) + 0.5) / size;
     let pixel = uv * f32x2(f32(l.size.x), f32(l.size.y));
     // Undo the inverse projection's raster jitter for a stable grid.
     let ray = common.ray(l, pixel + l.jitter.xy);
-    let forward = normalize(ray);
-    let step = l.fog_grid.z;
-    let depth = exp((f32(k) + l.fog_grid.w) * step) - 1.0;
-    let world = l.camera.xyz + ray * depth;
-    let sigma = l.fog.x * exp(clamp((l.fog.y - world.y) * l.fog.z, -20.0, 4.0));
-    var extinction = sigma;
-    var scatter = sigma * l.fog_color.xyz;
-    var emission = f32x3(0.0);
-    var removed = 0.0;
-    var v: u32 = 0;
-    while (v < u32(l.fog_local.x))
+    let depth = exp((f32(k) + l.fog_grid.w) * l.fog_grid.z) - 1.0;
+    return {
+        pixel = pixel,
+        ray = ray,
+        forward = normalize(ray),
+        world = l.camera.xyz + ray * depth,
+        depth = depth,
+        k = f32(k),
+    };
+}
+
+// Global height fog at the sample.
+pub spmd fn global_medium(
+    l: uniform *const data.LightingHeader,
+    f: varying Froxel,
+) -> varying Medium
+{
+    let sigma = l.fog.x * exp(clamp((l.fog.y - f.world.y) * l.fog.z, -20.0, 4.0));
+    return {
+        extinction = sigma,
+        scatter = sigma * l.fog_color.xyz,
+        emission = f32x3(0.0),
+        removed = 0.0,
+        phase_g = 0.0,
+        phase_w = 0.0,
+    };
+}
+
+// How many local volumes the frame has (their records: `volumes`).
+pub spmd fn volume_count(l: uniform *const data.LightingHeader) -> uniform u32
+{
+    return u32(l.fog_local.x);
+}
+
+pub spmd fn shape(vol: varying data.FogVolume, world: varying f32x3) -> varying Shape
+{
+    let rel = world - vol.center.xyz;
+    let q = f32x3(dot(rel, vol.axis_x.xyz), dot(rel, vol.axis_y.xyz), dot(rel, vol.axis_z.xyz));
+    return { rel = rel, local = q, weight = coverage(q, vol.axis_x.w, vol.axis_y.w) };
+}
+
+// Standard Volume (slot 0): uniform density shaped by the volume, optionally
+// eroded by animated Perlin-Worley noise, signed (negative carves).
+pub spmd fn add_standard(
+    comptime custom: bool,
+    l: uniform *const data.LightingHeader,
+    noise: uniform tex2d<f32>,
+    smp: uniform sampler,
+    m: varying Medium,
+    vol: varying data.FogVolume,
+    s: varying Shape,
+) -> varying Medium
+{
+    var out = m;
+    var weight = s.weight;
+    if (vol.axis_z.w > 0.0)
     {
-        let vol = gather(volumes, v);
-        let rel = world - vol.center.xyz;
-        let q = f32x3(dot(rel, vol.axis_x.xyz), dot(rel, vol.axis_y.xyz), dot(rel, vol.axis_z.xyz));
-        var weight = coverage(q, vol.axis_x.w, vol.axis_y.w);
-        if (weight > 0.0)
+        let noise_pos = (s.rel - vol.wind.xyz * l.fog_local.y) * vol.albedo.w;
+        var density = noise_at(noise, smp, noise_pos);
+        if (vol.wind.w > 0.0)
         {
-            if (vol.axis_z.w > 0.0)
-            {
-                let noise_pos = (rel - vol.wind.xyz * l.fog_local.y) * vol.albedo.w;
-                var density = noise_at(noise, smp, noise_pos);
-                if (vol.wind.w > 0.0)
-                {
-                    let detail = noise_at(
-                        noise,
-                        smp,
-                        noise_pos * 3.0 + vol.wind.xyz * (l.fog_local.y * vol.albedo.w),
-                    );
-                    density += vol.wind.w * (detail - 0.5);
-                }
-                let pattern = clamp(
-                    (density - vol.emission.w) / max(1.0 - vol.emission.w, 0.01),
-                    0.0,
-                    1.0,
-                );
-                weight *= 1.0 + vol.axis_z.w * (pattern - 1.0);
-            }
-            let amount = weight * vol.center.w;
-            extinction += max(amount, 0.0);
-            removed += max(-amount, 0.0);
-            scatter += vol.albedo.xyz * max(amount, 0.0);
-            emission += vol.emission.xyz * weight;
+            let detail = noise_at(
+                noise,
+                smp,
+                noise_pos * 3.0 + vol.wind.xyz * (l.fog_local.y * vol.albedo.w),
+            );
+            density += vol.wind.w * (detail - 0.5);
         }
-        v += 1;
+        let pattern = clamp((density - vol.emission.w) / max(1.0 - vol.emission.w, 0.01), 0.0, 1.0);
+        weight *= 1.0 + vol.axis_z.w * (pattern - 1.0);
     }
+    let amount = weight * vol.center.w;
+    out.extinction += max(amount, 0.0);
+    out.removed += max(-amount, 0.0);
+    out.scatter += vol.albedo.xyz * max(amount, 0.0);
+    out.emission += vol.emission.xyz * weight;
+    comptime if (custom)
+    {
+        // Standard Volume scatters with the global g: weighted in where volume materials mix
+        let lum = dot(vol.albedo.xyz * max(amount, 0.0), f32x3(0.2126, 0.7152, 0.0722));
+        out.phase_g += lum * l.fog.w;
+        out.phase_w += lum;
+    }
+    return out;
+}
+
+// What a volume material's evaluation sees (eng.material's VolumeInput).
+pub spmd fn volume_input(
+    l: uniform *const data.LightingHeader,
+    f: varying Froxel,
+    s: varying Shape,
+) -> varying material.VolumeInput
+{
+    return {
+        world = f.world,
+        local = s.local,
+        coverage = s.weight,
+        time = l.fog_local.y,
+        depth = f.depth,
+    };
+}
+
+// A volume material's medium, scaled by the volume's coverage and signed density
+// (center.w: the component's density, negative to carve).
+pub spmd fn add_custom(
+    m: varying Medium,
+    vol: varying data.FogVolume,
+    s: varying Shape,
+    o: varying material.VolumeOutput,
+) -> varying Medium
+{
+    var out = m;
+    let amount = s.weight * vol.center.w * max(o.extinction, 0.0);
+    let scattered = o.albedo * max(amount, 0.0);
+    out.extinction += max(amount, 0.0);
+    out.removed += max(-amount, 0.0);
+    out.scatter += scattered;
+    out.emission += o.emission * s.weight;
+    let lum = dot(scattered, f32x3(0.2126, 0.7152, 0.0722));
+    out.phase_g += lum * clamp(o.anisotropy, -0.95, 0.95);
+    out.phase_w += lum;
+    return out;
+}
+
+// A volume's parameters (its material instance's payload) as P.
+pub spmd fn params(
+    comptime P: type,
+    volumes: uniform []const data.FogVolume,
+    v: uniform u32,
+) -> uniform P
+{
+    return slice(ptr_cast(P, &volumes[v].params), 1)[0];
+}
+
+// The froxel's light, from the summed medium: sun, ambient and clustered lights,
+// with shadows, then the temporal blend. `custom`: anisotropy is the medium's
+// scattering-weighted g (volume materials have their own) instead of the global one.
+pub spmd fn light(
+    comptime custom: bool,
+    l: uniform *const data.LightingHeader,
+    f: varying Froxel,
+    m: varying Medium,
+    lights: uniform []const data.Light,
+    counts: uniform []const u32,
+    rows: uniform []const u16,
+    cascades: uniform []const data.Cascade,
+    shadow: uniform tex2d<f32>,
+    local: uniform *const data.LocalShadows,
+    atlas: uniform tex2d<f32>,
+    cmp: uniform sampler,
+    previous: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+) -> varying f32x4
+{
+    let size = l.fog_grid.xy;
+    let world = f.world;
+    let depth = f.depth;
+    let forward = f.forward;
     // Carve the combined medium, independent of entity order.
-    let retain = 1.0 - clamp(removed / max(extinction, 0.000001), 0.0, 1.0);
+    let retain = 1.0 - clamp(m.removed / max(m.extinction, 0.000001), 0.0, 1.0);
     var sun = 1.0;
     if (l.flags.shadows == 1)
     {
@@ -166,10 +283,15 @@ pub fragment inject_fs(
             sun = sample_cmp_lod(shadow, cmp, tap, dot(cascade.row2, pos), 0.0);
         }
     }
-    let g = l.fog.w;
+    var g = l.fog.w;
+    comptime if (custom)
+    {
+        let global = dot(m.scatter, f32x3(0.2126, 0.7152, 0.0722)) - m.phase_w;
+        g = (m.phase_g + max(global, 0.0) * l.fog.w) / max(m.phase_w + max(global, 0.0), 1.0e-12);
+    }
     var source = data.unpack_rgb9e5(l.ambient) * l.post.z
         + l.sun_color.xyz * (sun * phase(g, dot(forward, l.sun_dir.xyz)));
-    let c = clustered.cluster_of(l.cluster, l.size, pixel, depth);
+    let c = clustered.cluster_of(l.cluster, l.size, f.pixel, depth);
     let count = gather(counts, c);
     var i: u32 = 0;
     while (i < count)
@@ -203,20 +325,87 @@ pub fragment inject_fs(
         }
         i += 1;
     }
-    var media = f32x4(source * scatter + emission, extinction) * retain;
+    var media = f32x4(source * m.scatter + m.emission, m.extinction) * retain;
     if (l.fog_color.w > 0.0)
     {
         // Reproject the stable cell center, not the jittered lighting sample.
-        let center = l.camera.xyz + ray * (exp((f32(k) + 0.5) * step) - 1.0);
+        let center = l.camera.xyz + f.ray * (exp((f.k + 0.5) * l.fog_grid.z) - 1.0);
         let clip = l.prev_view_proj * f32x4(center, 1.0);
         let old = clip.xy / max(clip.w, 0.00001) * 0.5 + 0.5;
-        let z = log(1.0 + max(clip.w, 0.0)) / step;
+        let z = log(1.0 + max(clip.w, 0.0)) / l.fog_grid.z;
         if (z > 0.0 && z < 64.0 && old.x >= 0.0 && old.y >= 0.0 && old.x <= 1.0 && old.y <= 1.0)
         {
             let history = lookup(previous, smp, size, old, z - 0.5);
             media += (history - media) * l.fog_color.w;
         }
     }
+    return media;
+}
+
+pub vertex inject_vs(
+    l: *const data.LightingHeader,
+    volumes: []const data.FogVolume,
+    noise: tex2d<f32>,
+    lights: []const data.Light,
+    counts: []const u32,
+    rows: []const u16,
+    cascades: []const data.Cascade,
+    shadow: tex2d<f32>,
+    local: *const data.LocalShadows,
+    atlas: tex2d<f32>,
+    cmp: sampler,
+    previous: tex2d<f32x4>,
+    smp: sampler,
+) -> common.FullscreenVaryings
+{
+    return { clip = common.triangle(vertex_id) };
+}
+
+// The built-in injection: Standard Volume only. A material library's stage has the
+// same parameters (it runs with inject_vs) and adds its volume materials.
+pub fragment inject_fs(
+    l: *const data.LightingHeader,
+    volumes: []const data.FogVolume,
+    noise: tex2d<f32>,
+    lights: []const data.Light,
+    counts: []const u32,
+    rows: []const u16,
+    cascades: []const data.Cascade,
+    shadow: tex2d<f32>,
+    local: *const data.LocalShadows,
+    atlas: tex2d<f32>,
+    cmp: sampler,
+    previous: tex2d<f32x4>,
+    smp: sampler,
+    input: common.FullscreenVaryings,
+) -> common.FullscreenTargets
+{
+    let f = froxel(l, input.clip);
+    var m = global_medium(l, f);
+    var v: u32 = 0;
+    while (v < volume_count(l))
+    {
+        let vol = gather(volumes, v);
+        let s = shape(vol, f.world);
+        if (s.weight > 0.0) { m = add_standard(false, l, noise, smp, m, vol, s); }
+        v += 1;
+    }
+    let media = light(
+        false,
+        l,
+        f,
+        m,
+        lights,
+        counts,
+        rows,
+        cascades,
+        shadow,
+        local,
+        atlas,
+        cmp,
+        previous,
+        smp,
+    );
     return { color = media };
 }
 
