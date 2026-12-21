@@ -2,14 +2,15 @@
 
 Survive on the tiled platform. Move the cyan player with WASD. Shots automatically target the nearest red enemy. Each hit kills one enemy. Contact costs one of five HP and triggers one second of immunity. Waves arrive every five seconds. R restarts with the same seed and Escape exits.
 
-Arena is a sample game bundled with LaneEngine and a Lane project of its own: it imports only the engine's modules, through `project.imports` (`eng=../../../eng`). Copy the folder anywhere and point that line at the engine's `eng` folder to start your own game ([sample games](../README.md)). The code is one module, `src/` (the game's DLL): [src/arena.lane](src/arena.lane) puts Arena behind eng.game and exports it, [src/sim](src/sim/README.md) is the simulation (no scenes or rendering, so it runs headless and replays exactly) and [src/level](src/level/README.md) binds it to a scene and draws it. In this folder, build with `lane request build`, then play it in the engine's player:
+Arena is a sample game bundled with LaneEngine and a Lane project of its own: it imports only the engine's modules, through `project.imports` (`eng=../../../eng`). Copy the folder anywhere and point that line at the engine's `eng` folder to start your own game ([sample games](../README.md)). The code is one module, `src/` (the game's DLL): [src/arena.lane](src/arena.lane) puts Arena behind eng.game and exports it, [src/sim](src/sim/README.md) is the simulation (no scenes or rendering, so it runs headless and replays exactly) and [src/level](src/level/README.md) binds it to a scene and draws it. In this folder, build with `lane request build`, then play it:
 
 ~~~powershell
-..\..\..\lane-out\player\player.exe Arena.lproject
-..\..\..\lane-out\player\player.exe Arena.lproject --ticks 3600 --patrol
+.\lane-out\arena\arena.exe
+.\lane-out\arena\arena.exe --ticks 3600 --patrol
+..\..\..\lane-out\player\player.exe Arena.lproject --package ..\..\..\lane-out\Arena
 ~~~
 
-The first opens a window (--frames N and --validation as usual); the second runs a fixed square patrol headless and prints the summary and the final digest. Death is a valid result. Run `lane test src` here for the mechanics, level and patrol tests, and `python tests/editor/check.py` for the editor tests that use Arena (they run against the engine's editor sources).
+`arena.exe` is Arena's own executable ([app/main.lane](app/main.lane): [eng.player](../../../eng/player/README.md) with Arena compiled in); the engine's player.exe runs the same game from game.dll. The first opens a window (--frames N and --validation as usual); the second runs a fixed square patrol headless and prints the summary and the final digest; the third packages Arena into a folder that runs without Lane or the engine. Death is a valid result. Run `lane test src` here for the mechanics, level and patrol tests, and `python tests/editor/check.py` for the editor tests that use Arena (they run against the engine's editor sources).
 
 ### Edit gameplay during Play
 

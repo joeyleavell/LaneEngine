@@ -1,0 +1,515 @@
+// eng.player: runs a project's game the way the editor's Play does, in a
+// window or headless. Two ways in:
+//
+//   run(make)   a game's own executable, with the game compiled in. New
+//               projects get app/main.lane: `return player.run(game.make);`.
+//               Edit it or replace it to own the loop.
+//   run_dll()   the engine's player.exe: the game from the project's working
+//               build (lane-out/builds/current.json, rebuilt with this
+//               player's compiler when needed), or from game/game.dll beside
+//               the executable in a packaged game. --package OUT makes one.
+//
+// Arguments (both):
+//   [Game.lproject]          default: the first .lproject beside the executable or above it
+//   --ticks N [--patrol]     headless: N steps (no input, or a repeatable square), then the summary
+//   --record F               save each step's input and state digest (windowed or headless)
+//   --replay F               headless: step the recording; exit 3 at the first step that differs
+//   --scene S                another scene (a path, or relative to the project)
+//   --validation, --frames N as in eng.app
+// run_dll only:
+//   --package OUT            build the project and write a game that runs without Lane or the engine
+//
+// Scenes may use the built-in meshes, and .glb or .lasset files: a package
+// carries them converted (cooked/<path>.lasset); otherwise they load through
+// the project's cache like the editor's.
+import std.mem;
+import std.io;
+import std.os;
+import std.str;
+import std.fs;
+import std.cpu;
+import eng.app;
+import eng.asset;
+import eng.assetdb;
+import eng.game;
+import eng.gameplay;
+import eng.project;
+import eng.render;
+import eng.render.shapes;
+import eng.replay;
+import eng.scene;
+import eng.platform.window;
+
+@link("kernel32") extern "C" fn GetModuleFileNameA(module: *void, out: *u8, size: u32) -> u32;
+
+pub struct Options
+{
+    project: []const u8,
+    scene: []const u8,
+    ticks: u32,
+    headless: bool,
+    patrol: bool,
+    record: []const u8,
+    replay: []const u8,
+    package: []const u8,
+}
+
+fn options(arena: *mem.Arena) -> (Options, bool)
+{
+    var o = Options{ project = "", scene = "", record = "", replay = "", package = "", .. };
+    let args = os.args(arena);
+    var i: u64 = 0;
+    while (i < len(args))
+    {
+        let a = args[i];
+        let has_value = i + 1 < len(args);
+        let value = select(has_value, args[select(has_value, i + 1, i)], "");
+        if (str.equal(a, "--patrol"))
+        {
+            o.patrol = true;
+        }
+        else if (str.equal(a, "--validation"))
+        {
+        }
+        else if (str.equal(a, "--frames") && has_value)
+        {
+            i += 1;
+        }
+        else if (str.equal(a, "--scene") && has_value)
+        {
+            o.scene = value;
+            i += 1;
+        }
+        else if (str.equal(a, "--record") && has_value)
+        {
+            o.record = value;
+            i += 1;
+        }
+        else if (str.equal(a, "--package") && has_value)
+        {
+            o.package = value;
+            i += 1;
+        }
+        else if (str.equal(a, "--replay") && has_value)
+        {
+            o.replay = value;
+            o.headless = true;
+            i += 1;
+        }
+        else if (str.equal(a, "--ticks") && has_value)
+        {
+            let (n, ok) = str.parse_uint(value);
+            if (!ok || n == 0 || n > 0xFFFFFFF) { return (o, false); }
+            o.ticks = trunc(u32, n);
+            o.headless = true;
+            i += 1;
+        }
+        else if (str.starts_with(a, "--"))
+        {
+            return (o, false);
+        }
+        else
+        {
+            o.project = a;
+        }
+        i += 1;
+    }
+    return (o, true);
+}
+
+fn usage() -> i32
+{
+    io.print(
+        "usage: [Game.lproject] [--ticks N [--patrol]] [--record F] [--replay F] [--scene S] [--package OUT]\n",
+    );
+    return 2;
+}
+
+// A game's own executable: the game is compiled in.
+pub fn run(make: fn (*mem.Arena) -> game.Game) -> i32
+{
+    var arena = mem.arena_reserve(u64(4) << 30);
+    defer mem.arena_release(&arena);
+    let (o, ok_args) = options(&arena);
+    if (!ok_args || len(o.package) > 0) { return usage(); }
+    let (p, ok) = find_project(&arena, o.project);
+    if (!ok) { return 1; }
+    let g = &mem.alloc(&arena, game.Game, 1)[0];
+    slice(g, 1)[0] = make(&arena);
+    return host(&arena, g, p, o, replay.build_id());
+}
+
+// The engine's player: the game from a DLL.
+pub fn run_dll() -> i32
+{
+    var arena = mem.arena_reserve(u64(4) << 30);
+    defer mem.arena_release(&arena);
+    var scratch = mem.arena_reserve(u64(256) << 20);
+    defer mem.arena_release(&scratch);
+    let (o, ok_args) = options(&arena);
+    if (!ok_args) { return usage(); }
+    let (p, ok) = find_project(&arena, o.project);
+    if (!ok) { return 1; }
+    if (len(o.package) > 0) { return package(&arena, p, o.package); }
+    let name = gameplay_name(p, &arena);
+    if (len(name) == 0) { io.print("The project has no game (editor.gameplay)\n"); return 1; }
+    let plugin = &mem.alloc(&arena, game.Plugin, 1)[0];
+    let g = &mem.alloc(&arena, game.Game, 1)[0];
+    let compiler = game.host_compiler(&arena);
+    var exe_dir: [520]u8 = undefined;
+    let en = exe_folder(exe_dir[..]);
+    var dll: [600]u8 = undefined;
+    let dn = project.absolute_in(exe_dir[0..en], "game\\game.dll", dll[..]);
+    if (en > 0 && dn > 0 && project.exists(dll[0..dn]))
+    {
+        // A packaged game: game/game.dll beside the executable, built with it.
+        let why = game.load(plugin, g, compiler, exe_dir[0..en], name);
+        if (len(why) > 0) { io.print(f"{why}\n"); return 1; }
+    }
+    else
+    {
+        let (build, why) = game.load_working(
+            plugin,
+            g,
+            compiler,
+            project.dir_of(p),
+            name,
+            &scratch,
+        );
+        if (len(why) > 0) { io.print(f"{why}\n"); return 1; }
+        io.print(f"Loaded {name} from project build {build}\n");
+    }
+    defer game.unload(plugin, g);
+    return host(&arena, g, p, o, replay.build_id() ^ plugin.identity);
+}
+
+// The game's name from the project's editor.gameplay setting, or "".
+pub fn gameplay_name(p: *const project.Project, arena: *mem.Arena) -> []const u8
+{
+    let mode = mem.alloc(arena, u8, 64);
+    let n = project.setting_text(p, "gameplay", mode);
+    var name = mode[0..n];
+    if (len(name) >= 2 && name[0] == '"') { name = name[1..len(name) - 1]; }
+    return name;
+}
+
+// The folder this executable is in; its length.
+pub fn exe_folder(out: []u8) -> u64
+{
+    var exe: [520]u8 = undefined;
+    let n = GetModuleFileNameA(null, &exe[0], 520);
+    if (n == 0 || n >= 520) { return 0; }
+    let dir = project.parent_of(exe[0..u64(n)]);
+    if (len(dir) > len(out)) { return 0; }
+    for (i in 0..len(dir)) { out[i] = dir[i]; }
+    return len(dir);
+}
+
+// The project named on the command line, else the first .lproject in the
+// executable's folder or a folder above it (a package, or lane-out\<name>
+// and lane-out\builds\<id>\<name> inside the project).
+fn find_project(arena: *mem.Arena, named: []const u8) -> (*project.Project, bool)
+{
+    var path = named;
+    if (len(path) == 0)
+    {
+        let dir = mem.alloc(arena, u8, 520);
+        var n = exe_folder(dir);
+        while (n > 3 && len(path) == 0)
+        {
+            path = project_in(arena, dir[0..n]);
+            let parent = project.parent_of(dir[0..n]);
+            if (len(parent) >= n) { break; }
+            n = len(parent);
+        }
+        if (len(path) == 0)
+        {
+            io.print("No .lproject: name one\n");
+            return (project.new_project(arena), false);
+        }
+    }
+    let (p, ok, why) = project.open(arena, path);
+    if (!ok) { io.print(f"{path}: {why}\n"); }
+    return (p, ok);
+}
+
+fn project_in(arena: *mem.Arena, dir: []const u8) -> []const u8
+{
+    var f = assetdb.Finder{ .. };
+    if (!assetdb.find_first(dir, &f)) { return ""; }
+    defer assetdb.find_close(&f);
+    var name: [260]u8 = undefined;
+    while (assetdb.find_next(&f))
+    {
+        let n = assetdb.found_name(&f, name[..]);
+        if (!assetdb.found_is_dir(&f) && str.ends_with(name[0..n], project.extension()))
+        {
+            let out = mem.alloc(arena, u8, 800);
+            let k = project.absolute_in(dir, name[0..n], out);
+            return out[0..k];
+        }
+    }
+    return "";
+}
+
+// The world from the game's components and the scene; then headless, a
+// replay or a window.
+fn host(arena: *mem.Arena, g: *game.Game, p: *project.Project, o: Options, build: u64) -> i32
+{
+    var w = scene.create(
+        arena,
+        { max_entities = 8192, max_meshes = 512, max_materials = 256, max_assets = 64 },
+    );
+    if (!g.register(g.state, &w))
+    {
+        io.print("The game could not register its components\n");
+        return 1;
+    }
+    let path = mem.alloc(arena, u8, 1040);
+    var n: u64 = 0;
+    if (len(o.scene) == 0)
+    {
+        n = project.startup_path(p, path);
+    }
+    else if (project.exists(o.scene))
+    {
+        n = project.full_path(o.scene, path);
+    }
+    else
+    {
+        n = project.absolute(p, o.scene, path);
+    }
+    if (n == 0) { io.print("The project has no startup scene\n"); return 1; }
+    var scratch = mem.arena_reserve(u64(256) << 20);
+    defer mem.arena_release(&scratch);
+    let (err, why_scene) = scene.load_file(&scratch, &w, path[0..n]);
+    if (err != .ok) { io.print(f"Cannot load {path[0..n]}: {why_scene}\n"); return 1; }
+    let why_config = g.configure(g.state, &w);
+    if (len(why_config) > 0) { io.print(f"{why_config}\n"); return 1; }
+
+    if (len(o.replay) > 0) { return replay_run(arena, g, o.replay); }
+    let capacity = select(o.headless, o.ticks, u32(30 * 60 * gameplay.HZ));
+    var rec = replay.create(arena, g.seed(g.state), game.INPUT_SIZE, capacity);
+    rec.scene = g.digest(g.state);
+    rec.build = build;
+    let target: *replay.Recording = select(len(o.record) > 0, &rec, null);
+    var code: i32 = 0;
+    if (o.headless)
+    {
+        for (t in 0..o.ticks) { advance(g, patrol_input(o.patrol, t), target); }
+        print_summary(arena, g);
+    }
+    else
+    {
+        code = play(arena, &scratch, g, &w, p, target);
+    }
+    if (target != null)
+    {
+        if (!replay.save(arena, &rec, o.record))
+        {
+            io.print(f"cannot write {o.record}\n");
+            return 1;
+        }
+        let steps = rec.ticks;
+        io.print(f"recorded {steps} steps to {o.record}\n");
+    }
+    return code;
+}
+
+// One step, recorded into `rec` when it is not null.
+fn advance(g: *game.Game, input: game.Input, rec: *replay.Recording)
+{
+    g.step(g.state, input);
+    if (rec != null)
+    {
+        var bytes: [12]u8 = undefined;
+        game.encode_input(input, &bytes);
+        replay.record(rec, bytes[..], g.digest(g.state));
+    }
+}
+
+// A repeatable square in screen space, 150 steps a side; nothing when not patrolling.
+fn patrol_input(patrol: bool, t: u32) -> game.Input
+{
+    if (!patrol) { return { .. }; }
+    let directions: [4]f32x2 = [
+        f32x2(1.0, 0.0),
+        f32x2(0.0, 1.0),
+        f32x2(-1.0, 0.0),
+        f32x2(0.0, -1.0),
+    ];
+    return { move = directions[(t / 150) % 4], .. };
+}
+
+fn print_summary(arena: *mem.Arena, g: *game.Game)
+{
+    var b = str.builder(arena, 1024);
+    g.summary(g.state, &b);
+    let ticks = g.ticks(g.state);
+    let digest = g.digest(g.state);
+    io.print(f"{str.text(&b)}\n{ticks} ticks, digest {digest}\n");
+}
+
+// Steps the recorded inputs and compares the state after each with the recording's.
+fn replay_run(arena: *mem.Arena, g: *game.Game, path: []const u8) -> i32
+{
+    let (r, ok, why) = replay.load(arena, path);
+    if (!ok || r.input_size != game.INPUT_SIZE)
+    {
+        io.print(f"cannot replay {path}: {why}\n");
+        return 1;
+    }
+    let same_scene = r.scene == g.digest(g.state);
+    let n = r.ticks;
+    io.print(f"replay: {n} steps, same starting state {same_scene}\n");
+    for (t in 0..r.ticks)
+    {
+        g.step(g.state, game.decode_input(replay.input_at(&r, t)));
+        if (!replay.check(&r, t, g.digest(g.state)))
+        {
+            let step = t + 1;
+            io.print(f"mismatch at step {step}\n");
+            return 3;
+        }
+    }
+    print_summary(arena, g);
+    io.print("replay matched every step\n");
+    return 0;
+}
+
+// The window: fixed steps from the keyboard, the game's pose, rows, HUD and camera.
+fn play(
+    arena: *mem.Arena,
+    scratch: *mem.Arena,
+    g: *game.Game,
+    w: *scene.World,
+    p: *const project.Project,
+    rec: *replay.Recording,
+) -> i32
+{
+    var t = str.builder(arena, 128);
+    str.append(&t, project.name_of(p));
+    var desc = app.Desc{ title = str.text(&t), tick_hz = gameplay.HZ, .. };
+    app.parse_args(arena, &desc);
+    let (a, ok) = app.create(arena, desc);
+    if (!ok) { return 1; }
+    defer app.destroy(a);
+    let r = &a.renderer;
+    var pool = cpu.create_pool(arena, { threads = 0 });
+    if (!mount(arena, &pool, r, w, p) || !g.reserve(g.state, arena, r)) { return 1; }
+    let (font, f_ok) = render.load_font(r, arena, "C:\\Windows\\Fonts\\segoeuib.ttf", 19.0);
+    if (!f_ok) { return 1; }
+    let m = &a.input;
+    let x = app.add(m, "horizontal");
+    let y = app.add(m, "vertical");
+    let restart = app.add(m, "restart");
+    let quit = app.add(m, "quit");
+    app.bind(m, x, { keys = { negative = 'A', positive = 'D' } });
+    app.bind(m, y, { keys = { negative = 'W', positive = 'S' } });
+    app.bind(m, restart, { key = 'R' });
+    app.bind(m, quit, { key = window.KEY_ESCAPE });
+    while (app.next_frame(a))
+    {
+        while (app.tick(a))
+        {
+            if (app.pressed(m, quit)) { a.quit = true; }
+            let buttons = select(app.pressed(m, restart), game.RESTART, u32(0));
+            advance(g, { move = f32x2(app.value(m, x), app.value(m, y)), buttons = buttons }, rec);
+        }
+        if (!app.begin_render(a)) { return 1; }
+        g.pose(g.state, w);
+        scene.update_transforms(w);
+        g.draw(g.state, r, w);
+        scene.sync_render(w, r);
+        scene.apply_environment(w, r);
+        g.hud(g.state, render.canvas(r), &font, f32x4(0.0, 0.0, f32(r.width), f32(r.height)));
+        let v = g.view(g.state);
+        let eye = v.eye * max(1.0, f32(r.height) / f32(max(r.width, 1)));
+        if (!app.end_render(a, app.view_of(a, eye, normalize(-eye), v.fov))) { return 1; }
+        scratch.used = 0;
+    }
+    return 0;
+}
+
+// The scene's assets on the renderer: built-in meshes, and files from the
+// package (cooked/<path>.lasset), as .lasset, or through the project's cache.
+fn mount(
+    arena: *mem.Arena,
+    pool: *cpu.Pool,
+    r: *render.Renderer,
+    w: *scene.World,
+    p: *const project.Project,
+) -> bool
+{
+    var cache: [520]u8 = undefined;
+    let cn = project.cache_path(p, cache[..]);
+    for (ai in 0..w.asset_count)
+    {
+        let apath = scene.asset_path(w, ai);
+        let kind = w.assets[ai].kind;
+        if (kind == .builtin)
+        {
+            var shape = shapes.cube(arena);
+            if (str.equal(apath, "sphere")) { shape = shapes.sphere(arena, 12, 24); }
+            let (mesh, ok) = render.add_mesh(r, shape.positions, shape.attrs, shape.indices);
+            if (!ok) { return false; }
+            for (mi in 0..w.mesh_count)
+            {
+                if (w.meshes[mi].asset == ai) { w.meshes[mi].gpu_mesh = mesh; }
+            }
+            w.assets[ai].mounted = true;
+            continue;
+        }
+        if (kind != .file)
+        {
+            io.print(f"{apath}: material files are not supported yet\n");
+            continue;
+        }
+        let (a, ok, why) = load_asset(arena, pool, p, apath, cache[0..cn]);
+        if (!ok) { io.print(f"{apath}: {why}\n"); return false; }
+        scene.remount_asset(w, r, ai, &a);
+    }
+    if (!scene.upload_materials(w, arena, r) || !scene.bind_render(w, r, arena))
+    {
+        io.print("The renderer is out of room for the scene\n");
+        return false;
+    }
+    return true;
+}
+
+// The cooked path of a scene asset: cooked/<path>.lasset.
+pub fn cooked_path(rel: []const u8, out: *str.Builder) -> []const u8
+{
+    str.clear(out);
+    str.append(out, "cooked/");
+    str.append(out, rel);
+    str.append(out, ".lasset");
+    return str.text(out);
+}
+
+fn load_asset(
+    arena: *mem.Arena,
+    pool: *cpu.Pool,
+    p: *const project.Project,
+    rel: []const u8,
+    cache: []const u8,
+) -> (asset.Asset, bool, []const u8)
+{
+    var b = str.builder(arena, 600);
+    var full: [1040]u8 = undefined;
+    var n = project.absolute(p, cooked_path(rel, &b), full[..]);
+    if (n == 0 || !project.exists(full[0..n]))
+    {
+        n = project.absolute(p, rel, full[..]);
+        if (n == 0) { return (asset.Asset{ .. }, false, "path too long"); }
+        if (!str.ends_with(rel, ".lasset"))
+        {
+            let loaded = asset.load_or_convert_in(arena, pool, full[0..n], cache);
+            return (loaded.asset, loaded.ok, loaded.message);
+        }
+    }
+    let (bytes, err) = fs.read_file(arena, full[0..n]);
+    if (err != .ok) { return (asset.Asset{ .. }, false, fs.describe(err)); }
+    let (a, e) = asset.open(bytes);
+    return (a, e == .ok, "not a .lasset of this version");
+}

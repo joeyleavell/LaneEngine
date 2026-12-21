@@ -1,0 +1,249 @@
+// Packaging: a folder that runs the project's game with no Lane compiler, no
+// engine checkout and no build coordinator.
+//
+//   OUT\<exe>             the game's own executable when the project's
+//                         editor.standalone names one of its outputs (the game
+//                         compiled in); else this player, with
+//   OUT\game\game.dll     the game, and OUT\.compiler (both from one compiler)
+//   OUT\<Game>.lproject   the project file
+//   OUT\...\*.lscene      every scene, at its place in the project
+//   OUT\cooked\<path>.lasset   each file asset the scenes use, converted
+//
+// The build is the project's ordinary (optimized) `lane build`, made with the
+// compiler that built this player.
+import std.mem;
+import std.io;
+import std.str;
+import std.fs;
+import std.cpu;
+import eng.asset;
+import eng.asset.json;
+import eng.assetdb;
+import eng.game;
+import eng.project;
+
+struct Packer
+{
+    arena: *mem.Arena,
+    pool: *cpu.Pool,
+    p: *const project.Project,
+    out: []const u8,
+    cache: []const u8,
+    scenes: u32,
+    assets: u32,
+    bytes: u64,
+    failed: bool,
+}
+
+fn package(arena: *mem.Arena, p: *const project.Project, out_arg: []const u8) -> i32
+{
+    let dir = project.dir_of(p);
+    let lane = game.host_compiler_path(arena);
+    if (len(lane) == 0)
+    {
+        io.print("Cannot package: this player does not know the Lane compiler that built it\n");
+        return 1;
+    }
+    let out_buf = mem.alloc(arena, u8, 1040);
+    let on = project.full_path(out_arg, out_buf);
+    if (on == 0 || project.same_path(out_buf[0..on], dir))
+    {
+        io.print("Package into a folder of its own\n");
+        return 2;
+    }
+    let out = out_buf[0..on];
+
+    io.print(f"Building {project.name_of(p)} with {lane}\n");
+    var cmd = str.builder(arena, 2400);
+    str.append(&cmd, "\"");
+    str.append(&cmd, lane);
+    str.append(&cmd, "\" build \"");
+    str.append(&cmd, dir);
+    str.append(&cmd, "\"");
+    let (code, finished) = game.run_and_wait(str.text(&cmd), 900000);
+    if (!finished || code != 0)
+    {
+        io.print("The build failed: run lane build in the project's folder for the errors\n");
+        return 1;
+    }
+    if (!project.make_folders(out)) { io.print(f"Cannot make {out}\n"); return 1; }
+
+    var pool = cpu.create_pool(arena, { threads = 0 });
+    var cache: [520]u8 = undefined;
+    let cn = project.cache_path(p, cache[..]);
+    var k = Packer{ arena = arena, pool = &pool, p = p, out = out, cache = cache[0..cn], .. };
+
+    // The executable.
+    let standalone_buf = mem.alloc(arena, u8, 64);
+    let sn = project.setting_text(p, "standalone", standalone_buf);
+    var standalone = standalone_buf[0..sn];
+    if (len(standalone) >= 2 && standalone[0] == '"')
+    {
+        standalone = standalone[1..len(standalone) - 1];
+    }
+    var b = str.builder(arena, 1100);
+    if (len(standalone) > 0)
+    {
+        str.append(&b, "lane-out\\");
+        str.append(&b, standalone);
+        str.append(&b, "\\");
+        str.append(&b, standalone);
+        str.append(&b, ".exe");
+        var to = str.builder(arena, 300);
+        str.append(&to, standalone);
+        str.append(&to, ".exe");
+        copy_rel(&k, str.text(&b), str.text(&to));
+        io.print(f"{standalone}.exe: the game's own executable\n");
+    }
+    else
+    {
+        let built = game.compiler_id(arena, project_path(&b, dir, "lane-out\\game"));
+        if (len(built) != 32 || !str.equal(built, game.host_compiler(arena)))
+        {
+            io.print(
+                "The game was built by another Lane compiler than this player: rebuild the player\n",
+            );
+            return 1;
+        }
+        var self_dir: [520]u8 = undefined;
+        let sd = exe_folder(self_dir[..]);
+        var name = str.builder(arena, 300);
+        str.append(&name, project.name_of(p));
+        str.append(&name, ".exe");
+        copy_file(&k, path_in(&b, self_dir[0..sd], "player.exe"), str.text(&name));
+        copy_rel(&k, "lane-out\\game\\game.dll", "game\\game.dll");
+        copy_rel(&k, "lane-out\\game\\.compiler", ".compiler");
+        let n = project.name_of(p);
+        io.print(f"{n}.exe: the engine player, with game\\game.dll\n");
+    }
+
+    // The project file, the scenes and what they use.
+    copy_file(&k, project.file_of(p), project.file_name(project.file_of(p)));
+    walk(&k, dir, "");
+    if (k.failed) { io.print("Packaging failed\n"); return 1; }
+    let mb = k.bytes / 1000000;
+    io.print(f"Packaged {k.scenes} scenes and {k.assets} assets ({mb} MB) into {out}\n");
+    return 0;
+}
+
+fn project_path(b: *str.Builder, dir: []const u8, rel: []const u8) -> []const u8
+{
+    return path_in(b, dir, rel);
+}
+
+fn path_in(b: *str.Builder, dir: []const u8, rel: []const u8) -> []const u8
+{
+    str.clear(b);
+    str.append(b, dir);
+    str.append(b, "\\");
+    str.append(b, rel);
+    return str.text(b);
+}
+
+// Every scene under `dir` (relative path `rel`), skipping lane-out, hidden
+// folders and the package itself.
+fn walk(k: *Packer, dir: []const u8, rel: []const u8)
+{
+    var f = assetdb.Finder{ .. };
+    if (!assetdb.find_first(dir, &f)) { return; }
+    defer assetdb.find_close(&f);
+    var name: [260]u8 = undefined;
+    while (assetdb.find_next(&f) && !k.failed)
+    {
+        let n = assetdb.found_name(&f, name[..]);
+        let entry = name[0..n];
+        if (entry[0] == '.' || str.equal(entry, "lane-out")) { continue; }
+        let full = mem.alloc(k.arena, u8, 1040);
+        let fl = project.absolute_in(dir, entry, full);
+        if (fl == 0 || project.same_path(full[0..fl], k.out)) { continue; }
+        let sub = mem.alloc(k.arena, u8, 600);
+        var sl: u64 = 0;
+        for (i in 0..len(rel)) { sub[sl] = rel[i]; sl += 1; }
+        if (sl > 0) { sub[sl] = '/'; sl += 1; }
+        for (i in 0..len(entry)) { sub[sl] = entry[i]; sl += 1; }
+        if (assetdb.found_is_dir(&f))
+        {
+            walk(k, full[0..fl], sub[0..sl]);
+        }
+        else if (str.ends_with(entry, ".lscene"))
+        {
+            copy_file(k, full[0..fl], sub[0..sl]);
+            k.scenes += 1;
+            cook_scene(k, full[0..fl]);
+        }
+    }
+}
+
+// The file assets a scene names, converted into cooked/<path>.lasset.
+fn cook_scene(k: *Packer, path: []const u8)
+{
+    let (text, err) = fs.read_file(k.arena, path);
+    if (err != .ok) { return; }
+    let (j, ok) = json.parse(k.arena, text);
+    if (!ok) { io.print(f"{path}: not JSON\n"); k.failed = true; return; }
+    let assets = json.get(&j, 0, "assets");
+    if (assets == json.NONE || !json.is(&j, assets, .array)) { return; }
+    var e = json.first(&j, assets);
+    for (i in 0..json.length(&j, assets))
+    {
+        let kind = json.get(&j, e, "kind");
+        let path_tok = json.get(&j, e, "path");
+        let file = !json.string_is(&j, kind, "builtin") && !json.string_is(&j, kind, "material");
+        if (file && json.is(&j, path_tok, .string)) { cook(k, json.text_of(&j, path_tok)); }
+        e = json.next(&j, e);
+    }
+}
+
+fn cook(k: *Packer, rel: []const u8)
+{
+    var b = str.builder(k.arena, 600);
+    let to = cooked_path(rel, &b);
+    var full: [1040]u8 = undefined;
+    let n = project.absolute(k.p, rel, full[..]);
+    if (n == 0) { k.failed = true; return; }
+    if (str.ends_with(rel, ".lasset")) { copy_file(k, full[0..n], to); k.assets += 1; return; }
+    let mark = k.arena.used;
+    let loaded = asset.load_or_convert_in(k.arena, k.pool, full[0..n], k.cache);
+    k.arena.used = mark;
+    if (!loaded.ok) { io.print(f"{rel}: {loaded.message}\n"); k.failed = true; return; }
+    copy_file(k, asset.cache_path(k.arena, full[0..n], k.cache), to);
+    k.assets += 1;
+}
+
+// A file of the project (relative to its folder) into the package.
+fn copy_rel(k: *Packer, from: []const u8, to: []const u8)
+{
+    var full: [1040]u8 = undefined;
+    let n = project.absolute(k.p, from, full[..]);
+    copy_file(k, full[0..n], to);
+}
+
+// `from` (absolute) to `to` (relative to the package).
+fn copy_file(k: *Packer, from: []const u8, to: []const u8)
+{
+    if (k.failed) { return; }
+    let mark = k.arena.used;
+    defer k.arena.used = mark;
+    let (bytes, err) = fs.read_file(k.arena, from);
+    if (err != .ok)
+    {
+        io.print(f"Cannot read {from}: {fs.describe(err)}\n");
+        k.failed = true;
+        return;
+    }
+    var dest: [1040]u8 = undefined;
+    let n = project.absolute_in(k.out, to, dest[..]);
+    if (n == 0 || !project.make_folders(project.parent_of(dest[0..n])))
+    {
+        io.print(f"Cannot make the folder for {to}\n");
+        k.failed = true;
+        return;
+    }
+    if (fs.write_file(dest[0..n], bytes) != .ok)
+    {
+        io.print(f"Cannot write {to}\n");
+        k.failed = true;
+        return;
+    }
+    k.bytes += len(bytes);
+}

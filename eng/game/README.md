@@ -1,6 +1,6 @@
 # eng.game
 
-The contract between a host and a game. A `Game` is a value: the game's own state behind a pointer and the functions a host calls on it. The host owns the frame clock, input, Play/Stop, snapshots, live tuning and replays; the game owns its components, systems and presentation. The editor ([editor/play.lane](../../editor/play.lane)) and the player ([player/main.lane](../../player/main.lane)) host games this way, loading the game named by the project's `editor.gameplay` setting from the project's working build.
+The contract between a host and a game. A `Game` is a value: the game's own state behind a pointer and the functions a host calls on it. The host owns the frame clock, input, Play/Stop, snapshots, live tuning and replays; the game owns its components, systems and presentation. The editor ([editor/play.lane](../../editor/play.lane)) and [eng.player](../player/README.md) (a game's own executable, and the engine's player.exe) host games this way, loading the game named by the project's `editor.gameplay` setting from the project's working build.
 
 | Function | When the host calls it |
 |---|---|

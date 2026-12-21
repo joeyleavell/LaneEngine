@@ -1,0 +1,23 @@
+# eng.player
+
+Runs a project's game the way the editor's Play does, in a window or headless, and packages games.
+
+- `player.run(make)` is a game's own executable: every new project's `app/main.lane` is `return player.run(game.make);`, with the game compiled in (no DLL, no Lane compiler needed to run it). Edit that file or replace the call to own the loop.
+- `player.run_dll()` is the engine's `player.exe` ([player/main.lane](../../player/main.lane)): the game from the project's working build, built first with the player's compiler when needed ([eng/game/host.lane](../game/host.lane), as in the editor), or from `game\game.dll` beside the executable in a packaged game.
+
+Both take a project (default: the first `.lproject` beside the executable or in a folder above it), `--ticks N [--patrol]` (headless), `--record F`, `--replay F` (exit 3 at the first step that differs), `--scene S`, `--validation` and `--frames N`. In a window: WASD moves, R restarts, Escape quits.
+
+Scenes may use the built-in meshes and `.glb` or `.lasset` files: from `cooked/` in a package, else through the project's cache. Material files (`kind: "material"`) are not loaded yet.
+
+## Packaging
+
+`player.exe Game.lproject --package OUT` builds the project (`lane build`, optimized, with the player's compiler) and writes a folder that runs with no Lane, no engine checkout and no build coordinator:
+
+| In OUT | From |
+|---|---|
+| `<standalone>.exe` | the game's own executable, when the project's `editor.standalone` names one of its outputs |
+| `<Name>.exe`, `game\game.dll`, `.compiler` | otherwise: this player and the game's DLL (checked to come from the same compiler) |
+| `<Name>.lproject`, every `.lscene` | the project, at the same relative paths |
+| `cooked\<path>.lasset` | each file asset the scenes name, converted; sources are not shipped |
+
+`python tools/package/check.py` packages Arena (own executable), Spin without `standalone` (player and DLL), Spin with an imported model, and a project made by File > New Project, runs each package from a folder away from the engine (headless digests equal the player's in the project) and in a window under Vulkan validation.
