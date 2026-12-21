@@ -403,12 +403,14 @@ each screen dimension. The trace caches decoded normals and depth at this
 resolution. Each tap is compared with the depth the receiver's plane has on
 that tap's view ray, so walls seen at a grazing angle are still filtered. Velocity reprojects the block center independently of ray phase.
 Each of the four bilinear taps is checked against stored view depth and normal.
-Variance clipping and a 32–64 frame history limit bound stale light. Lighting
-changes beyond the variance bounds fade through the clip, not the age, so a
-long history mainly removes the residual blotches of one ray per cell. The clip
-eases history 10% of the way to the bounds each frame, 30% during fast motion.
-A sparse emitter can drop out of the whole 5×5 window for a frame, so a hard
-clip would snap history to that frame and leave moving walls grainy.
+History settles over 256 frames while still and 32 in fast motion. A lighting
+change must shorten that, but one frame can't tell a change from noise: a
+sparse emitter can drop out of the whole 5×5 window. `gi_drift` (RG16F) keeps
+each cell's mean difference between new frames and history over about 16 frames,
+and its mean square over about 64. Once the mean exceeds 3 standard deviations the
+history limit falls toward 8 frames and variance clipping turns on, fully at
+about 5. Clipping every frame instead kept a still view from settling and
+darkened the bounce near emitters.
 A 3×3 joint bilateral upsample applies the receiver's diffuse albedo. Hit coverage
 replaces the corresponding diffuse probe contribution, accounting for the
 same material occlusion and GTAO as deferred lighting. Misses keep the probe.
