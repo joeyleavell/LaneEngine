@@ -1,0 +1,166 @@
+import eng.render.data;
+import eng.render.shaders.common;
+import eng.render.shaders.ao;
+
+spmd fn inside(p: varying f32x2, size: uniform u32x2) -> varying bool
+{
+    return p.x >= 0.5 && p.y >= 0.5 && p.x <= f32(size.x) - 0.5 && p.y <= f32(size.y) - 0.5;
+}
+
+spmd fn pixel_at(p: varying f32x2, size: uniform u32x2) -> varying u32x2
+{
+    return min(size - 1, u32x2(u32(max(p.x, 0.0)), u32(max(p.y, 0.0))));
+}
+
+// The atlas is padded with replicated edge texels. Clamp bilinear footprints
+// to their own rectangle even at the boundaries between levels.
+spmd fn atlas_uv(p: varying f32x2, size: uniform u32x2, m: varying u32) -> varying f32x2
+{
+    let pad = ao.padded_size(size);
+    let origin = ao.level_origin(pad, m);
+    let extent = f32x2(f32(pad.x >> m), f32(pad.y >> m));
+    let q = clamp(p / f32(u32(1) << m), f32x2(0.5), extent - 0.5);
+    return (q + f32x2(f32(origin.x), f32(origin.y))) / f32x2(f32(pad.x) * 1.5, f32(pad.y));
+}
+
+// Motion belongs to the reflected object here. Reject holes in last frame's
+// visibility before cone filtering. The current lighting is always available.
+spmd fn source(
+    l: uniform *const data.LightingHeader,
+    hit: varying u32x2,
+    d: varying f32,
+    footprint: varying f32,
+    velocity: uniform tex2d<f32x2>,
+    scene: uniform tex2d<f32x4>,
+    previous: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    control: uniform u32,
+) -> varying f32x3
+{
+    if ((control & 96) == 32)
+    {
+        let old = center(hit) + load(velocity, hit) + l.jitter.zw - l.jitter.xy;
+        let z = common.previous_clip(l, center(hit), d).w;
+        if (inside(old, l.size)
+            && z > 0.0
+            && abs(load(previous, pixel_at(old, l.size)).w - z) < 0.02 * z + 0.02)
+        {
+            let m = u32(clamp(floor(log(max(footprint, 1.0)) * 1.442695 + 0.5), 0.0, 5.0));
+            return sample_lod(previous, smp, atlas_uv(old, l.size, m), 0.0).xyz;
+        }
+    }
+    return load(scene, hit).xyz;
+}
+
+struct Reflection
+{
+    color: f32x4,
+    distance: f32,
+}
+
+spmd fn resolve_pixel(
+    l: uniform *const data.LightingHeader,
+    p: varying u32x2,
+    depth: uniform tex2d<f32>,
+    normal: uniform tex2d<f32x2>,
+    albedo: uniform tex2d<f32x4>,
+    velocity: uniform tex2d<f32x2>,
+    hits: uniform tex2d<f32x4>,
+    scene: uniform tex2d<f32x4>,
+    previous: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    control: uniform u32,
+) -> varying Reflection
+{
+    let d = load(depth, p);
+    let rough = max(load(albedo, p).w, 0.04);
+    if (d <= 0.0 || rough >= 0.6) { return { color = f32x4(0.0), distance = 0.0 }; }
+    let n = data.unfold_normal(load(normal, p));
+    let ray = common.ray(l, center(p));
+    let v = -normalize(ray);
+    let origin = ray * (l.camera.w / d);
+    let alpha = rough * rough;
+    var sum = f32x4(0.0);
+    var total = 0.0;
+    var support = 0.0;
+    var valid = 0.0;
+    // Four half-rate neighbours around this pixel. Re-evaluate each ray's
+    // specular lobe here and normalize by the generating pixel's GGX PDF.
+    for (i in u32(0)..4)
+    {
+        let q = min((max(p, u32x2(1)) - 1) / 2 + u32x2(i & 1, i >> 1), (l.size - 1) / 2);
+        let from = block_pixel(q, l.size, control);
+        let similarity = dot(n, data.unfold_normal(load(normal, from)));
+        let dz = abs(load(depth, from) - d);
+        if (similarity < 0.93 || dz > d * 0.04 || abs(load(albedo, from).w - rough) > 0.15)
+        {
+            continue;
+        }
+        let offset = center(from) - center(p);
+        let spatial = max(0.0, 1.0 - dot(offset, offset) * 0.09)
+            * clamp((similarity - 0.93) * 14.0, 0.0, 1.0);
+        support += spatial;
+        let hit = load(hits, q);
+        if (hit.w <= 0.0) { continue; }
+        let hp = min(u32x2(unpack_pixel(hit.x), unpack_pixel(hit.y)), l.size - 1);
+        let hd = load(depth, hp);
+        if (hd <= 0.0) { continue; }
+        let diff = common.ray(l, center(hp)) * (l.camera.w / hd) - origin;
+        let dist = max(length(diff), 0.0001);
+        let wi = diff / dist;
+        let nl = dot(n, wi);
+        if (nl <= 0.0) { continue; }
+        let half_dir = normalize(v + wi);
+        let g = nl / (nl + sqrt(alpha * alpha + (1.0 - alpha * alpha) * nl * nl));
+        let w = spatial
+            * hit.w
+            * min(32.0, distribution(dot(n, half_dir), alpha) * g / max(hit.z, 0.0001));
+        let footprint = length(center(hp) - center(p)) * alpha * 0.25;
+        let rgb = source(l, hp, hd, footprint, velocity, scene, previous, smp, control);
+        sum += f32x4(rgb, dist) * w;
+        total += w;
+        valid += spatial * hit.w;
+    }
+    if (total <= 1.0e-7) { return { color = f32x4(0.0), distance = 0.0 }; }
+    let result = sum / total;
+    let confidence = clamp(valid / max(support, 0.001), 0.0, 1.0);
+    return { color = f32x4(result.xyz, confidence), distance = result.w };
+}
+
+pub kernel resolve(
+    l: *const data.LightingHeader,
+    depth: tex2d<f32>,
+    normal: tex2d<f32x2>,
+    albedo: tex2d<f32x4>,
+    velocity: tex2d<f32x2>,
+    ssr_hits: tex2d<f32x4>,
+    ssr_scene: tex2d<f32x4>,
+    radiance_previous: tex2d<f32x4>,
+    smp: sampler,
+    control: u32,
+    ssr_length: rwtex2d<f32>,
+    ssr_raw: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let p = u32x2(group_id.x, group_id.y) * 8 + u32x2(local_id.x & 7, local_id.x >> 3);
+    if (p.x >= l.size.x || p.y >= l.size.y) { return; }
+    var r = Reflection{ color = f32x4(0.0), distance = 0.0 };
+    if (any(load(depth, p) > 0.0 && load(albedo, p).w < 0.6))
+    {
+        r = resolve_pixel(
+            l,
+            p,
+            depth,
+            normal,
+            albedo,
+            velocity,
+            ssr_hits,
+            ssr_scene,
+            radiance_previous,
+            smp,
+            control,
+        );
+    }
+    write_length(ssr_length, p, r.distance);
+    write_color(ssr_raw, p, r.color);
+}

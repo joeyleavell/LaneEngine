@@ -1,0 +1,196 @@
+import eng.render.data;
+import eng.render.shaders.common;
+import eng.render.shaders.ao;
+
+import eng.render.shaders.deferred;
+
+// Replace only the probe specular. Keep direct highlights, diffuse IBL,
+// emission and the lighting pass's exact DFG and occlusion model.
+spmd fn compose_pixel(
+    l: uniform *const data.LightingHeader,
+    p: varying u32x2,
+    depth: uniform tex2d<f32>,
+    normal: uniform tex2d<f32x2>,
+    albedo: uniform tex2d<f32x4>,
+    material: uniform tex2d<f32x4>,
+    ao_history: uniform tex2d<f32x2>,
+    scene: uniform tex2d<f32x4>,
+    history: uniform tex2d<f32x4>,
+    env: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+) -> varying f32x4
+{
+    let original = load(scene, p).xyz;
+    let d = load(depth, p);
+    let reflection = load(history, p);
+    let z = select(d > 0.0, min(l.camera.w / max(d, 1.0e-30), 65504.0), 0.0);
+    if (none(d > 0.0 && reflection.w > 0.0)) { return f32x4(original, z); }
+    if (d <= 0.0 || reflection.w <= 0.0) { return f32x4(original, z); }
+    let mat = load(material, p);
+    if (mat.x >= 0.5) { return f32x4(original, z); }
+    let a = load(albedo, p);
+    let n = data.unfold_normal(load(normal, p));
+    let v = -normalize(common.ray(l, center(p)));
+    let rough = max(a.w, 0.04);
+    let refl = n * (2.0 * dot(n, v)) - v;
+    let env_light = deferred.probe(env, smp, refl, rough * 4.0)
+        * data.unpack_rgb9e5(l.ambient)
+        * l.post.z;
+    var visibility = data.baked_visibility(mat);
+    if (l.ao.x > 0.0) { visibility *= load(ao_history, p).x; }
+    let factor = deferred.specular_factor(
+        max(dot(n, v), 0.0),
+        a.xyz,
+        rough,
+        data.metallic(mat),
+        visibility,
+        l.ao_shape,
+    );
+    let blend = reflection.w * clamp((0.6 - rough) * 10.0, 0.0, 1.0);
+    let rgb = original + (reflection.xyz - env_light) * min(factor, f32x3(1.0)) * blend;
+    return f32x4(clamp(rgb, f32x3(0.0), f32x3(64512.0)), z);
+}
+
+spmd fn weight(c: varying f32x4) -> varying f32
+{
+    return 1.0 / (1.0 + dot(c.xyz, f32x3(0.2126, 0.7152, 0.0722)));
+}
+
+// Composite and build levels 1..5 from the same registers, before fog.
+// Alpha at level zero stores linear depth for both reprojections.
+pub kernel composite(
+    l: *const data.LightingHeader,
+    depth: tex2d<f32>,
+    normal: tex2d<f32x2>,
+    albedo: tex2d<f32x4>,
+    material: tex2d<f32x4>,
+    ao_history: tex2d<f32x2>,
+    ssr_scene: tex2d<f32x4>,
+    ssr_history: tex2d<f32x4>,
+    env: tex2d<f32x4>,
+    smp: sampler,
+    hdr: rwtex2d<f32x4>,
+    radiance: rwtex2d<f32x4>,
+) grid(2) group(256, 1)
+{
+    group_shared var c1: [256]f32x4;
+    group_shared var c2: [64]f32x4;
+    group_shared var c3: [16]f32x4;
+    group_shared var c4: [4]f32x4;
+    let tid = local_id.x;
+    let tile = u32x2(group_id.x, group_id.y);
+    let pad = ao.padded_size(l.size);
+    let q1 = tile * 16 + u32x2(tid & 15, tid >> 4);
+    let p = q1 * 2;
+    let pa = p + u32x2(0, 0);
+    let a = compose_pixel(
+        l,
+        min(pa, l.size - 1),
+        depth,
+        normal,
+        albedo,
+        material,
+        ao_history,
+        ssr_scene,
+        ssr_history,
+        env,
+        smp,
+    );
+    store(hdr, pa, f32x4(a.xyz, 1.0));
+    store(radiance, pa, a);
+    let pb = p + u32x2(1, 0);
+    let b = compose_pixel(
+        l,
+        min(pb, l.size - 1),
+        depth,
+        normal,
+        albedo,
+        material,
+        ao_history,
+        ssr_scene,
+        ssr_history,
+        env,
+        smp,
+    );
+    store(hdr, pb, f32x4(b.xyz, 1.0));
+    store(radiance, pb, b);
+    let pc = p + u32x2(0, 1);
+    let c = compose_pixel(
+        l,
+        min(pc, l.size - 1),
+        depth,
+        normal,
+        albedo,
+        material,
+        ao_history,
+        ssr_scene,
+        ssr_history,
+        env,
+        smp,
+    );
+    store(hdr, pc, f32x4(c.xyz, 1.0));
+    store(radiance, pc, c);
+    let pd = p + u32x2(1, 1);
+    let d = compose_pixel(
+        l,
+        min(pd, l.size - 1),
+        depth,
+        normal,
+        albedo,
+        material,
+        ao_history,
+        ssr_scene,
+        ssr_history,
+        env,
+        smp,
+    );
+    store(hdr, pd, f32x4(d.xyz, 1.0));
+    store(radiance, pd, d);
+
+    let wa = weight(a);
+    let wb = weight(b);
+    let wc = weight(c);
+    let wd = weight(d);
+    let first = (a * wa + b * wb + c * wc + d * wd) / (wa + wb + wc + wd);
+    store(radiance, ao.level_origin(pad, 1) + q1, first);
+    scatter(c1, tid, first);
+    group_barrier();
+    if (tid < 64)
+    {
+        let q = u32x2(tid & 7, tid >> 3);
+        let i = q.y * 32 + q.x * 2;
+        let value = (gather(c1, i) + gather(c1, i + 1) + gather(c1, i + 16) + gather(c1, i + 17))
+            * 0.25;
+        store(radiance, ao.level_origin(pad, 2) + tile * 8 + q, value);
+        scatter(c2, tid, value);
+    }
+    group_barrier();
+    if (tid < 16)
+    {
+        let q = u32x2(tid & 3, tid >> 2);
+        let i = q.y * 16 + q.x * 2;
+        let value = (gather(c2, i) + gather(c2, i + 1) + gather(c2, i + 8) + gather(c2, i + 9))
+            * 0.25;
+        store(radiance, ao.level_origin(pad, 3) + tile * 4 + q, value);
+        scatter(c3, tid, value);
+    }
+    group_barrier();
+    if (tid < 4)
+    {
+        let q = u32x2(tid & 1, tid >> 1);
+        let i = q.y * 8 + q.x * 2;
+        let value = (gather(c3, i) + gather(c3, i + 1) + gather(c3, i + 4) + gather(c3, i + 5))
+            * 0.25;
+        store(radiance, ao.level_origin(pad, 4) + tile * 2 + q, value);
+        scatter(c4, tid, value);
+    }
+    group_barrier();
+    if (tid < 1)
+    {
+        let q = u32x2(tid & 0, tid >> 0);
+        let i = q.y * 4 + q.x * 2;
+        let value = (gather(c4, i) + gather(c4, i + 1) + gather(c4, i + 2) + gather(c4, i + 3))
+            * 0.25;
+        store(radiance, ao.level_origin(pad, 5) + tile * 1 + q, value);
+    }
+}

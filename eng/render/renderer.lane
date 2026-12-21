@@ -287,6 +287,9 @@ pub type SunShadowMode = shadows.SunShadowMode;
 // How the frame is lit; change it between frames with set_lighting.
 pub struct Lighting
 {
+    ssr: bool = false,
+    ssr_current: bool = false,   // debug: use current pre-reflection lighting
+    ssr_min_lanes: u32 = 4,
     // Not drawn by lit frames: the environment is their sky. Kept for scenes and unlit uses.
     sky: u32 = 0xFF958276,          // RGBA8, sRGB; alpha unused
     ambient: u32 = 0xFFFFFFFF,      // tints the environment light (RGBA8, sRGB; alpha unused)...
@@ -544,6 +547,14 @@ pub struct Renderer
     fog_noise: gpu.Image,
     fog_ready: bool,
     fog_failed: bool,
+    ssr_ready: bool,
+    ssr_failed: bool,
+    ssr_valid: bool,
+    ssr_current: bool,
+    ssr_trace: gpu.Pipeline,
+    ssr_resolve: gpu.Pipeline,
+    ssr_temporal: gpu.Pipeline,
+    ssr_composite: gpu.Pipeline,
     fog_valid: bool,
     fog_distance: f32,
     fog_inject: gpu.Pipeline,
@@ -1199,6 +1210,10 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             gpu.draw(dev, cmd, 3, 1, 0, 0);
             gpu.end_rendering(dev, cmd);
         }
+        case .ssr_trace: { record_ssr_trace(r, cmd, lights_header, header); }
+        case .ssr_resolve: { record_ssr_resolve(r, cmd, lights_header); }
+        case .ssr_temporal: { record_ssr_temporal(r, cmd, lights_header); }
+        case .ssr_composite: { record_ssr_composite(r, cmd, lights_header); }
         case .ao_depth:
         {
             gpu.bind_pipeline(dev, cmd, r.ao_depth);
@@ -1206,7 +1221,19 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                 ao.ao_depth,
                 lights_header,
                 bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
-                bitcast(rwtex2d<f32>, gpu.texture(target(r, .ao_depth))),
+                bitcast(
+                    rwtex2d<f32>,
+                    gpu.texture(
+                        target(r, select(r.graph_cfg.ao, frame.Res.ao_depth, frame.Res.hiz)),
+                    ),
+                ),
+                bitcast(
+                    rwtex2d<f32>,
+                    gpu.texture(
+                        target(r, select(r.graph_cfg.ssr, frame.Res.hiz, frame.Res.ao_depth)),
+                    ),
+                ),
+                select(r.graph_cfg.ssr, u32(1), u32(0)),
             );
             gpu.push(dev, cmd, push[..]);
             gpu.dispatch(
@@ -1859,6 +1886,7 @@ fn update_graph(r: *Renderer)
         // a HUD capture waits for a frame that began with its batch
         capture = lit && r.presenting && r.capture_want && (!r.capture_hud || r.hud_begun),
         local_shadows = lit && l.local_shadows && r.local_size > 0,
+        ssr = lit && l.ssr && r.view_pass == null && !r.ssr_failed && (r.ssr_ready || make_ssr(r)),
         fog = lit
             && (l.fog_density > 0.0 || r.fog_count > 0)
             && r.view_pass == null
@@ -1889,18 +1917,25 @@ fn update_graph(r: *Renderer)
     r.taa_valid = false;
     r.ao_valid = false;
     r.stoch_valid = false;
+    r.ssr_valid = false;
     r.fog_valid = false;
     r.split_range = { .. };
 }
 
-// Both members of each history pair end in read layout. Map the logical
-// roles for this slot in both the barriers and the shader bindings.
+// Map logical history roles for this slot in both barriers and shader bindings.
+// prepare_images also bridges the write/read layout changes of the SSR pairs.
 fn physical(r: *Renderer, res: u8) -> u8
 {
     static_assert(data.FRAMES == 2, "history alternates between two slots");
     if (slot(r) == 0) { return res; }
     switch (bitcast(frame.Res, res))
     {
+        case .ssr_previous: { return bitcast(u8, frame.Res.ssr_history); }
+        case .ssr_history: { return bitcast(u8, frame.Res.ssr_previous); }
+        case .ssr_old_geometry: { return bitcast(u8, frame.Res.ssr_geometry); }
+        case .ssr_geometry: { return bitcast(u8, frame.Res.ssr_old_geometry); }
+        case .radiance_previous: { return bitcast(u8, frame.Res.radiance); }
+        case .radiance: { return bitcast(u8, frame.Res.radiance_previous); }
         case .fog_previous: { return bitcast(u8, frame.Res.fog_history); }
         case .fog_history: { return bitcast(u8, frame.Res.fog_previous); }
         case .ao_previous: { return bitcast(u8, frame.Res.ao_history); }
@@ -2737,6 +2772,7 @@ fn make_targets(r: *Renderer) -> bool
     r.prev_count = 0;
     r.ao_valid = false;
     r.stoch_valid = false;
+    r.ssr_valid = false;
     r.fog_valid = false;
     let dev = r.dev;
     let color_usage = gpu.ImageUsage{ color_target = 1, sampled = 1, copy_src = 1, .. };
@@ -2838,6 +2874,7 @@ fn make_targets(r: *Renderer) -> bool
         {
             let stoch = i >= u32(bitcast(u8, frame.Res.stoch_tail))
                 && i <= u32(bitcast(u8, frame.Res.stoch_picks));
+            if (ssr_target(i)) { continue; }
             if (fog_target(i)) { continue; }
             if (stoch) { continue; }   // make_stoch_images
             var size = screen_size(r, i);
@@ -2847,6 +2884,7 @@ fn make_targets(r: *Renderer) -> bool
             }
             var format = r.hdr_format;
             var usage = color_usage;
+            if (i == u32(bitcast(u8, frame.Res.hdr))) { usage.storage = 1; }
             if (i <= u32(bitcast(u8, frame.Res.ao_history)))
             {
                 format = gpu.Format.rg16_float;
@@ -2885,6 +2923,7 @@ fn make_targets(r: *Renderer) -> bool
             r.targets[i] = img;
         }
     }
+    if (r.ssr_ready && !make_ssr_images(r)) { return false; }
     if (r.fog_ready && !make_fog_images(r)) { return false; }
     if (r.stoch_ready && !make_stoch_images(r)) { return false; }
     if (r.post_ready && !make_post_images(r)) { return false; }
@@ -3077,6 +3116,7 @@ pub fn resize(r: *Renderer) -> bool
         {
             let stoch = i >= u32(bitcast(u8, frame.Res.stoch_tail))
                 && i <= u32(bitcast(u8, frame.Res.stoch_picks));
+            if (ssr_target(i) && !r.ssr_ready) { continue; }
             if (fog_target(i) && !r.fog_ready) { continue; }
             if (stoch && !r.stoch_ready) { continue; }
             gpu.destroy_image(r.dev, r.targets[i]);
@@ -3650,6 +3690,7 @@ pub fn camera_cut(r: *Renderer)
     r.split_range = { .. };
     r.seen_valid = false;
     r.range_since = r.frame;
+    r.ssr_valid = false;
     r.fog_valid = false;
     r.taa_valid = false;
     r.prev_count = 0;
@@ -3789,6 +3830,7 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
     up.header.jitter = jitter;
     up.header.motion = select(
         r.graph_cfg.local_shadows
+            || r.graph_cfg.ssr
             || enabled
             || (r.graph_cfg.view && r.view_pass != null && r.view_pass.motion)
             || (r.graph_cfg.ao && l.temporal_ao),
@@ -4107,6 +4149,8 @@ pub fn end_frame(r: *Renderer, view: data.View) -> bool
         r.prev_thin = r.lighting.ao_thin_occluders;
         r.prev_power = r.lighting.ao_power;
         r.ao_valid = r.graph_cfg.ao && r.lighting.temporal_ao;
+        r.ssr_valid = r.graph_cfg.ssr;
+        r.ssr_current = r.lighting.ssr_current;
         r.fog_valid = r.graph_cfg.fog;
         r.fog_distance = r.lighting.fog_distance;
         r.stoch_valid = r.graph_cfg.stochastic;

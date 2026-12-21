@@ -1,0 +1,177 @@
+import std.gpu;
+import eng.render.frame;
+import eng.render.shaders.ssr;
+import eng.render.shaders.ao;
+
+fn ssr_target(i: u32) -> bool
+{
+    return i >= u32(bitcast(u8, frame.Res.hiz)) && i <= u32(bitcast(u8, frame.Res.radiance));
+}
+
+fn make_ssr_images(r: *Renderer) -> bool
+{
+    let first = u32(bitcast(u8, frame.Res.hiz));
+    let full = u32x2(r.width, r.height);
+    let atlas = ao.depth_atlas_size(full);
+    for (i in first..u32(bitcast(u8, frame.Res.radiance)) + 1)
+    {
+        var size = full;
+        var format = gpu.Format.rgba16_float;
+        var usage = gpu.ImageUsage{ sampled = 1, storage = 1, .. };
+        let id = bitcast(frame.Res, trunc(u8, i));
+        if (id == .hiz) { size = u32x2(atlas.x / 3, atlas.y); format = .r32_float; }
+        if (id == .ssr_length) { format = .r32_float; }
+        if (id == .ssr_scene)
+        {
+            format = r.hdr_format;
+            usage = { sampled = 1, color_target = 1, .. };
+        }
+        if (id == .ssr_hits) { size = (full + 1) / 2; }
+        if (id == .radiance || id == .radiance_previous) { size = atlas; }
+        let (img, e) = gpu.create_image(
+            r.dev,
+            { format = format, usage = usage, width = size.x, height = size.y, name = "SSR", .. },
+        );
+        if (!ok(r.dev, e, "SSR targets"))
+        {
+            for (j in first..i) { gpu.destroy_image(r.dev, r.targets[j]); }
+            return false;
+        }
+        r.targets[i] = img;
+        r.image_layout[i] = .discard;
+    }
+    return true;
+}
+
+fn make_ssr(r: *Renderer) -> bool
+{
+    r.ssr_failed = true;
+    let (trace, e_trace) = gpu.create_compute_pipeline(
+        r.dev,
+        { code = gpu.spirv(ssr.trace), info = gpu.kernel_info(ssr.trace), .. },
+    );
+    if (!ok(r.dev, e_trace, "SSR trace")) { return false; }
+    r.ssr_trace = trace;
+    let (resolve, e_resolve) = gpu.create_compute_pipeline(
+        r.dev,
+        { code = gpu.spirv(ssr.resolve), info = gpu.kernel_info(ssr.resolve), .. },
+    );
+    if (!ok(r.dev, e_resolve, "SSR resolve")) { return false; }
+    r.ssr_resolve = resolve;
+    let (temporal, e_temporal) = gpu.create_compute_pipeline(
+        r.dev,
+        { code = gpu.spirv(ssr.temporal), info = gpu.kernel_info(ssr.temporal), .. },
+    );
+    if (!ok(r.dev, e_temporal, "SSR temporal")) { return false; }
+    r.ssr_temporal = temporal;
+    let (composite, e_composite) = gpu.create_compute_pipeline(
+        r.dev,
+        { code = gpu.spirv(ssr.composite), info = gpu.kernel_info(ssr.composite), .. },
+    );
+    if (!ok(r.dev, e_composite, "SSR composite")) { return false; }
+    r.ssr_composite = composite;
+    if (!make_ssr_images(r)) { return false; }
+    r.ssr_ready = true;
+    r.ssr_failed = false;
+    return true;
+}
+
+// Low bits select STBN slice, then history validity, source and lane threshold.
+fn ssr_control(r: *Renderer) -> u32
+{
+    return (trunc(u32, r.frame) & 31)
+        | select(r.ssr_valid && r.ssr_current == r.lighting.ssr_current, u32(32), u32(0))
+        | select(r.lighting.ssr_current, u32(64), u32(0))
+        | (min(r.lighting.ssr_min_lanes, u32(32)) << 8);
+}
+
+fn record_ssr_trace(r: *Renderer, cmd: gpu.CommandBuffer, lights: gpu.Buffer, header: gpu.Buffer)
+{
+    gpu.bind_pipeline(r.dev, cmd, r.ssr_trace);
+    var push = gpu.push_constants(
+        ssr.trace,
+        lights,
+        header,
+        bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+        bitcast(tex2d<f32x2>, gpu.texture(target(r, .normal))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .albedo))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .material))),
+        bitcast(tex2d<f32>, gpu.texture(target(r, .hiz))),
+        bitcast(tex2d<f32>, gpu.texture(r.stbn)),
+        ssr_control(r),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .ssr_hits))),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, (r.width + 15) / 16, (r.height + 15) / 16, 1);
+}
+
+fn record_ssr_resolve(r: *Renderer, cmd: gpu.CommandBuffer, lights: gpu.Buffer)
+{
+    gpu.bind_pipeline(r.dev, cmd, r.ssr_resolve);
+    var push = gpu.push_constants(
+        ssr.resolve,
+        lights,
+        bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+        bitcast(tex2d<f32x2>, gpu.texture(target(r, .normal))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .albedo))),
+        bitcast(tex2d<f32x2>, gpu.texture(target(r, .velocity))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .ssr_hits))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .ssr_scene))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .radiance_previous))),
+        bitcast(sampler, r.linear_clamp),
+        ssr_control(r),
+        bitcast(rwtex2d<f32>, gpu.texture(target(r, .ssr_length))),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .ssr_raw))),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, (r.width + 7) / 8, (r.height + 7) / 8, 1);
+}
+
+fn record_ssr_temporal(r: *Renderer, cmd: gpu.CommandBuffer, lights: gpu.Buffer)
+{
+    gpu.bind_pipeline(r.dev, cmd, r.ssr_temporal);
+    var push = gpu.push_constants(
+        ssr.temporal,
+        lights,
+        bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+        bitcast(tex2d<f32x2>, gpu.texture(target(r, .normal))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .albedo))),
+        bitcast(tex2d<f32x2>, gpu.texture(target(r, .velocity))),
+        bitcast(tex2d<f32>, gpu.texture(target(r, .ssr_length))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .ssr_raw))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .ssr_previous))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .ssr_old_geometry))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .radiance_previous))),
+        bitcast(sampler, r.linear_clamp),
+        ssr_control(r),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .ssr_history))),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .ssr_geometry))),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, (r.width + 7) / 8, (r.height + 7) / 8, 1);
+}
+
+fn record_ssr_composite(r: *Renderer, cmd: gpu.CommandBuffer, lights: gpu.Buffer)
+{
+    gpu.bind_pipeline(r.dev, cmd, r.ssr_composite);
+    var push = gpu.push_constants(
+        ssr.composite,
+        lights,
+        bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+        bitcast(tex2d<f32x2>, gpu.texture(target(r, .normal))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .albedo))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .material))),
+        bitcast(
+            tex2d<f32x2>,
+            gpu.texture(target(r, select(r.graph_cfg.ao, frame.Res.ao_history, frame.Res.normal))),
+        ),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .ssr_scene))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .ssr_history))),
+        bitcast(tex2d<f32x4>, gpu.texture(r.environment)),
+        bitcast(sampler, r.linear_clamp),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .hdr))),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .radiance))),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, (r.width + 31) / 32, (r.height + 31) / 32, 1);
+}

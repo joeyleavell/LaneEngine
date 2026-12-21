@@ -1,0 +1,205 @@
+import eng.render.data;
+import eng.render.shaders.common;
+import eng.render.shaders.ao;
+
+// Isolate stores from divergent returns in Lane's SPIR-V mask lowering.
+spmd fn write_color(dst: uniform rwtex2d<f32x4>, p: varying u32x2, c: varying f32x4)
+{
+    store(dst, p, c);
+}
+
+spmd fn write_length(dst: uniform rwtex2d<f32>, p: varying u32x2, value: varying f32)
+{
+    store(dst, p, value);
+}
+
+spmd fn center(p: varying u32x2) -> varying f32x2
+{
+    return f32x2(f32(p.x), f32(p.y)) + 0.5;
+}
+
+spmd fn block_pixel(b: varying u32x2, size: uniform u32x2, control: uniform u32) -> varying u32x2
+{
+    let phase = (control + b.x + b.y * 2) & 3;
+    return min(b * 2 + u32x2(phase & 1, phase >> 1), size - 1);
+}
+
+// Visible GGX normals via a spherical cap in stretched space.
+spmd fn sample_ggx(
+    n: varying f32x3,
+    v: varying f32x3,
+    alpha: varying f32,
+    u: varying f32,
+    w: varying f32,
+) -> varying f32x3
+{
+    let up = select(abs(n.z) < 0.99, f32x3(0.0, 0.0, 1.0), f32x3(0.0, 1.0, 0.0));
+    let x = normalize(cross(up, n));
+    let y = cross(n, x);
+    let eye = normalize(f32x3(alpha * dot(x, v), alpha * dot(y, v), max(0.001, dot(n, v))));
+    let z = 1.0 - min(u, 0.9999) * (1.0 + eye.z);
+    let r = sqrt(max(0.0, 1.0 - z * z));
+    let cap = eye + f32x3(r * cos(6.2831853 * w), r * sin(6.2831853 * w), z);
+    return normalize((x * cap.x + y * cap.y) * alpha + n * cap.z);
+}
+
+spmd fn distribution(nh: varying f32, alpha: varying f32) -> varying f32
+{
+    let a2 = alpha * alpha;
+    let q = max(1.0 + nh * nh * (a2 - 1.0), 1.0e-6);
+    return a2 / (q * q);
+}
+
+// Screen-space DDA. t is distance along the dominant screen axis in pixels.
+// Advance across an empty cell, descend when the ray may be behind its front.
+spmd fn march(
+    l: uniform *const data.LightingHeader,
+    depth: uniform tex2d<f32>,
+    hiz: uniform tex2d<f32>,
+    normal: uniform tex2d<f32x2>,
+    start: varying f32x3,
+    delta: varying f32x3,
+    dir: varying f32x3,
+    rough: varying f32,
+    control: uniform u32,
+) -> varying f32x3
+{
+    let size = f32x2(f32(l.size.x), f32(l.size.y));
+    let padded = ao.padded_size(l.size);
+    let sx = select(delta.x >= 0.0, 1.0, 0.0);
+    let sy = select(delta.y >= 0.0, 1.0, 0.0);
+    let inv = f32x2(
+        (2.0 * sx - 1.0) / max(abs(delta.x), 1.0e-7),
+        (2.0 * sy - 1.0) / max(abs(delta.y), 1.0e-7),
+    );
+    var t = 1.51;
+    var level = u32(1);
+    // A uniform for loop still executes masked iterations after the last hit.
+    // A varying while exits as soon as the entire subgroup has finished.
+    var step: varying u32 = 0;
+    while (step < 64)
+    {
+        step += 1;
+        let pos = start + t * delta;
+        if (pos.x < 0.0
+            || pos.y < 0.0
+            || pos.x >= size.x
+            || pos.y >= size.y
+            || pos.z <= 0.0
+            || pos.z > 1.0)
+        {
+            break;
+        }
+        let lanes = reduce_add(u32(u1(pos.z > 0.0)));
+        if (step > 8 && rough > 0.08 && lanes < (control >> 8)) { break; }
+        let p = u32x2(u32(pos.x), u32(pos.y));
+        let cell = u32x2(p.x >> level, p.y >> level);
+        let stride = f32(u32(1) << level);
+        let boundary = (f32x2(f32(cell.x), f32(cell.y)) + f32x2(sx, sy)) * stride;
+        let edge = (boundary - pos.xy) * inv;
+        let exit_t = t + min(edge.x, edge.y);
+        var z = 0.0;
+        if (level == 0)
+        {
+            z = load(depth, p);
+        }
+        else
+        {
+            z = load(hiz, cell + u32x2(0, padded.y - (padded.y >> (level - 1))));
+        }
+        if (z > 0.0 && min(pos.z, start.z + exit_t * delta.z) <= z)
+        {
+            if (pos.z > z && delta.z < 0.0) { t = max(t, (z - start.z) / delta.z); }
+            if (level > 0) { level -= 1; continue; }
+            let scene_z = l.camera.w / z;
+            let gap = l.camera.w / max(start.z + t * delta.z, 1.0e-8) - scene_z;
+            let thickness = 0.04 + scene_z * 0.012;
+            let facing = -dot(data.unfold_normal(load(normal, p)), dir);
+            if (gap < thickness && facing > 0.0 && t > 2.0)
+            {
+                let border = min(pos.xy, size - pos.xy) / size;
+                let fade = clamp(min(border.x, border.y) * 20.0, 0.0, 1.0);
+                return f32x3(
+                    center(p),
+                    fade * clamp(1.0 - gap / thickness, 0.0, 1.0) * min(1.0, facing * 8.0),
+                );
+            }
+        }
+        t = exit_t + 0.005;
+        level = min(level + 1, u32(5));
+    }
+    return f32x3(0.0);
+}
+
+spmd fn pack_pixel(x: varying u32) -> varying f32
+{
+    let q = f32((x >> 1) + 1);
+    return select((x & 1) == 1, -q, q);
+}
+
+spmd fn unpack_pixel(x: varying f32) -> varying u32
+{
+    return u32(max(abs(x) - 1.0, 0.0)) * 2 + select(x < 0.0, u32(1), u32(0));
+}
+
+pub kernel trace(
+    l: *const data.LightingHeader,
+    h: *const data.FrameHeader,
+    depth: tex2d<f32>,
+    normal: tex2d<f32x2>,
+    albedo: tex2d<f32x4>,
+    material: tex2d<f32x4>,
+    hiz: tex2d<f32>,
+    stbn: tex2d<f32>,
+    control: u32,
+    ssr_hits: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let b = u32x2(group_id.x, group_id.y) * 8 + u32x2(local_id.x & 7, local_id.x >> 3);
+    if (b.x * 2 >= l.size.x || b.y * 2 >= l.size.y) { return; }
+    let p = block_pixel(b, l.size, control);
+    let d = load(depth, p);
+    let rough = max(load(albedo, p).w, 0.04);
+    var result = f32x4(0.0);
+    let active = d > 0.0 && rough < 0.6 && load(material, p).x < 0.5;
+    if (any(active))
+    {
+        if (active)
+        {
+            let n = data.unfold_normal(load(normal, p));
+            let v = -normalize(common.ray(l, center(p)));
+            let row = (control & 31) * 32;
+            let u = load(stbn, u32x2(b.x & 31, row + (b.y & 31)));
+            let w = load(stbn, u32x2((b.x + 13) & 31, row + ((b.y + 19) & 31)));
+            let a = rough * rough;
+            let m = select(rough <= 0.05, n, sample_ggx(n, v, a, u, w));
+            let dir = m * (2.0 * dot(m, v)) - v;
+            let nv = max(dot(n, v), 0.001);
+            let pdf = distribution(dot(n, m), a)
+                / (2.0 * (nv + sqrt(a * a + (1.0 - a * a) * nv * nv)));
+            let projected = h.view.view_proj * f32x4(dir, 0.0);
+            let size = f32x2(f32(l.size.x), f32(l.size.y));
+            let xy = projected.xy * (size * 0.5)
+                - (center(p) - l.jitter.xy - size * 0.5) * projected.w;
+            let delta = f32x3(xy, -d * projected.w) / max(max(abs(xy.x), abs(xy.y)), 1.0e-5);
+            if (dot(n, dir) > 0.0)
+            {
+                let hit = march(
+                    l,
+                    depth,
+                    hiz,
+                    normal,
+                    f32x3(center(p), d),
+                    delta,
+                    dir,
+                    rough,
+                    control,
+                );
+                // Encode parity in the sign for exact half-float pixel indices up to 4096.
+                let hp = u32x2(u32(max(0.0, hit.x)), u32(max(0.0, hit.y)));
+                result = f32x4(pack_pixel(hp.x), pack_pixel(hp.y), min(pdf, 65000.0), hit.z);
+            }
+        }
+    }
+    write_color(ssr_hits, b, result);
+}
