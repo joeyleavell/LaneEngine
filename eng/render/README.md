@@ -368,11 +368,28 @@ compiles none of it and records the same frame as before.
 ### Volumetric fog
 
 Set `Lighting.fog_density` to extinction per world unit at `fog_height` (world Y).
-Zero disables all three passes. Positive `fog_falloff` lowers density exponentially
+Zero disables the global medium. Without local volumes all three passes then skip.
+Positive `fog_falloff` lowers density exponentially
 above that height. Use zero falloff for uniform fog. `fog_albedo` is sRGB, and
 `fog_anisotropy` controls Henyey-Greenstein scattering (positive toward the light).
 `fog_distance` ends integration at a view depth of 64 by default. The sky and more
 distant surfaces receive that last slice. Sponza's `--fog` sets density to 0.022.
+
+Local fog uses the same grid, anisotropy, lights, integration range and history.
+`scene.apply_environment` packs visible boxes and spheres into the frame upload
+(up to 32). Injection tests the sample in each volume's local coordinates and
+smoothly fades toward the boundary. It sums extinction, scattering coefficients
+and emission, then scales the mixture by the fraction of extinction left after
+subtraction. This makes overlapping cutouts independent of authoring order.
+The loop costs time per visible volume even if it is off camera.
+
+The renderer bakes a periodic 32-cubed Perlin-Worley texture on first fog use.
+Each R8 slice repeats its first column and row in a 33 by 1056 atlas (34,848 bytes).
+Two bilinear taps interpolate in Z. Wind translates the pattern relative to the
+volume center in world axes. Turbulence adds a second octave that travels at a
+different speed. Erosion thresholds the pattern before strength mixes it with
+uniform density. Set `Renderer.fog_time` to nonnegative seconds to drive playback
+or capture a repeatable frame. The default follows the renderer's clock.
 
 - **Fog lighting** shades one sample per froxel in an 8 by 8 atlas of 64 logarithmic
   depth slices. Each slice is one eighth of the target dimensions rounded up, capped
