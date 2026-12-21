@@ -495,6 +495,6 @@ move (`set_sphere`, `set_box`) and the tree is refit (`refit`): the update went 
 Jolt's 0.6, so per call, not per test: code generation again.
 
 **Next:** native code as good as LLVM's (or LLVM as the release backend, and a much faster
-development backend: under way in Lane); dedicated sphere and capsule tests against triangles; capsules against boxes they are not aligned with.
+development backend: planned in Lane); dedicated sphere and capsule tests against triangles; capsules against boxes they are not aligned with.
 
 Run `lane test eng/collision`.
