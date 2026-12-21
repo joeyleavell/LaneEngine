@@ -11,6 +11,8 @@ spmd fn cosine_ray(n: varying f32x3, u: varying f32, v: varying f32) -> varying 
     return (x * cos(phi) + cross(n, x) * sin(phi)) * sqrt(u) + n * sqrt(1.0 - u);
 }
 
+spmd fn wrap(x: varying f32) -> varying f32 { return x - floor(x); }
+
 // Rotate through all nine receivers. Stagger adjacent blocks so the spatial
 // filter never sees a whole row change phase together.
 spmd fn diffuse_pixel(b: varying u32x2, size: uniform u32x2, control: uniform u32) -> varying u32x2
@@ -42,16 +44,38 @@ pub kernel gi_trace(
     if (d > 0.0)
     {
         let n = data.unfold_normal(load(normal, p));
+        // STBN repeats every 32 frames. History is longer, so each 32-frame
+        // cycle shifts the volume and rotates its values: without this a
+        // still view converges to the same fixed grain.
+        let cycle = control >> 16;
+        let shift = u32x2(cycle * 11, cycle * 19);
+        let r2 = f32x2(f32(cycle)) * f32x2(0.7548777, 0.5698403);
+        let rotate = r2 - floor(r2);
         let row = (control & 31) * 32;
-        let u = load(stbn, u32x2((b.x + 7) & 31, row + (b.y & 31)));
-        let v = load(stbn, u32x2((b.x + 17) & 31, row + ((b.y + 11) & 31)));
+        let u = wrap(
+            load(stbn, u32x2((b.x + 7 + shift.x) & 31, row + ((b.y + shift.y) & 31))) + rotate.x,
+        );
+        let v = wrap(
+            load(stbn, u32x2((b.x + 17 + shift.y) & 31, row + ((b.y + 11 + shift.x) & 31)))
+                + rotate.y,
+        );
         // Stratify each 4x4 neighborhood over the hemisphere. STBN jitters
         // each stratum; changing the permutation avoids a fixed pattern.
         let phase = (b.x & 3) + ((b.y & 3) << 2);
-        let stratum = (phase * 5 + control * 7) & 15;
+        let stratum = (phase * 5 + control * 7 + cycle * 3) & 15;
         let dir = cosine_ray(n, (f32(stratum & 3) + u) * 0.25, (f32(stratum >> 2) + v) * 0.25);
         let delta = ray_delta(l, h, p, d, dir);
-        let hit = march(l, depth, hiz, normal, f32x3(center(p), d), delta, dir, 1.0, control);
+        let hit = march(
+            l,
+            depth,
+            hiz,
+            normal,
+            f32x3(center(p), d),
+            delta,
+            dir,
+            1.0,
+            control & 65535,
+        );
         if (hit.z > 0.0)
         {
             let hp = pixel_at(hit.xy, l.size);
@@ -77,6 +101,30 @@ spmd fn gi_similarity(
     let angle = clamp((dot(n, m) - 0.85) / 0.15, 0.0, 1.0);
     let depth_weight = clamp(1.0 - abs(other - z) / (0.025 * z + 0.015), 0.0, 1.0);
     return angle * angle * depth_weight;
+}
+
+// The receiver's plane, as the change of 1 / view depth per cell of screen
+// offset, relative to the receiver. A tap `diff` cells away lies on the plane
+// at depth z / (1 + dot(diff, slope)). Comparing taps with that depth keeps
+// the filter working on walls seen at a grazing angle.
+spmd fn gi_slope(
+    l: uniform *const data.LightingHeader,
+    n: varying f32x3,
+    pixel: varying f32x2,
+) -> varying f32x2
+{
+    let step_x = (l.inv_view_proj * f32x4(6.0 / f32(l.size.x), 0.0, 0.0, 0.0)).xyz;
+    let step_y = (l.inv_view_proj * f32x4(0.0, 6.0 / f32(l.size.y), 0.0, 0.0)).xyz;
+    let a = dot(n, common.ray(l, pixel));
+    let safe = select(abs(a) > 1.0e-6, a, 1.0e-6);
+    return f32x2(dot(n, step_x), dot(n, step_y)) / safe;
+}
+
+// The depth the receiver's plane has at a tap, or 0 behind the camera.
+spmd fn gi_plane(z: varying f32, slope: varying f32x2, diff: varying f32x2) -> varying f32
+{
+    let s = 1.0 + dot(diff, slope);
+    return select(s > 0.05, z / s, 0.0);
 }
 
 spmd fn gi_z(l: uniform *const data.LightingHeader, d: varying f32) -> varying f32
@@ -110,6 +158,7 @@ pub kernel gi_temporal(
     let encoded = load(normal, p);
     let n = data.unfold_normal(encoded);
     let z = gi_z(l, d);
+    let slope = gi_slope(l, n, center(p));
     var value = f32x4(0.0);
     var age = 0.0;
     if (d > 0.0)
@@ -121,7 +170,8 @@ pub kernel gi_temporal(
             let q = min(max(b + u32x2(i % 5, i / 5), u32x2(2)) - 2, extent - 1);
             let geo = load(surface, q);
             let diff = center(q) - center(b);
-            let w = gi_similarity(n, z, geo.xyz, geo.w) / (1.0 + dot(diff, diff) * 0.25);
+            let w = gi_similarity(n, gi_plane(z, slope, diff), geo.xyz, geo.w)
+                / (1.0 + dot(diff, diff) * 0.25);
             let c = load(raw, q);
             value += c * w;
             square += c * c * w;
@@ -157,14 +207,16 @@ pub kernel gi_temporal(
             {
                 let sigma = sqrt(max(square / max(total, 0.0001) - value * value, f32x4(0.0)));
                 // A sparse, bright emitter may disappear from the entire local
-                // kernel for one frame. Ease the clamp for stable receivers.
+                // kernel for one frame, so the clamp only eases history toward
+                // the bounds. A hard clamp while moving snapped history to one
+                // frame's estimate and left the walls grainy.
                 let moving = min(length(motion) * 0.25, 1.0);
                 let radius = sigma * 2.0 + 0.025;
                 prior /= confidence;
-                let limit = 64.0 - 54.0 * moving;
+                let limit = 64.0 - 32.0 * moving;
                 age = min(1.0 + count / confidence, limit);
                 let clipped = clamp(prior, value - radius, value + radius);
-                let bounded = prior + (clipped - prior) * (0.1 + 0.9 * moving);
+                let bounded = prior + (clipped - prior) * (0.1 + 0.2 * moving);
                 value += (bounded - value) * ((1.0 - 1.0 / age) * min(1.0, 3.0 * confidence));
             }
         }

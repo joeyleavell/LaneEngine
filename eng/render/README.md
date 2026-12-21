@@ -391,17 +391,24 @@ lane-out/sponza/sponza.exe --ssgi --bench
 The approach follows [Shubham Sachdeva's screen-space diffuse GI](https://gamehacker1999.github.io/posts/SSGI/).
 It shares the nearest-depth pyramid and traversal with SSR. One cosine-weighted
 ray per 3×3 block rotates through its receivers. Each neighborhood of 4×4
-rays covers 16 hemisphere strata with two shifted STBN samples for jitter. A hit reads current HDR lighting before either screen-space
-effect or fog. This avoids recursively accumulating light. The source includes
+rays covers 16 hemisphere strata with two shifted STBN samples for jitter.
+STBN repeats every 32 frames, which is shorter than the history, so each
+32-frame cycle shifts the STBN lookup and rotates its values. Otherwise a still
+view converges to the same fixed grain. A hit reads current HDR lighting before
+either screen-space effect or fog. This avoids recursively accumulating light. The source includes
 specular highlights, so the trace limits peak radiance to 16 while retaining hue.
 
 A 5×5 bilateral filter combines radiance and hit coverage at one third of
 each screen dimension. The trace caches decoded normals and depth at this
-resolution. Velocity reprojects the block center independently of ray phase.
+resolution. Each tap is compared with the depth the receiver's plane has on
+that tap's view ray, so walls seen at a grazing angle are still filtered. Velocity reprojects the block center independently of ray phase.
 Each of the four bilinear taps is checked against stored view depth and normal.
-Variance clipping and a 10–64 frame history limit bound stale light. Lighting
+Variance clipping and a 32–64 frame history limit bound stale light. Lighting
 changes beyond the variance bounds fade through the clip, not the age, so a
-long still history mainly removes the residual blotches of one ray per cell.
+long history mainly removes the residual blotches of one ray per cell. The clip
+eases history 10% of the way to the bounds each frame, 30% during fast motion.
+A sparse emitter can drop out of the whole 5×5 window for a frame, so a hard
+clip would snap history to that frame and leave moving walls grainy.
 A 3×3 joint bilateral upsample applies the receiver's diffuse albedo. Hit coverage
 replaces the corresponding diffuse probe contribution, accounting for the
 same material occlusion and GTAO as deferred lighting. Misses keep the probe.
