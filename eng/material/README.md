@@ -94,6 +94,15 @@ its `project.lane`, whose root exports `@export pub fn lane_materials(lib: *mate
   in place, and that build is not tried again (`refused_id`). `render.set_volume_stage` makes
   the new pipeline; the one before is destroyed once no frame in flight uses it.
 
+**Hosts.** The editor (`editor/materials.lane`) and the player (`eng/player`) load the
+project's library before its scene, build it in the background (the editor), and bind a
+scene to it (`scene.bind_materials`): a fog volume stores its material's *name*, and the
+binding gives it the slot (`scene.UNRESOLVED` when the library has no such definition: the
+volume is not drawn but keeps its parameters). A packaged game carries
+`materials\materials.dll` beside the executable. Scenes save a volume material's name, its
+96 parameter bytes, and its values by name, which are read first when the library knows the
+definition, so a reordered parameter struct keeps its values.
+
 `lane test eng/material` checks the layouts, the reflection, refusals, slot lifetime, the
 formula against 200 random registered sets, and libraries loading, reloading and being refused
 (`load_entry`, with registration functions of the test).
