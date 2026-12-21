@@ -317,7 +317,7 @@ python compare.py results\lane.json results\jolt.json results\table.md
 ```
 
 Engines: eng.collision and Jolt 5.7.0; 24 and 24 threads.
-Static Sponza setup: eng.collision BVH 154.1 ms, Jolt MeshShape 311.7 ms.
+Static Sponza setup: eng.collision BVH 143.2 ms, Jolt MeshShape 311.7 ms.
 
 ### Agreement
 
@@ -343,42 +343,42 @@ Static Sponza setup: eng.collision BVH 154.1 ms, Jolt MeshShape 311.7 ms.
 
 | scenario | what a frame is | eng.collision 1 thread | Jolt 1 thread | Jolt faster | eng.collision 24 threads | Jolt 24 threads | Jolt faster |
 |---|---|---:|---:|---:|---:|---:|---:|
-| sponza_rays_1k | 1000 rays | 0.895 / 1.206 | 0.760 / 0.958 | 1.18x | 0.162 / 1.349 | 0.186 / 0.212 | 0.87x |
-| sponza_rays_10k | 10000 rays | 10.413 / 10.881 | 7.135 / 7.287 | 1.46x | 0.801 / 1.060 | 1.453 / 1.501 | 0.55x |
-| sponza_rays_100k | 100000 rays | 107.058 / 134.372 | 75.606 / 85.095 | 1.42x | 7.992 / 8.521 | 15.111 / 15.675 | 0.53x |
-| moving_rays_1k | move 1000 bodies, 1000 rays | 0.972 / 1.008 | 0.601 / 0.646 | 1.62x | 0.522 / 0.615 | 0.550 / 0.700 | 0.95x |
-| moving_rays_10k | move 10000 bodies, 10000 rays | 18.343 / 18.679 | 9.751 / 12.033 | 1.88x | 6.103 / 7.281 | 5.734 / 6.904 | 1.06x |
-| moving_rays_100k | move 100000 bodies, 100000 rays | 382.498 / 494.032 | 254.303 / 282.611 | 1.50x | 83.627 / 88.647 | 94.138 / 116.436 | 0.89x |
-| broad_phase_1k | move 1000 bodies, update | 0.035 / 0.046 | 0.218 / 0.226 | 0.16x | 0.035 / 0.046 | 0.218 / 0.226 | 0.16x |
-| broad_phase_10k | move 10000 bodies, update | 0.323 / 0.484 | 2.989 / 3.269 | 0.11x | 0.323 / 0.484 | 2.989 / 3.269 | 0.11x |
-| broad_phase_100k | move 100000 bodies, update | 4.319 / 5.025 | 59.653 / 63.482 | 0.07x | 4.319 / 5.025 | 59.653 / 63.482 | 0.07x |
-| sweeps_1k | 500 sphere + 500 capsule sweeps | 20.206 / 21.716 | 14.014 / 14.516 | 1.44x | 2.875 / 3.308 | 1.464 / 1.730 | 1.96x |
-| sweeps_10k | 5000 sphere + 5000 capsule sweeps | 182.842 / 190.599 | 136.910 / 139.020 | 1.34x | 12.922 / 16.102 | 9.482 / 10.046 | 1.36x |
-| sweeps_100k | 50000 sphere + 50000 capsule sweeps | 1823.295 / 1886.980 | 1406.856 / 1433.187 | 1.30x | 134.485 / 163.512 | 117.603 / 169.119 | 1.14x |
-| overlaps_1k | 1000 overlaps among 1000 bodies | 1.046 / 1.125 | 0.372 / 0.411 | 2.81x | 0.159 / 0.193 | 0.168 / 0.198 | 0.95x |
-| overlaps_10k | 10000 overlaps among 10000 bodies | 13.197 / 13.353 | 4.720 / 5.230 | 2.80x | 1.057 / 1.892 | 1.330 / 1.361 | 0.80x |
-| overlaps_100k | 100000 overlaps among 100000 bodies | 204.404 / 238.218 | 72.157 / 83.302 | 2.83x | 13.872 / 14.757 | 13.841 / 14.461 | 1.00x |
-| characters_100 | 100 characters, one step | 1.188 / 2.015 | 0.153 / 0.221 | 7.76x | 0.448 / 0.952 | 0.104 / 0.130 | 4.31x |
-| characters_1k | 1000 characters, one step | 10.823 / 19.294 | 1.775 / 3.610 | 6.10x | 1.068 / 1.949 | 0.882 / 0.979 | 1.21x |
-| characters_10k | 10000 characters, one step | 115.822 / 211.010 | 18.342 / 29.376 | 6.31x | 9.998 / 16.903 | 9.259 / 9.630 | 1.08x |
+| sponza_rays_1k | 1000 rays | 0.838 / 0.856 | 0.760 / 0.958 | 1.10x | 0.153 / 0.204 | 0.186 / 0.212 | 0.82x |
+| sponza_rays_10k | 10000 rays | 10.592 / 12.857 | 7.135 / 7.287 | 1.48x | 0.888 / 3.335 | 1.453 / 1.501 | 0.61x |
+| sponza_rays_100k | 100000 rays | 107.200 / 149.833 | 75.606 / 85.095 | 1.42x | 7.854 / 9.199 | 15.111 / 15.675 | 0.52x |
+| moving_rays_1k | move 1000 bodies, 1000 rays | 1.006 / 1.281 | 0.601 / 0.646 | 1.67x | 0.561 / 1.906 | 0.550 / 0.700 | 1.02x |
+| moving_rays_10k | move 10000 bodies, 10000 rays | 18.727 / 21.444 | 9.751 / 12.033 | 1.92x | 6.176 / 6.513 | 5.734 / 6.904 | 1.08x |
+| moving_rays_100k | move 100000 bodies, 100000 rays | 303.048 / 378.513 | 254.303 / 282.611 | 1.19x | 77.826 / 80.290 | 94.138 / 116.436 | 0.83x |
+| broad_phase_1k | move 1000 bodies, update | 0.035 / 0.045 | 0.218 / 0.226 | 0.16x | 0.035 / 0.045 | 0.218 / 0.226 | 0.16x |
+| broad_phase_10k | move 10000 bodies, update | 0.313 / 0.340 | 2.989 / 3.269 | 0.10x | 0.313 / 0.340 | 2.989 / 3.269 | 0.10x |
+| broad_phase_100k | move 100000 bodies, update | 4.108 / 4.715 | 59.653 / 63.482 | 0.07x | 4.108 / 4.715 | 59.653 / 63.482 | 0.07x |
+| sweeps_1k | 500 sphere + 500 capsule sweeps | 19.074 / 19.920 | 14.014 / 14.516 | 1.36x | 2.470 / 2.669 | 1.464 / 1.730 | 1.69x |
+| sweeps_10k | 5000 sphere + 5000 capsule sweeps | 173.113 / 182.313 | 136.910 / 139.020 | 1.26x | 11.804 / 12.573 | 9.482 / 10.046 | 1.24x |
+| sweeps_100k | 50000 sphere + 50000 capsule sweeps | 1823.974 / 1871.084 | 1406.856 / 1433.187 | 1.30x | 129.424 / 138.259 | 117.603 / 169.119 | 1.10x |
+| overlaps_1k | 1000 overlaps among 1000 bodies | 1.020 / 1.054 | 0.372 / 0.411 | 2.74x | 0.135 / 0.212 | 0.168 / 0.198 | 0.80x |
+| overlaps_10k | 10000 overlaps among 10000 bodies | 13.158 / 13.249 | 4.720 / 5.230 | 2.79x | 0.997 / 1.040 | 1.330 / 1.361 | 0.75x |
+| overlaps_100k | 100000 overlaps among 100000 bodies | 187.329 / 194.238 | 72.157 / 83.302 | 2.60x | 13.223 / 15.478 | 13.841 / 14.461 | 0.96x |
+| characters_100 | 100 characters, one step | 0.258 / 0.426 | 0.153 / 0.221 | 1.68x | 0.117 / 0.210 | 0.104 / 0.130 | 1.13x |
+| characters_1k | 1000 characters, one step | 2.653 / 4.646 | 1.775 / 3.610 | 1.49x | 0.272 / 0.485 | 0.882 / 0.979 | 0.31x |
+| characters_10k | 10000 characters, one step | 29.345 / 50.855 | 18.342 / 29.376 | 1.60x | 2.505 / 4.977 | 9.259 / 9.630 | 0.27x |
 
 Rays against moving bodies, the two phases apart (median ms, one thread / many):
 
 | scenario | eng.collision update | Jolt update | eng.collision rays | Jolt rays |
 |---|---:|---:|---:|---:|
-| moving_rays_1k | 0.316 / 0.393 | 0.230 / 0.377 | 0.656 / 0.124 | 0.368 / 0.163 |
-| moving_rays_10k | 4.095 / 4.793 | 3.013 / 4.300 | 14.249 / 1.294 | 6.351 / 1.394 |
-| moving_rays_100k | 56.435 / 62.663 | 66.920 / 81.417 | 328.737 / 20.085 | 183.168 / 12.351 |
+| moving_rays_1k | 0.328 / 0.395 | 0.230 / 0.377 | 0.666 / 0.152 | 0.368 / 0.163 |
+| moving_rays_10k | 4.155 / 4.873 | 3.013 / 4.300 | 14.596 / 1.268 | 6.351 / 1.394 |
+| moving_rays_100k | 53.975 / 58.909 | 66.920 / 81.417 | 249.219 / 18.435 | 183.168 / 12.351 |
 
 ### Where Jolt wins, and why
 
-On one thread Jolt is 1.2-1.9x faster on rays and sweeps, about 2.8x on overlaps and 6-8x on
-characters; eng.collision is 6-15x faster on the broad-phase update. On 24 threads
-eng.collision is about 2x faster on rays against Sponza and level with Jolt on overlaps and
-rays against moving bodies; Jolt keeps a 1.1-2x lead on sweeps and on characters from 1,000
-up (4x at 100, where a step is too little work to share).
+On one thread Jolt is 1.1-1.9x faster on rays and sweeps, 1.5-1.7x on characters and about
+2.7x on overlaps; eng.collision is 6-15x faster on the broad-phase update. On 24 threads
+eng.collision is about 2x faster on rays against Sponza, 3.2-3.7x faster on characters (1,000
+and up) and level with Jolt on overlaps and rays against moving bodies; Jolt keeps a 1.1-1.7x
+lead on sweeps.
 
-The first run of this comparison had Jolt 3-7x ahead on everything but the broad phase.
+The first run of this comparison had Jolt 3-8x ahead on everything but the broad phase.
 The biggest cause was ours: `nearest_batch` gives each lane its own query and walks the tree
 for the gang, which suits coherent batches (Arena's shots) but not these scattered ones,
 where a gang visits the union of eight paths. Scattered batches now go one query at a time
@@ -392,11 +392,18 @@ What is left:
   prisms: exact, but heavy in square roots and divisions (a capsule against a triangle is
   about 14 pieces). Jolt has dedicated pair tests. Sweeps, at 1.3x, are still the closest
   to the line.
-- **Characters** do several short sweeps a step, each a full walk from the root, and a
-  capsule against a box is about 50 pieces. For such short queries the wide walk was slower
-  than a batch of one (20 ms against 11 ms for 1,000 characters), so `nearest` keeps the
-  batch walk. Jolt's CharacterVirtual gathers nearby contacts once a step and solves against
-  them; that, and a dedicated capsule-box test, is the gap.
+- **Characters** were 6-8x behind, and the cause was not the walk but the test: a capsule
+  against a box was about 250 sub-tests (measured: 3.2 sweeps a step, 1.9 primitives within
+  reach, several microseconds a sweep). Now a capsule along one of a box's axes (an upright
+  character against walls and floors) is a sphere against the box stretched by the capsule's
+  length, and a rounded box is first tested as the box grown by its radius, which answers
+  any hit over a face at once; both checked against the exact pieces on random cases. That
+  made a character step 4-6x faster. Gathering the nearby primitives once a step and
+  sweeping against that list (Jolt's way) was tried and was slower here: with one query a
+  pass the primitive's data is uniform across the gang, which makes the exact tests cheap,
+  and the gathered list loses that. For such short queries the wide walk was slower than
+  a batch of one too, so `nearest` keeps the batch walk. Jolt's lead left is its CharacterVirtual
+  doing fewer sweeps a step.
 - **Overlaps** go through the all-hits path (gather candidates, compact, merge-sort) even
   when a query touches one to three bodies; Jolt's sphere and box pair tests are cheaper.
 - **Moving bodies:** eng.collision rebuilds a BVH every frame (its grid holds no boxes);
@@ -427,7 +434,8 @@ against triangles report false hits at t = 0. `sweep_triangle` avoids that form,
 `lane test --native eng/collision` runs a batch walk as native code against the interpreter
 to catch it.
 
-**Next:** dedicated sphere and capsule tests against triangles and boxes; characters that
-gather contacts once a step; a cheaper path for overlaps with few results.
+**Next:** a cheaper path for overlaps with few results (the widest gap left); dedicated
+sphere and capsule tests against triangles; capsules against boxes they are not aligned
+with.
 
 Run `lane test eng/collision`.
