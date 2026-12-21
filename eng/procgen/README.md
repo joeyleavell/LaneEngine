@@ -379,8 +379,11 @@ Either way the baker then gives the mesh **normals** (smooth across edges under 
 degrees, split over them) and **triplanar UVs** (each triangle projected along its
 normal's largest axis, `uv_scale` units per meter; a builder may set `m.uv_scale`), and
 writes `<stem>.glb` beside the `.lproc`: positions, normals, UVs, one mesh and node per
-material, named for it, the bake's stamp in `asset.extras`. The asset database converts
-it like any `.glb`. Mesh recipes bake on the CPU (no GPU kernel).
+material, named for it, with the `.lmat` path the recipe gave it in the material's
+`extras.lmat`, and the bake's stamp in `asset.extras`. The asset database converts it like
+any `.glb`; a model placed from it (the Content panel's drag, `create_entity` without a
+material) gets those `.lmat` files (`assetdb.model_materials`), not grey. Mesh recipes
+bake on the CPU (no GPU kernel).
 
 In a scene, `create_entity` with the `.glb` and a `.lmat` gives every part that material;
 `set_mesh` swaps an existing entity's mesh for the model's (its components, children and
