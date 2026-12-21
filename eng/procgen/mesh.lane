@@ -1,10 +1,27 @@
-// eng.procgen: mesh recipes. A mesh recipe is either a signed distance function (sdf.lane's
-// operators; the baker meshes it by dual contouring) or a builder that emits triangles
-// directly (meshes.lane: beveled boxes, extrusions, lathes, sweeps, arrays). Either way
-// it has parameters like a texture recipe's, and the baker writes a .glb the asset
-// database converts like any model.
+// eng.procgen: mesh recipes. A mesh recipe is either
+//
+//   - an SDF recipe: an spmd fn giving the signed distance (and which material) at a
+//     point, written with eng.procgen.sdf's shapes and operators; the baker samples it
+//     on a grid, meshes it by dual contouring (which keeps sharp edges), simplifies it;
+//   - a built recipe: an fn that emits triangles with the builder below (beveled boxes,
+//     extrusions, lathes, sweeps, arrays, mirrors), for low-poly architecture and props.
+//
+// Either way it has parameters like a texture recipe's, and the baker gives the mesh
+// normals (smooth below an angle, split above it) and triplanar UVs, and writes a .glb
+// that the asset database converts like any model.
+//
+// Polygon CSG (BSP trees cutting meshes by meshes) is deliberately not here: it fails on
+// coplanar faces, T-junctions and float error in ways an agent cannot see or fix. Solid
+// modeling goes through SDFs, where union, subtraction and blending are a min or a max
+// and always give a closed surface.
+
+import std.meta;
+import std.str;
 
 pub const MAX_MATERIALS: u32 = 8;
+
+// ---------------------------------------------------------------------------
+// SDF recipes
 
 // An SDF recipe's batch: the distance (and material) at points[first..last].
 pub struct SdfJob
@@ -14,6 +31,7 @@ pub struct SdfJob
     materials: []u32,
     first: u32,
     last: u32,
+    seed: u32,
 }
 
 // What an SDF recipe returns at a point: the distance, and which of its materials the
@@ -35,29 +53,524 @@ pub spmd fn either(a: varying Shape, b: varying Shape) -> varying Shape
     return Shape{ d = min(a.d, b.d), material = select(b.d < a.d, b.material, a.material) };
 }
 
-// A triangle mesh being built (meshes.lane fills it): positions, normals, uvs and a
-// material per triangle, in arena slices sized by the baker.
+// a with b cut away (a's material).
+pub spmd fn without(a: varying Shape, b: varying f32) -> varying Shape
+{
+    return Shape{ d = max(a.d, -b), material = a.material };
+}
+
+// ---------------------------------------------------------------------------
+// Built recipes: a triangle mesh in arena slices sized by the baker
+
 pub struct Mesh
 {
     positions: []f32x3,
-    normals: []f32x3,
-    uvs: []f32x2,
     indices: []u32,
     tri_material: []u32,
     vertex_count: u32,
     index_count: u32,
     overflow: bool,   // ran out of room: the baker retries with more
     material: u32,    // what new triangles get
-    smooth: bool,     // new faces share vertices along curves (lathe, sweep)
+    uv_scale: f32,    // UV units per unit of length, when not 0 (else the recipe's)
 }
+
+// A place in a mesh being built: what came after it is a part to copy or move.
+pub struct Mark
+{
+    vertex: u32,
+    index: u32,
+}
+
+pub fn mark(m: *const Mesh) -> Mark { return { vertex = m.vertex_count, index = m.index_count }; }
+
+pub fn vertex(m: *Mesh, p: f32x3) -> u32
+{
+    if (u64(m.vertex_count) >= len(m.positions))
+    {
+        m.overflow = true;
+        return 0;
+    }
+    m.positions[m.vertex_count] = p;
+    m.vertex_count += 1;
+    return m.vertex_count - 1;
+}
+
+// A triangle of vertices, counter-clockwise seen from outside.
+pub fn triangle(m: *Mesh, a: u32, b: u32, c: u32)
+{
+    if (u64(m.index_count) + 3 > len(m.indices))
+    {
+        m.overflow = true;
+        return;
+    }
+    m.indices[m.index_count] = a;
+    m.indices[m.index_count + 1] = b;
+    m.indices[m.index_count + 2] = c;
+    m.tri_material[m.index_count / 3] = m.material;
+    m.index_count += 3;
+}
+
+pub fn quad_of(m: *Mesh, a: u32, b: u32, c: u32, d: u32)
+{
+    triangle(m, a, b, c);
+    triangle(m, a, c, d);
+}
+
+// A quad of four points, counter-clockwise seen from outside.
+pub fn quad(m: *Mesh, a: f32x3, b: f32x3, c: f32x3, d: f32x3)
+{
+    let i = vertex(m, a);
+    let j = vertex(m, b);
+    let k = vertex(m, c);
+    let l = vertex(m, d);
+    quad_of(m, i, j, k, l);
+}
+
+// Subsequent triangles use material `k` (an index into the recipe's materials).
+pub fn use_material(m: *Mesh, k: u32) { m.material = min(k, MAX_MATERIALS - 1); }
+
+// A triangle facing away from `center` (for convex parts: whichever way the vertices
+// were given).
+fn outward(m: *Mesh, center: f32x3, a: u32, b: u32, c: u32)
+{
+    let pa = m.positions[a];
+    let n = cross(m.positions[b] - pa, m.positions[c] - pa);
+    let mid = (pa + m.positions[b] + m.positions[c]) * (1.0 / 3.0);
+    if (dot(n, mid - center) >= 0.0) { triangle(m, a, b, c); } else { triangle(m, a, c, b); }
+}
+
+fn outward_quad(m: *Mesh, center: f32x3, a: u32, b: u32, c: u32, d: u32)
+{
+    outward(m, center, a, b, c);
+    outward(m, center, a, c, d);
+}
+
+// A box of half-size `half` at `center` with its edges cut by a 45-degree chamfer
+// `bevel` wide (0: sharp).
+pub fn box(m: *Mesh, center: f32x3, half: f32x3, bevel: f32)
+{
+    if (m.overflow) { return; }
+    let b = clamp(bevel, 0.0, min(half.x, min(half.y, half.z)) * 0.99);
+    let h = half - f32x3(b);
+    // the 8 corners of the inner box (bits: x 1, y 2, z 4), each with 3 vertices pushed
+    // out along x, y and z: faces join the pushed vertices, chamfers join neighbours'
+    var v: [24]u32 = undefined;
+    for (k in 0..u32(8))
+    {
+        let s = f32x3(
+            select((k & 1) != 0, 1.0, -1.0),
+            select((k & 2) != 0, 1.0, -1.0),
+            select((k & 4) != 0, 1.0, -1.0),
+        );
+        let c = center + h * s;
+        v[k * 3] = vertex(m, c + f32x3(s.x * b, 0.0, 0.0));
+        v[k * 3 + 1] = vertex(m, c + f32x3(0.0, s.y * b, 0.0));
+        v[k * 3 + 2] = vertex(m, c + f32x3(0.0, 0.0, s.z * b));
+    }
+    if (m.overflow) { return; }
+    outward_quad(m, center, v[3], v[9], v[21], v[15]);     // +x: corners 1 3 7 5
+    outward_quad(m, center, v[0], v[6], v[18], v[12]);     // -x: 0 2 6 4
+    outward_quad(m, center, v[7], v[10], v[22], v[19]);    // +y: 2 3 7 6
+    outward_quad(m, center, v[1], v[4], v[16], v[13]);     // -y: 0 1 5 4
+    outward_quad(m, center, v[14], v[17], v[23], v[20]);   // +z: 4 5 7 6
+    outward_quad(m, center, v[2], v[5], v[11], v[8]);      // -z: 0 1 3 2
+    if (b <= 0.0) { return; }
+    for (k in 0..u32(8))
+    {
+        // chamfers along x, y and z from each corner on the low side of that axis
+        if ((k & 1) == 0)
+        {
+            let c = k | 1;
+            outward_quad(m, center, v[k * 3 + 1], v[k * 3 + 2], v[c * 3 + 2], v[c * 3 + 1]);
+        }
+        if ((k & 2) == 0)
+        {
+            let c = k | 2;
+            outward_quad(m, center, v[k * 3], v[k * 3 + 2], v[c * 3 + 2], v[c * 3]);
+        }
+        if ((k & 4) == 0)
+        {
+            let c = k | 4;
+            outward_quad(m, center, v[k * 3], v[k * 3 + 1], v[c * 3 + 1], v[c * 3]);
+        }
+        outward(m, center, v[k * 3], v[k * 3 + 1], v[k * 3 + 2]);
+    }
+}
+
+fn cross2(a: f32x2, b: f32x2) -> f32 { return a.x * b.y - a.y * b.x; }
+
+fn inside_triangle(p: f32x2, a: f32x2, b: f32x2, c: f32x2) -> bool
+{
+    let d1 = cross2(b - a, p - a);
+    let d2 = cross2(c - b, p - b);
+    let d3 = cross2(a - c, p - c);
+    return d1 > 0.0 && d2 > 0.0 && d3 > 0.0;
+}
+
+// A polygon's triangles by ear clipping (simple polygons, counter-clockwise), as
+// indices into `points`, written to out (3 * (n - 2)); how many indices.
+fn ear_clip(points: []const f32x2, out: []u32, scratch: []u32) -> u32
+{
+    let n = trunc(u32, len(points));
+    if (n < 3) { return 0; }
+    for (i in 0..n) { scratch[i] = i; }
+    var count = n;
+    var w: u32 = 0;
+    var guard: u32 = 0;
+    var i: u32 = 0;
+    while (count > 3 && guard < n * n)
+    {
+        guard += 1;
+        let ia = scratch[(i + count - 1) % count];
+        let ib = scratch[i % count];
+        let ic = scratch[(i + 1) % count];
+        let a = points[ia];
+        let b = points[ib];
+        let c = points[ic];
+        var ear = cross2(b - a, c - b) > 0.0;
+        if (ear)
+        {
+            for (k in 0..count)
+            {
+                let q = scratch[k];
+                if (q == ia || q == ib || q == ic) { continue; }
+                if (inside_triangle(points[q], a, b, c))
+                {
+                    ear = false;
+                    break;
+                }
+            }
+        }
+        if (ear)
+        {
+            out[w] = ia;
+            out[w + 1] = ib;
+            out[w + 2] = ic;
+            w += 3;
+            let at = i % count;
+            for (k in at..count - 1) { scratch[k] = scratch[k + 1]; }
+            count -= 1;
+            i = at;
+        }
+        else
+        {
+            i = (i + 1) % count;
+        }
+    }
+    out[w] = scratch[0];
+    out[w + 1] = scratch[1];
+    out[w + 2] = scratch[2];
+    return w + 3;
+}
+
+// A prism: `outline` (a simple polygon in the xz plane, counter-clockwise seen from
+// above, at most 256 points) from height y0 up to y1, with caps.
+pub fn extrude(m: *Mesh, outline: []const f32x2, y0: f32, y1: f32)
+{
+    let n = trunc(u32, min(len(outline), u64(256)));
+    if (n < 3) { return; }
+    // walls: their own vertices, for flat shading
+    for (i in 0..n)
+    {
+        let a = outline[i];
+        let b = outline[(i + 1) % n];
+        quad(m, f32x3(a.x, y0, a.y), f32x3(a.x, y1, a.y), f32x3(b.x, y1, b.y), f32x3(b.x, y0, b.y));
+    }
+    // caps, ear-clipped in the xz plane; seen from above, counter-clockwise in x and
+    // -z, so the outline is mirrored for the clipper
+    var flat: [256]f32x2 = undefined;
+    for (i in 0..n) { flat[i] = f32x2(outline[i].x, -outline[i].y); }
+    var tris: [768]u32 = undefined;
+    var scratch: [256]u32 = undefined;
+    let t = ear_clip(flat[0..u64(n)], tris[..], scratch[..]);
+    let top = m.vertex_count;
+    for (i in 0..n) { vertex(m, f32x3(outline[i].x, y1, outline[i].y)); }
+    let bottom = m.vertex_count;
+    for (i in 0..n) { vertex(m, f32x3(outline[i].x, y0, outline[i].y)); }
+    var k: u32 = 0;
+    while (k + 2 < t)
+    {
+        triangle(m, top + tris[k], top + tris[k + 1], top + tris[k + 2]);
+        triangle(m, bottom + tris[k], bottom + tris[k + 2], bottom + tris[k + 1]);
+        k += 3;
+    }
+}
+
+// A surface of revolution about the y axis through `center`: `profile` points are
+// (radius, height), bottom to top; `segments` around. A radius of 0 closes the end.
+pub fn lathe(m: *Mesh, center: f32x3, profile: []const f32x2, segments: u32)
+{
+    let n = trunc(u32, len(profile));
+    let s = max(segments, u32(3));
+    if (n < 2) { return; }
+    let first = m.vertex_count;
+    for (i in 0..n)
+    {
+        for (k in 0..s)
+        {
+            let a = f32(k) * 6.28318531 / f32(s);
+            let r = profile[i].x;
+            vertex(m, center + f32x3(r * cos(a), profile[i].y, -r * sin(a)));
+        }
+    }
+    for (i in 0..n - 1)
+    {
+        for (k in 0..s)
+        {
+            let a = first + i * s + k;
+            let b = first + i * s + (k + 1) % s;
+            let c = first + (i + 1) * s + (k + 1) % s;
+            let d = first + (i + 1) * s + k;
+            quad_of(m, a, b, c, d);
+        }
+    }
+}
+
+// A tube: `profile` (a closed outline in the plane across the path, counter-clockwise,
+// in (side, up) coordinates) swept along `path`; `closed` joins the last point to the
+// first. Frames follow the path by parallel transport, starting with up = +y.
+pub fn sweep(m: *Mesh, path: []const f32x3, profile: []const f32x2, closed: bool)
+{
+    let n = trunc(u32, len(path));
+    let p = trunc(u32, len(profile));
+    if (n < 2 || p < 2) { return; }
+    var up = f32x3(0.0, 1.0, 0.0);
+    let first = m.vertex_count;
+    for (i in 0..n)
+    {
+        let prev = path[select(i > 0, i - 1, select(closed, n - 1, u32(0)))];
+        let next = path[select(i + 1 < n, i + 1, select(closed, u32(0), n - 1))];
+        var t = normalize(next - prev);
+        // transport up: remove its part along t
+        up = normalize(up - t * dot(up, t));
+        if (abs(dot(up, t)) > 0.99) { up = normalize(cross(t, f32x3(1.0, 0.0, 0.0))); }
+        let side = normalize(cross(t, up));
+        for (k in 0..p)
+        {
+            let q = profile[k];
+            vertex(m, path[i] + side * q.x + up * q.y);
+        }
+    }
+    let rings = select(closed, n, n - 1);
+    for (i in 0..rings)
+    {
+        let j = (i + 1) % n;
+        for (k in 0..p)
+        {
+            let a = first + i * p + k;
+            let b = first + i * p + (k + 1) % p;
+            let c = first + j * p + (k + 1) % p;
+            let d = first + j * p + k;
+            quad_of(m, a, d, c, b);
+        }
+    }
+}
+
+// The part since `from` moved by `offset`.
+pub fn translate(m: *Mesh, from: Mark, offset: f32x3)
+{
+    for (i in from.vertex..m.vertex_count) { m.positions[i] += offset; }
+}
+
+// The part since `from` turned about the vertical axis through `pivot` by `angle`
+// radians (counter-clockwise seen from above).
+pub fn rotate_y(m: *Mesh, from: Mark, angle: f32, pivot: f32x3)
+{
+    let c = cos(angle);
+    let s = sin(angle);
+    for (i in from.vertex..m.vertex_count)
+    {
+        let q = m.positions[i] - pivot;
+        m.positions[i] = pivot + f32x3(c * q.x + s * q.z, q.y, c * q.z - s * q.x);
+    }
+}
+
+// The part since `from` scaled about `pivot`.
+pub fn scale(m: *Mesh, from: Mark, factor: f32x3, pivot: f32x3)
+{
+    for (i in from.vertex..m.vertex_count)
+    {
+        m.positions[i] = pivot + (m.positions[i] - pivot) * factor;
+    }
+}
+
+// Copies of the part since `from` (count - 1 more), each `offset` further.
+pub fn array(m: *Mesh, from: Mark, count: u32, offset: f32x3)
+{
+    let vn = m.vertex_count - from.vertex;
+    let ixn = m.index_count - from.index;
+    for (k in 1..count)
+    {
+        let base = m.vertex_count;
+        for (i in 0..vn) { vertex(m, m.positions[from.vertex + i] + offset * f32(k)); }
+        let keep = m.material;
+        for (t in 0..ixn / 3)
+        {
+            let at = from.index + t * 3;
+            m.material = m.tri_material[at / 3];
+            triangle(
+                m,
+                m.indices[at] - from.vertex + base,
+                m.indices[at + 1] - from.vertex + base,
+                m.indices[at + 2] - from.vertex + base,
+            );
+        }
+        m.material = keep;
+    }
+}
+
+// Copies of the part since `from` around the vertical axis through `pivot`: `count`
+// in all, evenly spaced.
+pub fn array_radial(m: *Mesh, from: Mark, count: u32, pivot: f32x3)
+{
+    let vn = m.vertex_count - from.vertex;
+    let ixn = m.index_count - from.index;
+    for (k in 1..count)
+    {
+        let next = mark(m);
+        let a = f32(k) * 6.28318531 / f32(count);
+        for (i in 0..vn) { vertex(m, m.positions[from.vertex + i]); }
+        let keep = m.material;
+        for (t in 0..ixn / 3)
+        {
+            let at = from.index + t * 3;
+            m.material = m.tri_material[at / 3];
+            triangle(
+                m,
+                m.indices[at] - from.vertex + next.vertex,
+                m.indices[at + 1] - from.vertex + next.vertex,
+                m.indices[at + 2] - from.vertex + next.vertex,
+            );
+        }
+        m.material = keep;
+        rotate_y(m, next, a, pivot);
+    }
+}
+
+// The part since `from` mirrored across the plane through `pivot` across axis 0 (x),
+// 1 (y) or 2 (z), added as a copy (its triangles turned, so they still face out).
+pub fn mirror(m: *Mesh, from: Mark, axis: u32, pivot: f32)
+{
+    let vn = m.vertex_count - from.vertex;
+    let ixn = m.index_count - from.index;
+    let base = m.vertex_count;
+    for (i in 0..vn)
+    {
+        var q = m.positions[from.vertex + i];
+        if (axis == 0) { q.x = 2.0 * pivot - q.x; }
+        if (axis == 1) { q.y = 2.0 * pivot - q.y; }
+        if (axis == 2) { q.z = 2.0 * pivot - q.z; }
+        vertex(m, q);
+    }
+    let keep = m.material;
+    for (t in 0..ixn / 3)
+    {
+        let at = from.index + t * 3;
+        m.material = m.tri_material[at / 3];
+        triangle(
+            m,
+            m.indices[at] - from.vertex + base,
+            m.indices[at + 2] - from.vertex + base,
+            m.indices[at + 1] - from.vertex + base,
+        );
+    }
+    m.material = keep;
+}
+
+// ---------------------------------------------------------------------------
+// Registration
 
 pub struct MeshFns
 {
-    sdf: fn (SdfJob, *const void),          // null for a built mesh
-    build: fn (*Mesh, *const void),         // null for an SDF mesh
-    center: f32x3,                          // the SDF's box: center and half-size (meters)
+    sdf: fn (SdfJob, *const void),          // an SDF recipe's batch (null for a built one)
+    build: fn (*Mesh, *const void),         // a built recipe (null for an SDF one)
+    center: f32x3,                          // the SDF's box: its center and half-size (m)
     half: f32x3,
-    cell: f32,                              // the SDF's voxel size (meters)
+    cell: f32,                              // the SDF's grid spacing (m)
+    uv_scale: f32,                          // UV units per meter (triplanar)
+    max_triangles: u32,                     // simplify an SDF mesh to at most this many
     material_count: u32,
-    materials: [MAX_MATERIALS][]const u8,   // a .lmat path (project-relative) per material id
+    materials: [MAX_MATERIALS][]const u8,   // a name per material id (a .lmat's path suits)
+}
+
+fn mesh_recipe(comptime T: type, r: *Registry, name: []const u8, defaults: T) -> *Recipe
+{
+    r.api = REGISTRY_API;
+    if (r.count >= MAX_RECIPES)
+    {
+        refuse(r, name, "more than 64 recipes");
+        return null;
+    }
+    var rec = &r.recipes[r.count];
+    rec.name = name;
+    rec.kind = .mesh;
+    rec.size = 0;
+    rec.depth = 0.0;
+    rec.cpu = null;
+    rec.spirv = rec.spirv[0..0];   // no GPU kernel: meshes bake on the CPU
+    rec.param_offset = 0;
+    if (!describe(T, r, name, &defaults, rec)) { return null; }
+    rec.mesh.uv_scale = 1.0;
+    rec.mesh.max_triangles = 20000;
+    return rec;
+}
+
+fn set_materials(rec: *Recipe, materials: []const []const u8)
+{
+    let n = min(len(materials), u64(MAX_MATERIALS));
+    for (i in 0..n) { rec.mesh.materials[i] = materials[i]; }
+    rec.mesh.material_count = trunc(u32, max(n, u64(1)));
+    if (n == 0) { rec.mesh.materials[0] = "default"; }
+}
+
+// Registers an SDF mesh recipe: its batch function, the box it is sampled in (center
+// and half-size, meters, with room around the shape) at `cell` spacing, and a name per
+// material id.
+pub fn sdf_mesh(
+    comptime T: type,
+    r: *Registry,
+    name: []const u8,
+    defaults: T,
+    batch: fn (SdfJob, *const void),
+    center: f32x3,
+    half: f32x3,
+    cell: f32,
+    materials: []const []const u8,
+)
+{
+    let rec = mesh_recipe(T, r, name, defaults);
+    if (rec == null) { return; }
+    rec.mesh.sdf = batch;
+    rec.mesh.build = null;
+    rec.mesh.center = center;
+    rec.mesh.half = half;
+    rec.mesh.cell = max(cell, 0.001);
+    set_materials(rec, materials);
+    r.count += 1;
+}
+
+// Registers a built mesh recipe: its builder and a name per material id.
+pub fn built_mesh(
+    comptime T: type,
+    r: *Registry,
+    name: []const u8,
+    defaults: T,
+    build: fn (*Mesh, *const void),
+    materials: []const []const u8,
+)
+{
+    let rec = mesh_recipe(T, r, name, defaults);
+    if (rec == null) { return; }
+    rec.mesh.sdf = null;
+    rec.mesh.build = build;
+    set_materials(rec, materials);
+    r.count += 1;
+}
+
+// After sdf_mesh or built_mesh: UV units per meter, and an SDF mesh's triangle budget.
+pub fn mesh_options(r: *Registry, uv_scale: f32, max_triangles: u32)
+{
+    if (r.count == 0 || r.recipes[r.count - 1].kind != .mesh) { return; }
+    r.recipes[r.count - 1].mesh.uv_scale = uv_scale;
+    r.recipes[r.count - 1].mesh.max_triangles = max(max_triangles, u32(64));
 }

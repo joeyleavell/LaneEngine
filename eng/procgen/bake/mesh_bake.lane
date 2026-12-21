@@ -1,7 +1,994 @@
-// eng.procgen.bake: mesh recipes (part of the baker; see bake.lane).
+// eng.procgen.bake: mesh recipes. An SDF recipe is sampled on a grid (the recipe's
+// batch function on the baker's threads), meshed by dual contouring, and simplified by
+// quadric edge collapse; a built recipe runs its builder. Both then get normals (smooth
+// across edges under 50 degrees, split over them) and triplanar UVs, and become a .glb
+// beside the .lproc: one mesh and node per material, named for it.
 
+import std.cpu;
 import std.mem;
+import std.str;
+import std.fs;
+import std.time;
 import eng.procgen as pg;
+
+const MAX_GRID_POINTS: u64 = 8000000;   // 200^3
+const SMOOTH_COS: f32 = 0.64;           // corners within 50 degrees share a normal
+
+// ---------------------------------------------------------------------------
+// Sampling
+
+struct SdfWork
+{
+    f: fn (pg.SdfJob, *const void),
+    job: pg.SdfJob,
+    params: *const void,
+}
+
+fn sdf_worker(w: *const SdfWork) { w.f(w.job, w.params); }
+
+struct Field
+{
+    n: u32x3,        // grid points per axis
+    origin: f32x3,   // grid point (0, 0, 0)
+    cell: f32,
+    d: []f32,
+    mat: []u32,
+}
+
+fn at3(f: *const Field, x: u32, y: u32, z: u32) -> u64
+{
+    return u64(x) + u64(f.n.x) * (u64(y) + u64(f.n.y) * u64(z));
+}
+
+fn point_of(f: *const Field, x: u32, y: u32, z: u32) -> f32x3
+{
+    return f.origin + f32x3(f32(x), f32(y), f32(z)) * f.cell;
+}
+
+fn sample(
+    b: *Baker,
+    arena: *mem.Arena,
+    rec: *const pg.Recipe,
+    params: []const u8,
+    seed: u32,
+) -> (Field, []const u8)
+{
+    let mf = &rec.mesh;
+    var cell = mf.cell;
+    var n = u32x3(0);
+    // one cell of room on every side, so the surface closes inside the grid
+    for (attempt in 0..8)
+    {
+        n = u32x3(
+            u32(ceil(mf.half.x * 2.0 / cell)) + 3,
+            u32(ceil(mf.half.y * 2.0 / cell)) + 3,
+            u32(ceil(mf.half.z * 2.0 / cell)) + 3,
+        );
+        if (u64(n.x) * u64(n.y) * u64(n.z) <= MAX_GRID_POINTS) { break; }
+        cell *= 1.25;
+    }
+    let total = u64(n.x) * u64(n.y) * u64(n.z);
+    var f = Field{
+        n = n,
+        origin = mf.center - f32x3(f32(n.x - 1), f32(n.y - 1), f32(n.z - 1)) * (cell * 0.5),
+        cell = cell,
+        d = mem.alloc(arena, f32, total),
+        mat = mem.alloc(arena, u32, total),
+    };
+    let points = mem.alloc(arena, f32x3, total);
+    for (z in 0..n.z)
+    {
+        for (y in 0..n.y)
+        {
+            for (x in 0..n.x) { points[at3(&f, x, y, z)] = point_of(&f, x, y, z); }
+        }
+    }
+    let threads = max(b.desc.threads, u32(1));
+    let works = mem.alloc(arena, SdfWork, u64(threads));
+    let handles = mem.alloc(arena, cpu.Thread, u64(threads));
+    let band = (total + u64(threads) - 1) / u64(threads);
+    var used: u32 = 0;
+    for (k in 0..threads)
+    {
+        let a = u64(k) * band;
+        if (a >= total) { break; }
+        let e = min(a + band, total);
+        works[k] = {
+            f = mf.sdf,
+            job = {
+                points = points,
+                out = f.d,
+                materials = f.mat,
+                first = trunc(u32, a),
+                last = trunc(u32, e),
+                seed = seed,
+            },
+            params = &params[0],
+        };
+        used += 1;
+    }
+    for (k in 1..used) { handles[k] = cpu.spawn(arena, sdf_worker, &works[k]); }
+    sdf_worker(&works[0]);
+    for (k in 1..used) { cpu.join(handles[k]); }
+    return (f, "");
+}
+
+// ---------------------------------------------------------------------------
+// Dual contouring
+
+fn gradient(f: *const Field, x: u32, y: u32, z: u32) -> f32x3
+{
+    let x0 = select(x > 0, x - 1, x);
+    let x1 = min(x + 1, f.n.x - 1);
+    let y0 = select(y > 0, y - 1, y);
+    let y1 = min(y + 1, f.n.y - 1);
+    let z0 = select(z > 0, z - 1, z);
+    let z1 = min(z + 1, f.n.z - 1);
+    return f32x3(
+        (f.d[at3(f, x1, y, z)] - f.d[at3(f, x0, y, z)]) / f32(max(x1 - x0, u32(1))),
+        (f.d[at3(f, x, y1, z)] - f.d[at3(f, x, y0, z)]) / f32(max(y1 - y0, u32(1))),
+        (f.d[at3(f, x, y, z1)] - f.d[at3(f, x, y, z0)]) / f32(max(z1 - z0, u32(1))),
+    );
+}
+
+fn solve3(a: [3]f32x3, b: f32x3) -> (f32x3, bool)
+{
+    // a's rows; Cramer's rule
+    let det = dot(a[0], cross(a[1], a[2]));
+    if (abs(det) < 1e-12) { return (f32x3(0.0), false); }
+    let c0 = f32x3(a[0].x, a[1].x, a[2].x);
+    let c1 = f32x3(a[0].y, a[1].y, a[2].y);
+    let c2 = f32x3(a[0].z, a[1].z, a[2].z);
+    let x = dot(b, cross(c1, c2)) / det;
+    let y = dot(c0, cross(b, c2)) / det;
+    let z = dot(c0, cross(c1, b)) / det;
+    return (f32x3(x, y, z), true);
+}
+
+// The 12 edges of a cell as pairs of corner numbers (bits: x 1, y 2, z 4).
+fn edge_corner(e: u32, which: u32) -> u32
+{
+    let axis = e / 4;   // 0 x, 1 y, 2 z
+    let k = e % 4;      // the other two axes' bits
+    var lo: u32 = 0;
+    if (axis == 0) { lo = ((k & 1) << 1) | ((k >> 1) << 2); }
+    if (axis == 1) { lo = (k & 1) | ((k >> 1) << 2); }
+    if (axis == 2) { lo = (k & 1) | ((k >> 1) << 1); }
+    return select(which == 0, lo, lo | (u32(1) << axis));
+}
+
+pub struct RawMesh
+{
+    positions: []f32x3,
+    indices: []u32,
+    tri_material: []u32,
+    vertex_count: u32,
+    tri_count: u32,
+}
+
+fn contour(arena: *mem.Arena, f: *const Field) -> RawMesh
+{
+    let cx = f.n.x - 1;
+    let cy = f.n.y - 1;
+    let cz = f.n.z - 1;
+    let cells = u64(cx) * u64(cy) * u64(cz);
+    let cell_vert = mem.alloc(arena, u32, cells);
+    var count: u64 = 0;
+    // a vertex per cell the surface crosses
+    for (i in 0..cells) { cell_vert[i] = 0xFFFFFFFF; }
+    var verts = mem.alloc(arena, f32x3, cells / 4 + 1024);
+    for (z in 0..cz)
+    {
+        for (y in 0..cy)
+        {
+            for (x in 0..cx)
+            {
+                var inside: u32 = 0;
+                for (k in 0..u32(8))
+                {
+                    let d = f.d[at3(f, x + (k & 1), y + ((k >> 1) & 1), z + ((k >> 2) & 1))];
+                    if (d < 0.0) { inside |= u32(1) << k; }
+                }
+                if (inside == 0 || inside == 255) { continue; }
+                var ata: [3]f32x3 = [f32x3(0.0), f32x3(0.0), f32x3(0.0)];
+                var pts: [12]f32x3 = undefined;
+                var nrm: [12]f32x3 = undefined;
+                var np: u32 = 0;
+                var mass = f32x3(0.0);
+                for (e in 0..u32(12))
+                {
+                    let c0 = edge_corner(e, 0);
+                    let c1 = edge_corner(e, 1);
+                    let in0 = ((inside >> c0) & 1) != 0;
+                    let in1 = ((inside >> c1) & 1) != 0;
+                    if (in0 == in1) { continue; }
+                    let x0 = x + (c0 & 1);
+                    let y0 = y + ((c0 >> 1) & 1);
+                    let z0 = z + ((c0 >> 2) & 1);
+                    let x1 = x + (c1 & 1);
+                    let y1 = y + ((c1 >> 1) & 1);
+                    let z1 = z + ((c1 >> 2) & 1);
+                    let d0 = f.d[at3(f, x0, y0, z0)];
+                    let d1 = f.d[at3(f, x1, y1, z1)];
+                    let t = clamp(d0 / (d0 - d1), 0.0, 1.0);
+                    let p = point_of(f, x0, y0, z0)
+                        + (point_of(f, x1, y1, z1) - point_of(f, x0, y0, z0)) * t;
+                    let g = gradient(f, x0, y0, z0) * (1.0 - t) + gradient(f, x1, y1, z1) * t;
+                    let gl = length(g);
+                    pts[np] = p;
+                    nrm[np] = select(gl > 1e-8, g / gl, f32x3(0.0, 1.0, 0.0));
+                    mass += p;
+                    np += 1;
+                }
+                mass = mass / f32(max(np, u32(1)));
+                // minimize sum (n . (x - p))^2 + lambda |x - mass|^2, around the mass point
+                let lambda = 0.05;
+                var rhs = f32x3(0.0);
+                ata = [f32x3(lambda, 0.0, 0.0), f32x3(0.0, lambda, 0.0), f32x3(0.0, 0.0, lambda)];
+                for (k in 0..np)
+                {
+                    let nv = nrm[k];
+                    ata[0] += nv * nv.x;
+                    ata[1] += nv * nv.y;
+                    ata[2] += nv * nv.z;
+                    rhs += nv * dot(nv, (pts[k] - mass) / f.cell);
+                }
+                let (y_rel, ok) = solve3(ata, rhs);
+                var v = mass + select(ok, y_rel * f.cell, f32x3(0.0));
+                let lo = point_of(f, x, y, z);
+                v = clamp(v, lo, lo + f32x3(f.cell));
+                if (count >= len(verts))
+                {
+                    let more = mem.alloc(arena, f32x3, len(verts) * 2);
+                    for (i in 0..count) { more[i] = verts[i]; }
+                    verts = more;
+                }
+                verts[count] = v;
+                cell_vert[u64(x) + u64(cx) * (u64(y) + u64(cy) * u64(z))] = trunc(u32, count);
+                count += 1;
+            }
+        }
+    }
+    // a quad per grid edge the surface crosses, joining the 4 cells around it
+    var idx = mem.alloc(arena, u32, count * 18 + 1024);
+    var mats = mem.alloc(arena, u32, count * 6 + 1024);
+    var ni: u64 = 0;
+    for (axis in 0..u32(3))
+    {
+        for (z in 0..f.n.z)
+        {
+            for (y in 0..f.n.y)
+            {
+                for (x in 0..f.n.x)
+                {
+                    let ox = select(axis == 0, u32(1), u32(0));
+                    let oy = select(axis == 1, u32(1), u32(0));
+                    let oz = select(axis == 2, u32(1), u32(0));
+                    if (x + ox >= f.n.x || y + oy >= f.n.y || z + oz >= f.n.z) { continue; }
+                    let a = at3(f, x, y, z);
+                    let b = at3(f, x + ox, y + oy, z + oz);
+                    let ina = f.d[a] < 0.0;
+                    let inb = f.d[b] < 0.0;
+                    if (ina == inb) { continue; }
+                    // the four cells: in the plane across the axis, (-1,-1) (0,-1) (0,0) (-1,0)
+                    var q: [4]u32 = undefined;
+                    var ok = true;
+                    for (k in 0..u32(4))
+                    {
+                        let du = select(k == 1 || k == 2, u32(0), u32(1));
+                        let dv = select(k >= 2, u32(0), u32(1));
+                        var px = x;
+                        var py = y;
+                        var pz = z;
+                        // (u, v) = (y, z) for x edges, (z, x) for y edges, (x, y) for z edges
+                        if (axis == 0)
+                        {
+                            ok = ok && py >= du && pz >= dv;
+                            py -= select(py >= du, du, u32(0));
+                            pz -= select(pz >= dv, dv, u32(0));
+                        }
+                        if (axis == 1)
+                        {
+                            ok = ok && pz >= du && px >= dv;
+                            pz -= select(pz >= du, du, u32(0));
+                            px -= select(px >= dv, dv, u32(0));
+                        }
+                        if (axis == 2)
+                        {
+                            ok = ok && px >= du && py >= dv;
+                            px -= select(px >= du, du, u32(0));
+                            py -= select(py >= dv, dv, u32(0));
+                        }
+                        if (px >= cx || py >= cy || pz >= cz)
+                        {
+                            ok = false;
+                            q[k] = 0;
+                            continue;
+                        }
+                        q[k] = cell_vert[u64(px) + u64(cx) * (u64(py) + u64(cy) * u64(pz))];
+                        if (q[k] == 0xFFFFFFFF) { ok = false; }
+                    }
+                    if (!ok) { continue; }
+                    // counter-clockwise about +axis when the low end is inside
+                    if (!ina)
+                    {
+                        let t = q[1];
+                        q[1] = q[3];
+                        q[3] = t;
+                    }
+                    let m = select(ina, f.mat[a], f.mat[b]);
+                    if (ni + 6 > len(idx))
+                    {
+                        let more = mem.alloc(arena, u32, len(idx) * 2);
+                        for (i in 0..ni) { more[i] = idx[i]; }
+                        idx = more;
+                        let more_m = mem.alloc(arena, u32, len(mats) * 2);
+                        for (i in 0..ni / 3) { more_m[i] = mats[i]; }
+                        mats = more_m;
+                    }
+                    // split along the shorter diagonal
+                    let d02 = length(verts[q[0]] - verts[q[2]]);
+                    let d13 = length(verts[q[1]] - verts[q[3]]);
+                    if (d02 <= d13)
+                    {
+                        idx[ni] = q[0];
+                        idx[ni + 1] = q[1];
+                        idx[ni + 2] = q[2];
+                        idx[ni + 3] = q[0];
+                        idx[ni + 4] = q[2];
+                        idx[ni + 5] = q[3];
+                    }
+                    else
+                    {
+                        idx[ni] = q[0];
+                        idx[ni + 1] = q[1];
+                        idx[ni + 2] = q[3];
+                        idx[ni + 3] = q[1];
+                        idx[ni + 4] = q[2];
+                        idx[ni + 5] = q[3];
+                    }
+                    mats[ni / 3] = m;
+                    mats[ni / 3 + 1] = m;
+                    ni += 6;
+                }
+            }
+        }
+    }
+    return {
+        positions = verts,
+        indices = idx,
+        tri_material = mats,
+        vertex_count = trunc(u32, count),
+        tri_count = trunc(u32, ni / 3),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Simplification: quadric edge collapse (Garland and Heckbert), in passes. Each pass
+// builds every vertex's quadric from its triangles' planes, orders the edges by the
+// error of collapsing them (to either end or the middle, whichever is least), and
+// collapses the cheapest ones that touch nothing collapsed this pass and turn no
+// triangle over. Vertices where materials meet stay.
+
+struct Quadric
+{
+    a: [10]f64,
+}
+
+fn q_add_plane(q: *Quadric, n: f32x3, d: f32, w: f32)
+{
+    let a = f64(n.x);
+    let b = f64(n.y);
+    let c = f64(n.z);
+    let e = f64(d);
+    let s = f64(w);
+    q.a[0] += a * a * s;
+    q.a[1] += a * b * s;
+    q.a[2] += a * c * s;
+    q.a[3] += a * e * s;
+    q.a[4] += b * b * s;
+    q.a[5] += b * c * s;
+    q.a[6] += b * e * s;
+    q.a[7] += c * c * s;
+    q.a[8] += c * e * s;
+    q.a[9] += e * e * s;
+}
+
+fn q_error(q: *const Quadric, r: *const Quadric, p: f32x3) -> f64
+{
+    let x = f64(p.x);
+    let y = f64(p.y);
+    let z = f64(p.z);
+    var a: [10]f64 = undefined;
+    for (i in 0..u64(10)) { a[i] = q.a[i] + r.a[i]; }
+    return a[0] * x * x
+        + 2.0 * a[1] * x * y
+        + 2.0 * a[2] * x * z
+        + 2.0 * a[3] * x
+        + a[4] * y * y
+        + 2.0 * a[5] * y * z
+        + 2.0 * a[6] * y
+        + a[7] * z * z
+        + 2.0 * a[8] * z
+        + a[9];
+}
+
+fn simplify(arena: *mem.Arena, m: *RawMesh, target: u32, max_error: f32)
+{
+    let nv = m.vertex_count;
+    let quad = mem.alloc(arena, Quadric, u64(nv));
+    let locked = mem.alloc(arena, bool, u64(nv));
+    let touched = mem.alloc(arena, bool, u64(nv));
+    let vmat = mem.alloc(arena, u32, u64(nv));
+    let start = mem.alloc(arena, u32, u64(nv) + 1);
+    let adj = mem.alloc(arena, u32, u64(m.tri_count) * 3);
+    let edges = mem.alloc(arena, u64, u64(m.tri_count) * 3);
+    let costs = mem.alloc(arena, f32, u64(m.tri_count) * 3);
+    let order = mem.alloc(arena, u32, u64(m.tri_count) * 3);
+    let targets = mem.alloc(arena, f32x3, u64(m.tri_count) * 3);
+    for (pass in 0..40)
+    {
+        if (m.tri_count <= target) { break; }
+        // quadrics, materials (locking where they meet) and vertex -> triangles
+        for (v in 0..nv)
+        {
+            quad[v] = { .. };
+            locked[v] = false;
+            touched[v] = false;
+            vmat[v] = 0xFFFFFFFF;
+            start[v] = 0;
+        }
+        start[nv] = 0;
+        for (t in 0..m.tri_count)
+        {
+            let i0 = m.indices[u64(t) * 3];
+            let i1 = m.indices[u64(t) * 3 + 1];
+            let i2 = m.indices[u64(t) * 3 + 2];
+            let p0 = m.positions[i0];
+            let cr = cross(m.positions[i1] - p0, m.positions[i2] - p0);
+            let area = length(cr);
+            if (area > 1e-12)
+            {
+                let n = cr / area;
+                let d = -dot(n, p0);
+                for (k in 0..u64(3))
+                {
+                    let v = m.indices[u64(t) * 3 + u64(k)];
+                    q_add_plane(&quad[v], n, d, area);
+                }
+            }
+            for (k in 0..u64(3))
+            {
+                let v = m.indices[u64(t) * 3 + u64(k)];
+                let tm = m.tri_material[t];
+                if (vmat[v] == 0xFFFFFFFF)
+                {
+                    vmat[v] = tm;
+                }
+                else if (vmat[v] != tm)
+                {
+                    locked[v] = true;
+                }
+                start[v] += 1;
+            }
+        }
+        var acc: u32 = 0;
+        for (v in 0..nv)
+        {
+            let c = start[v];
+            start[v] = acc;
+            acc += c;
+        }
+        start[nv] = acc;
+        let fill = mem.alloc(arena, u32, u64(nv));
+        for (t in 0..m.tri_count)
+        {
+            for (k in 0..u64(3))
+            {
+                let v = m.indices[u64(t) * 3 + u64(k)];
+                adj[start[v] + fill[v]] = t;
+                fill[v] += 1;
+            }
+        }
+        // edges, each once (low index first), with their cheapest collapse
+        var ne: u64 = 0;
+        for (t in 0..m.tri_count)
+        {
+            for (k in 0..u64(3))
+            {
+                let a = m.indices[u64(t) * 3 + u64(k)];
+                let b = m.indices[u64(t) * 3 + u64((k + 1) % 3)];
+                if (a < b)
+                {
+                    edges[ne] = (u64(a) << 32) | u64(b);
+                    ne += 1;
+                }
+            }
+        }
+        for (e in 0..ne)
+        {
+            let a = trunc(u32, edges[e] >> 32);
+            let b = trunc(u32, edges[e]);
+            let pa = m.positions[a];
+            let pb = m.positions[b];
+            var best = pa;
+            var cost = q_error(&quad[a], &quad[b], pa);
+            let cb = q_error(&quad[a], &quad[b], pb);
+            if (cb < cost)
+            {
+                cost = cb;
+                best = pb;
+            }
+            let mid = (pa + pb) * 0.5;
+            let cm = q_error(&quad[a], &quad[b], mid);
+            if (cm < cost)
+            {
+                cost = cm;
+                best = mid;
+            }
+            costs[e] = f32(max(cost, 0.0));
+            targets[e] = best;
+            order[e] = trunc(u32, e);
+        }
+        sort_by_cost(order[0..ne], costs);
+        let remap = mem.alloc(arena, u32, u64(nv));
+        for (v in 0..nv) { remap[v] = v; }
+        var collapsed: u32 = 0;
+        let want = m.tri_count - target;
+        for (o in 0..ne)
+        {
+            if (u64(collapsed) * 2 >= u64(want)) { break; }
+            let e = u64(order[o]);
+            if (costs[e] > max_error) { break; }
+            let a = trunc(u32, edges[e] >> 32);
+            let b = trunc(u32, edges[e]);
+            if (touched[a] || touched[b] || locked[a] || locked[b]) { continue; }
+            let p = targets[e];
+            // no triangle around a or b (but the ones on the edge) may turn over
+            var flips = false;
+            for (side in 0..u32(2))
+            {
+                let v = select(side == 0, a, b);
+                for (s in start[v]..start[v + 1])
+                {
+                    let t = u64(adj[s]);
+                    let i0 = m.indices[t * 3];
+                    let i1 = m.indices[t * 3 + 1];
+                    let i2 = m.indices[t * 3 + 2];
+                    let has_a = i0 == a || i1 == a || i2 == a;
+                    let has_b = i0 == b || i1 == b || i2 == b;
+                    if (has_a && has_b) { continue; }
+                    let q0 = select(i0 == a || i0 == b, p, m.positions[i0]);
+                    let q1 = select(i1 == a || i1 == b, p, m.positions[i1]);
+                    let q2 = select(i2 == a || i2 == b, p, m.positions[i2]);
+                    let before = cross(
+                        m.positions[i1] - m.positions[i0],
+                        m.positions[i2] - m.positions[i0],
+                    );
+                    let after = cross(q1 - q0, q2 - q0);
+                    if (dot(before, after) <= 0.2 * length(before) * length(after))
+                    {
+                        flips = true;
+                    }
+                }
+            }
+            if (flips) { continue; }
+            m.positions[a] = p;
+            remap[b] = a;
+            // a, b and their neighbours wait for the next pass
+            for (side in 0..u32(2))
+            {
+                let v = select(side == 0, a, b);
+                for (s in start[v]..start[v + 1])
+                {
+                    let t = u64(adj[s]);
+                    touched[m.indices[t * 3]] = true;
+                    touched[m.indices[t * 3 + 1]] = true;
+                    touched[m.indices[t * 3 + 2]] = true;
+                }
+            }
+            collapsed += 1;
+        }
+        if (collapsed == 0) { break; }
+        // remap, dropping the triangles that became degenerate
+        var w: u32 = 0;
+        for (t in 0..m.tri_count)
+        {
+            let i0 = remap[m.indices[u64(t) * 3]];
+            let i1 = remap[m.indices[u64(t) * 3 + 1]];
+            let i2 = remap[m.indices[u64(t) * 3 + 2]];
+            if (i0 == i1 || i1 == i2 || i0 == i2) { continue; }
+            m.indices[u64(w) * 3] = i0;
+            m.indices[u64(w) * 3 + 1] = i1;
+            m.indices[u64(w) * 3 + 2] = i2;
+            m.tri_material[w] = m.tri_material[t];
+            w += 1;
+        }
+        m.tri_count = w;
+    }
+}
+
+// order sorted by costs (ascending): a heap sort, no scratch memory
+fn sort_by_cost(order: []u32, costs: []const f32) { sort_slow(order, costs); }
+
+fn sort_slow(order: []u32, costs: []const f32)
+{
+    // a heap sort: no scratch memory
+    let n = len(order);
+    var i = n / 2;
+    while (i > 0)
+    {
+        i -= 1;
+        sift(order, costs, i, n);
+    }
+    var end = n;
+    while (end > 1)
+    {
+        end -= 1;
+        let t = order[0];
+        order[0] = order[end];
+        order[end] = t;
+        sift(order, costs, 0, end);
+    }
+}
+
+fn sift(order: []u32, costs: []const f32, from: u64, n: u64)
+{
+    var root = from;
+    while (root * 2 + 1 < n)
+    {
+        var child = root * 2 + 1;
+        if (child + 1 < n && costs[order[child + 1]] > costs[order[child]]) { child += 1; }
+        if (costs[order[child]] <= costs[order[root]]) { return; }
+        let t = order[root];
+        order[root] = order[child];
+        order[child] = t;
+        root = child;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Finishing: normals, triplanar UVs, a vertex per (position, normal, projection)
+
+pub struct Final
+{
+    positions: []f32x3,
+    normals: []f32x3,
+    uvs: []f32x2,
+    vertex_count: u32,
+    indices: []u32,                       // grouped by material
+    group_first: [pg.MAX_MATERIALS]u32,   // first index of each material's triangles
+    group_count: [pg.MAX_MATERIALS]u32,
+    bounds_lo: f32x3,
+    bounds_hi: f32x3,
+}
+
+fn finish(arena: *mem.Arena, m: *const RawMesh, uv_scale: f32) -> Final
+{
+    let nt = m.tri_count;
+    let nv = m.vertex_count;
+    // face normals, vertex -> triangles
+    let fnorm = mem.alloc(arena, f32x3, u64(max(nt, u32(1))));
+    let farea = mem.alloc(arena, f32, u64(max(nt, u32(1))));
+    let start = mem.alloc(arena, u32, u64(nv) + 1);
+    let adj = mem.alloc(arena, u32, u64(nt) * 3 + 1);
+    for (t in 0..nt)
+    {
+        let p0 = m.positions[m.indices[u64(t) * 3]];
+        let cr = cross(
+            m.positions[m.indices[u64(t) * 3 + 1]] - p0,
+            m.positions[m.indices[u64(t) * 3 + 2]] - p0,
+        );
+        let a = length(cr);
+        fnorm[t] = select(a > 1e-20, cr / a, f32x3(0.0, 1.0, 0.0));
+        farea[t] = a;
+        for (k in 0..u64(3)) { start[m.indices[u64(t) * 3 + u64(k)]] += 1; }
+    }
+    var acc: u32 = 0;
+    for (v in 0..nv)
+    {
+        let c = start[v];
+        start[v] = acc;
+        acc += c;
+    }
+    start[nv] = acc;
+    let fill = mem.alloc(arena, u32, u64(nv) + 1);
+    for (t in 0..nt)
+    {
+        for (k in 0..u64(3))
+        {
+            let v = m.indices[u64(t) * 3 + u64(k)];
+            adj[start[v] + fill[v]] = t;
+            fill[v] += 1;
+        }
+    }
+    // a corner per (triangle, k): its normal from the faces around its vertex within
+    // the angle; vertices shared through a hash of (position index, normal, axis)
+    let cap = u64(nt) * 3 + 16;
+    var out = Final{
+        positions = mem.alloc(arena, f32x3, cap),
+        normals = mem.alloc(arena, f32x3, cap),
+        uvs = mem.alloc(arena, f32x2, cap),
+        vertex_count = 0,
+        indices = mem.alloc(arena, u32, cap),
+        bounds_lo = f32x3(1e30),
+        bounds_hi = f32x3(-1e30),
+        ..
+    };
+    let table_bits: u32 = 32 - clz(trunc(u32, cap * 2));
+    let table = mem.alloc(arena, u32, u64(1) << u64(table_bits));   // vertex + 1
+    let corner = mem.alloc(arena, u32, cap);
+    for (t in 0..nt)
+    {
+        let n0 = fnorm[t];
+        let an = abs(n0);
+        let axis = select(
+            an.x >= an.y && an.x >= an.z,
+            u32(0),
+            select(an.y >= an.z, u32(1), u32(2)),
+        );
+        for (k in 0..u64(3))
+        {
+            let v = m.indices[u64(t) * 3 + u64(k)];
+            var n = f32x3(0.0);
+            for (s in start[v]..start[v + 1])
+            {
+                let o = adj[s];
+                if (dot(fnorm[o], n0) >= SMOOTH_COS) { n += fnorm[o] * farea[o]; }
+            }
+            let ln = length(n);
+            n = select(ln > 1e-20, n / ln, n0);
+            // quantized key
+            let qx = bitcast(u32, i32(n.x * 1000.0) + 2000);
+            let qy = bitcast(u32, i32(n.y * 1000.0) + 2000);
+            let qz = bitcast(u32, i32(n.z * 1000.0) + 2000);
+            var h = (v * 2654435761)
+                ^ (qx * 40503)
+                ^ (qy * 2246822519)
+                ^ (qz * 3266489917)
+                ^ (axis * 668265263);
+            h = (h ^ (h >> 15)) * 2246822519;
+            var slot = h >> (32 - table_bits);
+            var found: u32 = 0xFFFFFFFF;
+            while (table[slot] != 0)
+            {
+                let c = table[slot] - 1;
+                if (corner[c] == v
+                    && out.uvs[c].x == uv_of(m.positions[v], axis, uv_scale).x
+                    && out.uvs[c].y == uv_of(m.positions[v], axis, uv_scale).y
+                    && length(out.normals[c] - n) < 1e-3)
+                {
+                    found = c;
+                    break;
+                }
+                slot = (slot + 1) & ((u32(1) << table_bits) - 1);
+            }
+            if (found == 0xFFFFFFFF)
+            {
+                found = out.vertex_count;
+                out.positions[found] = m.positions[v];
+                out.normals[found] = n;
+                out.uvs[found] = uv_of(m.positions[v], axis, uv_scale);
+                corner[found] = v;
+                out.vertex_count += 1;
+                table[slot] = found + 1;
+                out.bounds_lo = min(out.bounds_lo, m.positions[v]);
+                out.bounds_hi = max(out.bounds_hi, m.positions[v]);
+            }
+            out.indices[u64(t) * 3 + u64(k)] = found;
+        }
+    }
+    // group the triangles by material
+    let sorted = mem.alloc(arena, u32, u64(nt) * 3 + 1);
+    var w: u32 = 0;
+    for (mat in 0..pg.MAX_MATERIALS)
+    {
+        out.group_first[mat] = w;
+        for (t in 0..nt)
+        {
+            if (m.tri_material[t] != mat) { continue; }
+            for (k in 0..u64(3)) { sorted[u64(w) + k] = out.indices[u64(t) * 3 + k]; }
+            w += 3;
+        }
+        out.group_count[mat] = w - out.group_first[mat];
+    }
+    out.indices = sorted[0..u64(w)];
+    return out;
+}
+
+fn uv_of(p: f32x3, axis: u32, s: f32) -> f32x2
+{
+    if (axis == 0) { return f32x2(p.z, -p.y) * s; }
+    if (axis == 1) { return f32x2(p.x, p.z) * s; }
+    return f32x2(p.x, -p.y) * s;
+}
+
+// ---------------------------------------------------------------------------
+// The .glb
+
+fn put32(b: *str.Builder, v: u32)
+{
+    str.append_byte(b, trunc(u8, v));
+    str.append_byte(b, trunc(u8, v >> 8));
+    str.append_byte(b, trunc(u8, v >> 16));
+    str.append_byte(b, trunc(u8, v >> 24));
+}
+
+fn putf(b: *str.Builder, v: f32) { put32(b, bitcast(u32, v)); }
+
+fn num(b: *str.Builder, v: f32) { str.append_fixed(b, f64(v), 6); }
+
+fn glb(arena: *mem.Arena, f: *const Final, rec: *const pg.Recipe, stamp: []const u8) -> []const u8
+{
+    let mf = &rec.mesh;
+    // the binary chunk: positions, normals, uvs (all vertices), then each group's indices
+    var bin = str.builder(arena, u64(f.vertex_count) * 32 + len(f.indices) * 4 + 64);
+    for (i in 0..f.vertex_count)
+    {
+        let p = f.positions[i];
+        putf(&bin, p.x);
+        putf(&bin, p.y);
+        putf(&bin, p.z);
+    }
+    let normals_at = bin.len;
+    for (i in 0..f.vertex_count)
+    {
+        let n = f.normals[i];
+        putf(&bin, n.x);
+        putf(&bin, n.y);
+        putf(&bin, n.z);
+    }
+    let uvs_at = bin.len;
+    for (i in 0..f.vertex_count)
+    {
+        putf(&bin, f.uvs[i].x);
+        putf(&bin, f.uvs[i].y);
+    }
+    let indices_at = bin.len;
+    for (i in 0..len(f.indices)) { put32(&bin, f.indices[i]); }
+    while (bin.len % 4 != 0) { str.append_byte(&bin, 0); }
+    let vc = f.vertex_count;
+    var j = str.builder(arena, 8192);
+    str.append(&j, "{\"asset\":{\"version\":\"2.0\",\"generator\":\"eng.procgen\"");
+    if (len(stamp) > 0)
+    {
+        str.append(&j, ",\"extras\":{");
+        str.append(&j, stamp);
+        str.append(&j, "}");
+    }
+    str.append(&j, "},\"scene\":0,\"buffers\":[{\"byteLength\":");
+    str.append_uint(&j, bin.len);
+    str.append(&j, "}],\"bufferViews\":[");
+    str.append(
+        &j,
+        f"{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":{normals_at},\"target\":34962}},",
+    );
+    str.append(
+        &j,
+        f"{{\"buffer\":0,\"byteOffset\":{normals_at},\"byteLength\":{uvs_at - normals_at},\"target\":34962}},",
+    );
+    str.append(
+        &j,
+        f"{{\"buffer\":0,\"byteOffset\":{uvs_at},\"byteLength\":{indices_at - uvs_at},\"target\":34962}}",
+    );
+    var used: u32 = 0;
+    for (k in 0..mf.material_count)
+    {
+        if (f.group_count[k] == 0) { continue; }
+        str.append(
+            &j,
+            f",{{\"buffer\":0,\"byteOffset\":{indices_at + u64(f.group_first[k]) * 4},\"byteLength\":{u64(f.group_count[k]) * 4},\"target\":34963}}",
+        );
+        used += 1;
+    }
+    str.append(&j, "],\"accessors\":[");
+    str.append(
+        &j,
+        f"{{\"bufferView\":0,\"componentType\":5126,\"count\":{vc},\"type\":\"VEC3\",\"min\":[",
+    );
+    num(&j, f.bounds_lo.x);
+    str.append(&j, ",");
+    num(&j, f.bounds_lo.y);
+    str.append(&j, ",");
+    num(&j, f.bounds_lo.z);
+    str.append(&j, "],\"max\":[");
+    num(&j, f.bounds_hi.x);
+    str.append(&j, ",");
+    num(&j, f.bounds_hi.y);
+    str.append(&j, ",");
+    num(&j, f.bounds_hi.z);
+    str.append(&j, "]},");
+    str.append(
+        &j,
+        f"{{\"bufferView\":1,\"componentType\":5126,\"count\":{vc},\"type\":\"VEC3\"}},",
+    );
+    str.append(&j, f"{{\"bufferView\":2,\"componentType\":5126,\"count\":{vc},\"type\":\"VEC2\"}}");
+    var view: u32 = 3;
+    for (k in 0..mf.material_count)
+    {
+        if (f.group_count[k] == 0) { continue; }
+        str.append(
+            &j,
+            f",{{\"bufferView\":{view},\"componentType\":5125,\"count\":{f.group_count[k]},\"type\":\"SCALAR\"}}",
+        );
+        view += 1;
+    }
+    str.append(&j, "],\"materials\":[");
+    for (k in 0..mf.material_count)
+    {
+        if (k > 0) { str.append(&j, ","); }
+        str.append(&j, "{\"name\":\"");
+        append_stem(&j, mf.materials[k]);
+        str.append(
+            &j,
+            "\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.6,0.6,0.6,1],\"metallicFactor\":0,\"roughnessFactor\":0.8}}",
+        );
+    }
+    str.append(&j, "],\"meshes\":[");
+    var acc_i: u32 = 3;
+    var first = true;
+    for (k in 0..mf.material_count)
+    {
+        if (f.group_count[k] == 0) { continue; }
+        if (!first) { str.append(&j, ","); }
+        first = false;
+        str.append(&j, "{\"name\":\"");
+        append_stem(&j, mf.materials[k]);
+        str.append(
+            &j,
+            f"\",\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}},\"indices\":{acc_i},\"material\":{k}}}]}}",
+        );
+        acc_i += 1;
+    }
+    str.append(&j, "],\"nodes\":[");
+    for (k in 0..used)
+    {
+        if (k > 0) { str.append(&j, ","); }
+        str.append(&j, f"{{\"mesh\":{k}}}");
+    }
+    str.append(&j, "],\"scenes\":[{\"nodes\":[");
+    for (k in 0..used)
+    {
+        if (k > 0) { str.append(&j, ","); }
+        str.append_uint(&j, u64(k));
+    }
+    str.append(&j, "]}]}");
+    while (j.len % 4 != 0) { str.append_byte(&j, ' '); }
+    var out = str.builder(arena, 32 + j.len + bin.len);
+    put32(&out, 0x46546C67);   // glTF
+    put32(&out, 2);
+    put32(&out, trunc(u32, 12 + 8 + j.len + 8 + bin.len));
+    put32(&out, trunc(u32, j.len));
+    put32(&out, 0x4E4F534A);   // JSON
+    str.append(&out, str.text(&j));
+    put32(&out, trunc(u32, bin.len));
+    put32(&out, 0x004E4942);   // BIN
+    str.append(&out, str.text(&bin));
+    return str.text(&out);
+}
+
+fn append_stem(b: *str.Builder, p: []const u8)
+{
+    let s = name_start(p);
+    var e = len(p);
+    var i = len(p);
+    while (i > s)
+    {
+        i -= 1;
+        if (p[i] == '.')
+        {
+            e = i;
+            break;
+        }
+    }
+    for (k in s..e)
+    {
+        let c = p[k];
+        if (c != '"' && c != '\\') { str.append_byte(b, c); }
+    }
+}
+
+// ---------------------------------------------------------------------------
 
 pub fn bake_mesh_file(
     b: *Baker,
@@ -15,12 +1002,87 @@ pub fn bake_mesh_file(
     stamp: []const u8,
 ) -> Report
 {
-    var r = Report{
-        ok = false,
-        message = "mesh recipes are not baked yet",
-        recipe = "",
-        material = "",
-        ..
+    let t0 = time.now_ns();
+    var r = Report{ ok = false, message = "", recipe = rec.name, material = "", .. };
+    if (!apply(arena, text, rec, l)) { return fail(&r, copy_text(arena, message_of(l))); }
+    var values: []const u8 = l.params[0..u64(rec.param_size)];
+    if (len(params) >= u64(rec.param_size)) { values = params[0..u64(rec.param_size)]; }
+    let mf = &rec.mesh;
+    var raw = RawMesh{
+        positions = mem.alloc(arena, f32x3, 1),
+        indices = mem.alloc(arena, u32, 1),
+        tri_material = mem.alloc(arena, u32, 1),
+        vertex_count = 0,
+        tri_count = 0,
     };
+    var t1: u64 = 0;
+    var uv_scale = mf.uv_scale;
+    if (mf.sdf != null)
+    {
+        let (field, _) = sample(b, arena, rec, values, l.seed);
+        t1 = time.now_ns();
+        raw = contour(arena, &field);
+        // collapse what costs less than a hundredth of a cell's square
+        simplify(arena, &raw, mf.max_triangles, field.cell * field.cell * 0.02);
+    }
+    else
+    {
+        var cap: u64 = 65536;
+        for (attempt in 0..6)
+        {
+            var m = pg.Mesh{
+                positions = mem.alloc(arena, f32x3, cap),
+                indices = mem.alloc(arena, u32, cap * 3),
+                tri_material = mem.alloc(arena, u32, cap),
+                vertex_count = 0,
+                index_count = 0,
+                overflow = false,
+                material = 0,
+                uv_scale = 0.0,
+            };
+            mf.build(&m, &values[0]);
+            if (m.uv_scale > 0.0) { uv_scale = m.uv_scale; }
+            if (!m.overflow)
+            {
+                raw = {
+                    positions = m.positions,
+                    indices = m.indices,
+                    tri_material = m.tri_material,
+                    vertex_count = m.vertex_count,
+                    tri_count = m.index_count / 3,
+                };
+                break;
+            }
+            cap *= 4;
+        }
+        t1 = time.now_ns();
+    }
+    if (raw.tri_count == 0)
+    {
+        return fail(&r, "the recipe made no triangles (is the shape inside its box?)");
+    }
+    for (t in 0..raw.tri_count)
+    {
+        raw.tri_material[t] = min(raw.tri_material[t], mf.material_count - 1);
+    }
+    let fin = finish(arena, &raw, uv_scale);
+    let t2 = time.now_ns();
+    let bytes = glb(arena, &fin, rec, stamp);
+    let base = abs[0..len(abs) - len(".lproc")];
+    let ok = write_beside(arena, base, ".glb", bytes);
+    let t3 = time.now_ns();
+    if (!ok) { return fail(&r, "the .glb could not be written"); }
+    r.ok = true;
+    r.files = 1;
+    r.triangles = trunc(u32, len(fin.indices) / 3);
+    let c = (fin.bounds_lo + fin.bounds_hi) * 0.5;
+    r.bounds = f32x4(c, length(fin.bounds_hi - fin.bounds_lo) * 0.5);
+    r.timing.eval_ns = t1 - t0;
+    r.timing.derive_ns = t2 - t1;
+    r.timing.write_ns = t3 - t2;
+    r.timing.total_ns = t3 - t0;
+    var mat = str.builder(arena, 512);
+    append_rel(&mat, relative(dir, base[0..name_start(base)]), base[name_start(base)..], ".glb");
+    r.material = str.text(&mat);
     return r;
 }

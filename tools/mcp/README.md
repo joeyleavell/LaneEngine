@@ -81,6 +81,10 @@ in step.
     names, row by row).
   - It waits for the bake, the outputs' conversion and the pictures: about 0.5 s on a
     512² recipe.
+- `set_mesh` swaps an entity's mesh in place for a built-in shape, `none`, or a project
+  model's (a baked mesh recipe's `.glb`), keeping its components, children and transform;
+  one undo step. `create_entity` with a model and a `.lmat` gives every part of the model
+  that material.
 - **Code:** `build_game` builds the project's game through its Lane build coordinator
   (`lane request --json <project> build`) and returns its diagnostics (file, line,
   column, message). A working build reloads into Play by itself (native reload).

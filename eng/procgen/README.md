@@ -18,7 +18,7 @@ spmd fn stone(uv: varying f32x2, seed: uniform u32) -> varying f32x3
 ```
 
 Recipes, the baker, `.lproc` assets and the `bake_asset` tool are described under
-[Texture recipes](#texture-recipes) below.
+[Texture recipes](#texture-recipes) and [Mesh recipes](#mesh-recipes) below.
 
 ## Deterministic on every target
 
@@ -244,30 +244,158 @@ The baker (`bake.create`, `rebuild`, `load_current`, `bake_file`):
 
 ### Measured
 
-AMD Radeon RX 7900 XTX, 8 CPU threads (AVX2), `procbake --bench 5` (medians). "Recipe" is
+AMD Radeon RX 7900 XTX, 8 CPU threads (AVX2), `procbake --bench 7` (medians). "Recipe" is
 evaluating it over every texel (the GPU's includes the dispatch and reading 40 bytes a
-texel back); "bake" is a whole `bake_file`: recipe, normals and AO, PNGs and files.
+texel back); the CPU and the GPU gave the same bits in every run.
 
 | Recipe | 512² CPU | 512² GPU | 1024² CPU | 1024² GPU | 2048² CPU | 2048² GPU |
 |---|---:|---:|---:|---:|---:|---:|
-| hedge_leaves | 11.8 ms | 5.7 ms | 47.2 ms | 18.9 ms | 192 ms | 80 ms |
-| cobblestone | 10.0 ms | 5.4 ms | 39.1 ms | 17.5 ms | 158 ms | 63 ms |
-| mossy_brick | 5.9 ms | 4.8 ms | | | | |
-| worn_metal | 6.7 ms | 5.3 ms | | | | |
-| wood_planks | 3.6 ms | 4.9 ms | | | | |
-| dirt_pebbles | 10.5 ms | 5.2 ms | | | | |
+| hedge_leaves | 9.0 ms | 4.9 ms | 34.7 ms | 16.5 ms | 152 ms | 70 ms |
+| cobblestone | 9.6 ms | 6.2 ms | 29.2 ms | 16.7 ms | 132 ms | 63 ms |
+| mossy_brick | 4.7 ms | 5.1 ms | | | | |
+| worn_metal | 4.8 ms | 5.0 ms | | | | |
+| wood_planks | 2.8 ms | 4.9 ms | | | | |
+| dirt_pebbles | 7.6 ms | 5.1 ms | | | | |
 
-| Whole bake | 512² (CPU) | 1024² (GPU) | 2048² (GPU) |
+A whole `bake_file` (the recipe, normals and AO, three compressed PNGs on three threads,
+the files):
+
+| | 512² (CPU) | 1024² (GPU) | 2048² (GPU) |
 |---|---:|---:|---:|
-| hedge_leaves | 56 ms | 165 ms | 747 ms |
+| hedge_leaves | 72 ms (recipe 9, maps 16, PNGs 39) | 155 ms (28, 32, 92) | 547 ms (96, 126, 314) |
+| cobblestone | 59 ms | 189 ms | 722 ms |
+| the other four | 48–64 ms | | |
 
 - The GPU's first bake of a recipe after each library load also compiles its pipeline in
   the driver: 140–400 ms. That, and an even race at 512², is why `auto` bakes on the CPU
-  below 1024 x 1024.
-- Building the library: 0.3 s for Lantern Run's six recipes (the coordinator's `ms`);
+  below 1024 x 1024. From 1024 the GPU evaluates 2–2.4x faster and makes the normals and
+  occlusion in the same submit; PNG encoding is then the largest part.
+- PNGs are compressed (Paeth filtering, LZ77, fixed Huffman codes: `eng.tooling.encode_png_small`):
+  about 40% smaller than stored blocks, 0.45–0.65 MB a 512² channel.
+- Building the library: 0.3 s for Lantern Run's twelve recipes (the coordinator's `ms`);
   loading it 3–33 ms.
-- In the editor, `bake_asset` on a 512² recipe measured 78–80 ms from the converter
-  picking up the job to the files written (6.6 ms of it the recipe), plus the watcher's
-  100 ms quiet period and the textures' BC conversion before the material shows it.
+- In the editor, from saving a `.lproc` (or letting go of a slider) to the material
+  changing: the watcher's 100 ms quiet period, the bake (40–70 ms), the PNGs' BC7/BC5
+  conversion and the upload; `bake_asset` returns in about 0.5 s with its pictures.
 - With Vulkan's validation layer and synchronization validation on (`procbake
   --validation`, the editor's `--validation`), baking and the previews report nothing.
+
+## Mesh recipes
+
+Meshes come from code too, two ways, both recipes with parameters (`.lproc` files, live
+rebuild on save, `bake_asset` previews):
+
+**SDF recipes** (`pg.sdf_mesh`): an `spmd fn` giving the signed distance and a material
+at a point, written with `eng.procgen.sdf`'s shapes and operators.
+
+```lane
+spmd fn arch(p: uniform Arch, x: varying f32x3, seed: uniform u32) -> varying pg.Shape
+{
+    let pillars = sdf.round_box(sdf.mirror_x(x) - f32x3(1.0, p.height * 0.5, 0.0), f32x3(0.2, p.height * 0.5, 0.3), 0.03);
+    let q = x - f32x3(0.0, p.height, 0.0);
+    let ring = max(max(abs(pg.length2(q.xy) - 1.0) - 0.2, abs(q.z) - 0.3), -q.y);
+    return pg.shape(sdf.displace(min(pillars, ring), x, 0.02, 7.0, 3, seed), 0);
+}
+spmd fn arch_rows(job: uniform pg.SdfJob, p: uniform Arch)
+{
+    foreach (i in job.first..job.last)
+    {
+        let s = arch(p, job.points[i], job.seed);
+        job.out[i] = s.d;
+        job.materials[i] = s.material;
+    }
+}
+fn arch_cpu(job: pg.SdfJob, p: *const void) { arch_rows(job, pg.params(Arch, p)); }
+
+// the box it is sampled in (center, half-size) and the grid spacing, in meters
+pg.sdf_mesh(Arch, r, "stone_arch", Arch{ .. }, arch_cpu, f32x3(0.0, 1.65, 0.0), f32x3(1.5, 1.75, 0.45), 0.025, mats[..]);
+pg.mesh_options(r, 1.0, 12000);   // UV units per meter, the triangle budget
+```
+
+The baker samples it on the grid (the recipe's SPMD batch on 8 threads), then:
+- **dual contouring**: a vertex per cell the surface crosses, placed by minimizing the
+  squared distances to the planes at its edges' crossings (the SDF's gradient as their
+  normals, a little pull toward their mean), so sharp edges and corners stay sharp
+  where marching cubes would round them; a quad per crossed grid edge;
+- **simplification** by quadric edge collapse (Garland and Heckbert), in passes, to the
+  recipe's triangle budget or until a collapse would cost more than 2% of a cell's
+  squared size; vertices where materials meet stay, and no triangle may turn over;
+- `pg.either(a, b)` keeps each shape's material; `pg.without(a, d)` cuts one away.
+
+**Built recipes** (`pg.built_mesh`): an `fn` that emits triangles with a small library
+for low-poly architecture and props:
+
+| | |
+|---|---|
+| `box(m, center, half, bevel)` | a box with 45-degree chamfered edges |
+| `extrude(m, outline, y0, y1)` | a prism from a simple polygon in xz (ear clipped caps) |
+| `lathe(m, center, profile, segments)` | a surface of revolution from (radius, height) points |
+| `sweep(m, path, profile, closed)` | a profile swept along a path (parallel-transport frames) |
+| `mark`, `translate`, `rotate_y`, `scale` | move the part built since a mark |
+| `array(m, mark, count, offset)`, `array_radial(m, mark, count, pivot)` | copies of it, in a row or round an axis |
+| `mirror(m, mark, axis, pivot)` | a mirrored copy, its triangles turned to face out |
+| `vertex`, `triangle`, `quad`, `use_material` | by hand |
+
+A staircase is `box` once and `array` once; a crate a `box`, two battens and an
+`array_radial` (`samples/games/lantern/assets/recipes/meshes.lane`):
+
+```lane
+fn stairs(m: *pg.Mesh, pp: *const void)
+{
+    let p = pg.params(Stairs, pp);
+    let first = pg.mark(m);
+    pg.box(m, f32x3(0.0, p.rise * 0.5, p.run * 0.5), f32x3(p.width * 0.5, p.rise * 0.5, p.run * 0.5), 0.01);
+    pg.array(m, first, p.steps, f32x3(0.0, p.rise, p.run));
+}
+```
+
+Either way the baker then gives the mesh **normals** (smooth across edges under 50
+degrees, split over them) and **triplanar UVs** (each triangle projected along its
+normal's largest axis, `uv_scale` units per meter; a builder may set `m.uv_scale`), and
+writes `<stem>.glb` beside the `.lproc`: positions, normals, UVs, one mesh and node per
+material, named for it, the bake's stamp in `asset.extras`. The asset database converts
+it like any `.glb`. Mesh recipes bake on the CPU (no GPU kernel).
+
+In a scene, `create_entity` with the `.glb` and a `.lmat` gives every part that material;
+`set_mesh` swaps an existing entity's mesh for the model's (its components, children and
+transform stay), which is how Lantern Run's braziers and ground were replaced.
+
+### Why not polygon CSG
+
+There is no BSP or polygon boolean here, on purpose. Polygon CSG cuts one mesh by
+another's planes, and it breaks on exactly the cases generated geometry produces all the
+time: coplanar faces (two boxes sharing a wall), touching edges, T-junctions, and float
+error near a plane, which leave slivers, cracks and flipped or missing faces. An agent
+cannot see those in a screenshot until much later, and cannot fix them by changing a
+parameter. Signed distances make the same operations a `min`, a `max` or a smooth blend of
+two numbers: the result is always a closed surface, the blend radius is a parameter, and
+the mesher turns any of it into a watertight mesh. Hard-surface pieces that do not need
+booleans are better built directly with the builder above.
+
+### Measured (meshes)
+
+8 CPU threads, `procbake`; "shape" is sampling the SDF on its grid, "meshing" is dual
+contouring, simplification, normals and UVs.
+
+| Recipe | Triangles | Grid | Shape | Meshing | Whole bake |
+|---|---:|---|---:|---:|---:|
+| stone_arch (SDF, simplified to 12,000) | 11,968 | 123 x 143 x 39 | 6–8 ms | 240–275 ms | 250–290 ms |
+| rock (SDF, simplified to 3,000) | 3,000 | 77 x 43 x 77 | 4–5 ms | 21–25 ms | 26–32 ms |
+| brazier (built: lathe, sweep, radial array) | 1,104 | | 0.1 ms | 0.5 ms | 1–2.5 ms |
+| crate (built) | 396 | | | | 1.6 ms |
+| ground_slab (built) | 12 | | | | 1.6 ms |
+
+## Tests (recipes and meshes)
+
+`lane test eng/procgen/bake`:
+- a recipe's parameters from `@range`, `@label` and colors; the CPU and the GPU bake the
+  same bits, and the GPU's normals and occlusion equal the CPU's pixel for pixel; a
+  `.lproc` baked into its files, a misspelled parameter and an unknown recipe refused; a
+  `.lproc` written and read back with every parameter, values clamped to their ranges;
+- an SDF mesh (a ball cut flat, two materials) contoured and simplified within its
+  budget, its bounds what the shape says, and a built crate (box, array, mirror): both
+  `.glb` files converted by `eng.asset` with one mesh per material.
+
+`lane test eng/assetdb` has the asset database's side (baking a `.lproc`, its outputs
+converted, the stamp, parameters written back), `lane test eng/tooling` the compressed
+PNG encoder.
