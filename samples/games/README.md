@@ -6,6 +6,7 @@ Games bundled with LaneEngine. Each folder is a Lane project of its own, outside
 |---|---|
 | [arena](arena/README.md) | Reflected components, prefabs and variants, eng.table rows in SIMD passes, replays, native reload |
 | [spin](spin/README.md) | The smallest game behind eng.game: one component, posing scene entities |
+| [prism](prism/README.md) | Prism Relay: an AI-built light puzzle on eng.collision raycasts, eng.procgen art and custom surface, volume and post materials |
 
 To start a game of your own, use the editor's File > New Project: it fills the new project from [templates/game](../../templates/game/README.md) (a playable starter with one component). Or copy a sample's folder anywhere and set its `project.imports` to the engine's `eng` folder (an absolute path, or relative to the copy). `python tools/samples/check.py` does exactly that for every sample in a temporary folder outside the engine, then builds it and runs its tests, so a sample that leans on anything but `eng` fails there.
 
