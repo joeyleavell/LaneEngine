@@ -403,7 +403,9 @@ HDR, budget about 151 MiB at 1080p or 603 MiB at 4K before driver alignment.
   preserve uniform highlights. Mirrors bypass this smoothing below 0.045
   roughness and it reaches full strength at about 0.112.
   Over the first pixel/frame of jitter-free motion, smoothly introduce
-  jitter correction and raise the trusted EMA response from 1/64 to 1/32.
+  jitter correction and raise the trusted EMA response from 1/64 to 1/18.
+  Fade in an 8% correction toward the local variance bounds for history
+  outside them, so a matching reflector can shed stale highlights.
   Geometry disagreement and parallax lost on fallback increase both variance
   clipping and the EMA response. Independently moving hits (velocity minus
   camera motion) always clip and use a 1/4 response. The sign of the resolved
@@ -420,7 +422,7 @@ The reference row uses deterministic local lighting with SSR enabled. Repeat
 with `--no-ssr` for the residual from other effects. For motion replace
 `--view 0` with `--move --time 8`. Motion includes real image changes.
 At 1080p after 64 warm-up frames, compared with f2b008f, the fraction of
-pixels changing by more than four luma levels fell from 6.62% to 5.43%
+pixels changing by more than four luma levels fell from 6.62% to 5.55%
 on the moving path and from 0.62% to 0.60% at rest.
 
 On a Radeon RX 7900 XTX, `--showroom --bench --ssr` at 1080p (median of
