@@ -1321,6 +1321,33 @@ Acceptance:
 - Validation clean, including `before_ui` with the swapchain.
 - The pass-budget refusal works; a reused instance counts per listing.
 
+### Phase 3 results
+
+Done:
+- **Three insertion points** (§10.2): after lighting, before tone mapping, after tone mapping. Each chain ping-pongs between the point's target and an alternate made on first use; an odd chain ends with one copy pass back, so no downstream pass changed. The fourth point, before UI, is not done: it needs the AA output redirected away from the swapchain.
+- **The library side:** `material.post(...)`, one pipeline per definition, and four sample post materials (`haze`, `grade`, `vignette`, `fringe`).
+- **Scenes and editor:** `scene.PostChain`, saved in the scene's environment (`"post"`). Render Settings > Post Processing edits it with generated controls and undo: snapshots beside the history ring, made on first use.
+- **Sponza:** `--post a,b@point,...`, with a "Post materials" bench row. The player loads post stages too.
+
+Changed in the design:
+- **Each post definition is its own fragment stage.** It runs with the engine's vertex stage, and the instance's 96 bytes travel as the last push constant, which the stage declares as its own struct (120 of 128 bytes).
+- **The chain lives in `World.post`, not inside `Environment`.** Grown by 1.2 KB, `Environment` made the editor's `Editor` value too large for the x86 back end to return.
+- **The four points of §10.2 are three for now.**
+
+Measured, Sponza `--bench`, RX 7900 XTX, post passes' GPU time (copies included), median ms:
+
+| Passes | 1080p | 4K |
+|---:|---:|---:|
+| 1 (vignette, + copy) | 0.021 | 0.078 |
+| 2 (grade, vignette, + 2 copies) | 0.045 | 0.165 |
+| 4 (haze, grade, vignette, fringe, + 2 copies) | 0.066 | 0.255 |
+| 8 (2 + 2 + 4, no copies) | 0.087 | 0.339 |
+
+Checked:
+- **Without a chain the frame is bit-identical to Phase 2's.**
+- **Validation.** Sync validation reports 0 messages: Sponza at 1080p (4 passes), Sponza at 4K (6 passes, volume materials and fog), and the editor on `samples/materials` with the scene's chain (the vignette darkens the corners from 260 to 137 levels; the screenshot is from the editor's command file).
+- **Tests.** `eng/render/frame` (16) covers the chain structure, and the fullest features with 4 + 4 + 4 passes fit the graph. `editor` (39) covers undo and redo of the chain's add, drag, remove and redo.
+
 ### Phase 4: custom surface materials
 
 The work:

@@ -21,6 +21,10 @@ evaluates them.
 - [`volumes.lane`](assets/shaders/volumes.lane): the library's injection stage, the engine's
   steps (`eng.render.shaders.fog`) with a `switch` on each volume's case. The case is uniform
   (one volume at a time), so a volume runs only its own material's code.
+- [`post.lane`](assets/shaders/post.lane): four post-process materials, each its own fragment
+  stage: `haze` (after lighting: distance tints toward a color), `grade` (before tone mapping:
+  exposure, contrast, saturation, tint), `vignette` and `fringe` (chromatic aberration), both
+  after tone mapping. The scene's environment runs `grade` and `vignette`.
 - [`library.lane`](assets/shaders/library.lane): `lane_materials`, one `material.volume` call
   per definition (its case in the switch) and `material.volume_stage`.
 
@@ -28,6 +32,7 @@ evaluates them.
 lane-out\editor\editor.exe samples\materials\Materials.lproject
 lane request samples\materials build      # or: lane build samples\materials
 lane-out\sponza\sponza.exe --fog --volumes --materials samples\materials --custom 7
+lane-out\sponza\sponza.exe --materials samples\materials --post "haze@lighting,grade,vignette,fringe"
 ```
 
 It is also an editor project: `scenes/volumes.lscene` puts each material in a fog box
