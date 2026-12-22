@@ -84,7 +84,7 @@ in step.
   shows a half-loaded scene. After `wait` seconds (default 120) it takes the picture anyway
   and `warning` names what is missing.
 - **Editing the scene:** `create_entity` (empty, cube, sphere, a project model, a light),
-  `delete_entities`, `set_transform`, `rename_entity`, `set_parent`, `set_visible`,
+  `delete_entities`, `set_transform`, `rename_entity`, `set_parent`, `set_visible`, `set_casts_shadows`,
   `set_material`, `set_light`, `remove_light`, `set_component`, `remove_component`
   (gameplay components and the built-in `collider`),
   `set_environment` (the scene's render settings), `set_quality` (a preset or single

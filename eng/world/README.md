@@ -35,7 +35,7 @@ world.sync(&w, &renderer, alpha);                          // moved rows, interp
 | `set_placed(w, e, on)`, `is_placed` | The GPU has `e`'s render row's transform (`render.attach`): `sync` writes only its mesh, material and visibility. `world_of` is then not where it is drawn |
 | `frame_of(w, e)` | What `e`'s local transform is relative to: its parent's world transform and its mount |
 | `parent_of`, `depth_of`, `valid`, `entity_at(w, row)` | |
-| `attach_mesh(w, e, mesh, material)`, `detach_mesh`, `set_visible` | `e` is drawn: it owns one of the world's render rows |
+| `attach_mesh(w, e, mesh, material)`, `detach_mesh`, `set_visible`, `set_casts_shadows` | `e` is drawn: it owns one of the world's render rows |
 | `spawn_asset(w, &asset, first_mesh, first_material, parent, place) -> Entity` | An `eng.asset` file's instances as entities with meshes, under one new root (after `render.add_asset`) |
 | `update(w) -> u32` | The end of a simulation step: world transforms of dirty subtrees; returns how many moved |
 | `use_pool(w, &pool, min_rows)` | Levels of `min_rows` rows or more run as a kernel on the pool's threads (`PARALLEL_ROWS`, 32,768, is a good value) |

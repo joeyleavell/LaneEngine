@@ -52,7 +52,7 @@ All scene data lives in GPU tables in one device-local buffer; each table is a `
 | attrs | `VertexAttr`, 8 B | octahedral normal (snorm16×2), uv (half float ×2: tiling UVs work) |
 | indices | `u16` | one shared index buffer, relative to the mesh's first vertex: a mesh has at most 65536 vertices |
 | meshes | `Mesh`, 68 B | bounding sphere (also the positions' quantization cube); vertex offset and LOD count (packed); 4 × `Lod` (first index, index count, error) |
-| objects | `Object`, 32 B | position + uniform scale, snorm16 quaternion, packed mesh/material/visible; up to 2^20 rows |
+| objects | `Object`, 32 B | position + uniform scale, snorm16 quaternion, packed mesh/material/visible/casts shadows (`no_shadow`: left out of the sun's and the local lights' shadow maps); up to 2^20 rows |
 | materials | `Material`, 96 B | Five bindless maps, factors, flags, sampler and a UV transform per map |
 | lights | `Light`, 32 B | position + radius, RGB9E5 color × candela / 64, octahedral spot axis, half-float cone (scale, offset), packed kind/visible; up to 2^16 rows |
 | visible | `ViewLight`, 28 B | written by `light_cull`: the lights in the view frustum, in view space, compacted, and their count |

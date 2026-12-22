@@ -41,6 +41,12 @@ scene.sync_render(&w, &r);   // world.update, material edits, world.sync
   materials and runs `world.sync(&w.core, r, 1.0)`: the editor draws the latest transforms, no
   interpolation. `bind_render` (`world.bind`) must run once first; it reserves one row per
   entity the scene can hold.
+- **Casting shadows.** `set_casts_shadows(w, e, false)` keeps an entity out of the sun's and the
+  local lights' shadow maps (`casts_shadows` reads it; on by default). It still receives shadows
+  and still casts the sun's contact shadows, which come from the depth buffer. For grass and
+  small things in large numbers. A file has `"casts_shadows": false` only when it is off; a
+  prefab instance can override it. Rows a game makes itself: `world.set_casts_shadows`, or
+  `no_shadow = 1` in the object's `refs`.
 - **Visibility.** `set_visible` sets the authored flag and recomputes `world_visible` down the
   subtree as far as it changes; `set_parent` does the same for the moved subtree.
 - **Quaternions.** `quat_mul`, `quat_rotate`, `quat_conjugate` and `quat_normalize` are
