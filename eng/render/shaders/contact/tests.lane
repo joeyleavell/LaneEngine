@@ -1,0 +1,221 @@
+// Contact shadows against rays traced through the same small scene, on the interpreter and
+// native lanes: a floor and a box on it.
+
+import std.cpu;
+import std.gpu;
+import std.mem;
+import std.io;
+import eng.render.camera;
+
+const W: u32 = 130;
+const H: u32 = 75;
+const NEAR: f32 = 0.1;
+
+struct Scene
+{
+    inv: f32x4x4,
+    eye: f32x4,
+    sun: f32x4,   // toward it; w: how far a shadow ray looks
+    lo: f32x4,    // the box; w: 1 with it
+    hi: f32x4,
+}
+
+// The distance to the box along a ray, 1e9 for a miss.
+spmd fn box_hit(s: uniform *const Scene, from: varying f32x3, dir: varying f32x3) -> varying f32
+{
+    let inv = 1.0 / select(abs(dir) < f32x3(1.0e-6), f32x3(1.0e-6), dir);
+    let a = (s.lo.xyz - from) * inv;
+    let b = (s.hi.xyz - from) * inv;
+    let n = min(a, b);
+    let f = max(a, b);
+    let t0 = max(max(n.x, n.y), n.z);
+    let t1 = min(min(f.x, f.y), f.z);
+    return select(s.lo.w > 0.0 && t0 <= t1 && t0 > 1.0e-4, t0, 1.0e9);
+}
+
+// The camera's depth, and in `truth`: 0 the sky, 1 lit, 2 in the box's shadow, 3 the box.
+kernel draw_scene(s: *const Scene, size: u32x2, depth: rwtex2d<f32>, truth: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < size.x * size.y)
+    {
+        let p = u32x2(i % size.x, i / size.x);
+        let ndc = (f32x2(f32(p.x), f32(p.y)) + 0.5) / f32x2(f32(size.x), f32(size.y)) * 2.0 - 1.0;
+        let h = s.inv * f32x4(ndc, 1.0, 1.0);
+        let at = h.xyz / h.w - s.eye.xyz;   // on the near plane
+        let dir = at / length(at);
+        let floor_t = select(dir.y < -1.0e-5, -s.eye.y / min(dir.y, -1.0e-5), 1.0e9);
+        let box_t = box_hit(s, s.eye.xyz, dir);
+        let t = min(floor_t, box_t);
+        var kind: f32 = 0.0;
+        var d: f32 = 0.0;
+        if (t < 200.0)
+        {
+            d = length(at) / t;             // near / view depth
+            kind = 1.0;
+            if (box_t < floor_t)
+            {
+                kind = 3.0;
+            }
+            else if (box_hit(s, s.eye.xyz + dir * t, s.sun.xyz) < s.sun.w)
+            {
+                kind = 2.0;
+            }
+        }
+        store(depth, p, d);
+        truth[i] = kind;
+    }
+}
+
+kernel fill(size: u32x2, dst: rwtex2d<f32>, v: f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < size.x * size.y) { store(dst, u32x2(i % size.x, i / size.x), v); }
+}
+
+kernel read_back(size: u32x2, src: tex2d<f32>, out: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < size.x * size.y) { out[i] = load(src, u32x2(i % size.x, i / size.x)); }
+}
+
+struct Shot
+{
+    lit: []f32,
+    truth: []f32,
+}
+
+fn shoot(
+    arena: *mem.Arena,
+    pool: *cpu.Pool,
+    eye: f32x3,
+    target: f32x3,
+    sun: f32x3,
+    box: bool,
+    length: f32,
+) -> Shot
+{
+    let size = u32x2(W, H);
+    let vp = camera.perspective(1.0, f32(W) / f32(H), NEAR)
+        * camera.look_at(eye, target, f32x3(0.0, 1.0, 0.0));
+    let toward = normalize(sun);
+    let s = mem.alloc(arena, Scene, 1);
+    s[0] = {
+        inv = camera.inverse(vp),
+        eye = f32x4(eye, 1.0),
+        sun = f32x4(toward, length),
+        lo = f32x4(-0.4, 0.0, -0.4, select(box, 1.0, 0.0)),
+        hi = f32x4(0.4, 0.8, 0.4, 0.0),
+    };
+    let depth = gpu.texture2d(f32, W, H);
+    let dst = gpu.texture2d(f32, W, H);
+    let truth = mem.alloc(arena, f32, u64(W * H));
+    let lit = mem.alloc(arena, f32, u64(W * H));
+    cpu.dispatch(pool, draw_scene, W * H, &s[0], size, depth, truth);
+    cpu.dispatch(pool, fill, W * H, size, dst, -1.0);
+    let at = sun_on_screen(vp, toward, size);
+    let settings = Settings{
+        sun = at,
+        near = NEAR,
+        length = length,
+        thickness = 1.0,
+        samples = 60,
+        size = size,
+    };
+    let plan = schedule(at, size);
+    for (k in 0..plan.count)
+    {
+        let n = plan.groups[k];
+        cpu.dispatch(
+            pool,
+            contact_shadow,
+            u32x2(n.x * GROUP, n.y),
+            settings,
+            plan.offsets[k],
+            depth,
+            dst,
+        );
+    }
+    cpu.dispatch(pool, read_back, W * H, size, dst, lit);
+    return { lit = lit, truth = truth };
+}
+
+// Ahead, behind, to each side, on the screen, level with the horizon and overhead.
+const SUNS: [9]f32x3 = [
+    f32x3(0.3, 0.5, -1.0),
+    f32x3(-0.4, 0.6, 1.0),
+    f32x3(1.0, 0.4, 0.0),
+    f32x3(-1.0, 0.8, 0.0),
+    f32x3(1.0, 0.06, -0.3),
+    f32x3(-0.1, 0.04, -1.0),
+    f32x3(0.5, 0.06, 1.0),
+    f32x3(0.01, 1.0, 0.0),
+    f32x3(0.7, 0.7, -0.7),
+];
+
+test "every pixel is written, and a bare floor never shadows itself"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 4 });
+    for (k in 0..len(SUNS))
+    {
+        let s = shoot(
+            &arena,
+            &pool,
+            f32x3(0.0, 1.2, 4.0),
+            f32x3(0.0, 0.6, 0.0),
+            SUNS[k],
+            false,
+            1.0,
+        );
+        var missed: u32 = 0;
+        var darkest: f32 = 1.0;
+        for (i in 0..W * H)
+        {
+            if (s.lit[i] < 0.0) { missed += 1; }
+            darkest = min(darkest, s.lit[i]);
+        }
+        if (missed != 0 || darkest < 0.99)
+        {
+            io.print(f"sun {k}: {missed} missed, darkest {darkest}\n");
+        }
+        expect(missed == 0 && darkest > 0.99);
+    }
+}
+
+// (On a GPU a sample on a pixel's border may be the neighbour's, so there `lane test --gpu`
+// calls a pixel or two at the box's edge a disagreement.)
+test "a box's contact shadow is where rays to the sun hit it"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 4 });
+    let picked: [4]u32 = [0, 2, 3, 5];
+    for (n in 0..len(picked))
+    {
+        let k = picked[n];
+        let s = shoot(
+            &arena,
+            &pool,
+            f32x3(1.0, 1.8, 3.0),
+            f32x3(0.0, 0.3, 0.0),
+            SUNS[k],
+            true,
+            0.5,
+        );
+        var shadow: u32 = 0;
+        var found: f32 = 0.0;
+        var clear: u32 = 0;
+        var wrong: f32 = 0.0;
+        for (i in 0..W * H)
+        {
+            if (s.truth[i] == 2.0) { shadow += 1; found += 1.0 - s.lit[i]; }
+            if (s.truth[i] == 1.0) { clear += 1; wrong += 1.0 - s.lit[i]; }
+        }
+        let hit = found / f32(max(shadow, 1));
+        let false_ = wrong / f32(max(clear, 1));
+        expect(false_ < 0.004 && shadow > 30);
+        expect(hit > 0.45);   // (the last third of the length fades)
+    }
+}

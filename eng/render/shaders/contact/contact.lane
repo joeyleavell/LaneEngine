@@ -1,0 +1,205 @@
+// Pass contact_shadow: screen-space contact shadows for the sun, from the depth buffer.
+//
+// After Bend Studio's screen-space shadows (Graham Aldridge, "Screen Space Shadows",
+// SIGGRAPH 2023), ported from their example code (bend_sss_gpu.h, bend_sss_cpu.h):
+//
+//   Copyright 2023 Sony Interactive Entertainment.
+//   Licensed under the Apache License, Version 2.0 (LICENSE-bend.txt beside this file; you
+//   may not use this file except in compliance with it). Distributed on an "AS IS" BASIS,
+//   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//
+//   Changed here: written in Lane, for the sun only and this renderer's reverse-Z infinite
+//   projection; samples follow the surface's slope in place of an edge threshold; a length
+//   and a thickness in world units; the shadow's near ramp apart from its thickness; a more
+//   exact ray setup for a sun far off the screen; border handling by hand; the pixel at the
+//   sun's own place drawn too; whole groups of sky stop early.
+//
+// Every pixel marches toward the sun over the pixels next to it, a depth at each: something
+// nearer than its ray, by less than the thickness, shadows it. All rays point at one place on
+// the screen (the sun's projection), so neighbours along one share their samples: a workgroup
+// is GROUP pixels of one ray, each lane reads its pixel's depth and those GROUP pixels
+// further on, and the march reads only shared memory. No noise and no history: what moves in
+// it is what moves in the depth buffer.
+
+import eng.render.data;
+
+pub const GROUP: u32 = 64;
+pub const MAX_SAMPLES: u32 = 124;   // pixels a ray marches at most, a multiple of 4
+const MAX_READS: u32 = 3;           // depths a lane reads: samples / GROUP + 2
+
+// The first samples shadow a pixel alone, which grounds things where they touch; the rest
+// count a quarter each (four interleaved sets), so a jagged edge is not drawn long.
+const HARD: u32 = 4;
+// A sample shadows fully from this share of the view depth in front of the ray (none at 0).
+const RAMP: f32 = 0.00125;
+// The thickness is at least this share of the view depth: a few pixels, whatever the distance.
+const MIN_THICKNESS: f32 = 0.004;
+// Depths that turn between neighbours by more than this share are no surface of one slope.
+const EDGE: f32 = 0.02;
+// The share of the length over which the shadow fades out.
+const FADE: f32 = 0.35;
+
+// The contact shadows' settings for one frame, in push constants.
+pub struct Settings
+{
+    // where the sun projects, in pixels; its clip w (its sign: in front of the camera or
+    // behind it; its size: see sun_on_screen)
+    sun: f32x4,
+    near: f32,        // view depth = near / depth
+    length: f32,      // world units
+    thickness: f32,   // world units
+    samples: u32,     // up to MAX_SAMPLES, a multiple of 4
+    size: u32x2,
+}
+
+// The depth at a pixel; -1 outside the image.
+spmd fn sample_depth(
+    depth: uniform tex2d<f32>,
+    size: uniform u32x2,
+    p: varying i32x2,
+) -> varying f32
+{
+    let inside = p.x >= 0 && p.y >= 0 && p.x < bitcast(i32, size.x) && p.y < bitcast(i32, size.y);
+    let q = u32x2(
+        bitcast(u32, clamp(p.x, 0, bitcast(i32, size.x) - 1)),
+        bitcast(u32, clamp(p.y, 0, bitcast(i32, size.y) - 1)),
+    );
+    return select(inside, load(depth, q), -1.0);
+}
+
+pub kernel contact_shadow(
+    s: Settings,
+    offset: i32x2,       // the dispatch's (schedule.lane)
+    depth: tex2d<f32>,
+    dst: rwtex2d<f32>,   // 1 lit, 0 in shadow
+) grid(2) group(64, 1)
+{
+    group_shared var along: [MAX_READS * GROUP]f32;
+    group_shared var covered: [GROUP / 4]u32;
+
+    // The group's ray: a step of GROUP pixels along the major axis, toward the sun's place.
+    // xy is where the ray starts, in whole pixels from the pixel the sun is in.
+    let ray = bitcast(i32, group_id.x % GROUP);
+    var xy = i32x2(bitcast(i32, group_id.x / GROUP), bitcast(i32, group_id.y)) * bitcast(i32, GROUP)
+        + offset;
+    let sx = select(xy.x > 0, 1, select(xy.x < 0, -1, 0));
+    let sy = select(xy.y > 0, 1, select(xy.y < 0, -1, 0));
+    let across = abs(xy.x + sy) < abs(xy.y - sx);
+    xy += i32x2(select(across, sy, 0), select(across, 0, -sx)) * ray;
+    let from = f32x2(f32(xy.x), f32(xy.y));
+    let center = floor(s.sun.xy) + 0.5;
+    let fraction = s.sun.xy - center;
+    let major_x = abs(from.x) > abs(from.y);
+    let major = select(major_x, from.x, from.y);
+    var major_fraction = select(major_x, fraction.x, fraction.y);
+    major_fraction = select(major > 0.0, -major_fraction, major_fraction);
+    // (From differences: near a sun far off the screen, positions have no bits left for it.)
+    let step = (from - fraction) / max(abs(major) + major_fraction, 0.25);
+
+    // Toward the sun: inward when it is in front of the camera, outward when behind.
+    let ahead = s.sun.w > 0.0;
+    let direction: uniform f32 = select(ahead, -1.0, 1.0);
+    let tid = local_id.x;
+    let k = f32(select(ahead, tid, GROUP - 1 - tid));
+    var at = from + center - step * k;
+    let distance = abs(major) + major_fraction - k;
+    let pixel = i32x2(i32(floor(at.x)), i32(floor(at.y)));
+
+    let reads = s.samples / GROUP + 2;
+    var start: varying f32 = 0.0;
+    var stored: varying f32x4 = f32x4(1.0e10);
+    for (i in 0..reads)
+    {
+        // The ray passes between pixels of the minor axis: the depth where it does, from the
+        // pixel's own and the gentler of the slopes to its two neighbours (depth is linear on
+        // the screen over a plane, so a floor is exact however far it runs, and never shadows
+        // itself). The pixel's own for something a pixel wide, which has no slope.
+        let q = i32x2(i32(floor(at.x)), i32(floor(at.y)));
+        let minor = select(major_x, at.y, at.x);
+        let part = minor - floor(minor) - 0.5;
+        let a = sample_depth(depth, s.size, q);
+        let next = select(major_x, i32x2(0, 1), i32x2(1, 0));
+        let above = sample_depth(depth, s.size, q + next);
+        let below = sample_depth(depth, s.size, q - next);
+        let up = select(above < 0.0, a - below, above - a);
+        let down = select(below < 0.0, above - a, a - below);
+        let gentle = select(abs(up) < abs(down), up, down);
+        let slope = select(up * down > 0.0 || abs(gentle) < EDGE * a, gentle, 0.0);
+        let surface = max(a + slope * part, 0.0);
+        // Over the distance to the sun's place all rays are parallel: a ray's depth is
+        // constant, so a lane compares its own with every sample's as it is. (Samples past
+        // the sun's place shadow nothing.)
+        let d = distance + f32(GROUP * i) * direction;
+        let v = select(d > 0.0, surface / d, 0.0);
+        if (i == 0) { start = surface; stored.x = v; }
+        if (i == 1) { stored.y = v; }
+        if (i == 2) { stored.z = v; }
+        at += step * (f32(GROUP) * direction);
+    }
+
+    let inside = pixel.x >= 0
+        && pixel.y >= 0
+        && pixel.x < bitcast(i32, s.size.x)
+        && pixel.y < bitcast(i32, s.size.y)
+        && (distance > 0.0 || (major == 0.0 && k == 0.0));   // not past the sun's place
+    let drawn = inside && start > 0.0 && major != 0.0;
+    let gang = reduce_max(u32(u1(drawn)));
+    if (lane_id == 0) { covered[subgroup_id] = gang; }
+    scatter(along, tid, stored.x);
+    scatter(along, GROUP + tid, stored.y);
+    scatter(along, 2 * GROUP + tid, stored.z);
+    group_barrier();
+    var any_drawn: u32 = 0;
+    for (g in 0..GROUP / lane_count) { any_drawn |= covered[g]; }
+
+    var lit: varying f32 = 1.0;
+    if (any_drawn != 0)
+    {
+        // Samples until the ray is `length` long: a point t toward the sun is at
+        // distance * z / (z + t * w) from its place on the screen.
+        let z = s.near / max(start, 1.0e-30);
+        let toward = s.length * s.sun.w;
+        let end = z + toward;
+        let count = select(
+            end > 0.0,
+            min(distance * abs(toward) / max(end, 1.0e-30), f32(s.samples)),
+            f32(s.samples),
+        );
+        let fade = 1.0 / max(count * FADE, 1.0e-3);
+        let fade_from = (count - count * FADE) * fade;
+
+        // In shares of the pixel's depth: how far a sample is in front of the ray.
+        let scale = distance / max(start, 1.0e-30);
+        let rise = scale / RAMP;
+        let rise_at = 1.0 + 1.0 / RAMP;
+        let thick = max(s.thickness / z, MIN_THICKNESS);
+        let fall = scale * 4.0 / thick;
+        let fall_at = 4.0 / thick + 3.0;
+
+        var hard: varying f32 = 1.0;
+        for (i in 0..HARD)
+        {
+            let v = gather(along, tid + 1 + i);
+            let faded = max(f32(i + 1) * fade - fade_from, 0.0);
+            hard = min(hard, max(max(rise_at - v * rise, v * fall - fall_at), 0.0) + faded);
+        }
+        var soft: varying f32x4 = f32x4(1.0);
+        for (j in 1..s.samples / 4)
+        {
+            let i = tid + 1 + j * 4;
+            let v = f32x4(
+                gather(along, i),
+                gather(along, i + 1),
+                gather(along, i + 2),
+                gather(along, i + 3),
+            );
+            let n = f32(j * 4 + 1);
+            let faded = max(f32x4(n, n + 1.0, n + 2.0, n + 3.0) * fade - fade_from, f32x4(0.0));
+            soft = min(soft, max(max(rise_at - v * rise, v * fall - fall_at), f32x4(0.0)) + faded);
+        }
+        soft = clamp(soft, f32x4(0.0), f32x4(1.0));
+        lit = min(clamp(hard, 0.0, 1.0), dot(soft, f32x4(0.25)));
+        lit = select(drawn, lit, 1.0);
+    }
+    if (inside) { store(dst, bitcast(u32x2, pixel), lit); }
+}
