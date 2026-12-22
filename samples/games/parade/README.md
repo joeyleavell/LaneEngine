@@ -1,0 +1,20 @@
+# Parade
+
+A character steered by a [state machine](../../../eng/anim/README.md#state-machines), and a crowd with one each. The game ([src/parade.lane](src/parade.lane)) moves capsules and sets eight values, such as how fast one goes ahead and sideways, whether one stands on something, and that one jumped. [assets/figure.lanim](assets/figure.lanim) says what that looks like. No clip is named in the code.
+
+WASD walks, the left mouse button runs, the right one aims (it then walks sideways and backwards, and the arms follow the camera up and down), Space jumps, E waves, Q reloads, R restarts. Click for mouse look. The body's and the arms' states are at the bottom left.
+
+- `scenes/parade.lscene`: a yard with stairs, two ramps (18 and 36 degrees) and curbs of 5 to 20 cm, and twelve others.
+- `scenes/crowd.lscene`: a thousand others. The crowd's Count and Reach are in the Inspector.
+
+**To try the file:** open [Parade.lproject](Parade.lproject) in the editor, choose Player, and use the values in the Inspector's Animation section. Or change `figure.lanim` in a text editor: characters take it up when it is saved, and an error is shown with its line.
+
+**Its three layers:** Body (moving, a blend of six clips by the speed ahead and to the side; Jump, Fall, Land), Arms (Aim, Reload, Wave, over the spine and arms only) and Look (the aim's height, added).
+
+**The machine is game state.** A body is its place, its speed and an `anim.Machine`, so a replay reproduces every pose, and the tests put a body back from its packed machine and get the same bits again.
+
+**On stairs** the legs do not know the steps yet: feet are not placed on what they stand on. `eng.collision` says "not grounded" for up to 0.15 s when the capsule rests on a step's edge, so the machine is told of a fall 0.2 s late (`GRACE`).
+
+**Source and licence.** [tools/make_assets.py](tools/make_assets.py) generates the figure, its clips (with [make_character.py](../../../tools/assetc/make_character.py)), the yard and both scenes. Nothing comes from anyone else. They are part of LaneEngine and can go wherever it goes.
+
+Build here with `lane build`, run `lane test src`, play `lane-out\parade\parade.exe` (`--scene scenes/crowd.lscene`: the crowd).

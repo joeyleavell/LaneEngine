@@ -392,7 +392,7 @@ def bind_matrices():
     return [inverse(trs(PLACE[j], TURN[j], (1, 1, 1))) for j in range(len(NAMES))]
 
 
-def write_character(path, cell):
+def write_character(path, cell, clips=None):
     g = Glb()
     prims = []
     total = 0
@@ -414,7 +414,7 @@ def write_character(path, cell):
     nodes.append({'name': 'Figure', 'mesh': 0, 'skin': 0})
     ibm = g.accessor(g.view(b''.join(struct.pack('<16f', *columns(m)) for m in bind_matrices())), 5126, len(NAMES), 'MAT4')
     anims = []
-    for clip in CLIPS:
+    for clip in clips or CLIPS:
         f = frames(clip)
         times = g.floats([(i / RATE,) for i in range(len(f))], 'SCALAR', True)
         samplers, channels = [], []

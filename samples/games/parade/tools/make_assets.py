@@ -1,0 +1,274 @@
+# Parade's assets and scenes, generated: nothing here comes from anyone's model or motion data.
+#
+#   python samples/games/parade/tools/make_assets.py
+#
+# Writes (all committed):
+#   assets/figure.glb       the figure of tools/assetc/make_character.py with the clips a character
+#                           needs to be steered: Idle, Walk, Run, Back, Left, Right, Jump, Fall,
+#                           Land, Wave, Aim, Aim up, Aim down and Reload
+#   assets/yard.glb         a checkered floor, steps, a ramp, a platform, curbs: a mesh each
+#   scenes/parade.lscene    the yard, a player and a few others
+#   scenes/crowd.lscene     a wide floor, the player and a thousand
+import json, math, os, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+GAME = os.path.dirname(HERE)
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(GAME)))
+sys.path.insert(0, os.path.join(ROOT, 'tools', 'assetc'))
+import make_character as mc
+from make_character import axis, qmul, slerp, down, pose, stride, idle, wave
+from make_test_glbs import Glb
+
+TAU = 2 * math.pi
+
+
+def smooth(t):
+    t = min(max(t, 0.0), 1.0)
+    return t * t * (3 - 2 * t)
+
+
+def merge(base, over, k):
+    """Turns `over` on top of `base` by k."""
+    none = (0.0, 0.0, 0.0, 1.0)
+    out = dict(base)
+    for n in over:
+        out[n] = slerp(base.get(n, none), over[n], k)
+    return out
+
+
+# ---------------------------------------------------------------- motion
+
+
+def sidestep(u, way):
+    """A cycle to the figure's left (way 1) or right (-1): the leg on that side leads at 0."""
+    t = {}
+    for side, k in (('Left', 1), ('Right', -1)):
+        a = TAU * (u + (0.0 if k == 1 else 0.5))
+        out = 13 * math.cos(a) * way                # degrees to the left
+        lift = max(math.sin(a + math.pi), 0.0) ** 1.5
+        t[side + 'UpLeg'] = qmul(axis(0, 0, 1, out + 5 * k), axis(1, 0, 0, -(9 + 20 * lift)))
+        t[side + 'Leg'] = axis(1, 0, 0, 16 + 38 * lift)
+        t[side + 'Foot'] = qmul(axis(1, 0, 0, -7 - 14 * lift), axis(0, 0, 1, -out - 5 * k))
+        t.update(down(side, 4 * math.cos(a), 16, 26))
+    a = TAU * u
+    t['Hips'] = axis(0, 0, 1, 2 * math.sin(a) * way)
+    t['Spine'] = axis(1, 0, 0, 4)
+    return pose(t, (0.0, -0.012 + 0.01 * math.cos(2 * a), 0))
+
+
+def crouch(k):
+    """Knees bent by k (0..1), weight over the feet."""
+    t = {'Spine': axis(1, 0, 0, 24 * k), 'Head': axis(1, 0, 0, -12 * k)}
+    for side in ('Left', 'Right'):
+        t[side + 'UpLeg'] = axis(1, 0, 0, -48 * k)
+        t[side + 'Leg'] = axis(1, 0, 0, 88 * k)
+        t[side + 'Foot'] = axis(1, 0, 0, -40 * k)
+        t.update(down(side, -30 * k, 12, 20 + 30 * k))
+    return t, (0, -0.235 * k * (0.35 + 0.65 * k), 0.0)
+
+
+def airborne(sway):
+    t = {'Spine': axis(1, 0, 0, 8), 'Head': axis(1, 0, 0, 6)}
+    for side, k in (('Left', 1), ('Right', -1)):
+        t[side + 'UpLeg'] = axis(1, 0, 0, -(34 if k == 1 else 8) + 3 * sway)
+        t[side + 'Leg'] = axis(1, 0, 0, (52 if k == 1 else 34) - 4 * sway)
+        t[side + 'Foot'] = axis(1, 0, 0, 22)
+        t.update(down(side, 14 * k, 52 + 5 * sway, 34))
+    return t
+
+
+def jump(u):
+    bend, hips = crouch(0.55 * (1 - smooth(u / 0.45)))
+    return pose(merge(bend, airborne(0.0), smooth(u / 0.9)), hips)
+
+
+def fall(u): return pose(airborne(math.sin(TAU * u)))
+
+
+def land(u):
+    k = smooth(u / 0.25) * (1 - smooth((u - 0.25) / 0.75))
+    bend, hips = crouch(0.75 * k)
+    return pose(merge(airborne(0.0), bend, smooth(u / 0.2)), hips)
+
+
+def aim_turns(pitch, breath=0.0):
+    """Both hands out ahead, held together, `pitch` degrees up."""
+    up = axis(1, 0, 0, -pitch * 0.8 + breath)
+    return {
+        'Spine1': axis(1, 0, 0, -pitch * 0.1), 'Spine2': axis(1, 0, 0, -pitch * 0.1),
+        'Head': axis(1, 0, 0, -pitch * 0.55),
+        'LeftArm': qmul(up, axis(0, 1, 0, -98)), 'LeftForeArm': axis(0, 1, 0, -22),
+        'RightArm': qmul(up, axis(0, 1, 0, 94)), 'RightForeArm': axis(0, 1, 0, 20)}
+
+
+def aim(u): return pose(aim_turns(0.0, 0.8 * math.sin(TAU * u)))
+def aim_at(pitch): return lambda u: pose(aim_turns(pitch))
+
+
+def reload(u):
+    """The left hand goes to the hip and back while the right one tips."""
+    away = smooth(u / 0.3) * (1 - smooth((u - 0.65) / 0.3))
+    t = merge(aim_turns(0.0), down('Left', -12, 14, 62), away)
+    t['RightForeArm'] = qmul(axis(0, 1, 0, 20 + 34 * away), axis(1, 0, 0, -24 * away))
+    t['Head'] = axis(1, 0, 0, 16 * away)
+    return pose(t)
+
+
+CLIPS = [
+    mc.CLIPS[0], mc.CLIPS[1], mc.CLIPS[2],
+    ('Back', 1.0, lambda u: stride(1.0 - u, 19, (8, 44), 15, 16, -2, 0.010, 8)),
+    ('Left', 0.8, lambda u: sidestep(u, 1)),
+    ('Right', 0.8, lambda u: sidestep(u, -1)),
+    ('Jump', 0.4, jump), ('Fall', 1.0, fall), ('Land', 0.4, land),
+    mc.CLIPS[3],
+    ('Aim', 3.0, aim), ('Aim up', 0.1, aim_at(55)), ('Aim down', 0.1, aim_at(-55)),
+    ('Reload', 1.6, reload),
+]
+
+# ---------------------------------------------------------------- the yard
+
+FACES = [((1, 0, 0), (0, 1, 0)), ((-1, 0, 0), (0, 0, 1)), ((0, 1, 0), (0, 0, 1)),
+         ((0, -1, 0), (1, 0, 0)), ((0, 0, 1), (1, 0, 0)), ((0, 0, -1), (0, 1, 0))]
+
+
+def cross(a, b): return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def box(half):
+    pos, nrm, idx = [], [], []
+    for n, u in FACES:
+        v = cross(n, u)
+        b = len(pos)
+        for a, c in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+            pos.append(tuple((n[i] + u[i] * a + v[i] * c) * half[i] for i in range(3)))
+            nrm.append(tuple(map(float, n)))
+        idx += [b, b + 1, b + 2, b, b + 2, b + 3]
+    return pos, nrm, idx
+
+
+def tiles(side, size, odd):
+    """Every other tile, `size` metres wide, of a floor at y 0."""
+    pos, nrm, idx = [], [], []
+    n = side // size
+    for i in range(n):
+        for k in range(n):
+            if (i + k) % 2 != odd:
+                continue
+            b = len(pos)
+            x, z, s = i * size - side / 2, k * size - side / 2, size
+            pos += [(x, 0.0, z), (x, 0.0, z + s), (x + s, 0.0, z + s), (x + s, 0.0, z)]
+            nrm += [(0.0, 1.0, 0.0)] * 4
+            idx += [b, b + 1, b + 2, b, b + 2, b + 3]
+    return pos, nrm, idx
+
+
+RISE, RUN, STEPS = 0.18, 0.32, 8
+TOP = RISE * STEPS
+# name, half sizes, centre, turn about x (degrees), material
+PIECES = []
+for i in range(STEPS):
+    h = RISE * (i + 1) / 2
+    PIECES.append(('Step %d' % (i + 1), (1.6, h, RUN / 2), (0.0, h, -4.0 - RUN * (i + 0.5)), 0, 2))
+BACK = -4.0 - RUN * STEPS
+PIECES.append(('Platform', (3.4, TOP / 2, 1.5), (1.8, TOP / 2, BACK - 1.5), 0, 3))
+
+
+def ramp(name, x, degrees, width):
+    """Up to the platform's front edge from the yard."""
+    a = math.radians(degrees)
+    along = TOP / math.sin(a)
+    t = 0.12                                       # its thickness, below the walked surface
+    mid = (BACK + TOP / math.tan(a) / 2, TOP / 2)  # of the surface: z, y
+    c = (x, mid[1] - t * math.cos(a), mid[0] - t * math.sin(a))
+    PIECES.append((name, (width, t, along / 2), c, degrees, 4))
+
+
+ramp('Ramp', 2.85, 18, 1.05)
+ramp('Steep ramp', 4.55, 36, 0.6)
+for i, h in enumerate((0.05, 0.10, 0.15, 0.20)):
+    PIECES.append(('Curb %d' % (i + 1), (0.8, h / 2, 0.8), (-4.0, h / 2, 3.0 - 2.6 * i), 0, 3))
+
+
+def write_yard(path):
+    g = Glb()
+    meshes, nodes = [], []
+
+    def add(name, part, material):
+        pos, nrm, idx = part
+        uv = [(p[0] + p[1] * 0.5, p[2] + p[1] * 0.5) for p in pos]
+        meshes.append({'name': name, 'primitives': [{'attributes': {
+            'POSITION': g.floats(pos, 'VEC3', True), 'NORMAL': g.floats(nrm, 'VEC3'), 'TEXCOORD_0': g.floats(uv, 'VEC2')},
+            'indices': g.indices(idx, 5123), 'material': material}]})
+        nodes.append({'name': name, 'mesh': len(meshes) - 1})
+        far = max(mc.length(p) for p in pos)
+        return [0.0, 0.0, 0.0, round(far, 5)]
+    bounds = []
+    for side, size in ((24, 1), (90, 3)):
+        for odd in (0, 1):
+            bounds.append(add('Floor %d %s' % (side, 'light' if odd else 'dark'), tiles(side, size, odd), odd))
+    for name, half, _, _, material in PIECES:
+        bounds.append(add(name, box(half), material))
+    g.write(path, {'scene': 0, 'scenes': [{'nodes': list(range(len(nodes)))}], 'nodes': nodes, 'meshes': meshes,
+                   'materials': [{'name': n, 'pbrMetallicRoughness': {'baseColorFactor': c, 'roughnessFactor': 0.9, 'metallicFactor': 0.0}}
+                                 for n, c in YARD_COLORS]})
+    return bounds
+
+
+YARD_COLORS = [('Dark', [0.13, 0.15, 0.17, 1.0]), ('Light', [0.19, 0.21, 0.23, 1.0]), ('Steps', [0.45, 0.42, 0.36, 1.0]),
+               ('Platform', [0.33, 0.35, 0.36, 1.0]), ('Ramps', [0.50, 0.33, 0.17, 1.0])]
+
+# ---------------------------------------------------------------- the scenes
+
+
+def write_scene(path, yard_bounds, wide, others):
+    stroll = json.load(open(os.path.join(ROOT, 'samples', 'games', 'stroll', 'scenes', 'stroll.lscene'), encoding='utf-8'))
+    env = stroll['environment']
+    env['local_shadows'] = False
+    none = [0.0, 0.0, 0.0, 1.0]
+    assets = [{'kind': 'file', 'path': 'assets/figure.glb', 'bounds': [0.0, 0.9, 0.0, 1.3]},
+              {'kind': 'file', 'path': 'assets/yard.glb', 'bounds': [0.0, 0.0, 0.0, 64.0]},
+              {'kind': 'machine', 'path': 'assets/figure.lanim'}]
+    figure = [m for m in mc.MATERIALS]
+    materials = [{'name': n, 'base_color': [*c, 1.0], 'roughness': r, 'metallic': 0.0, 'model': 0, 'model_material': i}
+                 for i, (n, c, r) in enumerate(figure)]
+    materials += [{'name': n, 'base_color': c, 'roughness': 0.9, 'metallic': 0.0, 'model': 1, 'model_material': i}
+                  for i, (n, c) in enumerate(YARD_COLORS)]
+    materials.append({'name': 'Red shirt', 'base_color': [0.55, 0.09, 0.07, 1.0], 'roughness': 0.85, 'metallic': 0.0})
+    meshes = [{'asset': 0, 'asset_mesh': i, 'bounds': [0.0, 0.9, 0.0, 1.3]} for i in range(4)]
+    meshes += [{'asset': 1, 'asset_mesh': i, 'bounds': b} for i, b in enumerate(yard_bounds)]
+    ents = []
+
+    def add(name, place, parent=-1, turn=none, **more):
+        ents.append({'name': name, 'parent': parent, 'visible': True, 'position': [round(c, 5) for c in place],
+                     'rotation': [round(c, 6) for c in turn], 'scale': 1.0, **more})
+        return len(ents) - 1
+
+    def character(name, place, shirt, components):
+        e = add(name, place, components=components, animator={'machine': 2, 'speed': 1.0, 'loop': True, 'autoplay': True})
+        for i in range(4):
+            add(figure[i][0], (0, 0, 0), e, mesh=i, material=shirt if i == 1 else i)
+
+    half = 45.0 if wide else 12.0
+    floor = add('Floor', (0, 0, 0), collider={'shape': 'box', 'center': [0.0, -0.5, 0.0], 'half': [half, 0.5, half], 'trigger': False, 'layer': 0})
+    for odd in (0, 1):
+        add('Light tiles' if odd else 'Dark tiles', (0, 0, 0), floor, mesh=4 + (2 if wide else 0) + odd, material=4 + odd)
+    if not wide:
+        yard = add('Yard', (0, 0, 0))
+        for i, (name, h, at, degrees, material) in enumerate(PIECES):
+            add(name, at, yard, axis(1, 0, 0, degrees), mesh=4 + 4 + i, material=4 + material,
+                collider={'shape': 'box', 'center': [0.0, 0.0, 0.0], 'half': [round(c, 5) for c in h], 'trigger': False, 'layer': 0})
+    character('Player', (0, 0, 43 if wide else 0), 9, {'player': {}})
+    character('Crowd', (0, 0, 5) if not wide else (0, 0, 0), 1, {'crowd': {'count': others, 'reach': 40.0 if wide else 5.0}})
+    with open(path, 'w', encoding='utf-8', newline='\n') as f:
+        doc = {'version': 1, 'environment': env}
+        text = json.dumps(doc, indent=2)[:-2]
+        for key, rows in (('assets', assets), ('materials', materials), ('meshes', meshes), ('entities', ents)):
+            text += ',\n  "%s": [\n    ' % key + ',\n    '.join(json.dumps(r) for r in rows) + '\n  ]'
+        f.write(text + '\n}\n')
+
+
+if __name__ == '__main__':
+    mc.write_character(os.path.join(GAME, 'assets', 'figure.glb'), 0.038, CLIPS)
+    b = write_yard(os.path.join(GAME, 'assets', 'yard.glb'))
+    write_scene(os.path.join(GAME, 'scenes', 'parade.lscene'), b, False, 12)
+    write_scene(os.path.join(GAME, 'scenes', 'crowd.lscene'), b, True, 1000)
