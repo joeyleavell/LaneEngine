@@ -36,7 +36,7 @@ module, with its pipeline, from `shaders/views.lane`.
 | `.voxel_color` | the off-screen scene (`render/voxels.lane`) by a ray per pixel: base color and emission |
 | `.voxel_normals`, `.voxel_levels` | its normals; the grid that was hit (red, orange, green, blue, violet from fine to coarse; pale: a moving one) |
 | `.voxel_steps` | heat map of the steps each ray took (white at 64) |
-| `.voxel_error` | heat map of how far the hit is from the pixel's surface (white at 3 voxels); green: the voxel keeps the other side of a thin wall; magenta: a hole; dim blue: a hit where there is sky |
+| `.voxel_error` | heat map of how far the hit is from the pixel's surface (white at 3 voxels); green: the surface it got looks away (corners, folds); magenta: a hole; dim blue: a hit where there is sky |
 | `.voxel_rays` | what a random ray from each pixel's surface hits, as bounce light would trace it |
 
 The voxel modes build the off-screen scene while one is shown, and free it after.

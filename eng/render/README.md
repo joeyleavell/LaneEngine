@@ -659,8 +659,9 @@ lane-out/voxels/voxels.exe --model Sponza.glb --eye -9.6,1.6,-0.3 --target 4,2.4
 ![Sponza as voxels: color, normals, what a random ray from each pixel hits, and the error](voxels.jpg)
 
 **Grids.** Five levels of 128 x 128 x 128 voxels around the camera, 20 cm at the finest and
-twice that at each next: 25.6 m to 410 m wide, so 205 m of reach. A filled voxel keeps base
-color, emission, a normal and where along it the surface lies. Levels wrap around, so moving
+twice that at each next: 25.6 m to 410 m wide, so 205 m of reach. A filled voxel has
+two sides that look opposite ways; each keeps base color, emission, a normal and where along
+it the surface lies. Levels wrap around, so moving
 the camera redoes only the bricks (8 voxels a side) that come into view
 (`data/voxels.lane` has the layout).
 
@@ -678,8 +679,13 @@ than a voxel are skipped (one of 4 or 16 is kept).
 
 **Tracing** (`shaders/voxels/trace.lane`) walks the grids at rest either by *blocks*, plain
 voxels that skip empty blocks of 8, 4 and 2, or by *distances*, a 4-bit distance per voxel
-to the nearest filled one. Moving grids are always walked by blocks. Both end in the same
-voxel, and both then intersect the plane kept in it.
+to the nearest filled one. Where nothing is within 8 voxels the distances go on in the
+next coarser level, and come back to the finer one near something. Moving grids are always
+walked by blocks, and only inside a box around all that moves. Both ways end in the same
+voxel, and both then intersect the plane of the side that looks at the ray.
+
+What was hit is read after the loop: reading it inside, though once a ray, made every step
+slower (25% in all).
 
 #### Measured
 
@@ -699,41 +705,44 @@ ones: the bench gives a 90th percentile, and such frames can still show in it.)
 |---|---|
 | Nothing moves | 7 |
 | 50 characters of 8,700 triangles | 96 to 113 |
-| 50 characters of 35,196 triangles (a Mixamo character) | 386 to 481 |
+| 50 characters of 35,196 triangles (a Mixamo character) | 345 to 427 |
 | 4,096 boxes and spheres | 355 |
 
 | A ray a pixel (3.7 million) | Blocks | Distances |
 |---|---|---|
-| Sponza, from the camera | 1294 | 1054 |
-| Sponza, random from each surface | 3483 | 2905 |
-| Room, from the camera | 1433 | 987 |
-| Room, random | 2529 | 2018 |
-| Shapes, random | 5398 | 4055 |
-| 50 characters, random | 5173 | 4185 |
+| Sponza, from the camera | 846 | 667 |
+| Sponza, random from each surface | 2083 | 1507 |
+| Room, from the camera | 962 | 621 |
+| Room, random | 1574 | 1207 |
+| Shapes, random | 2846 | 1652 |
+| 50 characters, random | 3145 | 2300 |
 
-Memory is 100.4 MiB, all of it fixed: 90.6 for the grids at rest (5 of them distances) and
-the rest for the moving ones and tables.
+Memory is 190.4 MiB, all of it fixed: 166 for the grids at rest (5 of them distances) and
+the rest for the moving ones and tables. Nearly all of it is empty: 0.3 to 5.4% of the bricks at
+rest hold anything in these scenes (`VoxelStats.filled`), so bricks from a pool would take a
+fraction of it.
 
-**Distances win** and are the default: 8 to 31% faster for 5 MiB
-and at most 29 us in a frame that fills. They do not look better: the pictures of the two
-differ in at most 0.3% of the pixels, because the smoothness comes from the plane in the
-voxel, which both have. On a sphere the hit is 2 cm off on average, and 19 cm at worst.
+**Distances win** and are the default: 18 to 42% faster for 5 MiB and at most 29 us in a frame
+that fills. They do not look better: the pictures of the two are the same but for a few pixels,
+because the smoothness comes from the plane in the voxel, which both have. On a sphere the hit
+is 2 cm off on average, and 19 cm at worst.
 
 Characters are close to the 0.5 ms they may take, and their cost grows with their triangles.
 Meshes have no LODs yet; the fill picks the coarsest that fits a voxel once they do.
 
 #### Thin walls
 
-A wall never has holes, however thin (tested to 2 cm). But a voxel keeps **one** surface, so a
-wall thinner than a voxel keeps one of its sides. Which one is arbitrary, though always the
-same: at equal size it is decided by the packed normal. Its color is chosen apart from its
-surface, so it can come from the other side. The error view shows these places in green: in
-the room with 10 cm walls all of the outside keeps the inside's surface, and in Sponza it is
-a quarter of the picture. Coarser levels do this to thicker walls (a 3.2 m voxel to a house).
+A wall never has holes, however thin (tested to 2 cm). Its two faces look opposite ways, so
+they are a voxel's two sides whatever way the wall stands (`data.voxel_side`), and a ray gets
+the one that looks at it. A sheet with a two-sided material fills both.
 
-Whoever lights the voxels must deal with it, or light crosses such walls. The room of
-`samples/voxels --scene room`, also a test in `shaders/voxel_scenes`, is the scene to judge
-it by: closed but for a doorway.
+Two surfaces that look much the same way still share a side, and the larger triangle wins: at
+corners and in folds of cloth a ray can get a surface that looks away from it. The error view
+shows these places in green: 1% of the picture outside the room with 10 cm walls (13% when a
+voxel had one side) and 10% in Sponza (24%). Light such a hit as if it were dark.
+
+The room of `samples/voxels --scene room`, also a test in `shaders/voxel_scenes`, is the scene
+to judge lighting by: closed but for a doorway.
 
 ### Stochastic screen-space reflections
 
