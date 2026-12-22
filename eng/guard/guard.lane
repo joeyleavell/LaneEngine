@@ -1,0 +1,169 @@
+// eng.guard: calls code that may stop on a runtime error (an index out of range, a failed
+// expect, unreachable code) and gets the error back instead of losing the program.
+//
+//     let g = guard.start();                       // once, in main
+//     var fault: guard.Fault = { .. };
+//     if (!guard.run(g, step, &args, &fault)) { say(guard.text(&fault)); }
+//
+// Lane has no catch: such an error leaves every function up to the thread's first one, and
+// the runtime ends the program. What carries it is the context each native Lane call gets a
+// pointer to (LaneCtx, runtime/cpu/lane_cpu.h in Lane): the failing code records the error
+// there and returns, and each caller returns too when it sees it. run calls `f` with a
+// context of its own, so the error stops there. It works for native code only, and depends on
+// that struct: start() makes a call fail on purpose and turns the guard off when the error
+// does not come back as expected, or in a program that never called it (tests in the
+// interpreter); run is then a plain call.
+//
+// What it does not catch, and still ends the program: a crash (a bad pointer, a stack
+// overflow), an arena out of space, and a failure on another thread (cpu.spawn, cpu.join).
+// After an error the code's state is as far as it got: a `defer` between did not run. Treat
+// what it worked on as broken (the editor stops Play, which starts again from the scene).
+import std.mem;
+import std.str;
+
+pub struct Guard
+{
+    ready: bool,
+}
+
+pub const TEXT: u32 = 900;
+
+pub struct Fault
+{
+    len: u32,
+    buf: [900]u8,
+}
+
+pub fn text(f: *const Fault) -> []const u8 { return f.buf[0..u64(f.len)]; }
+
+// LaneCtx, with room after it for fields a later runtime adds.
+struct Context
+{
+    global_id: [24]u32,
+    local_id: [24]u32,
+    group_id: [3]u32,
+    group_count: [3]u32,
+    subgroup: u32,
+    failed: u32,        // FAILED_*, 0: no error
+    fail_fn: u32,
+    fail_node: u32,
+    fail_lane: u32,
+    fail_a: u64,        // an index out of range: the index, the length
+    fail_b: u64,
+    shared: u64,
+    csr_ftz: u32,       // the floating-point control words of f32 and f64 code
+    csr_default: u32,
+    where: *const u8,   // "file:line:column: what failed", a printf format
+    rest: [64]u64,
+}
+
+const FAILED_BOUNDS: u32 = 1;
+const CSR_DEFAULT: u32 = 0x1F80;   // every exception masked, round to nearest
+const CSR_FTZ: u32 = 0x9FC0;       // and denormals flushed, as Lane's f32 code runs
+
+fn call(f: fn (*void), p: *void, c: *Context)
+{
+    // every Lane function value: (arguments, result, context, mask) in the C convention
+    let entry = bitcast(
+        extern "C" fn (*const *void, *void, *Context, *const u32) -> i32,
+        bitcast(u64, f),
+    );
+    c.csr_ftz = CSR_FTZ;
+    c.csr_default = CSR_DEFAULT;
+    var mask: [8]u32 = undefined;
+    for (i in 0..8) { mask[i] = 0xFFFFFFFF; }
+    let args = p;
+    entry(&args, null, c, &mask[0]);
+}
+
+struct Probe
+{
+    items: [3]u32,
+    index: u32,
+    got: u32,
+}
+
+fn fail_on_purpose(p: *void)
+{
+    let q = ptr_cast(Probe, p);
+    q.got = q.items[q.index];
+}
+
+// A working guard, or one that is off (see above). Native programs only.
+pub fn start() -> Guard
+{
+    var probe = Probe{ items = [1, 2, 3], index = 7, got = 0 };
+    var c = Context{ .. };
+    call(fail_on_purpose, &probe, &c);
+    if (c.failed != FAILED_BOUNDS || c.fail_a != 7 || c.fail_b != 3 || c.where == null)
+    {
+        return { ready = false };
+    }
+    probe.index = 1;
+    var fine = Context{ .. };
+    call(fail_on_purpose, &probe, &fine);
+    return { ready = fine.failed == 0 && probe.got == 2 };
+}
+
+// f(p). False when it stopped on a runtime error, with its text in `out`.
+pub fn run(g: Guard, f: fn (*void), p: *void, out: *Fault) -> bool
+{
+    out.len = 0;
+    if (!g.ready)
+    {
+        f(p);
+        return true;
+    }
+    var c = Context{ .. };
+    call(f, p, &c);
+    if (c.failed == 0) { return true; }
+    var format: []const u8 = "the program failed";
+    if (c.where != null)
+    {
+        let all = slice(c.where, 4096);
+        var n: u64 = 0;
+        while (n < 4095 && all[n] != 0) { n += 1; }
+        format = all[0..n];
+    }
+    out.len = trunc(
+        u32,
+        describe(out.buf[..], format, c.failed == FAILED_BOUNDS, c.fail_a, c.fail_b, c.fail_lane),
+    );
+    return false;
+}
+
+// The runtime's message: `format` with its numbers in (index, length and lane for an index
+// out of range; the lane for the others). Its length in out.
+fn describe(out: []u8, format: []const u8, bounds: bool, a: u64, b: u64, lane: u32) -> u64
+{
+    var digits: [32]u8 = undefined;
+    var at: u32 = select(bounds, u32(0), u32(2));   // the next number: a, b, then the lane
+    var n: u64 = 0;
+    var i: u64 = 0;
+    while (i < len(format) && n < len(out))
+    {
+        if (format[i] != '%')
+        {
+            out[n] = format[i];
+            n += 1;
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if (i < len(format) && format[i] == '%')
+        {
+            out[n] = '%';
+            n += 1;
+            i += 1;
+            continue;
+        }
+        while (i < len(format) && format[i] == 'l') { i += 1; }
+        i += 1;                                     // the 'u'
+        var t = str.Builder{ buf = digits[..], .. };
+        str.append_uint(&t, select(at == 0, a, select(at == 1, b, u64(lane))));
+        at += 1;
+        let s = str.text(&t);
+        for (k in 0..len(s)) { if (n < len(out)) { out[n] = s[k]; n += 1; } }
+    }
+    return n;
+}

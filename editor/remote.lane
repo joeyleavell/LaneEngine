@@ -12,6 +12,8 @@ import std.time;
 import eng.asset.json;
 import eng.audio;
 import eng.draw2d;
+import eng.guard;
+import eng.project;
 import eng.tooling;
 import eng.ui;
 
@@ -27,6 +29,14 @@ import eng.ui;
 ) -> u64;
 @link("kernel32") extern "C" fn ConnectNamedPipe(h: u64, overlapped: *void) -> i32;
 @link("kernel32") extern "C" fn DisconnectNamedPipe(h: u64) -> i32;
+@link("kernel32") extern "C" fn PeekNamedPipe(
+    h: u64,
+    data: *u8,
+    n: u32,
+    got: *u32,
+    avail: *u32,
+    left: *u32,
+) -> i32;
 @link("kernel32") extern "C" fn GetLastError() -> u32;
 
 const PIPE_INVALID: u64 = 0xFFFFFFFFFFFFFFFF;
@@ -36,7 +46,7 @@ const ERROR_PIPE_CONNECTED: u32 = 535;
 const ERROR_PIPE_LISTENING: u32 = 536;
 
 pub const LOG_LINES: u32 = 128;
-const LOG_WIDTH: u32 = 200;
+const LOG_WIDTH: u32 = 1200;
 const IN_CAP: u64 = 8 << 20;     // a request (write_texture's pixels) fits
 const OUT_CAP: u64 = 32 << 20;   // a reply (a screenshot) fits
 
@@ -47,6 +57,7 @@ pub enum Wait : u8
     library,    // screenshot: the material library's build first (then capture)
     asset,      // import_asset, write_material, write_texture: the database has it ready
     build,      // build_game: the build process
+    reload,     // build_game: then the editor loads what it built, between frames
     bake,       // bake_asset: the recipe library's build, the bake, its outputs, the pictures
     play_run,   // play_run: Play on real time until wait_until
 }
@@ -69,18 +80,27 @@ pub struct Remote
     // The request being answered over several frames.
     waiting: Wait,
     wait_id: i64,
+    wait_start: u64,         // when it began to wait
+    wait_told: u64,          // when it last said what it waits for (tell_wait)
+    wait_play: bool,         // screenshot: of Play, so it ends when Play does
+    wait_short: bool,        // screenshot: taken before everything had loaded
+    wait_missing: [600]u8,   // ... and what had not
+    wait_missing_len: u32,
+    wait_rows: u64,          // screenshot: since when only rows are missing (0: more is)
+    progress: bool,          // the request asked for progress lines
     wait_until: u64,
-    wait_arg: u32,        // screenshot: max width
-    wait_hud: bool,       // screenshot: with the game's HUD
-    wait_settle: u32,     // screenshot: frames to draw first (after play_step)
-    wait_path: [520]u8,   // the asset's path
+    wait_arg: u32,           // screenshot: max width
+    wait_hud: bool,          // screenshot: with the game's HUD
+    wait_settle: u32,        // screenshot: frames to draw first (after play_step)
+    wait_path: [520]u8,      // the asset's path
     wait_path_len: u64,
     wait_frames: u32,
     build_process: u64,
     build_out: [520]u8,
     build_out_len: u64,
-    from_script: bool,    // the waiting request came from the script
-    id_raw: [64]u8,       // the request's id as sent, when it is not a number ("a1")
+    build_alone: bool,       // the tool that asked for the build has gone: nobody to answer
+    from_script: bool,       // the waiting request came from the script
+    id_raw: [64]u8,          // the request's id as sent, when it is not a number ("a1")
     id_raw_len: u32,
     // The log: status lines and results, a ring.
     log: [LOG_LINES][LOG_WIDTH]u8,
@@ -94,6 +114,7 @@ pub struct Remote
     banner_len: u32,
     banner_until: u64,
     tools: []const tooling.Tool,
+    minimized: []const u8,      // why every command is refused now ("": it is not)
     ready: bool,                // start_remote ran
     arena: mem.Arena,   // the buffers, then each request's scratch (reset to base per request)
     base: u64,
@@ -318,6 +339,16 @@ fn receive(r: *Remote) -> bool
     return any;
 }
 
+// Whether the tool whose request waits closed its end of the pipe.
+fn client_gone(r: *Remote) -> bool
+{
+    if (r.from_script) { return false; }
+    if (!r.connected) { return true; }
+    var avail: u32 = 0;
+    return PeekNamedPipe(r.pipe, null, 0, null, &avail, null) == 0
+        && GetLastError() == ERROR_BROKEN_PIPE;
+}
+
 // The first complete line in the inbox, taken out of it (copied into the request arena).
 fn take_line(r: *Remote) -> ([]const u8, bool)
 {
@@ -389,11 +420,18 @@ pub fn serve(c: *Ctx) -> bool
     if (!r.ready) { return true; }
     if (r.waiting != .none)
     {
+        if (client_gone(r))
+        {
+            leave_wait(c);
+            return true;
+        }
         r.arena.used = r.base;
-        poll_wait(c);
+        poll_guarded(c);
+        tell_wait(c.ed);
         flush(r);
         return true;
     }
+    if (r.build_alone) { r.arena.used = r.base; poll_guarded(c); }
     receive(r);
     // One request a frame: what it changes is drawn before the next is read.
     var line: []const u8 = "";
@@ -426,9 +464,110 @@ pub fn serve(c: *Ctx) -> bool
     return true;
 }
 
+// While the window is minimized no frame is drawn, and commands act between frames: each is
+// answered with that instead of waiting for the user to come back. A build goes on.
+pub fn serve_minimized(c: *Ctx)
+{
+    let r = c.ed.remote;
+    if (!r.ready || r.script_at < len(r.script)) { return; }
+    let why =
+        "The editor's window is minimized: it draws no frames and runs no commands. Restore it, or ask the user to";
+    r.arena.used = r.base;
+    if (r.waiting == .build || r.build_alone)
+    {
+        poll_guarded(c);
+        flush(r);
+        return;
+    }
+    if (r.waiting == .reload) { return; }
+    if (r.waiting != .none)
+    {
+        cancel_wait(c.ed, why);
+        flush(r);
+        return;
+    }
+    receive(r);
+    let (line, have) = take_line(r);
+    if (have && len(str.trim(line)) > 0)
+    {
+        r.minimized = why;
+        handle(c, line);
+        r.minimized = "";
+    }
+    flush(r);
+}
+
+// The tool hung up: its wait ends, so the next tool is served. A build goes on, and its game
+// still loads.
+fn leave_wait(c: *Ctx)
+{
+    let r = c.ed.remote;
+    log_line(r, "The tool disconnected while its command was running");
+    if (r.connected) { drop(r); }
+    if (r.waiting == .build) { r.build_alone = true; r.waiting = .none; return; }
+    if (r.waiting == .reload) { r.waiting = .none; return; }
+    cancel_wait(c.ed, "The tool disconnected");
+}
+
+struct PollCall { c: *Ctx }
+
+fn poll_call(p: *void) { poll_wait(ptr_cast(PollCall, p).c); }
+
+// poll_wait, with an error in it answered instead of ending the editor.
+fn poll_guarded(c: *Ctx)
+{
+    let ed = c.ed;
+    var call = PollCall{ c = c };
+    var fault = guard.Fault{ .. };
+    let mark = c.scratch.used;
+    ed.in_tool = true;
+    if (!guard.run(ed.guard, poll_call, &call, &fault))
+    {
+        c.scratch.used = mark;
+        let text = game_fault(ed, "answering a tool", &fault);
+        cancel_wait(ed, text);
+        ed.remote.build_alone = false;
+    }
+    ed.in_tool = false;
+}
+
+const TELL_EVERY: u64 = 2000000000;      // a progress line for a tool that asked for them
+const STATUS_EVERY: u64 = 10000000000;   // the status bar and the log
+
+// Says what a tool's request waits for while it waits: in the status bar (and so the log)
+// every ten seconds, and every two to a tool that sent "progress": true with it, as lines
+// {"id": 3, "progress": "..."} before the reply.
+fn tell_wait(ed: *Editor)
+{
+    let r = ed.remote;
+    if (r.waiting == .none) { return; }
+    let now = time.now_ns();
+    let waited = now - r.wait_start;
+    let was = r.wait_told - r.wait_start;
+    if (waited / TELL_EVERY == was / TELL_EVERY) { return; }
+    r.wait_told = now;
+    var buf: [1000]u8 = undefined;
+    var b = str.Builder{ buf = buf[..], .. };
+    str.append(&b, "Waiting for ");
+    waiting_text(ed, &b);
+    str.append(&b, f" ({waited / 1000000000} s)");
+    let text = str.text(&b);
+    if (waited / STATUS_EVERY != was / STATUS_EVERY) { set_status(ed, text); }
+    if (!r.progress || r.from_script) { return; }
+    var line: [1400]u8 = undefined;
+    var l = str.Builder{ buf = line[..], .. };
+    str.append(&l, "{\"id\":");
+    append_id(r, &l, r.wait_id);
+    str.append(&l, ",\"progress\":");
+    tooling.append_string(&l, text);
+    str.append_byte(&l, '}');
+    send_line(r, str.text(&l));
+}
+
 fn handle(c: *Ctx, line: []const u8)
 {
     let r = c.ed.remote;
+    r.progress = false;
     r.id_raw_len = 0;
     let (j, ok) = json.parse(&r.arena, line);
     if (!ok || !json.is(&j, 0, .object))
@@ -455,10 +594,52 @@ fn handle(c: *Ctx, line: []const u8)
             r.id_raw_len = trunc(u32, len(t) + 2);
         }
     }
+    if (len(r.minimized) > 0)
+    {
+        reply_error(r, id, r.minimized);
+        return;
+    }
+    let (progress, _) = tooling.bool_at(&j, json.get(&j, 0, "progress"));
+    r.progress = progress;
     var name: [64]u8 = undefined;
     let n = tooling.string_into(&j, json.get(&j, 0, "command"), name[..]);
     let args = json.get(&j, 0, "args");
     run_command(c, id, name[0..n], &j, args, true);
+}
+
+struct ToolCall
+{
+    c: *Ctx,
+    id: i64,
+    name: []const u8,
+    j: *const json.Json,
+    args: u32,
+    out: *str.Builder,
+    done: Done,
+}
+
+fn tool_call(p: *void)
+{
+    let t = ptr_cast(ToolCall, p);
+    t.done = execute(t.c, t.id, t.name, t.j, t.args, t.out);
+}
+
+// A failed command after a project that would not open: most often that is why (the
+// commands act on the project before it, or on none).
+fn append_open_problem(ed: *const Editor, out: *str.Builder)
+{
+    if (ed.open_error_len == 0) { return; }
+    if (ed.assets.has_project)
+    {
+        str.append(out, ". Note: the project asked for last did not open, and ");
+        str.append(out, project.file_of(ed.assets.proj));
+        str.append(out, " is the open one. ");
+    }
+    else
+    {
+        str.append(out, ". The project did not open: ");
+    }
+    str.append(out, open_error_text(ed));
 }
 
 // Runs one command and replies (now, or later for those that wait). `top`: not inside
@@ -490,11 +671,41 @@ pub fn run_command(
     }
     var out = str.builder(&r.arena, 1 << 20);
     if (top && tool.edits) { begin_group(&c.ed.history); }
-    let done = execute(c, id, name, j, args, &out);
-    if (top && tool.edits) { end_group(&c.ed.history); }
-    if (done.waits) { return true; }
+    let ed = c.ed;
+    var call = ToolCall{
+        c = c,
+        id = id,
+        name = name,
+        j = j,
+        args = args,
+        out = &out,
+        done = { ok = false, waits = false, image = "" },
+    };
+    var fault = guard.Fault{ .. };
+    let mark = c.scratch.used;
+    ed.in_tool = true;
+    let ran = guard.run(ed.guard, tool_call, &call, &fault);
+    if (top && tool.edits) { end_group(&ed.history); }
+    if (!ran)
+    {
+        c.scratch.used = mark;
+        r.waiting = .none;
+        let text = game_fault(ed, name, &fault);
+        ed.in_tool = false;
+        reply_error(r, id, text);
+        return false;
+    }
+    ed.in_tool = false;
+    let done = call.done;
+    if (done.waits)
+    {
+        r.wait_start = time.now_ns();
+        r.wait_told = r.wait_start;
+        return true;
+    }
     if (!done.ok)
     {
+        append_open_problem(ed, &out);
         reply_error(r, id, str.text(&out));
         return false;
     }

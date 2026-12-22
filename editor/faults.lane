@@ -1,0 +1,384 @@
+// editor/faults.lane: what keeps the editor answering when something goes wrong.
+//
+// A game's runtime error (an index out of range, a failed expect) used to end the whole
+// editor: the tool that asked for the step waited for ever and nobody saw why. The editor now
+// runs the game's code under a guard (eng.guard): the error stops Play, its text with
+// file:line:col goes to the tool, the log, the status bar and a message window, and the
+// editor stays open. A tool's wait that can no longer end is answered with the reason
+// (cancel_wait), and one that is only slow says what it waits for (waiting_text).
+import std.bits;
+import std.mem;
+import std.str;
+import std.io;
+import eng.assetdb;
+import eng.draw2d;
+import eng.game;
+import eng.guard;
+import eng.platform.window;
+import eng.render;
+import eng.scene;
+import eng.ui;
+import eng.project;
+
+pub const MESSAGE: u64 = 1600;
+
+// ---------------------------------------------------------------------------
+// The message window: something the user has to read, over the panels until it is closed.
+
+pub struct Message
+{
+    open: bool,
+    title: [96]u8,
+    title_len: u32,
+    text: [1600]u8,
+    len: u32,
+}
+
+pub fn show_message(ed: *Editor, title: []const u8, text: []const u8)
+{
+    let m = ed.message;
+    m.open = true;
+    m.title_len = trunc(u32, assetdb.copy_text(m.title[..], title));
+    let n = min(len(text), MESSAGE);
+    for (i in 0..n) { m.text[i] = text[i]; }
+    m.len = trunc(u32, n);
+}
+
+// Where the line of `text` that starts at `at` ends when lines are at most `width` wide:
+// after its last whole word, or inside a word wider than a line (a path).
+fn wrap_end(f: *const draw2d.Font, text: []const u8, at: u64, width: f32) -> u64
+{
+    var end = at;
+    var i = at;
+    while (i < len(text))
+    {
+        if (text[i] == '\n') { return i; }
+        i += 1;
+        while (i < len(text) && text[i] != ' ' && text[i] != '\n') { i += 1; }
+        if (draw2d.text_width(f, text[at..i]) > width) { break; }
+        end = i;
+    }
+    if (end > at) { return end; }
+    // one word wider than the line: as many of its bytes as fit
+    end = at + 1;
+    while (end < i && draw2d.text_width(f, text[at..end + 1]) <= width) { end += 1; }
+    return end;
+}
+
+pub fn draw_message(ed: *Editor, gui: *ui.Context, fw: f32, fh: f32)
+{
+    let m = ed.message;
+    if (!m.open) { return; }
+    let text = m.text[0..u64(m.len)];
+    let w = clamp(fw - 80.0, 200.0, 560.0);
+    let inner = w - 44.0;
+    var starts: [40]u64 = undefined;
+    var ends: [40]u64 = undefined;
+    var lines: u32 = 0;
+    var at: u64 = 0;
+    while (at < len(text) && lines < 40)
+    {
+        let end = wrap_end(gui.fonts.body, text, at, inner);
+        starts[lines] = at;
+        ends[lines] = end;
+        lines += 1;
+        at = end;
+        if (at < len(text) && (text[at] == ' ' || text[at] == '\n')) { at += 1; }
+    }
+    let h = 92.0 + f32(lines) * (gui.row + gui.style.spacing);
+    draw2d.fill_rect(gui.main, 0.0, 0.0, fw, fh, 0x60000000);
+    let title = m.title[0..u64(m.title_len)];
+    if (ui.begin_window(gui, title, floor((fw - w) * 0.5), floor(max((fh - h) * 0.4, 0.0)), w, h))
+    {
+        for (k in 0..lines) { ui.label(gui, text[starts[k]..ends[k]]); }
+        if (ui.button(gui, "Close")) { m.open = false; }
+    }
+    ui.end_window(gui);
+}
+
+// ---------------------------------------------------------------------------
+// Runtime errors
+
+// A guarded call failed while the editor did `what` ("play_step", "Starting Play"): Play
+// stops (the scene is the authored one again), the error is told everywhere, waits on Play
+// are answered. The text, which stays until the next error.
+pub fn game_fault(ed: *Editor, what: []const u8, f: *const guard.Fault) -> []const u8
+{
+    var b = str.Builder{ buf = ed.fault[..], .. };
+    let playing = ed.playing;
+    if (playing)
+    {
+        str.append(&b, "The game stopped on a runtime error (");
+        str.append(&b, what);
+        str.append(&b, ", after ");
+        str.append_uint(&b, u64(ed.host.rec.ticks));
+        str.append(&b, " ticks of Play): ");
+    }
+    else
+    {
+        str.append(&b, "A runtime error stopped ");
+        str.append(&b, what);
+        str.append(&b, ": ");
+    }
+    str.append(&b, guard.text(f));
+    ed.fault_len = trunc(u32, len(str.text(&b)));
+    // what the failing code may have left on (its defers did not run)
+    if (ed.sounds != null) { ed.sounds.muted = false; }
+    ed.host.scripted = false;
+    ed.host.run_until = 0;
+    if (playing) { toggle_play(ed); }   // stopping calls nothing of the game's
+    let text = fault_text(ed);
+    set_status(ed, text);
+    io.print(text);
+    io.print("\n");
+    if (playing) { cancel_play_wait(ed, text); }
+    if (!ed.in_tool)
+    {
+        show_message(ed, select(playing, "The game stopped", "Runtime error"), text);
+    }
+    return text;
+}
+
+pub fn fault_text(ed: *const Editor) -> []const u8 { return ed.fault[0..u64(ed.fault_len)]; }
+
+// The host's calls into the game that need more than the editor, for guard.run.
+struct FrameCall
+{
+    ed: *Editor,
+    w: *window.Window,
+    r: *render.Renderer,
+    batch: *draw2d.Batch,
+    font: *const draw2d.Font,
+    now: u64,
+    keys: bool,
+    hint: bool,
+    vp: f32x4,
+}
+
+fn input_call(p: *void)
+{
+    let k = ptr_cast(FrameCall, p);
+    game_input(k.ed, k.w, k.now, k.keys);
+}
+
+fn draw_call(p: *void)
+{
+    let k = ptr_cast(FrameCall, p);
+    let g = k.ed.host.game;
+    g.draw(g.state, k.r, &k.ed.world);
+}
+
+fn clear_call(p: *void)
+{
+    let k = ptr_cast(FrameCall, p);
+    let g = k.ed.host.game;
+    g.clear(g.state, k.r);
+}
+
+fn hud_call(p: *void)
+{
+    let k = ptr_cast(FrameCall, p);
+    let g = k.ed.host.game;
+    g.hud(g.state, k.batch, k.font, k.vp);
+    // A tool's screenshot with the HUD (screenshot, play_step) draws it again over the
+    // captured frame.
+    let hud = render.hud_canvas(k.r);
+    if (hud != null) { g.hud(g.state, hud, k.font, k.vp); }
+    // A first-person game without the mouse yet (or again, after Escape): say how to take
+    // it. Nothing turns the view until a click in the viewport does.
+    if (k.hint && g.view(g.state).mouse_look)
+    {
+        let hint = "Esc gives the mouse back; Esc again stops Play";
+        game.draw_mouse_prompt(k.batch, k.font, k.vp, hint);
+        if (hud != null) { game.draw_mouse_prompt(hud, k.font, k.vp, hint); }
+    }
+}
+
+// Runs one of the calls above; its error stops Play (game_fault).
+fn frame_call(k: *FrameCall, f: fn (*void), what: []const u8) -> bool
+{
+    var fault = guard.Fault{ .. };
+    if (guard.run(k.ed.guard, f, k, &fault)) { return true; }
+    game_fault(k.ed, what, &fault);
+    return false;
+}
+
+fn configure_call(p: *void)
+{
+    let ed = ptr_cast(Editor, p);
+    ed.configured = "";
+    ed.configured = ed.host.game.configure(ed.host.game.state, &ed.world);
+}
+
+// The game takes the scene in: "" or why not (its own reason, or its runtime error).
+fn configure_game(ed: *Editor) -> []const u8
+{
+    var fault = guard.Fault{ .. };
+    if (!guard.run(ed.guard, configure_call, ed, &fault))
+    {
+        return game_fault(ed, "the game reading the scene (configure)", &fault);
+    }
+    return ed.configured;
+}
+
+// More row updates than a frame takes (render.reserve_updates): said the first time and
+// every 600 frames of it, in the status bar and the log. Rows that are not written stay as they
+// were.
+fn tell_cut_updates(ed: *Editor, r: *const render.Renderer)
+{
+    if (r.cut_frames == ed.cut_told) { return; }
+    let first = ed.cut_told == 0;
+    if (!first && r.cut_frames < ed.cut_told + 600) { return; }
+    ed.cut_told = r.cut_frames;
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    set_status(ed, render.updates_cut_text(r, &arena));
+}
+
+// ---------------------------------------------------------------------------
+// Waits
+
+// Answers the tool waiting now with an error: what it waits for will not come.
+pub fn cancel_wait(ed: *Editor, why: []const u8)
+{
+    let r = ed.remote;
+    if (r.waiting == .none) { return; }
+    if (r.waiting == .bake && ed.assets.has_db) { assetdb.preview_hold(ed.assets.db, false); }
+    r.waiting = .none;
+    reply_error(r, r.wait_id, why);
+}
+
+// Play ended: the waits on it (play_run, a screenshot of Play).
+pub fn cancel_play_wait(ed: *Editor, why: []const u8)
+{
+    let r = ed.remote;
+    if (r.waiting == .play_run) { cancel_wait(ed, why); }
+    if ((r.waiting == .capture || r.waiting == .library) && r.wait_play) { cancel_wait(ed, why); }
+}
+
+const NAMED: u32 = 4;   // assets named one by one; the rest are counted
+
+fn comma(b: *str.Builder, first: bool) { if (!first) { str.append(b, "; "); } }
+
+fn append_asset_state(ed: *const Editor, b: *str.Builder, rec: *const assetdb.Record)
+{
+    var rel: [520]u8 = undefined;
+    var n: u64 = 0;
+    if (ed.assets.has_project) { n = project.relative(ed.assets.proj, rec.path, rel[..]); }
+    if (n > 0) { str.append(b, rel[0..n]); } else { str.append(b, rec.path); }
+    str.append(b, " (");
+    str.append(b, state_name(rec.state));
+    if (rec.generated) { str.append(b, ", generated"); }
+    str.append(b, ")");
+}
+
+// The assets the database has queued or is converting: a few by name, then how many more.
+// How many there are.
+fn append_unsettled(ed: *const Editor, b: *str.Builder) -> u32
+{
+    let a = ed.assets;
+    if (!a.has_db) { return 0; }
+    let db = a.db;
+    var n: u32 = 0;
+    for (s in 0..db.count)
+    {
+        if (!db.alive[s] || (db.state[s] != .queued && db.state[s] != .converting)) { continue; }
+        n += 1;
+        if (n > NAMED) { continue; }
+        let (rec, ok) = assetdb.get(db, db.id[s]);
+        if (!ok) { continue; }
+        comma(b, n == 1);
+        append_asset_state(ed, b, &rec);
+    }
+    if (n > NAMED) { str.append(b, f"; and {n - NAMED} more"); }
+    return n;
+}
+
+// What scene_busy waits for, in words ("" when nothing).
+fn append_scene_waits(ed: *const Editor, b: *str.Builder)
+{
+    let w = &ed.world;
+    let start = len(str.text(b));
+    append_unsettled(ed, b);
+    if (ed.materials.process != 0)
+    {
+        comma(b, len(str.text(b)) == start);
+        str.append(b, "the build of the material library");
+    }
+    if (ed.materials.textures_pending > 0)
+    {
+        comma(b, len(str.text(b)) == start);
+        str.append(b, f"{ed.materials.textures_pending} material textures: ");
+        str.append(b, ed.materials.pending_name[0..u64(ed.materials.pending_len)]);
+        if (ed.materials.textures_pending > 1) { str.append(b, "..."); }
+    }
+    if (ed.sync_stats.remaining > 0)
+    {
+        comma(b, len(str.text(b)) == start);
+        str.append(b, f"{ed.sync_stats.remaining} rows still to reach the renderer");
+        var it = bits.iter(&w.unbound);
+        var n: u32 = 0;
+        while (n < 3 && bits.next(&it))
+        {
+            str.append(b, select(n == 0, " (entities without their mesh: ", ", "));
+            str.append(b, scene.name_of(w, scene.entity_at(w, it.index)));
+            let mesh = w.mesh[it.index];
+            if (mesh < w.mesh_count && w.meshes[mesh].asset < w.asset_count)
+            {
+                str.append(b, " of ");
+                str.append(b, scene.asset_path(w, w.meshes[mesh].asset));
+            }
+            n += 1;
+        }
+        if (n > 0) { str.append(b, ")"); }
+    }
+}
+
+// What the tool's request waits for now, in words.
+pub fn waiting_text(ed: *Editor, b: *str.Builder)
+{
+    let r = ed.remote;
+    switch (r.waiting)
+    {
+        case .none: {}
+        case .capture: { str.append(b, "a frame to capture"); }
+        case .library: { append_scene_waits(ed, b); }
+        case .asset:
+        {
+            append_path_wait(ed, b, r.wait_path[0..r.wait_path_len]);
+        }
+        case .build: { str.append(b, "the build of the game"); }
+        case .reload: { str.append(b, "the built game to load"); }
+        case .bake:
+        {
+            let w = r.bake;
+            if (w.stage == 0) { str.append(b, "the build of the recipe library"); return; }
+            append_path_wait(ed, b, w.path[0..w.path_len]);
+            if (w.stage == 2)
+            {
+                str.append(b, "; its output ");
+                var ob: [520]u8 = undefined;
+                let path = w.path[0..w.path_len];
+                append_path_wait(ed, b, assetdb.proc_output(path, w.mesh, w.sound, ob[..]));
+            }
+            if (w.stage == 3) { str.append(b, f"; its picture {w.shot + 1} of {w.shots}"); }
+        }
+        case .play_run: { str.append(b, "play_run's seconds"); }
+    }
+}
+
+// An asset by path and its state in the database, or that it is not in it.
+fn append_path_wait(ed: *const Editor, b: *str.Builder, path: []const u8)
+{
+    let a = ed.assets;
+    if (a.has_db)
+    {
+        let (rec, ok) = assetdb.get(a.db, assetdb.find(a.db, path));
+        if (ok) { append_asset_state(ed, b, &rec); return; }
+    }
+    var rel: [520]u8 = undefined;
+    var n: u64 = 0;
+    if (a.has_project) { n = project.relative(a.proj, path, rel[..]); }
+    if (n > 0) { str.append(b, rel[0..n]); } else { str.append(b, path); }
+    str.append(b, " (not in the asset database yet)");
+}

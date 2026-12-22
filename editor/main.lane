@@ -55,6 +55,7 @@ import eng.asset;
 import eng.ui;
 import eng.scene;
 import eng.game;
+import eng.guard;
 import eng.assetdb;
 import eng.audio;
 import eng.project;
@@ -294,7 +295,16 @@ fn load_lscene_file(
     let (err, msg) = scene.load_file(arena, &ed.world, path);
     if (err != .ok)
     {
-        set_status(ed, msg);
+        var b = str.Builder{ buf = ed.load_error[..], .. };
+        str.append(&b, project.file_name(path));
+        str.append(&b, ": ");
+        str.append(&b, msg);
+        ed.load_error_len = trunc(u32, len(str.text(&b)));
+        let text = str.text(&b);
+        set_status(ed, text);
+        io.print(text);
+        io.print("\n");
+        if (!ed.in_tool) { show_message(ed, "The scene did not load", text); }
         return false;
     }
     scene.bind_materials(&ed.world, material_library(ed));
@@ -342,13 +352,17 @@ fn load_lscene_file(
     select_only(ed, scene.NO_ENTITY);
     focus_camera(ed);
     let h = ed.host;
-    if (h.active && len(h.game.configure(h.game.state, &ed.world)) == 0)
+    ed.fault_len = 0;
+    if (h.active)
     {
-        game_camera(ed);
-        ed.cam.distance *= 1.12;
+        if (len(configure_game(ed)) == 0)
+        {
+            game_camera(ed);
+            ed.cam.distance *= 1.12;
+        }
     }
     note_recent_scene(ed, path);
-    set_status(ed, "Loaded .lscene");
+    if (ed.fault_len == 0) { set_status(ed, "Loaded .lscene"); }
     return true;
 }
 
@@ -381,15 +395,23 @@ fn open_project(
     let (probe, valid, reason) = project.open(scratch, path);
     if (!valid) { note_open_error(ed, path, reason); return false; }
     let candidate = &mem.alloc(scratch, game.Game, 1)[0];
-    let why = prepare_game(ed.host, probe, scratch, candidate);
+    var call = LoadCall{ ed = ed, p = probe, game = candidate, r = r, scratch = scratch, why = "" };
+    let why = load_call(&call, prepare_call, "while it was created");
     if (len(why) > 0)
     {
+        game.unload(ed.host.standby, candidate);
         io.print(why);
         io.print("\n");
         note_open_error(ed, path, why);
         return false;
     }
     if (ed.playing) { toggle_play(ed); }
+    // what a tool waits for is the old project's (a build goes on: it is a process)
+    if (ed.remote.waiting != .build)
+    {
+        cancel_wait(ed, "Another project was opened while this waited");
+    }
+    ed.reload_game = false;
     let (ok, msg) = open_project_db(ed.assets, r, path);
     if (!ok)
     {
@@ -410,6 +432,7 @@ fn open_project(
         return false;
     }
     ed.open_error_len = 0;
+    ed.fault_len = 0;
     if (!load_layout(gui, scratch, ed.assets)) { default_layout(gui, width); }
     var sp: [520]u8 = undefined;
     let n = project.startup_path(p, sp[..]);
@@ -418,7 +441,11 @@ fn open_project(
         set_scene_path(ed, sp[0..n]);
         if (!load_lscene_file(ed, arena, pool, r, bi, sp[0..n]))
         {
+            // the starter scene has no file: saving it must not write over the one refused
+            set_scene_path(ed, "");
             fresh_scene(ed, scratch, r, bi);
+            scratch.used = 0;
+            return true;   // its status line says why
         }
         else if (startup_camera(&ed.cam, scratch, project.setting(p, "startup_camera")))
         {
@@ -524,7 +551,12 @@ fn open_scene_now(
     if (ed.playing) { toggle_play(ed); }
     let n = assetdb.copy_text(keep[..], path);
     set_scene_path(ed, keep[0..n]);
-    if (!load_lscene_file(ed, arena, pool, r, bi, keep[0..n])) { fresh_scene(ed, scratch, r, bi); }
+    if (!load_lscene_file(ed, arena, pool, r, bi, keep[0..n]))
+    {
+        // the starter scene has no file: saving it must not write over the one refused
+        set_scene_path(ed, "");
+        fresh_scene(ed, scratch, r, bi);
+    }
 }
 
 // File > Save As: the scene's new file chosen in the Save dialog (the
@@ -844,6 +876,7 @@ pub fn main() -> i32
     start_quality(ed.quality, quality_buf[0..quality_len], preset, preset_asked);
     defer save_quality(ed.quality);
     find_samples(ed.samples);
+    ed.guard = guard.start();
     init_games(&ed, reload_steps);
     defer release_game(&ed);
     defer close_poll(&ed.build);
@@ -942,6 +975,13 @@ pub fn main() -> i32
         if (!ed.playing) { io.print("Could not start Play mode\n"); return 1; }
     }
 
+    if (!ed.guard.ready)
+    {
+        log_line(
+            ed.remote,
+            "Runtime errors in the game end the editor: this lane.exe's runtime is not the one eng.guard knows",
+        );
+    }
     // Tools' commands: the pipe (tools/mcp), and --commands FILE.
     defer close_remote(ed.remote);
     ed.remote.pipe_name = pipe_name;
@@ -986,12 +1026,24 @@ pub fn main() -> i32
     ed.prev_mouse = w.mouse;
     ed.viewport = f32x4(0.0, TOP_H, f32(w.width), max(f32(w.height) - 25.0, 40.0));
 
+    // Tools' commands, served between the panels' requests and the frame's submit.
+    var tool_ctx = Ctx{
+        ed = &ed,
+        r = &r,
+        gui = &gui,
+        arena = &arena,
+        scratch = &scratch,
+        pool = &pool,
+        bi = bi,
+    };
     while (window.pump(&w))
     {
         if (max_frames != 0 && frames >= max_frames) { break; }
         if (w.width == 0 || w.height == 0)
         {
             if (game_active(&ed)) { ed.host.clock.started = false; }
+            serve_minimized(&tool_ctx);
+            load_built_game(&tool_ctx);
             window.sleep_ms(16);
             continue;
         }
@@ -1028,7 +1080,11 @@ pub fn main() -> i32
             if (w.pressed[window.KEY_ESCAPE])
             {
                 ed.pick.pending = false;
-                if (w.mouse_locked)
+                if (ed.message.open)
+                {
+                    ed.message.open = false;
+                }
+                else if (w.mouse_locked)
                 {
                     window.lock_mouse(&w, false);   // the first Escape gives the mouse back
                 }
@@ -1148,9 +1204,20 @@ pub fn main() -> i32
             }
         }
 
+        var call = FrameCall{
+            ed = &ed,
+            w = &w,
+            r = &r,
+            batch = render.canvas(&r),
+            font = gui.fonts.body,
+            now = now,
+            keys = allow_kb,
+            hint = false,
+            vp = ed.viewport,
+        };
         if (game_active(&ed))
         {
-            game_input(&ed, &w, now, allow_kb);
+            frame_call(&call, input_call, "a step or its pose");
         }
         else if (w.mouse_locked)
         {
@@ -1206,11 +1273,11 @@ pub fn main() -> i32
         let rows = host.active;                   // never draw unreserved rows
         if (rows && game_active(&ed))
         {
-            host.game.draw(host.game.state, &r, &ed.world);
+            frame_call(&call, draw_call, "draw");
         }
-        else if (rows)
+        else if (rows && !ed.clear_failed)
         {
-            host.game.clear(host.game.state, &r);
+            ed.clear_failed = !frame_call(&call, clear_call, "the game clearing its rows");
         }
         ed.sync_stats = scene.sync_render(&ed.world, &r);
         if (pick_mesh)
@@ -1256,19 +1323,12 @@ pub fn main() -> i32
         };
         if (game_active(&ed))
         {
-            host.game.hud(host.game.state, batch, gui.fonts.body, vp);
-            // A tool's screenshot with the HUD (screenshot, play_step) draws it again
-            // over the captured frame.
-            let hud = render.hud_canvas(&r);
-            if (hud != null) { host.game.hud(host.game.state, hud, gui.fonts.body, vp); }
-            // A first-person game without the mouse yet (or again, after Escape): say how
-            // to take it. Nothing turns the view until a click in the viewport does.
-            let looks = host.game.view(host.game.state).mouse_look;
-            if (looks && !w.mouse_locked && !host.scripted)
+            call.vp = vp;
+            call.hint = !w.mouse_locked && !host.scripted;
+            let depth = batch.clip_depth;
+            if (!frame_call(&call, hud_call, "the HUD"))
             {
-                let hint = "Esc gives the mouse back; Esc again stops Play";
-                game.draw_mouse_prompt(batch, gui.fonts.body, vp, hint);
-                if (hud != null) { game.draw_mouse_prompt(hud, gui.fonts.body, vp, hint); }
+                while (batch.clip_depth > depth) { draw2d.pop_clip(batch); }
             }
         }
         draw_fog_bounds(batch, view.view_proj, fw, fh, &ed);
@@ -1319,7 +1379,9 @@ pub fn main() -> i32
         {
             prompt_answer = draw_save_prompt(&gui, scene_path_text(&ed), fw, fh);
         }
+        tell_cut_updates(&ed, &r);
         draw_status_bar(&ed, &r, &gui, fw, fh);
+        draw_message(&ed, &gui, fw, fh);
         profiler.draw(&ed.gpu_profiler, &gui, &r, ed.viewport.x + 10.0, ed.viewport.y + 9.0);
         ui.end(&gui);
         acc_ui += time.now_ns() - u0;
@@ -1455,25 +1517,19 @@ pub fn main() -> i32
             }
         }
         // Tools' commands, as the panels' requests above.
-        var tool_ctx = Ctx{
-            ed = &ed,
-            r = &r,
-            gui = &gui,
-            arena = &arena,
-            scratch = &scratch,
-            pool = &pool,
-            bi = bi,
-        };
         if (!serve(&tool_ctx)) { commands_done = true; }
 
         // Submit before replacing the project. Its database owns textures referenced
         // by this frame. Closing it waits only for work already submitted.
         if (!render.end_frame(&r, view)) { return 1; }
         if (commands_done) { break; }
+        // The game a build made: loaded here, with no frame open.
+        load_built_game(&tool_ctx);
 
         // Regression run: let the first project render its assets, then exercise
         // the same switch as File > Open Project without a native file dialog.
         let switching = frames == 35 && len(switch_path) > 0;
+        var switched = switching;
         if (switching
             || action.open_project
             || action.open_recent != scene.NONE
@@ -1510,8 +1566,11 @@ pub fn main() -> i32
                 save_layout(&gui, &scratch, a);
                 if (!open_project(&ed, &gui, &arena, &scratch, &pool, &r, bi, pick[0..pn], fw))
                 {
-                    if (switching) { return 1; }
-                    if (action.open_recent != scene.NONE)
+                    if (switching && max_frames != 0) { return 1; }
+                    switched = false;
+                    // gone from the list only when the file is: a game that does not load
+                    // today is fixed and opened again
+                    if (action.open_recent != scene.NONE && !project.exists(pick[0..pn]))
                     {
                         project.remove_recent(a.recent, action.open_recent);
                         project.save_recent(a.recent, a.recent_file[0..u64(a.recent_len)]);
@@ -1522,7 +1581,7 @@ pub fn main() -> i32
         if (switching)
         {
             switch_path = "";
-            io.print("Switched project\n");
+            io.print(select(switched, "Switched project\n", "The project did not open\n"));
             if (start_playing)
             {
                 toggle_play(&ed);
