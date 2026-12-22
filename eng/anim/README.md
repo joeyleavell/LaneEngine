@@ -76,6 +76,27 @@ A crossfade blends local transforms, not matrices: translation and scale linearl
 nlerp along the shorter arc. Both clips keep playing during it. Starting a third clip during a
 fade fades from the one that was coming in.
 
+## Root motion
+
+A clip that ends somewhere else than it starts moves the hips away from the character, and back
+when it loops. `in_place(l, clip)` gives the clip without that: a second clip with the same keys but
+for the hips', made the first time it is asked for. `clip_of` that one has what was taken out, its
+`motion`: a key a frame, the way over the ground and the turn about y. `advance_moving` is `advance`
+that also says how far the clips took the character in the step, through loops, backwards and in
+fades; the character is moved by it:
+
+```lane
+let by = anim.advance_moving(&s.body, clips[..], dt);   // clips: the ClipRefs it may be playing
+position += rotate(facing, by.move) * scale;
+facing = facing * by.turn;
+```
+
+The joint it goes by is the first from the root that carries half the skeleton or more and ends more
+than a twentieth of the skeleton's size, or 5 degrees, from where it starts. Turning is taken out
+only of clips that turn: a sway of the hips stays in the pose. Heights always stay in it. A clip
+that does not travel is its own `in_place` and moves nothing. The GPU knows nothing of this: it
+plays one clip or the other.
+
 ## Many characters
 
 The GPU takes a character a lane, whatever its rig. On the CPU `pose_models` samples characters that share a rig a gang at a time: a lane per character, the
