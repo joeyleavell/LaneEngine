@@ -925,6 +925,10 @@ Illumination, Diffuse method. In the sample: `samples/voxels --view lit --gi --s
   difference with its sign, against that without), and it averages 16, or 4 where the probes fit
   well and have long averaged themselves. The images take 40 bytes a pixel, 141 MiB at 2560 x 1440.
   When the sun goes out, 95% of the change shows within 10 frames.
+- *Turned on*, or in a new scene, the frame goes on as it was until the voxels are filled and
+  have had 24 frames of light (`warm_up`), each brick lit every frame: about half a second. Before
+  that rays find the sky where walls are to come, and the picture was blotchy and too bright. SSGI
+  stays as it was too, and the other effects keep what they have gathered.
 - *Reflections of the environment* are dimmed by how much less light comes to the pixel than an
   open sky would give, or walls indoors would shine with the sky behind them.
 - *SSGI* becomes a correction (`gi_trace_probes`): a hit brings how much what it sees differs from
