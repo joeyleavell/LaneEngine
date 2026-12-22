@@ -11,7 +11,7 @@ In a window the player plays sound through the default device: the game's (`game
 
 Particles run in a window: the game's (`game.Particles`) and the scenes' emitters ([eng.game](../game/README.md#particles)). A package has every `.lfx` of the project at the same paths, and the textures they name in `cooked/`.
 
-Scenes may use the built-in meshes and `.glb` or `.lasset` files: from `cooked/` in a package, else through the project's cache. Material files (`kind: "material"`) are not loaded yet.
+Scenes may use the built-in meshes and `.glb` or `.lasset` files: from `cooked/` in a package, else through the project's cache. Material files (`.lmat`) are drawn as Standard Surface with their textures; a scene material with a surface material of the project's library is drawn with it, its textures included.
 
 **Quality options.** The player starts at `--quality`; the scene's own look never changes it. A game's options menu calls `render.set_quality(r, render.quality_preset(.medium))` from its `draw` hook, and can keep the choice with [eng.quality](../quality/README.md).
 
@@ -24,6 +24,8 @@ Scenes may use the built-in meshes and `.glb` or `.lasset` files: from `cooked/`
 | `<standalone>.exe` | the game's own executable, when the project's `editor.standalone` names one of its outputs |
 | `<Name>.exe`, `game\game.dll`, `.compiler` | otherwise: this player and the game's DLL (checked to come from the same compiler) |
 | `<Name>.lproject`, every `.lscene` | the project, at the same relative paths |
-| `cooked\<path>.lasset` | each file asset the scenes name, converted; sources are not shipped |
+| `cooked\<path>.lasset` | each file asset and texture the scenes name, converted; sources are not shipped |
+| `<path>.lmat` | each material file the scenes name, as it is, with its textures in `cooked\` |
+| `materials\materials.dll` | the project's material library, when it builds one |
 
 `python tools/package/check.py` packages Arena (own executable), Spin without `standalone` (player and DLL), Spin with an imported model, and a project made by File > New Project, runs each package from a folder away from the engine (headless digests equal the player's in the project) and in a window under Vulkan validation.

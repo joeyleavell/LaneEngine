@@ -3,7 +3,7 @@
   python tools/package/check.py
 
 Arena: its own executable. Spin with no "standalone": the engine player and game.dll.
-Spin with an imported .glb in its scene: the asset is cooked, the source is not shipped.
+Spin with an imported .glb in its scene, a material file and a scene texture: the asset is cooked, the source is not shipped.
 A project made by the editor's File > New Project (editor.exe --new-project): its own executable.
 Each package runs headless (the same digest as the engine player in the project) and in a
 window under Vulkan validation. Needs lane-out/player/player.exe built (lane build --target player)."""
@@ -12,8 +12,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
+import zlib
 
 engine = Path(__file__).resolve().parents[2]
 player = engine / "lane-out/player/player.exe"
@@ -66,6 +68,15 @@ def no_standalone(dest):
     f.write_text(re.sub(r'"standalone": "[^"]*", ', "", f.read_text()))
 
 
+def png(w, h, rgb):
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress((b"\0" + bytes(rgb) * w) * h)) + chunk(b"IEND", b""))
+
+
+PNG = png(8, 8, (128, 128, 255))
+
+
 def with_model(dest):
     no_standalone(dest)
     (dest / "assets").mkdir()
@@ -76,6 +87,14 @@ def with_model(dest):
     s["meshes"].append({"asset": len(s["assets"]) - 1, "asset_mesh": 0, "bounds": [0, 0, 0, 1]})
     s["entities"].append({"name": "Model", "parent": -1, "position": [0, 2.5, 0], "scale": 1,
                           "mesh": len(s["meshes"]) - 1, "material": 0})
+    # a material file with a texture, and a texture a scene material reads itself
+    for name in ("paint_color.png", "paint_n.png", "map.png"):
+        (dest / "assets" / name).write_bytes(PNG)
+    (dest / "assets/paint.lmat").write_text(json.dumps({
+        "version": 1, "base_color": {"factor": [1, 0.5, 0.2, 1], "texture": "assets/paint_color.png"},
+        "normal": {"texture": "assets/paint_n.png", "scale": 1}}))
+    for kind, path in (("material", "assets/paint.lmat"), ("texture", "assets/map.png")):
+        s["assets"].append({"kind": kind, "path": path, "bounds": [0, 0, 0, 1]})
     scene.write_text(json.dumps(s, indent=1))
 
 
@@ -90,7 +109,8 @@ with tempfile.TemporaryDirectory(prefix="Package check ") as t:
         assert code == 0 and "Loaded new_game" in text, f"New Project failed\n{text}"
         check("New Game", made, tmp, "new_game.exe", ["scenes/main.lscene"])
         check("Spin model", copy_game("spin", tmp, with_model, "spin model"), tmp, "Spin.exe",
-              ["cooked/assets/textures.glb.lasset"])
+              ["cooked/assets/textures.glb.lasset", "assets/paint.lmat", "cooked/assets/paint_color.png.lasset",
+               "cooked/assets/paint_n.png.lasset", "cooked/assets/map.png.lasset"])
     finally:
         for p in tmp.glob("* project"):
             subprocess.run([lane, "request", p, "stop"], capture_output=True, timeout=30)
