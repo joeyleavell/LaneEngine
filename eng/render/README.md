@@ -244,6 +244,51 @@ At a million objects the LOD split is about 44,600 / 300 / 2,200 / 266,500 draws
 - **The CPU's frame does not depend on the scene.** It is the same work with culling on or off, at 100,000 objects or a million: 1024 object updates, the 2D overlay, the header, submit and present, ≈0.2–0.3 ms. (The spread between rows is noise from the machine; it does not follow the mode or the count.) Loading a million objects is one copy: ≈3–4 ms.
 - **Validated.** `samples/culling` (1M objects, and `--bench` at 100,000 through all three modes) runs clean under the validation layer with synchronization validation.
 
+### Skinned meshes
+
+A character is skinned **once per frame, in one compute pass**, into vertex ranges of its own.
+Every later pass draws those as it draws any mesh. The alternative, skinning in each vertex
+stage, would repeat the work in the G-buffer, four sun cascades, every local shadow view and
+picking, and twice more for the previous frame's position. It would also need a skinned variant
+of every one of those shaders, and of every material's. The price is memory: 24 bytes per skinned
+vertex, per character.
+
+**Data.** Each skinned *instance* of a mesh owns a mesh row and a vertex range:
+
+| Table | Added | |
+|---|---|---|
+| `positions` | `2 x MAX_SKINNED_VERTICES` after the static vertices | this frame's positions, then last frame's: the previous position of vertex v is at `v + MAX_SKINNED_VERTICES` |
+| `attrs` | `MAX_SKINNED_VERTICES` | the normal skinned, the UV copied |
+| `meshes` | rows from `FIRST_SKINNED_MESH` | the source mesh's LODs and index ranges, its own vertex offset, and bounds the pass rewrites each frame |
+| `skin_weights` | 8 B per vertex of a skinned source mesh | four joints (u8) and four weights (unorm8, summing to 255) |
+| upload slot | palettes, jobs, groups | 48 B per joint (a 3x4 matrix), 96 B per job, 4 B per 64 vertices |
+
+Because the instance has its own mesh row, culling, LOD choice, indirect draws, shadows, the
+selection outline and picking work on it unchanged. `MAX_SKINNED_VERTICES` is 2,097,152 (48 MB):
+100 characters of 20,000 vertices, or 1,000 of 2,000.
+
+**The pass** (`shaders/skinning/skin.lane`) runs after the object updates and before culling. A
+workgroup takes 64 vertices of one job. For each it moves the current position to the previous
+range, writes the new one, and the first also writes the mesh row's bounds.
+
+**Motion vectors.** The G-buffer's vertex stage takes the previous position from the previous
+range, and the previous object transform as for any object, so both a walk cycle and the
+character's own movement reach the velocity target. On a spawn or a cut (`cut = true`) previous
+is set to current: no streak. A paused character is skinned one frame more, to make the two equal,
+then costs nothing.
+
+**Bounds.** Both ranges are quantized in one cube, the union of this pose's bounds and the last
+one's. It is what culling and the local shadows' staleness test see.
+
+**With no skinned mesh** in a frame the pass is not in the graph, and the frame is the one it was.
+
+```lane
+let (id, ok) = render.add_skinned(&r, mesh);                 // load time or in a frame: a mesh row to draw with
+let (first, rows) = render.reserve_palette(&r, joints);      // each frame it moves: 3 x f32x4 per joint, write in place
+render.skin(&r, id, first, bounds, object_row, cut);
+render.remove_skinned(&r, id);
+```
+
 ## Lights and shadows
 
 `render.add_light(&r, data.point_light(pos, radius, color, intensity))` appends a light (`data.spot_light(pos, radius, dir, color, intensity, inner, outer)` a spot), `render.set_light(&r, row, l)` changes one, `render.remove_light(&r, row)` hides it (the row stays; the CPU keeps no free list) and `render.set_light_count` sets how many rows are live. Each is a row update in the frame's slot, applied by `apply_lights` at the start of the frame, as objects are. `render.set_sun(&r, toward, color, intensity)` sets the sun (a header field), and `render.set_lighting(&r, render.Lighting{ .. })` the rest: the sky color (where nothing was drawn) and the ambient light's color and intensity (sRGB RGBA8 `u32`s, as `Desc.background`; struct fields cannot default to vectors), the exposure (scales the lit color before its shoulder, not the sky), shadows on or off, the shadow distance, the split lambda, and the clusters' depth range. The defaults light the frame as it always was (ambient white at 1, exposure 1). `clear_scene` keeps the light rows; `set_light_count(&r, 0)` drops them. Lit frames: every frame in a window that draws a scene, and `render.Desc{ lit = true }` without one (`readback` too: `render.lit_pixels`).

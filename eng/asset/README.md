@@ -146,6 +146,22 @@ Level m is `max(width >> m, 1)` × `max(height >> m, 1)` texels: `ceil(w / 4) ×
 - **BC5** of a normal map: X and Y of the tangent-space normal (glTF's R and G), as unorm; Z is rebuilt (`sqrt(1 − x² − y²)`).
 - **BC7 linear** preserves occlusion in R, roughness in G and metallic in B. A shared ORM image takes one texture. A separate occlusion map uses its red channel.
 
+**8-15. skeletal animation** (none of them, or as needed; the records are
+[`eng.anim`](../anim/README.md)'s, whose README says what they mean):
+
+| Kind | Element | |
+|---|---|---|
+| 8 weights | `u32x2` | per vertex of a skinned mesh: joints u8 x 4 (in the mesh's skin), weights unorm8 x 4 summing to 255. A mesh's start at `mesh.first_weight` |
+| 9 joints | `anim.Joint` (64 B) | the skeleton, parents first |
+| 10 skins | `anim.Skin` (64 B) | a mesh names its skin with `mesh.skin` (index + 1; 0: static) |
+| 11 skin_joints | `anim.SkinJoint` (80 B) | at most 256 per skin |
+| 12 clips | `anim.Clip` (32 B) | |
+| 13 tracks | `anim.Track` (24 B) | one per joint per clip |
+| 14 rotations | `u32x2` | snorm16 x 4 quaternions |
+| 15 vectors | `f32x3` | translations and scales |
+
+The names of joints and clips are in section **16 names** (bytes).
+
 ### Loading and validation
 
 `asset.open(bytes)` checks, before anything is used: the header's size, magic, version and converter; the file size; the section table's bounds; every section's kind (known, not repeated), alignment, range inside the file, and size against its count; the required sections' counts against the header, and the textures section's presence and count against `texture_count`; every mesh's vertex range, index range, LOD ranges (inside the mesh's), index counts (multiples of 3), material, LOD count and bounds (finite, positive radius); **every index against its mesh's vertex count** (an SPMD pass, so a corrupt file can never make the GPU read outside a mesh); every instance's mesh and material; every texture's format, size (1..16384), mip count (1..16 and no more than its size has), and **every level's blocks inside the textures section, past the records, 16-aligned**; every material's maps (at most `texture_count`) and sampler mode (below 32). A failure is an `asset.Error` (`bad_texture` for the textures), never a crash: the tests cut converted files at every length and flip bytes all over their header, table and records, textures and materials included.

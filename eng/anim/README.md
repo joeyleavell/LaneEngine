@@ -1,0 +1,79 @@
+# eng.anim
+
+Skeletal animation on the CPU: skeletons, clips, crossfades, and the joint palettes the
+renderer's [skinning pass](../render/README.md#skinned-meshes) reads. Plain functions on plain
+data. No GPU, no scene, no allocation while running.
+
+```lane
+let rig = anim.rig_of(&loaded.asset);                       // eng.asset: skeleton, skins and clips, as views
+var p = anim.Playback{ .. };
+anim.play(&p, anim.find_clip(&rig, "Walk"), 0.0);
+...
+anim.advance(&p, &rig, dt);                                 // once per fixed step
+anim.play(&p, run, 0.25);                                   // crossfade over a quarter of a second
+...
+anim.pose(&rig, &binding, p, scratch, models);              // joint transforms in the model's space
+let bounds = anim.palette(&rig, skin, models, out);         // 3x4 matrices for the GPU, and where the mesh is
+```
+
+## Data
+
+A `Rig` is views into a loaded [`.lasset`](../asset/README.md) (or into arrays a test makes):
+
+| Table | Element | |
+|---|---|---|
+| `joints` | `Joint`, 64 B | parent (always an earlier joint, or `NONE`), name, rest translation, rotation, scale |
+| `skins` | `Skin`, 64 B | a range of `skin_joints`, and the matrix from the model's space back to the mesh's |
+| `skin_joints` | `SkinJoint`, 80 B | inverse bind matrix, joint index, and a sphere around every vertex the joint moves (in the joint's space) |
+| `clips` | `Clip`, 32 B | name, duration, frames, frames per second, first track; one track per joint |
+| `tracks` | `Track`, 24 B | the first key and the key count of the rotation, translation and scale channels |
+| `rotations` | `u32x2` | unit quaternions, snorm16 x 4, neighbours on the same side (no sign test when sampling) |
+| `vectors` | `f32x3` | translations and scales |
+
+- **Clips are resampled** to a fixed rate at import (30 per second; the rate is adjusted so the
+  last frame falls on the clip's end). Sampling a joint is two loads and a blend, with no key
+  search, whatever interpolation the source used. A step key becomes a ramp one frame long.
+- **A channel has 0, 1 or `frames` keys.** 1: constant. 0: the clip does not animate it (it is
+  constant and equal to the source skeleton's rest), so the *target's* rest is used. That is how a
+  walk made for one character keeps another's bone lengths.
+- **A mesh's space.** A skinned vertex is `to_mesh * model[joint] * inverse_bind * v`, blended by
+  weight. `to_mesh` undoes the instance's own transform, so a skinned mesh is an ordinary object
+  with an ordinary transform, and without animation it draws in its bind pose.
+
+## Clips from other files
+
+Mixamo's "without skin" files hold a skeleton and a clip and no mesh. `bind(target, source, out)`
+matches the source's joints to the target's by name, ignoring any namespace (`mixamorig:Hips`
+matches `Hips` and `mixamorig1:Hips`), and gives each target joint its track or `NONE` (rest). It
+returns how many matched. This is not retargeting: clips are expected to be made for the same
+skeleton, or one with the same rest rotations.
+
+## Playback
+
+`Playback` is a small value (clip, time, the clip it fades from and its time, the fade, speed,
+flags). It holds no pointers, so a game keeps it in its own state: snapshots, replays and digests
+get it for free. `advance` uses only f32 additions, so equal steps give equal bits. `pose` uses
+no transcendental functions, and Lane's floats are the same on every target.
+
+A crossfade blends local transforms, not matrices: translation and scale linearly, rotation by
+nlerp along the shorter arc. Both clips keep playing during it. Starting a third clip during a
+fade fades from the one that was coming in.
+
+## Many characters
+
+`pose_many` samples characters that share a rig a gang at a time: a lane per character, the
+joints in order. Every lane does the same work whatever its clip or time, so there is nothing to
+branch on. `pose` is the same function with one character, and a test holds the two equal bit for
+bit.
+
+## Bounds
+
+A blended vertex is a weighted average of where each of its joints would put it. Each of those
+points is inside that joint's sphere, moved by the joint. So the box around the moved spheres of a
+skin's joints contains every vertex, in every pose, with no per-vertex work. It is looser than a
+tight box by about a limb's thickness.
+
+## Not here
+
+IK, blend trees, additive layers, morph targets, ragdolls and retargeting between skeletons of
+different proportions.
