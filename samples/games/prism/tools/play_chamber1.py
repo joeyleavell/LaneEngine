@@ -45,9 +45,8 @@ class Editor:
         line = b""
         while not line.endswith(b"\n"):
             chunk = self.f.read(1 << 16)
-            if not chunk:
-                time.sleep(0.005)
-                continue
+            if not chunk:   # the pipe is closed: the editor is gone, not slow
+                raise RuntimeError("%s: the editor went away%s" % (command, " (exit code %s)" % self.proc.wait(5) if self.proc else ""))
             line += chunk
         reply = json.loads(line)
         assert reply["id"] == rid, reply["id"]
