@@ -1,0 +1,593 @@
+// samples/particles: eng.particles by itself, with no window and no renderer.
+//
+//   particles --sheet FILE.lfx OUT.png [--seconds S] [--distance D] [--height H] [--moving]
+//       eight moments of an effect in one image, in reading order, S/8 seconds apart
+//   particles --bench
+//       simulation and sort at 10k, 100k and 1M particles: GPU timestamps, after a warm-up,
+//       medians; then reads the sorted list back and checks it
+//   --validation   the Vulkan validation layer (VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
+//                  for synchronization too); its messages go to the output
+
+import std.mem;
+import std.io;
+import std.os;
+import std.str;
+import std.fs;
+import std.time;
+import std.gpu;
+import eng.particles;
+import eng.particles.data as pdata;
+import eng.render.camera;
+import eng.tooling;
+
+struct App
+{
+    dev: *gpu.Device,
+    timeline: gpu.Semaphore,
+    value: u64,
+}
+
+fn say(app: *App, what: []const u8, e: gpu.Error) -> bool
+{
+    if (e == .ok) { return true; }
+    io.print(f"{what}: {gpu.describe(e)} ({gpu.message(app.dev)})\n");
+    return false;
+}
+
+fn submit(app: *App, cmd: gpu.CommandBuffer) -> bool
+{
+    app.value += 1;
+    let done: [1]gpu.Signal = [{ semaphore = app.timeline, value = app.value }];
+    return say(app, "submit", gpu.submit(app.dev, cmd, [], done[..]));
+}
+
+fn wait_for(app: *App, value: u64) -> bool
+{
+    return say(app, "wait", gpu.wait(app.dev, app.timeline, value, 20000000000));
+}
+
+fn view_at(eye: f32x3, target: f32x3, width: u32, height: u32) -> pdata.View
+{
+    let look = camera.look_at(eye, target, f32x3(0.0, 1.0, 0.0));
+    let forward = normalize(target - eye);
+    let right = normalize(cross(forward, f32x3(0.0, 1.0, 0.0)));
+    return {
+        view_proj = camera.perspective(0.9, f32(width) / f32(height), 0.1) * look,
+        eye = f32x4(eye, 1.0),
+        right = f32x4(right, 0.0),
+        up = f32x4(cross(right, forward), 0.0),
+        size = u32x2(width, height),
+        ..
+    };
+}
+
+// ---------------------------------------------------------------------------
+// The bench
+
+const BATCH: u32 = 8;     // frames in a command buffer: the GPU never waits for the CPU
+const BATCHES: u32 = 2;   // command buffers in flight
+const STAMPS: u32 = 4;
+const WARM: u32 = 25;     // batches: the pool fills (150 ticks) and the clocks rise
+const MEASURED: u32 = 200;
+
+struct Samples
+{
+    step: []f64,
+    cull: []f64,
+    sort: []f64,
+    all: []f64,
+    count: u32,
+}
+
+fn median(v: []f64) -> (f64, f64)
+{
+    // the few hundred values here need no better sort
+    for (i in 1..len(v))
+    {
+        let x = v[i];
+        var j = i;
+        while (j > 0 && v[j - 1] > x) { v[j] = v[j - 1]; j -= 1; }
+        v[j] = x;
+    }
+    return (v[len(v) / 2], v[len(v) * 95 / 100]);
+}
+
+fn bench_layer(alive: u32, curl: bool) -> particles.LayerDesc
+{
+    var l = particles.default_layer();
+    // 16 emitters, two seconds a life: births and deaths every tick
+    l.rate = f32(alive) / 32.0;
+    l.row.life = f32x2(2.0, 2.0);
+    l.row.shape = .box;
+    l.row.extent = f32x3(1.5);
+    l.row.spread = 3.14159265;
+    l.row.speed = f32x2(0.0, 0.3);
+    l.row.drag = 0.5;
+    l.row.gravity = f32x3(0.0, 0.1, 0.0);
+    if (curl)
+    {
+        l.row.curl = 2.0;
+        l.row.curl_scale = 0.8;
+    }
+    return l;
+}
+
+fn bench_one(app: *App, arena: *mem.Arena, count: u32, curl: bool) -> bool
+{
+    let dev = app.dev;
+    // a page is kept a tick or two past its last death, and each emitter's oldest and newest
+    // pages are part empty
+    let room = count + count / 33 + 16 * 3 * pdata.PAGE;
+    var s = particles.create(arena, { particles = room, effects = 1, sources = 16, .. });
+    let e = &mem.alloc(arena, particles.Effect, 1)[0];
+    e.count = 1;
+    e.layers[0] = bench_layer(count, curl);
+    particles.set_effect_name(e, "bench");
+    let fx = particles.add_effect(&s, e);
+    for (k in u32(0)..16)
+    {
+        let x = f32(k % 4) * 3.0 - 4.5;
+        let z = f32(k / 4) * 3.0 - 4.5;
+        particles.start(&s, fx, particles.at(f32x3(x, 0.0, z)));
+    }
+    let slots = BATCH * BATCHES;
+    let (made, ok) = particles.create_gpu(dev, &s, slots);
+    var g = made;
+    defer particles.destroy_gpu(&g);
+    if (!ok) { io.print(f"particles: {gpu.message(dev)}\n"); return false; }
+    // everything in view: the most the sort can get
+    let view = view_at(f32x3(0.0, 5.0, 19.0), f32x3(0.0), 1920, 1080);
+
+    var cmds: [BATCHES]gpu.CommandBuffer = undefined;
+    var stamps: [BATCHES]gpu.Timestamps = undefined;
+    var ends: [BATCHES]u64 = [0, 0];
+    for (k in 0..BATCHES)
+    {
+        let (c, e1) = gpu.create_command_buffer(dev);
+        let (t, e2) = gpu.create_timestamps(dev, BATCH * STAMPS);
+        if (!say(app, "commands", e1) || !say(app, "timestamps", e2)) { return false; }
+        cmds[k] = c;
+        stamps[k] = t;
+    }
+    let n = u64(MEASURED * BATCH);
+    var t = Samples{
+        step = mem.alloc(arena, f64, n),
+        cull = mem.alloc(arena, f64, n),
+        sort = mem.alloc(arena, f64, n),
+        all = mem.alloc(arena, f64, n),
+        count = 0,
+    };
+    let cpu = mem.alloc(arena, f64, n);
+    var cpu_count: u32 = 0;
+    let period = f64(gpu.properties(dev).timestamp_ns) / 1000.0;
+    var raw: [BATCH * STAMPS]u64 = undefined;
+    for (b in 0..WARM + MEASURED + BATCHES)
+    {
+        let k = b % BATCHES;
+        if (ends[k] != 0)
+        {
+            if (!wait_for(app, ends[k])) { return false; }
+            let read = gpu.read_timestamps(dev, stamps[k], raw[..]);
+            if (b - BATCHES >= WARM && read)
+            {
+                for (f in 0..BATCH)
+                {
+                    let a = raw[f * STAMPS];
+                    let c = raw[f * STAMPS + 1];
+                    let d = raw[f * STAMPS + 2];
+                    let z = raw[f * STAMPS + 3];
+                    t.step[t.count] = f64(c - a) * period;
+                    t.cull[t.count] = f64(d - c) * period;
+                    t.sort[t.count] = f64(z - d) * period;
+                    t.all[t.count] = f64(z - a) * period;
+                    t.count += 1;
+                }
+            }
+        }
+        let cmd = cmds[k];
+        gpu.begin(dev, cmd, .once);
+        gpu.reset_timestamps(dev, cmd, stamps[k]);
+        for (f in 0..BATCH)
+        {
+            let t0 = time.now_ns();
+            let ticks = particles.begin_frame(&s, 1.0 / 60.0);
+            particles.record(
+                &g,
+                &s,
+                cmd,
+                k * BATCH + f,
+                ticks,
+                view,
+                { stamps = stamps[k], first = f * STAMPS },
+            );
+            if (b >= WARM && b < WARM + MEASURED)
+            {
+                cpu[cpu_count] = f64(time.now_ns() - t0) / 1000.0;
+                cpu_count += 1;
+            }
+        }
+        gpu.end(dev, cmd);
+        if (!submit(app, cmd)) { return false; }
+        ends[k] = app.value;
+    }
+    if (!wait_for(app, app.value)) { return false; }
+    let (drawn, right) = check_list(app, &g, &s);
+    let (step, step95) = median(t.step[0..u64(t.count)]);
+    let (cull, cull95) = median(t.cull[0..u64(t.count)]);
+    let (sort, sort95) = median(t.sort[0..u64(t.count)]);
+    let (all, all95) = median(t.all[0..u64(t.count)]);
+    let (host, host95) = median(cpu[0..u64(cpu_count)]);
+    io.print(f"{drawn} drawn of {s.desc.particles} slots, curl ");
+    io.print(select(curl, "on ", "off"));
+    io.print(
+        f": step {step:.1} us, cull and pack {cull:.1}, sort {sort:.1}, all {all:.1} (95%: {step95:.1}, {cull95:.1}, {sort95:.1}, {all95:.1}); CPU {host:.1} us (95%: {host95:.1}); {particles.gpu_bytes(&g) / 1024} KiB; dropped {s.stats.dropped}, {t.count} frames, list ",
+    );
+    io.print(select(right, "right\n", "WRONG\n"));
+    for (k in 0..BATCHES)
+    {
+        gpu.destroy_command_buffer(dev, cmds[k]);
+        gpu.destroy_timestamps(dev, stamps[k]);
+    }
+    return right;
+}
+
+// Reads the last frame's list back: ascending keys, each slot once, equal keys in slot order,
+// and as many as there are living particles (all are in view).
+fn check_list(app: *App, g: *particles.Gpu, s: *const particles.System) -> (u32, bool)
+{
+    let dev = app.dev;
+    let n = u64(s.desc.particles) * 4;
+    let (back, e) = gpu.create_buffer(
+        dev,
+        {
+            size = n * 2 + 256 + u64(s.desc.particles) * size_of(pdata.Motion),
+            usage = { copy_dst = 1, .. },
+            memory = .readback,
+            name = "check",
+            ..
+        },
+    );
+    let (cmd, e2) = gpu.create_command_buffer(dev);
+    if (!say(app, "readback", e) || !say(app, "commands", e2)) { return (0, false); }
+    let args = gpu.range(back, 0, size_of(pdata.Args));
+    let keys = gpu.range(back, 256, n);
+    let slots = gpu.range(back, 256 + n, n);
+    let motion = gpu.range(back, 256 + 2 * n, u64(s.desc.particles) * size_of(pdata.Motion));
+    gpu.begin(dev, cmd, .once);
+    gpu.copy_buffer(dev, cmd, g.args, args);
+    gpu.copy_buffer(dev, cmd, g.keys[0], keys);
+    gpu.copy_buffer(dev, cmd, g.slots[0], slots);
+    gpu.copy_buffer(dev, cmd, g.motion, motion);
+    gpu.barrier(
+        dev,
+        cmd,
+        [
+            {
+                src_stages = { copy = 1, .. },
+                src_access = { copy_write = 1, .. },
+                dst_stages = { host = 1, .. },
+                dst_access = { host_read = 1, .. },
+            },
+        ],
+        [],
+    );
+    gpu.end(dev, cmd);
+    if (!submit(app, cmd) || !wait_for(app, app.value)) { return (0, false); }
+    let drawn = gpu.values(dev, args, pdata.Args)[0].drawn;
+    let k = gpu.values(dev, keys, u32);
+    let p = gpu.values(dev, slots, u32);
+    let m = gpu.values(dev, motion, pdata.Motion);
+    var good = drawn <= s.desc.particles;
+    var sum: u64 = 0;
+    for (i in 0..min(drawn, s.desc.particles))
+    {
+        if (p[i] >= s.desc.particles) { good = false; break; }
+        if (i > 0 && (k[i] < k[i - 1] || (k[i] == k[i - 1] && p[i] <= p[i - 1]))) { good = false; }
+        sum += u64(p[i]) + 1;
+    }
+    var living: u32 = 0;
+    var want: u64 = 0;
+    for (i in 0..s.desc.particles)
+    {
+        let row = &s.pages[i / pdata.PAGE].row;
+        if (row.source != 0 && i % pdata.PAGE < row.used && m[i].life > 0.0)
+        {
+            living += 1;
+            want += u64(i) + 1;
+        }
+    }
+    gpu.destroy_command_buffer(dev, cmd);
+    gpu.destroy_buffer(dev, back);
+    return (drawn, good && living == drawn && sum == want);
+}
+
+// ---------------------------------------------------------------------------
+// The sheet
+
+const TILE_W: u32 = 480;
+const TILE_H: u32 = 360;
+const COLUMNS: u32 = 4;
+const TILES: u32 = 8;
+
+struct SheetArgs
+{
+    file: []const u8,
+    out: []const u8,
+    seconds: f32,
+    distance: f32,
+    height: f32,
+    moving: bool,
+}
+
+fn half_to_float(h: u32) -> f32
+{
+    if ((h & 0x7FFF) < 0x400 || h >= 0x8000) { return 0.0; }
+    return bitcast(f32, ((h & 0x7FFF) << 13) + 0x38000000);
+}
+
+fn tone(x: f32) -> u32
+{
+    let y = x / (1.0 + x);
+    return u32(clamp(pow(y, 1.0 / 2.2), 0.0, 1.0) * 255.0 + 0.5);
+}
+
+fn sheet(app: *App, arena: *mem.Arena, a: SheetArgs) -> bool
+{
+    let dev = app.dev;
+    let (source, e) = fs.read_file(arena, a.file);
+    if (e != .ok) { io.print(f"{a.file}: {fs.describe(e)}\n"); return false; }
+    let x = &mem.alloc(arena, particles.Lfx, 1)[0];
+    var why = str.builder(arena, 512);
+    if (!particles.read_lfx(arena, source, x, &why))
+    {
+        io.print(f"{a.file}: {str.text(&why)}\n");
+        return false;
+    }
+    particles.set_effect_name(&x.effect, a.file);
+    var s = particles.create(arena, { particles = 131072, effects = 1, sources = 16, .. });
+    let h = particles.start(&s, particles.add_effect(&s, &x.effect), particles.at(f32x3(0.0)));
+    let (made, ok) = particles.create_gpu(dev, &s, 1);
+    var g = made;
+    defer particles.destroy_gpu(&g);
+    if (!ok) { io.print(f"particles: {gpu.message(dev)}\n"); return false; }
+
+    let width = TILE_W * COLUMNS;
+    let height = TILE_H * (TILES / COLUMNS);
+    let (image, e1) = gpu.create_image(
+        dev,
+        {
+            format = .rgba16_float,
+            usage = { color_target = 1, copy_src = 1, .. },
+            width = width,
+            height = height,
+            name = "sheet",
+            ..
+        },
+    );
+    let (back, e2) = gpu.create_buffer(
+        dev,
+        {
+            size = u64(width) * u64(height) * 8,
+            usage = { copy_dst = 1, .. },
+            memory = .readback,
+            name = "sheet pixels",
+            ..
+        },
+    );
+    gpu.check_pipeline(sprite_vs, sprite_fs);
+    let targets: [1]gpu.ColorTarget = [
+        {
+            format = .rgba16_float,
+            blend = true,
+            src_color = .one,
+            dst_color = .one_minus_src_alpha,
+            ..
+        },
+    ];
+    let (pipeline, e3) = gpu.create_graphics_pipeline(
+        dev,
+        {
+            vs = { code = gpu.spirv(sprite_vs), entry = gpu.stage_info(sprite_vs).name },
+            fs = { code = gpu.spirv(sprite_fs), entry = gpu.stage_info(sprite_fs).name },
+            colors = targets[..],
+            cull = .none,
+            name = "debug sprites",
+            ..
+        },
+    );
+    let (cmd, e4) = gpu.create_command_buffer(dev);
+    if (!say(app, "image", e1) || !say(app, "readback", e2) || !say(app, "sprites", e3))
+    {
+        return false;
+    }
+    if (!say(app, "commands", e4)) { return false; }
+    defer gpu.destroy_image(dev, image);
+    defer gpu.destroy_buffer(dev, back);
+    defer gpu.destroy_pipeline(dev, pipeline);
+    defer gpu.destroy_command_buffer(dev, cmd);
+
+    let every = max(u32(round(a.seconds * 60.0 / f32(TILES))), 1);
+    let view = view_at(
+        f32x3(0.0, a.height + a.distance * 0.2, a.distance),
+        f32x3(0.0, a.height, 0.0),
+        TILE_W,
+        TILE_H,
+    );
+    for (tick in u32(1)..every * TILES + 1)
+    {
+        if (a.moving)
+        {
+            let t = f32(tick) / 60.0;
+            particles.move(&s, h, particles.at(f32x3(cos(t * 3.0) * 1.5, 0.0, sin(t * 3.0) * 1.5)));
+        }
+        gpu.begin(dev, cmd, .once);
+        particles.record(&g, &s, cmd, 0, particles.begin_frame(&s, 1.0 / 60.0), view, { .. });
+        if (tick % every == 0)
+        {
+            let tile = tick / every - 1;
+            gpu.barrier(
+                dev,
+                cmd,
+                [],
+                [
+                    {
+                        image = image,
+                        src_stages = { color_output = 1, .. },
+                        src_access = { color_write = 1, .. },
+                        dst_stages = { color_output = 1, .. },
+                        dst_access = { color_read = 1, color_write = 1, .. },
+                        old_layout = select(tile == 0, gpu.Layout.discard, gpu.Layout.target),
+                        new_layout = .target,
+                        ..
+                    },
+                ],
+            );
+            let colors: [1]gpu.Attachment = [
+                {
+                    image = image,
+                    load = select(tile == 0, gpu.Load.clear, gpu.Load.load),
+                    clear = f32x4(0.05, 0.06, 0.08, 1.0),
+                    ..
+                },
+            ];
+            gpu.begin_rendering(
+                dev,
+                cmd,
+                { width = width, height = height, colors = colors[..], .. },
+            );
+            let px = (tile % COLUMNS) * TILE_W;
+            let py = (tile / COLUMNS) * TILE_H;
+            gpu.set_viewport(
+                dev,
+                cmd,
+                { x = f32(px), y = f32(py), width = f32(TILE_W), height = f32(TILE_H), .. },
+            );
+            // (a line of clear color between the tiles)
+            gpu.set_scissor(dev, cmd, bitcast(i32, px), bitcast(i32, py), TILE_W - 2, TILE_H - 2);
+            gpu.bind_pipeline(dev, cmd, pipeline);
+            var push = gpu.push_constants(
+                sprite_vs,
+                particles.view_buffer(&g, &s, 0),
+                particles.sorted(&g),
+                g.pages,
+                g.layers,
+                g.motion,
+                g.looks,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.draw_indirect(dev, cmd, particles.draw_args(&g), 1, 16);
+            gpu.end_rendering(dev, cmd);
+            io.print(f"{f32(tick) / 60.0:.2} s: {s.stats.pages} pages, {s.stats.born} born\n");
+        }
+        if (tick == every * TILES)
+        {
+            gpu.barrier(
+                dev,
+                cmd,
+                [],
+                [
+                    {
+                        image = image,
+                        src_stages = { color_output = 1, .. },
+                        src_access = { color_write = 1, .. },
+                        dst_stages = { copy = 1, .. },
+                        dst_access = { copy_read = 1, .. },
+                        old_layout = .target,
+                        new_layout = .copy_src,
+                        ..
+                    },
+                ],
+            );
+            gpu.copy_image_to_buffer(dev, cmd, image, back, { .. });
+            gpu.barrier(
+                dev,
+                cmd,
+                [
+                    {
+                        src_stages = { copy = 1, .. },
+                        src_access = { copy_write = 1, .. },
+                        dst_stages = { host = 1, .. },
+                        dst_access = { host_read = 1, .. },
+                    },
+                ],
+                [],
+            );
+        }
+        gpu.end(dev, cmd);
+        if (!submit(app, cmd) || !wait_for(app, app.value)) { return false; }
+    }
+    let halves = gpu.values(dev, back, u32);
+    let rgba = mem.alloc(arena, u32, u64(width) * u64(height));
+    for (i in 0..len(rgba))
+    {
+        let r = half_to_float(halves[i * 2] & 0xFFFF);
+        let gr = half_to_float(halves[i * 2] >> 16);
+        let b = half_to_float(halves[i * 2 + 1] & 0xFFFF);
+        rgba[i] = tone(r) | (tone(gr) << 8) | (tone(b) << 16) | 0xFF000000;
+    }
+    let png = tooling.encode_png(arena, rgba, width, height, width, 1, false);
+    let w = fs.write_file(a.out, png);
+    if (w != .ok) { io.print(f"{a.out}: {fs.describe(w)}\n"); return false; }
+    var line = str.builder(arena, 512);
+    particles.full_text(&s, &line);
+    io.print(str.text(&line));
+    return true;
+}
+
+fn number(s: []const u8, fallback: f32) -> f32
+{
+    let (v, ok) = str.parse_float(s);
+    return select(ok, f32(v), fallback);
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(1 << 32);
+    defer mem.arena_release(&arena);
+    let args = os.args(&arena);
+    var validation = false;
+    var measure = false;
+    var a = SheetArgs{ seconds = 2.0, distance = 6.0, height = 1.0, .. };
+    for (i in 0..len(args))
+    {
+        let more = len(args) - i - 1;
+        if (str.equal(args[i], "--validation")) { validation = true; }
+        if (str.equal(args[i], "--bench")) { measure = true; }
+        if (str.equal(args[i], "--moving")) { a.moving = true; }
+        if (str.equal(args[i], "--sheet") && more >= 2)
+        {
+            a.file = args[i + 1];
+            a.out = args[i + 2];
+        }
+        if (str.equal(args[i], "--seconds") && more >= 1) { a.seconds = number(args[i + 1], 2.0); }
+        if (str.equal(args[i], "--distance") && more >= 1)
+        {
+            a.distance = number(args[i + 1], 6.0);
+        }
+        if (str.equal(args[i], "--height") && more >= 1) { a.height = number(args[i + 1], 1.0); }
+    }
+    if (!measure && len(a.file) == 0)
+    {
+        io.print(
+            "particles --sheet FILE.lfx OUT.png [--seconds S] [--distance D] [--height H] [--moving]\n",
+        );
+        io.print("particles --bench\n");
+        return 2;
+    }
+    let (dev, e) = gpu.create_device(&arena, { validation = validation, .. });
+    var app = App{ dev = dev, .. };
+    if (!say(&app, "GPU", e)) { return 1; }
+    defer gpu.destroy_device(dev);
+    let (timeline, e2) = gpu.create_timeline(dev, 0);
+    if (!say(&app, "timeline", e2)) { return 1; }
+    app.timeline = timeline;
+    if (len(a.file) > 0) { return select(sheet(&app, &arena, a), i32(0), i32(1)); }
+    io.print(f"GPU: {gpu.properties(dev).name}\n");
+    let counts: [3]u32 = [10000, 100000, 1000000];
+    for (k in 0..3)
+    {
+        if (!bench_one(&app, &arena, counts[k], false)) { return 1; }
+        if (!bench_one(&app, &arena, counts[k], true)) { return 1; }
+    }
+    return 0;
+}
