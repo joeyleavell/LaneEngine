@@ -257,7 +257,7 @@ let (hand, ok) = scene.bone_transform(&w, character, "RightHand");   // or only 
 - **Scale** is the parent's, whatever units the skeleton is in; a clip that scales the bone scales
   what is on it by as much.
 - **Who places it.** The GPU, which animates the character, also places what is only drawn: an
-  entity with nothing but meshes on it and under it. One with a light, sound, collider or fog, or
+  entity with nothing but meshes on it and under it. One with a light, sound, collider, fog or particles, or
   with a character or another bone under it, is placed by the CPU, which samples its joint and
   those above it whenever the pose changes. The scene picks, and picks again when that changes.
 - **Asking.** `world_transform`, `world_bounds` and `frame_of` are right for both, as of the last
