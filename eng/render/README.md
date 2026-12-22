@@ -255,13 +255,14 @@ At a million objects the LOD split is about 44,600 / 300 / 2,200 / 266,500 draws
 
 ### Skinned meshes
 
-A character is animated and skinned **on the GPU, once per frame**, in three compute passes. The
+A character is animated and skinned **on the GPU, once per frame**, in compute passes. The
 CPU sends a clip, a time and a blend a character; its joints and vertices never leave the GPU:
 
 1. `pose`: an invocation a character samples its clips, walks its skeleton and writes its skin's
    matrices and the box they reach.
 2. `skin_bounds`: each skinned mesh's cube and mesh row, from that box.
 3. `skin`: the vertices, into vertex ranges of the character's own.
+4. `attach`: the objects on its bones.
 
 Every later pass draws those as it draws any mesh. The alternative, skinning in each vertex
 stage, would repeat the work in the G-buffer, four sun cascades, every local shadow view and
@@ -280,7 +281,7 @@ vertex, per character.
 | `skin_matrices` | `MAX_MATRIX_ROWS` | 3x4 matrices, of each posed skeleton and its skin: the frame's only |
 | `skin_states` | `MAX_SKINNED_MESHES` | each instance's last box and its two cubes |
 | animation tables | what the `anim.Library` has | joints, tracks, keys and skin joints as they are, in host-written memory; made when first used, and appended to with no wait |
-| upload slot | poses, jobs, groups | 112 B per character, 64 B per mesh, 4 B per 64 vertices |
+| upload slot | poses, jobs, groups, attached | 112 B per character, 64 B per mesh, 4 B per 64 vertices, 64 B per object on a bone |
 
 Because the instance has its own mesh row, culling, LOD choice, indirect draws, shadows, the
 selection outline and picking work on it unchanged. `MAX_SKINNED_VERTICES` is 2,097,152 (48 MB):
@@ -295,6 +296,13 @@ code that needs one samples that character with `eng.anim`.
 **Vertices** (`shaders/skinning/skin.lane`), after the object updates and before culling. A
 workgroup takes 64 vertices of one job. For each it moves the current position to the previous
 range and writes the new one.
+
+**Things on bones** (`shaders/skinning/attach.lane`, `render.attach`). A job is a row of the object
+table, a joint of one of the frame's poses, the row of a mesh that pose moves, and where the thing
+sits on the joint. The kernel writes the row's position, rotation and scale, and saves the old ones
+after those of the row updates, for motion vectors and cached local shadows. A job is needed only
+in frames where the pose or the character moves, and once after (`ATTACH_SETTLE`). The CPU's own
+updates of such a row carry `data.KEEP_PLACE`. Up to `MAX_ATTACHED` (4,096) a frame.
 
 **Motion vectors.** The G-buffer's vertex stage takes the previous position from the previous
 range, and the previous object transform as for any object, so both a walk cycle and the
@@ -333,7 +341,8 @@ the better of two runs):
 | copies of one | 3.46 | 0.35 | 0.034 |
 | a skeleton and clips each | 9.52 | 0.37 | 0.215 |
 | a skeleton each, a clip from one file | 9.13 | 0.34 | 0.166 |
-| the same, each with an entity [on a bone](../scene/README.md#bones) | | 1.08 | 0.168 |
+| the same, each with a mesh [on a bone](../scene/README.md#bones) | | 0.41 | 0.168, and 0.004 to place them |
+| the same, on a bone but placed by the CPU | | 1.08 | 0.168 |
 
 A skeleton each costs the GPU more only because its joints and keys are read from more places.
 Mixamo's Remy (21,459 vertices in 7 meshes, 66 joints): 96 take 0.09 ms of CPU, 0.10 for skeletons and
