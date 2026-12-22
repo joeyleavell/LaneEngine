@@ -28,6 +28,7 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one Lane m
 | `shaders/deferred` | `gbuffer.lane` writes material attributes. `shade.lane` reads them and evaluates `brdf.lane` in the frame graph's `compose` pass | yes, light falloff tested |
 | `shaders/clustered` | `light_cull.lane` compacts visible lights and `clusters.lane` assigns them to clusters. `common.lane` maps pixels and depths to clusters | yes, tested |
 | `shaders/ssr` | Shared Hi-Z tracing, stochastic reflections, diffuse GI and HDR filtering | yes, coordinates tested |
+| `shaders/voxels` | The off-screen scene: finding what changed, filling the grids, the distances, and `trace.lane`, the rays through them; its tests that need whole scenes are in `shaders/voxel_scenes` | yes, tested; the scenes on the CPU |
 | `shaders/ao` | Ground-truth ambient occlusion in `gtao.lane`, its prefiltered depth levels in `depth.lane` and history accumulation in `temporal.lane` | yes, projection tested |
 | `shaders/aa` | Spatial and temporal anti-aliasing in `fxaa.lane`, `smaa.lane` and `taa.lane` | yes |
 | `shaders/post` | `bloom.lane` runs the reduction and reconstruction passes and calls `tonemap.lane` for display through the same pipeline | yes |
@@ -632,6 +633,107 @@ Only visible surfaces can contribute. Occlusion changes and screen edges can
 change the bounce as the camera moves. Use the GPU profiler's SSGI passes
 to time trace, temporal filtering and composite. The depth pass is shared
 with AO and SSR and excluded from the sample's SSGI total.
+
+### Off-screen scene (voxels)
+
+The geometry around the camera as voxels, for rays that leave the screen or pass behind
+something. **Nothing uses it for light yet**: it is built, traced and shown, to be lit in a
+later step. It is off by default, and then has no passes and no memory.
+
+```
+render.set_voxel_scene(&r, { on = true, .. });   // build it (a view of it does so by itself)
+let st = render.voxel_stats(&r);                 // what the last finished frame did
+let bytes = render.voxel_bytes(&r);
+```
+
+`samples/voxels` shows and measures it; the editor has its views under View Mode >
+Off-screen Scene ([debug](debug/README.md)).
+
+```
+lane-out/voxels/voxels.exe --scene room                       # fly around; also shapes, movers, crowd
+lane-out/voxels/voxels.exe --scene room --view error --shot room.ppm
+lane-out/voxels/voxels.exe --scene crowd --bench              # the tables below
+lane-out/voxels/voxels.exe --model Sponza.glb --eye -9.6,1.6,-0.3 --target 4,2.4,-0.2 --bench
+```
+
+![Sponza as voxels: color, normals, what a random ray from each pixel hits, and the error](voxels.jpg)
+
+**Grids.** Five levels of 128 x 128 x 128 voxels around the camera, 20 cm at the finest and
+twice that at each next: 25.6 m to 410 m wide, so 205 m of reach. A filled voxel keeps base
+color, emission, a normal and where along it the surface lies. Levels wrap around, so moving
+the camera redoes only the bricks (8 voxels a side) that come into view
+(`data/voxels.lane` has the layout).
+
+**At rest and moving.** The GPU compares every object's row with the last frame's. What did
+not change for 32 frames is in the grids at rest; anything else, and everything skinned, is
+in five levels of 64 x 64 x 64 that are cleared and filled every frame. Nobody marks
+anything. Glass is left out. Work at rest is capped at `budget` clusters of 64 triangles a
+frame (4096) and goes on in the next frame, the coarsest level first; until a brick is
+filled, rays use the next coarser level. While most of a level is unfilled, after a jump,
+rays skip it altogether.
+
+**Filling** is conservative along the triangle's main axis: every voxel column a triangle
+touches gets a voxel, so there are no holes. In the moving grids most triangles far smaller
+than a voxel are skipped (one of 4 or 16 is kept).
+
+**Tracing** (`shaders/voxels/trace.lane`) walks the grids at rest either by *blocks*, plain
+voxels that skip empty blocks of 8, 4 and 2, or by *distances*, a 4-bit distance per voxel
+to the nearest filled one. Moving grids are always walked by blocks. Both end in the same
+voxel, and both then intersect the plane kept in it.
+
+#### Measured
+
+RX 7900 XTX, 2560 x 1440, `--bench`, medians in microseconds.
+
+| Grids at rest, a frame | GPU |
+|---|---|
+| Nothing to fill | 21 |
+| Walking or running, the 2 to 25% of frames that fill | 32 to 152 |
+| Jumping 60 m into Sponza, 6 frames | up to 350 |
+| Building the distances, part of the above | 1 to 29 |
+
+(Other programs on the GPU add 0.6 to 0.9 ms to a random pass now and then, also to idle
+ones: the bench gives a 90th percentile, and such frames can still show in it.)
+
+| Moving grids, every frame | GPU |
+|---|---|
+| Nothing moves | 7 |
+| 50 characters of 8,700 triangles | 96 to 113 |
+| 50 characters of 35,196 triangles (a Mixamo character) | 386 to 481 |
+| 4,096 boxes and spheres | 355 |
+
+| A ray a pixel (3.7 million) | Blocks | Distances |
+|---|---|---|
+| Sponza, from the camera | 1294 | 1054 |
+| Sponza, random from each surface | 3483 | 2905 |
+| Room, from the camera | 1433 | 987 |
+| Room, random | 2529 | 2018 |
+| Shapes, random | 5398 | 4055 |
+| 50 characters, random | 5173 | 4185 |
+
+Memory is 100.4 MiB, all of it fixed: 90.6 for the grids at rest (5 of them distances) and
+the rest for the moving ones and tables.
+
+**Distances win** and are the default: 8 to 31% faster for 5 MiB
+and at most 29 us in a frame that fills. They do not look better: the pictures of the two
+differ in at most 0.3% of the pixels, because the smoothness comes from the plane in the
+voxel, which both have. On a sphere the hit is 2 cm off on average, and 19 cm at worst.
+
+Characters are close to the 0.5 ms they may take, and their cost grows with their triangles.
+Meshes have no LODs yet; the fill picks the coarsest that fits a voxel once they do.
+
+#### Thin walls
+
+A wall never has holes, however thin (tested to 2 cm). But a voxel keeps **one** surface, so a
+wall thinner than a voxel keeps one of its sides. Which one is arbitrary, though always the
+same: at equal size it is decided by the packed normal. Its color is chosen apart from its
+surface, so it can come from the other side. The error view shows these places in green: in
+the room with 10 cm walls all of the outside keeps the inside's surface, and in Sponza it is
+a quarter of the picture. Coarser levels do this to thicker walls (a 3.2 m voxel to a house).
+
+Whoever lights the voxels must deal with it, or light crosses such walls. The room of
+`samples/voxels --scene room`, also a test in `shaders/voxel_scenes`, is the scene to judge
+it by: closed but for a doorway.
 
 ### Stochastic screen-space reflections
 

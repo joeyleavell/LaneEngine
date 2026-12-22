@@ -64,6 +64,9 @@ where turning the sun changes the sky, the haze, the ambient light and the refle
 
 ## Showcase: Sponza at night
 
+`samples/voxels` shows and measures the off-screen scene for global illumination to come
+([eng.render](eng/render/README.md#off-screen-scene-voxels)).
+
 `samples/sponza` is the engine's flagship scene: Crytek's Sponza atrium at night, an editor
 project (`samples/sponza/Sponza.lproject`, startup scene `scenes/night.lscene`) lit by 43
 point and spot lights, every one casting shadows through the local shadow atlas: torches on
