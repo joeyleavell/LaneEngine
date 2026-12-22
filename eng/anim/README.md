@@ -5,20 +5,31 @@ renderer's [skinning pass](../render/README.md#skinned-meshes) reads. Plain func
 data. No GPU, no scene, no allocation while running.
 
 ```lane
-let rig = anim.rig_of(&loaded.asset);                       // eng.asset: skeleton, skins and clips, as views
+var lib = anim.make(&arena, { .. });                         // tables for everything loaded
+let model = anim.add_model(&lib, &source);                   // a file's skeleton, skins and clips
+anim.add_clips(&lib, model, &walk_source);                   // clips from another file, by joint name
 var p = anim.Playback{ .. };
-anim.play(&p, anim.find_clip(&rig, "Walk"), 0.0);
+anim.play(&p, anim.find_clip(&lib, model, "Walk"), 0.0);
 ...
-anim.advance(&p, &rig, dt);                                 // once per fixed step
-anim.play(&p, run, 0.25);                                   // crossfade over a quarter of a second
+anim.advance(&p, &lib, dt);                                  // once per fixed step
+anim.play(&p, run, 0.25);                                    // crossfade over a quarter of a second
 ...
-anim.pose(&rig, &binding, p, scratch, models);              // joint transforms in the model's space
-let bounds = anim.palette(&rig, skin, models, out);         // 3x4 matrices for the GPU, and where the mesh is
+anim.pose_models(&lib, model, plays, samples, work, joints);  // joint transforms, in the model's space
+let box = anim.palette(&lib, skin, joints, rows);            // 3x4 matrices for the GPU, and where the mesh is
 ```
+
+| File | |
+|---|---|
+| `types.lane` | the records, and `Source`: one file's, as views |
+| `math.lane` | 3x4 matrices, packed quaternions |
+| `library.lane` | `Library`: everything loaded, in shared tables; names |
+| `playback.lane` | `Playback`: what a character plays |
+| `pose.lane` | `pose_models`, `palette` |
 
 ## Data
 
-A `Rig` is views into a loaded [`.lasset`](../asset/README.md) (or into arrays a test makes):
+A `Source` is views into a loaded [`.lasset`](../asset/README.md). `add_model` copies it into the
+`Library`, whose tables are shared so one pass can sample characters playing different clips:
 
 | Table | Element | |
 |---|---|---|
@@ -42,17 +53,17 @@ A `Rig` is views into a loaded [`.lasset`](../asset/README.md) (or into arrays a
 
 ## Clips from other files
 
-Mixamo's "without skin" files hold a skeleton and a clip and no mesh. `bind(target, source, out)`
-matches the source's joints to the target's by name, ignoring any namespace (`mixamorig:Hips`
-matches `Hips` and `mixamorig1:Hips`), and gives each target joint its track or `NONE` (rest). It
-returns how many matched. This is not retargeting: clips are expected to be made for the same
+Mixamo's "without skin" files hold a skeleton and a clip and no mesh. `add_clips`
+matches the file's joints to the model's by name, ignoring any namespace (`mixamorig:Hips`
+matches `Hips` and `mixamorig1:Hips`). A joint the file lacks stays at rest. It returns how many
+matched. This is not retargeting: clips are expected to be made for the same
 skeleton, or one with the same rest rotations.
 
 ## Playback
 
 `Playback` is a small value (clip, time, the clip it fades from and its time, the fade, speed,
 flags). It holds no pointers, so a game keeps it in its own state: snapshots, replays and digests
-get it for free. `advance` uses only f32 additions, so equal steps give equal bits. `pose` uses
+get it for free. Equal steps give equal bits: sampling uses
 no transcendental functions, and Lane's floats are the same on every target.
 
 A crossfade blends local transforms, not matrices: translation and scale linearly, rotation by
@@ -61,10 +72,9 @@ fade fades from the one that was coming in.
 
 ## Many characters
 
-`pose_many` samples characters that share a rig a gang at a time: a lane per character, the
+`pose_models` samples characters that share a rig a gang at a time: a lane per character, the
 joints in order. Every lane does the same work whatever its clip or time, so there is nothing to
-branch on. `pose` is the same function with one character, and a test holds the two equal bit for
-bit.
+branch on. One character gives the same bits as many (tested).
 
 ## Bounds
 

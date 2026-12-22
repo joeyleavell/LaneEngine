@@ -1,0 +1,327 @@
+// Playbacks to joint transforms, a gang at a time: a lane per character, the
+// skeleton's joints in order (parents first), so every lane does the same
+// work whatever it plays.
+
+// What one character samples: two keys of up to two clips.
+pub struct Sample
+{
+    track: u32,    // the clip's first track; NONE: the rest pose
+    key0: u32,
+    key1: u32,
+    between: f32,
+    from_track: u32,
+    from_key0: u32,
+    from_key1: u32,
+    from_between: f32,
+    weight: f32,   // of the first; 1: the second is not read
+}
+
+fn locate(l: *const Library, model: u32, c: u32, time: f32) -> (u32, u32, u32, f32)
+{
+    if (c >= l.clip_count || l.clip_model[c] != model) { return (NONE, 0, 0, 0.0); }
+    let k = &l.clips[c];
+    let last = k.frames - 1;
+    let f = clamp(time * k.rate, 0.0, f32(last));
+    let key = min(u32(f), last);
+    return (k.first_track, key, min(key + 1, last), f - f32(key));
+}
+
+pub fn sample_of(l: *const Library, model: u32, p: *const Playback) -> Sample
+{
+    let (t, k0, k1, b) = locate(l, model, p.clip, p.time);
+    var s = Sample{
+        track = t,
+        key0 = k0,
+        key1 = k1,
+        between = b,
+        from_track = NONE,
+        weight = 1.0,
+        ..
+    };
+    let w = weight(p);
+    if (w < 1.0)
+    {
+        let (ft, f0, f1, fb) = locate(l, model, p.from, p.from_time);
+        s.from_track = ft;
+        s.from_key0 = f0;
+        s.from_key1 = f1;
+        s.from_between = fb;
+        s.weight = w;
+    }
+    return s;
+}
+
+struct Local
+{
+    q: f32x4,
+    t: f32x3,
+    s: f32x3,
+}
+
+spmd fn unpack4(v: varying u32x2) -> varying f32x4
+{
+    let k = 1.0 / 32767.0;
+    return f32x4(
+        f32(bitcast(i32, v.x << 16) >> 16) * k,
+        f32(bitcast(i32, v.x) >> 16) * k,
+        f32(bitcast(i32, v.y << 16) >> 16) * k,
+        f32(bitcast(i32, v.y) >> 16) * k,
+    );
+}
+
+spmd fn unit(q: varying f32x4) -> varying f32x4
+{
+    return q * (1.0 / sqrt(max(dot(q, q), 1.0e-30)));
+}
+
+// The key a channel of `count` keys has at frame k: 1 key is every frame's.
+spmd fn key_at(first: varying u32, count: varying u32, k: varying u32) -> varying u32
+{
+    return select(count > 0, first + min(k, max(count, 1) - 1), u32(0));
+}
+
+spmd fn sample_joint(
+    joint: uniform Joint,
+    j: uniform u32,
+    tracks: uniform []const Track,
+    rotations: uniform []const u32x2,
+    vectors: uniform []const f32x3,
+    track: varying u32,
+    k0: varying u32,
+    k1: varying u32,
+    between: varying f32,
+) -> varying Local
+{
+    let has = track != NONE;
+    let tr = gather(tracks, select(has, track + j, u32(0)));
+    let nr = select(has, tr.rotation_count, u32(0));
+    let nt = select(has, tr.translation_count, u32(0));
+    let ns = select(has, tr.scale_count, u32(0));
+    var out: varying Local = { q = joint.rotation, t = joint.translation, s = joint.scale };
+    if (any(nr > 0))
+    {
+        let a = unpack4(gather(rotations, key_at(tr.rotation, nr, k0)));
+        let b = unpack4(gather(rotations, key_at(tr.rotation, nr, k1)));
+        out.q = select(nr > 0, unit(a + (b - a) * between), out.q);
+    }
+    if (any(nt > 0))
+    {
+        let a = gather(vectors, key_at(tr.translation, nt, k0));
+        let b = gather(vectors, key_at(tr.translation, nt, k1));
+        out.t = select(nt > 0, a + (b - a) * between, out.t);
+    }
+    if (any(ns > 0))
+    {
+        let a = gather(vectors, key_at(tr.scale, ns, k0));
+        let b = gather(vectors, key_at(tr.scale, ns, k1));
+        out.s = select(ns > 0, a + (b - a) * between, out.s);
+    }
+    return out;
+}
+
+// Lanes a gang can have at most: `work` is sized for it.
+pub const MAX_LANES: u32 = 64;
+
+// Floats of working memory pose_many needs for a skeleton of `joints`.
+pub fn work_size(joints: u32) -> u64 { return u64(joints) * 12 * u64(MAX_LANES); }
+
+// The model-space transform of every joint of every sample: sample i's joint
+// j is out[i * joints + j] (rows of a 3x4 matrix).
+pub spmd fn pose_many(
+    joints: uniform []const Joint,
+    tracks: uniform []const Track,
+    rotations: uniform []const u32x2,
+    vectors: uniform []const f32x3,
+    samples: uniform []const Sample,
+    work: uniform []f32,
+    out: uniform []Mat,
+)
+{
+    let count = trunc(u32, len(samples));
+    let nj = trunc(u32, len(joints));
+    let rows = slice(ptr_cast(f32x4, out.ptr), len(out) * 3);
+    let lid: varying u32 = lane_id;
+    var c0: u32 = 0;
+    while (c0 < count)
+    {
+        let live = lid < count - c0;
+        // lanes past the end repeat the last character, and write nothing
+        let c = min(c0 + lid, count - 1);
+        let s = gather(samples, c);
+        let fading = s.weight < 1.0;
+        for (j in 0..nj)
+        {
+            let joint = joints[j];
+            var l = sample_joint(
+                joint,
+                j,
+                tracks,
+                rotations,
+                vectors,
+                s.track,
+                s.key0,
+                s.key1,
+                s.between,
+            );
+            if (any(fading))
+            {
+                let f = sample_joint(
+                    joint,
+                    j,
+                    tracks,
+                    rotations,
+                    vectors,
+                    s.from_track,
+                    s.from_key0,
+                    s.from_key1,
+                    s.from_between,
+                );
+                let near = select(dot(f.q, l.q) < 0.0, -l.q, l.q);
+                l.q = select(fading, unit(f.q + (near - f.q) * s.weight), l.q);
+                l.t = select(fading, f.t + (l.t - f.t) * s.weight, l.t);
+                l.s = select(fading, f.s + (l.s - f.s) * s.weight, l.s);
+            }
+            // translation * rotation * scale
+            let q = l.q;
+            let sc = l.s;
+            var r0 = f32x4(
+                (1.0 - 2.0 * (q.y * q.y + q.z * q.z)) * sc.x,
+                2.0 * (q.x * q.y - q.z * q.w) * sc.y,
+                2.0 * (q.x * q.z + q.y * q.w) * sc.z,
+                l.t.x,
+            );
+            var r1 = f32x4(
+                2.0 * (q.x * q.y + q.z * q.w) * sc.x,
+                (1.0 - 2.0 * (q.x * q.x + q.z * q.z)) * sc.y,
+                2.0 * (q.y * q.z - q.x * q.w) * sc.z,
+                l.t.y,
+            );
+            var r2 = f32x4(
+                2.0 * (q.x * q.z - q.y * q.w) * sc.x,
+                2.0 * (q.y * q.z + q.x * q.w) * sc.y,
+                (1.0 - 2.0 * (q.x * q.x + q.y * q.y)) * sc.z,
+                l.t.z,
+            );
+            if (joint.parent < j)
+            {
+                // the parent's rows, 12 vectors of the gang's
+                let at = joint.parent * 12 * lane_count;
+                let a = r0;
+                let b = r1;
+                let d = r2;
+                let p0 = work_row(work, at);
+                let p1 = work_row(work, at + 4 * lane_count);
+                let p2 = work_row(work, at + 8 * lane_count);
+                r0 = below(p0, a, b, d);
+                r1 = below(p1, a, b, d);
+                r2 = below(p2, a, b, d);
+            }
+            let to = j * 12 * lane_count;
+            keep_row(work, to, r0);
+            keep_row(work, to + 4 * lane_count, r1);
+            keep_row(work, to + 8 * lane_count, r2);
+            if (live)
+            {
+                let at = (c * nj + j) * 3;
+                scatter(rows, at, r0);
+                scatter(rows, at + 1, r1);
+                scatter(rows, at + 2, r2);
+            }
+        }
+        c0 += lane_count;
+    }
+}
+
+spmd fn below(
+    p: varying f32x4,
+    a: varying f32x4,
+    b: varying f32x4,
+    c: varying f32x4,
+) -> varying f32x4
+{
+    return f32x4(
+        p.x * a.x + p.y * b.x + p.z * c.x,
+        p.x * a.y + p.y * b.y + p.z * c.y,
+        p.x * a.z + p.y * b.z + p.z * c.z,
+        p.x * a.w + p.y * b.w + p.z * c.w + p.w,
+    );
+}
+
+spmd fn work_row(work: uniform []const f32, at: uniform u32) -> varying f32x4
+{
+    return f32x4(
+        work[at + lane_id],
+        work[at + lane_count + lane_id],
+        work[at + 2 * lane_count + lane_id],
+        work[at + 3 * lane_count + lane_id],
+    );
+}
+
+spmd fn keep_row(work: uniform []f32, at: uniform u32, r: varying f32x4)
+{
+    work[at + lane_id] = r.x;
+    work[at + lane_count + lane_id] = r.y;
+    work[at + 2 * lane_count + lane_id] = r.z;
+    work[at + 3 * lane_count + lane_id] = r.w;
+}
+
+// Every joint of every playback of model m (characters that share a skeleton), in the model's
+// space: playback i's joint j is out[i * joints + j]. `samples` and `work` are scratch.
+pub fn pose_models(
+    l: *const Library,
+    m: u32,
+    plays: []const Playback,
+    samples: []Sample,
+    work: []f32,
+    out: []Mat,
+)
+{
+    for (i in 0..len(plays)) { samples[i] = sample_of(l, m, &plays[i]); }
+    let k = l.models[m];
+    pose_many(
+        l.joints[k.first_joint..k.first_joint + k.joints],
+        l.tracks,
+        l.rotations,
+        l.vectors,
+        samples[0..len(plays)],
+        work,
+        out,
+    );
+}
+
+// Where a skin's vertices can be, in the mesh's space.
+pub struct Box
+{
+    lo: f32x3,
+    hi: f32x3,
+}
+
+// The matrices skin `k` (in l.skins) draws a character with: 3 rows per joint of the skin, written
+// in order (upload memory is write-combined). `models`: the character's joints, from pose_models.
+// The box holds every vertex of the skin's meshes in this pose (README.md: Bounds).
+pub fn palette(l: *const Library, k: u32, models: []const Mat, out: []f32x4) -> Box
+{
+    let skin = &l.skins[k];
+    let to_mesh = Mat{ r = skin.to_mesh };
+    let plain = is_identity(skin.to_mesh);
+    var box = Box{ lo = f32x3(3.0e38), hi = f32x3(-3.0e38) };
+    for (i in 0..skin.count)
+    {
+        let sj = &l.skin_joints[skin.first + i];
+        var m = models[sj.joint];
+        if (!plain) { m = mul(to_mesh, m); }
+        let p = mul(m, { r = sj.inverse_bind });
+        out[i * 3] = p.r[0];
+        out[i * 3 + 1] = p.r[1];
+        out[i * 3 + 2] = p.r[2];
+        if (sj.sphere.w >= 0.0)
+        {
+            let c = transform(m, sj.sphere.xyz);
+            let r = sj.sphere.w * largest_scale(m);
+            box.lo = min(box.lo, c - r);
+            box.hi = max(box.hi, c + r);
+        }
+    }
+    if (box.lo.x > box.hi.x) { box = { lo = f32x3(0.0), hi = f32x3(0.0) }; }
+    return box;
+}
