@@ -168,6 +168,7 @@ Yes. I wrote its state with a trial version of `net.Stream` and counted:
 
 - **Bolt counts are measured:** I ran today's Breach for two minutes with 8, 16 and 32 drones that never die, firing at their fastest. At most 7, 11 and 16 bolts were in the air. That was with one player to shoot at; milestone 3 measures it again with more.
 - **16 players needed two economies.** The first version was 1,144 bytes before the private part, 1,265 in all. Now scores, kills and hits go out for one player per packet, and at most 20 recent shots are kept.
+- **Rigid bodies are not sent yet.** How they would be is in [eng.physics](../../eng/physics/README.md#what-comes-next-fits-here): places and speeds from the server, about 20 bytes a body awake and a bit asleep, and a client that steps only what its player touches.
 - **Not sent:** sparks, tracers, bullet holes, bob, sway and recoil of the rifle model. Each client makes its own from the counters.
 
 ## Timing

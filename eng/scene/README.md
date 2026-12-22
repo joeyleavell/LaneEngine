@@ -162,6 +162,28 @@ let p = scene.place_collider(&w, e);        // where it is in the world (centre,
   capsules. An unknown shape or a layer above 30 is `bad_schema`. Files without colliders load
   as before (still version 1).
 
+## Rigid bodies
+
+```lane
+var b = scene.default_body();               // dynamic, 1000 kg/m3, friction 0.5, no bounce
+b.mass = 20.0;
+scene.set_body(&w, e, b);                   // clamped; clear_body takes it off
+```
+
+- **The component** (`body.lane`): `RigidBody{ kind, mass, density, friction, restitution,
+  gravity, linear_damping, angular_damping, asleep }`, one per entity, built in for the reasons a
+  collider is. Its shape is the entity's collider. A collider without a body is the level.
+- **Kinds.** `dynamic` is moved by gravity, pushes and what it touches; `kinematic` by the game,
+  pushing what is in its way; `fixed` stands still, like the level, with a friction and bounce of
+  its own. `mass` 0 takes the mass from `density` and the collider's size.
+- **What cannot move:** a model's mesh collider (it can be `fixed`) and a body without a
+  collider. The Inspector's Rigid body section says which.
+- **The scene only stores it.** [eng.physics.stage](../physics/README.md#scenes-and-games) makes
+  the bodies when Play starts and writes their places back; Stop restores the scene.
+- **Files.** `"body": { "kind": "dynamic", "density": 600, "friction": 0.6 }`; missing fields have
+  their defaults, `mass` is written when it is set. Prefab overrides, snapshots, undo and
+  duplicates treat it as they do a collider.
+
 ## Sound emitters
 
 ```lane
@@ -396,6 +418,7 @@ first, then parented).
 - `transform.lane`: quaternion wrappers, YXZ Euler conversion, transform access, world/scene bounds.
 - `sync.lane`: `pack_material`, `object_of`, `bind_render`, `mount_asset`, `spawn_asset_instances`, `sync_render`.
 - `collider.lane`: `Collider`, `set_collider`/`clear_collider`/`collider_of`, `place_collider`.
+- `body.lane`: `RigidBody`, `set_body`/`clear_body`/`body_of`.
 - `machine.lane`: `add_machine_asset`, `load_machine`, `find_rig`, `set_machine`, `machine_notes`.
 - `emitter.lane`: `Emitter`, `set_emitter`/`clear_emitter`/`emitter_of`, `add_effect_asset`, `effect_path`.
 - `sound.lane`: `SoundEmitter`, `set_sound`/`clear_sound`/`sound_of`, `add_sound_asset`, `sound_path`.

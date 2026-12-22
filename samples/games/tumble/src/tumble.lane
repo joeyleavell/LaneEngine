@@ -1,0 +1,474 @@
+// Tumble: things to push over. The scene's rigid bodies (eng.physics.stage),
+// a character among them (physics.Walker), balls to throw, a lift to ride and
+// a sweeper to keep clear of.
+import std.mem;
+import std.str;
+import eng.collision;
+import eng.draw2d;
+import eng.game;
+import eng.gameplay;
+import eng.physics;
+import eng.physics.stage;
+import eng.render;
+import eng.replay;
+import eng.scene;
+
+// The player's start: where its entity stands, looking down -z.
+pub struct WalkerStart
+{
+    @range(0.5, 20.0) @label("Speed (m/s)") speed: f32 = 5.0,
+    @range(0.0, 5000.0) @label("Strength (N)") strength: f32 = 600.0,
+    @range(1.0, 500.0) @label("Mass (kg)") mass: f32 = 80.0,
+}
+
+// A kinematic body on a path: up and down, round a circle, or both.
+pub struct Mover
+{
+    @range(0.0, 20.0) @label("Rise (m)") rise: f32 = 0.0,
+    @range(0.0, 20.0) @label("Radius (m)") radius: f32 = 0.0,
+    @range(0.5, 60.0) @label("Period (s)") period: f32 = 6.0,
+    @range(-20.0, 20.0) @label("Turn (rad/s)") turn: f32 = 0.0,
+}
+
+// A ball the player throws.
+pub struct Shot
+{
+    @range(1.0, 100.0) @label("Speed (m/s)") speed: f32 = 22.0,
+}
+
+const MOVERS: u32 = 16;
+const SHOTS: u32 = 32;
+const EYE: f32 = 1.6;
+const LOOK: f32 = 0.0022;   // radians a pixel
+const GRAVITY: f32 = 9.81;
+const JUMP_SPEED: f32 = 4.5;
+const BLAST: f32 = 6.0;     // m: how far a push with E reaches
+const HARD: f32 = 3.0;      // m/s: a hit worth counting
+const NONE: f32x4 = f32x4(0.0, 0.0, 0.0, 1.0);
+
+struct MoverRow
+{
+    entity: scene.Entity,
+    mover: Mover,
+    home: f32x3,
+}
+
+// What a step changes besides the bodies.
+struct State
+{
+    feet: f32x3,
+    before: f32x3,   // the feet a step ago
+    velocity: f32x3,
+    grounded: bool,
+    yaw: f32,
+    pitch: f32,
+    ticks: u32,
+    next: u32,       // the ball that is thrown next
+    thrown: u32,
+    hits: u32,       // hard ones, since the start
+    loudest: f32,    // the hardest, m/s
+}
+
+pub struct Tumble
+{
+    stage: stage.Stage,
+    walker: physics.Walker,
+    first: physics.Walker,   // as they were at the start, for R
+    start: State,
+    now: State,
+    support: *const game.Support,
+    movers: [16]MoverRow,
+    mover_count: u32,
+    shots: [32]scene.Entity,
+    shot_speed: [32]f32,
+    shot_count: u32,
+    speed: f32,
+    error: []const u8,
+    alpha: f32,
+    look: f32x2,             // not stepped yet
+}
+
+pub fn make(arena: *mem.Arena) -> game.Game
+{
+    let s = &mem.alloc(arena, Tumble, 1)[0];
+    let links = mem.alloc(arena, game.SourceLink, 3);
+    links[0] = { component = "walker", file = "src/tumble.lane", symbol = "walk" };
+    links[1] = { component = "mover", file = "src/tumble.lane", symbol = "move_movers" };
+    links[2] = { component = "shot", file = "src/tumble.lane", symbol = "throw" };
+    return {
+        name = "tumble",
+        state = s,
+        register = register,
+        configure = configure,
+        retune = retune,
+        step = step,
+        seed = seed,
+        ticks = ticks,
+        digest = digest,
+        summary = summary,
+        reserve = reserve,
+        pose = pose,
+        draw = draw,
+        clear = clear,
+        hud = hud,
+        view = view,
+        inspect = inspect,
+        frame = frame,
+        bind_support = bind_support,
+        definitions = "src/tumble.lane",
+        sources = links,
+    };
+}
+
+pub fn state_of(g: *const game.Game) -> *Tumble { return ptr_cast(Tumble, g.state); }
+
+fn me(p: *void) -> *Tumble { return ptr_cast(Tumble, p); }
+
+fn bind_support(p: *void, s: *const game.Support) { me(p).support = s; }
+
+fn register(p: *void, w: *scene.World) -> bool
+{
+    let a = WalkerStart{ .. };
+    let b = Mover{ .. };
+    let c = Shot{ .. };
+    return scene.register_component(WalkerStart, w, "walker", "Walker", &a)
+        && scene.register_component(Mover, w, "mover", "Mover", &b)
+        && scene.register_component(Shot, w, "shot", "Shot", &c);
+}
+
+// The scene's movers, balls and start. False: s.error says why not.
+fn read(s: *Tumble, w: *const scene.World, start: *WalkerStart, at: *f32x3) -> bool
+{
+    s.mover_count = 0;
+    s.shot_count = 0;
+    var starts: u32 = 0;
+    var e = scene.first_root(w);
+    while (scene.is_valid(e))
+    {
+        let t = scene.world_transform(w, e);
+        var m = Mover{ .. };
+        if (scene.component(Mover, w, e, &m))
+        {
+            if (s.mover_count == MOVERS) { s.error = "At most 16 movers"; return false; }
+            if (!scene.has_body_of(w, e) || scene.body_of(w, e).kind != .kinematic)
+            {
+                s.error = "A Mover needs a kinematic rigid body";
+                return false;
+            }
+            s.movers[s.mover_count] = { entity = e, mover = m, home = t.position };
+            s.mover_count += 1;
+        }
+        var shot = Shot{ .. };
+        if (scene.component(Shot, w, e, &shot))
+        {
+            if (s.shot_count == SHOTS) { s.error = "At most 32 shots"; return false; }
+            s.shots[s.shot_count] = e;
+            s.shot_speed[s.shot_count] = shot.speed;
+            s.shot_count += 1;
+        }
+        if (scene.component(WalkerStart, w, e, start))
+        {
+            starts += 1;
+            slice(at, 1)[0] = t.position;
+        }
+        e = scene.next_in_tree(w, e);
+    }
+    if (starts != 1) { s.error = "The scene needs one entity with a Walker"; return false; }
+    s.error = "";
+    return true;
+}
+
+fn configure(p: *void, w: *const scene.World) -> []const u8
+{
+    let s = me(p);
+    var start = WalkerStart{ .. };
+    var at = f32x3(0.0);
+    if (!read(s, w, &start, &at)) { return s.error; }
+    stage.build(&s.stage, w, game.physics_options(s.support));
+    s.speed = start.speed;
+    s.walker = physics.make_walker(
+        &s.stage.arena,
+        &s.stage.world,
+        {
+            shape = { radius = 0.35, height = 1.1, .. },
+            mass = start.mass,
+            strength = start.strength,
+            owner = 0xFFFFFFFF,
+            ..
+        },
+        at,
+    );
+    s.now = {
+        feet = at,
+        before = at,
+        velocity = f32x3(0.0),
+        grounded = false,
+        yaw = 0.0,
+        pitch = 0.0,
+        ticks = 0,
+        next = 0,
+        thrown = 0,
+        hits = 0,
+        loudest = 0.0,
+    };
+    s.start = s.now;
+    s.first = s.walker;
+    stage.mark(&s.stage);
+    s.alpha = 1.0;
+    s.look = f32x2(0.0);
+    return "";
+}
+
+fn restart(s: *Tumble)
+{
+    stage.go_back(&s.stage);
+    s.walker = s.first;
+    s.now = s.start;
+}
+
+// Speeds and paths take effect now; what is in the scene stays as it was.
+fn retune(p: *void, w: *const scene.World) -> []const u8
+{
+    let s = me(p);
+    let movers = s.mover_count;
+    let shots = s.shot_count;
+    var start = WalkerStart{ .. };
+    var at = f32x3(0.0);
+    let homes = s.movers;
+    if (!read(s, w, &start, &at)) { return s.error; }
+    if (movers != s.mover_count || shots != s.shot_count)
+    {
+        return "Stop and Play again to add or remove movers and shots";
+    }
+    for (i in 0..movers) { s.movers[i].home = homes[i].home; }   // the scene shows them moved
+    s.speed = start.speed;
+    s.walker.desc.strength = start.strength;
+    s.walker.desc.mass = start.mass;
+    return "";
+}
+
+pub fn step_layout() -> u64
+{
+    var h = game.layout(Tumble, game.layout(game.Input, replay.SEED));
+    let a = WalkerStart{ .. };
+    let b = Mover{ .. };
+    let c = Shot{ .. };
+    h = game.component_layout(WalkerStart, &a, h);
+    h = game.component_layout(Mover, &b, h);
+    return game.component_layout(Shot, &c, h);
+}
+
+fn facing(yaw: f32, pitch: f32) -> f32x3
+{
+    let c = cos(pitch);
+    return f32x3(sin(yaw) * c, sin(pitch), -cos(yaw) * c);
+}
+
+// The order matters: what moves by itself, then the character among it, then
+// the bodies, then what they did.
+pub fn step(p: *void, i: game.Input)
+{
+    let s = me(p);
+    if ((i.buttons & game.RESTART) != 0) { restart(s); return; }
+    let n = &s.now;
+    n.yaw += i.look.x * LOOK;
+    n.pitch = clamp(n.pitch - i.look.y * LOOK, -1.5, 1.5);
+    move_movers(s);
+    walk(s, i);
+    if ((i.buttons & game.PRIMARY) != 0) { throw(s); }
+    if ((i.buttons & game.USE) != 0) { blast(s); }
+    stage.step(&s.stage, gameplay.DT);
+    listen(s);
+    n.ticks += 1;
+}
+
+fn move_movers(s: *Tumble)
+{
+    let t = f32(s.now.ticks + 1) * gameplay.DT;
+    for (k in 0..s.mover_count)
+    {
+        let r = &s.movers[k];
+        let a = t * 6.2831853 / r.mover.period;
+        let at = r.home
+            + f32x3(
+                r.mover.radius * sin(a),
+                r.mover.rise * (0.5 - 0.5 * cos(a)),
+                r.mover.radius * (cos(a) - 1.0),
+            );
+        let q = scene.quat_from_euler(f32x3(0.0, t * r.mover.turn, 0.0));
+        stage.move_entity(&s.stage, r.entity, at, q, gameplay.DT);
+    }
+}
+
+fn walk(s: *Tumble, i: game.Input)
+{
+    let n = &s.now;
+    let ahead = facing(n.yaw, 0.0);
+    let right = f32x3(-ahead.z, 0.0, ahead.x);
+    var wish = right * i.move.x - ahead * i.move.y;
+    let l = length(wish);
+    if (l > 1.0) { wish = wish / l; }
+    // Quick on the ground, slow in the air.
+    let grip = select(n.grounded, 12.0, 2.0) * gameplay.DT;
+    n.velocity.x += (wish.x * s.speed - n.velocity.x) * grip;
+    n.velocity.z += (wish.z * s.speed - n.velocity.z) * grip;
+    n.velocity.y = select(n.grounded, 0.0, n.velocity.y) - GRAVITY * gameplay.DT;
+    if (n.grounded && (i.buttons & game.JUMP) != 0) { n.velocity.y = JUMP_SPEED; }
+    let m = physics.walk(
+        &s.stage.world,
+        &s.stage.level,
+        &s.walker,
+        n.feet,
+        n.velocity * gameplay.DT,
+        n.grounded && n.velocity.y <= 0.0,
+        gameplay.DT,
+    );
+    n.before = n.feet;
+    n.feet = m.feet;
+    n.grounded = m.grounded;
+}
+
+fn throw(s: *Tumble)
+{
+    let n = &s.now;
+    if (s.shot_count == 0) { return; }
+    let k = n.next % s.shot_count;
+    let d = facing(n.yaw, n.pitch);
+    let at = n.feet + f32x3(0.0, EYE, 0.0) + d * 0.7;
+    stage.place_entity(&s.stage, s.shots[k], at, NONE, d * s.shot_speed[k]);
+    n.next = (k + 1) % s.shot_count;
+    n.thrown += 1;
+}
+
+// Everything near and ahead is thrown back.
+fn blast(s: *Tumble)
+{
+    let n = &s.now;
+    let w = &s.stage.world;
+    let eye = n.feet + f32x3(0.0, EYE, 0.0);
+    let d = facing(n.yaw, n.pitch);
+    var near: [256]physics.Body = undefined;
+    let shape = collision.sphere_shape(BLAST);
+    let count = physics.overlap(w, eye, shape, collision.BLOCKING, near[..]);
+    for (k in 0..count)
+    {
+        let to = physics.position_of(w, near[k]) - eye;
+        let far = length(to);
+        if (far < 0.01 || dot(to, d) < far * 0.6) { continue; }
+        let kick = 7.0 * (1.0 - far / (BLAST + 1.0));
+        let push = (to / far + f32x3(0.0, 0.4, 0.0)) * (kick * physics.mass(w, near[k]));
+        physics.push_centre(w, near[k], push);
+    }
+}
+
+fn listen(s: *Tumble)
+{
+    let es = physics.events(&s.stage.world);
+    for (k in 0..len(es))
+    {
+        if (es[k].kind != .begin || es[k].speed < HARD) { continue; }
+        s.now.hits += 1;
+        s.now.loudest = max(s.now.loudest, es[k].speed);
+    }
+}
+
+fn seed(p: *const void) -> u32 { return 0; }
+
+fn ticks(p: *const void) -> u32 { return ptr_cast(Tumble, p).now.ticks; }
+
+fn digest(p: *const void) -> u64
+{
+    let s = ptr_cast(Tumble, p);
+    if (!s.stage.held) { return 0; }
+    let n = &s.now;
+    var h = replay.hash_u32(stage.digest(&s.stage), n.ticks);
+    let values: [8]f32 = [
+        n.feet.x,
+        n.feet.y,
+        n.feet.z,
+        n.velocity.x,
+        n.velocity.y,
+        n.velocity.z,
+        n.yaw,
+        n.pitch,
+    ];
+    for (k in 0..u32(8)) { h = replay.hash_f32(h, values[k]); }
+    h = replay.hash_u32(h, n.thrown);
+    return replay.hash_u32(h, n.hits);
+}
+
+fn summary(p: *const void, b: *str.Builder)
+{
+    let s = ptr_cast(Tumble, p);
+    let w = &s.stage.world;
+    let n = &s.now;
+    str.append(b, f"Tumble: {n.ticks} ticks, {s.stage.count} bodies, {w.awake_count} awake, ");
+    str.append(b, f"{n.thrown} thrown, {n.hits} hard hits");
+}
+
+fn inspect(p: *const void, v: *game.Values)
+{
+    let s = ptr_cast(Tumble, p);
+    let n = &s.now;
+    let w = &s.stage.world;
+    game.put_vec3(v, "player", n.feet);
+    game.put_vec3(v, "velocity", n.velocity);
+    game.put_bool(v, "grounded", n.grounded);
+    game.put_number(v, "yaw", n.yaw);
+    game.put_number(v, "pitch", n.pitch);
+    game.put_int(v, "bodies", i64(s.stage.count));
+    game.put_int(v, "awake", i64(w.awake_count));
+    game.put_int(v, "touching", i64(w.stats.touching));
+    game.put_int(v, "thrown", i64(n.thrown));
+    game.put_int(v, "hard_hits", i64(n.hits));
+    game.put_number(v, "loudest", n.loudest);
+}
+
+fn reserve(p: *void, arena: *mem.Arena, r: *render.Renderer) -> bool { return true; }
+
+fn frame(p: *void, f: game.Frame)
+{
+    me(p).alpha = f.alpha;
+    me(p).look = f.look;
+}
+
+fn pose(p: *void, w: *scene.World)
+{
+    let s = me(p);
+    stage.pose(&s.stage, w, s.alpha);
+}
+
+fn draw(p: *void, r: *render.Renderer, w: *const scene.World) {}
+
+fn clear(p: *void, r: *render.Renderer) {}
+
+fn hud(p: *void, b: *draw2d.Batch, font: *const draw2d.Font, vp: f32x4)
+{
+    let cx = (vp.x + vp.z) * 0.5;
+    let cy = (vp.y + vp.w) * 0.5;
+    draw2d.fill_round_rect(b, cx - 2.0, cy - 2.0, 4.0, 4.0, 2.0, draw2d.rgba(255, 255, 255, 200));
+    draw2d.text(
+        b,
+        font,
+        vp.x + 24.0,
+        vp.w - 40.0,
+        "WASD   Walk     Space   Jump     Click   Throw     E   Push away     R   Start over",
+        draw2d.rgb(255, 255, 255),
+    );
+}
+
+fn view(p: *const void) -> game.View
+{
+    let s = ptr_cast(Tumble, p);
+    let n = &s.now;
+    let feet = n.before + (n.feet - n.before) * s.alpha;
+    let eye = feet + f32x3(0.0, EYE, 0.0);
+    let pitch = clamp(n.pitch - s.look.y * LOOK, -1.5, 1.5);
+    let d = facing(n.yaw + s.look.x * LOOK, pitch);
+    return { eye = eye, fov = 1.15, target = eye + d, mouse_look = true };
+}
+
+// The game's DLL entry: the one function its host looks up.
+@export pub fn lane_game(out: *game.Module) { game.entry(out, make, destroy, step_layout(), step); }
+
+fn destroy(p: *void) { stage.free(&me(p).stage); }

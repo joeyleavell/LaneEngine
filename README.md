@@ -37,6 +37,12 @@ file can choose and blend the clips from the values a game sets.
 [Contact shadows](eng/render/README.md#contact-shadows) add what the sun's shadow maps are too
 coarse for; `samples/grass` is a dense field to judge and time them with.
 
+## Physics
+
+[Rigid bodies](eng/physics/README.md): add a collider and a rigid body to an entity and press Play. Thousands
+of boxes, spheres and capsules stack, tumble and sleep, with the same result at every
+thread count. [Tumble](samples/games/tumble/README.md) is the sample; the README has the times against Jolt Physics.
+
 ## Multiplayer
 
 In progress: a game splits into a server and clients that share one contract

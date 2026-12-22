@@ -298,6 +298,10 @@ duplicate or delete is one undo step.
   in the status bar and the log with its line while the last good version plays on. **New state
   machine** in the Content panel's menu makes one. `commands_machine.lane`: `write_machine` and
   `set_machine_values` for tools.
+- `panel_body.lane`: the Inspector's Rigid body section (Kind, Mass or Density, Friction,
+  Restitution, Gravity, damping, Start asleep, and why a body cannot move). `commands_body.lane`:
+  `set_component "body"` for tools. Play in a project without a game moves its scene's bodies
+  (`load_bodies` in `play.lane` builds and loads [tools/bodies](../tools/bodies/README.md)).
 - `bones.lane`: the Inspector's Attachment section: Character puts the selected entity under a
   character, where it is; Bone puts it on one of its bones (the first time, at the bone itself).
   Tools: `set_parent` with `bone`.

@@ -86,7 +86,7 @@ in step.
 - **Editing the scene:** `create_entity` (empty, cube, sphere, a project model, a light),
   `delete_entities`, `set_transform`, `rename_entity`, `set_parent`, `set_visible`, `set_casts_shadows`,
   `set_material`, `set_light`, `remove_light`, `set_component`, `remove_component`
-  (gameplay components and the built-in `collider`),
+  (gameplay components and the built-in `collider`, `body`, `sound`, `particles` and `animator`),
   `set_environment` (the scene's render settings), `set_quality` (a preset or single
   settings, for this run only: no undo step, and the user's saved choice stays), `batch`, `undo`, `redo`, `select`,
   `save_scene`, `open_scene`. `set_component` refuses a value outside its field's range;
@@ -104,6 +104,11 @@ in step.
   sphere, capsule, mesh), `center` and `half` ([x, y, z]), `radius`, `height`, `trigger`
   and `layer` (0-30); a new one fits the entity's mesh. `get_entity` shows an entity's
   collider and `list_component_types` lists it.
+- **Rigid bodies:** the built-in component `"body"` makes an entity with a collider a [rigid
+  body](../../eng/scene/README.md#rigid-bodies): fields `kind` (dynamic, kinematic, fixed), `mass`
+  (kg; 0: from `density`), `density`, `friction`, `restitution`, `gravity`, `linear_damping`,
+  `angular_damping` and `asleep`. `play_step` moves them, in a project without a game too;
+  `get_entity` then gives their places, and `stop` puts them back.
 - **Sound:** sound emitters are the built-in component `"sound"` of `set_component` and
   `remove_component`: fields `sound` (a `.wav` of the project, e.g.
   `assets/sounds/hum.wav`), `volume`, `pitch`, `loop`, `autoplay` (starts with Play),

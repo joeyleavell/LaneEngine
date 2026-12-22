@@ -46,13 +46,15 @@ let crate = stage.body_of(&s.stage, entity);                 // for push, veloci
 ```
 
 `s.stage.world` is the `World`, and a body's or hit's `owner` its entity's slot. `move_entity`
-takes a kinematic entity along, `place_entity` puts one somewhere. A game's order in a step:
+takes a kinematic entity along, `place_entity` puts one somewhere, and `mark` and `go_back`
+start over without the scene. A game's order in a step:
 kinematic bodies, characters (`walk`), pushes, `stage.step`, events.
 `game.Support` ([eng/game/support.lane](../game/support.lane)) is what the host lends: worker
 threads and the models that mesh colliders need.
 
 A project without a game needs none of it: its bodies move in Play and in the player by
 themselves ([eng/game/bodies.lane](../game/bodies.lane)).
+[Tumble](../../samples/games/tumble/README.md) is a game with all of it.
 
 ## How a step goes
 
@@ -124,7 +126,7 @@ Where the bodies were left (one checker for both; ours / Jolt):
   bodies falling into Sponza, keeps about four times the energy after it lands, so three times as
   many bodies end up outside the building (291 to 95). Neither contact push-out nor warm starting
   explains it; the cause is not known.
-- **Where it is worse:** resting depth in piles is 19 to 26 mm in Jolt and under 2 mm here, partly
+- **Where Jolt is worse:** resting depth in piles is 19 to 26 mm there and under 2 mm here, partly
   by Jolt's choice of a 20 mm slop.
 - A development build (plain `lane build`) takes about 3 to 4 times as long as `--release`,
   and `--opt` about 2 to 3 times.
@@ -164,7 +166,7 @@ of its own against each other kind.
 - When the answer comes, that small world goes back to it and takes its commands again.
   `restore` followed by the same steps gives the same bits, so nothing jumps unless the server
   knew something the client did not. `save` holds the contacts and their impulses too; without
-  them a resting stack settles anew after each correction. It is about 300 bytes a body, so it is
+  them a resting stack settles anew after each correction. It is 0.4 to 0.8 KB a body, so it is
   for going back within a process, not for the wire.
 
 ## Tests

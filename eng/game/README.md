@@ -9,6 +9,7 @@ The contract between a host and a game. A `Game` is a value: the game's own stat
 | `retune(state, world)` | At a step boundary in Play, when authored data changed: take new tuning without resetting; "" or why not, and then the game is unchanged |
 | `step(state, Input)` | Each fixed step (a networked game gives [`net.step`](#more-than-one-player) instead). `Input` is movement axes in screen space (`move`, WASD), the buttons pressed since the last step (`buttons`) and those held down during it (`held`): `RESTART` on R, `USE` on E, `USE_BACK` on Q, `JUMP` on Space, `PRIMARY` and `SECONDARY` on the mouse buttons; and `look`, the mouse's movement since the last step in pixels (mouse look). Games map them |
 | `seed`, `ticks`, `digest`, `summary` | Replays (seed and per-tick digests), the Play clock, end-of-run reports |
+| `bind_support(state, support)` | Once, before `configure` (optional): what the host lends, a [`Support`](support.lane): worker threads for physics and the data of models, for mesh colliders. Keep the pointer and hand `physics_options(support)` to [eng.physics.stage](../physics/README.md#scenes-and-games) |
 | `reserve(state, arena, renderer)` | Once per renderer: render rows of its own, if it draws any |
 | `pose(state, world)` | After the steps of a frame: write the game's state into authored entities |
 | `frame(state, Frame)` | Once a frame, after its steps and before `pose` (optional): `alpha`, where the frame falls between the last two steps (0 the one before, 1 the last); `look`, the mouse movement the next step will get; the frame's `seconds`; `mouse_locked`. A frame can hold no step or several (165 Hz over 120 Hz steps holds one or none), so a game that draws between its last two steps and turns its view by the pending look is smooth at any display rate ([Breach](../../samples/games/breach/README.md#smooth-at-any-frame-rate) does) |
@@ -244,6 +245,10 @@ s.rotation = scene.quat_mul(s.rotation, by.turn);
 
 What a character holds is an entity [on one of its bones](../scene/README.md#bones), with no code;
 `scene.bone_transform(w, s.hero, "RightHand")` in `pose` says where a hand is.
+
+## Rigid bodies without a game
+
+A project whose `.lproject` names no game still plays when its scene has [rigid bodies](../scene/README.md#rigid-bodies): [bodies.lane](bodies.lane) is that game. It steps them, and shows them from a camera that sees them all. The player has it compiled in; the editor loads it from [tools/bodies](../../tools/bodies/README.md). R starts over. A game with bodies of its own uses [eng.physics.stage](../physics/README.md#scenes-and-games) in its step, as [Tumble](../../samples/games/tumble/README.md) does.
 
 ## A game's DLL
 

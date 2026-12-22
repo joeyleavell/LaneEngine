@@ -144,6 +144,10 @@ itself may rest on the step's rounded edge), and it gets further than the plain 
 It keeps `skin` from what it touches. Scalar, no allocation; the game keeps feet,
 velocity and grounded in its own rows and gravity in its own step.
 
+`move_character_among` is the same among boxes, spheres and capsules that are not in the level:
+bodies near the character this step. [eng.physics](../physics/README.md)'s `walk` gathers them,
+and rides and pushes them too.
+
 ## From a scene (`authoring/`)
 
 `eng.collision.authoring` turns an eng.scene's colliders into level primitives:

@@ -251,9 +251,13 @@ The engine owns how a game starts; a game is its code (`src/`), its scenes and i
 - **Arena** sweeps each shot along its step's path against a grid of the enemies, in one batch with hit points as the live mask, applies hits in shot order (a shot whose enemy died earlier in the step looks again among the living), then commits removals through eng.table's command buffer. CAP and SHOTS went from 512 and 32 to 16384. Its stress run (`samples/games/arena`, `lane-out\stress\stress.exe`): 10,000 one-hit enemies with 13,000 live shots at 0.41 ms a step, 10,000 tough enemies crowding the player at 0.72 ms. The README has the table and lane explain's diagnostics for the hot passes.
 - **Tools:** `raycast` and `overlap` commands (eng/tooling, editor, [tools/mcp](../tools/mcp/README.md)); collider fields through `set_component` / `remove_component` with `"collider"`. On a copy of Sponza with mesh colliders (262k triangles) a call loads, builds and queries in 1.7 s.
 - **Tests:** eng/collision 23 and its authoring 3 (every query against every primitive kind, grazing, inside-start, zero-length sweeps, tunnelling, the tree and the grid against scans of everything, ties, triggers, the controller), eng/scene 24 (4 for colliders), editor 32 (colliders, undo, the tools' commands), Arena 11 (a stress digest pinned at every lane count, the caps, patrol replays) and its editor integration 36; a native Arena patrol recorded and replayed matches every step. Editor gizmos ran under Vulkan validation and sync validation with no messages.
-- **Not yet:** rigid-body dynamics (a design note in the module's README); box-shaped queries; penetration depth for depenetration; a DDA walk for long rays through the grid; the editor's `raycast` rebuilds its level per call.
+- **Not yet:** box-shaped queries; penetration depth for depenetration; a DDA walk for long rays through the grid; the editor's `raycast` rebuilds its level per call.
 
-Next: rigid bodies when a game needs them (the design note in eng/collision's README), on top of contact depth and a box query shape.
+## Rigid bodies landed
+
+[eng.physics](../eng/physics/README.md): spheres, capsules and boxes on a scene's colliders, with stacking, friction, bounce, sleeping, sensors and contact events; the same bits at every lane and thread count. A [rigid body](../eng/scene/README.md#rigid-bodies) is a built-in component beside the collider: Inspector section, undo, `.lscene`, prefabs and tools (`set_component "body"`). Play and the player move bodies with or without a game, Stop puts them back, and recordings replay to the same digests. Characters stand on, ride and push bodies. [Tumble](../samples/games/tumble/README.md) shows it, and the module's README has the times against Jolt.
+
+Next: joints, then convex hulls (the README says where they go in).
 
 ## Own executables, packaging and New Project landed
 
