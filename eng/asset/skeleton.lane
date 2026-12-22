@@ -1,0 +1,881 @@
+// The converter's skeletal animation: a .glb's skins, vertex weights and
+// animations as eng.anim's records (README.md: sections 8 to 16).
+//
+//   the skeleton  every joint of a used skin and the nodes above them, parents
+//                 first; in a file without meshes, every node an animation moves
+//   skins         the joints that move a vertex, their inverse bind matrices, and
+//                 the sphere around what each moves
+//   weights       the four largest influences of each vertex, summing to 255
+//   clips         every animation resampled at anim.CLIP_RATE; a channel that
+//                 does not change keeps one key, and none when it is the rest's
+
+import std.mem;
+import eng.anim;
+import eng.asset.gltf;
+import eng.asset.json;
+
+const PLACE_EPSILON: f32 = 1.0e-5;      // a translation or scale that moves less is constant
+const ROTATION_EPSILON: f32 = 6.0e-5;   // quaternion components: two steps of snorm16
+const MAX_FRAMES: u32 = 1 << 20;        // of a clip (over nine hours)
+
+struct Rig
+{
+    message: []const u8,   // "": fine
+    joints: []anim.Joint,
+    joint_of: []u32,       // a node's joint, NONE
+    rest: []anim.Mat,      // each joint in the asset's space
+    skins: []anim.Skin,
+    skin_of: []u32,        // a glTF skin's index in `skins`, NONE: not used
+    place: []anim.Mat,     // of the instances drawing each skin's meshes (placement)
+    skin_joints: []anim.SkinJoint,
+    skin_joint_count: u32,
+    mesh_skin: []u32,      // a glTF mesh's skin (in `skins`), NONE: not skinned
+    first_weight: []u32,   // each piece's, skinned or not
+    weights: []u32x2,
+    clips: []anim.Clip,
+    tracks: []anim.Track,
+    rotations: []u32x2,
+    rotation_count: u32,
+    vectors: []f32x3,
+    vector_count: u32,
+    names: []u8,
+    name_count: u32,
+}
+
+fn no_rig(message: []const u8) -> Rig { return { message = message, .. }; }
+
+fn node_trs(n: *const gltf.Node) -> (f32x3, f32x4, f32x3)
+{
+    if (!n.has_matrix) { return (n.translation, anim.normalize_quat(n.rotation), n.scale); }
+    let m = n.local;
+    let m0 = (m * f32x4(1.0, 0.0, 0.0, 0.0)).xyz;
+    let m1 = (m * f32x4(0.0, 1.0, 0.0, 0.0)).xyz;
+    let m2 = (m * f32x4(0.0, 0.0, 1.0, 0.0)).xyz;
+    var s = f32x3(length(m0), length(m1), length(m2));
+    if (dot(cross(m0, m1), m2) < 0.0) { s.x = -s.x; }
+    let c0 = m0 / select(s.x != 0.0, s.x, 1.0);
+    let c1 = m1 / select(s.y != 0.0, s.y, 1.0);
+    let c2 = m2 / select(s.z != 0.0, s.z, 1.0);
+    return ((m * f32x4(0.0, 0.0, 0.0, 1.0)).xyz, quat_of(c0, c1, c2), s);
+}
+
+fn rig_name(rig: *Rig, g: *const gltf.Gltf, token: u32) -> (u32, u32)
+{
+    let at = rig.name_count;
+    if (token == json.NONE || !json.is(&g.json, token, .string)) { return (at, 0); }
+    let text = json.text_of(&g.json, token);
+    for (i in 0..len(text)) { rig.names[at + i] = text[i]; }
+    rig.name_count += trunc(u32, len(text));
+    return (at, trunc(u32, len(text)));
+}
+
+// What the file has of skeletal animation; an empty Rig when it has none. A file with meshes and
+// no skin keeps none of its animations: nothing here could play them.
+fn plan_rig(arena: *mem.Arena, g: *const gltf.Gltf, plan: *const Plan) -> Rig
+{
+    var rig = Rig{ message = "", .. };
+    let nodes = trunc(u32, len(g.nodes));
+    let j = &g.json;
+
+    // Which meshes a skin moves.
+    rig.mesh_skin = mem.alloc(arena, u32, len(g.meshes));
+    rig.skin_of = mem.alloc(arena, u32, len(g.skins));
+    for (i in 0..len(g.meshes)) { rig.mesh_skin[i] = gltf.NONE; }
+    for (i in 0..len(g.skins)) { rig.skin_of[i] = gltf.NONE; }
+    var skins: u32 = 0;
+    for (n in 0..nodes)
+    {
+        let node = &g.nodes[n];
+        if (u64(node.mesh) >= len(g.meshes) || node.skin == gltf.NONE) { continue; }
+        if (u64(node.skin) >= len(g.skins)) { return no_rig("a node's skin is out of range"); }
+        let gm = &g.meshes[node.mesh];
+        var weighted = false;
+        for (q in gm.first_primitive..gm.first_primitive + gm.primitive_count)
+        {
+            if (g.primitives[q].joints[0] != gltf.NONE) { weighted = true; }
+        }
+        if (!weighted) { continue; }
+        if (rig.skin_of[node.skin] == gltf.NONE)
+        {
+            rig.skin_of[node.skin] = skins;
+            skins += 1;
+        }
+        let s = rig.skin_of[node.skin];
+        if (rig.mesh_skin[node.mesh] != gltf.NONE && rig.mesh_skin[node.mesh] != s)
+        {
+            return no_rig("a mesh is drawn with two different skins (not supported)");
+        }
+        rig.mesh_skin[node.mesh] = s;
+    }
+    if (skins == 0 && (len(g.meshes) > 0 || len(g.animations) == 0)) { return rig; }
+
+    // The skeleton: marked nodes and everything above them, parents first.
+    let parent = mem.alloc(arena, u32, u64(nodes));
+    let wanted = mem.alloc(arena, bool, u64(nodes));
+    for (i in 0..nodes)
+    {
+        parent[i] = gltf.NONE;
+        wanted[i] = false;
+    }
+    for (i in 0..nodes)
+    {
+        let node = &g.nodes[i];
+        for (c in 0..node.child_count) { parent[g.children[node.first_child + c]] = i; }
+    }
+    for (s in 0..len(g.skins))
+    {
+        if (rig.skin_of[s] == gltf.NONE) { continue; }
+        for (k in 0..len(g.skins[s].joints)) { wanted[g.skins[s].joints[k]] = true; }
+    }
+    if (skins == 0)
+    {
+        for (a in 0..len(g.animations))
+        {
+            let channels = json.index_array(arena, j, json.get(j, g.animations[a], "channels"));
+            for (c in 0..len(channels))
+            {
+                let target = json.get(j, channels[c], "target");
+                let n = json.uint_or(j, json.get(j, target, "node"), gltf.NONE);
+                if (n < nodes) { wanted[n] = true; }
+            }
+        }
+    }
+    var name_bytes: u64 = 0;
+    for (i in 0..nodes)
+    {
+        if (!wanted[i]) { continue; }
+        var up = parent[i];
+        var steps: u32 = 0;
+        while (up != gltf.NONE && !wanted[up])
+        {
+            wanted[up] = true;
+            up = parent[up];
+            steps += 1;
+            if (steps > nodes) { return no_rig("the nodes form a cycle"); }
+        }
+    }
+    var count: u32 = 0;
+    for (i in 0..nodes)
+    {
+        if (!wanted[i]) { continue; }
+        count += 1;
+        if (g.nodes[i].name != json.NONE) { name_bytes += len(json.text_of(j, g.nodes[i].name)); }
+    }
+    if (count > anim.MAX_JOINTS) { return no_rig("a skeleton has more than 1024 joints"); }
+    for (a in 0..len(g.animations))
+    {
+        let t = json.get(j, g.animations[a], "name");
+        if (t != json.NONE) { name_bytes += len(json.text_of(j, t)); }
+    }
+    rig.names = mem.alloc(arena, u8, name_bytes);
+    rig.joints = mem.alloc(arena, anim.Joint, u64(count));
+    rig.rest = mem.alloc(arena, anim.Mat, u64(count));
+    rig.joint_of = mem.alloc(arena, u32, u64(nodes));
+    for (i in 0..nodes) { rig.joint_of[i] = gltf.NONE; }
+    // depth first, so a joint's children follow it
+    let stack = mem.alloc(arena, u32, u64(nodes) + 1);
+    var made: u32 = 0;
+    for (r in 0..nodes)
+    {
+        if (!wanted[r] || parent[r] != gltf.NONE) { continue; }
+        var depth: u32 = 1;
+        stack[0] = r;
+        while (depth > 0)
+        {
+            depth -= 1;
+            let n = stack[depth];
+            if (rig.joint_of[n] != gltf.NONE) { continue; }
+            let node = &g.nodes[n];
+            let (t, q, s) = node_trs(node);
+            let up = select(parent[n] == gltf.NONE, anim.NONE, u32(0));
+            var pj = anim.NONE;
+            if (up != anim.NONE) { pj = rig.joint_of[parent[n]]; }
+            let (at, n_len) = rig_name(&rig, g, node.name);
+            rig.joints[made] = {
+                rotation = q,
+                translation = t,
+                parent = pj,
+                scale = s,
+                name = at,
+                name_len = n_len,
+                ..
+            };
+            rig.rest[made] = anim.from_trs(t, q, s);
+            if (pj != anim.NONE) { rig.rest[made] = anim.mul(rig.rest[pj], rig.rest[made]); }
+            rig.joint_of[n] = made;
+            made += 1;
+            var c = node.child_count;
+            while (c > 0)
+            {
+                c -= 1;
+                let child = g.children[node.first_child + c];
+                if (wanted[child] && rig.joint_of[child] == gltf.NONE && depth < nodes)
+                {
+                    stack[depth] = child;
+                    depth += 1;
+                }
+            }
+        }
+    }
+    if (made != count) { return no_rig("the skeleton's nodes form a cycle"); }
+
+    if (skins > 0)
+    {
+        let why = plan_skins(arena, g, plan, &rig, skins);
+        if (len(why) > 0) { return no_rig(why); }
+    }
+    let why = plan_clips(arena, g, &rig);
+    if (len(why) > 0) { return no_rig(why); }
+    return rig;
+}
+
+// One vertex's influences, from both sets.
+struct Influences
+{
+    joint: [8]u32,
+    weight: [8]f32,
+}
+
+struct WeightStreams
+{
+    sets: u32,
+    joints: [2]gltf.Stream,
+    weights: [2]gltf.Stream,
+}
+
+fn weight_streams(
+    g: *const gltf.Gltf,
+    p: *const gltf.Primitive,
+    vertices: u32,
+) -> (WeightStreams, []const u8)
+{
+    var w = WeightStreams{ .. };
+    for (s in 0..u32(2))
+    {
+        if (p.joints[s] == gltf.NONE || p.weights[s] == gltf.NONE) { break; }
+        let (js, je) = gltf.stream(g, p.joints[s], 4, "JOINTS is not a VEC4");
+        if (!je.ok) { return (w, je.message); }
+        let (ws, we) = gltf.stream(g, p.weights[s], 4, "WEIGHTS is not a VEC4");
+        if (!we.ok) { return (w, we.message); }
+        if (js.component != gltf.UNSIGNED_BYTE && js.component != gltf.UNSIGNED_SHORT)
+        {
+            return (w, "JOINTS is not unsigned byte or short");
+        }
+        if (ws.component != gltf.FLOAT && !ws.normalized)
+        {
+            return (w, "WEIGHTS is not float or normalized");
+        }
+        if (js.count < vertices || ws.count < vertices)
+        {
+            return (w, "JOINTS or WEIGHTS is short");
+        }
+        w.joints[s] = js;
+        w.weights[s] = ws;
+        w.sets = s + 1;
+    }
+    if (w.sets == 0) { return (w, "a skinned primitive has no JOINTS_0 and WEIGHTS_0"); }
+    return (w, "");
+}
+
+fn influences(g: *const gltf.Gltf, s: *const WeightStreams, v: u32) -> Influences
+{
+    var out = Influences{ .. };
+    for (k in 0..s.sets)
+    {
+        for (c in 0..u32(4))
+        {
+            let w = gltf.value(g, &s.weights[k], v, c);
+            out.weight[k * 4 + c] = select(w > 0.0, w, 0.0);   // (NaN: 0)
+            out.joint[k * 4 + c] = u32(gltf.value(g, &s.joints[k], v, c));
+        }
+    }
+    return out;
+}
+
+// The four largest, as (joint, weight of 255), the weights summing to 255. A vertex without any
+// goes to the first joint of the skin.
+fn four_of(f: Influences) -> ([4]u32, [4]u32)
+{
+    var f2 = f;
+    var joint: [4]u32 = [0, 0, 0, 0];
+    var w: [4]f32 = [0.0, 0.0, 0.0, 0.0];
+    var sum: f32 = 0.0;
+    for (k in 0..u32(4))
+    {
+        var best: u32 = 0;
+        for (i in 1..u32(8))
+        {
+            if (f2.weight[i] > f2.weight[best]) { best = i; }
+        }
+        if (!(f2.weight[best] > 0.0)) { break; }
+        joint[k] = f2.joint[best];
+        w[k] = f2.weight[best];
+        sum += w[k];
+        f2.weight[best] = 0.0;
+    }
+    var q: [4]u32 = [255, 0, 0, 0];
+    if (sum > 0.0)
+    {
+        var left: u32 = 255;
+        for (k in 1..u32(4))
+        {
+            q[k] = min(u32(round(w[k] / sum * 255.0)), left);
+            left -= q[k];
+        }
+        q[0] = left;   // the largest takes what rounding left over
+    }
+    return (joint, q);
+}
+
+// Skins, weights and spheres. "" or why not.
+fn plan_skins(
+    arena: *mem.Arena,
+    g: *const gltf.Gltf,
+    plan: *const Plan,
+    rig: *Rig,
+    skins: u32,
+) -> []const u8
+{
+    var joint_room: u32 = 0;
+    for (s in 0..len(g.skins))
+    {
+        if (rig.skin_of[s] != gltf.NONE) { joint_room += trunc(u32, len(g.skins[s].joints)); }
+    }
+    // each glTF skin's part of the three below
+    let first = mem.alloc(arena, u32, len(g.skins) + 1);
+    let used = mem.alloc(arena, bool, u64(joint_room));
+    let compact = mem.alloc(arena, u32, u64(joint_room));   // the skin joint it became
+    let bind = mem.alloc(arena, anim.Mat, u64(joint_room));
+    for (i in 0..joint_room) { used[i] = false; }
+    var at: u32 = 0;
+    for (s in 0..len(g.skins))
+    {
+        first[s] = at;
+        if (rig.skin_of[s] == gltf.NONE) { continue; }
+        let k = &g.skins[s];
+        let n = trunc(u32, len(k.joints));
+        if (n == 0) { return "a skin has no joints"; }
+        if (k.inverse_bind != gltf.NONE)
+        {
+            let (m, me) = gltf.stream(g, k.inverse_bind, 16, "inverseBindMatrices is not MAT4");
+            if (!me.ok) { return me.message; }
+            if (m.component != gltf.FLOAT || m.count < n)
+            {
+                return "inverseBindMatrices is not float, or short";
+            }
+            for (i in 0..n)
+            {
+                for (r in 0..u32(3))
+                {
+                    bind[at + i].r[r] = f32x4(
+                        gltf.value(g, &m, i, r),
+                        gltf.value(g, &m, i, 4 + r),
+                        gltf.value(g, &m, i, 8 + r),
+                        gltf.value(g, &m, i, 12 + r),
+                    );
+                }
+            }
+        }
+        else
+        {
+            for (i in 0..n) { bind[at + i] = anim.identity(); }
+        }
+        at += n;
+    }
+
+    // Each glTF primitive's skin, its streams, and which joints move something.
+    let prims = trunc(u32, len(g.primitives));
+    let prim_skin = mem.alloc(arena, u32, u64(prims));   // glTF's
+    let streams = mem.alloc(arena, WeightStreams, u64(prims));
+    for (i in 0..prims) { prim_skin[i] = gltf.NONE; }
+    for (m in 0..len(g.meshes))
+    {
+        if (rig.mesh_skin[m] == gltf.NONE) { continue; }
+        var gs: u32 = 0;
+        while (rig.skin_of[gs] != rig.mesh_skin[m]) { gs += 1; }
+        let gm = &g.meshes[m];
+        for (q in gm.first_primitive..gm.first_primitive + gm.primitive_count)
+        {
+            if (plan.prims[q].piece_count == 0 || g.primitives[q].joints[0] == gltf.NONE)
+            {
+                continue;
+            }
+            let (w, why) = weight_streams(g, &g.primitives[q], plan.prims[q].pos.count);
+            if (len(why) > 0) { return why; }
+            streams[q] = w;
+            prim_skin[q] = gs;
+        }
+    }
+    var total: u32 = 0;
+    rig.first_weight = mem.alloc(arena, u32, u64(plan.piece_count));
+    for (k in 0..plan.piece_count)
+    {
+        rig.first_weight[k] = total;
+        if (prim_skin[plan.pieces[k].prim] != gltf.NONE) { total += plan.pieces[k].vertex_count; }
+    }
+    rig.weights = mem.alloc(arena, u32x2, u64(total));
+    let raw = mem.alloc(arena, [4]u32, u64(total));      // joints as the source numbers them
+    for (k in 0..plan.piece_count)
+    {
+        let pc = &plan.pieces[k];
+        let gs = prim_skin[pc.prim];
+        if (gs == gltf.NONE) { continue; }
+        let n = trunc(u32, len(g.skins[gs].joints));
+        for (i in 0..pc.vertex_count)
+        {
+            var v = pc.first + i;
+            if (pc.remapped != 0) { v = plan.remap[v]; }
+            let (js, ws) = four_of(influences(g, &streams[pc.prim], v));
+            for (c in 0..u32(4))
+            {
+                if (js[c] >= n) { return "a vertex names a joint its skin does not have"; }
+                if (ws[c] > 0) { used[first[gs] + js[c]] = true; }
+            }
+            raw[rig.first_weight[k] + i] = js;
+            rig.weights[rig.first_weight[k] + i] = u32x2(
+                0,
+                ws[0] | (ws[1] << 8) | (ws[2] << 16) | (ws[3] << 24),
+            );
+        }
+    }
+
+    // The skins, holding only those joints.
+    rig.skins = mem.alloc(arena, anim.Skin, u64(skins));
+    rig.place = mem.alloc(arena, anim.Mat, u64(skins));
+    rig.skin_joints = mem.alloc(arena, anim.SkinJoint, u64(joint_room));
+    for (s in 0..len(g.skins))
+    {
+        let to = rig.skin_of[s];
+        if (to == gltf.NONE) { continue; }
+        let k = &g.skins[s];
+        var skin = anim.Skin{ first = rig.skin_joint_count, .. };
+        for (i in 0..trunc(u32, len(k.joints)))
+        {
+            if (!used[first[s] + i]) { continue; }
+            compact[first[s] + i] = skin.count;
+            rig.skin_joints[rig.skin_joint_count] = {
+                inverse_bind = bind[first[s] + i].r,
+                sphere = f32x4(0.0, 0.0, 0.0, -1.0),
+                joint = rig.joint_of[k.joints[i]],
+                ..
+            };
+            if (skin.count == 0)
+            {
+                // Where the instance goes: at rest, the first joint puts the mesh there. An
+                // instance has one scale, so this is the nearest such transform, and to_mesh
+                // undoes exactly it.
+                let m = anim.mul(rig.rest[rig.joint_of[k.joints[i]]], bind[first[s] + i]);
+                let p = placement_of(m);
+                rig.place[to] = anim.from_trs(p.pos_scale.xyz, p.rotation, f32x3(p.pos_scale.w));
+                skin.to_mesh = anim.inverse(rig.place[to]).r;
+            }
+            skin.count += 1;
+            rig.skin_joint_count += 1;
+        }
+        if (skin.count == 0) { return "a skin moves no vertex"; }
+        if (skin.count > anim.MAX_SKIN_JOINTS)
+        {
+            return "a skin moves vertices with more than 256 joints";
+        }
+        rig.skins[to] = skin;
+    }
+
+    // The weights' joints, renumbered, and the box around what each moves (lo, hi), then spheres.
+    let lo = mem.alloc(arena, f32x3, u64(rig.skin_joint_count));
+    let hi = mem.alloc(arena, f32x3, u64(rig.skin_joint_count));
+    for (i in 0..rig.skin_joint_count)
+    {
+        lo[i] = f32x3(3.0e38);
+        hi[i] = f32x3(-3.0e38);
+    }
+    for (pass in 0..2)
+    {
+        for (k in 0..plan.piece_count)
+        {
+            let pc = &plan.pieces[k];
+            let gs = prim_skin[pc.prim];
+            if (gs == gltf.NONE) { continue; }
+            let base = rig.skins[rig.skin_of[gs]].first;
+            for (i in 0..pc.vertex_count)
+            {
+                var v = pc.first + i;
+                if (pc.remapped != 0) { v = plan.remap[v]; }
+                let p = position_at(g.bin, plan.prims[pc.prim].pos, v);
+                let w = rig.first_weight[k] + i;
+                var names: u32 = 0;
+                for (c in 0..u32(4))
+                {
+                    if ((rig.weights[w].y >> (c * 8)) & 0xFF == 0) { continue; }
+                    let local = compact[first[gs] + raw[w][c]];
+                    names |= local << (c * 8);
+                    let sj = &rig.skin_joints[base + local];
+                    let q = anim.transform({ r = sj.inverse_bind }, p);
+                    if (pass == 0)
+                    {
+                        lo[base + local] = min(lo[base + local], q);
+                        hi[base + local] = max(hi[base + local], q);
+                    }
+                    else
+                    {
+                        let center = (lo[base + local] + hi[base + local]) * 0.5;
+                        // (a little more than the farthest vertex: f32 rounding)
+                        let r = length(q - center) * 1.0001 + 1.0e-6 * largest_axis(center);
+                        sj.sphere = f32x4(center, max(sj.sphere.w, r));
+                    }
+                }
+                rig.weights[w].x = names;
+            }
+        }
+    }
+    return "";
+}
+
+fn largest_axis(v: f32x3) -> f32 { return max(abs(v.x), max(abs(v.y), abs(v.z))); }
+
+fn placement_of(m: anim.Mat) -> Placement
+{
+    return decompose(
+        f32x4x4(
+            f32x4(m.r[0].x, m.r[1].x, m.r[2].x, 0.0),
+            f32x4(m.r[0].y, m.r[1].y, m.r[2].y, 0.0),
+            f32x4(m.r[0].z, m.r[1].z, m.r[2].z, 0.0),
+            f32x4(m.r[0].w, m.r[1].w, m.r[2].w, 1.0),
+        ),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Clips
+
+const LINEAR: u32 = 0;
+const STEP: u32 = 1;
+const CUBIC: u32 = 2;
+
+struct Channel
+{
+    times: gltf.Stream,
+    values: gltf.Stream,
+    mode: u32,
+    path: u32,   // 0 rotation, 1 translation, 2 scale
+    joint: u32,
+}
+
+// Along the shorter arc at constant speed. By halving: a half is exact with one square root, and
+// what is left after ten is linear.
+fn slerp(a0: f32x4, b0: f32x4, t: f32) -> f32x4
+{
+    var a = a0;
+    var b = select(dot(a0, b0) < 0.0, -b0, b0);
+    var u = t;
+    for (_ in 0..10)
+    {
+        if (dot(a, b) > 0.99999) { break; }
+        let mid = anim.normalize_quat(a + b);
+        if (u < 0.5)
+        {
+            b = mid;
+            u = u * 2.0;
+        }
+        else
+        {
+            a = mid;
+            u = u * 2.0 - 1.0;
+        }
+    }
+    return anim.normalize_quat(a + (b - a) * u);
+}
+
+fn key_value(g: *const gltf.Gltf, c: *const Channel, i: u32) -> f32x4
+{
+    var v = f32x4(
+        gltf.value(g, &c.values, i, 0),
+        gltf.value(g, &c.values, i, 1),
+        gltf.value(g, &c.values, i, 2),
+        0.0,
+    );
+    if (c.path == 0) { v.w = gltf.value(g, &c.values, i, 3); }
+    return v;
+}
+
+fn channel_at(g: *const gltf.Gltf, c: *const Channel, t: f32) -> f32x4
+{
+    let n = c.times.count;
+    let per = select(c.mode == CUBIC, u32(3), u32(1));   // in-tangent, value, out-tangent
+    let mid = select(c.mode == CUBIC, u32(1), u32(0));
+    // the last key at or before t
+    var lo: u32 = 0;
+    var hi = n;
+    while (hi - lo > 1)
+    {
+        let m = (lo + hi) / 2;
+        if (gltf.value(g, &c.times, m, 0) <= t) { lo = m; } else { hi = m; }
+    }
+    let t0 = gltf.value(g, &c.times, lo, 0);
+    let a = key_value(g, c, lo * per + mid);
+    if (t <= t0 || lo + 1 >= n || c.mode == STEP)
+    {
+        return select(c.path == 0, anim.normalize_quat(a), a);
+    }
+    let dt = gltf.value(g, &c.times, lo + 1, 0) - t0;
+    let u = select(dt > 0.0, clamp((t - t0) / max(dt, 1.0e-20), 0.0, 1.0), 0.0);
+    let b = key_value(g, c, (lo + 1) * per + mid);
+    if (c.mode == CUBIC)
+    {
+        let out_a = key_value(g, c, lo * 3 + 2) * dt;
+        let in_b = key_value(g, c, (lo + 1) * 3) * dt;
+        let u2 = u * u;
+        let u3 = u2 * u;
+        let v = a * (2.0 * u3 - 3.0 * u2 + 1.0)
+            + out_a * (u3 - 2.0 * u2 + u)
+            + b * (3.0 * u2 - 2.0 * u3)
+            + in_b * (u3 - u2);
+        return select(c.path == 0, anim.normalize_quat(v), v);
+    }
+    if (c.path == 0) { return slerp(anim.normalize_quat(a), anim.normalize_quat(b), u); }
+    return a + (b - a) * u;
+}
+
+fn channel_of(
+    g: *const gltf.Gltf,
+    rig: *const Rig,
+    samplers: []const u32,
+    token: u32,
+) -> (Channel, bool, []const u8)
+{
+    let j = &g.json;
+    var c = Channel{ .. };
+    let target = json.get(j, token, "target");
+    let node = json.uint_or(j, json.get(j, target, "node"), gltf.NONE);
+    if (u64(node) >= len(g.nodes) || rig.joint_of[node] == gltf.NONE) { return (c, false, ""); }
+    c.joint = rig.joint_of[node];
+    let path = json.get(j, target, "path");
+    if (json.string_is(j, path, "rotation"))
+    {
+        c.path = 0;
+    }
+    else if (json.string_is(j, path, "translation"))
+    {
+        c.path = 1;
+    }
+    else if (json.string_is(j, path, "scale"))
+    {
+        c.path = 2;
+    }
+    else
+    {
+        return (c, false, "");   // morph weights
+    }
+    let s = json.uint_or(j, json.get(j, token, "sampler"), gltf.NONE);
+    if (u64(s) >= len(samplers)) { return (c, false, "an animation's sampler is out of range"); }
+    let mode = json.get(j, samplers[s], "interpolation");
+    if (json.string_is(j, mode, "STEP")) { c.mode = STEP; }
+    if (json.string_is(j, mode, "CUBICSPLINE")) { c.mode = CUBIC; }
+    let input = json.uint_or(j, json.get(j, samplers[s], "input"), gltf.NONE);
+    let output = json.uint_or(j, json.get(j, samplers[s], "output"), gltf.NONE);
+    let (times, te) = gltf.stream(g, input, 1, "an animation's times are not SCALAR");
+    if (!te.ok) { return (c, false, te.message); }
+    let (values, ve) = gltf.stream(
+        g,
+        output,
+        select(c.path == 0, u32(4), u32(3)),
+        "an animation's values are not VEC3 or VEC4",
+    );
+    if (!ve.ok) { return (c, false, ve.message); }
+    let per = select(c.mode == CUBIC, u32(3), u32(1));
+    if (times.component != gltf.FLOAT
+        || times.count == 0
+        || u64(values.count) < u64(times.count) * u64(per))
+    {
+        return (c, false, "an animation's times are not float, or its values are short");
+    }
+    c.times = times;
+    c.values = values;
+    return (c, true, "");
+}
+
+fn plan_clips(arena: *mem.Arena, g: *const gltf.Gltf, rig: *Rig) -> []const u8
+{
+    let j = &g.json;
+    let joints = trunc(u32, len(rig.joints));
+    let clips = trunc(u32, len(g.animations));
+    rig.clips = mem.alloc(arena, anim.Clip, u64(clips));
+    rig.tracks = mem.alloc(arena, anim.Track, u64(clips) * u64(joints));
+    for (i in 0..len(rig.tracks)) { rig.tracks[i] = { .. }; }
+
+    // Every clip's channels and length first: the keys' room is known then.
+    var channel_total: u64 = 0;
+    for (a in 0..clips)
+    {
+        channel_total += u64(json.length(j, json.get(j, g.animations[a], "channels")));
+    }
+    let channels = mem.alloc(arena, Channel, channel_total);
+    let first = mem.alloc(arena, u32, u64(clips) + 1);
+    let begin = mem.alloc(arena, f32, u64(clips));
+    var nc: u32 = 0;
+    var rotation_room: u64 = 0;
+    var vector_room: u64 = 0;
+    for (a in 0..clips)
+    {
+        first[a] = nc;
+        let samplers = json.index_array(arena, j, json.get(j, g.animations[a], "samplers"));
+        let list = json.index_array(arena, j, json.get(j, g.animations[a], "channels"));
+        var lo: f32 = 3.0e38;
+        var hi: f32 = -3.0e38;
+        for (i in 0..len(list))
+        {
+            let (c, ok, why) = channel_of(g, rig, samplers, list[i]);
+            if (len(why) > 0) { return why; }
+            if (!ok) { continue; }
+            lo = min(lo, gltf.value(g, &c.times, 0, 0));
+            hi = max(hi, gltf.value(g, &c.times, c.times.count - 1, 0));
+            channels[nc] = c;
+            nc += 1;
+        }
+        let duration = select(hi > lo, hi - lo, 0.0);
+        let frames = round(duration * anim.CLIP_RATE);
+        if (!(frames < f32(MAX_FRAMES))) { return "an animation is longer than nine hours"; }
+        let steps = select(duration > 0.0, max(u32(frames), 1), u32(0));
+        begin[a] = select(hi >= lo, lo, 0.0);
+        let (at, n_len) = rig_name(rig, g, json.get(j, g.animations[a], "name"));
+        rig.clips[a] = {
+            first_track = a * joints,
+            frames = steps + 1,
+            rate = select(steps > 0, f32(steps) / max(duration, 1.0e-20), 0.0),
+            duration = duration,
+            name = at,
+            name_len = n_len,
+            ..
+        };
+        for (i in first[a]..nc)
+        {
+            let room = u64(steps + 1);
+            if (channels[i].path == 0) { rotation_room += room; } else { vector_room += room; }
+        }
+    }
+    first[clips] = nc;
+    if (rotation_room + vector_room > 1 << 27) { return "the animations have too many keys"; }
+    rig.rotations = mem.alloc(arena, u32x2, rotation_room);
+    rig.vectors = mem.alloc(arena, f32x3, vector_room);
+
+    for (a in 0..clips)
+    {
+        let clip = &rig.clips[a];
+        for (i in first[a]..first[a + 1])
+        {
+            let c = &channels[i];
+            let rest = &rig.joints[c.joint];
+            let track = &rig.tracks[clip.first_track + c.joint];
+            var still = true;
+            var first_key = f32x4(0.0);
+            var last = f32x4(0.0);
+            let base = select(c.path == 0, rig.rotation_count, rig.vector_count);
+            for (f in 0..clip.frames)
+            {
+                var t = begin[a];
+                if (clip.frames > 1) { t += clip.duration * (f32(f) / f32(clip.frames - 1)); }
+                var v = channel_at(g, c, t);
+                if (c.path == 0)
+                {
+                    if (f > 0 && dot(v, last) < 0.0) { v = -v; }
+                    rig.rotations[base + f] = anim.pack_quat(v);
+                }
+                else
+                {
+                    rig.vectors[base + f] = v.xyz;
+                }
+                if (f == 0) { first_key = v; }
+                last = v;
+                if (f > 0 && !near(v, first_key, c.path)) { still = false; }
+            }
+            var count = clip.frames;
+            if (still)
+            {
+                count = 1;
+                var r = rest.rotation;
+                if (c.path == 0 && dot(r, first_key) < 0.0) { r = -r; }
+                if (c.path == 1) { r = f32x4(rest.translation, 0.0); }
+                if (c.path == 2) { r = f32x4(rest.scale, 0.0); }
+                if (near(r, first_key, c.path)) { count = 0; }
+            }
+            if (c.path == 0)
+            {
+                track.rotation = base;
+                track.rotation_count = count;
+                rig.rotation_count += count;
+            }
+            else
+            {
+                rig.vector_count += count;
+                if (c.path == 1)
+                {
+                    track.translation = base;
+                    track.translation_count = count;
+                }
+                else
+                {
+                    track.scale = base;
+                    track.scale_count = count;
+                }
+            }
+        }
+    }
+    return "";
+}
+
+fn near(a: f32x4, b: f32x4, path: u32) -> bool
+{
+    let d = abs(a - b);
+    let worst = max(max(d.x, d.y), max(d.z, d.w));
+    if (path == 0) { return worst <= ROTATION_EPSILON; }
+    return worst <= PLACE_EPSILON * max(largest_axis(b.xyz), 0.1);
+}
+
+// The rig's sections, for the layout.
+fn add_rig_sections(l: *Layout, rig: *const Rig)
+{
+    let kinds: [9]Kind = [
+        .weights,
+        .joints,
+        .skins,
+        .skin_joints,
+        .clips,
+        .tracks,
+        .rotations,
+        .vectors,
+        .names,
+    ];
+    let counts: [9]u32 = [
+        trunc(u32, len(rig.weights)),
+        trunc(u32, len(rig.joints)),
+        trunc(u32, len(rig.skins)),
+        rig.skin_joint_count,
+        trunc(u32, len(rig.clips)),
+        trunc(u32, len(rig.tracks)),
+        rig.rotation_count,
+        rig.vector_count,
+        rig.name_count,
+    ];
+    add_sections(l, kinds[..], counts[..]);
+}
+
+fn put(file: []u8, l: *const Layout, k: Kind, src: *const void)
+{
+    let s = find_section(l, k);
+    let n = u64(s.count) * u64(element_size(k));
+    if (n == 0) { return; }
+    let from = slice(ptr_cast(u8, src), n);
+    for (i in 0..n) { file[u64(s.offset) + i] = from[i]; }
+}
+
+fn write_rig(file: []u8, l: *const Layout, rig: *const Rig)
+{
+    put(file, l, .weights, rig.weights.ptr);
+    put(file, l, .joints, rig.joints.ptr);
+    put(file, l, .skins, rig.skins.ptr);
+    put(file, l, .skin_joints, rig.skin_joints.ptr);
+    put(file, l, .clips, rig.clips.ptr);
+    put(file, l, .tracks, rig.tracks.ptr);
+    put(file, l, .rotations, rig.rotations.ptr);
+    put(file, l, .vectors, rig.vectors.ptr);
+    put(file, l, .names, rig.names.ptr);
+}
