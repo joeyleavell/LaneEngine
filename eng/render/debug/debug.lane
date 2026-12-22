@@ -8,6 +8,7 @@
 import std.gpu;
 import std.io;
 import eng.render;
+import eng.render.data;
 import eng.render.debug.shaders;
 import eng.render.shaders.voxels;
 
@@ -40,11 +41,27 @@ pub enum ViewMode : u8
     voxel_bounce,   // the light 16 random rays from each pixel's surface bring, over PI
     probe_light,    // the same light, as the screen probes have it (render/gather.lane)
     probe_fit,      // how well the probes about a pixel fit its surface: black, not at all
+    probe_places,   // each probe where it is, a ball that shows the light it holds (Views.keep)
+    probe_age,      // the same balls: the frames each has averaged, heat, white at 12
+    // The lit frame's bounce light and reflections, as its settings make them.
+    gi_light,            // all the light from around, on a white surface
+    gi_screen,           // what SSGI adds to the probes' or the sky's (over gray), or takes
+    gi_age,              // the frames each pixel has averaged, heat, white at 64
+    reflections,         // as they are added to the frame
+    reflection_source,   // green: the screen; blue: the sky; red: sky that walls keep out
 }
 
 pub fn is_voxels(mode: ViewMode) -> bool
 {
-    return bitcast(u8, mode) >= bitcast(u8, ViewMode.voxel_color);
+    return bitcast(u8, mode) >= bitcast(u8, ViewMode.voxel_color)
+        && bitcast(u8, mode) <= bitcast(u8, ViewMode.probe_age);
+}
+
+fn is_places(mode: ViewMode) -> bool { return mode == .probe_places || mode == .probe_age; }
+
+fn is_bounce(mode: ViewMode) -> bool
+{
+    return bitcast(u8, mode) >= bitcast(u8, ViewMode.gi_light);
 }
 
 // How the voxel modes' rays cross empty space: brick by brick, or by the distance field.
@@ -58,6 +75,13 @@ pub struct Views
     voxels: [2]gpu.Pipeline,   // by VoxelMethod; made when first shown
     voxels_failed: bool,
     method: VoxelMethod,
+    places: gpu.Pipeline,      // the probes' balls, and
+    bounce: gpu.Pipeline,      // the bounce light's modes: each made when first shown
+    bounce_failed: bool,
+    places_failed: bool,
+    keep: bool,                // the probe places stay as they were when this was set
+    kept: gpu.Buffer,          // those
+    has_kept: bool,
     mode: ViewMode,
     pass: render.ViewPass,     // what the renderer records while a mode is shown
 }
@@ -68,6 +92,10 @@ pub fn create(r: *render.Renderer) -> (Views, bool)
         dev = r.dev,
         pipeline = { .. },
         voxels_failed = false,
+        bounce_failed = false,
+        places_failed = false,
+        keep = false,
+        has_kept = false,
         method = .distances,
         mode = .lit,
         pass = {
@@ -77,6 +105,7 @@ pub fn create(r: *render.Renderer) -> (Views, bool)
             voxels = false,
             voxel_light = false,
             gather = false,
+            gi = false,
         },
         ..
     };
@@ -118,6 +147,75 @@ pub fn destroy(v: *Views)
         if (v.voxels[k].handle != 0) { gpu.destroy_pipeline(v.dev, v.voxels[k]); }
         v.voxels[k] = { .. };
     }
+    if (v.places.handle != 0) { gpu.destroy_pipeline(v.dev, v.places); }
+    if (v.bounce.handle != 0) { gpu.destroy_pipeline(v.dev, v.bounce); }
+    if (v.kept.handle != 0) { gpu.destroy_buffer(v.dev, v.kept); }
+    v.places = { .. };
+    v.bounce = { .. };
+    v.kept = { .. };
+    v.has_kept = false;
+}
+
+fn make_view(v: *Views, vs: gpu.StageCode, fs: gpu.StageCode, name: []const u8) -> gpu.Pipeline
+{
+    let out: [1]gpu.ColorTarget = [{ format = .rgba8_unorm, .. }];
+    let (p, e) = gpu.create_graphics_pipeline(
+        v.dev,
+        { vs = vs, fs = fs, colors = out[..], cull = .none, name = name, .. },
+    );
+    if (e == gpu.Error.ok) { return p; }
+    io.print("render.debug: ");
+    io.print(name);
+    io.print(" pipeline: ");
+    io.print(gpu.describe(e));
+    io.print("\n");
+    return { .. };
+}
+
+// Whether `mode`'s pipelines are there, made now if not.
+fn ready(v: *Views, mode: ViewMode) -> bool
+{
+    if (is_places(mode))
+    {
+        if (v.places.handle == 0 && !v.places_failed)
+        {
+            v.places = make_view(
+                v,
+                {
+                    code = gpu.spirv(shaders.probe_vs),
+                    entry = gpu.stage_info(shaders.probe_vs).name,
+                },
+                {
+                    code = gpu.spirv(shaders.probe_fs),
+                    entry = gpu.stage_info(shaders.probe_fs).name,
+                },
+                "probe places",
+            );
+            v.places_failed = v.places.handle == 0;
+        }
+        return !v.places_failed;
+    }
+    if (is_bounce(mode))
+    {
+        if (v.bounce.handle == 0 && !v.bounce_failed)
+        {
+            v.bounce = make_view(
+                v,
+                {
+                    code = gpu.spirv(shaders.bounce_vs),
+                    entry = gpu.stage_info(shaders.bounce_vs).name,
+                },
+                {
+                    code = gpu.spirv(shaders.bounce_fs),
+                    entry = gpu.stage_info(shaders.bounce_fs).name,
+                },
+                "bounce light view",
+            );
+            v.bounce_failed = v.bounce.handle == 0;
+        }
+        return !v.bounce_failed;
+    }
+    return !is_voxels(mode) || make_voxel_views(v);
 }
 
 fn make_voxel_views(v: *Views) -> bool
@@ -169,7 +267,8 @@ fn make_voxel_views(v: *Views) -> bool
 pub fn show(v: *Views, r: *render.Renderer, mode: ViewMode)
 {
     v.mode = mode;
-    if (mode == .lit || (is_voxels(mode) && !make_voxel_views(v)))
+    if (!v.keep) { v.has_kept = false; }
+    if (mode == .lit || !ready(v, mode))
     {
         render.set_view_pass(r, null);
         return;
@@ -179,15 +278,114 @@ pub fn show(v: *Views, r: *render.Renderer, mode: ViewMode)
         user = v,
         motion = mode == .motion,
         voxels = is_voxels(mode),
-        voxel_light = bitcast(u8, mode) >= bitcast(u8, ViewMode.voxel_light),
-        gather = mode == .probe_light || mode == .probe_fit,
+        voxel_light = is_voxels(mode) && bitcast(u8, mode) >= bitcast(u8, ViewMode.voxel_light),
+        gather = is_voxels(mode) && bitcast(u8, mode) >= bitcast(u8, ViewMode.probe_light),
+        gi = is_places(mode) || is_bounce(mode),
     };
     render.set_view_pass(r, &v.pass);
+}
+
+// The probes that are drawn: this frame's, or the copy (made now when `keep` was just set).
+fn probes_shown(
+    v: *Views,
+    dev: *gpu.Device,
+    cmd: gpu.CommandBuffer,
+    i: *const render.ViewInputs,
+) -> gpu.Buffer
+{
+    if (!v.keep) { return i.probes; }
+    if (v.has_kept) { return v.kept; }
+    if (v.kept.handle != 0 && v.kept.size != i.probes.size)
+    {
+        if (gpu.wait_idle(dev) != gpu.Error.ok) { return i.probes; }
+        gpu.destroy_buffer(dev, v.kept);
+        v.kept = { .. };
+    }
+    if (v.kept.handle == 0)
+    {
+        let (made, e) = gpu.create_buffer(
+            dev,
+            {
+                size = i.probes.size,
+                usage = { storage = 1, copy_dst = 1, .. },
+                name = "kept probes",
+                ..
+            },
+        );
+        if (e != gpu.Error.ok) { return i.probes; }
+        v.kept = made;
+    }
+    let all = gpu.Stages{ all_commands = 1, .. };
+    let before: [1]gpu.MemoryBarrier = [
+        {
+            src_stages = all,
+            src_access = { memory_write = 1, .. },
+            dst_stages = all,
+            dst_access = { memory_read = 1, memory_write = 1, .. },
+        },
+    ];
+    gpu.barrier(dev, cmd, before[..], []);
+    gpu.copy_buffer(dev, cmd, i.probes, v.kept);
+    gpu.barrier(dev, cmd, before[..], []);
+    v.has_kept = true;
+    return v.kept;
+}
+
+fn record_places(
+    v: *Views,
+    dev: *gpu.Device,
+    cmd: gpu.CommandBuffer,
+    i: *const render.ViewInputs,
+    probes: gpu.Buffer,
+)
+{
+    gpu.bind_pipeline(dev, cmd, v.places);
+    var push = gpu.push_constants(
+        shaders.probe_vs,
+        i.lighting,
+        i.frame,
+        probes,
+        bitcast(tex2d<f32>, gpu.texture(i.depth)),
+        u32(bitcast(u8, v.mode)),
+        u32(u1(v.has_kept)),
+    );
+    gpu.push(dev, cmd, push[..]);
+    let count = probes.size / u64(data.PROBE_WORDS * 16);
+    gpu.draw(dev, cmd, 6, trunc(u32, count), 0, 0);
+}
+
+fn record_bounce(v: *Views, dev: *gpu.Device, cmd: gpu.CommandBuffer, i: *const render.ViewInputs)
+{
+    gpu.bind_pipeline(dev, cmd, v.bounce);
+    var push = gpu.push_constants(
+        shaders.bounce_vs,
+        i.lighting,
+        bitcast(tex2d<f32x4>, gpu.texture(i.albedo)),
+        bitcast(tex2d<f32x2>, gpu.texture(i.normal)),
+        bitcast(tex2d<f32x4>, gpu.texture(i.material)),
+        bitcast(tex2d<f32>, gpu.texture(i.depth)),
+        bitcast(tex2d<f32x2>, gpu.texture(i.ao)),
+        bitcast(tex2d<f32x4>, gpu.texture(i.sky)),
+        bitcast(sampler, i.smooth),
+        bitcast(tex2d<f32x4>, gpu.texture(i.probe_light)),
+        bitcast(tex2d<f32x4>, gpu.texture(i.probe_held)),
+        bitcast(tex2d<f32x4>, gpu.texture(i.gi_history)),
+        bitcast(tex2d<f32x4>, gpu.texture(i.gi_geometry)),
+        bitcast(tex2d<f32x4>, gpu.texture(i.ssr_history)),
+        u32(bitcast(u8, v.mode)),
+        u32(u1(i.has_probe_light)),
+        u32(u1(i.has_ssgi)),
+        u32(u1(i.has_ssr)),
+    );
+    gpu.push(dev, cmd, push[..]);
+    gpu.draw(dev, cmd, 3, 1, 0, 0);
 }
 
 fn record(user: *void, dev: *gpu.Device, cmd: gpu.CommandBuffer, i: *const render.ViewInputs)
 {
     let v = ptr_cast(Views, user);
+    var probes = i.probes;
+    if (is_places(v.mode) && i.has_probes) { probes = probes_shown(v, dev, cmd, i); }
     let colors: [1]gpu.Attachment = [
         {
             image = i.target,
@@ -198,7 +396,13 @@ fn record(user: *void, dev: *gpu.Device, cmd: gpu.CommandBuffer, i: *const rende
     gpu.begin_rendering(dev, cmd, { width = i.size.x, height = i.size.y, colors = colors[..], .. });
     gpu.set_viewport(dev, cmd, { width = f32(i.size.x), height = f32(i.size.y), .. });
     gpu.set_scissor(dev, cmd, 0, 0, i.size.x, i.size.y);
-    if (is_voxels(v.mode))
+    if (is_bounce(v.mode))
+    {
+        record_bounce(v, dev, cmd, i);
+        gpu.end_rendering(dev, cmd);
+        return;
+    }
+    if (is_voxels(v.mode) && !is_places(v.mode))
     {
         // (without them, out of memory say, the view is black)
         if (i.has_voxels
@@ -243,9 +447,11 @@ fn record(user: *void, dev: *gpu.Device, cmd: gpu.CommandBuffer, i: *const rende
         u32(bitcast(u8, v.mode)),
         select(i.has_ao, u32(1), u32(0)),
         select(i.has_stochastic, u32(1), u32(0)),
+        select(is_places(v.mode) && !v.has_kept, data.PROBE_TILE, 0),
     );
     gpu.push(dev, cmd, push[..]);
     gpu.draw(dev, cmd, 3, 1, 0, 0);
+    if (is_places(v.mode) && i.has_probes) { record_places(v, dev, cmd, i, probes); }
     gpu.end_rendering(dev, cmd);
 }
 
@@ -273,6 +479,13 @@ test "view mode numbers match the shader's"
     expect(u32(bitcast(u8, ViewMode.voxel_bounce)) == shaders.VOXEL_BOUNCE);
     expect(u32(bitcast(u8, ViewMode.probe_light)) == shaders.PROBE_LIGHT);
     expect(u32(bitcast(u8, ViewMode.probe_fit)) == shaders.PROBE_FIT);
+    expect(u32(bitcast(u8, ViewMode.probe_places)) == shaders.PROBE_PLACES);
+    expect(u32(bitcast(u8, ViewMode.probe_age)) == shaders.PROBE_AGE);
+    expect(u32(bitcast(u8, ViewMode.gi_light)) == shaders.GI_LIGHT);
+    expect(u32(bitcast(u8, ViewMode.gi_screen)) == shaders.GI_SCREEN);
+    expect(u32(bitcast(u8, ViewMode.gi_age)) == shaders.GI_AGE);
+    expect(u32(bitcast(u8, ViewMode.reflections)) == shaders.REFLECTIONS);
+    expect(u32(bitcast(u8, ViewMode.reflection_source)) == shaders.REFLECTION_SOURCE);
     expect(u32(bitcast(u8, VoxelMethod.blocks)) == voxels.BLOCKS);
     expect(u32(bitcast(u8, VoxelMethod.distances)) == voxels.DISTANCES);
 }
