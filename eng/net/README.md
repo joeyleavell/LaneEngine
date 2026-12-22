@@ -1,6 +1,6 @@
 # eng.net
 
-What games send between players. Today that is the packet's contents, [stream.lane](stream.lane); connections, sockets and encryption come with later milestones of [the design](../../docs/networking/DESIGN.md). It knows nothing about games: [eng.game](../game/README.md#more-than-one-player) uses it.
+What games send between players: the packet's contents ([stream.lane](stream.lane)) and the lines they go over ([below](#lines)). Encryption, and playing beyond this PC, come with a later milestone of [the design](../../docs/networking/DESIGN.md). It knows nothing about games: [eng.game](../game/README.md#more-than-one-player) uses it.
 
 A `Stream` writes or reads a packet, bit by bit. One function describes the packet for both, so the two ends cannot disagree about the order of its fields:
 
@@ -32,4 +32,16 @@ for (i in 0..a.count) { drone(&a.drones[i], s); }
 
 Fields read only sometimes may depend only on what was read before them (`if (m.here) { ... }` after `flag(s, &m.here)`), never on something only one end knows.
 
-Run `lane test eng/net`.
+## Lines
+
+A `Server` has seats; a `Client` asks for one and plays on it. Both send on a `Port`, which is a place in this process (`Air`) or a UDP socket. eng.net moves bytes, times them and counts them; what they mean is the host's ([eng.game's online.lane](../game/online.lane)).
+
+- **Commands** go up every second step, each packet with the last 8, so a lost one is in the next. The server uses one a step. When one is missing it uses the last again (`late`), which leaves one more waiting afterwards: a bad line grows its own buffer. The client shrinks it again by running 1% slower (5% when it is far too long).
+- **States** come down at the game's rate. The client shows them a little late, by one send plus nearly all of the jitter it measures, so there are two to blend between. Its clock moves by at most 2%, and never back. When nothing comes the picture holds still.
+- **Silence** for 5 s ends a line. A paused game goes on sending, so nobody is dropped from it.
+- **Joining** checks that both ends have the same game, the same packets, and the same build and scene. If not, the player reads why.
+- **Bad packets:** one that no player sends ends that player's line and nobody else's. More than twice the normal rate is not read. Unknown addresses can only ask to join.
+- **The fake network** (`Conditions`, `preset`: Good 30 ms, Poor 80 ms and 5% lost, Terrible 200 ms and 15% lost) delays, loses, repeats and reorders packets from a seed. In one process it runs on simulated time, the same every run.
+- **Sockets are for this PC only.** They bind 127.0.0.1 and refuse any other address, because packets are not encrypted yet.
+
+Run `lane test eng/net` (about a minute at four lane counts).

@@ -1,0 +1,457 @@
+// A server and players in one process, on simulated time: 120 steps a second, whatever this
+// machine does.
+import std.mem;
+import std.str;
+
+const STEP: u64 = 8333333;
+
+struct Rig
+{
+    air: Air,
+    server: Server,
+    port: Port,
+    ends: [16]Port,
+    clients: []Client,
+    now: u64,
+    tick: u32,
+    count: u32,
+    clock: [16]f64,   // each player's own step clock
+    made: [16]u32,    // the last command each made, and the last the server used
+    used: [16]u32,
+    late: [16]u32,
+    skipped: [16]u32,
+    seen: [16]u32,    // the last state each was given
+    broken: u32,      // things that must never happen
+    last: [16]f64,    // the moment each showed at the last frame
+    held: [16]u32,    // frames its picture stood still
+    leapt: f64,       // the most a picture moved in a frame, in steps
+    told: u32,
+}
+
+fn heard(p: *void, text: []const u8) { ptr_cast(Rig, p).told += 1; }
+
+fn rig_format() -> Format
+{
+    return {
+        seats = 4,
+        command_bytes = 4,
+        packets = 1,
+        send_every = 2,
+        step_ns = STEP,
+        game = 11,
+        version = 22,
+    };
+}
+
+fn make_rig(arena: *mem.Arena, players: u32, c: Conditions, seed: u32) -> *Rig
+{
+    let r = &mem.alloc(arena, Rig, 1)[0];
+    r.air = make_air(arena, 512, seed);
+    r.air.conditions = c;
+    r.clients = mem.alloc(arena, Client, 16);
+    r.now = 1000000000;
+    r.port = { me = { ip = 0, port = 1 }, air = &r.air, now = r.now, .. };
+    make_server(&r.server, rig_format());
+    r.server.tell = heard;
+    r.server.told = r;
+    for (i in 0..players) { join_rig(r, "Ann"); }
+    return r;
+}
+
+fn join_rig(r: *Rig, name: []const u8)
+{
+    let i = r.count;
+    r.ends[i] = { me = { ip = 0, port = 2 + i }, air = &r.air, now = r.now, .. };
+    client_join(&r.clients[i], &r.ends[i], r.port.me, rig_format(), name, u64(i) + 1);
+    r.count += 1;
+}
+
+fn step_client(r: *Rig, i: u32, dt: u64)
+{
+    let c = &r.clients[i];
+    r.ends[i].now = r.now;
+    client_receive(c);
+    client_play(c, dt);
+    r.clock[i] += f64(dt) * (1.0 + f64(client_rate(c)) * 1.0e-6);
+    while (r.clock[i] >= f64(STEP))
+    {
+        r.clock[i] -= f64(STEP);
+        if (c.standing != .playing) { continue; }
+        r.made[i] += 1;
+        var b: [4]u8 = undefined;
+        for (k in 0..u32(4)) { b[k] = trunc(u8, r.made[i] >> (k * 8)); }
+        client_command(c, b[..]);
+    }
+    for (k in 0..u32(40))
+    {
+        let h = next_state(c);
+        if (h == null) { break; }
+        if (h.tick <= r.seen[i] || h.size[0] != 9 || h.own_size != 1) { r.broken += 1; }
+        if (u32(h.body[0][0]) != c.seat || u32(h.body[0][1]) != (h.tick & 0xFF)) { r.broken += 1; }
+        r.seen[i] = h.tick;
+    }
+    let at = client_shown(c);
+    if (at < r.last[i]) { r.broken += 1; }
+    if (r.tick > 600 && at == r.last[i]) { r.held[i] += 1; }
+    if (r.tick > 600) { r.leapt = max(r.leapt, at - r.last[i]); }
+    r.last[i] = at;
+}
+
+fn step_rig(r: *Rig, steps: u32)
+{
+    for (n in 0..steps)
+    {
+        r.now += STEP;
+        r.port.now = r.now;
+        server_receive(&r.server, &r.port, 256, true);
+        for (i in 0..r.server.format.seats)
+        {
+            var b: [4]u8 = [0, 0, 0, 0];
+            let g = take_command(&r.server, i, b[..]);
+            if (!g.here) { continue; }
+            let number = u32(b[0]) | (u32(b[1]) << 8) | (u32(b[2]) << 16);
+            if (g.late)
+            {
+                if (number != r.used[i]) { r.broken += 1; }
+                r.late[i] += 1;
+                continue;
+            }
+            if (number <= r.used[i]) { r.broken += 1; }   // never one twice, never back
+            if (r.used[i] > 0) { r.skipped[i] += number - r.used[i] - 1; }
+            r.used[i] = number;
+        }
+        r.tick += 1;
+        if (r.tick % 2 == 0)
+        {
+            var s: [8]u8 = undefined;
+            for (k in 0..u32(8)) { s[k] = trunc(u8, r.tick); }
+            for (i in 0..r.server.format.seats)
+            {
+                var own: [1]u8 = [trunc(u8, i)];
+                send_state(&r.server, i, r.tick, 0, own[..], s[..], false);
+            }
+        }
+        for (i in 0..r.count) { step_client(r, i, STEP); }
+    }
+}
+
+// Commands made and not used yet. Seats go in the order joins arrive, not players'.
+fn behind(r: *const Rig, i: u32) -> u32 { return r.made[i] - r.used[r.clients[i].seat]; }
+
+test "a perfect line: every command is used once, in order, and the picture never stops"
+{
+    var arena = mem.arena_reserve(64 << 20);
+    defer mem.arena_release(&arena);
+    let r = make_rig(&arena, 2, { .. }, 1);
+    step_rig(r, 3000);
+    expect(r.broken == 0 && r.told == 2);
+    for (i in 0..u32(2))
+    {
+        expect(r.clients[i].standing == .playing && r.clients[i].seat == i);
+        expect(r.late[i] <= 2 && r.skipped[i] == 0 && r.held[i] == 0);
+        // the newest command used is at most three steps old
+        expect(behind(r, i) <= 3);
+        // the picture is a send and 4 ms behind
+        expect(abs(r.clients[i].delay - 20666666.0) < 1000.0);
+        expect(f64(r.tick) - r.last[i] < 3.0);
+    }
+    expect(r.leapt < 1.03);
+}
+
+test "80 ms and 5% lost: in order, nearly nothing missing, and the picture goes on"
+{
+    var arena = mem.arena_reserve(64 << 20);
+    defer mem.arena_release(&arena);
+    let r = make_rig(&arena, 4, preset(2), 7);
+    step_rig(r, 3600);   // half a minute
+    expect(r.broken == 0);
+    for (i in 0..u32(4))
+    {
+        let s = client_stats(&r.clients[i]);
+        expect(r.clients[i].standing == .playing);
+        expect(s.ping > 80.0 && s.ping < 110.0 && s.loss > 0.5 && s.loss < 13.0);
+        // a command is lost only when four packets in a row are
+        expect(r.skipped[i] <= 4);
+        expect(r.late[i] < 72);                   // 2% of the steps
+        expect(r.held[i] < 72);
+        expect(behind(r, i) < 18);                // 150 ms from the hand to the step
+        expect(f64(r.tick) - r.last[i] < 18.0);   // 150 ms from the step to the picture
+    }
+}
+
+test "a terrible line stays up, and the same seed gives the same run"
+{
+    var arena = mem.arena_reserve(128 << 20);
+    defer mem.arena_release(&arena);
+    let a = make_rig(&arena, 3, preset(3), 3);
+    let b = make_rig(&arena, 3, preset(3), 3);
+    step_rig(a, 1200);
+    step_rig(b, 1200);
+    expect(a.broken == 0);
+    for (i in 0..u32(3))
+    {
+        expect(a.clients[i].standing == .playing);
+        expect(a.last[i] == b.last[i] && a.used[i] == b.used[i] && a.late[i] == b.late[i]);
+    }
+}
+
+test "a line that got better gives its delay back"
+{
+    var arena = mem.arena_reserve(64 << 20);
+    defer mem.arena_release(&arena);
+    let r = make_rig(&arena, 1, preset(3), 5);
+    step_rig(r, 2400);
+    r.air.conditions = { .. };
+    step_rig(r, 7200);
+    let used = r.used[0];
+    let late = r.late[0];
+    step_rig(r, 1200);
+    expect(r.broken == 0 && behind(r, 0) <= 3 && r.late[0] - late <= 1);
+    expect(r.used[0] - used >= 1199 && f64(r.tick) - r.last[0] < 3.0);
+}
+
+test "seats: a full game, another game, one who leaves, one who goes silent, and coming back"
+{
+    var arena = mem.arena_reserve(64 << 20);
+    defer mem.arena_release(&arena);
+    let r = make_rig(&arena, 5, { .. }, 1);
+    step_rig(r, 30);
+    expect(r.clients[4].standing == .over);
+    expect(str.equal(client_why(&r.clients[4]), "The game is full"));
+    // 1 leaves: its seat is empty for a step, then a new one gets it
+    client_leave(&r.clients[1]);
+    step_rig(r, 1);
+    expect(!seat_taken(&r.server, 1) && r.server.seat[2] == .line);
+    r.used[1] = 0;
+    join_rig(r, "Bo\x01b with a very long name indeed");
+    step_rig(r, 30);
+    expect(r.clients[5].standing == .playing && r.clients[5].seat == 1);
+    expect(len(seat_name(&r.server, 1)) == 23);   // printable, and no longer than it may be
+    // 0 falls silent: gone after 5 seconds, and the others never notice
+    r.clients[0].standing = .off;
+    step_rig(r, 590);
+    expect(seat_taken(&r.server, 0));
+    step_rig(r, 40);
+    expect(!seat_taken(&r.server, 0) && seat_taken(&r.server, 2) && r.broken == 0);
+    // another build is told so
+    let i = r.count;
+    r.ends[i] = { me = { ip = 0, port = 2 + i }, air = &r.air, now = r.now, .. };
+    var f = rig_format();
+    f.version = 23;
+    client_join(&r.clients[i], &r.ends[i], r.port.me, f, "Cy", 99);
+    r.count += 1;
+    step_rig(r, 5);
+    expect(r.clients[i].standing == .over && !seat_taken(&r.server, 0));
+    // the server closes
+    close_server(&r.server);
+    step_rig(r, 2);
+    expect(r.clients[2].standing == .over && r.clients[5].standing == .over);
+    // nobody there
+    let k = r.count;
+    r.ends[k] = { me = { ip = 0, port = 2 + k }, air = &r.air, now = r.now, .. };
+    client_join(&r.clients[k], &r.ends[k], { ip = 0, port = 77 }, rig_format(), "Di", 100);
+    r.count += 1;
+    step_rig(r, 1300);
+    expect(r.clients[k].standing == .over);
+}
+
+test "a paused game keeps its players, and goes on where it stood"
+{
+    var arena = mem.arena_reserve(64 << 20);
+    defer mem.arena_release(&arena);
+    let r = make_rig(&arena, 2, preset(1), 9);
+    step_rig(r, 240);
+    // 8 seconds: longer than silence is let go on
+    for (n in 0..u32(80))
+    {
+        r.now += 100000000;
+        r.port.now = r.now;
+        server_receive(&r.server, &r.port, 256, true);
+        for (i in 0..u32(2))
+        {
+            var own: [1]u8 = [trunc(u8, i)];
+            var s: [8]u8 = undefined;
+            for (k in 0..u32(8)) { s[k] = trunc(u8, r.tick); }
+            send_state(&r.server, i, r.tick, 0, own[..], s[..], true);
+            r.ends[i].now = r.now;
+            client_receive(&r.clients[i]);
+        }
+    }
+    let used = r.used[0];
+    expect(seat_taken(&r.server, 0) && seat_taken(&r.server, 1) && r.clients[0].paused);
+    step_rig(r, 240);
+    expect(r.broken == 0 && r.clients[1].standing == .playing && r.used[0] - used > 200);
+}
+
+test "16 players with full packets, on a poor line: under the ceiling both ways"
+{
+    var arena = mem.arena_reserve(64 << 20);
+    defer mem.arena_release(&arena);
+    let r = make_rig(&arena, 0, preset(2), 16);
+    var f = rig_format();
+    f.seats = 16;
+    f.command_bytes = 24;   // the most a command takes
+    make_server(&r.server, f);
+    var state: [1160]u8 = undefined;
+    for (k in 0..u64(1160)) { state[k] = trunc(u8, k); }
+    var command: [24]u8 = undefined;
+    for (k in 0..u64(24)) { command[k] = trunc(u8, k); }
+    for (i in 0..u32(16))
+    {
+        r.ends[i] = { me = { ip = 0, port = 2 + i }, air = &r.air, now = r.now, .. };
+        client_join(&r.clients[i], &r.ends[i], r.port.me, f, "Ann", u64(i) + 1);
+    }
+    // what went out in the last of these steps' seconds
+    var down: u64 = 0;
+    var up: u64 = 0;
+    for (n in 0..u32(150))
+    {
+        if (n == 30)
+        {
+            for (i in 0..u32(16))
+            {
+                down += r.server.peers[i].flow.bytes_out;
+                up += r.clients[i].flow.bytes_out;
+            }
+        }
+        r.now += STEP;
+        r.port.now = r.now;
+        r.tick += 1;
+        server_receive(&r.server, &r.port, 256, true);
+        for (i in 0..u32(16))
+        {
+            var used: [24]u8 = undefined;
+            take_command(&r.server, i, used[..]);
+            if (r.tick % 2 == 0)
+            {
+                send_state(&r.server, i, r.tick, 0, state[0..0], state[..], false);
+            }
+        }
+        for (i in 0..u32(16))
+        {
+            r.ends[i].now = r.now;
+            client_receive(&r.clients[i]);
+            client_play(&r.clients[i], STEP);
+            client_command(&r.clients[i], command[..]);
+        }
+    }
+    var down_all: u64 = 0;
+    var up_all: u64 = 0;
+    for (i in 0..u32(16))
+    {
+        expect(seat_taken(&r.server, i) && r.clients[i].standing == .playing);
+        down_all += r.server.peers[i].flow.bytes_out;
+        up_all += r.clients[i].flow.bytes_out;
+    }
+    // players x 60 a second x 1,200 bytes: 9.2 million bits a second
+    let sent = down_all - down;   // less for whoever's join was lost and came late
+    expect(sent <= 16 * 60 * 1200 && sent > 14 * 60 * 1200);
+    expect(up_all > up && up_all - up <= 16 * 61 * u64(HEAD + TAG + 8 * 24));
+}
+
+fn roll(x: *u32) -> u32
+{
+    var v = slice(x, 1)[0];
+    v ^= v << 13;
+    v ^= v >> 17;
+    v ^= v << 5;
+    slice(x, 1)[0] = v;
+    return v;
+}
+
+test "random, cut and altered packets: nothing breaks, and only the one who sent them goes"
+{
+    var arena = mem.arena_reserve(64 << 20);
+    defer mem.arena_release(&arena);
+    let r = make_rig(&arena, 3, { .. }, 1);
+    step_rig(r, 60);
+    var x: u32 = 0x1234567;
+    for (n in 0..u32(4000))
+    {
+        var b: [1200]u8 = undefined;
+        let size = 1 + roll(&x) % 1200;
+        for (k in 0..min(size, u32(60))) { b[k] = trunc(u8, roll(&x)); }
+        for (k in u32(60)..size) { b[k] = trunc(u8, k); }
+        b[0] = trunc(u8, roll(&x) % 7);
+        if (n % 3 == 0) { put(&b, 1, u64(roll(&x) % 4000), 7); }
+        if (n % 4 == 0 && size > 80)
+        {
+            b[0] = JOIN;
+            put(&b, HEAD, u64(MAGIC), 4);
+        }
+        // from strangers, and as if from player 2; to player 2 as if from the server
+        let stranger = Address{ ip = 0, port = 500 + n % 5 };
+        fly(&r.air, r.now, stranger, r.port.me, false, b[0..u64(size)]);
+        fly(&r.air, r.now, r.ends[2].me, r.port.me, false, b[0..u64(size)]);
+        fly(&r.air, r.now, r.port.me, r.ends[2].me, false, b[0..u64(size)]);
+        if (n % 100 == 99)
+        {
+            // what player 2 is given may be anything of the right size: check the others
+            r.clients[2].standing = select(n % 200 == 99, Standing.playing, Standing.over);
+            let was = r.broken;
+            r.now += STEP;
+            r.port.now = r.now;
+            r.ends[2].now = r.now;
+            client_receive(&r.clients[2]);
+            client_play(&r.clients[2], STEP);
+            for (k in 0..u32(40))
+            {
+                let h = next_state(&r.clients[2]);
+                if (h == null) { break; }
+                expect(h.own_size <= 255 && h.size[0] <= BODY && h.size[3] <= BODY);
+            }
+            let shown = client_shown(&r.clients[2]);
+            expect(shown >= 0.0 && shown < 4294967296.0);
+            r.clients[2].standing = .off;
+            step_rig(r, 1);
+            expect(r.broken == was);
+        }
+    }
+    step_rig(r, 700);
+    expect(r.broken == 0 && r.server.refused > 200);
+    expect(r.clients[0].standing == .playing && r.clients[1].standing == .playing);
+    expect(!seat_taken(&r.server, 2) && !seat_taken(&r.server, 3));   // no stranger got in
+}
+
+test "over UDP on this PC, and nowhere else"
+{
+    var arena = mem.arena_reserve(64 << 20);
+    defer mem.arena_release(&arena);
+    var a = make_air(&arena, 64, 1);
+    var b = make_air(&arena, 64, 2);
+    let (sa, wa) = open_socket(0);
+    let (sb, wb) = open_socket(0);
+    expect(len(wa) == 0 && len(wb) == 0 && sa.port != sb.port && sa.port > 0);
+    var here = Port{ air = &a, socket = sa, now = 1, .. };
+    var there = Port{ air = &b, socket = sb, now = 1, .. };
+    defer close_socket(&here.socket);
+    defer close_socket(&there.socket);
+    let s = &mem.alloc(&arena, Server, 1)[0];
+    make_server(s, rig_format());
+    let c = &mem.alloc(&arena, Client, 1)[0];
+    client_join(c, &there, { ip = THIS_PC, port = sa.port }, rig_format(), "Ann", 5);
+    var command: [4]u8 = [1, 2, 3, 4];
+    var got = false;
+    // the loopback answers at once, but not within a call: try for a while
+    for (n in 0..u32(200000))
+    {
+        here.now += 10000;
+        there.now += 10000;
+        server_receive(s, &here, 16, true);
+        client_receive(c);
+        if (c.standing == .playing && c.number < 2) { client_command(c, command[..]); }
+        if (!on_line(s, 0) || !s.peers[0].started) { continue; }
+        var out: [4]u8 = [0, 0, 0, 0];
+        let g = take_command(s, 0, out[..]);
+        got = g.here && !g.late && out[0] == 1 && out[3] == 4;
+        break;
+    }
+    expect(got && c.seat == 0);
+    let (_, taken) = open_socket(sa.port);
+    expect(len(taken) > 0);
+    let (_, far) = parse_address("192.168.1.10:27960");
+    let (near, fine) = parse_address("127.0.0.1:5000");
+    let (_, junk) = parse_address("127.0.0:5000");
+    let (_, many) = parse_address("127.0.0.1:70000");
+    expect(len(far) > 0 && len(fine) == 0 && near.port == 5000 && len(junk) > 0 && len(many) > 0);
+}

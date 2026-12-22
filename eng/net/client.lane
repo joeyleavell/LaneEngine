@@ -1,0 +1,439 @@
+// A player's end: joining, sending each step's command, and showing the server's states a
+// little in the past, so that there are always two to blend between. States wait here until
+// their time; the host reads them into the game one by one (`next_state`) and asks where the
+// frame falls between the last two (`client_alpha`).
+pub enum Standing : u8
+{
+    off,
+    joining,
+    playing,
+    over,   // Client.why says why
+}
+
+const HELD: u32 = 32;   // states that wait, at most
+const SAMPLES: u32 = 128;
+
+pub struct Held
+{
+    used: bool,
+    tick: u32,
+    has: u8,        // which of the send's packets came, a bit each
+    own_size: u32,
+    size: [4]u32,   // of each packet's body, `own` included
+    body: [4][1160]u8,
+}
+
+pub struct Client
+{
+    format: Format,
+    port: *Port,
+    server: Address,
+    standing: Standing,
+    seat: u32,
+    nonce: u64,
+    name: [24]u8,
+    name_len: u32,
+    began: u64,     // joining since, and the last time it asked
+    asked: u64,
+    flow: Flow,
+    why_text: [200]u8,
+    why_len: u32,
+    paused: bool,   // the server's game stands still
+
+    // commands
+    number: u32,   // the last one made
+    ring: [8][24]u8,
+    // Commands wait at the server for this long at least: too long, and this end runs slower
+    // for a while (`client_rate`).
+    least: i32,
+    least_since: u64,
+    drain: f64,   // ns still to lose
+
+    // states
+    held: [32]Held,
+    tick: u32,     // the last two shown
+    before: u32,
+    states: u32,   // how many were shown
+    latest: u32,   // the newest that came
+    // Playing them: how far the server's time is ahead of ours at each of the last states
+    // to arrive, and the moment shown now, both in ns of the server's time.
+    sample: [128]f64,
+    samples: u32,
+    timed: u32,   // how many of them `ahead` and `late` are from
+    ahead: f64,
+    late: f64,
+    shown: f64,
+    rolling: bool,
+    delay: f64,   // how far in the past, ns
+    lossy: bool,
+}
+
+fn clear_client(c: *Client, port: *Port, server: Address, format: Format)
+{
+    c.format = format;
+    c.port = port;
+    c.server = server;
+    c.seat = 0;
+    c.why_len = 0;
+    c.paused = false;
+    begin_flow(&c.flow, port.now);
+    c.number = 0;
+    c.least = UNSEEN;
+    c.least_since = port.now;
+    c.drain = 0.0;
+    for (i in 0..HELD) { c.held[i].used = false; }
+    c.tick = 0;
+    c.before = 0;
+    c.states = 0;
+    c.latest = 0;
+    c.samples = 0;
+    c.timed = 0;
+    c.rolling = false;
+    c.delay = 0.0;
+    c.lossy = false;
+}
+
+// Asks a server for a seat, until it answers or 10 seconds are over (`client_receive`).
+// `nonce`: any number no other try of this program had.
+pub fn client_join(
+    c: *Client,
+    port: *Port,
+    server: Address,
+    format: Format,
+    name: []const u8,
+    nonce: u64,
+)
+{
+    clear_client(c, port, server, format);
+    c.nonce = nonce;
+    c.name_len = trunc(u32, min(len(name), u64(MAX_NAME)));
+    for (k in 0..c.name_len) { c.name[k] = name[k]; }
+    c.standing = .joining;
+    c.began = port.now;
+    ask(c);
+}
+
+// The other end of the server's `tie_seat`: in one process nobody has to ask. States up to
+// `shown` were shown already, without the line.
+pub fn client_tied(c: *Client, port: *Port, server: Address, format: Format, seat: u32, shown: u32)
+{
+    clear_client(c, port, server, format);
+    c.seat = seat;
+    c.standing = .playing;
+    if (shown > 0)
+    {
+        c.tick = shown;
+        c.before = shown;
+        c.states = 1;
+    }
+}
+
+pub fn client_why(c: *const Client) -> []const u8 { return c.why_text[0..u64(c.why_len)]; }
+
+pub fn end_client(c: *Client, why: []const u8)
+{
+    if (c.standing == .over) { return; }
+    c.standing = .over;
+    c.why_len = trunc(u32, min(len(why), u64(200)));
+    for (k in 0..c.why_len) { c.why_text[k] = why[k]; }
+}
+
+fn ask(c: *Client)
+{
+    var b: [1200]u8 = undefined;
+    for (k in 0..u64(PACKET)) { b[k] = 0; }
+    b[0] = JOIN;
+    put(&b, HEAD, u64(MAGIC), 4);
+    put(&b, HEAD + 4, u64(VERSION), 4);
+    put(&b, HEAD + 8, c.nonce, 8);
+    put(&b, HEAD + 16, c.format.game, 8);
+    put(&b, HEAD + 24, c.format.version, 8);
+    b[HEAD + 32] = trunc(u8, c.name_len);
+    for (k in 0..c.name_len) { b[HEAD + 33 + k] = c.name[k]; }
+    c.asked = c.port.now;
+    send(c.port, c.server, b[..]);
+}
+
+// Reads what came in and keeps the line going. Once a step or a frame.
+pub fn client_receive(c: *Client)
+{
+    if (c.standing != .joining && c.standing != .playing) { return; }
+    let now = c.port.now;
+    for (k in 0..u32(256))
+    {
+        var b: [1200]u8 = undefined;
+        let (n, from) = receive(c.port, &b);
+        if (n == 0) { break; }
+        if (!same_address(from, c.server) || n < HEAD + TAG) { continue; }
+        if (c.standing == .joining)
+        {
+            if (n < HEAD + 16 + TAG || take(&b, HEAD, 8) != c.nonce) { continue; }
+            if (b[0] == REFUSE)
+            {
+                let r = b[HEAD + 8];
+                end_client(
+                    c,
+                    select(
+                        r >= 1 && r <= 4,
+                        refusal_text(bitcast(Refusal, clamp(r, u8(1), u8(4)))),
+                        "The server refused",
+                    ),
+                );
+                return;
+            }
+            if (b[0] != WELCOME || u32(b[HEAD + 8]) >= c.format.seats) { continue; }
+            c.seat = u32(b[HEAD + 8]);
+            c.standing = .playing;
+            begin_flow(&c.flow, now);
+            continue;
+        }
+        if (b[0] == STATE && !on_state(c, &b, n)) { return; }
+    }
+    if (c.standing == .joining)
+    {
+        if (now > c.began + 10000000000) { end_client(c, "No server answered there"); return; }
+        if (now > c.asked + 250000000) { ask(c); }
+        return;
+    }
+    if (now > c.flow.heard + SILENCE) { end_client(c, "The server stopped answering"); return; }
+    client_heartbeat(c);
+    measure(&c.flow, now);
+    c.lossy = c.flow.loss > select(c.lossy, 0.005, 0.01);
+}
+
+// False: the line is over.
+fn on_state(c: *Client, b: *const [1200]u8, n: u32) -> bool
+{
+    let now = c.port.now;
+    let own = u32(b[22]);
+    let part = u32(b[23] >> 4) & 3;
+    let body = n - HEAD - TAG;
+    if (u32(b[21]) != c.seat || part >= c.format.packets || own > body)
+    {
+        end_client(c, "The server sent a packet that no server sends");
+        return false;
+    }
+    if (!accept(&c.flow, now, b, 16, n)) { return true; }
+    if ((b[23] & CLOSING) != 0) { end_client(c, "The server closed the game"); return false; }
+    let tick = trunc(u32, take(b, 8, 4));
+    let paused = (b[23] & PAUSED) != 0;
+    if (paused != c.paused) { c.samples = 0; }             // its time stood still
+    c.paused = paused;
+    c.least = min(c.least, i32(bitcast(i8, b[20])));
+    if (tick > c.latest || c.latest == 0)
+    {
+        c.latest = tick;
+        if (!paused)
+        {
+            c.sample[c.samples % SAMPLES] = server_ns(c, tick) - f64(now);
+            c.samples += 1;
+        }
+    }
+    if (c.states > 0 && tick <= c.tick) { return true; }   // older than what is on screen
+    var slot = HELD;
+    var oldest: u32 = 0;
+    for (i in 0..HELD)
+    {
+        let h = &c.held[i];
+        if (h.used && h.tick == tick) { slot = i; break; }
+        if (!h.used && slot == HELD) { slot = i; }
+        if (h.used && c.held[oldest].used && h.tick < c.held[oldest].tick) { oldest = i; }
+    }
+    // the same tick may be further on than the first free place
+    for (i in 0..HELD) { if (c.held[i].used && c.held[i].tick == tick) { slot = i; } }
+    if (slot == HELD) { slot = oldest; c.held[slot].used = false; }
+    let h = &c.held[slot];
+    if (!h.used)
+    {
+        h.used = true;
+        h.tick = tick;
+        h.has = 0;
+        h.own_size = 0;
+    }
+    h.has |= u8(1) << trunc(u8, part);
+    if (part == 0) { h.own_size = own; }
+    h.size[part] = body;
+    for (k in 0..body) { h.body[part][k] = b[HEAD + k]; }
+    return true;
+}
+
+fn server_ns(c: *const Client, tick: u32) -> f64 { return f64(tick) * f64(c.format.step_ns); }
+
+// ---------------------------------------------------------------------------
+// Commands
+
+// This step's command: sent every second step with the seven before it.
+pub fn client_command(c: *Client, bytes: []const u8)
+{
+    if (c.standing != .playing || c.paused) { return; }
+    c.number += 1;
+    let slot = c.number % COMMANDS_SENT;
+    for (k in 0..min(len(bytes), u64(MAX_COMMAND_BYTES))) { c.ring[slot][k] = bytes[k]; }
+    if (c.number % COMMAND_EVERY == 0) { send_commands(c, 0); }
+}
+
+// A packet when none went for 0.1 s: a paused game's players must be heard too.
+fn client_heartbeat(c: *Client)
+{
+    let last = c.flow.sent[c.flow.next % 256];
+    if (c.standing == .playing && (c.flow.next == 0 || c.port.now > last + 100000000))
+    {
+        send_commands(c, 0);
+    }
+}
+
+fn send_commands(c: *Client, flags: u8)
+{
+    let size = c.format.command_bytes;
+    let count = min(c.number, COMMANDS_SENT);
+    let bytes = HEAD + TAG + count * size;
+    var b: [1200]u8 = undefined;
+    for (k in 0..u64(bytes)) { b[k] = 0; }
+    stamp(&c.flow, c.port.now, &b, COMMANDS, 18, bytes);
+    put(&b, 8, u64(c.number), 4);
+    let shown = client_shown(c);
+    put(&b, 12, u64(shown), 4);
+    b[16] = trunc(u8, u32((shown - floor(shown)) * 256.0) & 0xFF);
+    b[17] = trunc(u8, count);
+    b[22] = flags;
+    for (k in 0..count)
+    {
+        let slot = (c.number - count + 1 + k) % COMMANDS_SENT;
+        for (j in 0..size) { b[HEAD + k * size + j] = c.ring[slot][j]; }
+    }
+    send(c.port, c.server, b[0..u64(bytes)]);
+}
+
+// Goes: the server is told, a few times over.
+pub fn client_leave(c: *Client)
+{
+    if (c.standing != .playing) { return; }
+    for (k in 0..u32(3)) { send_commands(c, CLOSING); }
+    c.standing = .off;
+}
+
+// How much slower this end's steps should run, in millionths (0 or less). A command that is
+// missing at the server is made up for there (the last one again), after which one more is
+// waiting: the wait only ever grows, and this takes back what is not needed.
+pub fn client_rate(c: *const Client) -> i32
+{
+    if (c.drain <= 0.0) { return 0; }
+    return select(c.drain > 4.0 * f64(c.format.step_ns), i32(-50000), i32(-10000));
+}
+
+fn settle(c: *Client, dt: f64)
+{
+    let now = c.port.now;
+    if (c.drain > 0.0)
+    {
+        c.drain -= dt * f64(-client_rate(c)) * 1.0e-6;
+        // the server's answers to it take a while
+        c.least = UNSEEN;
+        c.least_since = now + u64(c.flow.ping) + 100000000;
+        return;
+    }
+    if (now < c.least_since) { c.least = UNSEEN; return; }
+    if (now - c.least_since < 3000000000) { return; }
+    if (c.least > 0 && c.least < UNSEEN) { c.drain = f64(c.least) * f64(c.format.step_ns); }
+    c.least = UNSEEN;
+    c.least_since = now;
+}
+
+// ---------------------------------------------------------------------------
+// Showing states
+
+// The server's time by the earliest arrival of the last ones, and how late the others are:
+// all but one in fifty.
+fn time_states(c: *Client)
+{
+    let n = min(c.samples, SAMPLES);
+    var ahead = c.sample[0];
+    for (i in 1..n) { ahead = max(ahead, c.sample[i]); }
+    var latest: [3]f64 = [0.0, 0.0, 0.0];
+    for (i in 0..n)
+    {
+        let late = ahead - c.sample[i];
+        if (late > latest[0])
+        {
+            latest = [late, latest[0], latest[1]];
+        }
+        else if (late > latest[1])
+        {
+            latest = [latest[0], late, latest[1]];
+        }
+        else
+        {
+            latest[2] = max(latest[2], late);
+        }
+    }
+    c.ahead = ahead;
+    c.late = clamp(latest[n * 2 / 100], f64(4.0e6), f64(250.0e6));
+    c.timed = c.samples;
+}
+
+// `dt` ns of this end's time go by. The moment shown follows the server's time, `delay`
+// behind it: a send, and as much as states come late (all but one in fifty), and one more
+// send when some are lost. It gets there at most 2% faster or slower.
+pub fn client_play(c: *Client, dt: u64)
+{
+    if (c.standing != .playing) { return; }
+    settle(c, f64(dt));
+    if (c.samples == 0 || c.states == 0) { return; }
+    if (c.timed != c.samples) { time_states(c); }
+    let ahead = c.ahead;
+    let gap = f64(c.format.send_every) * f64(c.format.step_ns);
+    c.delay = gap * select(c.lossy, f64(2.0), f64(1.0)) + c.late;
+    let target = f64(c.port.now) + ahead - c.delay;
+    if (!c.rolling)
+    {
+        // never back in time
+        c.shown = max(target, server_ns(c, c.tick));
+        c.rolling = true;
+        return;
+    }
+    let off = target - (c.shown + f64(dt));
+    if (off > 100.0e6) { c.shown = target; return; }
+    if (off < -100.0e6) { return; }
+    let most = f64(dt) * 0.02;
+    c.shown += f64(dt) + clamp(off, -most, most);
+}
+
+// The next state whose time has come, null when there is none. The host reads it into the
+// game at once: the next call gives its place away.
+pub fn next_state(c: *Client) -> *Held
+{
+    if (c.standing != .playing) { return null; }
+    if (c.states > 0 && (!c.rolling || c.shown < server_ns(c, c.tick))) { return null; }
+    var best = HELD;
+    for (i in 0..HELD)
+    {
+        let h = &c.held[i];
+        if (!h.used) { continue; }
+        if (best == HELD || h.tick < c.held[best].tick) { best = i; }
+    }
+    if (best == HELD) { return null; }
+    let h = &c.held[best];
+    h.used = false;
+    c.before = select(c.states == 0, h.tick, c.tick);
+    c.tick = h.tick;
+    c.states += 1;
+    return h;
+}
+
+// Where the moment shown falls between the last two states: 0 at the one before, 1 at the
+// last, where it stays when the next is late. It never guesses ahead.
+pub fn client_alpha(c: *const Client) -> f32
+{
+    if (c.tick == c.before || !c.rolling) { return 1.0; }
+    let a = server_ns(c, c.before);
+    let b = server_ns(c, c.tick);
+    return f32(clamp((c.shown - a) / (b - a), 0.0, 1.0));
+}
+
+// The server's tick on screen, with its fraction.
+pub fn client_shown(c: *const Client) -> f64
+{
+    return f64(c.before) + f64(c.tick - c.before) * f64(client_alpha(c));
+}
+
+pub fn client_stats(c: *const Client) -> LineStats { return stats_of(&c.flow); }

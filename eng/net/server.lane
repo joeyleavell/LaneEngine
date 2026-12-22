@@ -1,0 +1,413 @@
+// A server's end: who sits where, their commands in order, one a step, and the state to all
+// of them. It knows nothing of the game: commands and states are bytes. A seat is played
+// from this process with nothing in between (`hold_seat`), or over a line, which a host in
+// the same process ties itself (`tie_seat`) and others ask for by a join packet.
+import std.str;
+
+pub const MAX_PLAYERS: u32 = 16;
+
+pub struct Format
+{
+    seats: u32,
+    command_bytes: u32,
+    packets: u32,      // a send
+    send_every: u32,   // steps
+    step_ns: u64,
+    game: u64,         // which game, and which build and scene of it: both ends must agree
+    version: u64,
+}
+
+enum Sitting : u8
+{
+    empty,
+    held,
+    line,
+}
+
+struct Peer
+{
+    port: *Port,
+    to: Address,
+    nonce: u64,
+    flow: Flow,
+    ring: [32][24]u8,   // by command number
+    number: [32]u32,
+    newest: u32,
+    used: u32,          // the last one a step took
+    started: bool,
+    last: [24]u8,
+    waiting: i32,       // the fewest left after a step since the last send; -1: one was missing
+    shown: f32,         // the tick it was looking at
+    credit: f64,        // packets it may still send now
+    credit_at: u64,
+    late: u64,          // steps without a new command, since it came
+}
+
+pub struct Server
+{
+    format: Format,
+    seat: [16]Sitting,
+    rest: [16]bool,   // someone left: empty for a step before the next one sits
+    peers: [16]Peer,
+    names: [16][24]u8,
+    name_len: [16]u32,
+    // Told who came and went and why (null: nobody is).
+    tell: fn (*void, []const u8),
+    told: *void,
+    refused: u64,   // packets that were not ours, or broke a rule
+}
+
+pub fn make_server(s: *Server, format: Format)
+{
+    s.format = format;
+    s.refused = 0;
+    for (i in 0..MAX_PLAYERS)
+    {
+        s.seat[i] = .empty;
+        s.rest[i] = false;
+        s.name_len[i] = 0;
+    }
+}
+
+pub fn seat_name(s: *const Server, i: u32) -> []const u8
+{
+    return s.names[i][0..u64(s.name_len[i])];
+}
+
+fn set_name(s: *Server, i: u32, name: []const u8)
+{
+    var n: u32 = 0;
+    for (k in 0..min(len(name), u64(MAX_NAME)))
+    {
+        // printable, whatever a stranger sends
+        let c = name[k];
+        if (c < 32 || c > 126) { continue; }
+        s.names[i][n] = c;
+        n += 1;
+    }
+    s.name_len[i] = n;
+}
+
+pub fn on_line(s: *const Server, i: u32) -> bool { return s.seat[i] == .line; }
+
+pub fn seat_taken(s: *const Server, i: u32) -> bool { return s.seat[i] != .empty; }
+
+// A seat nobody has; false when there is none.
+pub fn free_seat(s: *const Server) -> (u32, bool)
+{
+    for (i in 0..s.format.seats)
+    {
+        if (s.seat[i] == .empty && !s.rest[i]) { return (i, true); }
+    }
+    return (0, false);
+}
+
+// Seat i is played from this process, its commands given by the host.
+pub fn hold_seat(s: *Server, i: u32, name: []const u8)
+{
+    s.seat[i] = .held;
+    s.rest[i] = false;
+    set_name(s, i, name);
+}
+
+// Seat i is played over a line from now on. `client_tied` is the other end.
+pub fn tie_seat(s: *Server, i: u32, port: *Port, to: Address, name: []const u8)
+{
+    set_name(s, i, name);
+    let p = &s.peers[i];
+    p.port = port;
+    p.to = to;
+    p.nonce = 0;
+    begin_flow(&p.flow, port.now);
+    for (k in 0..u32(32)) { p.number[k] = 0; }
+    for (k in 0..u32(24)) { p.last[k] = 0; }
+    p.newest = 0;
+    p.used = 0;
+    p.started = false;
+    p.waiting = 0;
+    p.shown = 0.0;
+    p.credit = 60.0;
+    p.credit_at = port.now;
+    p.late = 0;
+    s.seat[i] = .line;
+    s.rest[i] = false;
+}
+
+// Seat i is empty again.
+pub fn leave_seat(s: *Server, i: u32)
+{
+    if (s.seat[i] == .empty) { return; }
+    s.seat[i] = .empty;
+    s.rest[i] = true;
+}
+
+fn say(s: *Server, i: u32, what: []const u8)
+{
+    if (s.tell == null) { return; }
+    var text: [240]u8 = undefined;
+    var b = str.Builder{ buf = text[..], .. };
+    str.append(&b, seat_name(s, i));
+    str.append(&b, " (player ");
+    str.append_uint(&b, u64(i) + 1);
+    str.append(&b, ") ");
+    str.append(&b, what);
+    s.tell(s.told, str.text(&b));
+}
+
+fn drop(s: *Server, i: u32, why: []const u8)
+{
+    say(s, i, why);
+    leave_seat(s, i);
+}
+
+// ---------------------------------------------------------------------------
+// What arrives
+
+// Reads what came in at `port`: at most `most` packets, so a flood cannot hold a step up.
+// `open`: strangers may ask to join.
+pub fn server_receive(s: *Server, port: *Port, most: u32, open: bool)
+{
+    for (k in 0..most)
+    {
+        var b: [1200]u8 = undefined;
+        let (n, from) = receive(port, &b);
+        if (n == 0) { break; }
+        if (n < HEAD + TAG) { s.refused += 1; continue; }
+        if (b[0] == JOIN && open) { on_join(s, port, from, &b, n); continue; }
+        var i: u32 = 0;
+        while (i < s.format.seats
+            && !(s.seat[i] == .line && s.peers[i].port == port && same_address(s.peers[i].to, from)))
+        {
+            i += 1;
+        }
+        if (i == s.format.seats || b[0] != COMMANDS) { s.refused += 1; continue; }
+        on_commands(s, i, &b, n);
+    }
+    for (i in 0..s.format.seats)
+    {
+        if (s.seat[i] != .line || s.peers[i].port != port) { continue; }
+        let f = &s.peers[i].flow;
+        if (port.now > f.heard + SILENCE) { drop(s, i, "stopped answering"); continue; }
+        measure(f, port.now);
+    }
+}
+
+fn on_join(s: *Server, port: *Port, from: Address, b: *const [1200]u8, n: u32)
+{
+    if (n != PACKET || take(b, HEAD, 4) != u64(MAGIC)) { s.refused += 1; return; }
+    let nonce = take(b, HEAD + 8, 8);
+    var why = Refusal.none;
+    var at: u32 = 0;
+    if (take(b, HEAD + 4, 4) != u64(VERSION))
+    {
+        why = .protocol;
+    }
+    else if (take(b, HEAD + 16, 8) != s.format.game)
+    {
+        why = .game;
+    }
+    else if (take(b, HEAD + 24, 8) != s.format.version)
+    {
+        why = .version;
+    }
+    else
+    {
+        var known = false;
+        for (i in 0..s.format.seats)
+        {
+            if (s.seat[i] != .line || s.peers[i].port != port) { continue; }
+            if (!same_address(s.peers[i].to, from)) { continue; }
+            // the same one asks again (our welcome was lost), or another program has its port
+            if (s.peers[i].nonce == nonce)
+            {
+                known = true;
+                at = i;
+            }
+            else
+            {
+                drop(s, i, "left");
+            }
+        }
+        if (!known)
+        {
+            let (seat, room) = free_seat(s);
+            at = seat;
+            if (room)
+            {
+                let size = min(trunc(u32, take(b, HEAD + 32, 1)), MAX_NAME);
+                var name: []const u8 = slice(&b[HEAD + 33], u64(size));
+                if (size == 0) { name = "Guest"; }
+                tie_seat(s, at, port, from, name);
+                s.peers[at].nonce = nonce;
+                say(s, at, "joined");
+            }
+            else
+            {
+                why = .full;
+            }
+        }
+    }
+    if (why != .none && s.tell != null)
+    {
+        var text: [240]u8 = undefined;
+        var w = str.Builder{ buf = text[..], .. };
+        str.append(&w, "Someone could not join: ");
+        str.append(&w, refusal_text(why));
+        s.tell(s.told, str.text(&w));
+    }
+    var out: [1200]u8 = undefined;
+    for (k in 0..u64(HEAD + 32)) { out[k] = 0; }
+    out[0] = select(why == .none, WELCOME, REFUSE);
+    put(&out, HEAD, nonce, 8);
+    out[HEAD + 8] = select(why == .none, trunc(u8, at), bitcast(u8, why));
+    send(port, from, out[0..u64(HEAD + 16 + TAG)]);
+}
+
+// Header: newest command 4, tick shown 4 and a fraction of it 1, how many 1, ack 4, flags 1.
+fn on_commands(s: *Server, i: u32, b: *const [1200]u8, n: u32)
+{
+    let p = &s.peers[i];
+    let now = p.port.now;
+    // at most twice what a player sends
+    let rate = 2.0e-9 * 1.0e9 / (f64(s.format.step_ns) * f64(COMMAND_EVERY));
+    p.credit = min(p.credit + f64(now - p.credit_at) * rate, 60.0);
+    p.credit_at = now;
+    if (p.credit < 1.0) { s.refused += 1; return; }
+    p.credit -= 1.0;
+    let size = s.format.command_bytes;
+    let count = u32(b[17]);
+    let newest = trunc(u32, take(b, 8, 4));
+    if (count > COMMANDS_SENT || newest < count || n != HEAD + TAG + count * size)
+    {
+        s.refused += 1;
+        drop(s, i, "sent a packet that no player sends");
+        return;
+    }
+    if (!accept(&p.flow, now, b, 18, n)) { return; }
+    if ((b[22] & CLOSING) != 0) { drop(s, i, "left"); return; }
+    if (count == 0) { return; }
+    let shown = f32(take(b, 12, 4)) + f32(b[16]) / 256.0;
+    if (newest > p.newest) { p.shown = shown; }
+    if (!p.started)
+    {
+        p.started = true;
+        p.used = newest - min(count, COMMAND_EVERY);
+    }
+    for (k in 0..count)
+    {
+        let number = newest - count + 1 + k;
+        let slot = number % 32;
+        if (number <= p.used || number + 32 <= p.newest || p.number[slot] == number) { continue; }
+        p.number[slot] = number;
+        for (j in 0..size) { p.ring[slot][j] = b[HEAD + k * size + j]; }
+    }
+    p.newest = max(p.newest, newest);
+    if (p.newest - p.used > WAITING) { p.used = p.newest - WAITING; }
+}
+
+// ---------------------------------------------------------------------------
+// A step
+
+pub struct Given
+{
+    here: bool,
+    late: bool,
+    shown: f32,
+}
+
+// Seat i's command for this step into `out`. A missing one is the last again; when it comes
+// after all it is used in its turn, one a step, so nobody moves faster by sending more. For
+// a held seat the host has the command itself.
+pub fn take_command(s: *Server, i: u32, out: []u8) -> Given
+{
+    s.rest[i] = false;
+    if (s.seat[i] == .empty) { return { .. }; }
+    if (s.seat[i] == .held) { return { here = true, late = false, shown = 0.0 }; }
+    let p = &s.peers[i];
+    if (!p.started) { return { .. }; }
+    var late = true;
+    // a number that never came is skipped: the packets after it had it too, and were lost
+    for (number in p.used + 1..p.newest + 1)
+    {
+        let slot = number % 32;
+        if (p.number[slot] != number) { continue; }
+        for (k in 0..u64(s.format.command_bytes)) { p.last[k] = p.ring[slot][k]; }
+        p.used = number;
+        late = false;
+        break;
+    }
+    if (late) { p.late += 1; }
+    p.waiting = min(p.waiting, select(late, i32(-1), bitcast(i32, p.newest - p.used)));
+    for (k in 0..len(out)) { out[k] = p.last[k]; }
+    return { here = true, late = late, shown = p.shown };
+}
+
+// ---------------------------------------------------------------------------
+// The state
+
+// One packet of a send to seat i: `own` is only its own (part 0's), `state` everyone's.
+// Header: tick 4, last command used 4, ack 4, commands waiting 1, seat 1, own's size 1,
+// flags 1.
+pub fn send_state(
+    s: *Server,
+    i: u32,
+    tick: u32,
+    part: u32,
+    own: []const u8,
+    state: []const u8,
+    paused: bool,
+)
+{
+    if (s.seat[i] != .line) { return; }
+    let p = &s.peers[i];
+    let size = HEAD + TAG + trunc(u32, len(own) + len(state));
+    if (size > PACKET || len(own) > 255) { return; }
+    var b: [1200]u8 = undefined;
+    stamp(&p.flow, p.port.now, &b, STATE, 16, size);
+    put(&b, 8, u64(tick), 4);
+    put(&b, 12, u64(p.used), 4);
+    b[20] = bitcast(u8, trunc(i8, max(p.waiting, -1)));
+    b[21] = trunc(u8, i);
+    b[22] = trunc(u8, len(own));
+    b[23] = select(paused, PAUSED, u8(0)) | trunc(u8, part << 4);
+    var at = u64(HEAD);
+    for (k in 0..len(own)) { b[at + k] = own[k]; }
+    at += len(own);
+    for (k in 0..len(state)) { b[at + k] = state[k]; }
+    at += len(state);
+    for (k in 0..u64(TAG)) { b[at + k] = 0; }
+    send(p.port, p.to, b[0..u64(size)]);
+    if (part + 1 == s.format.packets) { p.waiting = UNSEEN; }
+}
+
+// The server goes away: every player on a line is told, a few times over.
+pub fn close_server(s: *Server)
+{
+    for (i in 0..s.format.seats)
+    {
+        if (s.seat[i] != .line) { continue; }
+        let p = &s.peers[i];
+        for (k in 0..u32(3))
+        {
+            var b: [1200]u8 = undefined;
+            for (j in 0..u64(HEAD + TAG)) { b[j] = 0; }
+            stamp(&p.flow, p.port.now, &b, STATE, 16, HEAD + TAG);
+            b[21] = trunc(u8, i);
+            b[23] = CLOSING;
+            send(p.port, p.to, b[0..u64(HEAD + TAG)]);
+        }
+        s.seat[i] = .empty;
+    }
+}
+
+pub fn seat_stats(s: *const Server, i: u32) -> LineStats
+{
+    if (s.seat[i] != .line) { return { .. }; }
+    return stats_of(&s.peers[i].flow);
+}
+
+// Steps seat i had no new command for, since it joined.
+pub fn late_steps(s: *const Server, i: u32) -> u64
+{
+    return select(s.seat[i] == .line, s.peers[i].late, u64(0));
+}
