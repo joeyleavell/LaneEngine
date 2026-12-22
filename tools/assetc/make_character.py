@@ -12,7 +12,7 @@
 #                                          integers, five influences a vertex, a scaled and
 #                                          turned armature; and, in its extras, where its
 #                                          vertices are at some times (worked out here)
-#   samples/model/data/character.fbx, walk.fbx   (make_fbx.py) as Mixamo would export them
+# (make_fbx.py writes the crowd figure as Mixamo would export it.)
 #
 # The body is a smooth union of capsules around the bones, meshed with surface nets; a vertex's
 # weights fall off with its distance from each bone. Units are metres, y up, facing +z.

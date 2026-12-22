@@ -1,0 +1,420 @@
+// Binary FBX 7.x: the container. A file is a tree of records, each a name,
+// a list of typed properties and its children; arrays may be deflated.
+//
+//   record   end offset, property count, property bytes (u32, or u64 from
+//            version 7500), name length (u8), name, properties, children,
+//            and a record of zeros after the last child
+//   property a type letter and its value: Y i16, C bool, I i32, F f32, D f64,
+//            L i64; S text, R bytes (u32 length); f d l i b arrays (count,
+//            encoding, bytes: encoding 1 is a zlib stream)
+
+import std.mem;
+import std.str;
+import eng.asset.image;
+
+pub const NONE: u32 = 0xFFFFFFFF;
+
+const MAX_DEPTH: u32 = 32;
+const MAX_ARRAY: u64 = 1 << 28;   // elements: past it a count is damage, not data
+
+pub struct Property
+{
+    kind: u8,       // the type letter
+    encoding: u8,   // arrays: 0 as they are, 1 deflated
+    count: u32,     // arrays: elements; text and bytes: their length
+    at: u64,        // the value's, or the data's, first byte in the file
+    bytes: u32,     // arrays: the data's size in the file
+}
+
+pub struct Record
+{
+    name: []const u8,
+    first: u32,   // in File.properties
+    count: u32,
+    child: u32,   // the first; NONE
+    next: u32,    // the next with the same parent; NONE
+}
+
+pub struct File
+{
+    bytes: []const u8,
+    version: u32,
+    records: []Record,   // 0: the root, with no name
+    record_count: u32,
+    properties: []Property,
+    property_count: u32,
+}
+
+pub fn is_binary(b: []const u8) -> bool
+{
+    return len(b) > 27 && str.starts_with(b, "Kaydara FBX Binary  ");
+}
+
+// A text FBX: refused with its own message.
+pub fn is_text(b: []const u8) -> bool
+{
+    let head = b[0..min(len(b), 256)];
+    let (_, found) = str.find(head, "FBXHeaderExtension");
+    return str.starts_with(b, "; FBX") || (found && !is_binary(b));
+}
+
+fn u32_at(b: []const u8, at: u64) -> u32
+{
+    return u32(b[at]) | (u32(b[at + 1]) << 8) | (u32(b[at + 2]) << 16) | (u32(b[at + 3]) << 24);
+}
+
+fn u64_at(b: []const u8, at: u64) -> u64
+{
+    return u64(u32_at(b, at)) | (u64(u32_at(b, at + 4)) << 32);
+}
+
+struct Head
+{
+    end: u64,
+    count: u64,
+    list: u64,   // property bytes
+    name: u64,   // the name's length
+    size: u64,   // of this header
+}
+
+fn head_at(b: []const u8, at: u64, wide: bool) -> (Head, bool)
+{
+    let size: u64 = select(wide, u64(25), u64(13));
+    if (at + size > len(b)) { return ({ .. }, false); }
+    if (wide)
+    {
+        return (
+            {
+                end = u64_at(b, at),
+                count = u64_at(b, at + 8),
+                list = u64_at(b, at + 16),
+                name = u64(b[at + 24]),
+                size = size,
+            },
+            true,
+        );
+    }
+    return (
+        {
+            end = u64(u32_at(b, at)),
+            count = u64(u32_at(b, at + 4)),
+            list = u64(u32_at(b, at + 8)),
+            name = u64(b[at + 12]),
+            size = size,
+        },
+        true,
+    );
+}
+
+fn element_bytes(kind: u8) -> u64
+{
+    switch (kind)
+    {
+        case 'f', 'i': { return 4; }
+        case 'd', 'l': { return 8; }
+        default: { return 1; }
+    }
+}
+
+// One property at `at`, inside `end`: it and where the next starts, or false.
+fn property_at(b: []const u8, at: u64, end: u64) -> (Property, u64, bool)
+{
+    var p = Property{ .. };
+    if (at >= end) { return (p, at, false); }
+    p.kind = b[at];
+    p.at = at + 1;
+    var size: u64 = 0;
+    switch (p.kind)
+    {
+        case 'C', 'B': { size = 1; }
+        case 'Y': { size = 2; }
+        case 'I', 'F': { size = 4; }
+        case 'D', 'L': { size = 8; }
+        case 'S', 'R':
+        {
+            if (at + 5 > end) { return (p, at, false); }
+            p.count = u32_at(b, at + 1);
+            p.at = at + 5;
+            size = u64(p.count);
+        }
+        case 'f', 'd', 'l', 'i', 'b', 'c':
+        {
+            if (at + 13 > end) { return (p, at, false); }
+            p.count = u32_at(b, at + 1);
+            let encoding = u32_at(b, at + 5);
+            if (encoding > 1) { return (p, at, false); }
+            p.encoding = trunc(u8, encoding);
+            p.bytes = u32_at(b, at + 9);
+            p.at = at + 13;
+            size = u64(p.bytes);
+            let plain = u64(p.count) * element_bytes(p.kind);
+            // (deflate makes nothing more than 1032 times smaller)
+            if (u64(p.count) > MAX_ARRAY
+                || (encoding == 0 && plain != size)
+                || (encoding == 1 && plain > size * 1032 + 64))
+            {
+                return (p, at, false);
+            }
+        }
+        default: { return (p, at, false); }
+    }
+    return (p, p.at + size, p.at + size <= end);
+}
+
+// Reads the tree. "" or why not. Two passes over the file: one counts, one fills.
+pub fn read(arena: *mem.Arena, bytes: []const u8) -> (File, []const u8)
+{
+    var f = File{ bytes = bytes, .. };
+    if (!is_binary(bytes)) { return (f, "not a binary FBX file"); }
+    f.version = u32_at(bytes, 23);
+    if (f.version < 7000)
+    {
+        return (f, "an FBX file older than 7.0 (2011): export it again as FBX 2013 or later");
+    }
+    for (pass in 0..2)
+    {
+        let filling = pass == 1;
+        if (!walk(&f, filling)) { return (f, "the FBX file is damaged or cut short"); }
+        if (!filling)
+        {
+            f.records = mem.alloc(arena, Record, u64(f.record_count));
+            f.properties = mem.alloc(arena, Property, u64(f.property_count));
+        }
+    }
+    return (f, "");
+}
+
+fn walk(f: *File, filling: bool) -> bool
+{
+    let b = f.bytes;
+    let wide = f.version >= 7500;
+    f.record_count = 1;
+    f.property_count = 0;
+    if (filling) { f.records[0] = { child = NONE, next = NONE, .. }; }
+    // the open records: where each ends, its index and its last child
+    var ends: [32]u64 = undefined;
+    var ids: [32]u32 = undefined;
+    var last: [32]u32 = undefined;
+    ends[0] = len(b);
+    ids[0] = 0;
+    last[0] = NONE;
+    var depth: u32 = 0;
+    var at: u64 = 27;
+    while (at <= len(b))
+    {
+        while (depth > 0 && at >= ends[depth])
+        {
+            at = ends[depth];
+            depth -= 1;
+        }
+        let (h, ok) = head_at(b, at, wide);
+        if (!ok) { return depth == 0 && f.record_count > 1; }
+        if (h.end == 0)
+        {
+            // the null record: this level is done (at the top, the footer follows)
+            if (depth == 0) { return f.record_count > 1; }
+            at = ends[depth];
+            depth -= 1;
+            continue;
+        }
+        let props = at + h.size + h.name;
+        if (h.end <= at || h.end > ends[depth] || h.list > len(b) || props + h.list > h.end)
+        {
+            return false;
+        }
+        let id = f.record_count;
+        f.record_count += 1;
+        if (filling)
+        {
+            f.records[id] = {
+                name = b[at + h.size..props],
+                first = f.property_count,
+                count = trunc(u32, h.count),
+                child = NONE,
+                next = NONE,
+            };
+            if (last[depth] == NONE)
+            {
+                f.records[ids[depth]].child = id;
+            }
+            else
+            {
+                f.records[last[depth]].next = id;
+            }
+        }
+        last[depth] = id;
+        if (h.count > h.list) { return false; }
+        var p_at = props;
+        for (_ in 0..h.count)
+        {
+            let (p, after, good) = property_at(b, p_at, props + h.list);
+            if (!good) { return false; }
+            if (filling) { f.properties[f.property_count] = p; }
+            f.property_count += 1;
+            p_at = after;
+        }
+        at = props + h.list;
+        if (at < h.end)
+        {
+            depth += 1;
+            if (depth >= MAX_DEPTH) { return false; }
+            ends[depth] = h.end;
+            ids[depth] = id;
+            last[depth] = NONE;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Looking things up
+
+// Record r's first child called `name`, or NONE. NONE has no children.
+pub fn child(f: *const File, r: u32, name: []const u8) -> u32
+{
+    if (r == NONE) { return NONE; }
+    var c = f.records[r].child;
+    while (c != NONE)
+    {
+        if (str.equal(f.records[c].name, name)) { return c; }
+        c = f.records[c].next;
+    }
+    return NONE;
+}
+
+pub fn property(f: *const File, r: u32, i: u32) -> Property
+{
+    if (r == NONE || i >= f.records[r].count) { return { .. }; }
+    return f.properties[f.records[r].first + i];
+}
+
+pub fn text(f: *const File, r: u32, i: u32) -> []const u8
+{
+    let p = property(f, r, i);
+    if (p.kind != 'S' && p.kind != 'R') { return ""; }
+    return f.bytes[p.at..p.at + u64(p.count)];
+}
+
+// An object's name: "Hips\0\1Model" is Hips.
+pub fn object_name(f: *const File, r: u32) -> []const u8
+{
+    let t = text(f, r, 1);
+    let (at, found) = str.find_byte(t, 0);
+    return t[0..select(found, at, len(t))];
+}
+
+pub fn integer(f: *const File, r: u32, i: u32) -> i64
+{
+    let p = property(f, r, i);
+    let b = f.bytes;
+    switch (p.kind)
+    {
+        case 'C', 'B': { return i64(b[p.at]); }
+        case 'Y': { return i64(bitcast(i16, u16(b[p.at]) | (u16(b[p.at + 1]) << 8))); }
+        case 'I': { return i64(bitcast(i32, u32_at(b, p.at))); }
+        case 'L': { return bitcast(i64, u64_at(b, p.at)); }
+        case 'F', 'D': { return i64(number(f, r, i)); }
+        default: { return 0; }
+    }
+}
+
+pub fn number(f: *const File, r: u32, i: u32) -> f64
+{
+    let p = property(f, r, i);
+    var v: f64 = 0.0;
+    if (p.kind == 'F')
+    {
+        v = f64(bitcast(f32, u32_at(f.bytes, p.at)));
+    }
+    else if (p.kind == 'D')
+    {
+        v = bitcast(f64, u64_at(f.bytes, p.at));
+    }
+    else
+    {
+        return f64(integer(f, r, i));
+    }
+    return select(v == v && abs(v) < 1.0e30, v, 0.0);
+}
+
+// The bytes of record r's array (its first property) when it is of `kind`: elements as the file
+// has them, little-endian, not aligned. False: missing, of another kind, or damaged.
+fn array_bytes(arena: *mem.Arena, f: *const File, r: u32, kind: u8) -> ([]const u8, u32, bool)
+{
+    let p = property(f, r, 0);
+    if (r == NONE || p.kind != kind) { return (f.bytes[0..0], 0, false); }
+    let stored = f.bytes[p.at..p.at + u64(p.bytes)];
+    if (p.encoding == 0) { return (stored, p.count, true); }
+    let out = mem.alloc(arena, u8, u64(p.count) * element_bytes(kind));
+    if (len(out) == 0) { return (out, 0, true); }
+    let e = image.inflate(stored, out);
+    return (out, p.count, e == .ok);
+}
+
+// Record r's numbers (an f or d array) as f32. Empty when it has none.
+pub fn floats(arena: *mem.Arena, f: *const File, r: u32) -> ([]f32, bool)
+{
+    let kind = property(f, r, 0).kind;
+    if (kind != 'f' && kind != 'd') { return (mem.alloc(arena, f32, 0), r == NONE); }
+    let (b, n, ok) = array_bytes(arena, f, r, kind);
+    if (!ok) { return (mem.alloc(arena, f32, 0), false); }
+    let out = mem.alloc(arena, f32, u64(n));
+    for (i in 0..u64(n))
+    {
+        var v: f32 = 0.0;
+        if (kind == 'f')
+        {
+            v = bitcast(f32, u32_at(b, i * 4));
+        }
+        else
+        {
+            v = f32(bitcast(f64, u64_at(b, i * 8)));
+        }
+        out[i] = select(v == v && abs(v) < 1.0e30, v, 0.0);
+    }
+    return (out, true);
+}
+
+pub fn integers(arena: *mem.Arena, f: *const File, r: u32) -> ([]i32, bool)
+{
+    let (b, n, ok) = array_bytes(arena, f, r, 'i');
+    let out = mem.alloc(arena, i32, select(ok, u64(n), 0));
+    for (i in 0..len(out)) { out[i] = bitcast(i32, u32_at(b, i * 4)); }
+    return (out, ok || r == NONE);
+}
+
+pub fn longs(arena: *mem.Arena, f: *const File, r: u32) -> ([]i64, bool)
+{
+    let (b, n, ok) = array_bytes(arena, f, r, 'l');
+    let out = mem.alloc(arena, i64, select(ok, u64(n), 0));
+    for (i in 0..len(out)) { out[i] = bitcast(i64, u64_at(b, i * 8)); }
+    return (out, ok || r == NONE);
+}
+
+// The P record called `name` in object r's Properties70; its values start at property 4.
+pub fn setting(f: *const File, r: u32, name: []const u8) -> u32
+{
+    let all = child(f, r, "Properties70");
+    if (all == NONE) { return NONE; }
+    var c = f.records[all].child;
+    while (c != NONE)
+    {
+        if (str.equal(text(f, c, 0), name)) { return c; }
+        c = f.records[c].next;
+    }
+    return NONE;
+}
+
+pub fn setting_number(f: *const File, r: u32, name: []const u8, fallback: f64) -> f64
+{
+    let p = setting(f, r, name);
+    if (p == NONE || f.records[p].count < 5) { return fallback; }
+    return number(f, p, 4);
+}
+
+pub fn setting_vector(f: *const File, r: u32, name: []const u8, fallback: f32x3) -> f32x3
+{
+    let p = setting(f, r, name);
+    if (p == NONE || f.records[p].count < 7) { return fallback; }
+    return f32x3(f32(number(f, p, 4)), f32(number(f, p, 5)), f32(number(f, p, 6)));
+}

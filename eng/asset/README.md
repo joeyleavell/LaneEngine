@@ -13,7 +13,8 @@ let (first_row, placed) = render.add_instances(&r, &arena, &loaded.asset, first_
 | File | What |
 |---|---|
 | `format.lane` | The header, section table and records; `layout`; `open`, which validates a file's bytes and returns views into them (`Asset`) |
-| `convert.lane` | `.glb` → `.lasset` in memory: `convert(arena, pool, glb_bytes) -> Result` (bytes, stats) |
+| `convert.lane` | `.glb` or binary `.fbx` → `.lasset` in memory: `convert(arena, pool, bytes) -> Result` (bytes, stats) |
+| `skeleton.lane` | The converter's skeletons, skins, vertex weights and clips |
 | `textures.lane` | The converter's textures: which images the materials use, decoded, mip-mapped and compressed into the textures section |
 | `image_asset.lane` | Texture assets, a `.lasset` holding only a textures section: `convert_image(arena, pool, png_or_jpeg, role)` (BC7 sRGB for color, BC5 for normals and linear BC7 for ORM, the full mip chain, PSNR of level 0 from sampled blocks) and `extract_texture(arena, asset, k)` (one texture of an asset, its blocks copied). `eng.assetdb` uses both |
 | `cache.lane` | `load(arena, path)` for a `.lasset`; `load_or_convert(arena, pool, glb_path)`, `load_or_convert_in(..., dir)`, `load_or_convert_to(..., cache_path)`; `cache_path`, `make_dirs` |
@@ -21,9 +22,11 @@ let (first_row, placed) = render.add_instances(&r, &arena, &loaded.asset, first_
 | `verify.lane` | `verify(arena, pool, glb, asset)`: every triangle decoded (with the vertex stage's functions) against the source |
 | `json/` | A minimal JSON tokenizer (`eng.asset.json`) |
 | `gltf/` | The `.glb` container and the glTF tables the converter needs (`eng.asset.gltf`) |
+| `fbx/` | Binary FBX: the container (`read.lane`), and its scene as a `.glb` in memory (`scene.lane`, `write.lane`) (`eng.asset.fbx`) |
 | `image/` | PNG and baseline JPEG decoding into RGBA8, zlib inflate (`eng.asset.image`); `image/testdata` holds its test vectors |
 | `bc/` | Mip chains, BC7 and BC5 encoders (kernels, a lane per 4x4 block), BC7/BC5 decoders for tests and measurements (`eng.asset.bc`) |
 | `tests.lane` | `lane test eng/asset` from the repository's root |
+| `animtests/` | Skeletons, clips and FBX: `lane test eng/asset/animtests`, in seconds |
 
 `tools/assetc` is the command-line converter, `tools/assetc/make_test_glbs.py` makes synthetic test files (`textures.glb` among them), `tools/assetc/make_test_images.py` the image test vectors, and `samples/model` is a viewer.
 
@@ -60,7 +63,7 @@ Little-endian. A header, a section table right after it, then sections, each at 
 | 8 | u32 | offset | from the start of the file; a multiple of 16, past the table |
 | 12 | u32 | size | bytes, ≥ count × the element's size (rounded up to 16) |
 
-Kinds 1–6 must each appear exactly once; their counts must equal the header's. Kind 7 appears once when `texture_count` is not 0, and not at all when it is. The converter writes them in this order, but any order that validates loads.
+Kinds 1–6 must each appear exactly once; their counts must equal the header's. Kind 7 appears once when `texture_count` is not 0, and not at all when it is. Kinds 8–16 are skeletal animation's, in files that have some. The converter writes them in this order, but any order that validates loads.
 
 ### Sections
 
@@ -98,7 +101,8 @@ The first three are the renderer's vertex and index streams byte for byte (`eng.
 | 16 | f32 × 4 | bounds | object space: the AABB's center and half-diagonal. The renderer's culling sphere, and the cube positions are quantized in |
 | 32 | u32 | material | the primitive's material, in the materials section |
 | 36 | u32 | lod_count | 1..4 (the converter writes 1) |
-| 40 | u32 × 2 | _pad | 0 |
+| 40 | u32 | skin | the skin that moves it + 1, 0: static |
+| 44 | u32 | first_weight | skinned: vertex 0's in the weights section |
 | 48 | `data.Lod` × 4 | lods | each 12 bytes: first_index (u32, in the index section), index_count (u32), error (f32: object-space geometric error; 0 for LOD 0). Entries past lod_count are zero |
 
 **5. materials**: `data.Material` (96 bytes) per material, the renderer's row with the asset's own references in the map and sampler fields (`render.add_asset` rewrites them to bindless indices):
@@ -168,10 +172,23 @@ The names of joints and clips are in section **16 names** (bytes).
 
 `render.add_asset` copies the positions, attrs and indices sections through staging (in pieces when larger than the staging buffer), makes an image per texture and copies each level into it (a level larger than what staging has left goes in bands of block rows), and writes the mesh and material rows rebased: `vertex_offset` and every LOD's `first_index` move by where the asset's vertices and indices landed, and a material's maps become the images' bindless indices (the renderer's 1×1 defaults for none) and its sampler mode a sampler (`eng/render/README.md`). `render.add_instances` turns instances into object rows, with mesh and material rebased.
 
+## FBX
+
+`convert` tells a binary FBX (7.0 to 7.7) by its first bytes and makes a `.glb` of it in memory first (`fbx.to_glb`), so FBX has no second path through the converter, and `source_glb` gives that `.glb` to whoever wants to compare. The reader takes what Mixamo writes:
+
+- **Meshes** as polygons (fans), with normals and the first UV set by corner, control point, polygon or for all, direct or indexed; a primitive per material.
+- **Skins**: clusters with their bind matrices. The mesh is baked to where it was bound, whatever node, geometric offset or units it had. A mesh without a skin that hangs from a bone moves with that bone.
+- **Clips**: each animation stack's first layer, evaluated at 30 frames a second (constant, linear and cubic keys, the last without weighted tangents) through FBX's whole transform: rotation orders, pre- and post-rotation, pivots and offsets. Clips called `mixamo.com` or `Take 001` come out without a name.
+- **Materials**: diffuse color and map, normal map, emission, roughness from the shininess; a transparency map makes the material alpha tested. Embedded PNG and JPEG textures; one the file only names is counted (`Stats.images_missing`).
+- **Units and axes** are baked in: metres, y up. Bone scale compensation and spheric rotation are not read; text FBX, files older than 7.0 and left-handed axes are refused with a message saying what to do.
+
+`tools/assetc/make_fbx.py` writes the test files (nothing in them is Mixamo's).
+
 ## The converter
 
-`.glb` only (one JSON chunk, one BIN chunk; buffers with a `uri` are refused). It reads triangle lists (other modes are skipped and counted); `POSITION` (float VEC3), `NORMAL` (float VEC3), `TEXCOORD_0` (float, or normalized unsigned byte or short, VEC2); indices as unsigned byte, short or int; `byteStride` and `byteOffset`. Sparse accessors are refused with a message saying so.
+A `.glb` (one JSON chunk, one BIN chunk; buffers with a `uri` are refused). It reads triangle lists (other modes are skipped and counted); `POSITION` (float VEC3), `NORMAL` (float VEC3), `TEXCOORD_0` (float, or normalized unsigned byte or short, VEC2); indices as unsigned byte, short or int; `byteStride` and `byteOffset`. Sparse accessors are refused with a message saying so.
 
+- **Skins and clips.** The skeleton is the joints of every skin and the nodes above them (a file without meshes, a clip on its own, takes every animated node). A vertex keeps its four largest influences of up to eight (`JOINTS_0`/`_1`), as unorm8 weights that sum to exactly 255. A skin keeps only the joints that move a vertex, at most 256, each with a sphere around what it moves (`eng.anim`'s bounds). Clips are resampled to 30 keys a second (`STEP`, `LINEAR`, `CUBICSPLINE`) and start at 0; a channel that does not change keeps one key, and none when it is the skeleton's rest. A skinned mesh's instance is where its bind pose stands. Morph targets are counted and ignored. Joints or weights that are missing, out of range or of a kind glTF does not allow are errors.
 - **Meshes.** Each glTF mesh is converted once, however many nodes use it. A primitive with at most 65536 vertices is one mesh (its indices narrowed to u16). An indexed primitive with more is split greedily: triangles in order, each piece taking vertices until the next triangle would not fit; the pieces' vertices are gathered through a remap list. A non-indexed primitive becomes pieces of 65535 vertices with indices 0, 1, 2, ...
 - **Bounds** come from `POSITION`'s `min`/`max` (which glTF requires), else from the positions; a piece of a split primitive keeps the primitive's.
 - **Normals.** Missing normals are computed: every triangle's area-weighted normal added to its corners (smooth across shared vertices; a non-indexed primitive gets flat faces). Missing UVs are 0.

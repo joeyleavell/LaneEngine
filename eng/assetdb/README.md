@@ -1,6 +1,6 @@
 # eng.assetdb: the engine side of an asset browser
 
-An index of the assets under a few folders (the roots), of six kinds: **models** (`.glb`, `.lasset`), **textures** (`.png`, `.jpg`, texture `.lasset`s), **materials** (`.lmat`), **audio** (`.wav`), **scenes** (`.lscene`) and **procedural** assets (`.lproc`: a recipe and its parameters, baked by [eng.procgen](../procgen/README.md#texture-recipes)). A watcher thread keeps it current. A converter thread converts sources to `.lasset` caches and reads every kind's metadata and dependencies. A thumbnail thread draws a picture of each asset with a renderer of its own. A loader thread streams textures to the GPU.
+An index of the assets under a few folders (the roots), of six kinds: **models** (`.glb`, `.fbx`, `.lasset`), **textures** (`.png`, `.jpg`, texture `.lasset`s), **materials** (`.lmat`), **audio** (`.wav`), **scenes** (`.lscene`) and **procedural** assets (`.lproc`: a recipe and its parameters, baked by [eng.procgen](../procgen/README.md#texture-recipes)). A watcher thread keeps it current. A converter thread converts sources to `.lasset` caches and reads every kind's metadata and dependencies. A thumbnail thread draws a picture of each asset with a renderer of its own. A loader thread streams textures to the GPU.
 
 The main thread only coordinates. Once a frame, `poll` does the following, without waiting for a file, a conversion or the GPU:
 - takes what the threads sent through lock-free rings;
@@ -103,7 +103,7 @@ A file that appears for the first time, such as a texture converted after its ma
 
 | Kind | Read by the converter thread | Thumbnail | Hot reload |
 |---|---|---|---|
-| model (`.glb`) | its cache checked, converted when stale (`asset.convert`); its materials written out as `.lmat` files and its textures as texture `.lasset` files beside the cache (`<cache stem>-m<k>.lmat`, `-t<k>.lasset`), registered as generated records | rendered: 3/4 view from the bounds, the sun with shadows | converted again (`Change.ready` with `converted`); its generated files written again |
+| model (`.glb`, `.fbx`) | its cache checked, converted when stale (`asset.convert`); its materials written out as `.lmat` files and its textures as texture `.lasset` files beside the cache (`<cache stem>-m<k>.lmat`, `-t<k>.lasset`), registered as generated records | rendered: 3/4 view from the bounds, the sun with shadows | converted again (`Change.ready` with `converted`); its generated files written again |
 | model (`.lasset`) | its header | rendered | read again |
 | texture (`.png`, `.jpg`, texture `.lasset`) | the cache checked, converted when stale (`asset.convert_image`: the full mip chain, BC7 sRGB for color, BC5 for normals and BC7 linear for ORM) | its level nearest 128 texels, decoded on the CPU and fitted into the square (normal maps as their normals' colors, metallic-roughness as glTF shows it) | converted again; resident on the GPU, it streams in again, and every material using it writes its row again |
 | material (`.lmat`) | read: its constants, its textures (dependencies), how many are missing | rendered: a sphere with the material, its textures loaded into the thumbnail renderer | read again; its row is written again, so every object using it changes in that frame |

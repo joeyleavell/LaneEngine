@@ -1,0 +1,510 @@
+// Binary FBX to .glb, in memory: meshes, materials with embedded textures,
+// skeletons, skins and animation, as Mixamo writes them. The result goes
+// through the .glb converter like any other file (README.md: FBX).
+//
+// Everything comes out in metres with y up. Scale and axes are baked into
+// the positions, translations and bind matrices, not left in a node above
+// the skeleton: two files of one character match whatever their units.
+
+import std.mem;
+import std.str;
+import eng.anim;
+
+// FBX time: ticks a second.
+const TICKS: f64 = 46186158000.0;
+const RATE: f64 = 30.0;
+const MAX_FRAMES: u32 = 1 << 18;
+
+pub struct Result
+{
+    glb: []const u8,
+    message: []const u8,   // "": fine
+    missing_images: u32,   // textures the file only names (not embedded)
+    layers_dropped: u32,   // animation layers over a clip's first
+}
+
+// An entry of Objects, by id.
+struct Object
+{
+    id: i64,
+    record: u32,
+}
+
+struct Link
+{
+    child: u32,         // objects
+    parent: u32,
+    prop: []const u8,   // of the parent, for OP connections
+}
+
+// A Model: a node of the scene.
+struct Node
+{
+    object: u32,
+    parent: u32,          // node, NONE
+    mesh: u32,            // its Geometry (object), NONE
+    limb: bool,
+    order: u32,           // of rotation
+    t: f32x3,             // Lcl, in the file's units and degrees
+    r: f32x3,
+    s: f32x3,
+    pre: f32x4,           // rotations before and after Lcl Rotation
+    post: f32x4,
+    rotation_offset: f32x3,
+    rotation_pivot: f32x3,
+    scaling_offset: f32x3,
+    scaling_pivot: f32x3,
+    geometry: anim.Mat,   // its mesh's own offset
+    world: anim.Mat,      // at rest, converted
+}
+
+struct Scene
+{
+    f: *const File,
+    arena: *mem.Arena,
+    objects: []Object,   // by id
+    links: []Link,
+    nodes: []Node,       // parents first
+    node_of: []u32,      // an object's node, NONE
+    unit: f32,           // metres a file unit
+    axes: f32x4,         // the file's axes to y up, facing +z
+}
+
+// ---------------------------------------------------------------------------
+// Objects and connections
+
+// Sorts ids in place: a heap, so damaged files with many equal ids stay fast.
+fn sort_objects(o: []Object)
+{
+    let n = trunc(u32, len(o));
+    var start = n / 2;
+    var end = n;
+    while (end > 1)
+    {
+        if (start > 0)
+        {
+            start -= 1;
+        }
+        else
+        {
+            end -= 1;
+            let t = o[0];
+            o[0] = o[end];
+            o[end] = t;
+        }
+        var i = start;
+        while (i * 2 + 1 < end)
+        {
+            var c = i * 2 + 1;
+            if (c + 1 < end && o[c].id < o[c + 1].id) { c += 1; }
+            if (o[i].id >= o[c].id) { break; }
+            let t = o[i];
+            o[i] = o[c];
+            o[c] = t;
+            i = c;
+        }
+    }
+}
+
+fn find_object(s: *const Scene, id: i64) -> u32
+{
+    var lo: u32 = 0;
+    var hi = trunc(u32, len(s.objects));
+    while (lo < hi)
+    {
+        let m = (lo + hi) / 2;
+        if (s.objects[m].id < id) { lo = m + 1; } else { hi = m; }
+    }
+    if (u64(lo) < len(s.objects) && s.objects[lo].id == id) { return lo; }
+    return NONE;
+}
+
+// Links in groups by child or parent, each group in the file's order (a counting sort).
+fn group(arena: *mem.Arena, links: []const Link, objects: u32, by_child: bool) -> ([]u32, []u32)
+{
+    let first = mem.alloc(arena, u32, u64(objects) + 1);
+    let order = mem.alloc(arena, u32, len(links));
+    for (i in 0..len(first)) { first[i] = 0; }
+    for (i in 0..len(links)) { first[select(by_child, links[i].child, links[i].parent) + 1] += 1; }
+    for (i in 0..objects) { first[i + 1] += first[i]; }
+    let at = mem.alloc(arena, u32, u64(objects) + 1);
+    for (i in 0..len(first)) { at[i] = first[i]; }
+    for (i in 0..len(links))
+    {
+        let k = select(by_child, links[i].child, links[i].parent);
+        order[at[k]] = trunc(u32, i);
+        at[k] += 1;
+    }
+    return (first, order);
+}
+
+struct Graph
+{
+    down_first: []u32,   // of an object's children in `down`
+    down: []u32,         // links, by parent
+}
+
+// The next child of `parent` that is a record called `kind` (with `sub` as its third property,
+// unless empty) connected to `prop` (unless empty). `at`: where to go on.
+fn next_child(
+    s: *const Scene,
+    g: *const Graph,
+    parent: u32,
+    kind: []const u8,
+    sub: []const u8,
+    prop: []const u8,
+    at: u32,
+) -> (u32, u32)
+{
+    var i = g.down_first[parent] + at;
+    while (i < g.down_first[parent + 1])
+    {
+        let l = &s.links[g.down[i]];
+        i += 1;
+        let r = s.objects[l.child].record;
+        if (str.equal(s.f.records[r].name, kind)
+            && (len(sub) == 0 || str.equal(text(s.f, r, 2), sub))
+            && (len(prop) == 0 || str.equal(l.prop, prop)))
+        {
+            return (l.child, i - g.down_first[parent]);
+        }
+    }
+    return (NONE, 0);
+}
+
+fn first_child(
+    s: *const Scene,
+    g: *const Graph,
+    parent: u32,
+    kind: []const u8,
+    prop: []const u8,
+) -> u32
+{
+    let (c, _) = next_child(s, g, parent, kind, "", prop, 0);
+    return c;
+}
+
+// ---------------------------------------------------------------------------
+// Transforms
+
+fn about(axis: u32, degrees: f32) -> f32x4
+{
+    let a = degrees * (3.14159265358979 / 360.0);
+    var q = f32x4(0.0, 0.0, 0.0, cos(a));
+    if (axis == 0) { q.x = sin(a); }
+    if (axis == 1) { q.y = sin(a); }
+    if (axis == 2) { q.z = sin(a); }
+    return q;
+}
+
+fn quat_mul(a: f32x4, b: f32x4) -> f32x4
+{
+    return f32x4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+fn turned(q: f32x4, v: f32x3) -> f32x3
+{
+    let t = cross(q.xyz, v) * 2.0;
+    return v + t * q.w + cross(q.xyz, t);
+}
+
+// Euler angles in degrees. `order`: FBX's eRotationOrder, named for the axes in the order they
+// are applied (0, XYZ: x first).
+fn euler(r: f32x3, order: u32) -> f32x4
+{
+    let orders: [6]u32x3 = [
+        u32x3(0, 1, 2),
+        u32x3(0, 2, 1),
+        u32x3(1, 2, 0),
+        u32x3(1, 0, 2),
+        u32x3(2, 0, 1),
+        u32x3(2, 1, 0),
+    ];
+    let o = orders[select(order < 6, order, u32(0))];
+    let angles: [3]f32 = [r.x, r.y, r.z];
+    return quat_mul(
+        about(o.z, angles[o.z]),
+        quat_mul(about(o.y, angles[o.y]), about(o.x, angles[o.x])),
+    );
+}
+
+struct Trs
+{
+    t: f32x3,
+    q: f32x4,
+    s: f32x3,
+}
+
+// A node's local transform with these Lcl values, in metres; a root's also turned to y up.
+//   T * Roff * Rp * Rpre * R * Rpost^-1 * Rp^-1 * Soff * Sp * S * Sp^-1
+fn local_of(s: *const Scene, n: *const Node, t: f32x3, r: f32x3, scale: f32x3) -> Trs
+{
+    let post = f32x4(-n.post.xyz, n.post.w);
+    let q = quat_mul(n.pre, quat_mul(euler(r, n.order), post));
+    let inner = n.scaling_offset + n.scaling_pivot - n.scaling_pivot * scale - n.rotation_pivot;
+    var out = Trs{
+        t = (t + n.rotation_offset + n.rotation_pivot + turned(q, inner)) * s.unit,
+        q = q,
+        s = scale,
+    };
+    if (n.parent == NONE)
+    {
+        out.t = turned(s.axes, out.t);
+        out.q = quat_mul(s.axes, out.q);
+    }
+    out.q = anim.normalize_quat(out.q);
+    return out;
+}
+
+fn mat(v: *const Trs) -> anim.Mat { return anim.from_trs(v.t, v.q, v.s); }
+
+// A 4x4 of doubles (columns first) in the file's units, as rows.
+fn matrix_of(m: []const f32) -> anim.Mat
+{
+    if (len(m) < 16) { return anim.identity(); }
+    return {
+        r = [
+            f32x4(m[0], m[4], m[8], m[12]),
+            f32x4(m[1], m[5], m[9], m[13]),
+            f32x4(m[2], m[6], m[10], m[14]),
+        ],
+    };
+}
+
+fn in_metres(m: anim.Mat, unit: f32) -> anim.Mat
+{
+    var k = m;
+    for (i in 0..3) { k.r[i].w *= unit; }
+    return k;
+}
+
+fn add_nodes(s: *Scene, g: *const Graph) -> []const u8
+{
+    let f = s.f;
+    let count = trunc(u32, len(s.objects));
+    s.node_of = mem.alloc(s.arena, u32, u64(count));
+    let up = mem.alloc(s.arena, u32, u64(count));
+    var models: u32 = 0;
+    for (i in 0..count)
+    {
+        s.node_of[i] = NONE;
+        up[i] = NONE;
+        if (str.equal(f.records[s.objects[i].record].name, "Model")) { models += 1; }
+    }
+    for (i in 0..len(s.links))
+    {
+        let l = &s.links[i];
+        if (len(l.prop) == 0
+            && str.equal(f.records[s.objects[l.child].record].name, "Model")
+            && str.equal(f.records[s.objects[l.parent].record].name, "Model"))
+        {
+            up[l.child] = l.parent;
+        }
+    }
+    s.nodes = mem.alloc(s.arena, Node, u64(models));
+    // Parents first: each round adds the nodes whose parent is in.
+    var made: u32 = 0;
+    var before: u32 = NONE;
+    while (made != before && made < models)
+    {
+        before = made;
+        for (i in 0..count)
+        {
+            let r = s.objects[i].record;
+            if (s.node_of[i] != NONE || !str.equal(f.records[r].name, "Model")) { continue; }
+            if (up[i] != NONE && s.node_of[up[i]] == NONE) { continue; }
+            let one = f32x3(1.0);
+            let zero = f32x3(0.0);
+            var n = Node{
+                object = i,
+                parent = NONE,
+                mesh = first_child(s, g, i, "Geometry", ""),
+                limb = str.equal(text(f, r, 2), "LimbNode"),
+                t = setting_vector(f, r, "Lcl Translation", zero),
+                r = setting_vector(f, r, "Lcl Rotation", zero),
+                s = setting_vector(f, r, "Lcl Scaling", one),
+                pre = f32x4(0.0, 0.0, 0.0, 1.0),
+                post = f32x4(0.0, 0.0, 0.0, 1.0),
+                rotation_offset = setting_vector(f, r, "RotationOffset", zero),
+                rotation_pivot = setting_vector(f, r, "RotationPivot", zero),
+                scaling_offset = setting_vector(f, r, "ScalingOffset", zero),
+                scaling_pivot = setting_vector(f, r, "ScalingPivot", zero),
+                ..
+            };
+            if (up[i] != NONE) { n.parent = s.node_of[up[i]]; }
+            if (n.mesh != NONE && !str.equal(text(f, s.objects[n.mesh].record, 2), "Mesh"))
+            {
+                n.mesh = NONE;   // a curve, a shape
+            }
+            // pre- and post-rotation and the order count only when switched on
+            if (setting_number(f, r, "RotationActive", 0.0) != 0.0)
+            {
+                n.order = u32(max(setting_number(f, r, "RotationOrder", 0.0), 0.0));
+                if (n.order > 5) { return "a node turns in spheric XYZ (not supported)"; }
+                n.pre = euler(setting_vector(f, r, "PreRotation", zero), 0);
+                n.post = euler(setting_vector(f, r, "PostRotation", zero), 0);
+            }
+            n.geometry = anim.from_trs(
+                setting_vector(f, r, "GeometricTranslation", zero),
+                euler(setting_vector(f, r, "GeometricRotation", zero), 0),
+                setting_vector(f, r, "GeometricScaling", one),
+            );
+            let l = local_of(s, &n, n.t, n.r, n.s);
+            n.world = mat(&l);
+            if (n.parent != NONE) { n.world = anim.mul(s.nodes[n.parent].world, n.world); }
+            s.nodes[made] = n;
+            s.node_of[i] = made;
+            made += 1;
+        }
+    }
+    return select(made == models, "", "the models' hierarchy has a cycle");
+}
+
+// The file's axes and unit (GlobalSettings).
+fn read_axes(s: *Scene) -> []const u8
+{
+    let g = child(s.f, 0, "GlobalSettings");
+    s.unit = f32(setting_number(s.f, g, "UnitScaleFactor", 1.0)) * 0.01;   // centimetres
+    if (!(s.unit > 0.0)) { s.unit = 0.01; }
+    let up = u32(clamp(setting_number(s.f, g, "UpAxis", 1.0), 0.0, 2.0));
+    let front = u32(clamp(setting_number(s.f, g, "FrontAxis", 2.0), 0.0, 2.0));
+    let side = u32(clamp(setting_number(s.f, g, "CoordAxis", 0.0), 0.0, 2.0));
+    if (up == front || up == side || front == side) { return "the file's axes are not three"; }
+    let signs = [
+        f32(setting_number(s.f, g, "CoordAxisSign", 1.0)),
+        f32(setting_number(s.f, g, "UpAxisSign", 1.0)),
+        f32(setting_number(s.f, g, "FrontAxisSign", 1.0)),
+    ];
+    // rows: where the file's x, y and z go in each of ours
+    var m = anim.Mat{ .. };
+    let from: [3]u32 = [side, up, front];
+    for (i in 0..3)
+    {
+        let k = select(signs[i] < 0.0, -1.0, 1.0);
+        m.r[i] = f32x4(
+            select(from[i] == 0, k, 0.0),
+            select(from[i] == 1, k, 0.0),
+            select(from[i] == 2, k, 0.0),
+            0.0,
+        );
+    }
+    let x = f32x3(m.r[0].x, m.r[1].x, m.r[2].x);
+    let y = f32x3(m.r[0].y, m.r[1].y, m.r[2].y);
+    let z = f32x3(m.r[0].z, m.r[1].z, m.r[2].z);
+    if (dot(cross(x, y), z) < 0.0) { return "the file's axes are left-handed (not supported)"; }
+    s.axes = quat_of(x, y, z);
+    return "";
+}
+
+// A rotation from its columns.
+fn quat_of(x: f32x3, y: f32x3, z: f32x3) -> f32x4
+{
+    let q = f32x4(
+        sqrt(max(1.0 + x.x - y.y - z.z, 0.0)),
+        sqrt(max(1.0 - x.x + y.y - z.z, 0.0)),
+        sqrt(max(1.0 - x.x - y.y + z.z, 0.0)),
+        sqrt(max(1.0 + x.x + y.y + z.z, 0.0)),
+    );
+    // signs from the largest component
+    if (q.w >= q.x && q.w >= q.y && q.w >= q.z)
+    {
+        return anim.normalize_quat(
+            f32x4(signed(q.x, y.z - z.y), signed(q.y, z.x - x.z), signed(q.z, x.y - y.x), q.w),
+        );
+    }
+    if (q.x >= q.y && q.x >= q.z)
+    {
+        return anim.normalize_quat(
+            f32x4(q.x, signed(q.y, y.x + x.y), signed(q.z, z.x + x.z), signed(q.w, y.z - z.y)),
+        );
+    }
+    if (q.y >= q.z)
+    {
+        return anim.normalize_quat(
+            f32x4(signed(q.x, y.x + x.y), q.y, signed(q.z, z.y + y.z), signed(q.w, z.x - x.z)),
+        );
+    }
+    return anim.normalize_quat(
+        f32x4(signed(q.x, z.x + x.z), signed(q.y, z.y + y.z), q.z, signed(q.w, x.y - y.x)),
+    );
+}
+
+fn signed(v: f32, by: f32) -> f32 { return select(by < 0.0, -v, v); }
+
+// ---------------------------------------------------------------------------
+// The whole file
+
+// `bytes` as a .glb, allocated from `arena` (scratch too, not given back).
+pub fn to_glb(arena: *mem.Arena, bytes: []const u8) -> Result
+{
+    var out = Result{ glb = mem.alloc(arena, u8, 0), message = "", .. };
+    if (is_text(bytes))
+    {
+        out.message = "a text FBX: export it as FBX Binary";
+        return out;
+    }
+    let (file, why) = read(arena, bytes);
+    if (len(why) > 0)
+    {
+        out.message = why;
+        return out;
+    }
+    let f = &file;
+    var s = Scene{ f = f, arena = arena, .. };
+    let axes = read_axes(&s);
+    if (len(axes) > 0)
+    {
+        out.message = axes;
+        return out;
+    }
+
+    let all = child(f, 0, "Objects");
+    var count: u64 = 0;
+    var c = select(all == NONE, NONE, f.records[select(all == NONE, u32(0), all)].child);
+    let first_object = c;
+    while (c != NONE)
+    {
+        count += 1;
+        c = f.records[c].next;
+    }
+    s.objects = mem.alloc(arena, Object, count);
+    c = first_object;
+    for (i in 0..count)
+    {
+        s.objects[i] = { id = integer(f, c, 0), record = c };
+        c = f.records[c].next;
+    }
+    sort_objects(s.objects);
+
+    let connections = child(f, 0, "Connections");
+    var links: u64 = 0;
+    for (pass in 0..2)
+    {
+        if (pass == 1) { s.links = mem.alloc(arena, Link, links); }
+        links = 0;
+        c = select(
+            connections == NONE,
+            NONE,
+            f.records[select(connections == NONE, u32(0), connections)].child,
+        );
+        while (c != NONE)
+        {
+            let from = find_object(&s, integer(f, c, 1));
+            let to = find_object(&s, integer(f, c, 2));
+            if (from != NONE && to != NONE)   // (0 is the scene's root: no object)
+            {
+                if (pass == 1)
+                {
+                    s.links[links] = { child = from, parent = to, prop = text(f, c, 3) };
+                }
+                links += 1;
+            }
+            c = f.records[c].next;
+        }
+    }
+    let (down_first, down) = group(arena, s.links, trunc(u32, count), false);
+    let g = Graph{ down_first = down_first, down = down };
+    out.message = add_nodes(&s, &g);
+    if (len(out.message) > 0) { return out; }
+    return write(&s, &g);
+}
