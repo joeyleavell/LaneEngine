@@ -37,6 +37,7 @@ Fields read only sometimes may depend only on what was read before them (`if (m.
 A `Server` has seats; a `Client` asks for one and plays on it. Both send on a `Port`, which is a place in this process (`Air`) or a UDP socket. eng.net moves bytes, times them and counts them; what they mean is the host's ([eng.game's online.lane](../game/online.lane)).
 
 - **Commands** go up every second step, each packet with the last 8, so a lost one is in the next. The server uses one a step. When one is missing it uses the last again (`late`), which leaves one more waiting afterwards: a bad line grows its own buffer. The client shrinks it again by running 1% slower (5% when it is far too long).
+- **Answers:** what a state says of the player's own part is handed over as soon as it arrives (`client_answer`), with how many commands the server had not used (`client_unused`), so a game can [run ahead](../game/README.md#ahead-of-the-server).
 - **States** come down at the game's rate. The client shows them a little late, by one send plus nearly all of the jitter it measures, so there are two to blend between. Its clock moves by at most 2%, and never back. When nothing comes the picture holds still.
 - **Silence** for 5 s ends a line. A paused game goes on sending, so nobody is dropped from it.
 - **Joining** checks that both ends have the same game, the same packets, and the same build and scene. If not, the player reads why.

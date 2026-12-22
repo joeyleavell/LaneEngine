@@ -44,7 +44,7 @@ A networked game gives its host a [`Net`](net.lane) (`Game.net`, allocated in `m
 | `command(state, Input, stream)` | Client, each step: the keys and the mouse into a command. Send where the player looks, not how the mouse moved |
 | `step(state, seats)` | Server, each step: every seat's command. Players come and go by `Seat.here` |
 | `state(state, stream)` | The server writes with it, clients read with it: what every player sees, as values, not changes ([eng.net](../net/README.md)) |
-| `own(state, seat, stream)`, `predict` | Optional: what only one player needs, for stepping itself ahead of the server |
+| `own(state, seat, stream)`, `predict(state, seat, commands)` | Optional: what only one player needs, and [stepping that player ahead of the server](#ahead-of-the-server) |
 | `packets`, `per_seat`, `send_every` | Several packets a send; a state of its own for each player; steps between sends |
 
 ~~~lane
@@ -78,6 +78,23 @@ fn net_step(p: *void, seats: []const game.Seat)
 - Mistakes stop Play with what is wrong: a state larger than its packets, a list longer than its maximum, reading other fields than were written. `game_state` shows the state's size as `packet`.
 
 **Hosts** step a [`Session`](session.lane), never a game: `session(client, server)` (`server_of` gives a loaded game's server), `begin` for Play, then `step` a tick; `digest`, `ticks`, `record_of` and `step_record` for replays. Games of one player run through it as they are.
+
+### Ahead of the server
+
+Without `predict`, a player on a line sees their own steps and shots a whole round trip late. With it they see them in the same step:
+
+- **A new command** steps the player at once, on their own client: `predict` gets that one command.
+- **Each answer** from the server is read by `own` as soon as it arrives. Then `predict` gets every command the server had not used yet, and steps them again from there. There may be none.
+- **`state` still waits** for its time, so the rest of the world is shown a little in the past. `Frame.alpha` is for that, `Frame.own_alpha` for the player's own steps.
+- **Alone, or on a perfect line,** the state comes within the step and `predict` is never called.
+
+What a game needs for it:
+
+1. One function that steps one player from a command, used by both `net.step` and `predict`. It may read the level and the tuning, but nothing only the server knows.
+2. Everything that function goes on from, sent whole in `own` (`net.exact`). Then both ends agree to the last bit until something happens that only the server knew.
+3. Its own handling of steps taken again: show each shot and sound once, and let a correction fade rather than jump. [Breach's view.lane](../../samples/games/breach/src/view.lane) does it with counts and one offset (`predict_steps`, `correct`).
+
+Put `predict` in both the `Net` and `entry_net`; a host refuses a game that has it in only one.
 
 **Several players** in one host ([online.lane](online.lane)): `make_client` makes another instance of a loaded game (4 at most), and `add_player` seats it. One is shown (`show_player`), hears and is heard, and gets the host's input; the others get what `hold_input` last gave them. Call `game.show` once a frame instead of the game's `frame`.
 
