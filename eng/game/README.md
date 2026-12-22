@@ -79,7 +79,19 @@ fn net_step(p: *void, seats: []const game.Seat)
 
 **Hosts** step a [`Session`](session.lane), never a game: `session(client, server)` (`server_of` gives a loaded game's server), `begin` for Play, then `step` a tick; `digest`, `ticks`, `record_of` and `step_record` for replays. Games of one player run through it as they are.
 
-Today a session is one player on this PC. Others joining is the design's milestone 3.
+**Several players** in one host ([online.lane](online.lane)): `make_client` makes another instance of a loaded game (4 at most), and `add_player` seats it. One is shown (`show_player`), hears and is heard, and gets the host's input; the others get what `hold_input` last gave them. Call `game.show` once a frame instead of the game's `frame`.
+
+With `session.online = make_online(arena)`, set before `begin`:
+
+| | |
+|---|---|
+| `set_conditions` | The fake network on the players here, at any time. A perfect one is no line at all: the state arrives within the step |
+| `listen(port)` | Others on this PC may join over UDP. Call `attend` once a frame, paused or not |
+| `join(address, name)` | This session plays on a server elsewhere. `standing` and `parted` say how it goes; run the clock with `clock_skew` |
+| `seat_state`, `line_stats` | Who sits where, their ping, loss, rates and late commands |
+| `finish` | At the end of Play: the others are told, and the port closes |
+
+Recordings hold every seat's commands as the server used them, so a Play with others replays without them.
 
 ## Sound
 

@@ -1,0 +1,452 @@
+// A session with others: lines in this process with a bad connection's troubles, players
+// who join over UDP, and playing on a server elsewhere. The packets, their timing and who
+// sits where are eng.net's; this puts the game's bytes in them.
+//
+// Two clocks. Lines within the process run on the session's own time, a step's worth a step,
+// so a scripted Play is the same every time. A socket's packets come in real time.
+import std.mem;
+import std.str;
+import std.time;
+import eng.gameplay;
+import eng.net;
+import eng.replay;
+
+pub struct Online
+{
+    server: net.Server,
+    air: net.Air,        // within the process
+    inside: net.Port,    // the server's end of it
+    clients: []net.Client,
+    places: u32,         // addresses given out in it
+    out_air: net.Air,
+    outside: net.Port,   // the server's UDP port, or this player's when it joined elsewhere
+    conditions: net.Conditions,
+    now: u64,            // the session's time, ns
+    held_at: u64,        // when paused players were last told so
+    game: u64,           // what both ends must agree on (eng.net's Format)
+    version: u64,
+}
+
+const STEP_NS: u64 = 1000000000 / u64(gameplay.HZ);
+
+// Once a host; about 5 MB, most of it touched only when it is used.
+pub fn make_online(arena: *mem.Arena) -> *Online
+{
+    let o = &mem.alloc(arena, Online, 1)[0];
+    o.air = net.make_air(arena, 1024, 0x1EE7);
+    o.out_air = net.make_air(arena, 1024, 0xF00D);
+    o.clients = mem.alloc(arena, net.Client, u64(MAX_SEATS));
+    return o;
+}
+
+fn format_of(s: *const Session) -> net.Format
+{
+    let n = s.server.net;
+    return {
+        seats = n.seats,
+        command_bytes = n.command_bytes,
+        packets = n.packets,
+        send_every = n.send_every,
+        step_ns = STEP_NS,
+        game = s.online.game,
+        version = s.online.version,
+    };
+}
+
+// What makes two ends the same: the game and its packets' shape; and its build and scene,
+// by the state Play starts from and the first packet. Both programs work it out alone.
+fn identify(s: *Session)
+{
+    let g = s.server;
+    let n = g.net;
+    var h = replay.hash_bytes(replay.SEED, g.name);
+    h = replay.hash_u32(h, n.seats);
+    h = replay.hash_u32(h, n.command_bytes);
+    h = replay.hash_u32(h, n.packets);
+    h = replay.hash_u32(h, n.send_every);
+    h = replay.hash_u32(h, gameplay.HZ);
+    s.online.game = h;
+    let start = g.digest(g.state);
+    h = replay.hash_u32(replay.hash_u32(replay.SEED, trunc(u32, start)), trunc(u32, start >> 32));
+    var body: [1160]u8 = undefined;
+    let (a, _) = write_own(s, 0, body[..]);
+    h = replay.hash_bytes(h, body[0..min(a, u64(PACKET_BODY))]);
+    let (b, _) = write_part(s, 0, select(n.per_seat, u32(0), net.EVERYONE), body[..], 0);
+    s.online.version = replay.hash_bytes(h, body[0..min(b, u64(PACKET_BODY))]);
+}
+
+// Of `begin`: the server's seats for the players here.
+fn begin_online(s: *Session)
+{
+    let o = s.online;
+    identify(s);
+    net.make_server(&o.server, format_of(s));
+    net.clear_air(&o.air);
+    net.clear_air(&o.out_air);
+    o.now = 1000000000;
+    o.places = 1;
+    o.inside = { me = { ip = 0, port = 1 }, air = &o.air, now = o.now, .. };
+    o.outside.air = &o.out_air;
+    for (i in 0..s.count) { net.hold_seat(&o.server, i, player_name(i)); }
+    set_conditions(s, o.conditions);
+}
+
+// The line of every player here from now on, and of those outside: with a perfect one, those
+// here get their states within the step, as a player alone does.
+pub fn set_conditions(s: *Session, c: net.Conditions)
+{
+    let o = s.online;
+    if (o == null) { return; }
+    o.conditions = c;
+    o.air.conditions = c;
+    o.out_air.conditions = c;
+    if (s.joined || !networked(s.server)) { return; }
+    let good = net.perfect(c);
+    for (i in 0..s.count)
+    {
+        let p = &s.players[i];
+        if (good) { untie(s, p); } else if (p.line == null) { tie(s, i); }
+    }
+}
+
+fn tie(s: *Session, i: u32)
+{
+    let o = s.online;
+    let p = &s.players[i];
+    o.places += 1;
+    p.port = { me = { ip = 0, port = o.places }, air = &o.air, now = o.now, .. };
+    p.line = &o.clients[i];
+    p.at = o.now;
+    p.owed = 0.0;
+    p.input = { .. };
+    net.tie_seat(&o.server, p.seat, &o.inside, p.port.me, player_name(i));
+    net.client_tied(p.line, &p.port, o.inside.me, format_of(s), p.seat, p.seen);
+}
+
+fn untie(s: *Session, p: *Player)
+{
+    if (p.line == null) { return; }
+    p.line = null;
+    net.hold_seat(&s.online.server, p.seat, player_name(p.seat));
+}
+
+fn drop_lines(s: *Session)
+{
+    if (s.online == null) { return; }
+    for (i in 0..s.count) { untie(s, &s.players[i]); }
+}
+
+// Others may join over UDP, from this PC: the port they join at (`port` 0: any), and "" or
+// why not. Until `finish`.
+pub fn listen(s: *Session, port: u32) -> (u32, []const u8)
+{
+    let o = s.online;
+    if (o == null || !networked(s.server)) { return (0, "This game is for one player"); }
+    if (o.outside.socket.open) { return (o.outside.socket.port, ""); }
+    let (socket, why) = net.open_socket(port);
+    if (len(why) > 0) { return (0, why); }
+    o.outside = { air = &o.out_air, socket = socket, now = time.now_ns(), .. };
+    return (socket.port, "");
+}
+
+pub fn listening(s: *const Session) -> bool
+{
+    return s.online != null && s.online.outside.socket.open && !s.joined;
+}
+
+// Of `step`, first: the commands of everyone on a line.
+fn take_lines(s: *Session)
+{
+    let o = s.online;
+    o.now += STEP_NS;
+    o.inside.now = o.now;
+    net.server_receive(&o.server, &o.inside, 1024, false);
+    if (o.outside.socket.open)
+    {
+        o.outside.now = time.now_ns();
+        net.server_receive(&o.server, &o.outside, 512, true);
+    }
+    for (i in 0..s.server.net.seats)
+    {
+        let held = net.seat_taken(&o.server, i) && !net.on_line(&o.server, i);
+        let seat = &s.seats[i];
+        let g = net.take_command(&o.server, i, seat.command);
+        if (held) { continue; }   // the host gave it
+        seat.here = g.here;
+        seat.late = g.late;
+        seat.shown = g.shown;
+        seat.name = net.seat_name(&o.server, i);
+    }
+}
+
+// Of `step`, last: the state goes out, and the players here on a line take their step.
+fn step_online(s: *Session) -> []const u8
+{
+    let o = s.online;
+    if (s.ticks % s.server.net.send_every == 0)
+    {
+        let why = send_lines(s, false);
+        if (len(why) > 0) { return why; }
+    }
+    for (i in 0..s.count)
+    {
+        let p = &s.players[i];
+        if (p.line == null) { continue; }
+        let was = hush(s, i != s.shown);
+        advance_line(s, p, o.now);
+        p.owed += f64(STEP_NS) * (1.0 + f64(net.client_rate(p.line)) * 1.0e-6);
+        while (p.owed >= f64(STEP_NS))
+        {
+            p.owed -= f64(STEP_NS);
+            let why = command_line(s, p, p.input);
+            if (len(why) > 0) { unhush(s, was); return why; }
+            p.input = { .. };
+        }
+        unhush(s, was);
+        if (p.line.standing == .over) { return net.client_why(p.line); }
+    }
+    return "";
+}
+
+fn command_line(s: *Session, p: *Player, input: Input) -> []const u8
+{
+    if (p.line.standing != .playing || p.line.paused) { return ""; }
+    var b: [24]u8 = undefined;
+    let bytes = b[0..u64(p.game.net.command_bytes)];
+    let why = write_command(s, p.game, input, bytes);
+    if (len(why) == 0) { net.client_command(p.line, bytes); }
+    return why;
+}
+
+// The state to everyone on a line: written once, unless each seat has its own.
+fn send_lines(s: *Session, paused: bool) -> []const u8
+{
+    let o = s.online;
+    let n = s.server.net;
+    var any = false;
+    // the lines of players here stand still with the session
+    let from = select(paused, s.count, u32(0));
+    for (i in from..n.seats) { any = any || net.on_line(&o.server, i); }
+    if (!any) { return ""; }
+    var own: [16][256]u8 = undefined;
+    var own_size: [16]u64 = undefined;
+    var most: u64 = 0;
+    for (i in from..n.seats)
+    {
+        own_size[i] = 0;
+        if (!net.on_line(&o.server, i)) { continue; }
+        let (size, why) = write_own(s, i, own[i][..]);
+        if (len(why) > 0) { return why; }
+        own_size[i] = size;
+        most = max(most, size);
+    }
+    for (part in 0..n.packets)
+    {
+        var body: [1160]u8 = undefined;
+        let taken = select(part == 0, most, u64(0));
+        var size: u64 = 0;
+        if (!n.per_seat)
+        {
+            let (k, why) = write_part(s, part, net.EVERYONE, body[taken..], taken);
+            if (len(why) > 0) { return why; }
+            size = k;
+        }
+        for (i in from..n.seats)
+        {
+            if (!net.on_line(&o.server, i)) { continue; }
+            if (n.per_seat)
+            {
+                let (k, why) = write_part(s, part, i, body[taken..], taken);
+                if (len(why) > 0) { return why; }
+                size = k;
+            }
+            let mine = select(part == 0, own_size[i], u64(0));
+            net.send_state(
+                &o.server,
+                i,
+                s.ticks,
+                part,
+                own[i][0..mine],
+                body[taken..taken + size],
+                paused,
+            );
+        }
+    }
+    return "";
+}
+
+// The time of a frame `alpha` of a step after the last one.
+fn frame_time(s: *const Session, alpha: f32) -> u64
+{
+    if (s.joined) { return time.now_ns(); }
+    return s.online.now + u64(f64(alpha) * f64(STEP_NS));
+}
+
+// Client p's end of its line up to `now`: what came in, and the states whose time it is.
+fn advance_line(s: *Session, p: *Player, now: u64)
+{
+    if (now <= p.at) { return; }
+    let dt = now - p.at;
+    p.at = now;
+    p.port.now = now;
+    let c = p.line;
+    net.client_receive(c);
+    net.client_play(c, dt);
+    for (k in 0..u32(40))
+    {
+        let h = net.next_state(c);
+        if (h == null) { break; }
+        for (part in 0..p.game.net.packets)
+        {
+            if ((h.has & (u8(1) << trunc(u8, part))) == 0) { continue; }
+            let own = select(part == 0, u64(h.own_size), u64(0));
+            let body = h.body[part][0..u64(h.size[part])];
+            let why = read_part(p, h.tick, part, body, own);
+            s.state_bytes = h.size[part];
+            s.most_bytes = max(s.most_bytes, h.size[part]);
+            if (len(why) > 0) { net.end_client(c, why); return; }
+        }
+    }
+}
+
+// Once a frame, whether or not it steps: others may join a paused game, and its players
+// hear that it stands still.
+pub fn attend(s: *Session, paused: bool)
+{
+    if (!listening(s)) { return; }
+    let o = s.online;
+    let now = time.now_ns();
+    o.outside.now = now;
+    net.server_receive(&o.server, &o.outside, 512, true);
+    if (!paused || now < o.held_at + 100000000) { return; }
+    o.held_at = now;
+    send_lines(s, true);
+}
+
+// ---------------------------------------------------------------------------
+// Playing on a server elsewhere
+
+// After `begin`: this session's player asks the server at `address` for a seat. "" or why
+// not; then `standing` says how it goes, as `show` is called.
+pub fn join(s: *Session, address: []const u8, name: []const u8) -> []const u8
+{
+    let o = s.online;
+    if (o == null || !networked(s.server)) { return "This game is for one player"; }
+    let (to, wrong) = net.parse_address(address);
+    if (len(wrong) > 0) { return wrong; }
+    let (socket, why) = net.open_socket(0);
+    if (len(why) > 0) { return why; }
+    let now = time.now_ns();
+    let p = &s.players[0];
+    s.count = 1;
+    s.joined = true;
+    show_player(s, 0);
+    p.port = { air = &o.out_air, socket = socket, now = now, .. };
+    p.line = &o.clients[0];
+    p.at = now;
+    p.parts = 0;
+    let nonce = (now * 0x9E3779B97F4A7C15) ^ (u64(socket.port) << 40);
+    net.client_join(p.line, &p.port, to, format_of(s), name, nonce);
+    return "";
+}
+
+pub fn standing(s: *const Session) -> net.Standing
+{
+    if (!s.joined) { return .playing; }
+    return s.players[0].line.standing;
+}
+
+// Waits a little for the server's answer (`join`): call it until `standing` changes.
+pub fn await_seat(s: *Session)
+{
+    let p = &s.players[0];
+    if (s.joined) { advance_line(s, p, time.now_ns()); }
+    p.seat = p.line.seat;
+}
+
+// Why the server and this player parted; "" while they have not.
+pub fn parted(s: *const Session) -> []const u8
+{
+    if (!s.joined || s.players[0].line.standing != .over) { return ""; }
+    return net.client_why(s.players[0].line);
+}
+
+fn step_joined(s: *Session, input: Input) -> []const u8
+{
+    let p = &s.players[0];
+    p.seat = p.line.seat;
+    advance_line(s, p, time.now_ns());
+    s.ticks += 1;
+    return command_line(s, p, input);
+}
+
+// How much slower the host's clock should run for this player to stay in step with the
+// server, in millionths (app.Clock.skew).
+pub fn clock_skew(s: *const Session) -> i32
+{
+    if (!s.joined) { return 0; }
+    return net.client_rate(s.players[0].line);
+}
+
+// The end of Play: the others are told, and the port is closed.
+pub fn finish(s: *Session)
+{
+    let o = s.online;
+    if (o == null) { return; }
+    if (s.joined)
+    {
+        let p = &s.players[0];
+        o.out_air.conditions = { .. };   // nobody waits here for a slow goodbye
+        net.client_leave(p.line);
+        net.flush(&p.port);
+        net.close_socket(&p.port.socket);
+        return;
+    }
+    if (!o.outside.socket.open) { return; }
+    o.out_air.conditions = { .. };
+    net.close_server(&o.server);
+    net.close_socket(&o.outside.socket);
+}
+
+// ---------------------------------------------------------------------------
+// For people and tools
+
+pub struct SeatState
+{
+    here: bool,            // someone sits there
+    local: bool,           // a player of this process
+    on_line: bool,         // its packets have a way to go
+    name: []const u8,
+    line: net.LineStats,   // the server's end: loss of what the player sends
+    delay: f32,            // ms its picture is behind the newest state, for a local one
+    late: u64,             // steps its command was missing for
+}
+
+pub fn seat_state(s: *const Session, i: u32) -> SeatState
+{
+    var out = SeatState{ name = "", .. };
+    if (!networked(s.server) || i >= s.server.net.seats || s.joined) { return out; }
+    out.local = i < s.count;
+    out.here = out.local;
+    out.name = s.seats[i].name;
+    if (s.online == null) { return out; }
+    let v = &s.online.server;
+    out.here = net.seat_taken(v, i);
+    if (!out.here || !net.on_line(v, i)) { return out; }
+    out.on_line = true;
+    out.name = net.seat_name(v, i);
+    out.line = net.seat_stats(v, i);
+    out.late = net.late_steps(v, i);
+    if (out.local && s.players[i].line != null)
+    {
+        out.delay = f32(s.players[i].line.delay * 1.0e-6);
+    }
+    return out;
+}
+
+// The line of a session that joined elsewhere.
+pub fn line_stats(s: *const Session) -> net.LineStats
+{
+    if (!s.joined) { return { .. }; }
+    return net.client_stats(s.players[0].line);
+}

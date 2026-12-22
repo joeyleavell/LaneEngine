@@ -15,6 +15,17 @@ Scenes may use the built-in meshes and `.glb` or `.lasset` files: from `cooked/`
 
 **Quality options.** The player starts at `--quality`; the scene's own look never changes it. A game's options menu calls `render.set_quality(r, render.quality_preset(.medium))` from its `draw` hook, and can keep the choice with [eng.quality](../quality/README.md).
 
+## Several players
+
+For a networked game ([eng.game](../game/README.md#more-than-one-player)), on this PC only until packets are encrypted:
+
+```text
+breach.exe --server [--port 27960] [--ticks N]
+breach.exe --join 127.0.0.1:27960 [--name Ann] [--net good|poor|terrible]
+```
+
+`--server` has no window, renderer or sound, and runs until it is stopped. `--join` with `--ticks N --patrol` plays without a window. `--net-lag`, `--net-jitter` (ms) and `--net-loss` (percent) make a line of your own. A player whose game ends, or who cannot join, is told why on screen and in the console. The editor can start such a window itself: Players > Open Another Window.
+
 ## Packaging
 
 `player.exe Game.lproject --package OUT` builds the project (`lane build`, optimized, with the player's compiler) and writes a folder that runs with no Lane, no engine checkout and no build coordinator:
