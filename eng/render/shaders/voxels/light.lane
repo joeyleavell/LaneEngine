@@ -1,0 +1,407 @@
+// The light on the off-screen scene, for each side of each filled voxel: every frame where
+// things move, at rest every VoxelFrame.light_every frames, by turns (a new brick at once):
+//
+//   direct   the sun, and up to two of the lamps that reach it, picked by how much they give:
+//            all new each time, so a lamp that goes out is dark at once
+//   sky      a ray in a random direction that finds the sky or nothing; over many turns at
+//            rest, one frame's alone where things move (what reads them averages many)
+//
+// Whether light arrives is asked of the voxels themselves, whatever the light's or the
+// object's shadow settings: light that crosses a wall would be a leak. Light is irradiance,
+// not exposed, over LIGHT_SCALE.
+
+import eng.render.data;
+import eng.render.shaders.deferred;
+
+const BRICKS_STILL: u32 = data.VOXEL_BRICKS * data.VOXEL_BRICKS * data.VOXEL_BRICKS;
+const BRICKS_MOVING: u32 = data.VOXEL_MOVING_BRICKS
+    * data.VOXEL_MOVING_BRICKS
+    * data.VOXEL_MOVING_BRICKS;
+const MAX_LAMPS: u32 = 64;   // kept for a brick; of more, a random choice
+const SKY_RAYS: u32 = 8;     // a side's first, when its brick was just filled
+const SKY_WEIGHT: f32 = 1.0 / 16.0;
+const SUN_FAR: f32 = 400.0;
+const PI: f32 = 3.14159265;
+
+// The bricks that hold anything, at rest and moving, as the next kernel's workgroups.
+// (The host clears the list's head.)
+pub kernel light_list(
+    frame: *const data.VoxelFrame,
+    still: []const u32,
+    moving: []const u32,
+    light: []u32,
+) grid(1) group(256)
+{
+    let id = global_id.x;
+    let all = BRICKS_STILL * data.VOXEL_LEVELS;
+    let moves = id >= all;
+    let at = select(moves, id - all, id);
+    let count = select(moves, BRICKS_MOVING, BRICKS_STILL);
+    let level = at / count;
+    let slot = at - level * count;
+    var on = false;
+    if (level < frame.levels)
+    {
+        if (moves)
+        {
+            let words = data.voxel_level_words(data.VOXEL_MOVING_BRICKS, true);
+            on = (gather(moving, level * words + slot) & 255) != 0;
+            // inside the next finer level's window no ray meets this one
+            let mine = gather(frame.moving, level);
+            let finer = gather(frame.moving, max(level, u32(1)) - 1);
+            let c = brick_of(slot, mine.origin, data.VOXEL_MOVING_BRICKS) * 2 - finer.origin;
+            let most = bitcast(i32, data.VOXEL_MOVING_BRICKS) - 2;
+            if (level > 0 && min(c.x, min(c.y, c.z)) >= 0 && max(c.x, max(c.y, c.z)) <= most)
+            {
+                on = false;
+            }
+        }
+        else
+        {
+            let words = data.voxel_level_words(data.VOXEL_BRICKS, false);
+            let state = gather(still, level * words + slot);
+            on = (state & 255) != 0
+                && (state & data.VOXEL_READY) != 0
+                && ((state & data.VOXEL_FRESH) != 0
+                    || (hash(slot, level, 19) + frame.frame) % frame.light_every == 0);
+        }
+    }
+    if (on)
+    {
+        let k = atomic_add(&light[0], u32(1));
+        scatter(light, data.VOXEL_LIGHT_LIST + k, at | (u32(u1(moves)) << 31));
+    }
+    if (id == 0)
+    {
+        scatter(light, u32(1), u32(1));
+        scatter(light, u32(2), u32(1));
+        scatter(light, data.VOXEL_LIGHT_GROUPS + 1, u32(1));
+        scatter(light, data.VOXEL_LIGHT_GROUPS + 2, u32(1));
+    }
+}
+
+spmd fn hash(a: varying u32, b: varying u32, c: varying u32) -> varying u32
+{
+    var h = (a * 0x9E3779B1) ^ (b * 0x85EBCA77) ^ (c * 0xC2B2AE3D);
+    h ^= h >> 15;
+    h *= 0x2C1B3C6D;
+    h ^= h >> 12;
+    h *= 0x297A2D39;
+    return h ^ (h >> 15);
+}
+
+spmd fn unit(h: varying u32) -> varying f32 { return f32(h >> 8) / 16777216.0; }
+
+// How far from its plane a surface's own voxels reach, in voxels: rays begin outside them, and
+// no farther, or they would begin behind something near.
+pub spmd fn clear_of(n: varying f32x3) -> varying f32
+{
+    let a = abs(n);
+    return 0.5 * (a.x + a.y + a.z + max(a.x, max(a.y, a.z))) + 0.05;
+}
+
+// RGB9E5 (data.unpack_rgb9e5 is its inverse). `up`: 0.5 rounds; a random number in 0..1 rounds
+// up as often as it is near, so a history that moves by less than a step still gets there.
+spmd fn pack_light(c: varying f32x3, up: varying f32) -> varying u32
+{
+    let v = clamp(c, f32x3(0.0), f32x3(65408.0));
+    let top = max(v.x, max(v.y, v.z));
+    let log2_top = bitcast(i32, bitcast(u32, top) >> 23) - 127;
+    let e = bitcast(u32, max(log2_top, -16) + 16);
+    let per = bitcast(f32, (127 + 24 - e) << 23);
+    let r = min(u32(v.x * per + up), u32(511));
+    let g = min(u32(v.y * per + up), u32(511));
+    let b = min(u32(v.z * per + up), u32(511));
+    return (e << 27) | (b << 18) | (g << 9) | r;
+}
+
+// A workgroup per brick: its lamps, and its sides as lanes of the next kernel. (A side's rays
+// take long, and very unequally long: a brick's many sides must not wait for one another.)
+pub kernel light_sides(
+    frame: *const data.VoxelFrame,
+    lighting: *const data.LightingHeader,
+    lights: []const data.Light,
+    still: []const u32,
+    moving: []const u32,
+    light: []u32,
+) grid(1) group(64)
+{
+    group_shared var sums: [3]u32;   // sides, lamps, and where the sides go
+    group_shared var sides: [1024]u32;
+    let lane = local_id.x;
+    let entry = light[data.VOXEL_LIGHT_LIST + group_id.x];
+    let moves = (entry >> 31) != 0;
+    let at = entry & 0x7FFFFFFF;
+    let count = select(moves, BRICKS_MOVING, BRICKS_STILL);
+    let bricks = select(moves, data.VOXEL_MOVING_BRICKS, data.VOXEL_BRICKS);
+    let level = at / count;
+    let slot = at - level * count;
+    var origin = frame.still[level].origin;
+    var size = frame.still[level].size;
+    var base = level * data.voxel_level_words(data.VOXEL_BRICKS, false);
+    if (moves)
+    {
+        origin = frame.moving[level].origin;
+        size = frame.moving[level].size;
+        base = level * data.voxel_level_words(data.VOXEL_MOVING_BRICKS, true);
+    }
+    let brick = brick_of(slot, origin, bricks);
+    let corner = f32x3(f32(brick.x), f32(brick.y), f32(brick.z)) * (size * 8.0);
+    let surfaces = base + count * data.VOXEL_SURFACE_AT + slot * 1024;
+    let seed = hash(entry, frame.frame, 7);
+    let list = data.VOXEL_LAMPS_AT + group_id.x * data.VOXEL_LAMPS;
+    if (lane < 2) { scatter(sums, lane, u32(0)); }
+    group_barrier();
+    for (k in 0..u32(16))
+    {
+        let which = lane * 16 + k;
+        var s: u32 = 0;
+        if (moves)
+        {
+            s = gather(moving, surfaces + which);
+        }
+        else
+        {
+            s = gather(still, surfaces + which);
+        }
+        if (s != 0)
+        {
+            let n = atomic_add(&sums[0], u32(1), .group, .relaxed);
+            scatter(sides, n, which);
+        }
+    }
+    let rounds = (lighting.light_count + 63) / 64;
+    for (k in 0..rounds)
+    {
+        let row = lane + k * 64;
+        if (row < lighting.light_count)
+        {
+            let lamp = gather(lights, row);
+            if (lamp.info.visible == 1 && touches(lamp.pos_radius, corner, corner + size * 8.0))
+            {
+                let n = atomic_add(&sums[1], u32(1), .group, .relaxed);
+                var to = n;
+                if (n >= MAX_LAMPS) { to = hash(seed, row, 1) % (n + 1); }
+                if (to < MAX_LAMPS) { scatter(light, list + 1 + to, row); }
+            }
+        }
+    }
+    group_barrier();
+    if (lane == 0)
+    {
+        let n = gather(sums, u32(0));
+        let first = atomic_add(&light[data.VOXEL_LIGHT_COUNT], n);
+        scatter(sums, u32(2), first);
+        scatter(light, list, gather(sums, u32(1)));
+        let most = (min(first + n, data.MAX_VOXEL_SIDES) + 63) / 64;
+        let had = (min(first, data.MAX_VOXEL_SIDES) + 63) / 64;
+        atomic_add(&light[data.VOXEL_LIGHT_GROUPS], most - had);
+    }
+    group_barrier();
+    let n = sums[0];
+    let first = sums[2];
+    for (k in 0..(n + 63) / 64)
+    {
+        let i = lane + k * 64;
+        if (i < n && first + i < data.MAX_VOXEL_SIDES)
+        {
+            scatter(light, data.VOXEL_SIDES_AT + first + i, (group_id.x << 10) | gather(sides, i));
+        }
+    }
+}
+
+// A lane per side.
+pub kernel light(
+    frame: *const data.VoxelFrame,
+    lighting: *const data.LightingHeader,
+    lights: []const data.Light,
+    sky: tex2d<f32x4>,
+    smp: sampler,
+    still: []const u32,
+    moving: []const u32,
+    out: []u32,
+) grid(1) group(64)
+{
+    if (global_id.x >= min(out[data.VOXEL_LIGHT_COUNT], data.MAX_VOXEL_SIDES)) { return; }
+    let side = gather(out, data.VOXEL_SIDES_AT + global_id.x);
+    let which = side & 1023;
+    let entry = gather(out, data.VOXEL_LIGHT_LIST + (side >> 10));
+    let list = data.VOXEL_LAMPS_AT + (side >> 10) * data.VOXEL_LAMPS;
+    let moves = (entry >> 31) != 0;
+    let at = entry & 0x7FFFFFFF;
+    let level = at / select(moves, BRICKS_MOVING, BRICKS_STILL);
+    let slot = at - level * select(moves, BRICKS_MOVING, BRICKS_STILL);
+    var s: u32 = 0;
+    var fresh = false;
+    var corner = f32x3(0.0);
+    var size: f32 = 0.0;
+    if (moves)
+    {
+        let l = gather(frame.moving, level);
+        let brick = brick_of(slot, l.origin, data.VOXEL_MOVING_BRICKS);
+        size = l.size;
+        corner = f32x3(f32(brick.x), f32(brick.y), f32(brick.z)) * (size * 8.0);
+        let base = level * data.voxel_level_words(data.VOXEL_MOVING_BRICKS, true);
+        s = gather(moving, base + BRICKS_MOVING * data.VOXEL_SURFACE_AT + slot * 1024 + which);
+    }
+    else
+    {
+        let l = gather(frame.still, level);
+        let brick = brick_of(slot, l.origin, data.VOXEL_BRICKS);
+        size = l.size;
+        corner = f32x3(f32(brick.x), f32(brick.y), f32(brick.z)) * (size * 8.0);
+        let base = level * data.voxel_level_words(data.VOXEL_BRICKS, false);
+        s = gather(still, base + BRICKS_STILL * data.VOXEL_SURFACE_AT + slot * 1024 + which);
+        fresh = (gather(still, base + slot) & data.VOXEL_FRESH) != 0;
+    }
+    let v = which >> 1;
+    let n = data.voxel_normal(s);
+    let on = corner
+        + (f32x3(f32(v & 7), f32((v >> 3) & 7), f32(v >> 6)) + 0.5) * size
+        + n * (size * data.voxel_offset(s));
+    let p = on + n * (size * clear_of(n));                // where rays begin
+    let lamp_count = min(gather(out, list), MAX_LAMPS);
+    let lamp_share = f32(gather(out, list)) / f32(max(lamp_count, u32(1)));
+    let sky_rays = select(fresh, SKY_RAYS, u32(1));
+    let dark = 1.0 / max(lighting.exposure.x, 1.0e-20);   // out of the frame's exposure
+    let sun = lighting.sun_color.xyz * (dark / data.LIGHT_SCALE);
+    let sky_color = data.unpack_rgb9e5(lighting.ambient)
+        * (lighting.post.z * dark * PI / data.LIGHT_SCALE);
+    let own = hash(entry * 1024 + which, frame.frame, 3);
+    // two lamps, each by its share of the light
+    var total: f32 = 0.0;
+    var pick = u32x2(0xFFFFFFFF);
+    var lit_a = f32x3(0.0);   // over its share
+    var lit_b = f32x3(0.0);
+    var u = f32x2(unit(own), unit(hash(own, 1, 5)));
+    u = f32x2(u.x * 0.5, 0.5 + u.y * 0.5);
+    var j: u32 = 0;
+    while (j < lamp_count)
+    {
+        let row = gather(out, list + 1 + j);
+        let lamp = gather(lights, row);
+        j += 1;
+        let to = lamp.pos_radius.xyz - on;
+        let d = length(to);
+        // no nearer than half a voxel: the place is no more exact than that
+        let f = min(deferred.falloff(lamp, to), 4.0 / (size * size))
+            * max(dot(n, to) / max(d, 1.0e-4), 0.0);
+        let c = data.unpack_rgb9e5(lamp.color) * f;
+        let w = c.x * 0.3 + c.y * 0.6 + c.z * 0.1;
+        if (w > 0.0)
+        {
+            total += w;
+            let share = w / total;
+            if (u.x < share)
+            {
+                pick.x = row;
+                lit_a = c / w;
+                u.x = u.x / share;
+            }
+            else
+            {
+                u.x = (u.x - share) / max(1.0 - share, 1.0e-6);
+            }
+            if (u.y < share)
+            {
+                pick.y = row;
+                lit_b = c / w;
+                u.y = u.y / share;
+            }
+            else
+            {
+                u.y = (u.y - share) / max(1.0 - share, 1.0e-6);
+            }
+        }
+    }
+    let same = pick.x == pick.y;
+    total *= lamp_share;
+    var direct = f32x3(0.0);
+    var above = f32x3(0.0);
+    var ray: u32 = 0;
+    while (ray < 3 + sky_rays)
+    {
+        let r = ray;
+        ray += 1;
+        var toward = lighting.sun_dir.xyz;
+        var far = SUN_FAR;
+        var brings = sun * max(dot(n, toward), 0.0);
+        if (r == 1 || r == 2)
+        {
+            let row = select(r == 1, pick.x, pick.y);
+            brings = select(r == 1, lit_a, lit_b) * (total * select(same, 1.0, 0.5));
+            if (row == 0xFFFFFFFF || (r == 2 && same))
+            {
+                brings = f32x3(0.0);
+            }
+            else
+            {
+                let to = gather(lights, row).pos_radius.xyz - p;
+                let d = length(to);
+                toward = to / max(d, 1.0e-4);
+                far = d - size;   // what holds the lamp does not hide it
+            }
+        }
+        else if (r > 2)
+        {
+            let h = hash(own, r, 11);
+            let z = 1.0 - 2.0 * unit(h);
+            let a = 6.2831853 * unit(hash(h, r, 13));
+            let q = sqrt(max(1.0 - z * z, 0.0));
+            toward = normalize(n * 1.001 + f32x3(q * cos(a), q * sin(a), z));
+            brings = sky_color;
+        }
+        if (max(brings.x, max(brings.y, brings.z)) > 0.0)
+        {
+            let h = trace_off(frame, still, moving, DISTANCES, size * 2.5, p, toward, far);
+            if (!h.hit)
+            {
+                if (r > 2)
+                {
+                    above += brings * deferred.probe(sky, smp, toward, 1.0);
+                }
+                else
+                {
+                    direct += brings;
+                }
+            }
+        }
+    }
+    above *= 1.0 / f32(sky_rays);
+    let at_side = data.voxel_light_at(moves, level, slot * 512 + v, which & 1);
+    if (moves)
+    {
+        scatter(out, at_side, pack_light(direct + above, 0.5));
+    }
+    else
+    {
+        scatter(out, at_side, pack_light(direct, 0.5));
+        let sky_at = at_side + data.VOXEL_LIGHT_SIDES;
+        if (!fresh)
+        {
+            let old = data.unpack_rgb9e5(gather(out, sky_at));
+            above = old + (above - old) * SKY_WEIGHT;
+        }
+        scatter(out, sky_at, pack_light(above, unit(hash(own, 2, 17))));
+    }
+}
+
+// What a ray finds: the light its hit sends back, not exposed. A surface that looks away (a
+// corner, where another won the side) sends none; but of what moves, a voxel often holds all of a
+// limb, and either side's light is about right.
+pub spmd fn radiance(
+    light: uniform []const u32,
+    h: varying Hit,
+    direction: varying f32x3,
+) -> varying f32x3
+{
+    var out = f32x3(0.0);
+    if (h.hit && (h.moving || dot(data.voxel_normal(h.surface), direction) < 0.05))
+    {
+        let at = data.voxel_light_at(h.moving, h.level, h.voxel, h.side);
+        var e = data.unpack_rgb9e5(gather(light, at));
+        if (!h.moving) { e += data.unpack_rgb9e5(gather(light, at + data.VOXEL_LIGHT_SIDES)); }
+        out = data.voxel_base(h.color) * e * (data.LIGHT_SCALE / PI) + data.voxel_emission(h.color);
+    }
+    return out;
+}

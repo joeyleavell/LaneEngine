@@ -699,11 +699,12 @@ with AO and SSR and excluded from the sample's SSGI total.
 ### Off-screen scene (voxels)
 
 The geometry around the camera as voxels, for rays that leave the screen or pass behind
-something. **Nothing uses it for light yet**: it is built, traced and shown, to be lit in a
-later step. It is off by default, and then has no passes and no memory.
+something. It is built, traced and lit, but **the lit frame does not use it yet**: gathering its
+light on screen is the next step. It is off by default, and then has no passes and no memory.
 
 ```
 render.set_voxel_scene(&r, { on = true, .. });   // build it (a view of it does so by itself)
+render.set_voxel_scene(&r, { on = true, light = true, .. });   // and light it
 let st = render.voxel_stats(&r);                 // what the last finished frame did
 let bytes = render.voxel_bytes(&r);
 ```
@@ -801,10 +802,53 @@ the one that looks at it. A sheet with a two-sided material fills both.
 Two surfaces that look much the same way still share a side, and the larger triangle wins: at
 corners and in folds of cloth a ray can get a surface that looks away from it. The error view
 shows these places in green: 1% of the picture outside the room with 10 cm walls (13% when a
-voxel had one side) and 10% in Sponza (24%). Light such a hit as if it were dark.
+voxel had one side) and 10% in Sponza (24%). `voxels.radiance` counts such a hit as dark.
 
-The room of `samples/voxels --scene room`, also a test in `shaders/voxel_scenes`, is the scene
-to judge lighting by: closed but for a doorway.
+#### Light
+
+![One bounce in the room, by sun and by a lamp; Sponza's voxels under 200 lamps, and their bounce](voxels_light.jpg)
+
+`shaders/voxels/light.lane` lights every side of every filled voxel (`VoxelSettings.light`), and
+`voxels.radiance` gives what a ray's hit sends back: the light on it, its color, its emission.
+Shadows are rays through the voxels, whatever the lights' and objects' shadow settings, so
+nothing depends on shadow maps or on what the camera sees.
+
+- *Direct*: the sun, and two of the lamps in reach, picked by how much they give. New each time,
+  with no history, so a lamp that goes out is gone at the voxel's next turn.
+- *Sky*: a ray in a random direction, averaged over about 16 turns (1 s). It is kept apart from
+  the direct light. Light from other voxels, for more bounces, is to be added here.
+- Bricks at rest take turns, a quarter of them a frame (`light_every`); one just filled is lit
+  at once, with 8 sky rays. What moves is lit every frame, with one.
+- Lamps count from the voxel's surface; no nearer than half a voxel, or a voxel beside a lamp
+  would blaze.
+
+| Lighting, every frame, 2560 x 1440 | GPU, us |
+|---|---|
+| Room | 106 |
+| Sponza, sun and sky | 132 |
+| Sponza, 200 lamps, no sun | 166 |
+| Sponza, 1000 lamps, no sun | 194 |
+| 50 characters of 8,700 triangles | 346 |
+| 50 characters of 35,196 triangles | 387 to 468 |
+| Frames that fill bricks at rest | up to 700 |
+
+It takes 177 MiB more: 367 MiB with the grids. The sides are spread over workgroups one by one:
+with a workgroup per brick, sides waited for each other's rays and all of it took 2.6 times as
+long.
+
+**Leaks.** `samples/voxels --scene sealed` is the room with its doorway walled up: any light in it
+is a leak. Under full sun and sky, and with a lamp outside, no voxel in it is lit. Of 15 million
+rays from its pixels 4 got out, through the edge where voxels meet. A test in
+`shaders/voxel_scenes` has it at an angle, and so far off that its 10 cm walls are in voxels of 40
+and 80 cm.
+
+A ray that starts at a surface may start in a neighboring voxel, behind it: use
+`voxels.trace_off`, which goes on through what looks away near the start. It does not at rest
+where a voxel has two sides, as that may be a thin wall, so a few places where a thin thing
+stands on the floor stay dark.
+
+A single voxel's light is noisy with many lamps, or a small opening to the sky; it is meant to be
+read by many rays.
 
 ### Stochastic screen-space reflections
 

@@ -13,6 +13,8 @@ pub struct VoxelSettings
 {
     on: bool = false,
     distances: bool = true,   // the grids at rest keep distances (voxels.DISTANCES)
+    light: bool = false,      // and light, which needs the distances: 177 MiB more
+    light_every: u32 = 4,     // a brick at rest is lit in one of this many frames
     // clusters of 64 triangles the grids at rest take in a frame, at most
     budget: u32 = 4096,
 }
@@ -29,6 +31,7 @@ struct VoxelScene
     held: [data.VOXEL_LEVELS]bool,     // levels at rest that rays leave out, since a jump
     held_at: [data.VOXEL_LEVELS]u32,   // in this frame
     window: data.VoxelFrame,           // the last frame's
+    light: gpu.Buffer,                 // on them (VoxelSettings.light)
     grids: gpu.Buffer,                 // at rest, then moving (still_grid, moving_grid)
     tables: gpu.Buffer,                // VoxelWork at rest and moving, the tracks, the counts
     upload: gpu.Buffer,                // per frame slot, a VoxelUpload
@@ -36,7 +39,7 @@ struct VoxelScene
     sizes_of: [data.FRAMES]u32,
     sizes_version: u32,                // changes when textures come or go
     stats: data.VoxelStats,            // the last finished frame's
-    pipelines: [15]gpu.Pipeline,
+    pipelines: [18]gpu.Pipeline,
 }
 
 struct VoxelUpload
@@ -61,6 +64,9 @@ enum VoxelPass : u8
     distances,
     clear_moving,
     emit_moving,
+    light_list,
+    light_sides,
+    light,
 }
 
 const STILL_WORDS: u32 = data.voxel_level_words(data.VOXEL_BRICKS, false) * data.VOXEL_LEVELS;
@@ -78,7 +84,7 @@ pub fn voxel_bytes(r: *const Renderer) -> u64
 {
     let v = r.voxels;
     if (!v.made) { return 0; }
-    return v.grids.size + v.tables.size + v.upload.size + v.read.size;
+    return v.grids.size + v.tables.size + v.upload.size + v.read.size + v.light.size;
 }
 
 // The scene is another one: every voxel is filled again.
@@ -137,6 +143,19 @@ fn make_voxel_pipelines(r: *Renderer) -> bool
             gpu.spirv(voxels.emit_moving),
             gpu.kernel_info(voxels.emit_moving),
         )
+        && make_voxel_pipeline(
+            r,
+            .light_list,
+            gpu.spirv(voxels.light_list),
+            gpu.kernel_info(voxels.light_list),
+        )
+        && make_voxel_pipeline(
+            r,
+            .light_sides,
+            gpu.spirv(voxels.light_sides),
+            gpu.kernel_info(voxels.light_sides),
+        )
+        && make_voxel_pipeline(r, .light, gpu.spirv(voxels.light), gpu.kernel_info(voxels.light))
         // (last: the first entry says all are made)
         && make_voxel_pipeline(
             r,
@@ -155,6 +174,8 @@ fn release_voxels(r: *Renderer)
     gpu.destroy_buffer(r.dev, v.tables);
     gpu.destroy_buffer(r.dev, v.upload);
     gpu.destroy_buffer(r.dev, v.read);
+    if (v.light.handle != 0) { gpu.destroy_buffer(r.dev, v.light); }
+    v.light = { .. };
     v.made = false;
     v.stats = { .. };
 }
@@ -164,13 +185,20 @@ fn ensure_voxels(r: *Renderer) -> bool
 {
     let v = r.voxels;
     var s = v.asked;
-    if (r.view_pass != null && r.view_pass.voxels) { s.on = true; s.distances = true; }
+    if (r.view_pass != null && r.view_pass.voxels)
+    {
+        s.on = true;
+        s.distances = true;
+        s.light = s.light || r.view_pass.voxel_light;
+    }
+    if (s.light) { s.distances = true; }
     if (!s.on || !r.has_scene || v.failed)
     {
         release_voxels(r);
         return false;
     }
     if (v.made && r.object_count > v.rows) { release_voxels(r); }
+    if (v.made && s.light != (v.light.handle != 0)) { release_voxels(r); }
     if (s.distances != v.kept.distances) { v.reset = true; }
     v.kept = s;
     if (v.made) { return true; }
@@ -230,6 +258,29 @@ fn ensure_voxels(r: *Renderer) -> bool
         gpu.destroy_buffer(r.dev, upload);
         return false;
     }
+    var light = gpu.Buffer{ .. };
+    if (s.light)
+    {
+        let (made, e5) = gpu.create_buffer(
+            r.dev,
+            {
+                size = u64(data.VOXEL_LIGHT_WORDS) * 4,
+                usage = { storage = 1, indirect = 1, copy_dst = 1, .. },
+                name = "voxel light",
+                ..
+            },
+        );
+        if (!ok(r.dev, e5, "voxel light"))
+        {
+            gpu.destroy_buffer(r.dev, grids);
+            gpu.destroy_buffer(r.dev, tables);
+            gpu.destroy_buffer(r.dev, upload);
+            gpu.destroy_buffer(r.dev, read);
+            return false;
+        }
+        light = made;
+    }
+    v.light = light;
     v.grids = grids;
     v.tables = tables;
     v.upload = upload;
@@ -324,6 +375,7 @@ fn write_voxels(r: *Renderer, s: u32, eye: f32x3)
     f.budget = min(v.kept.budget, data.MAX_VOXEL_CLUSTERS);
     f.reset = u32(u1(v.reset));
     f.distances = u32(u1(v.kept.distances));
+    f.light_every = max(v.kept.light_every, u32(1));
     f.frame = trunc(u32, r.frame);
     up.frame = v.window;
     v.before = r.object_count;
@@ -593,6 +645,74 @@ fn record_voxel_moving(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
     gpu.dispatch(r.dev, cmd, (r.object_count + voxels.ROW_GROUP - 1) / voxels.ROW_GROUP, 1, 1);
     voxel_barrier(r, cmd);
     record_voxel_fill(r, cmd, &b, b.moving_work, b.moving, 1);
+}
+
+// The light on what the grids hold (shaders/voxels/light.lane).
+fn record_voxel_light(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, header: gpu.Buffer)
+{
+    let v = r.voxels;
+    let b = voxel_tables(r, s);
+    gpu.barrier(
+        r.dev,
+        cmd,
+        [
+            {
+                src_stages = { all_commands = 1, .. },
+                src_access = { memory_read = 1, memory_write = 1, .. },
+                dst_stages = { all_commands = 1, .. },
+                dst_access = { memory_write = 1, .. },
+            },
+        ],
+        [],
+    );
+    gpu.fill_buffer(r.dev, cmd, gpu.range(v.light, 0, u64(data.VOXEL_LIGHT_LIST) * 4), 0);
+    gpu.barrier(
+        r.dev,
+        cmd,
+        [
+            {
+                src_stages = { all_commands = 1, .. },
+                src_access = { memory_write = 1, .. },
+                dst_stages = { compute_shader = 1, .. },
+                dst_access = { storage_read = 1, storage_write = 1, .. },
+            },
+        ],
+        [],
+    );
+    voxel_bind(r, cmd, .light_list);
+    var list = gpu.push_constants(voxels.light_list, b.frame, b.still, b.moving, v.light);
+    gpu.push(r.dev, cmd, list[..]);
+    let still = data.VOXEL_BRICKS * data.VOXEL_BRICKS * data.VOXEL_BRICKS;
+    let moving = data.VOXEL_MOVING_BRICKS * data.VOXEL_MOVING_BRICKS * data.VOXEL_MOVING_BRICKS;
+    gpu.dispatch(r.dev, cmd, data.VOXEL_LEVELS * (still + moving) / 256, 1, 1);
+    voxel_barrier(r, cmd);
+    voxel_bind(r, cmd, .light_sides);
+    var sides = gpu.push_constants(
+        voxels.light_sides,
+        b.frame,
+        header,
+        r.tables.lights,
+        b.still,
+        b.moving,
+        v.light,
+    );
+    gpu.push(r.dev, cmd, sides[..]);
+    gpu.dispatch_indirect(r.dev, cmd, voxel_args(v.light, 0));
+    voxel_barrier(r, cmd);
+    voxel_bind(r, cmd, .light);
+    var push = gpu.push_constants(
+        voxels.light,
+        b.frame,
+        header,
+        r.tables.lights,
+        bitcast(tex2d<f32x4>, gpu.texture(probe_image(r))),
+        bitcast(sampler, r.linear_clamp),
+        b.still,
+        b.moving,
+        v.light,
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch_indirect(r.dev, cmd, voxel_args(v.light, u64(data.VOXEL_LIGHT_GROUPS) * 4));
 }
 
 test "after a jump, rays leave out the levels that are mostly not ready"
