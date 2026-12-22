@@ -256,11 +256,17 @@ let (hand, ok) = scene.bone_transform(&w, character, "RightHand");   // or only 
   character's; `character_above` says whose bones an entity can take.
 - **Scale** is the parent's, whatever units the skeleton is in; a clip that scales the bone scales
   what is on it by as much.
-- **When.** `update_transforms` and `sync_render` place them, from what the character plays then. A
-  collider or a query sees the place of the last `update_transforms`.
-- **Cost.** The GPU animates the characters; the CPU samples only the joints something is on and
-  those above them, when the pose changed: about 0.75 us an attached entity (23 joints, a rig
-  each, 1,000 of them; `samples/character --stress`). Characters with nothing on them cost nothing.
+- **Who places it.** The GPU, which animates the character, also places what is only drawn: an
+  entity with nothing but meshes on it and under it. One with a light, sound, collider or fog, or
+  with a character or another bone under it, is placed by the CPU, which samples its joint and
+  those above it whenever the pose changes. The scene picks, and picks again when that changes.
+- **Asking.** `world_transform`, `world_bounds` and `frame_of` are right for both, as of the last
+  `update_transforms`. For what the GPU places they sample the joint in the call (about half a
+  microsecond), so ask once and keep the answer. `eng.world`'s `world_of` does not know the bone.
+- **Cost** of 1,000 characters each holding something (23 joints, a rig each;
+  `samples/character --stress`): 0.04 ms of CPU and 0.004 ms of GPU when it is only drawn, about
+  0.75 ms of CPU when the CPU places it, before what its light or collider costs. Characters with
+  nothing on them cost nothing.
 - **Files:** `"bone": "RightHand"` on the entity. Where something sits is its own, like its position,
   so prefabs do not pass it on; snapshots, undo and duplicates carry it.
 

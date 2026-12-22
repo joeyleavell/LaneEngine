@@ -3,12 +3,19 @@
 // A bone is a name on an entity, by slot. The entity then follows that joint of
 // the character above it (the nearest animator over its parent) instead of its
 // parent, and its local transform is where it sits on the bone: the artist's,
-// which nothing here writes. The bone's place goes in as the entity's mount
-// (eng.world's set_mount), so what is under the entity follows too.
+// which nothing here writes. What is under the entity follows too.
 //
-// The GPU animates characters; follow_bones samples only the joints something
-// is attached to and those above them (anim.pose_joints), and only when what the
-// character plays has changed.
+// Two ways to follow:
+//
+//   drawn     an entity with nothing but meshes on it and under it. The GPU, which
+//             animates the character, also puts these on its bones (render.attach):
+//             the CPU sends each a job in the frames it moves in, and does not know
+//             where it is. world_transform works that out when somebody asks.
+//   mounted   one with a light, a sound, a collider, fog, or a character or another
+//             bone under it, whose place the CPU needs every frame. The bone's place
+//             goes in as the entity's mount (eng.world's set_mount): follow_bones
+//             samples the joint and those above it (anim.pose_joints) when what the
+//             character plays has changed.
 //
 // Scale: an attached entity keeps its parent's scale, not the bone's own (files
 // in centimeters have skeletons a hundred times their size); a clip that scales
@@ -17,6 +24,8 @@
 import std.bits;
 import std.str;
 import eng.anim;
+import eng.render;
+import eng.render.data;
 import eng.world;
 
 pub const BONE_NAME_CAP: u32 = 64;
@@ -40,6 +49,20 @@ struct Follow
     posed: bool,     // `at` is what `shown` gives
     shown: anim.Playback,
     at: Transform,   // the bone in the mesh's space; scale: over the one at rest
+    actor: u32,
+    drawn: bool,     // the GPU places it: `at` is not kept
+    clip: u32,       // drawn: the library's clips for shown.clip and shown.from
+    from: u32,
+}
+
+// An entity with a mesh that the GPU places: on a drawn Follow's entity, or it.
+struct Placed
+{
+    entity: Entity,
+    follow: u32,
+    fresh: bool,    // `job` is not worked out, or not sent
+    moving: bool,   // it was sent last frame
+    job: data.AttachJob,
 }
 
 pub fn bone_name(b: *const Bone) -> []const u8 { return b.name[0..b.len]; }
@@ -127,7 +150,54 @@ pub fn bone_found(w: *const World, e: Entity) -> bool
 
 // The world transform of what e's local transform is relative to: its parent, or its bone. As
 // of the last update_transforms.
-pub fn frame_of(w: *const World, e: Entity) -> Transform { return world.frame_of(&w.core, e); }
+pub fn frame_of(w: *const World, e: Entity) -> Transform
+{
+    if (!world.is_placed(&w.core, e)) { return world.frame_of(&w.core, e); }
+    let i = w.rigs.follow_at[e.index];
+    if (is_follow(w, i, e)) { return bone_frame(w, &w.rigs.follows[i]); }
+    return world_transform(w, parent_of(w, e));
+}
+
+fn is_follow(w: *const World, i: u32, e: Entity) -> bool
+{
+    return i < w.rigs.follow_count && same(w.rigs.follows[i].entity, e);
+}
+
+// Where a drawn follow's bone is in the world (its scale: the entity's parent's, by the clip's),
+// as shaders/skinning/attach.lane works it out.
+fn bone_frame(w: *const World, f: *const Follow) -> Transform
+{
+    let l = &w.rigs.lib;
+    var play = f.shown;
+    play.clip = f.clip;
+    play.from = f.from;
+    let job = anim.joint_job(l, f.model, f.joint, &play);
+    var m = anim.identity();
+    anim.pose_joints(l, slice(&job, 1), slice(&m, 1));
+    let at = place_of(l, f, m);
+    var t = world.compose(world.world_of(&w.core, entity_at(w, f.mesh)), at);
+    t.scale = world.world_of(&w.core, parent_of(w, f.entity)).scale * at.scale;
+    return t;
+}
+
+// e's world transform when the GPU places it.
+fn placed_transform(w: *const World, e: Entity) -> Transform
+{
+    let g = w.rigs;
+    var t = IDENTITY_TRANSFORM;
+    var q = u32(e.index);
+    while (q != NONE)
+    {
+        let at = entity_at(w, q);
+        t = world.compose(world.local_of(&w.core, at), t);
+        if (is_follow(w, g.follow_at[q], at))
+        {
+            return world.compose(bone_frame(w, &g.follows[g.follow_at[q]]), t);
+        }
+        q = parent_slot(w, q);
+    }
+    return t;
+}
 
 // Where bone `name` of character e is in the world, in the pose it plays now and as of the last
 // update_transforms, at the character's scale: for a game that wants a hand's place without
@@ -149,7 +219,7 @@ pub fn bone_transform(w: *World, e: Entity, name: []const u8) -> (Transform, boo
     let job = job_of(w, &f);
     var m = anim.identity();
     anim.pose_joints(&g.lib, slice(&job, 1), slice(&m, 1));
-    place_on(&g.lib, &f, m);
+    f.at = place_of(&g.lib, &f, m);
     var t = world.compose(world.world_of(&w.core, entity_at(w, f.mesh)), f.at);
     t.scale = world.world_of(&w.core, e).scale * f.at.scale;
     return (t, true);
@@ -193,6 +263,8 @@ fn refresh_follows(w: *World)
 {
     let g = w.rigs;
     g.follow_count = 0;
+    g.placed_count = 0;
+    bits.clear_all(&g.now_placed);
     var left = bits.count(&w.has_bone);
     for (d in 0..world.MAX_DEPTH)
     {
@@ -224,10 +296,75 @@ fn refresh_follows(w: *World)
             }
             var f = follow_of(w, &g.actors[i], joint);
             f.entity = e;
+            f.actor = i;
+            f.drawn = only_drawn(w, u32(e.index));
+            if (f.drawn)
+            {
+                keep_shown(w, &f);
+                world.clear_mount(&w.core, e);
+                add_placed(w, u32(e.index));
+            }
+            g.follow_at[e.index] = g.follow_count;
             g.follows[g.follow_count] = f;
             g.follow_count += 1;
         }
     }
+    // Entities the CPU places again.
+    var old = bits.iter(&g.was_placed);
+    while (bits.next(&old))
+    {
+        if (!bits.get(&g.now_placed, old.index))
+        {
+            world.set_placed(&w.core, entity_at(w, old.index), false);
+        }
+    }
+    bits.copy_from(&g.was_placed, &g.now_placed);
+}
+
+// Nothing in slot s's subtree needs its place on the CPU.
+fn only_drawn(w: *const World, top: u32) -> bool
+{
+    var s = top;
+    while (s != NONE)
+    {
+        if (bits.get(&w.has_light, s)
+            || bits.get(&w.has_sound, s)
+            || bits.get(&w.has_collider, s)
+            || bits.get(&w.has_fog, s)
+            || bits.get(&w.has_animator, s)
+            || (s != top && bits.get(&w.has_bone, s))
+            || is_skinned(w, entity_at(w, s)))
+        {
+            return false;
+        }
+        s = next_under(w, s, top);
+    }
+    return true;
+}
+
+// The subtree of the follow being added, for the GPU to place.
+fn add_placed(w: *World, top: u32)
+{
+    let g = w.rigs;
+    var s = top;
+    while (s != NONE)
+    {
+        let e = entity_at(w, s);
+        bits.set(&g.now_placed, s);
+        world.set_placed(&w.core, e, true);
+        if (bits.get(&w.has_mesh, s))
+        {
+            g.placed[g.placed_count] = { entity = e, follow = g.follow_count, fresh = true, .. };
+            g.placed_count += 1;
+        }
+        s = next_under(w, s, top);
+    }
+}
+
+// What an entity has was given to one that the GPU may place: look again.
+fn needs_place(w: *World)
+{
+    if (w.rigs != null && w.rigs.placed_count > 0) { w.rigs.dirty = true; }
 }
 
 fn job_of(w: *World, f: *const Follow) -> anim.JointJob
@@ -239,13 +376,13 @@ fn job_of(w: *World, f: *const Follow) -> anim.JointJob
     return anim.joint_job(&w.rigs.lib, f.model, f.joint, &play);
 }
 
-// f.at, from its joint's matrix in the model's space.
-fn place_on(l: *const anim.Library, f: *Follow, joint: anim.Mat)
+// A follow's `at`, from its joint's matrix in the model's space.
+fn place_of(l: *const anim.Library, f: *const Follow, joint: anim.Mat) -> Transform
 {
     var m = joint;
     let to_mesh = l.skins[f.skin].to_mesh;
     if (!anim.is_identity(to_mesh)) { m = anim.mul({ r = to_mesh }, joint); }
-    f.at = {
+    return {
         position = anim.translation_of(m),
         rotation = anim.rotation_of(m),
         scale = max(anim.largest_scale(joint) / f.rest, 1.0e-4),
@@ -289,12 +426,14 @@ fn follow_bones(w: *World)
     let g = w.rigs;
     if (g == null) { return; }
     refresh_actors(w);
+    note_placed(w);
     // The joints of the characters that moved, together.
     var n: u32 = 0;
     for (i in 0..g.follow_count)
     {
         let f = &g.follows[i];
         let p = &g.playing[f.slot];
+        if (f.drawn) { keep_shown(w, f); continue; }
         if (f.posed && anim.same_pose(p, &f.shown)) { continue; }
         f.posed = true;
         f.shown = g.playing[f.slot];
@@ -305,12 +444,17 @@ fn follow_bones(w: *World)
     if (n > 0)
     {
         anim.pose_joints(&g.lib, g.jobs[0..n], g.job_out[0..n]);
-        for (k in 0..n) { place_on(&g.lib, &g.follows[g.job_of[k]], g.job_out[k]); }
+        for (k in 0..n)
+        {
+            let f = &g.follows[g.job_of[k]];
+            f.at = place_of(&g.lib, f, g.job_out[k]);
+        }
     }
     // Every one of them: what is between it and the mesh can move too.
     for (i in 0..g.follow_count)
     {
         let f = &g.follows[i];
+        if (f.drawn) { continue; }
         let p = parent_slot(w, u32(f.entity.index));
         var t = f.at;
         if (!placed_plainly(w, f.mesh, f.slot)) { t = world.compose(under(w, f.mesh, f.slot), t); }
@@ -319,6 +463,117 @@ fn follow_bones(w: *World)
         let was = world.mount_of(&w.core, f.entity);
         if (!same_place(was, t)) { world.set_mount(&w.core, f.entity, t); }
     }
+}
+
+// What a drawn follow's character plays, for bone_frame.
+fn keep_shown(w: *World, f: *Follow)
+{
+    let p = &w.rigs.playing[f.slot];
+    if (!f.posed || p.clip != f.shown.clip) { f.clip = clip_for(w, f.slot, f.model, p.clip); }
+    if (!f.posed || p.from != f.shown.from) { f.from = clip_for(w, f.slot, f.model, p.from); }
+    f.posed = true;
+    f.shown = w.rigs.playing[f.slot];
+}
+
+// Something between slot s and `top` above it (which does not count) was moved.
+fn dirty_under(w: *const World, s: u32, top: u32) -> bool
+{
+    var q = s;
+    while (q != top && q != NONE)
+    {
+        if (world.is_dirty(&w.core, entity_at(w, q))) { return true; }
+        q = parent_slot(w, q);
+    }
+    return false;
+}
+
+// Before the world transforms are updated: the placed entities that sit elsewhere now.
+fn note_placed(w: *World)
+{
+    let g = w.rigs;
+    if (w.core.dirty_count == 0) { return; }
+    for (i in 0..g.placed_count)
+    {
+        let p = &g.placed[i];
+        if (p.fresh) { continue; }
+        let f = &g.follows[p.follow];
+        p.fresh = dirty_under(w, u32(p.entity.index), f.slot) || dirty_under(w, f.mesh, f.slot);
+    }
+}
+
+// What does not change while a character moves: p's place on the bone and the scales.
+fn job_for(w: *const World, p: *const Placed, f: *const Follow) -> data.AttachJob
+{
+    let top = u32(f.entity.index);
+    let on = under(w, u32(p.entity.index), parent_slot(w, top));
+    let holder = under(w, parent_slot(w, top), f.slot).scale;
+    return {
+        place = f32x4(on.position, on.scale),
+        rotation = on.rotation,
+        joint = f.joint,
+        ratio = holder / under(w, f.mesh, f.slot).scale,
+        rest = f.rest,
+        ..
+    };
+}
+
+// Between begin_frame and end_frame, after the world transforms are updated and before the render
+// rows are written: the jobs of what moved on the GPU's bones. Returns how many.
+fn sync_placed(w: *World, r: *render.Renderer) -> u32
+{
+    let g = w.rigs;
+    if (g == null) { return 0; }
+    var sent: u32 = 0;
+    var posed = false;
+    for (i in 0..g.placed_count)
+    {
+        let p = &g.placed[i];
+        let f = &g.follows[p.follow];
+        let a = &g.actors[f.actor];
+        let mesh = entity_at(w, f.mesh);
+        let row = world.render_row_of(&w.core, p.entity);
+        let base = world.render_row_of(&w.core, mesh);
+        if (row == world.NO_ROW
+            || base == world.NO_ROW
+            || !bits.get(&w.world_visible, p.entity.index))
+        {
+            p.fresh = true;   // when it is seen again
+            continue;
+        }
+        var pose = a.pose;
+        if (pose == NONE && !p.fresh && !world.row_moved(&w.core, mesh))
+        {
+            // Once more after it stops: it is where it was.
+            if (p.moving)
+            {
+                p.moving = !render.attach(r, { object = row, pose = data.ATTACH_SETTLE, .. });
+                sent += 1;
+            }
+            continue;
+        }
+        if (pose == NONE)
+        {
+            // The character plays nothing new, but moves, or got something in its hand.
+            var play = f.shown;
+            play.clip = f.clip;
+            play.from = f.from;
+            let (id, ok) = render.pose(r, &g.lib, f.model, f.skin, &play);
+            if (!ok) { p.fresh = true; continue; }
+            pose = id;
+            a.pose = id;
+            posed = true;
+        }
+        if (p.fresh) { p.job = job_for(w, p, f); }
+        var job = p.job;
+        job.object = row;
+        job.base = base;
+        job.pose = pose;
+        p.fresh = !render.attach(r, job);
+        p.moving = true;
+        sent += 1;
+    }
+    if (posed) { render.use_library(r, &g.lib); }
+    return sent;
 }
 
 fn same_place(a: Transform, b: Transform) -> bool
