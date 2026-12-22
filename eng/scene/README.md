@@ -63,12 +63,17 @@ scene.sync_render(&w, &r);         // light rows (and the sun's choice) with the
 scene.apply_environment(&w, &r);   // render.set_sun + render.set_lighting
 ```
 
-- **The component** (`light.lane`): `Light{ kind, color (linear), intensity, range, inner, outer,
+- **The component** (`light.lane`): `Light{ kind, color (linear), intensity, unit, range, inner, outer,
   shadows }` by slot (`has_light`, `lights`). `set_light` clamps it (`clamp_light`) and marks it
   dirty; `clear_light` takes it off; destroying the entity takes it too. The entity's world
   transform places it: point and spot lights sit at its position, spots and directional lights
   shine along its local -Y (down at the identity rotation; `light_direction`,
   `light_rotation_toward`).
+- **Units.** `intensity` is in `unit` for point and spot lights: `.candela` (code's default) or
+  `.lumen`, spread over the sphere or over the cone of a spot's outer angle (`light_candela`,
+  `light_in_unit`). A directional light's is lux. `new_light(kind, exposure)` is one that shows
+  at an exposure; `daylight_environment()` a sun of 100,000 lux at EV 15. A file's light without
+  a `"unit"` is in candela, and an old `"exposure"` multiplier is read as compensation.
 - **Sync.** `sync_render` gives each point and spot light a renderer light row
   (`render.add_light`, or a row the scene freed earlier: `light_free`), and rewrites it when
   the light was edited, its world position or rotation changed, or it was shown or hidden (a
@@ -222,7 +227,8 @@ written with `std.str.Builder`:
   "version": 1,
   "environment": {
     "sun_toward": [0.37, 0.74, 0.56], "sun_color": [1.0, 0.97, 0.92], "sun_intensity": 2.7,
-    "sky": [0.463, 0.51, 0.584], "ambient": [1, 1, 1], "ambient_intensity": 1.0, "exposure": 1.0,
+    "sky": [0.463, 0.51, 0.584], "ambient": [1, 1, 1], "ambient_intensity": 1.0,
+    "exposure_mode": "manual", "ev100": -0.263034, "exposure_compensation": 0.0,
     "ssgi": false, "ssr": false,
     "fog_density": 0.022, "fog_height": 0, "fog_falloff": 0.1, "fog_distance": 64,
     "fog_albedo": [0.917647, 0.917647, 0.917647], "fog_anisotropy": 0.35,

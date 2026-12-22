@@ -1,0 +1,198 @@
+// Exposure: physical light units into what the screen shows.
+//
+// Lights are in candela (point, spot) and lux (sun), emission and the sky in nits. The camera's
+// exposure is an EV100, as a light meter gives: about 15 in sunlight, 5 to 8 indoors, 0 and
+// below by night. 2^compensation / (1.2 * 2^EV100) is what luminance is multiplied by.
+//
+// Pre-exposure: the multiplication happens while lighting, not at tone mapping, so the HDR
+// target holds values around 1 whatever the units (sunlit white is some 30,000 nits, and
+// R11G11B10F ends at 65,000). The sun, sky and ambient are multiplied here on the CPU, light
+// rows and emission in the shaders (LightingHeader.exposure). Last frame's lit color, where a
+// pass reuses it, is brought to this frame's exposure by the ratio of the two.
+//
+// Auto exposure: the meter pass (shaders/post/meter.lane) writes 576 tile means, the CPU reads
+// them a frame slot later, leaves out the darkest and brightest tiles and moves the EV toward
+// what makes the rest middle grey.
+import std.time;
+import eng.render.shaders.post;
+
+pub enum ExposureMode : u8
+{
+    manual,   // Lighting.ev100
+    auto,     // metered from the frame, within auto_min_ev and auto_max_ev
+}
+
+// The EV100 at which exposure is 1: a luminance of 1 nit shows as 1. The default, so a scene
+// lit with small numbers (a sun of 2.7 lux) looks as those numbers read.
+pub const UNIT_EV: f32 = -0.263034406;
+
+// The least and most an EV100 can be.
+pub const MIN_EV: f32 = -16.0;
+pub const MAX_EV: f32 = 24.0;
+
+fn log2(x: f32) -> f32 { return log(x) * 1.44269504; }
+fn exp2(x: f32) -> f32 { return exp(x * 0.69314718); }
+
+// What luminance is multiplied by at `ev100`, with `compensation` stops more light.
+pub fn exposure_at(ev100: f32, compensation: f32) -> f32
+{
+    return exp2(compensation - ev100) / 1.2;
+}
+
+// A linear multiplier as stops of compensation: exposure_stops(2) is 1.
+pub fn exposure_stops(multiplier: f32) -> f32
+{
+    return clamp(log2(max(multiplier, 1.0e-6)), MIN_EV, MAX_EV);
+}
+
+const MIDDLE_GREY: f32 = 0.18;
+const DARK_SHARE: f32 = 0.1;     // of the tiles left out at the dark end...
+const BRIGHT_SHARE: f32 = 0.1;   // ...and at the bright one (the sun, lamps)
+const FIND_FRAMES: u64 = 10;     // after a camera cut the EV jumps to what is metered
+
+const FOLD_BINS: u32 = 128;
+const FOLD_LOW: f32 = -20.0;     // log2 luminance of bin 0
+const FOLD_STEP: f32 = 0.3125;   // to 2^20
+
+// The mean of the tiles between the dark and the bright share. Histogram bins stand in for
+// sorting; each keeps its sum, so the mean is exact but for the two bins the shares cut.
+pub fn fold_meter(tiles: []const f32) -> f32
+{
+    var counts: [FOLD_BINS]f32 = undefined;
+    var sums: [FOLD_BINS]f32 = undefined;
+    for (i in 0..FOLD_BINS) { counts[i] = 0.0; sums[i] = 0.0; }
+    for (i in 0..len(tiles))
+    {
+        let v = clamp(tiles[i], FOLD_LOW, -FOLD_LOW);
+        let b = min(u32((v - FOLD_LOW) / FOLD_STEP), FOLD_BINS - 1);
+        counts[b] += 1.0;
+        sums[b] += v;
+    }
+    let n = f32(len(tiles));
+    var skip = n * DARK_SHARE;
+    var want = n * (1.0 - DARK_SHARE - BRIGHT_SHARE);
+    let all = want;
+    var total = 0.0;
+    for (i in 0..FOLD_BINS)
+    {
+        if (counts[i] <= 0.0) { continue; }
+        let left = max(counts[i] - skip, 0.0);
+        skip = max(skip - counts[i], 0.0);
+        let take = min(left, want);
+        total += sums[i] / counts[i] * take;
+        want -= take;
+    }
+    return total / max(all, 1.0e-6);
+}
+
+// The EV100 that shows a mean log2 luminance (nits) as middle grey.
+pub fn metered_ev(log_nits: f32) -> f32 { return log_nits - log2(1.2 * MIDDLE_GREY); }
+
+// `ev` a step of `seconds` toward `goal`: exponential, `speed` a second.
+pub fn adapt(ev: f32, goal: f32, speed: f32, seconds: f32) -> f32
+{
+    return goal + (ev - goal) * exp(-max(speed, 0.0) * max(seconds, 0.0));
+}
+
+struct Exposure
+{
+    ev: f32 = UNIT_EV,           // the frame's EV100, before compensation
+    metered: f32 = UNIT_EV,      // what the last frame read back asks for
+    has_metered: bool = false,
+    last: f32 = 1.0,             // the last lit frame's exposure (its history is stored in it)
+    used: [data.FRAMES]f32,      // each slot's, to turn what it metered into nits
+    filled: [data.FRAMES]bool,   // the slot's last frame ran the meter pass
+    clock: u64 = 0,
+}
+
+// The EV100 the last frame was exposed at (auto: where it has got to).
+pub fn current_ev(r: *const Renderer) -> f32 { return r.exposure.ev; }
+
+// What the last frame multiplied luminance by.
+pub fn current_exposure(r: *const Renderer) -> f32 { return r.exposure.last; }
+
+// What slot s's last frame metered, once it is done.
+fn read_meter(r: *Renderer, s: u32)
+{
+    if (!r.exposure.filled[s]) { return; }
+    r.exposure.filled[s] = false;
+    // (from before a camera cut: another view)
+    if (r.frame < r.range_since + u64(data.FRAMES)) { return; }
+    let tiles = gpu.values(
+        r.dev,
+        gpu.range(
+            r.stats_buffer,
+            u64(s) * STATS_SIZE + METER_AT,
+            u64(post.METER_TILES) * size_of(f32),
+        ),
+        f32,
+    );
+    // (stats memory is slow to read twice: fold_meter reads each once)
+    let nits = fold_meter(tiles) - log2(max(r.exposure.used[s], 1.0e-12));
+    r.exposure.metered = metered_ev(nits);
+    r.exposure.has_metered = true;
+}
+
+// This frame's exposure, for write_lighting: the multiplier, and what brings last frame's
+// lit color to it.
+fn step_exposure(r: *Renderer) -> (f32, f32)
+{
+    let l = &r.lighting;
+    let x = &r.exposure;
+    // Frames shown pace adaptation by the clock; frames rendered to memory as 60 a second,
+    // so the same frames give the same pictures.
+    let now = time.now_ns();
+    var seconds: f32 = 1.0 / 60.0;
+    if (r.presenting) { seconds = min(f32(f64(now - x.clock) * 1.0e-9), 0.1); }
+    x.clock = now;
+    if (l.exposure_mode == .manual)
+    {
+        x.ev = l.ev100;
+        x.has_metered = false;
+    }
+    // Nothing metered yet, and nothing shown to go on from: start at the manual EV.
+    else if (!x.has_metered && r.frame < r.range_since + FIND_FRAMES)
+    {
+        x.ev = clamp(l.ev100, l.auto_min_ev, max(l.auto_max_ev, l.auto_min_ev));
+    }
+    else if (x.has_metered)
+    {
+        let goal = clamp(x.metered, l.auto_min_ev, max(l.auto_max_ev, l.auto_min_ev));
+        let speed = select(goal > x.ev, l.auto_speed_up, l.auto_speed_down);
+        x.ev = select(
+            r.frame < r.range_since + FIND_FRAMES,
+            goal,
+            adapt(x.ev, goal, speed, seconds),
+        );
+    }
+    let now_at = exposure_at(clamp(x.ev, MIN_EV, MAX_EV), l.exposure_compensation);
+    let ratio = now_at / max(x.last, 1.0e-12);
+    x.last = now_at;
+    x.used[slot(r)] = now_at;
+    x.filled[slot(r)] = r.graph_cfg.meter;
+    return (now_at, ratio);
+}
+
+test "exposure: EV100, compensation, and the unit EV"
+{
+    expect(abs(exposure_at(UNIT_EV, 0.0) - 1.0) < 1.0e-5);
+    expect(abs(exposure_at(UNIT_EV, exposure_stops(1.35)) - 1.35) < 1.0e-5);
+    expect(abs(exposure_at(15.0, 0.0) * 100000.0 - 2.5431) < 1.0e-3);   // sunlight at EV 15
+    expect(abs(exposure_at(3.0, 0.0) / exposure_at(4.0, 0.0) - 2.0) < 1.0e-5);
+}
+
+test "auto exposure: middle grey, extremes left out, steps that do not depend on frame rate"
+{
+    var tiles: [100]f32 = undefined;
+    for (i in 0..100) { tiles[i] = 3.0; }
+    expect(abs(fold_meter(tiles[..]) - 3.0) < 1.0e-4);
+    // a lamp and a black corner, a tenth of the view each, change nothing
+    for (i in 0..10) { tiles[i] = 15.0; tiles[99 - i] = -18.0; }
+    expect(abs(fold_meter(tiles[..]) - 3.0) < 1.0e-4);
+    // the EV of a view shows its mean as middle grey
+    expect(abs(exp2(3.0) * exposure_at(metered_ev(3.0), 0.0) - 0.18) < 1.0e-5);
+    let once = adapt(0.0, 8.0, 2.0, 0.5);
+    var ev = 0.0;
+    for (i in 0..50) { ev = adapt(ev, 8.0, 2.0, 0.01); }
+    expect(abs(ev - once) < 1.0e-3 && once > 5.0 && once < 5.1);
+}

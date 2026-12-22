@@ -270,6 +270,7 @@ fog_apply -> OIT count -> particles behind -> OIT classify, shade, resolve -> pa
 - **Collision:** against last frame's depth and normals in `step`, with a thickness; nothing off
   screen collides. A layer can use a fixed plane instead, which is repeatable: tests and previews
   use it, and it is what step 2 builds.
+- **Pre-exposure:** the HDR image is exposed already (`eng/render/exposure.lane`). Sprites multiply their emission, in nits, by `LightingHeader.exposure.x`, and light rows by `.y`.
 - **Bloom, exposure, tone mapping:** sprites write linear HDR before bloom, so sparks bloom.
 - **Anti-aliasing:** sprites write no motion vectors at first; SMAA T2x averages two frames, so a
   fast spark shows a faint double. The velocity is known (previous = position - velocity × dt), so

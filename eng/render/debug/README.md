@@ -34,7 +34,7 @@ module, with its pipeline, from `shaders/views.lane`.
 | `.accumulated` | their accumulation over frames, as `stochastic_resolve` adds it to the lit frame |
 | `.history` | the lit frame, unexposed, under a heat map of the accumulation's age (white at 16 frames; dark where nothing is sampled) |
 
-Every mode but `.lit` bypasses exposure, tone mapping, bloom and TAA. The sky
+Every mode but `.lit` bypasses tone mapping, bloom and TAA. The sky
 is black (white in `.ao`).
 
 The pipelines are the module's own: made by `create`, destroyed by `destroy`,

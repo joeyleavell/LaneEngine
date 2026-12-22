@@ -206,9 +206,11 @@ pub fn local_max_level(max_side: u32, atlas: u32) -> u32
 // Per frame slot, in a host-visible buffer: the view's data.DrawStats, each
 // cascade's, and the data.LightStats; from DEPTH_TILES_AT, the depth range's
 // tiles (lit frames).
-const STATS_SIZE: u64 = DEPTH_TILES_AT + u64(shadows.MAX_DEPTH_TILES) * size_of(f32x2);
+const STATS_SIZE: u64 = METER_AT + u64(post.METER_TILES) * size_of(f32);
 const LIGHT_STATS_AT: u64 = size_of(data.DrawStats) * u64(1 + data.CASCADES);
 const DEPTH_TILES_AT: u64 = 256;
+// the meter pass's tile means
+const METER_AT: u64 = DEPTH_TILES_AT + u64(shadows.MAX_DEPTH_TILES) * size_of(f32x2);
 
 const STAGING_SIZE: u64 = 64 << 20;
 
@@ -258,7 +260,7 @@ pub struct ViewInputs
 {
     lighting: gpu.Buffer,         // data.LightingHeader
     cluster_counts: gpu.Buffer,   // each cluster's light count (u32)
-    hdr: gpu.Image,               // the lit, unexposed linear color
+    hdr: gpu.Image,               // the lit linear color, exposed (exposure.lane)
     albedo: gpu.Image,
     normal: gpu.Image,
     material: gpu.Image,
@@ -304,16 +306,24 @@ pub struct Lighting
     sky: u32 = 0xFF958276,          // RGBA8, sRGB; alpha unused
     ambient: u32 = 0xFFFFFFFF,      // tints the environment light (RGBA8, sRGB; alpha unused)...
     ambient_intensity: f32 = 1.0,   // ...times this (white at 1: the environment unchanged)
-    exposure: f32 = 1.0,            // linear multiplier before the tone map
-    fog_density: f32 = 0.0,         // extinction per world unit at fog_height, zero disables
+    // The camera's exposure (exposure.lane): lights are in candela and lux, emission and the
+    // environment in nits.
+    exposure_mode: ExposureMode = .manual,
+    ev100: f32 = UNIT_EV,               // manual: 15 is sunlight, 5 to 8 indoors, 0 night
+    exposure_compensation: f32 = 0.0,   // stops brighter than the EV says, both modes
+    auto_min_ev: f32 = -4.0,            // auto: darker views than this stay dark...
+    auto_max_ev: f32 = 18.0,            // ...and brighter ones bright
+    auto_speed_up: f32 = 3.0,           // how fast it follows into the light (1/s)...
+    auto_speed_down: f32 = 1.5,         // ...and into the dark
+    fog_density: f32 = 0.0,             // extinction per world unit at fog_height, zero disables
     fog_height: f32 = 0.0,
     fog_falloff: f32 = 0.1,
     fog_distance: f32 = 64.0,
     fog_anisotropy: f32 = 0.35,
-    fog_albedo: u32 = 0xFFEAEAEA,   // sRGB
-    bloom: f32 = 0.055,             // fraction of the blurred image
+    fog_albedo: u32 = 0xFFEAEAEA,       // sRGB
+    bloom: f32 = 0.055,                 // fraction of the blurred image
     tone_map: ToneMap = .aces,
-    environment_intensity: f32 = 1.0,
+    environment_intensity: f32 = 1.0,   // the environment's luminance, in nits (its texels at 1)
     ao_radius: f32 = 1.5,
     // 0: no GTAO at all, its passes and targets dropped from the graph (as Quality.ao off does)
     ao_strength: f32 = 1.0,
@@ -465,7 +475,9 @@ pub struct Renderer
 
     lit_readback: bool,
     sun_toward: f32x3,                             // unit, toward the sun
-    sun_color: f32x3,                              // linear color times intensity
+    sun_color: f32x3,                              // linear color times illuminance (lux)
+    exposure: Exposure,
+    meter: gpu.Pipeline,
     shadow_size: u32,
     local_size: u32,                               // the local atlas's side (0: none)
     local: gpu.Buffer,   // data.LocalShadows, then data.LocalDraws (LOCAL)
@@ -1798,6 +1810,27 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             }
             gpu.end_rendering(dev, cmd);
         }
+        case .meter:
+        {
+            var rect = r.viewport;
+            if (rect.z <= rect.x || rect.w <= rect.y)
+            {
+                rect = f32x4(0.0, 0.0, f32(r.width), f32(r.height));
+            }
+            gpu.bind_pipeline(dev, cmd, r.meter);
+            var push = gpu.push_constants(
+                post.meter,
+                bitcast(tex2d<f32x4>, gpu.texture(target(r, .hdr))),
+                rect,
+                gpu.range(
+                    r.stats_buffer,
+                    u64(s) * STATS_SIZE + METER_AT,
+                    u64(post.METER_TILES) * size_of(f32),
+                ),
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, post.METER_TILES, 1, 1);
+        }
         case .depth_range:
         {
             let size = u32x2(r.width, r.height);
@@ -1924,6 +1957,7 @@ fn update_graph(r: *Renderer)
         filtered = lit && l.shadows && l.sun_shadow_mode == .pcss,
         ao = lit && l.ao,
         bloom = lit && l.bloom > 0.0 && r.view_pass == null,
+        meter = lit && l.exposure_mode == ExposureMode.auto && r.view_pass == null,
         view = lit && r.view_pass != null,
         taa = lit && l.aa == AntiAliasing.smaa && l.taa && r.view_pass == null,
         smaa = lit && l.aa == AntiAliasing.smaa && r.view_pass == null,
@@ -2424,6 +2458,10 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
                 ..
             },
         );
+        let (meter, q7) = gpu.create_compute_pipeline(
+            dev,
+            { code = gpu.spirv(post.meter), info = gpu.kernel_info(post.meter), .. },
+        );
         let (shadow, q4) = gpu.create_graphics_pipeline(
             dev,
             {
@@ -2473,11 +2511,13 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
             || !ok(dev, q3, "clusters")
             || !ok(dev, q4, "shadow pipeline")
             || !ok(dev, q6, "alpha-tested shadow pipeline")
-            || !ok(dev, q5, "depth_range"))
+            || !ok(dev, q5, "depth_range")
+            || !ok(dev, q7, "meter"))
         {
             return (r, false);
         }
         r.depth_range = depth_range;
+        r.meter = meter;
         r.apply_lights = apply_lights;
         r.light_cull = light_cull;
         r.clusters = clusters;
@@ -3702,6 +3742,7 @@ fn read_back_stats(r: *Renderer, s: u32)
                 data.LightStats,
             );
             r.light_stats = ls[0];
+            read_meter(r, s);
             r.seen_valid = false;
             if (valid)
             {
@@ -3799,8 +3840,8 @@ pub fn set_lighting(r: *Renderer, l: Lighting)
 }
 
 // The sun: `toward` points at it (it need not be unit length), its color is
-// linear and `intensity` scales it (about pi: a white surface facing it is
-// white).
+// linear and `intensity` scales it, in lux (at an exposure of 1, about pi makes
+// a white surface facing it white; sunlight is 100,000).
 pub fn set_sun(r: *Renderer, toward: f32x3, color: f32x3, intensity: f32)
 {
     r.sun_toward = normalize(toward);
@@ -3982,6 +4023,8 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
         volumes += 1;
     }
     let seconds = material_seconds(r);
+    let (exposure, rescale) = step_exposure(r);
+    up.header.exposure = exposure;
     up.lighting = {
         fog_local = f32x4(f32(volumes), seconds, f32(grid.z), f32(fog.slice_columns(grid.z))),
         fog = f32x4(
@@ -4003,11 +4046,17 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
         inv_view_proj = camera.inverse(shift * view.view_proj),
         camera = f32x4(view.camera_pos.xyz, shape.near),
         sun_dir = f32x4(r.sun_toward, clamp(l.shadow_softness, 0.0, 0.1)),
-        sun_color = f32x4(r.sun_color, max(l.shadow_distance, 1.0)),
+        sun_color = f32x4(r.sun_color * exposure, max(l.shadow_distance, 1.0)),
+        exposure = f32x4(
+            exposure,
+            exposure * data.LIGHT_SCALE,
+            rescale,
+            exp2(l.exposure_compensation),
+        ),
         post = f32x4(
-            max(l.exposure, 0.0),
+            0.0,
             clamp(l.bloom, 0.0, 1.0),
-            max(l.environment_intensity, 0.0),
+            max(l.environment_intensity, 0.0) * exposure,
             select(l.tone_map == ToneMap.reinhard, 1.0, 0.0),
         ),
         // (zero without the GTAO passes: compose then reads no AO and does none of its math)
