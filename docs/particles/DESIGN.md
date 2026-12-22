@@ -1,7 +1,7 @@
 # GPU particles (design)
 
-Status: design, 2026-12-21, written against `f38f37a`. Step 2 (simulation, sort, files, domain
-registration) builds [`eng/particles`](../../eng/particles); drawing in the main frame waits
+Status, 2026-12-21: simulation, sort, emitters, files and the domain's registration are built
+([`eng/particles`](../../eng/particles/README.md)); drawing in the main frame waits
 ([section 11](#11-integration-steps-that-wait)). Numbers marked *estimate* are arithmetic, not
 measurements; measured ones are in [section 12](#12-results).
 
@@ -61,10 +61,10 @@ maximum: the page is reused when that maximum has passed.
 `material.Domain` has one free value (`reserved`); it becomes `particle`. Definitions use the
 existing `describe`, `Schema`, 96-byte payload, slots by name and last-known-good reload.
 
-- **Budget:** 16 definitions, 32 at most (`Budgets.particle`).
+- **Budget:** 16 definitions, 32 at most (`Budgets.particle`), Standard Particle included.
 - **Dispatch:** as the Volume domain does. The library has one step kernel and one shade stage,
   each made from the engine's steps plus a `switch` over its cases (`material.particle`,
-  `material.particle_stages`).
+  `material.particle_step`; the shade stage's registration comes with the integration).
 - **Pipelines:** a fixed 2 (built-in step and draw), 4 with a custom library, whatever the number
   of definitions. `pipelines()` and `worst_case()` count them.
 
@@ -83,8 +83,8 @@ refuses it for surfaces:
 **Hot reload.** A new library makes both pipelines before either is swapped; a failure keeps the
 old pair. Live particles stay, since their layout is the engine's. Parameters move by name as for
 volumes. A layer whose definition disappears falls back to the built-ins and is reported. Editing
-an `.lfx` rewrites its layer rows; live particles follow the new motion and look, and restart only
-if the pages must change size (a longer life).
+an `.lfx` rewrites its layer rows; live particles take the new motion and look at once and keep
+the life they were born with, so nothing restarts.
 
 ## 3. Data and the frame
 
@@ -94,9 +94,9 @@ if the pages must change size (a longer life).
 |---|---:|---|
 | motion | 32 B | position, age, velocity, life (0: dead) |
 | look | 16 B | color (rgb9e5), opacity, flipbook frame, size, stretch, rotation, one free value (half floats) |
-| pages | 24 B | layer, emitter, first particle's number, slots used, newest births and their tick |
+| pages | 24 B | source, layer, first particle's number, slots used, newest births and their tick |
 | keys, indices | 2 × 8 B | sort key and slot, double-buffered |
-| layers, emitters | 384 B, 64 B | uploaded: what the CPU sends |
+| layers, sources | 392 B, 96 B | what the CPU sends: layers when edited, a source (one running layer) every tick |
 
 64 bytes per particle in all: 8.4 MB at 131,072 and 67 MB at 2^20, the most a pool can have.
 A particle's random numbers come from (system seed, emitter seed, its number), so they are not
@@ -114,7 +114,7 @@ A page returns to the free list once its last birth plus the layer's longest lif
 
 - **Cost:** holes. Occupancy is about mean life over longest life, and an emitter with 10 live
   particles holds 64 slots. 1,000 torches of 45 particles need about 2,000 pages, 8 MB.
-- **CPU work** is per page and per emitter, never per particle: one 24-byte update per page with
+- **CPU work** is per page and per emitter, never per particle: one 28-byte update per page with
   births.
 - **Pool full:** births that find no page are dropped, newest first, counted per effect in that
   call (`dropped`, `full_text`), and shown in the editor's status bar and log, the player's
@@ -127,7 +127,7 @@ tick (0 to 4 per frame)   apply_pages  compute  changed page records -> pages
                           step         compute  one workgroup per page: births, motion, look
 frame                     cull         compute  alive, in the frustum, over a pixel -> key; count per page
                           scan         compute  offsets, live count, dispatch and draw arguments
-                          gather       compute  compact keys and slots, in slot order
+                          pack         compute  compact keys and slots, in slot order
                           sort x 2     compute  count, scan, scatter: indirect
                           draw         graphics one indirect draw, 6 vertices per sprite
 ```
@@ -149,8 +149,8 @@ does, so the draw list has one possible order.
 - **Pause:** no ticks, drawing goes on. **Single step:** the ticks that fit the game's step.
   **Play, Stop and restart:** `reset`, all pages free, tick 0, the scene's seed.
 - **Off screen:** simulation goes on (it is cheap and the camera may turn); sprites are culled one
-  by one. An emitter past its layer's `max_distance` stops spawning. Effects that must already be
-  running when seen set `warmup`: ticks run at start, spread over frames.
+  by one. Later: a layer's `max_distance`, past which it stops spawning, and `warmup`, ticks run
+  at the start for effects that must already be going when first seen.
 
 ## 4. Opacity
 
@@ -182,8 +182,9 @@ WBOIT is not dismissed by its authors for particles, so the case against it is a
 
 A least-significant-digit radix sort of **16-bit keys, 8 bits at a time: two rounds**. General
 sorts such as [FidelityFX](https://gpuopen.com/fidelityfx-parallel-sort/) do eight rounds of 4 bits
-for 32-bit keys. The key is the logarithm of view depth: from 5 cm to 4 km, a step is 0.017% of the
-distance, 1.7 mm at 10 m, far below what a flat sprite's depth means. The sort is stable and its
+for 32-bit keys. The key is the top bits of the depth as a float, which are nearly its logarithm and
+the same on every device: 4,096 steps in each octave from 6.25 cm to 4,096 m, at most 0.025% of the
+distance, 2.5 mm at 10 m, far below what a flat sprite's depth means. The sort is stable and its
 input is in slot order, so equal keys keep their order and never flicker.
 [Onesweep](https://arxiv.org/abs/2206.01784) makes fewer memory passes, but its workgroups wait
 for each other, which Vulkan does not promise will finish. Count, scan and scatter is safe.
@@ -234,19 +235,20 @@ choice, because two resolutions cannot be sorted together.
 
 ## 5. Glass
 
-The transparency branch (`codex/oit`, read on 2026-12-21, uncommitted) counts glass layers per
-pixel after fog, shades up to three into a buffer, and resolves them over HDR, before bloom.
+[Adaptive transparency](../../eng/render/README.md#adaptive-transparency) counts glass layers per
+pixel after fog, copies the HDR behind them (`classify`), shades up to three into a buffer (more
+are averaged), and resolves them over HDR, before bloom.
 
 **Rule: a sprite's pixel is behind the glass if it is farther than the nearest pane there.**
 
 ```
-fog_apply -> particles behind -> OIT count, classify, shade, resolve -> particles in front -> bloom
+fog_apply -> OIT count -> particles behind -> OIT classify, shade, resolve -> particles in front -> bloom
 ```
 
 - The glass then tints, reflects over and (later) refracts what is behind it, and sprites in front
   cover it. With one pane this is exact, per pixel, also for a sprite that crosses the pane.
 - **Needs from OIT:** the nearest pane's depth. The count pass can write it to a second R32F target
-  with `max` blending (reverse Z), and must then run before the first particle draw.
+  with `max` blending (reverse Z). Sprites behind must be in HDR before `classify` copies it.
 - **Cost without glass:** none, one draw. **With glass:** the sorted list is drawn twice. The vertex
   stage drops sprites wholly on the other side, using the glass depth's range per 16-pixel tile.
   Only sprites that overlap glass can pay twice, and each pixel is shaded once.
@@ -317,25 +319,64 @@ scene lighting and fog, plane and depth collision. Later, and what must not bloc
 
 ## 11. Integration steps that wait
 
-For after transparency and skinning land. Files in the shared core, in order:
+Nothing in the renderer's shared core was edited. In order:
 
-1. `eng/render/data/data.lane`: nothing in `FrameUpload`; `eng.particles` keeps its own upload
-   buffer per frame slot.
-2. `eng/render/frame/frame.lane`: passes `particle_step`, `particle_cull`, `particle_sort`,
+1. `eng/render/frame/frame.lane`: passes `particle_step`, `particle_cull`, `particle_sort`,
    `particles_back`, `particles_front`; resources `particle_data`, `particle_draws`; `Config.particles`
-   and `Config.particle_half`. Without particles no pass is listed.
-3. `eng/render/graph/graph.lane`: `MAX_PASSES` + 5 and room in `MAX_BARRIERS` (OIT raises both).
-4. `eng/render/renderer.lane`: own a `particles.Gpu`, call its `record` from the new passes, count
-   its time in the profiler, retire its pipelines as `retire_pipeline` does.
-5. New `eng/render/shaders/particles`: the real vertex and shade stages (lighting, fog, soft depth),
-   and `material.particle_stages`'s shade half.
-6. OIT count pass: the nearest pane's depth target (section 5).
-7. `eng/render/shaders/fog`: read the injected density in `global_medium`, for volume layers.
-8. `eng/render/quality.lane`: the three fields of section 8, in every preset and the field table.
+   and `Config.particle_half`. Without particles no pass is listed. With no glass bucket there is
+   one draw, after fog.
+2. `eng/render/graph/graph.lane`: check that `MAX_PASSES` (88) and `MAX_BARRIERS` (224) still hold
+   with five more passes. The frame's own barriers replace the first and last one in
+   `particles.record`.
+3. `eng/render/renderer.lane`: own a `particles.System` and `particles.Gpu`, call `record`, count its
+   time in the profiler, retire a replaced step pipeline (`set_step` returns it) as
+   `retire_pipeline` does. `eng/render/data/data.lane` needs nothing: `eng.particles` has its own
+   upload buffer, a slot per frame in flight.
+4. New `eng/render/shaders/particles`: the real vertex and shade stages (lighting, fog, soft depth,
+   textures), and in `eng/material` the library's shade stage (`particle_stages`), whose inputs are
+   already in `particle.lane`. `samples/particles/draw.lane` shows how a stage finds its slot.
+5. `eng/render/shaders/oit` and `transparency.lane`: the nearest pane's depth from the count pass,
+   and `particles_back` between count and classify (section 5).
+6. `eng/render/shaders/fog`: read the injected density in `global_medium`, for volume layers, and
+   `"render": "volume"` in `.lfx`.
+7. `eng/render/quality.lane`: the three fields of section 8, in every preset and the field table.
+8. Depth collision in `step`, from last frame's depth.
 9. `eng/scene` (component, `.lscene`), `eng/game` (`game.Particles`), `eng/assetdb` (`.lfx` kind,
-   sprite textures), `editor` (Inspector, preview, status), `eng/tooling` and `editor/commands.lane`.
+   sprite textures, `bind_definition` after a library reload), `editor` (Inspector, preview, status
+   line from `full_text`), `eng/tooling` and `editor/commands.lane` (section 9; the sample's
+   `--sheet` is the image `preview_effect` needs).
 10. Measure section 4.5, items 2 to 5, and check with validation and sync validation.
 
 ## 12. Results
 
-To be filled in by step 2.
+`samples/particles --bench`, Radeon RX 7900 XTX, desktop in use. Sixteen emitters, two-second lives,
+so births and deaths every tick; every particle alive and in view, the most a sort can get. One
+tick, one view and one full sort a frame. Medians of 1,600 frames after 200 of warm-up, in
+microseconds; the range is over three runs.
+
+| Alive | Step | Step, curl noise | Cull, scan, pack | Sort | Sum | With curl | CPU |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 | 4.5 | 4.8 | 5.6 | 48 | 58 | 59 | 11 to 21 |
+| 100,000 | 9.1 to 9.2 | 12.3 to 12.4 | 9.5 to 9.6 | 54 | 73 | 76 | 12 to 19 |
+| 1,000,000 | 45 to 46 | 74 | 45 | 101 to 106 | 196 | 222 | 21 to 22 |
+
+- **Sum** adds the medians. The bench also prints the median of whole frames: the same at 10k and
+  100k, but 246 to 281 at 1M, because about one frame in twenty waits 0.8 to 2 ms
+  somewhere in the middle: other programs' GPU work, most likely (not traced).
+- **The sort is mostly a fixed 48 us**, whatever the count: six passes with a barrier each, two of
+  which sum a 256 x 256 table that small counts leave nearly empty. Particles add about 0.055 us per
+  1,000. Dispatching the sum over the blocks in use is the first thing to try if it matters.
+- **Against the alternatives:** at High's budget (131,072) the whole system costs under 0.1 ms before
+  drawing, so the sort is no reason to prefer WBOIT.
+- **CPU** is `begin_frame` and `record` for a frame, 16 emitters; it never touches a particle.
+- **Memory:** 9.8 MiB for 106,112 slots and 91.5 MiB for 1,033,408. That is 92 to 97 bytes a slot:
+  64 of particle and sort data, and the upload buffer, which here has 16 frame slots (a renderer
+  has two or three).
+
+After each run the bench reads the last list back: keys ascending, equal keys in slot order, and each
+living particle in it exactly once. All were right. Validation and synchronization validation gave no
+messages, in the bench and in three effects drawn with the sample's own stages.
+
+Tests (`lane test eng/particles`) run at 4, 8, 16 and 64 lanes, natively (bit for bit), and on the
+GPU at 32 and 64. A definition's `update` runs there through a kernel written as a library's would
+be; `set_step`, which loads such a kernel as a pipeline, has only been type-checked.

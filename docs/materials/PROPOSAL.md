@@ -75,12 +75,12 @@ Contents
 | Post-process definitions | 16 | 32 | none |
 | Active post passes: per point / total | 4 / 8 | 8 / 16 | none |
 | Decal, Light function, Sky, UI | 8, 8, 4, 4 (reserved) | 16, 16, 8, 8 | not implemented |
-| Particle | none | none | deferred: there is no particle system yet |
+| Particle definitions (incl. Standard) | 16 | 32 | step and shade: 2 built-in, 2 more with a custom library ([particles](../particles/DESIGN.md)) |
 | Material instances (GPU rows) | 16,384 | 65,536 | 2 MiB / 8 MiB |
 | Parameter bytes per instance | 96 | 96 | |
 | Texture parameters per instance | 8 | 8 | |
-| Pipelines owned by materials (formula, [§7](#7-budgets-and-the-pipeline-formula)) | 74 | 146 | |
-| All pipelines incl. the engine's 41 | 115 | 187 | std.gpu allows 512 |
+| Pipelines owned by materials (formula, [§7](#7-budgets-and-the-pipeline-formula)) | 78 | 150 | |
+| All pipelines incl. the engine's 41 | 119 | 191 | std.gpu allows 512 |
 | Indirect draws per frame (editor, worst) | 80 | 160 | Sponza: 12, unchanged |
 | Post-process scratch memory | 0 / 16.6 / 66 MB | same | 0 when no pass is active (1080p / 4K) |
 | Material persistent GPU history | 0 | 0 | temporal history needs the extension API |
@@ -482,7 +482,7 @@ Each of these fits the same registry, row and diagnostic machinery without restr
 | Light function | light-space direction or UV → f32 | compute bake into a per-light texture tile; `compose` samples by index | no switch in lighting (§0.3, 4) |
 | Sky | view direction → radiance | one fullscreen pass where depth is 0; one active sky | replaces `Lighting.sky` color |
 | UI | UI fragment → color, opacity | an `eng.draw2d` pipeline per definition | |
-| Particle | particle fragment → color, opacity | needs a particle system first | budget decided then |
+| Particle | particle update, and later fragment → color, opacity | step kernel registered; drawing waits | 16 definitions, 32 at most |
 
 ---
 

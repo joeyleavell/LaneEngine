@@ -1,0 +1,69 @@
+# eng.particles
+
+GPU particles: effects from files, emitters and bursts, simulation, and the far-to-near list a draw
+needs. The renderer does not draw them yet. Design, choices and measurements:
+[docs/particles/DESIGN.md](../../docs/particles/DESIGN.md).
+
+```lane
+var s = particles.create(&arena, { particles = 131072, .. });
+let fx = particles.add_effect(&s, &effect);                    // read_lfx's, or built in code
+let torch = particles.start(&s, fx, particles.at(position));   // until stop, kill or its durations end
+particles.burst(&s, fx, particles.at(hit));                    // once
+particles.move(&s, torch, particles.at(there));                // births follow the way between
+
+let ticks = particles.begin_frame(&s, seconds);                // fixed 1/60 s ticks, at most 4
+particles.record(&g, &s, cmd, slot, ticks, view, { .. });      // barriers included
+gpu.draw_indirect(dev, cmd, particles.draw_args(&g), 1, 16);   // six vertices a sprite
+```
+
+| | File |
+|---|---|
+| Effects, emitters, the pool's pages, ticks, `Stats` | `particles.lane` |
+| `.lfx` files: `read_lfx`, `bind_definition` | `file.lane` (the format is at its top) |
+| Buffers, pipelines, `record` | `gpu.lane` |
+| Tables shared with the GPU | `data/data.lane` |
+| The step, in parts a library's kernel shares | `shaders/sim/sim.lane` |
+| Cull, pack and the radix sort | `shaders/sort/sort.lane` |
+
+## Rules
+
+- **The CPU decides births and never reads a particle.** A page is 64 slots of one running layer. It
+  is free again once its last birth plus the layer's longest life has passed.
+- **A full pool drops the newest births** and says so: `Stats.dropped`, `dropped_last`,
+  `effect_dropped`, and `full_text` for a status line. Emitters without a free source row are
+  `Stats.refused`; ticks a long frame skipped are `Stats.late`.
+- **Repeatable.** A particle's random numbers come from the system's seed, its emitter's and its
+  number, never its slot. After `reset` the same calls give the same particles.
+- **Visual only.** Nothing here may feed the game: GPUs may differ in the last bits.
+- **Pause** by not calling `begin_frame`: `record` with 0 ticks still culls and sorts for the camera.
+
+## Custom updates
+
+A library's kernel has the built-in's parameters and body with a switch in it, registered with
+`material.particle_step` and swapped in by `set_step`. `library_step` in `tests.lane` is a whole one:
+
+```lane
+let at = sim.start(h, l, s, page, motion, looks, global_id.x, local_id.x);
+var p = sim.look(l, s, sim.move(l, at.particle, at.input), at.input);
+switch (l.definition)
+{
+    case 1: { p = vortex(p, at.input, sim.params(Vortex, layers, s.layer)); }
+    default: {}
+}
+sim.finish(p, at.live, motion, looks, global_id.x);
+```
+
+An update may end a life (`life = 0`) but not lengthen one: the page goes when its time is up.
+
+## Looking and measuring
+
+```powershell
+lane build --target particles
+lane-out\particles\particles.exe --sheet samples\particles\effects\explosion.lfx sheet.png
+lane-out\particles\particles.exe --bench
+```
+
+`--sheet` draws eight moments of an effect in one image (`--seconds`, `--distance`, `--height`,
+`--moving`) with plain round sprites: no textures, lighting or depth.
+
+`lane test eng/particles`, also with `--native` and `--gpu`.
