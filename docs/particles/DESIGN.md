@@ -380,22 +380,23 @@ light. Smoke is 2.5 m wide, so it covers the screen many times over; the rest is
 
 | Alive | 1080p full | 1080p half | 4K full | 4K half |
 |---:|---:|---:|---:|---:|
-| 200 smoke | 352 | 132 | 1,335 | 590 |
-| 1,000 smoke | 1,715 | 481 | 6,606 | 2,040 |
-| 10,000 sparks | 34 | 55 | 46 | 240 |
-| 100,000 sparks | 259 | 244 | 385 | 510 |
-| 100,000 lit dust | 275 | 267 | 391 | 560 |
+| none | 1 | 8 | 405 | 76 |
+| 200 smoke | 352 | 132 | 1,764 | 903 |
+| 1,000 smoke | 1,715 | 481 | 7,273 | 1,918 |
+| 10,000 sparks | 34 | 55 | 447 | 510 |
+| 100,000 sparks | 259 | 244 | 825 | 807 |
+| 100,000 lit dust | 275 | 267 | 807 | 825 |
 
 - **Fill is the cost,** as expected: smoke filling the screen takes 1.7 ms at 1080p, more than
-  100,000 sparks simulated, sorted and drawn. Half size makes it about 3.5 times cheaper. For small
+  100,000 sparks simulated, sorted and drawn. Half size makes it 3.5 to 3.8 times cheaper. For small
   sprites it saves nothing: the depth and the blend cost what the pixels save.
 - **Budgets stay** as in section 8: they bound the simulation and the sparks, which are cheap. They
   do not bound smoke. An effect's own sizes and rates do, and quality's half size.
 - **A pane in view** adds 15 us at 1080p (44 at 4K), and what is drawn behind it: 13 to 134 us at
   1080p in the cases above.
-- The 1080p columns are of a scene without glass, the 4K ones of one with a pane, less its passes. At
-  4K the profiler also gives the half-size depth pass about 450 us that are not its own: with full
-  size the same wait shows in the glass count after it. The table leaves them out.
+- The table is of the scene without glass. **At 4K most rows hold about 400 us that are not the
+  sprites':** with nothing alive the first pass after the lighting shows them too, and with glass
+  in view the glass count does. What it waits for was not traced.
 
 Full size with and without the hardware split is the same picture, to the bit. Validation and
 synchronization validation gave no messages in the scene at Low, Medium and High, with fog, without glass, at 4K,
