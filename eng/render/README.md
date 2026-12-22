@@ -285,7 +285,7 @@ one's. It is what culling and the local shadows' staleness test see.
 ```lane
 let (id, ok) = render.add_skinned(&r, mesh);                 // load time or in a frame: a mesh row to draw with
 let (first, rows) = render.reserve_palette(&r, joints);      // each frame it moves: 3 x f32x4 per joint, write in place
-render.skin(&r, id, first, bounds, object_row, cut);
+render.skin(&r, id, first, box.lo, box.hi, object_row, cut);
 render.remove_skinned(&r, id);
 ```
 

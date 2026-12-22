@@ -1,0 +1,296 @@
+// Skinned meshes on the CPU: which mesh rows and vertices each instance owns,
+// and the frame's jobs for the skinning pass (shaders/skinning; README.md: Skinned meshes).
+
+import std.mem;
+import std.io;
+import std.gpu;
+import eng.render.data;
+import eng.render.shaders.picking;
+
+// A loaded mesh row that has weights.
+struct SkinSource
+{
+    bounds: f32x4,
+    vertex: u32,
+    count: u32,   // 0: not a skinned mesh
+    weights: u32,
+}
+
+struct SkinnedMesh
+{
+    source: u32,
+    vertex: u32,
+    lo: f32x3,       // its last pose's box
+    hi: f32x3,
+    bounds: f32x4,   // the cube its vertices are in now
+    frame: u64,      // the last it was skinned in, + 1; 0: never
+    live: bool,
+}
+
+struct Range
+{
+    first: u32,
+    count: u32,
+}
+
+struct Skinning
+{
+    sources: []SkinSource,   // by loaded mesh row
+    meshes: []SkinnedMesh,
+    used: u32,               // of meshes, ever
+    free_ids: []u32,
+    free_count: u32,
+    space: []Range,          // free vertices, by first
+    spaces: u32,
+    vertices: u32,           // in use
+    weight_count: u32,
+    any: bool,               // skinned meshes were added: the graph has the pass
+    // the frame's
+    jobs: u32,
+    groups: u32,
+    rows: u32,      // of palettes
+    moved: []u32,   // ids skinned this frame, and the frame before
+    moved_count: u32,
+    before: []u32,
+    before_count: u32,
+}
+
+fn create_skinning(r: *Renderer, arena: *mem.Arena)
+{
+    let k = &r.skinning;
+    let n = u64(data.MAX_SKINNED_MESHES);
+    k.sources = mem.alloc(arena, SkinSource, u64(data.MAX_MESHES));
+    k.meshes = mem.alloc(arena, SkinnedMesh, n);
+    k.free_ids = mem.alloc(arena, u32, n);
+    k.space = mem.alloc(arena, Range, n + 2);
+    k.moved = mem.alloc(arena, u32, n);
+    k.before = mem.alloc(arena, u32, n);
+    clear_skinning(r);
+}
+
+fn clear_skinning(r: *Renderer)
+{
+    let k = &r.skinning;
+    for (i in 0..len(k.sources)) { k.sources[i].count = 0; }
+    k.used = 0;
+    k.free_count = 0;
+    k.space[0] = { first = data.MAX_VERTICES, count = data.MAX_SKINNED_VERTICES };
+    k.spaces = 1;
+    k.vertices = 0;
+    k.weight_count = 0;
+    k.any = false;
+    k.jobs = 0;
+    k.groups = 0;
+    k.rows = 0;
+    k.moved_count = 0;
+    k.before_count = 0;
+}
+
+// An instance of loaded mesh row `mesh` (an asset's, with a skin) to draw and move by itself: its
+// own mesh row, for data.ObjectRefs.mesh. CPU work only, so it can be made in a frame; skin() has
+// to run in the first frame that draws it. False: not a skinned mesh, or no room (draw the loaded
+// mesh, which is the bind pose).
+pub fn add_skinned(r: *Renderer, mesh: u32) -> (u32, bool)
+{
+    let k = &r.skinning;
+    if (mesh >= data.MAX_MESHES || k.sources[mesh].count == 0) { return (0, false); }
+    let count = k.sources[mesh].count;
+    var id = k.used;
+    if (k.free_count > 0) { id = k.free_ids[k.free_count - 1]; }
+    var at: u32 = 0;
+    while (at < k.spaces && k.space[at].count < count) { at += 1; }
+    if (id >= data.MAX_SKINNED_MESHES || at == k.spaces)
+    {
+        if (!k.any || k.vertices > 0) { io.print("render: out of room for skinned meshes\n"); }
+        return (0, false);
+    }
+    if (k.free_count > 0) { k.free_count -= 1; } else { k.used += 1; }
+    k.meshes[id] = { source = mesh, vertex = k.space[at].first, live = true, .. };
+    k.space[at].first += count;
+    k.space[at].count -= count;
+    if (k.space[at].count == 0)
+    {
+        k.spaces -= 1;
+        for (i in at..k.spaces) { k.space[i] = k.space[i + 1]; }
+    }
+    k.vertices += count;
+    k.any = true;
+    return (data.FIRST_SKINNED_MESH + id, true);
+}
+
+// Gives back what add_skinned made. Nothing may draw the row from this frame on.
+pub fn remove_skinned(r: *Renderer, row: u32)
+{
+    let k = &r.skinning;
+    let id = row - data.FIRST_SKINNED_MESH;
+    if (row < data.FIRST_SKINNED_MESH || id >= k.used || !k.meshes[id].live) { return; }
+    let m = &k.meshes[id];
+    m.live = false;
+    k.free_ids[k.free_count] = id;
+    k.free_count += 1;
+    let first = m.vertex;
+    let count = k.sources[m.source].count;
+    k.vertices -= count;
+    // Into the list in order, joined with its neighbors.
+    var at: u32 = 0;
+    while (at < k.spaces && k.space[at].first < first) { at += 1; }
+    let low = at > 0 && k.space[at - 1].first + k.space[at - 1].count == first;
+    let high = at < k.spaces && first + count == k.space[at].first;
+    if (low)
+    {
+        k.space[at - 1].count += count;
+        if (high)
+        {
+            k.space[at - 1].count += k.space[at].count;
+            k.spaces -= 1;
+            for (i in at..k.spaces) { k.space[i] = k.space[i + 1]; }
+        }
+        return;
+    }
+    if (high)
+    {
+        k.space[at].first = first;
+        k.space[at].count += count;
+        return;
+    }
+    var i = k.spaces;
+    while (i > at)
+    {
+        k.space[i] = k.space[i - 1];
+        i -= 1;
+    }
+    k.space[at] = { first = first, count = count };
+    k.spaces += 1;
+}
+
+// Room for a palette of `joints` in the frame's upload memory: 3 rows each, to write in place, in
+// order (write-combined: never read it). Meshes that share a skin and a pose share a palette.
+// Empty when the frame has no room left.
+pub fn reserve_palette(r: *Renderer, joints: u32) -> (u32, []f32x4)
+{
+    let k = &r.skinning;
+    let n = joints * 3;
+    if (k.rows + n > data.MAX_PALETTE_ROWS) { return (0, r.up.skins.palettes[0..0]); }
+    let first = k.rows;
+    k.rows += n;
+    return (first, r.up.skins.palettes[first..first + n]);
+}
+
+// Moves a skinned mesh this frame: `palette` from reserve_palette (its joints as the mesh's skin
+// numbers them), `lo` and `hi` a box around the pose in the mesh's space, `object` the row that
+// draws it. `cut`: it did not come from its last pose (a teleport): no motion vectors from it.
+// Between begin_frame and end_frame, once per mesh; a mesh it is not called for stays as it is.
+pub fn skin(
+    r: *Renderer,
+    row: u32,
+    palette: u32,
+    lo: f32x3,
+    hi: f32x3,
+    object: u32,
+    cut: bool,
+) -> bool
+{
+    let k = &r.skinning;
+    let id = row - data.FIRST_SKINNED_MESH;
+    if (row < data.FIRST_SKINNED_MESH || id >= k.used || !k.meshes[id].live) { return false; }
+    let m = &k.meshes[id];
+    let s = k.sources[m.source];
+    let fresh = cut || m.frame == 0;
+    // Both poses in one cube, and a little more: vertices are at the box's edge, and rounded.
+    let a = select(fresh, lo, min(lo, m.lo));
+    let b = select(fresh, hi, max(hi, m.hi));
+    let half = (b - a) * 0.5;
+    let bounds = f32x4((a + b) * 0.5, max(length(half) * 1.001, 1.0e-6));
+    if (!add_job(
+        r,
+        {
+            source_bounds = s.bounds,
+            old_bounds = m.bounds,
+            bounds = bounds,
+            source_mesh = m.source,
+            mesh = row,
+            source_vertex = s.vertex,
+            vertex = m.vertex,
+            count = s.count,
+            weights = s.weights,
+            palette = palette,
+            object = object,
+            flags = select(fresh, data.SKIN_CUT, u32(0)),
+            ..
+        },
+    ))
+    {
+        return false;
+    }
+    m.lo = lo;
+    m.hi = hi;
+    m.bounds = bounds;
+    m.frame = r.frame + 1;
+    k.moved[k.moved_count] = id;
+    k.moved_count += 1;
+    if (r.editor)
+    {
+        gpu.values(r.dev, r.mesh_boxes, picking.Box)[row] = {
+            lo = f32x4(lo, 0.0),
+            hi = f32x4(hi, 0.0),
+        };
+    }
+    return true;
+}
+
+fn add_job(r: *Renderer, job: data.SkinJob) -> bool
+{
+    let k = &r.skinning;
+    let groups = (job.count + 63) / 64;
+    if (k.jobs >= data.MAX_SKINNED_MESHES || k.groups + groups > data.MAX_SKIN_GROUPS)
+    {
+        return false;
+    }
+    var j = job;
+    j.first_group = k.groups;
+    r.up.skins.jobs[k.jobs] = j;
+    for (g in 0..groups) { r.up.skins.groups[k.groups + g] = k.jobs; }
+    k.jobs += 1;
+    k.groups += groups;
+    return true;
+}
+
+fn begin_skinning(r: *Renderer)
+{
+    let k = &r.skinning;
+    k.jobs = 0;
+    k.groups = 0;
+    k.rows = 0;
+}
+
+// The frame's last jobs: a mesh that moved last frame and not in this one still differs from its
+// previous pose, which would read as motion for as long as it stands.
+fn end_skinning(r: *Renderer)
+{
+    let k = &r.skinning;
+    for (i in 0..k.before_count)
+    {
+        let m = &k.meshes[k.before[i]];
+        if (!m.live || m.frame != r.frame) { continue; }
+        let s = k.sources[m.source];
+        let _ = add_job(
+            r,
+            {
+                old_bounds = m.bounds,
+                bounds = m.bounds,
+                mesh = data.FIRST_SKINNED_MESH + k.before[i],
+                vertex = m.vertex,
+                count = s.count,
+                flags = data.SKIN_SETTLE,
+                ..
+            },
+        );
+    }
+    r.up.skins.job_count = k.jobs;
+    r.up.skins.group_count = k.groups;
+    let t = k.before;
+    k.before = k.moved;
+    k.before_count = k.moved_count;
+    k.moved = t;
+    k.moved_count = 0;
+}
