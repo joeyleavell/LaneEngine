@@ -84,8 +84,16 @@ tab, drawn from `eng.assetdb`'s live preview:
   rate and channels;
 - **scene:** its thumbnail, entity and asset counts, Open.
 
-The Inspector shows an entity's `.lmat` material by its path, with Edit in
-Details. Models, textures and materials changed on disk reload into the open
+The Inspector's **Rendering** section shows the mesh an entity draws and a
+**Material** picker: the scene's own materials, then the project's `.lmat`
+files. Below it says where the material is kept (this scene, a model or a
+file) and how many objects use it, since an edit changes them all. **Make
+Unique** gives the object a copy of its own. **Save as Asset** writes a scene
+material to `assets/materials` as a `.lmat`, which its users then draw with
+(undo hands it back to the scene and leaves the file); a model's materials,
+whose maps live in the model, and surface materials cannot be saved this way.
+A scene material's color, roughness, metallic, emissive and intensity are
+edited there; a file's in Details, with **Edit in Details**. Models, textures and materials changed on disk reload into the open
 scene: a model's entities are remounted on its new meshes, a texture or
 material rewrites the shared rows.
 
@@ -196,7 +204,7 @@ working build reloads it within a second. A build that fails, or a library over 
 budgets, leaves the loaded one running. The **Shaders** panel (a tab beside **Details**,
 or **Window** > **Shaders**) shows the library's build, each domain's slots against its
 budget and hard maximum, the pipelines materials cost now and at full budgets, every
-definition, and the build's errors with their file and line. **File** > **Open Project in FastIDE** (or the code button left of **Add**) opens the project's folder (the one its `.lproject` is in) in FastIDE; a FastIDE window already on that folder takes it. A scene material's **Surface** in the Inspector (under **Renderable & Material**) picks Standard or one of the library's surface materials, and shows that material's parameters, textures (**Pick** from the project's textures, **Clear**) and **Open in FastIDE**; each change is one undo step, and Play's stop puts them back. An `.lmat`'s **Surface** in the **Details** panel does the same for a file instance (saved with **Save**). The `set_surface_material` command does it for tools (`surface`, `values`, `textures`, `own`). **Render Settings** > **Post Processing** lists the scene's post-process materials, in the order they run: **Add** one of the library's, check or uncheck it, choose where it **Runs** (an HDR one after lighting or before tone mapping, the others after tone mapping or before UI, after anti-aliasing), **Up**, **Down** or **Remove** it, and edit its parameters (each change one undo step). At most 8, 4 at each point. **Open in FastIDE** (beside a fog volume's **Material**, and **Open** per definition in the **Shaders** panel) opens the material's parameter struct, and **Open library in FastIDE** its `lane_materials`, in FastIDE with the library's project as the window's folder. Scenes save a volume's
+definition, and the build's errors with their file and line. **File** > **Open Project in FastIDE** (or the code button left of **Add**) opens the project's folder (the one its `.lproject` is in) in FastIDE; a FastIDE window already on that folder takes it. A scene material's **Surface** in the Inspector (under **Rendering**) picks Standard or one of the library's surface materials, and shows that material's parameters, textures (**Pick** from the project's textures, **Clear**) and **Open in FastIDE**; each change is one undo step, and Play's stop puts them back. An `.lmat`'s **Surface** in the **Details** panel does the same for a file instance (saved with **Save**). The `set_surface_material` command does it for tools (`surface`, `values`, `textures`, `own`). **Render Settings** > **Post Processing** lists the scene's post-process materials, in the order they run: **Add** one of the library's, check or uncheck it, choose where it **Runs** (an HDR one after lighting or before tone mapping, the others after tone mapping or before UI, after anti-aliasing), **Up**, **Down** or **Remove** it, and edit its parameters (each change one undo step). At most 8, 4 at each point. **Open in FastIDE** (beside a fog volume's **Material**, and **Open** per definition in the **Shaders** panel) opens the material's parameter struct, and **Open library in FastIDE** its `lane_materials`, in FastIDE with the library's project as the window's folder. Scenes save a volume's
 material by name, its parameters by name and as bytes. A volume whose material the
 library lacks is kept, and not drawn.
 
@@ -276,7 +284,8 @@ duplicate or delete is one undo step.
 - `titlebar.lane`: the title bar (menus, project and scene name, caption buttons) and what it tells the window for hit-testing (`window.set_title_bar`).
 - `toolbar.lane`: the tool row (Save, Play/Pause/Stop, + Add, settings), the Add menu, the viewport's floating tool bar and play mode's frame, the W/E/R/Space keys, recent scenes.
 - `panel_hierarchy.lane`: `draw_toolbar` (title bar, tool row, viewport bar), the File/Edit/Window menus, the hierarchy tree and the scene context menu shared with the viewport.
-- `panel_inspector.lane`: in-place entity name editing (`scene.name_buf`), visibility, vector rows for position/rotation/scale (`ui.drag_f32x3`, uniform scale behind the link), live material base color (`ui.color_edit3`, linear), roughness and metallic, parent & world bounds readout.
+- `panel_inspector.lane`: in-place entity name editing (`scene.name_buf`), visibility, vector rows for position/rotation/scale (`ui.drag_f32x3`, uniform scale behind the link), parent & world bounds readout.
+- `panel_rendering.lane`: the Inspector's Rendering section: the mesh, the material picker, where a material is kept and who uses it, Make Unique, Save as Asset, and a scene material's constants (`change_mesh`, `make_material_unique`, `save_material_asset`).
 - `panel_stats.lane`: FPS, CPU/GUI/GPU pass timings (`render.pass_ns`), `DrawStats`, and culling toggles.
 - `workspace.lane`: the open project and its asset database (`Assets`), opening a project, scene assets loaded from the database's cache, `.lmat` materials bound to shared rows, drop handling (`ground_point`, `place_spawned`, `assign_file_material`) and hot reload (`follow_changes`).
 - `panel_assets.lane`: the Content, Details and Viewer panels, the drag ghost and the save prompt.

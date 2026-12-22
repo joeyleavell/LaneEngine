@@ -229,6 +229,12 @@ they round trip exactly); light colors are linear. `range` is written for point 
 lights, `inner`/`outer` (radians) for spots; `kind` is `point`, `spot` or `directional` (an
 unknown kind loads as a point light).
 
+**Emission.** `set_material_emission(w, id, color, intensity)` makes a material give off light;
+the file then has `"emissive": [r, g, b], "emissive_intensity": n` (linear, left out when never
+set, and a model's material keeps the model's emission until it is). `copy_material` copies one
+with its maps and surface, `material_users` counts the entities drawing with one, and
+`set_material_asset` hands one to a `.lmat` or back.
+
 **Material files.** A material may come from a `.lmat` file: an asset of kind
 `"material"` (`{ "kind": "material", "path": "assets/materials/gold.lmat" }`) and a
 material with `"asset": k` naming it (its constants are kept as a fallback). The scene
