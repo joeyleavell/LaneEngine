@@ -1,0 +1,770 @@
+// eng.physics: the contact solver.
+//
+// Constraints are blocks of 8 contacts that share no moving body (graph
+// colours, contacts.lane), one field a column, solved a block at a time: 8
+// contacts with one set of instructions, and blocks of one colour on any
+// thread in any order with the same result.
+//
+// The method is small substeps with soft contacts ("soft step", after Erin
+// Catto's Solver2D and Box2D 3): each substep pushes bodies apart like a
+// stiff, critically damped spring, moves them, then solves once more without
+// the push so that it leaves no speed behind. A substep starts from the
+// impulses the last one ended with. Since anchors and inertia stay as they
+// were at the step's start, those impulses changed each body's velocity by
+// exactly (velocity after - velocity before): replaying them is one addition
+// a body (velocities_chunk), not a pass over the contacts.
+//
+// Per contact: friction in the plane at the points' middle (two directions
+// and a twist), then the points' normals one after another.
+
+const POINTS: u32 = 4;
+
+struct Point
+{
+    // The point's lever arms across the normal: r x n.
+    ax: [8]f32,
+    ay: [8]f32,
+    az: [8]f32,
+    bx: [8]f32,
+    by: [8]f32,
+    bz: [8]f32,
+    mass: [8]f32,   // 0: no point
+    gap: [8]f32,    // separation at the step's start
+    push: [8]f32,   // the impulse
+    arm: [8]f32,    // from the points' middle, for the twist
+}
+
+struct Block
+{
+    a: Idx,             // solver rows
+    b: Idx,
+    contact: Idx,
+    points: u32,        // the most any of the 8 has
+    bounce: u32,
+    apart: u32,         // some point starts apart
+    pad: [5]u32,
+    nx: [8]f32,
+    ny: [8]f32,
+    nz: [8]f32,
+    tx: [8]f32,         // the first tangent; the second is n x t
+    ty: [8]f32,
+    tz: [8]f32,
+    ma: [8]f32,         // 1 / mass
+    mb: [8]f32,
+    ia: [6][8]f32,      // the inverse inertias: xx yy zz xy xz yz
+    ib: [6][8]f32,
+    ca: [3][8]f32,      // the points' middle from each centre
+    cb: [3][8]f32,
+    mu: [8]f32,
+    k11: [8]f32,        // the tangents' effective mass
+    k12: [8]f32,
+    k22: [8]f32,
+    kt: [8]f32,         // the twist's
+    share: [8]f32,      // the mass at the middle along the normal, over the points
+    f1: [8]f32,         // friction impulses
+    f2: [8]f32,
+    ft: [8]f32,
+    p: [4]Point,
+    rest: [8]f32,       // restitution
+    speed: [4][8]f32,   // each point's normal speed at the step's start
+    peak: [4][8]f32,    // the largest impulse of the step
+}
+
+struct Softness
+{
+    rate: f32,   // how fast the depth goes, 1/s
+    mass: f32,
+    impulse: f32,
+}
+
+fn softness(hertz: f32, damping: f32, h: f32) -> Softness
+{
+    let omega = 2.0 * 3.14159265 * hertz;
+    let a1 = 2.0 * damping + h * omega;
+    let a2 = h * omega * a1;
+    let a3 = 1.0 / (1.0 + a2);
+    return { rate = omega / a1, mass = a2 * a3, impulse = a3 };
+}
+
+const CONTACT_HERTZ: f32 = 30.0;
+const CONTACT_DAMPING: f32 = 10.0;
+const PUSH_SPEED: f32 = 3.0;     // depth goes no faster than this, m/s
+const BOUNCE_SPEED: f32 = 1.0;   // slower contacts do not bounce
+
+struct Sym
+{
+    xx: f32,
+    yy: f32,
+    zz: f32,
+    xy: f32,
+    xz: f32,
+    yz: f32,
+}
+
+spmd fn mul(m: varying Sym, v: varying f32x3) -> varying f32x3
+{
+    return f32x3(
+        m.xx * v.x + m.xy * v.y + m.xz * v.z,
+        m.xy * v.x + m.yy * v.y + m.yz * v.z,
+        m.xz * v.x + m.yz * v.y + m.zz * v.z,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Blocks
+
+const BLOCK_CHUNK: u32 = 8;
+
+// Lays the colours' lists out as blocks. A list's last block may be short.
+fn lay_blocks(w: *World)
+{
+    var n: u32 = 0;
+    let cap = trunc(u32, len(w.blocks));
+    var touching: u32 = 0;
+    var colors: u32 = 0;
+    for (c in 0..COLORS)
+    {
+        w.color_first[c] = n;
+        let step = select(c == OVERFLOW, u32(1), W);
+        for (side in 0..u32(2))
+        {
+            if (side == 1) { w.color_alone[c] = n; }
+            let l = c * 2 + side;
+            let count = w.color_count[l];
+            touching += count;
+            var at: u32 = 0;
+            while (at < count)
+            {
+                if (n >= cap) { break; }
+                w.block_from[n] = l;
+                w.block_at[n] = at;
+                n += 1;
+                at += step;
+            }
+        }
+        if (n > w.color_first[c]) { colors += 1; }
+    }
+    w.color_first[COLORS] = n;
+    w.block_count = n;
+    w.stats.touching = touching;
+    w.stats.colors = colors;
+    w.stats.overflow = w.color_count[OVERFLOW * 2] + w.color_count[OVERFLOW * 2 + 1];
+}
+
+spmd fn row_of(w: uniform *const World, body: varying u32) -> varying u32
+{
+    let at = gather(w.awake_at, body);
+    return select(at == NONE, w.cap + 1, at);
+}
+
+spmd fn sym_of(r: varying V8) -> varying Sym
+{
+    return { xx = r.a, yy = r.b, zz = r.c, xy = r.d, xz = r.e, yz = r.f };
+}
+
+fn prepare_chunk(w: *World, chunk: u32)
+{
+    let last = min((chunk + 1) * BLOCK_CHUNK, w.block_count);
+    for (b in chunk * BLOCK_CHUNK..last) { prepare_block(w, b); }
+}
+
+spmd fn prepare_block(w: uniform *World, at: uniform u32)
+{
+    let b = &w.blocks[at];
+    let l = w.block_from[at];
+    let from = w.block_at[at];
+    let step = select(l >= OVERFLOW * 2, u32(1), W);
+    let n = min(w.color_count[l] - from, step);
+    for (k in 0..W)
+    {
+        b.contact.v[k] = select(
+            k < n,
+            w.color[l][min(from + k, w.color_count[l] - 1)],
+            w.contact_cap,
+        );
+    }
+    var most: uniform u32 = 0;
+    var bounce: uniform bool = false;
+    var apart: uniform bool = false;
+    foreach (k in 0..W)
+    {
+        let c = b.contact.v[k];
+        let f = gather(w.cflags, c);
+        let first = gather(w.ca, c);
+        let second = gather(w.cb, c);
+        let flip = (f & FLIP) != 0;
+        var ra: varying u32 = w.cap + 1;
+        var rb: varying u32 = w.cap + 1;
+        ra = row_of(w, select(flip, second, first));
+        if ((f & TRI) == 0) { rb = row_of(w, select(flip, first, second)); }
+        b.a.v[k] = ra;
+        b.b.v[k] = rb;
+    }
+    foreach (k in 0..W)
+    {
+        let c = b.contact.v[k];
+        let flip = (gather(w.cflags, c) & FLIP) != 0;
+        let m0 = load8(w.man, &b.contact, 4, 0, k);
+        let m1 = load8(w.man, &b.contact, 4, 1, k);
+        let m2 = load8(w.man, &b.contact, 4, 2, k);
+        let m3 = load8(w.man, &b.contact, 4, 3, k);
+        let va = load8(w.vel, &b.a, 1, 0, k);
+        let vb = load8(w.vel, &b.b, 1, 0, k);
+        let ja = load8(w.inertia, &b.a, 1, 0, k);
+        let jb = load8(w.inertia, &b.b, 1, 0, k);
+        let ia = sym_of(ja);
+        let ib = sym_of(jb);
+        let ma = ja.g;
+        let mb = jb.g;
+        let side = select(flip, -1.0, 1.0);
+        let n0 = f32x3(m0.a, m0.b, m0.c);
+        let nn = n0 * side;
+        let d = f32x3(m0.e, m0.f, m0.g);
+        // Points from our a's centre: the contact's a, or its b when flipped.
+        let shift = select(flip, d, f32x3(0.0));
+        let db = select(flip, -d, d);
+        // Two tangents: the same for a normal and its opposite but for a sign.
+        let lean = abs(nn.x) > abs(nn.y);
+        let t0 = select(lean, f32x3(nn.z, 0.0, -nn.x), f32x3(0.0, nn.z, -nn.y));
+        let t1 = t0 * (1.0 / sqrt(max(dot(t0, t0), 1.0e-12)));
+        let t2 = cross(nn, t1);
+        b.nx[k] = nn.x;
+        b.ny[k] = nn.y;
+        b.nz[k] = nn.z;
+        b.tx[k] = t1.x;
+        b.ty[k] = t1.y;
+        b.tz[k] = t1.z;
+        b.ma[k] = ma;
+        b.mb[k] = mb;
+        b.ia[0][k] = ia.xx;
+        b.ia[1][k] = ia.yy;
+        b.ia[2][k] = ia.zz;
+        b.ia[3][k] = ia.xy;
+        b.ia[4][k] = ia.xz;
+        b.ia[5][k] = ia.yz;
+        b.ib[0][k] = ib.xx;
+        b.ib[1][k] = ib.yy;
+        b.ib[2][k] = ib.zz;
+        b.ib[3][k] = ib.xy;
+        b.ib[4][k] = ib.xz;
+        b.ib[5][k] = ib.yz;
+        b.mu[k] = gather(w.cmu, c);
+        let rest = gather(w.crest, c);
+        b.rest[k] = rest;
+        let ps: varying [4]f32x3 = [
+            f32x3(m1.a, m1.b, m1.c) - shift,
+            f32x3(m1.e, m1.f, m1.g) - shift,
+            f32x3(m2.a, m2.b, m2.c) - shift,
+            f32x3(m2.e, m2.f, m2.g) - shift,
+        ];
+        let ss: varying [4]f32 = [m1.d, m1.h, m2.d, m2.h];
+        let ls: varying [4]f32 = [m3.a, m3.b, m3.c, m3.d];
+        var mid = f32x3(0.0);
+        var count: varying f32 = 0.0;
+        for (i in 0..POINTS)
+        {
+            let on = ss[i] < NO_POINT;
+            mid += select(on, ps[i], f32x3(0.0));
+            count += select(on, 1.0, 0.0);
+        }
+        mid = mid * (1.0 / max(count, 1.0));
+        let v0a = f32x3(va.a, va.b, va.c);
+        let w0a = f32x3(va.e, va.f, va.g);
+        let v0b = f32x3(vb.a, vb.b, vb.c);
+        let w0b = f32x3(vb.e, vb.f, vb.g);
+        let mm = ma + mb;
+        for (i in 0..POINTS)
+        {
+            let on = ss[i] < NO_POINT;
+            let q = &b.p[i];
+            let rna = cross(ps[i], nn);
+            let rnb = cross(ps[i] - db, nn);
+            let kn = mm + dot(rna, mul(ia, rna)) + dot(rnb, mul(ib, rnb));
+            q.ax[k] = select(on, rna.x, 0.0);
+            q.ay[k] = select(on, rna.y, 0.0);
+            q.az[k] = select(on, rna.z, 0.0);
+            q.bx[k] = select(on, rnb.x, 0.0);
+            q.by[k] = select(on, rnb.y, 0.0);
+            q.bz[k] = select(on, rnb.z, 0.0);
+            q.mass[k] = select(on && kn > 0.0, 1.0 / max(kn, 1.0e-20), 0.0);
+            q.gap[k] = select(on, ss[i], 0.0);
+            q.push[k] = select(on, ls[i], 0.0);
+            let out = ps[i] - mid;
+            q.arm[k] = select(on, sqrt(dot(out, out)), 0.0);
+            let vn = dot(nn, v0b - v0a) + dot(rnb, w0b) - dot(rna, w0a);
+            b.speed[i][k] = select(on, vn, 0.0);
+            b.peak[i][k] = 0.0;
+            if (any(on)) { most = max(most, i + 1); }
+            apart = apart || any(on && ss[i] > 0.0);
+            bounce = bounce || any(on && rest > 0.0 && vn < -BOUNCE_SPEED);
+        }
+        let ra = mid;
+        let rb = mid - db;
+        b.ca[0][k] = ra.x;
+        b.ca[1][k] = ra.y;
+        b.ca[2][k] = ra.z;
+        b.cb[0][k] = rb.x;
+        b.cb[1][k] = rb.y;
+        b.cb[2][k] = rb.z;
+        let a1 = cross(ra, t1);
+        let a2 = cross(ra, t2);
+        let b1 = cross(rb, t1);
+        let b2 = cross(rb, t2);
+        let ia1 = mul(ia, a1);
+        let ib1 = mul(ib, b1);
+        let k11 = mm + dot(a1, ia1) + dot(b1, ib1);
+        let k12 = dot(a2, ia1) + dot(b2, ib1);
+        let k22 = mm + dot(a2, mul(ia, a2)) + dot(b2, mul(ib, b2));
+        let det = k11 * k22 - k12 * k12;
+        let good = det > 1.0e-30 && count > 0.0;
+        let inv = select(good, 1.0 / max(det, 1.0e-30), 0.0);
+        let ca = cross(ra, nn);
+        let cb = cross(rb, nn);
+        let kc = mm + dot(ca, mul(ia, ca)) + dot(cb, mul(ib, cb));
+        b.share[k] = select(count > 0.0, 1.0 / max(kc * count, 1.0e-20), 0.0);
+        b.k11[k] = k22 * inv;
+        b.k12[k] = -k12 * inv;
+        b.k22[k] = k11 * inv;
+        let kt = dot(nn, mul(ia, nn)) + dot(nn, mul(ib, nn));
+        b.kt[k] = select(kt > 0.0 && count > 0.0, 1.0 / max(kt, 1.0e-20), 0.0);
+        // The last step's friction, on these tangents (it acts on b, ours).
+        let f = f32x3(m3.e, m3.f, m3.g) * side;
+        b.f1[k] = select(count > 0.0, dot(f, t1), 0.0);
+        b.f2[k] = select(count > 0.0, dot(f, t2), 0.0);
+        b.ft[k] = select(count > 0.0, m3.h, 0.0);
+    }
+    b.points = most;
+    b.bounce = select(bounce, u32(1), u32(0));
+    b.apart = select(apart, u32(1), u32(0));
+}
+
+// ---------------------------------------------------------------------------
+// Passes
+
+const WARM: u32 = 0;
+const SOLVE: u32 = 1;
+const RELAX: u32 = 2;
+
+fn solve_chunk(w: *World, color: u32, chunk: u32, pass: u32)
+{
+    let first = w.color_first[color] + chunk * BLOCK_CHUNK;
+    let last = min(first + BLOCK_CHUNK, w.color_first[color + 1]);
+    let alone = w.color_alone[color];
+    let two = min(last, max(alone, first));
+    switch (pass)
+    {
+        case WARM:
+        {
+            for (b in first..two) { warm_block(w, &w.blocks[b], true); }
+            for (b in two..last) { warm_block(w, &w.blocks[b], false); }
+        }
+        case SOLVE:
+        {
+            for (b in first..two) { solve_block(true, true, true, w, &w.blocks[b]); }
+            for (b in two..last) { solve_block(false, true, true, w, &w.blocks[b]); }
+        }
+        default:
+        {
+            for (b in first..two)
+            {
+                let x = &w.blocks[b];
+                if (x.apart != 0)
+                {
+                    solve_block(true, false, true, w, x);
+                }
+                else
+                {
+                    solve_block(true, false, false, w, x);
+                }
+            }
+            for (b in two..last)
+            {
+                let x = &w.blocks[b];
+                if (x.apart != 0)
+                {
+                    solve_block(false, false, true, w, x);
+                }
+                else
+                {
+                    solve_block(false, false, false, w, x);
+                }
+            }
+        }
+    }
+}
+
+// Last step's impulses, all at once.
+spmd fn warm_block(w: uniform *World, b: uniform *Block, two: uniform bool)
+{
+    foreach (k in 0..W)
+    {
+        var va = load8(w.vel, &b.a, 1, 0, k);
+        var vb = load8(w.vel, &b.b, 1, 0, k);
+        let n = f32x3(b.nx[k], b.ny[k], b.nz[k]);
+        let t1 = f32x3(b.tx[k], b.ty[k], b.tz[k]);
+        let t2 = cross(n, t1);
+        let ia = Sym{
+            xx = b.ia[0][k],
+            yy = b.ia[1][k],
+            zz = b.ia[2][k],
+            xy = b.ia[3][k],
+            xz = b.ia[4][k],
+            yz = b.ia[5][k],
+        };
+        let ib = Sym{
+            xx = b.ib[0][k],
+            yy = b.ib[1][k],
+            zz = b.ib[2][k],
+            xy = b.ib[3][k],
+            xz = b.ib[4][k],
+            yz = b.ib[5][k],
+        };
+        let f = t1 * b.f1[k] + t2 * b.f2[k];
+        let tw = n * b.ft[k];
+        var la = cross(f32x3(b.ca[0][k], b.ca[1][k], b.ca[2][k]), f) + tw;
+        var lb = cross(f32x3(b.cb[0][k], b.cb[1][k], b.cb[2][k]), f) + tw;
+        var total: varying f32 = 0.0;
+        for (i in 0..b.points)
+        {
+            let q = &b.p[i];
+            let p = q.push[k];
+            total += p;
+            la += f32x3(q.ax[k], q.ay[k], q.az[k]) * p;
+            lb += f32x3(q.bx[k], q.by[k], q.bz[k]) * p;
+        }
+        let p = f + n * total;
+        let da = mul(ia, la);
+        va.a -= p.x * b.ma[k];
+        va.b -= p.y * b.ma[k];
+        va.c -= p.z * b.ma[k];
+        va.e -= da.x;
+        va.f -= da.y;
+        va.g -= da.z;
+        store8(w.vel, &b.a, 1, 0, k, va);
+        if (two)
+        {
+            let db = mul(ib, lb);
+            vb.a += p.x * b.mb[k];
+            vb.b += p.y * b.mb[k];
+            vb.c += p.z * b.mb[k];
+            vb.e += db.x;
+            vb.f += db.y;
+            vb.g += db.z;
+            store8(w.vel, &b.b, 1, 0, k, vb);
+        }
+    }
+}
+
+// One pass over a block. `two`: b moves too. `soft`: pushes out of depth.
+// `far`: some point is apart, and may close its gap but no more (all of them
+// may be, in a soft pass).
+spmd fn solve_block(
+    comptime two: bool,
+    comptime soft: bool,
+    comptime far: bool,
+    w: uniform *World,
+    b: uniform *Block,
+)
+{
+    let s = select(two, w.soft, w.soft_ground);
+    let ih = 1.0 / w.h;
+    foreach (k in 0..W)
+    {
+        let ra = load8(w.vel, &b.a, 1, 0, k);
+        let rb = load8(w.vel, &b.b, 1, 0, k);
+        var va = f32x3(ra.a, ra.b, ra.c);
+        var wa = f32x3(ra.e, ra.f, ra.g);
+        var vb = f32x3(rb.a, rb.b, rb.c);
+        var wb = f32x3(rb.e, rb.f, rb.g);
+        let n = f32x3(b.nx[k], b.ny[k], b.nz[k]);
+        let t1 = f32x3(b.tx[k], b.ty[k], b.tz[k]);
+        let t2 = cross(n, t1);
+        let ma = b.ma[k];
+        let mb = b.mb[k];
+        let ia = Sym{
+            xx = b.ia[0][k],
+            yy = b.ia[1][k],
+            zz = b.ia[2][k],
+            xy = b.ia[3][k],
+            xz = b.ia[4][k],
+            yz = b.ia[5][k],
+        };
+        let ib = Sym{
+            xx = b.ib[0][k],
+            yy = b.ib[1][k],
+            zz = b.ib[2][k],
+            xy = b.ib[3][k],
+            xz = b.ib[4][k],
+            yz = b.ib[5][k],
+        };
+        // How far the surfaces have come along the normal since the step began.
+        var shift: varying f32 = 0.0;
+        var turn_a = f32x3(0.0);
+        var turn_b = f32x3(0.0);
+        comptime if (far)
+        {
+            let da = load8(w.delta, &b.a, 1, 0, k);
+            let db = load8(w.delta, &b.b, 1, 0, k);
+            turn_a = f32x3(da.e, da.f, da.g);
+            turn_b = f32x3(db.e, db.f, db.g);
+            shift = dot(n, f32x3(db.a, db.b, db.c) - f32x3(da.a, da.b, da.c));
+        }
+        // Friction, up to what the points pressed with last time.
+        var total: varying f32 = 0.0;
+        var lever: varying f32 = 0.0;
+        for (i in 0..b.points)
+        {
+            total += b.p[i].push[k];
+            lever += b.p[i].push[k] * b.p[i].arm[k];
+        }
+        let ca = f32x3(b.ca[0][k], b.ca[1][k], b.ca[2][k]);
+        let cb = f32x3(b.cb[0][k], b.cb[1][k], b.cb[2][k]);
+        let mu = b.mu[k];
+        {
+        let dv = vb + cross(wb, cb) - va - cross(wa, ca);
+        let v1 = dot(dv, t1);
+        let v2 = dot(dv, t2);
+        let f1 = b.f1[k];
+        let f2 = b.f2[k];
+        let g1 = f1 - (b.k11[k] * v1 + b.k12[k] * v2);
+        let g2 = f2 - (b.k12[k] * v1 + b.k22[k] * v2);
+        let most = mu * total;
+        let l2 = g1 * g1 + g2 * g2;
+        let over = l2 > most * most;
+        let cut = select(over, most * (1.0 / sqrt(max(l2, 1.0e-20))), 1.0);
+        let h1 = g1 * cut;
+        let h2 = g2 * cut;
+        b.f1[k] = h1;
+        b.f2[k] = h2;
+        let p = t1 * (h1 - f1) + t2 * (h2 - f2);
+        let wn = dot(n, wb - wa);
+        let ft = b.ft[k];
+        let gt = clamp(ft - b.kt[k] * wn, -mu * lever, mu * lever);
+        b.ft[k] = gt;
+        let tw = n * (gt - ft);
+        va -= p * ma;
+        wa -= mul(ia, cross(ca, p) + tw);
+        comptime if (two)
+        {
+            vb += p * mb;
+            wb += mul(ib, cross(cb, p) + tw);
+        }
+        }
+            // The normals. Along n only one number of the linear motion matters.
+            var along = dot(
+                n,
+                vb - va,
+            );
+        var sum: varying f32 = 0.0;
+        var bias: varying [4]f32 = [0.0, 0.0, 0.0, 0.0];
+        var mass: varying [4]f32 = [0.0, 0.0, 0.0, 0.0];
+        var keep: varying [4]f32 = [0.0, 0.0, 0.0, 0.0];
+        for (i in 0..b.points)
+        {
+            let q = &b.p[i];
+            mass[i] = q.mass[k];
+            comptime if (far)
+            {
+                let xa = f32x3(q.ax[k], q.ay[k], q.az[k]);
+                let xb = f32x3(q.bx[k], q.by[k], q.bz[k]);
+                let gap = q.gap[k] + shift + dot(xb, turn_b) - dot(xa, turn_a);
+                let apart = gap > 0.0;
+                bias[i] = select(apart, gap * ih, 0.0);
+                comptime if (soft)
+                {
+                    // Deep: out, but not faster than PUSH_SPEED, and SLOP stays.
+                    let out = max(s.rate * min(gap + SLOP, 0.0), -PUSH_SPEED);
+                    // Within SLOP it is rigid: a spring there would let a
+                    // stack sink and sway before it holds.
+                    let holds = gap > -SLOP;
+                    bias[i] = select(apart, bias[i], out);
+                    mass[i] = mass[i] * select(holds, 1.0, s.mass);
+                    keep[i] = select(holds, 0.0, s.impulse);
+                }
+            }
+        }
+        // First all points at once, each with its share of the mass at their
+        // middle: a face takes a load evenly. One corner after another alone
+        // would twist it a little every time, and tall stacks would wander.
+        {
+            var la = f32x3(0.0);
+            var lb = f32x3(0.0);
+            var got: varying f32 = 0.0;
+            for (i in 0..b.points)
+            {
+                let q = &b.p[i];
+                let xa = f32x3(q.ax[k], q.ay[k], q.az[k]);
+                let xb = f32x3(q.bx[k], q.by[k], q.bz[k]);
+                let vn = along + dot(xb, wb) - dot(xa, wa);
+                let old = q.push[k];
+                let share = b.share[k] * select(mass[i] > 0.0, 1.0, 0.0);
+                let now = max(old - share * (vn + bias[i]) - keep[i] * old, 0.0);
+                q.push[k] = now;
+                got += now - old;
+                la += xa * (now - old);
+                lb += xb * (now - old);
+            }
+            sum += got;
+            along += got * (ma + mb);
+            wa -= mul(ia, la);
+            comptime if (two) { wb += mul(ib, lb); }
+            for (i in 0..b.points) { keep[i] = 0.0; }
+        }
+        for (j in 0..b.points)
+        {
+            // There and back: neither end is always the last.
+            let i = select(soft, j, b.points - 1 - j);
+            let q = &b.p[i];
+            let xa = f32x3(q.ax[k], q.ay[k], q.az[k]);
+            let xb = f32x3(q.bx[k], q.by[k], q.bz[k]);
+            let vn = along + dot(xb, wb) - dot(xa, wa);
+            let old = q.push[k];
+            let now = max(old - mass[i] * (vn + bias[i]) - keep[i] * old, 0.0);
+            q.push[k] = now;
+            if (b.bounce != 0) { b.peak[i][k] = max(b.peak[i][k], now); }
+            let dp = now - old;
+            sum += dp;
+            along += dp * (ma + mb);
+            wa -= mul(ia, xa * dp);
+            comptime if (two) { wb += mul(ib, xb * dp); }
+        }
+        va -= n * (sum * ma);
+        store8(
+            w.vel,
+            &b.a,
+            1,
+            0,
+            k,
+            { a = va.x, b = va.y, c = va.z, d = ra.d, e = wa.x, f = wa.y, g = wa.z, h = ra.h },
+        );
+        comptime if (two)
+        {
+            vb += n * (sum * mb);
+            store8(
+                w.vel,
+                &b.b,
+                1,
+                0,
+                k,
+                { a = vb.x, b = vb.y, c = vb.z, d = rb.d, e = wb.x, f = wb.y, g = wb.z, h = rb.h },
+            );
+        }
+    }
+}
+
+// Points that came in fast leave at `restitution` times that speed.
+fn bounce_chunk(w: *World, color: u32, chunk: u32)
+{
+    let first = w.color_first[color] + chunk * BLOCK_CHUNK;
+    let last = min(first + BLOCK_CHUNK, w.color_first[color + 1]);
+    for (b in first..last)
+    {
+        if (w.blocks[b].bounce != 0)
+        {
+            bounce_block(w, &w.blocks[b], b < w.color_alone[color]);
+        }
+    }
+}
+
+spmd fn bounce_block(w: uniform *World, b: uniform *Block, two: uniform bool)
+{
+    foreach (k in 0..W)
+    {
+        var ra = load8(w.vel, &b.a, 1, 0, k);
+        var rb = load8(w.vel, &b.b, 1, 0, k);
+        var va = f32x3(ra.a, ra.b, ra.c);
+        var wa = f32x3(ra.e, ra.f, ra.g);
+        var vb = f32x3(rb.a, rb.b, rb.c);
+        var wb = f32x3(rb.e, rb.f, rb.g);
+        let n = f32x3(b.nx[k], b.ny[k], b.nz[k]);
+        let ma = b.ma[k];
+        let mb = b.mb[k];
+        let ia = Sym{
+            xx = b.ia[0][k],
+            yy = b.ia[1][k],
+            zz = b.ia[2][k],
+            xy = b.ia[3][k],
+            xz = b.ia[4][k],
+            yz = b.ia[5][k],
+        };
+        let ib = Sym{
+            xx = b.ib[0][k],
+            yy = b.ib[1][k],
+            zz = b.ib[2][k],
+            xy = b.ib[3][k],
+            xz = b.ib[4][k],
+            yz = b.ib[5][k],
+        };
+        for (i in 0..b.points)
+        {
+            let q = &b.p[i];
+            let xa = f32x3(q.ax[k], q.ay[k], q.az[k]);
+            let xb = f32x3(q.bx[k], q.by[k], q.bz[k]);
+            let came = b.speed[i][k];
+            let on = came < -BOUNCE_SPEED && b.peak[i][k] > 0.0 && b.rest[k] > 0.0;
+            let vn = dot(n, vb - va) + dot(xb, wb) - dot(xa, wa);
+            let old = q.push[k];
+            let now = select(on, max(old - q.mass[k] * (vn + b.rest[k] * came), 0.0), old);
+            q.push[k] = now;
+            let dp = now - old;
+            va -= n * (dp * ma);
+            wa -= mul(ia, xa * dp);
+            vb += n * (dp * mb);
+            wb += mul(ib, xb * dp);
+        }
+        ra.a = va.x;
+        ra.b = va.y;
+        ra.c = va.z;
+        ra.e = wa.x;
+        ra.f = wa.y;
+        ra.g = wa.z;
+        store8(w.vel, &b.a, 1, 0, k, ra);
+        if (two)
+        {
+            rb.a = vb.x;
+            rb.b = vb.y;
+            rb.c = vb.z;
+            rb.e = wb.x;
+            rb.f = wb.y;
+            rb.g = wb.z;
+            store8(w.vel, &b.b, 1, 0, k, rb);
+        }
+    }
+}
+
+// The impulses, kept with the contacts for the next step's start.
+fn store_chunk(w: *World, chunk: u32)
+{
+    let last = min((chunk + 1) * BLOCK_CHUNK, w.block_count);
+    for (b in chunk * BLOCK_CHUNK..last) { store_block(w, &w.blocks[b]); }
+}
+
+spmd fn store_block(w: uniform *World, b: uniform *Block)
+{
+    foreach (k in 0..W)
+    {
+        let flip = (gather(w.cflags, b.contact.v[k]) & FLIP) != 0;
+        let side = select(flip, -1.0, 1.0);
+        let n = f32x3(b.nx[k], b.ny[k], b.nz[k]);
+        let t1 = f32x3(b.tx[k], b.ty[k], b.tz[k]);
+        let t2 = cross(n, t1);
+        let f = (t1 * b.f1[k] + t2 * b.f2[k]) * side;
+        store8(
+            w.man,
+            &b.contact,
+            4,
+            3,
+            k,
+            {
+                a = b.p[0].push[k],
+                b = b.p[1].push[k],
+                c = b.p[2].push[k],
+                d = b.p[3].push[k],
+                e = f.x,
+                f = f.y,
+                g = f.z,
+                h = b.ft[k],
+            },
+        );
+    }
+}

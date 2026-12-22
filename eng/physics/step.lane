@@ -1,0 +1,317 @@
+// eng.physics: one fixed step.
+//
+//   pairs     the bodies that moved out of their fat boxes look for new ones
+//   narrow    every near pair's manifold; contacts begin and end
+//   prepare   solver rows and constraint blocks
+//   solve     `substeps` times: velocities, soft pass, positions, relax
+//   finish    new poses, fast bodies swept against the level, fat boxes
+//   sleep     islands at rest leave the lists
+//
+// Stages in chunks run on any thread (jobs.lane); what is between them runs on
+// one, in an order that is a function of the state.
+
+import std.cpu;
+import std.time;
+import eng.collision;
+
+// Moves the world on by dt seconds: the same dt every step. Allocates
+// nothing. The same world and calls give the same bits at any lane count and
+// on any number of threads.
+pub fn step(w: *World, dt: f32)
+{
+    if (!(dt > 0.0)) { return; }
+    w.dt = dt;
+    var threads: u32 = 1;
+    if (w.pool != null) { threads = w.threads; }
+    // Waking threads costs more than a small world's step.
+    if (w.awake_count < 256) { threads = 1; }
+    w.jobs.helpers = threads - 1;
+    if (threads == 1)
+    {
+        step_stages(w);
+        return;
+    }
+    w.jobs.ticket = 0;
+    w.jobs.quit = 0;
+    cpu.dispatch(w.pool, step_item, threads * ITEM, w);
+}
+
+const BODY_CHUNK: u32 = 64;
+const PAIR_CHUNK: u32 = 64;
+
+fn step_stages(w: *World)
+{
+    let t0 = time.now_ns();
+    w.tick += 1;
+    w.event_count = 0;
+    update_pairs(w);
+    let t1 = time.now_ns();
+    w.stats.pairs = 0;
+    for (kind in 0..KINDS)
+    {
+        let n = w.list_count[kind];
+        w.list_base[kind] = w.stats.pairs;
+        w.stats.pairs += n;
+        if (n == 0) { continue; }
+        run(w, .collide, kind, (n + PAIR_CHUNK - 1) / PAIR_CHUNK);
+    }
+    ground_stage(w);
+    apply_ground(w);
+    apply_changes(w);
+    let t2 = time.now_ns();
+
+    let n = w.awake_count;
+    let chunks = (n + BODY_CHUNK - 1) / BODY_CHUNK;
+    w.stats.awake = n;
+    w.h = w.dt / f32(w.substeps);
+    let hertz = min(CONTACT_HERTZ, 0.25 / w.h);
+    w.soft = softness(hertz, CONTACT_DAMPING, w.h);
+    w.soft_ground = softness(hertz * 2.0, CONTACT_DAMPING, w.h);
+    // Rows n on: what the last block's lanes past the end load and store.
+    run(w, .begin, 0, chunks);
+    lay_blocks(w);
+    let block_chunks = (w.block_count + BLOCK_CHUNK - 1) / BLOCK_CHUNK;
+    run(w, .prepare, 0, block_chunks);
+    w.any_bounce = 0;
+    for (b in 0..w.block_count) { w.any_bounce |= w.blocks[b].bounce; }
+    let t3 = time.now_ns();
+    for (s in 0..w.substeps)
+    {
+        run(w, .velocities, s, chunks);
+        if (s == 0) { each_color(w, .warm); }
+        each_color(w, .solve);
+        run(w, .positions, 0, chunks);
+        each_color(w, .relax);
+    }
+    if (w.any_bounce != 0) { each_color(w, .bounce); }
+    run(w, .store, 0, block_chunks);
+    let t4 = time.now_ns();
+    run(w, .finish, 0, chunks);
+    after_finish(w);
+    let t5 = time.now_ns();
+    if (w.sleeping && w.tick % SLEEP_EVERY == 0) { rest(w); }
+    let t6 = time.now_ns();
+    w.stats.broad = t1 - t0;
+    w.stats.narrow = t2 - t1;
+    w.stats.prepare = t3 - t2;
+    w.stats.solve = t4 - t3;
+    w.stats.finish = t5 - t4;
+    w.stats.sleep = t6 - t5;
+}
+
+fn each_color(w: *World, stage: Stage)
+{
+    for (c in 0..COLORS)
+    {
+        let n = w.color_first[c + 1] - w.color_first[c];
+        if (n == 0) { continue; }
+        if (c == OVERFLOW)
+        {
+            // These share bodies: one after another, all here.
+            for (k in 0..(n + BLOCK_CHUNK - 1) / BLOCK_CHUNK) { chunk_of(w, stage, c, k); }
+            continue;
+        }
+        run(w, stage, c, (n + BLOCK_CHUNK - 1) / BLOCK_CHUNK);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Narrow phase
+
+fn collide_chunk(w: *World, kind: u32, chunk: u32)
+{
+    let first = chunk * PAIR_CHUNK;
+    let last = min(first + PAIR_CHUNK, w.list_count[kind]);
+    for (at in first..last step W)
+    {
+        switch (kind)
+        {
+            case SPHERE_SPHERE: { collide(SPHERE_SPHERE, w, at, last); }
+            case CAPSULE_ROUND: { collide(CAPSULE_ROUND, w, at, last); }
+            case SPHERE_BOX: { collide(SPHERE_BOX, w, at, last); }
+            case CAPSULE_BOX: { collide(CAPSULE_BOX, w, at, last); }
+            default: { collide(BOX_BOX, w, at, last); }
+        }
+    }
+}
+
+// What the narrow phase found of a contact (World.status).
+const SAME: u32 = 0;
+const BEGINS: u32 = 1;
+const ENDS: u32 = 2;
+const PARTS: u32 = 3;   // the fat boxes no longer meet
+
+spmd fn tri_of(w: uniform *const World, p: varying u32, x: varying f32x3) -> varying Tri
+{
+    let l = w.level;
+    let a = gather(l.a, p) - x;
+    let b = gather(l.b, p) - x;
+    let c = gather(l.c, p) - x;
+    let bits = gather(w.prim_edges, p);
+    // The edges as seen from the side the body is on.
+    let front = dot(a, cross(b - a, c - a)) < 0.0;
+    return { a = a, b = b, c = c, edges = select(front, bits & 7, (bits >> 3) & 7) };
+}
+
+// The manifolds of the 8 contacts at place `at` of a kind's list.
+spmd fn collide(comptime kind: u32, w: uniform *World, at: uniform u32, last: uniform u32)
+{
+    var cs: uniform Idx = undefined;
+    var side_a: uniform Idx = undefined;
+    var side_b: uniform Idx = undefined;
+    let n = last - at;
+    for (k in 0..W)
+    {
+        // Past the end: the first again, which computes and stores the same.
+        let c = w.list[kind][at + select(k < n, k, u32(0))];
+        cs.v[k] = c;
+        side_a.v[k] = w.ca[c];
+        side_b.v[k] = w.cb[c];
+    }
+    foreach (k in 0..W)
+    {
+        let c = cs.v[k];
+        let pa = load8(w.pose, &side_a, 1, 0, k);
+        let sa = load8(w.shape, &side_a, 1, 0, k);
+        let xa = f32x3(pa.a, pa.b, pa.c);
+        let qa = f32x4(pa.e, pa.f, pa.g, pa.h);
+        let ha = f32x3(sa.a, sa.b, sa.c);
+        var m: varying Manifold = undefined;
+        var d = f32x3(0.0);
+        let pb = load8(w.pose, &side_b, 1, 0, k);
+        let sb = load8(w.shape, &side_b, 1, 0, k);
+        let xb = f32x3(pb.a, pb.b, pb.c);
+        let qb = f32x4(pb.e, pb.f, pb.g, pb.h);
+        let hb = f32x3(sb.a, sb.b, sb.c);
+        d = xb - xa;
+        comptime if (kind == BOX_BOX)
+        {
+            m = box_box(d, axes_of(qa), ha, axes_of(qb), hb, SPECULATIVE);
+        }
+        else
+        {
+            var u = f32x3(0.0);
+            comptime if (kind == CAPSULE_ROUND || kind == CAPSULE_BOX)
+            {
+                u = axes_of(qa).y * ha.y;
+            }
+            comptime if (kind == SPHERE_BOX || kind == CAPSULE_BOX)
+            {
+                m = round_box(d, u, sa.d, axes_of(qb), hb, SPECULATIVE);
+            }
+            else
+            {
+                m = round_round(d, u, sa.d, axes_of(qb).y * hb.y, sb.d, SPECULATIVE);
+            }
+        }
+        // The impulses of the points that were nearly where these are.
+        let flags = gather(w.cflags, c);
+        let was = (flags & TOUCHING) != 0;
+        let is = m.s[0] != NO_POINT;
+        if (any(is || was))
+        {
+            let old1 = load8(w.man, &cs, 4, 1, k);
+            let old2 = load8(w.man, &cs, 4, 2, k);
+            let old3 = load8(w.man, &cs, 4, 3, k);
+            let ps: varying [4]f32x3 = [
+                f32x3(old1.a, old1.b, old1.c),
+                f32x3(old1.e, old1.f, old1.g),
+                f32x3(old2.a, old2.b, old2.c),
+                f32x3(old2.e, old2.f, old2.g),
+            ];
+            let ss: varying [4]f32 = [old1.d, old1.h, old2.d, old2.h];
+            let ls: varying [4]f32 = [old3.a, old3.b, old3.c, old3.d];
+            var l: varying [4]f32 = [0.0, 0.0, 0.0, 0.0];
+            for (i in 0..POINTS)
+            {
+                var near: varying f32 = SAME_POINT * SAME_POINT;
+                for (j in 0..POINTS)
+                {
+                    let o = m.p[i] - ps[j];
+                    let o2 = dot(o, o);
+                    let take = o2 < near && ss[j] != NO_POINT;
+                    near = select(take, o2, near);
+                    l[i] = select(take, ls[j], l[i]);
+                }
+                l[i] = select(m.s[i] != NO_POINT, l[i], 0.0);
+            }
+            store8(
+                w.man,
+                &cs,
+                4,
+                0,
+                k,
+                { a = m.n.x, b = m.n.y, c = m.n.z, d = 0.0, e = d.x, f = d.y, g = d.z, h = 0.0 },
+            );
+            store8(
+                w.man,
+                &cs,
+                4,
+                1,
+                k,
+                {
+                    a = m.p[0].x,
+                    b = m.p[0].y,
+                    c = m.p[0].z,
+                    d = m.s[0],
+                    e = m.p[1].x,
+                    f = m.p[1].y,
+                    g = m.p[1].z,
+                    h = m.s[1],
+                },
+            );
+            store8(
+                w.man,
+                &cs,
+                4,
+                2,
+                k,
+                {
+                    a = m.p[2].x,
+                    b = m.p[2].y,
+                    c = m.p[2].z,
+                    d = m.s[2],
+                    e = m.p[3].x,
+                    f = m.p[3].y,
+                    g = m.p[3].z,
+                    h = m.s[3],
+                },
+            );
+            store8(
+                w.man,
+                &cs,
+                4,
+                3,
+                k,
+                {
+                    a = l[0],
+                    b = l[1],
+                    c = l[2],
+                    d = l[3],
+                    e = select(is, old3.e, 0.0),
+                    f = select(is, old3.f, 0.0),
+                    g = select(is, old3.g, 0.0),
+                    h = select(is, old3.h, 0.0),
+                },
+            );
+        }
+        var state = select(is, select(was, SAME, BEGINS), select(was, ENDS, SAME));
+        if (any(!is))
+        {
+            // Not touching: near enough to keep?
+            let fa = load8(w.fat, &side_a, 1, 0, k);
+            var meet: varying bool = true;
+            let fb = load8(w.fat, &side_b, 1, 0, k);
+            meet = fa.a <= fb.e
+                && fa.e >= fb.a
+                && fa.b <= fb.f
+                && fa.f >= fb.b
+                && fa.c <= fb.g
+                && fa.g >= fb.c;
+            state = select(is || meet, state, PARTS);
+        }
+        if (k < n) { w.status[w.list_base[kind] + at + k] = state; }
+    }
+}
+
+const SAME_POINT: f32 = 0.02;   // a point this near an old one is that one

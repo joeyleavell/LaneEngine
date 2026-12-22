@@ -1,0 +1,876 @@
+// eng.physics: the world's data, and what a game calls to fill and read it.
+//
+// A body is a row: pose, motion, shape and material, each a Row of 8 floats
+// (rows.lane) at the body's slot, where it stays for life. Everything is
+// allocated by make; nothing is after that. See README.md for the design.
+
+import std.mem;
+import std.cpu;
+import eng.collision;
+
+// A body: a slot and a generation, so that a removed body's handle is refused.
+pub packed struct Body : u32 { slot: u20, gen: u12 }
+
+pub const NO_BODY: Body = Body{ slot = 0xFFFFF, gen = 0 };
+pub const NONE: u32 = 0xFFFFFFFF;
+
+pub enum Motion : u8 { fixed, kinematic, dynamic }
+
+pub enum ShapeKind : u8 { sphere, capsule, box }
+
+pub struct Shape
+{
+    kind: ShapeKind = .box,
+    half: f32x3,   // box: half extents; capsule: y is half the distance between its ends' centres
+    radius: f32 = 0.0,   // sphere, capsule
+}
+
+pub fn sphere(radius: f32) -> Shape
+{
+    return { kind = .sphere, half = f32x3(0.0), radius = max(radius, 1.0e-3) };
+}
+
+// Along its own Y: `half` from its centre to each end's centre.
+pub fn capsule(half: f32, radius: f32) -> Shape
+{
+    return {
+        kind = .capsule,
+        half = f32x3(0.0, max(half, 0.0), 0.0),
+        radius = max(radius, 1.0e-3),
+    };
+}
+
+pub fn box(half: f32x3) -> Shape
+{
+    return { kind = .box, half = max(half, f32x3(1.0e-3)), radius = 0.0 };
+}
+
+pub struct BodyDesc
+{
+    motion: Motion = .dynamic,
+    shape: Shape,
+    position: f32x3,
+    rotation: f32x4,                 // none (all 0): upright
+    velocity: f32x3,
+    spin: f32x3,                     // radians a second, about the world's axes
+    mass: f32 = 0.0,                 // kg; 0: from the density
+    density: f32 = 1000.0,           // kg/m3
+    friction: f32 = 0.5,             // two bodies: the root of the product
+    restitution: f32 = 0.0,          // two bodies: the larger
+    gravity: f32 = 1.0,              // times the world's
+    linear_damping: f32 = 0.05,      // of the speed, a second
+    angular_damping: f32 = 0.05,
+    layers: u32 = collision.SOLID,   // what it is
+    mask: u32 = 0xFFFFFFFF,          // what it touches: both must want the other
+    sensor: bool = false,            // events, but no push
+    asleep: bool = false,
+    can_sleep: bool = true,
+    owner: u32 = 0,                  // the caller's (an entity), given back with hits and events
+}
+
+pub const EARTH: f32x3 = f32x3(0.0, -9.81, 0.0);
+
+pub struct Desc
+{
+    bodies: u32 = 1024,           // most bodies, the level's boxes, spheres and capsules included
+    contacts: u32 = 0,            // most pairs near each other; 0: 16 a body
+    triangles: u32 = 0,           // most level triangles near bodies; 0: 32 a body, 16384 at least
+    gravity: f32x3,               // m/s2: see EARTH
+    substeps: u32 = 4,            // solver steps a step: 4 at 60 Hz, 2 at 120 Hz
+    sleeping: bool = true,
+    ground_friction: f32 = 0.5,   // the level's
+    ground_restitution: f32 = 0.0,
+}
+
+pub enum EventKind : u8 { begin, end }
+
+// Two bodies began or stopped touching in the last step.
+pub struct Event
+{
+    kind: EventKind,
+    sensor: bool,
+    a: Body,        // a's normal points at b
+    b: Body,        // NO_BODY: the level
+    prim: u32,      // the level's primitive, or NONE
+    point: f32x3,   // begin: where
+    normal: f32x3,
+    speed: f32,     // begin: how fast they came together, m/s
+}
+
+// How the last step went.
+pub struct Stats
+{
+    bodies: u32,
+    awake: u32,
+    pairs: u32,         // near each other, one of them awake
+    touching: u32,      // constraints solved
+    colors: u32,
+    overflow: u32,      // constraints no colour had room for, solved one after another
+    near: u32,          // level triangles near bodies
+    dropped: u32,       // pairs lost because `contacts` or `triangles` was full, since make
+    swept: u32,         // fast bodies swept against what stands
+    events_lost: u32,   // events past the room for them, last step
+    // Nanoseconds.
+    broad: u64,
+    narrow: u64,
+    prepare: u64,
+    solve: u64,
+    finish: u64,
+    sleep: u64,
+}
+
+// Contacts by the shapes that meet: each kind has its own kernel. Pairs of
+// bodies are in a list a kind; the triangles' are ground.lane's.
+pub const KINDS: u32 = 5;
+const SPHERE_SPHERE: u32 = 0;
+const CAPSULE_ROUND: u32 = 1;   // a capsule against a sphere or a capsule
+const SPHERE_BOX: u32 = 2;
+const CAPSULE_BOX: u32 = 3;
+const BOX_BOX: u32 = 4;
+const SPHERE_TRI: u32 = 5;
+const CAPSULE_TRI: u32 = 6;
+const BOX_TRI: u32 = 7;
+
+// Graph colours: constraints of one colour share no moving body. The last
+// holds what found no colour, solved in order on one thread.
+const COLORS: u32 = 48;
+const OVERFLOW: u32 = 47;
+const NO_COLOR: u32 = 0xFF;
+
+// Contact flags.
+const TOUCHING: u32 = 1;
+const SENSOR: u32 = 2;
+const LISTED: u32 = 4;   // in its kind's list: one of its bodies is awake
+const TRI: u32 = 8;      // b is a level primitive
+const ALONE: u32 = 16;   // one of its bodies is not dynamic
+const FLIP: u32 = 32;    // ALONE, and a is the one that is not
+
+// Body flags.
+const LIVE: u32 = 1;
+const DYNAMIC: u32 = 2;
+const KINEMATIC: u32 = 4;
+const IS_SENSOR: u32 = 8;
+const CAN_SLEEP: u32 = 16;
+const MOVED: u32 = 32;   // its fat box is new: it may have new pairs
+const LEVEL: u32 = 64;   // one of the level's boxes, spheres and capsules
+
+const LOOK: u32 = 128;   // the same, for the level's triangles
+
+const MARGIN: f32 = 0.05;        // a fat box is this much larger than its body
+const SPECULATIVE: f32 = 0.02;   // contacts start this far apart
+const SLOP: f32 = 0.005;         // depth contacts keep, so that they hold
+
+pub struct World
+{
+    // Settings, free to change between steps.
+    gravity: f32x3,
+    substeps: u32,
+    sleeping: bool,
+    pool: *cpu.Pool,   // null: one thread
+    threads: u32,
+
+    cap: u32,
+    contact_cap: u32,
+    tick: u64,
+    stats: Stats,
+    level: *const collision.Level,
+    ground_friction: f32,
+    ground_restitution: f32,
+
+    // Bodies, by slot. The row past the last (`cap`) is a body no one has:
+    // blocks with fewer than 8 constraints are filled up with it.
+    high: u32,           // slots handed out at some time
+    free_count: u32,
+    free: []u32,
+    gen: []u32,
+    flags: []u32,
+    shape_kind: []u32,   // collision's kinds
+    pose: []Row,         // position, bounding radius; rotation
+    motion: []Row,       // velocity, 1 / mass; spin, gravity
+    shape: []Row,        // half extents, radius; 1 / inertia about its own axes, least half width
+    force: []Row,        // until the next step: force, linear damping; torque, angular damping
+    fat: []Row,   // the box pairs are found with: low corner, seconds at rest; high corner, _
+    friction: []f32,
+    restitution: []f32,
+    layers: []u32,
+    mask: []u32,
+    owner: []u32,
+    colors: []u64,       // the colours its constraints use
+    isle: []u32,         // asleep: the next body of the island, round to the first
+    edges: []u32,        // its first contact edge: contact * 2 + side
+    edge_count: []u32,
+
+    // Awake bodies: slots, and each slot's place (NONE: asleep or fixed).
+    awake_count: u32,
+    awake: []u32,
+    awake_at: []u32,
+
+    // Contacts, by slot. The one past the last fills blocks up; after it come
+    // each body's PATCHES with the level's triangles.
+    contact_high: u32,
+    contact_free_count: u32,
+    contact_free: []u32,
+    ca: []u32,      // bodies; cb may be a level primitive (TRI)
+    cb: []u32,
+    ckind: []u32,
+    cflags: []u32,
+    ccolor: []u32,
+    cslot: []u32,   // place in the colour's list
+    cpos: []u32,    // place in the kind's list
+    cmu: []f32,
+    crest: []f32,
+    // 4 rows a contact: normal, _, B from A's centre, _; two points and
+    // their separations; two more; impulses: normal 4, friction 3, twist.
+    man: []Row,
+    next: []u32,   // edges: contact * 2 + side
+    prev: []u32,
+    // Awake contacts by kind, in slices of one array.
+    list: [5][]u32,
+    list_count: [5]u32,
+    list_base: [5]u32,
+    status: []u32,    // by place in the lists: what the narrow phase found
+    changed: []u32,   // contact | what changed << 28
+
+    // Constraints by colour: lists of contacts, two bodies and one apart.
+    color: [96][]u32,   // colour * 2 + (0: two moving bodies, 1: one)
+    color_count: [96]u32,
+
+    // The pairs that have a contact: open addressing, keys + 1.
+    pairs: []u64,
+    pair_mask: u32,
+
+    // Broad phase.
+    grid: HashGrid,    // awake bodies
+    still: HashGrid,   // sleeping and fixed bodies
+    still_dirty: bool,
+    grid_dirty: bool,
+    cell: f32,
+    sizes: [64]u32,    // bodies by the size of their bounds, a quarter of an octave each
+    moved: []u32,
+    moved_count: u32,
+    found: []u64,
+    found_count: u32,
+    sort: []u64,
+    scratch: []u32,    // slots: a grid's bodies, islands
+    parent: []u32,
+
+    // The level: each primitive's body (not triangles) and edges (triangles).
+    prim_body: []u32,
+    prim_edges: []u32,
+    prim_count: u32,
+    // The triangles near each awake body (ground.lane): spans of near[span_side].
+    near: [2][]u32,
+    near_used: u32,
+    span_side: u32,
+    span_first: []u32,
+    span_count: []u32,
+
+    // The solver's rows: by place among the awake, then one that fills up
+    // blocks (PAD) and one that is what does not move.
+    vel: []Row,             // velocity, _; spin, _
+    start: []Row,           // velocities before the substep's impulses
+    delta: []Row,           // moved this step: position, _; rotation vector, _
+    accel: []Row,           // acceleration, linear damping; angular, angular damping
+    inertia: []Row,         // the inverse, about the world's axes: xx yy zz xy xz yz, 1 / mass
+    blocks: []Block,
+    block_count: u32,
+    block_from: []u32,      // the colour list, and its place there
+    block_at: []u32,
+    color_first: [49]u32,   // blocks of colour c: first[c]..first[c + 1]
+    color_alone: [48]u32,   // from here on they are of one body
+    soft: Softness,
+    soft_ground: Softness,
+    h: f32,
+    dt: f32,
+    any_bounce: u32,
+    ready: u32,             // awake bodies at rest long enough
+    fast_count: u32,
+
+    events: []Event,
+    event_count: u32,
+
+    jobs: Jobs,
+}
+
+// ---------------------------------------------------------------------------
+// Making one
+
+// Everything the world will use. A world is about 1.1 KB a body and 300
+// bytes a pair.
+pub fn make(arena: *mem.Arena, desc: Desc) -> World
+{
+    let cap = clamp(desc.bodies, 8, 0xFFFF0);
+    let cc = max(select(desc.contacts == 0, cap * 16, desc.contacts), 64);
+    let n = u64(cap) + 1;
+    let c = u64(cc) + 1;
+    let t = c + n * u64(PATCHES);
+    let s = u64(cap) + 2;
+    var w: World = undefined;
+    zero(&w);
+    w.gravity = desc.gravity;
+    w.substeps = clamp(desc.substeps, 1, 16);
+    w.sleeping = desc.sleeping;
+    w.pool = null;
+    w.threads = 1;
+    w.cap = cap;
+    w.contact_cap = cc;
+    w.level = null;
+    w.ground_friction = desc.ground_friction;
+    w.ground_restitution = desc.ground_restitution;
+    w.free = mem.alloc(arena, u32, n);
+    w.gen = mem.alloc(arena, u32, n);
+    w.flags = mem.alloc(arena, u32, n);
+    w.shape_kind = mem.alloc(arena, u32, n);
+    w.pose = rows(arena, n);
+    w.motion = rows(arena, n);
+    w.shape = rows(arena, n);
+    w.force = rows(arena, n);
+    w.fat = rows(arena, n);
+    w.friction = mem.alloc(arena, f32, n);
+    w.restitution = mem.alloc(arena, f32, n);
+    w.layers = mem.alloc(arena, u32, n);
+    w.mask = mem.alloc(arena, u32, n);
+    w.owner = mem.alloc(arena, u32, n);
+    w.colors = mem.alloc(arena, u64, n);
+    w.isle = mem.alloc(arena, u32, n);
+    w.edges = mem.alloc(arena, u32, n);
+    w.edge_count = mem.alloc(arena, u32, n);
+    w.awake = mem.alloc(arena, u32, n + 8);
+    w.awake_at = mem.alloc(arena, u32, n);
+    w.contact_free = mem.alloc(arena, u32, c);
+    w.ca = mem.alloc(arena, u32, t);
+    w.cb = mem.alloc(arena, u32, t);
+    w.ckind = mem.alloc(arena, u32, c);
+    w.cflags = mem.alloc(arena, u32, t);
+    w.ccolor = mem.alloc(arena, u32, t);
+    w.cslot = mem.alloc(arena, u32, t);
+    w.cpos = mem.alloc(arena, u32, c);
+    w.cmu = mem.alloc(arena, f32, t);
+    w.crest = mem.alloc(arena, f32, t);
+    w.man = rows(arena, t * 4);
+    w.next = mem.alloc(arena, u32, c * 2);
+    w.prev = mem.alloc(arena, u32, c * 2);
+    for (k in 0..KINDS) { w.list[k] = mem.alloc(arena, u32, c); }
+    w.status = mem.alloc(arena, u32, c + 8);
+    w.changed = mem.alloc(arena, u32, c);
+    // A colour holds each body once.
+    for (k in 0..COLORS)
+    {
+        let room = select(k == OVERFLOW, t, n);
+        w.color[k * 2] = mem.alloc(arena, u32, room);
+        w.color[k * 2 + 1] = mem.alloc(arena, u32, room);
+    }
+    var slots: u32 = 64;
+    while (slots < cc * 2) { slots *= 2; }
+    w.pairs = mem.alloc(arena, u64, u64(slots));
+    w.pair_mask = slots - 1;
+    w.grid = make_hash_grid(arena, cap);
+    w.still = make_hash_grid(arena, cap);
+    w.still_dirty = true;
+    w.grid_dirty = true;
+    w.cell = 1.0;
+    w.moved = mem.alloc(arena, u32, n);
+    w.found = mem.alloc(arena, u64, c);
+    w.sort = mem.alloc(arena, u64, c);
+    w.scratch = mem.alloc(arena, u32, n * 2);
+    w.parent = mem.alloc(arena, u32, n);
+    let triangles = u64(select(desc.triangles == 0, max(cap * 32, 16384), desc.triangles));
+    w.near[0] = mem.alloc(arena, u32, triangles);
+    w.near[1] = mem.alloc(arena, u32, triangles);
+    w.span_first = mem.alloc(arena, u32, n);
+    w.span_count = mem.alloc(arena, u32, n);
+    w.vel = rows(arena, s);
+    w.start = rows(arena, s);
+    w.delta = rows(arena, s);
+    w.accel = rows(arena, s);
+    w.inertia = rows(arena, s);
+    // Full blocks but for one a list; the overflow's hold one contact each.
+    let blocks = t / 4 + u64(COLORS * 2);
+    w.blocks = mem.alloc(arena, Block, blocks);
+    w.block_from = mem.alloc(arena, u32, blocks);
+    w.block_at = mem.alloc(arena, u32, blocks);
+    w.events = mem.alloc(arena, Event, u64(cap) * 4);
+    for (i in 0..n)
+    {
+        w.awake_at[i] = NONE;
+        w.edges[i] = NONE;
+        w.gen[i] = 1;
+    }
+    // The body and the contact that fill blocks up.
+    w.pose[cap].v[7] = 1.0;
+    w.awake_at[cap] = cap;
+    for (i in 0..t) { w.ccolor[i] = NO_COLOR; }
+    w.ca[cc] = cap;
+    w.cb[cc] = cap;
+    for (k in 0..u32(2))
+    {
+        w.man[cc * 4 + 1 + k].v[3] = NO_POINT;
+        w.man[cc * 4 + 1 + k].v[7] = NO_POINT;
+    }
+    w.man[cc * 4].v[1] = 1.0;
+    return w;
+}
+
+fn zero(w: *World)
+{
+    let bytes = slice(ptr_cast(u8, w), size_of(World));
+    for (i in 0..len(bytes)) { bytes[i] = 0; }
+}
+
+// Rows on a 32-byte boundary, so that none straddles two cache lines.
+fn rows(arena: *mem.Arena, n: u64) -> []Row
+{
+    let over = arena.used % 32;
+    if (over != 0) { mem.alloc(arena, u8, 32 - over); }
+    return mem.alloc(arena, Row, n);
+}
+
+// Steps from now on use `threads` of the pool's threads, the caller's
+// included (as many as the pool was made with, or fewer; 1 or no pool: only
+// the caller's). The results are the same bits.
+pub fn use_pool(w: *World, pool: *cpu.Pool, threads: u32)
+{
+    w.pool = pool;
+    w.threads = select(pool == null, u32(1), max(threads, 1));
+}
+
+// ---------------------------------------------------------------------------
+// Bodies
+
+fn put3(r: *Row, at: u32, v: f32x3)
+{
+    r.v[at] = v.x;
+    r.v[at + 1] = v.y;
+    r.v[at + 2] = v.z;
+}
+
+fn get3(r: *const Row, at: u32) -> f32x3 { return f32x3(r.v[at], r.v[at + 1], r.v[at + 2]); }
+
+fn unit_quat(q: f32x4) -> f32x4
+{
+    let l2 = dot(q, q);
+    if (!(l2 > 1.0e-12)) { return f32x4(0.0, 0.0, 0.0, 1.0); }
+    return q / sqrt(l2);
+}
+
+pub fn turn(q: f32x4, v: f32x3) -> f32x3
+{
+    let t = cross(q.xyz, v) * 2.0;
+    return v + t * q.w + cross(q.xyz, t);
+}
+
+pub fn unturn(q: f32x4, v: f32x3) -> f32x3 { return turn(f32x4(-q.xyz, q.w), v); }
+
+// (mass, inertia about its own axes) of a shape at `density`.
+pub fn mass_of(s: Shape, density: f32) -> (f32, f32x3)
+{
+    let pi: f32 = 3.14159265;
+    switch (s.kind)
+    {
+        case .sphere:
+        {
+            let m = density * 4.0 / 3.0 * pi * s.radius * s.radius * s.radius;
+            return (m, f32x3(0.4 * m * s.radius * s.radius));
+        }
+        case .capsule:
+        {
+            let r = s.radius;
+            let l = s.half.y * 2.0;
+            let mc = density * pi * r * r * l;
+            let ms = density * 4.0 / 3.0 * pi * r * r * r;
+            let along = mc * r * r * 0.5 + ms * 0.4 * r * r;
+            let across = mc * (l * l / 12.0 + r * r * 0.25)
+                + ms * (0.4 * r * r + l * l * 0.25 + 0.375 * l * r);
+            return (mc + ms, f32x3(across, along, across));
+        }
+        case .box:
+        {
+            let m = density * 8.0 * s.half.x * s.half.y * s.half.z;
+            let q = s.half * s.half;
+            return (m, f32x3(q.y + q.z, q.x + q.z, q.x + q.y) * (m / 3.0));
+        }
+    }
+}
+
+fn kind_of(k: ShapeKind) -> u32
+{
+    switch (k)
+    {
+        case .sphere: { return collision.SPHERE; }
+        case .capsule: { return collision.CAPSULE; }
+        case .box: { return collision.BOX; }
+    }
+}
+
+// Adds a body: NO_BODY when the world is full.
+pub fn add_body(w: *World, d: BodyDesc) -> Body
+{
+    var i: u32 = 0;
+    if (w.free_count > 0)
+    {
+        w.free_count -= 1;
+        i = w.free[w.free_count];
+    }
+    else
+    {
+        if (w.high >= w.cap) { return NO_BODY; }
+        i = w.high;
+        w.high += 1;
+    }
+    w.stats.bodies += 1;
+    var s = d.shape;
+    if (s.kind != .box) { s.radius = max(s.radius, 1.0e-3); }
+    if (s.kind == .sphere) { s.half = f32x3(0.0); }
+    if (s.kind == .capsule) { s.half = f32x3(0.0, max(s.half.y, 0.0), 0.0); }
+    if (s.kind == .box)
+    {
+        s.half = max(s.half, f32x3(1.0e-3));
+        s.radius = 0.0;
+    }
+    var f = LIVE;
+    if (d.motion == .dynamic) { f |= DYNAMIC; }
+    if (d.motion == .kinematic) { f |= KINEMATIC; }
+    if (d.sensor) { f |= IS_SENSOR; }
+    if (d.can_sleep) { f |= CAN_SLEEP; }
+    w.flags[i] = f;
+    w.shape_kind[i] = kind_of(s.kind);
+    let bound = sqrt(dot(s.half, s.half)) + s.radius;
+    put3(&w.pose[i], 0, d.position);
+    w.pose[i].v[3] = bound;
+    let q = unit_quat(d.rotation);
+    w.pose[i].v[4] = q.x;
+    w.pose[i].v[5] = q.y;
+    w.pose[i].v[6] = q.z;
+    w.pose[i].v[7] = q.w;
+    let moves = d.motion != .fixed;
+    put3(&w.motion[i], 0, select(moves, d.velocity, f32x3(0.0)));
+    put3(&w.motion[i], 4, select(moves, d.spin, f32x3(0.0)));
+    w.motion[i].v[3] = 0.0;
+    w.motion[i].v[7] = d.gravity;
+    put3(&w.shape[i], 0, s.half);
+    w.shape[i].v[3] = s.radius;
+    put3(&w.shape[i], 4, f32x3(0.0));
+    let least = select(s.kind == .box, min(min(s.half.x, s.half.y), s.half.z), s.radius);
+    w.shape[i].v[7] = least;
+    w.force[i] = Row{ v = [0.0, 0.0, 0.0, d.linear_damping, 0.0, 0.0, 0.0, d.angular_damping] };
+    if (d.motion == .dynamic)
+    {
+        var (m, inertia) = mass_of(s, max(d.density, 1.0e-3));
+        if (d.mass > 0.0)
+        {
+            inertia = inertia * (d.mass / m);
+            m = d.mass;
+        }
+        w.motion[i].v[3] = 1.0 / m;
+        put3(&w.shape[i], 4, 1.0 / inertia);
+    }
+    w.friction[i] = max(d.friction, 0.0);
+    w.restitution[i] = clamp(d.restitution, 0.0, 1.0);
+    w.layers[i] = d.layers;
+    w.mask[i] = d.mask;
+    w.owner[i] = d.owner;
+    w.fat[i].v[3] = 0.0;
+    w.colors[i] = 0;
+    w.isle[i] = i;
+    w.edges[i] = NONE;
+    w.edge_count[i] = 0;
+    w.awake_at[i] = NONE;
+    size_changed(w, bound, true);
+    fatten(w, i);
+    if (moves && !d.asleep)
+    {
+        wake_one(w, i);
+    }
+    else
+    {
+        w.still_dirty = true;
+    }
+    return Body{ slot = trunc(u20, i), gen = trunc(u12, w.gen[i]) };
+}
+
+pub fn valid(w: *const World, b: Body) -> bool
+{
+    let i = u32(b.slot);
+    return i < w.high && (w.flags[i] & LIVE) != 0 && w.gen[i] == u32(b.gen);
+}
+
+// The handle of the body in a slot (events and hits already have handles).
+pub fn body_at(w: *const World, slot: u32) -> Body
+{
+    if (slot >= w.high || (w.flags[slot] & LIVE) == 0) { return NO_BODY; }
+    return Body{ slot = trunc(u20, slot), gen = trunc(u12, w.gen[slot]) };
+}
+
+pub fn same(a: Body, b: Body) -> bool { return bitcast(u32, a) == bitcast(u32, b); }
+
+// Removes a body. What it touched wakes, and gets no end events.
+pub fn remove_body(w: *World, b: Body) -> bool
+{
+    if (!valid(w, b)) { return false; }
+    let i = u32(b.slot);
+    wake_slot(w, i);
+    while (w.edges[i] != NONE)
+    {
+        let c = w.edges[i] >> 1;
+        let other = select(w.ca[c] == i, w.cb[c], w.ca[c]);
+        if ((w.cflags[c] & TOUCHING) != 0) { wake_slot(w, other); }
+        destroy_contact(w, c);
+    }
+    if (w.awake_at[i] != NONE)
+    {
+        drop_awake(w, i);
+    }
+    else
+    {
+        w.still_dirty = true;
+    }
+    clear_patches(w, i);
+    w.grid_dirty = true;
+    size_changed(w, w.pose[i].v[3], false);
+    w.flags[i] = 0;
+    w.gen[i] = select(w.gen[i] >= 0xFFE, u32(1), w.gen[i] + 1);
+    w.free[w.free_count] = i;
+    w.free_count += 1;
+    w.stats.bodies -= 1;
+    return true;
+}
+
+pub fn position_of(w: *const World, b: Body) -> f32x3
+{
+    if (!valid(w, b)) { return f32x3(0.0); }
+    return get3(&w.pose[u32(b.slot)], 0);
+}
+
+pub fn rotation_of(w: *const World, b: Body) -> f32x4
+{
+    if (!valid(w, b)) { return f32x4(0.0, 0.0, 0.0, 1.0); }
+    let r = w.pose[u32(b.slot)];
+    return f32x4(r.v[4], r.v[5], r.v[6], r.v[7]);
+}
+
+pub fn velocity_of(w: *const World, b: Body) -> f32x3
+{
+    if (!valid(w, b)) { return f32x3(0.0); }
+    return get3(&w.motion[u32(b.slot)], 0);
+}
+
+pub fn spin_of(w: *const World, b: Body) -> f32x3
+{
+    if (!valid(w, b)) { return f32x3(0.0); }
+    return get3(&w.motion[u32(b.slot)], 4);
+}
+
+pub fn owner_of(w: *const World, b: Body) -> u32
+{
+    if (!valid(w, b)) { return 0; }
+    return w.owner[u32(b.slot)];
+}
+
+// kg; 0 for what does not move by forces.
+pub fn mass(w: *const World, b: Body) -> f32
+{
+    if (!valid(w, b)) { return 0.0; }
+    let im = w.motion[u32(b.slot)].v[3];
+    if (im <= 0.0) { return 0.0; }
+    return 1.0 / im;
+}
+
+pub fn is_awake(w: *const World, b: Body) -> bool
+{
+    return valid(w, b) && w.awake_at[u32(b.slot)] != NONE;
+}
+
+// The velocity of the body's material at a point of the world.
+pub fn velocity_at(w: *const World, b: Body, point: f32x3) -> f32x3
+{
+    return velocity_of(w, b) + cross(spin_of(w, b), point - position_of(w, b));
+}
+
+pub fn set_velocity(w: *World, b: Body, v: f32x3)
+{
+    if (!moves(w, b)) { return; }
+    wake(w, b);
+    put3(&w.motion[u32(b.slot)], 0, v);
+}
+
+pub fn set_spin(w: *World, b: Body, v: f32x3)
+{
+    if (!moves(w, b)) { return; }
+    wake(w, b);
+    put3(&w.motion[u32(b.slot)], 4, v);
+}
+
+// A push at a point of the world, in kg m/s: the velocity changes at once.
+pub fn push(w: *World, b: Body, impulse: f32x3, point: f32x3)
+{
+    if (!valid(w, b) || (w.flags[u32(b.slot)] & DYNAMIC) == 0) { return; }
+    wake(w, b);
+    let i = u32(b.slot);
+    put3(&w.motion[i], 0, get3(&w.motion[i], 0) + impulse * w.motion[i].v[3]);
+    let l = cross(point - get3(&w.pose[i], 0), impulse);
+    put3(&w.motion[i], 4, get3(&w.motion[i], 4) + respond(w, i, l));
+}
+
+// A push through the centre.
+pub fn push_centre(w: *World, b: Body, impulse: f32x3) { push(w, b, impulse, position_of(w, b)); }
+
+// A twist, in kg m2/s.
+pub fn twist(w: *World, b: Body, impulse: f32x3)
+{
+    if (!valid(w, b) || (w.flags[u32(b.slot)] & DYNAMIC) == 0) { return; }
+    wake(w, b);
+    let i = u32(b.slot);
+    put3(&w.motion[i], 4, get3(&w.motion[i], 4) + respond(w, i, impulse));
+}
+
+// The spin an angular impulse gives the body.
+fn respond(w: *const World, i: u32, l: f32x3) -> f32x3
+{
+    let r = w.pose[i];
+    let q = f32x4(r.v[4], r.v[5], r.v[6], r.v[7]);
+    return turn(q, unturn(q, l) * get3(&w.shape[i], 4));
+}
+
+// A force over the next step only, in newtons, at a point of the world.
+pub fn add_force(w: *World, b: Body, force: f32x3, point: f32x3)
+{
+    if (!valid(w, b) || (w.flags[u32(b.slot)] & DYNAMIC) == 0) { return; }
+    wake(w, b);
+    let i = u32(b.slot);
+    put3(&w.force[i], 0, get3(&w.force[i], 0) + force);
+    let t = cross(point - get3(&w.pose[i], 0), force);
+    put3(&w.force[i], 4, get3(&w.force[i], 4) + t);
+}
+
+pub fn add_torque(w: *World, b: Body, torque: f32x3)
+{
+    if (!valid(w, b) || (w.flags[u32(b.slot)] & DYNAMIC) == 0) { return; }
+    wake(w, b);
+    let i = u32(b.slot);
+    put3(&w.force[i], 4, get3(&w.force[i], 4) + torque);
+}
+
+// Puts a body somewhere at once (it does not sweep there). Its velocity stays.
+pub fn place(w: *World, b: Body, position: f32x3, rotation: f32x4)
+{
+    if (!valid(w, b)) { return; }
+    let i = u32(b.slot);
+    wake_touching(w, i);
+    put3(&w.pose[i], 0, position);
+    let q = unit_quat(rotation);
+    w.pose[i].v[4] = q.x;
+    w.pose[i].v[5] = q.y;
+    w.pose[i].v[6] = q.z;
+    w.pose[i].v[7] = q.w;
+    fatten(w, i);
+    if ((w.flags[i] & (DYNAMIC | KINEMATIC)) != 0)
+    {
+        wake_slot(w, i);
+    }
+    else
+    {
+        // A fixed body finds its pairs itself.
+        w.still_dirty = true;
+        note_moved(w, i);
+    }
+    w.grid_dirty = true;
+}
+
+// The angle whose sine and cosine are s and c, both not negative.
+fn angle_of(s: f32, c: f32) -> f32
+{
+    // Halved twice, then a series: under 1e-6 off.
+    var x = s / max(c + sqrt(c * c + s * s), 1.0e-20);
+    x = x / (1.0 + sqrt(1.0 + x * x));
+    let q = x * x;
+    return 4.0 * x * (1.0 - q * (1.0 / 3.0 - q * (0.2 - q * (1.0 / 7.0 - q / 9.0))));
+}
+
+// Moves a kinematic body so that it is at the pose after a step of `dt`,
+// pushing what is in the way.
+pub fn move_to(w: *World, b: Body, position: f32x3, rotation: f32x4, dt: f32)
+{
+    if (!valid(w, b) || (w.flags[u32(b.slot)] & KINEMATIC) == 0 || dt <= 0.0) { return; }
+    let v = (position - position_of(w, b)) / dt;
+    let q0 = rotation_of(w, b);
+    var q1 = unit_quat(rotation);
+    if (dot(q0, q1) < 0.0) { q1 = -q1; }
+    // q1 times q0's inverse, as a rotation vector.
+    let c = f32x4(-q0.xyz, q0.w);
+    let r = f32x4(
+        q1.xyz * c.w + c.xyz * q1.w + cross(q1.xyz, c.xyz),
+        q1.w * c.w - dot(q1.xyz, c.xyz),
+    );
+    let s = sqrt(dot(r.xyz, r.xyz));
+    var spin = f32x3(0.0);
+    if (s > 1.0e-7) { spin = r.xyz * (2.0 * angle_of(s, r.w) / (s * dt)); }
+    let still = dot(v, v) == 0.0 && dot(spin, spin) == 0.0;
+    if (still && w.awake_at[u32(b.slot)] == NONE) { return; }
+    set_velocity(w, b, v);
+    set_spin(w, b, spin);
+}
+
+fn moves(w: *const World, b: Body) -> bool
+{
+    return valid(w, b) && (w.flags[u32(b.slot)] & (DYNAMIC | KINEMATIC)) != 0;
+}
+
+// Wakes a body and all it rests with.
+pub fn wake(w: *World, b: Body)
+{
+    if (!moves(w, b)) { return; }
+    wake_slot(w, u32(b.slot));
+}
+
+// ---------------------------------------------------------------------------
+// Sizes: the grid's cell
+
+fn size_class(r: f32) -> u32
+{
+    // A quarter of an octave each, from 1/64 up.
+    var x = max(r, 0.015625) * 64.0;
+    var e: u32 = 0;
+    while (x >= 2.0 && e < 15)
+    {
+        x *= 0.5;
+        e += 1;
+    }
+    var q: u32 = 0;
+    if (x >= 1.189207) { q = 1; }
+    if (x >= 1.414214) { q = 2; }
+    if (x >= 1.681793) { q = 3; }
+    return e * 4 + q;
+}
+
+// The cell fits all but the largest few bodies (a 64th of them, or 16): those
+// are kept in a list instead, so that one big body does not make every
+// search wide.
+fn size_changed(w: *World, r: f32, added: bool)
+{
+    let k = size_class(r);
+    if (added) { w.sizes[k] += 1; } else { w.sizes[k] -= 1; }
+    var total: u32 = 0;
+    for (i in 0..u32(64)) { total += w.sizes[i]; }
+    let few = max(total / 64, 16);
+    var over: u32 = 0;
+    var top: u32 = 63;
+    while (top > 0 && over + w.sizes[top] <= few)
+    {
+        over += w.sizes[top];
+        top -= 1;
+    }
+    // The class's upper end.
+    var size: f32 = 1.0 / 64.0;
+    for (i in 0..(top + 1) / 4) { size *= 2.0; }
+    let rest = (top + 1) % 4;
+    if (rest == 1) { size *= 1.189207; }
+    if (rest == 2) { size *= 1.414214; }
+    if (rest == 3) { size *= 1.681793; }
+    let cell = 2.0 * (size + MARGIN * 2.0);
+    if (cell != w.cell)
+    {
+        w.cell = cell;
+        w.grid_dirty = true;
+        w.still_dirty = true;
+    }
+}

@@ -1,0 +1,562 @@
+// eng.physics: bodies against the level's triangles.
+//
+// A body on a mesh touches many triangles, but few surfaces. Each step the
+// triangles near a body (kept while it stays in its fat box) are met one by
+// one, 8 at a time, and the points found are merged into patches: one normal
+// and at most 4 points each, at most PATCHES a body. A patch is a contact
+// like any other from then on. Its slot is the body's own, so the pass runs
+// on any thread; patches keep their slot from step to step by their normals.
+//
+// Which triangles are near is kept as spans of one buffer, copied to the
+// other buffer each step. Where a span lies depends on the threads; what is in
+// it does not.
+
+import std.cpu;
+import eng.collision;
+
+const PATCHES: u32 = 4;
+const GROUND_CHUNK: u32 = 16;      // bodies
+const PAIR_ROOM: u32 = 4096;       // most triangles near one body
+const HIT_ROOM: u32 = 1024;        // pairs met at once, unless one body has more
+const SAME_SURFACE: f32 = 0.985;   // normals within 10 degrees are one patch
+
+fn patch_of(w: *const World, body: u32, k: u32) -> u32
+{
+    return w.contact_cap + 1 + body * PATCHES + k;
+}
+
+fn ground_stage(w: *World)
+{
+    if (w.level == null || w.awake_count == 0) { return; }
+    let helpers = w.jobs.helpers;
+    let from = w.span_side;
+    for (pass in 0..u32(2))
+    {
+        w.near_used = 0;
+        w.span_side = 1 - from;
+        run(w, .spans, 0, (w.awake_count + GROUND_CHUNK - 1) / GROUND_CHUNK);
+        if (u64(w.near_used) <= len(w.near[0])) { break; }
+        // No room for all: which bodies go without must not be the threads'
+        // doing. In order, then.
+        if (pass == 1 || helpers == 0)
+        {
+            w.stats.dropped += w.near_used - trunc(u32, len(w.near[0]));
+            break;
+        }
+        for (k in 0..w.awake_count) { w.flags[w.awake[k]] |= LOOK; }
+        w.jobs.helpers = 0;
+    }
+    w.jobs.helpers = helpers;
+    w.stats.near = w.near_used;
+    w.stats.pairs += min(w.near_used, trunc(u32, len(w.near[0])));
+    run(w, .ground, 0, (w.awake_count + GROUND_CHUNK - 1) / GROUND_CHUNK);
+}
+
+// The triangles near each body: from the level where its fat box is new,
+// else as they were.
+fn spans_chunk(w: *World, chunk: u32)
+{
+    var found: [4096]u32 = undefined;
+    let l = w.level;
+    let to = w.near[w.span_side];
+    let from = w.near[1 - w.span_side];
+    let last = min((chunk + 1) * GROUND_CHUNK, w.awake_count);
+    for (at in chunk * GROUND_CHUNK..last)
+    {
+        let i = w.awake[at];
+        if ((w.flags[i] & DYNAMIC) == 0) { continue; }
+        var n = w.span_count[i];
+        var src = from[0..0];
+        if ((w.flags[i] & LOOK) != 0)
+        {
+            w.flags[i] &= ~LOOK;
+            let lo = get3(&w.fat[i], 0);
+            let hi = get3(&w.fat[i], 4);
+            let all = collision.box_prims(l, lo, hi, collision.BLOCKING & w.mask[i], found[..]);
+            n = 0;
+            for (k in 0..min(all, PAIR_ROOM))
+            {
+                if (l.kind[found[k]] != collision.TRIANGLE) { continue; }
+                found[n] = found[k];
+                n += 1;
+            }
+            src = found[0..n];
+        }
+        else
+        {
+            src = from[w.span_first[i]..w.span_first[i] + n];
+        }
+        var first: u32 = 0;
+        if (n > 0) { first = cpu.atomic_add(&w.near_used, n, .relaxed); }
+        if (u64(first) + u64(n) > len(to))
+        {
+            // Again next step.
+            n = 0;
+            first = 0;
+            w.flags[i] |= LOOK;
+        }
+        for (k in 0..n) { to[first + k] = src[k]; }
+        w.span_first[i] = first;
+        w.span_count[i] = n;
+    }
+}
+
+struct Pairs
+{
+    body: [4096]u32,
+    prim: [4096]u32,
+}
+
+struct Touches
+{
+    // 3 rows each: normal, _; two points and separations; two more.
+    row: [3072]Row,
+    body: [1024]u32,
+    prim: [1024]u32,
+    count: u32,
+}
+
+fn ground_chunk(w: *World, chunk: u32)
+{
+    var pairs: Pairs = undefined;
+    var hits: Touches = undefined;
+    let first = chunk * GROUND_CHUNK;
+    let last = min(first + GROUND_CHUNK, w.awake_count);
+    let near = w.near[w.span_side];
+    for (at in first..last) { w.scratch[at] = 0; }
+    for (kind in SPHERE_TRI..BOX_TRI + 1)
+    {
+        var n: u32 = 0;
+        var from = first;
+        for (at in first..last)
+        {
+            let i = w.awake[at];
+            if ((w.flags[i] & DYNAMIC) == 0 || tri_kind(w, i) != kind) { continue; }
+            let count = min(w.span_count[i], PAIR_ROOM);
+            // Meet those gathered, when with this body's there could be more
+            // hits than room: one body must not cost another its ground.
+            if (n > 0 && n + count > HIT_ROOM)
+            {
+                meet(w, kind, &pairs, n, &hits);
+                patches_of(w, kind, from, at, &hits);
+                n = 0;
+                from = at;
+            }
+            for (k in 0..count)
+            {
+                pairs.body[n + k] = i;
+                pairs.prim[n + k] = near[w.span_first[i] + k];
+            }
+            n += count;
+        }
+        meet(w, kind, &pairs, n, &hits);
+        patches_of(w, kind, from, last, &hits);
+    }
+}
+
+fn tri_kind(w: *const World, i: u32) -> u32
+{
+    if (w.shape_kind[i] == collision.SPHERE) { return SPHERE_TRI; }
+    if (w.shape_kind[i] == collision.CAPSULE) { return CAPSULE_TRI; }
+    return BOX_TRI;
+}
+
+fn meet(w: *const World, kind: u32, pairs: *Pairs, n: u32, hits: *Touches)
+{
+    hits.count = 0;
+    if (n == 0) { return; }
+    let m = close_ones(w, pairs, n);
+    for (at in 0..m step W)
+    {
+        if (kind == SPHERE_TRI)
+        {
+            meet_eight(SPHERE_TRI, w, pairs, at, m, hits);
+        }
+        else if (kind == CAPSULE_TRI)
+        {
+            meet_eight(CAPSULE_TRI, w, pairs, at, m, hits);
+        }
+        else
+        {
+            meet_eight(BOX_TRI, w, pairs, at, m, hits);
+        }
+    }
+}
+
+// Keeps the pairs that may touch: by the body's box now, and by how far it
+// reaches along the triangle's normal. Returns how many.
+spmd fn close_ones(w: uniform *const World, pairs: uniform *Pairs, n: uniform u32) -> uniform u32
+{
+    let l = w.level;
+    var m: uniform u32 = 0;
+    foreach (k in 0..n)
+    {
+        let i = pairs.body[k];
+        let p = pairs.prim[k];
+        let pose = gather(w.pose, i);
+        let s = gather(w.shape, i);
+        let x = f32x3(pose.v[0], pose.v[1], pose.v[2]);
+        let r = axes_of(f32x4(pose.v[4], pose.v[5], pose.v[6], pose.v[7]));
+        let a = gather(l.a, p) - x;
+        let b = gather(l.b, p) - x;
+        let c = gather(l.c, p) - x;
+        let hx = r.x * s.v[0];
+        let hy = r.y * s.v[1];
+        let hz = r.z * s.v[2];
+        let e = abs(hx) + abs(hy) + abs(hz) + f32x3(s.v[3] + SPECULATIVE);
+        let lo = min(min(a, b), c);
+        let hi = max(max(a, b), c);
+        let g = cross(b - a, c - a);
+        let len2 = dot(g, g);
+        let reach = abs(dot(g, hx)) + abs(dot(g, hy)) + abs(dot(g, hz));
+        let away = abs(dot(g, a)) - reach;
+        let skin = s.v[3] + SPECULATIVE;
+        let on = lo.x <= e.x
+            && hi.x >= -e.x
+            && lo.y <= e.y
+            && hi.y >= -e.y
+            && lo.z <= e.z
+            && hi.z >= -e.z
+            && len2 > 1.0e-14
+            && (away <= 0.0 || away * away <= skin * skin * len2);
+        let one = select(on, u32(1), u32(0));
+        // Never past what was read.
+        let slot = m + prefix_add(one);
+        if (on)
+        {
+            scatter(pairs.body[..], slot, i);
+            scatter(pairs.prim[..], slot, p);
+        }
+        m += reduce_add(one);
+    }
+    return m;
+}
+
+spmd fn meet_eight(
+    comptime kind: u32,
+    w: uniform *const World,
+    pairs: uniform *const Pairs,
+    at: uniform u32,
+    n: uniform u32,
+    hits: uniform *Touches,
+)
+{
+    var bodies: uniform Idx = undefined;
+    var prims: uniform Idx = undefined;
+    for (k in 0..W)
+    {
+        let on = at + k < n;
+        bodies.v[k] = pairs.body[select(on, at + k, at)];
+        prims.v[k] = pairs.prim[select(on, at + k, at)];
+    }
+    foreach (k in 0..W)
+    {
+        let pa = load8(w.pose, &bodies, 1, 0, k);
+        let sa = load8(w.shape, &bodies, 1, 0, k);
+        let x = f32x3(pa.a, pa.b, pa.c);
+        let q = f32x4(pa.e, pa.f, pa.g, pa.h);
+        let h = f32x3(sa.a, sa.b, sa.c);
+        let p = prims.v[k];
+        let tri = tri_of(w, p, x);
+        var m: varying Manifold = undefined;
+        comptime if (kind == BOX_TRI)
+        {
+            m = box_tri(axes_of(q), h, tri, SPECULATIVE);
+        }
+        else
+        {
+            var u = f32x3(0.0);
+            comptime if (kind == CAPSULE_TRI) { u = axes_of(q).y * h.y; }
+            m = round_tri(u, sa.d, tri, SPECULATIVE);
+        }
+        let is = at + k < n && m.s[0] != NO_POINT;
+        let one = select(is, u32(1), u32(0));
+        let slot = hits.count + prefix_add(one);
+        if (is && slot < HIT_ROOM)
+        {
+            let r0 = Row{ v = [m.n.x, m.n.y, m.n.z, 0.0, 0.0, 0.0, 0.0, 0.0] };
+            let r1 = Row{
+                v = [m.p[0].x, m.p[0].y, m.p[0].z, m.s[0], m.p[1].x, m.p[1].y, m.p[1].z, m.s[1]],
+            };
+            let r2 = Row{
+                v = [m.p[2].x, m.p[2].y, m.p[2].z, m.s[2], m.p[3].x, m.p[3].y, m.p[3].z, m.s[3]],
+            };
+            scatter(hits.row[..], slot * 3, r0);
+            scatter(hits.row[..], slot * 3 + 1, r1);
+            scatter(hits.row[..], slot * 3 + 2, r2);
+            scatter(hits.body[..], slot, bodies.v[k]);
+            scatter(hits.prim[..], slot, p);
+        }
+        hits.count = min(hits.count + reduce_add(one), HIT_ROOM);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Patches
+
+const POINT_ROOM: u32 = 24;
+
+struct Patch
+{
+    n: f32x3,
+    prim: u32,
+    deep: f32,   // the least separation: whose normal and triangle it has
+    count: u32,
+    p: [24]f32x3,
+    s: [24]f32,
+}
+
+fn add_point(x: *Patch, p: f32x3, s: f32)
+{
+    for (k in 0..x.count)
+    {
+        let d = x.p[k] - p;
+        if (dot(d, d) < 1.0e-6)
+        {
+            x.s[k] = min(x.s[k], s);
+            return;
+        }
+    }
+    if (x.count == POINT_ROOM) { four_points(x); }
+    x.p[x.count] = p;
+    x.s[x.count] = s;
+    x.count += 1;
+}
+
+// The 4 of a patch's points that hold it best: the deepest, the farthest from
+// it, and the farthest to either side of the line between them.
+fn four_points(x: *Patch)
+{
+    if (x.count <= 4) { return; }
+    var a: u32 = 0;
+    for (k in 1..x.count) { if (x.s[k] < x.s[a]) { a = k; } }
+    var b = a;
+    var most: f32 = 0.0;
+    for (k in 0..x.count)
+    {
+        let d = x.p[k] - x.p[a];
+        if (dot(d, d) > most)
+        {
+            most = dot(d, d);
+            b = k;
+        }
+    }
+    let side = cross(x.n, x.p[b] - x.p[a]);
+    var c = a;
+    var d = a;
+    var left: f32 = 1.0e-6;
+    var right: f32 = -1.0e-6;
+    for (k in 0..x.count)
+    {
+        let t = dot(x.p[k] - x.p[a], side);
+        if (t > left)
+        {
+            left = t;
+            c = k;
+        }
+        if (t < right)
+        {
+            right = t;
+            d = k;
+        }
+    }
+    let ids: [4]u32 = [a, b, c, d];
+    var p: [4]f32x3 = undefined;
+    var s: [4]f32 = undefined;
+    var n: u32 = 0;
+    for (k in 0..u32(4))
+    {
+        if (k > 0 && ids[k] == a) { continue; }
+        p[n] = x.p[ids[k]];
+        s[n] = x.s[ids[k]];
+        n += 1;
+    }
+    for (k in 0..n)
+    {
+        x.p[k] = p[k];
+        x.s[k] = s[k];
+    }
+    x.count = n;
+}
+
+// Bodies from..to's hits (of one kind of shape, bodies in order) as patches.
+fn patches_of(w: *World, kind: u32, from: u32, to: u32, hits: *const Touches)
+{
+    var h: u32 = 0;
+    for (at in from..to)
+    {
+        let i = w.awake[at];
+        if ((w.flags[i] & DYNAMIC) == 0 || tri_kind(w, i) != kind) { continue; }
+        var ps: [4]Patch = undefined;
+        var n: u32 = 0;
+        while (h < hits.count && hits.body[h] == i)
+        {
+            let normal = get3(&hits.row[h * 3], 0);
+            var best: u32 = NONE;
+            var most: f32 = select(n < PATCHES, SAME_SURFACE, -2.0);
+            for (k in 0..n)
+            {
+                let c = dot(ps[k].n, normal);
+                if (c > most)
+                {
+                    most = c;
+                    best = k;
+                }
+            }
+            if (best == NONE)
+            {
+                best = n;
+                n += 1;
+                ps[best].count = 0;
+                ps[best].deep = NO_POINT;
+            }
+            let x = &ps[best];
+            for (k in 0..POINTS)
+            {
+                let r = &hits.row[h * 3 + 1 + k / 2];
+                let s = r.v[(k % 2) * 4 + 3];
+                if (s == NO_POINT) { continue; }
+                add_point(x, get3(r, (k % 2) * 4), s);
+                if (s < x.deep)
+                {
+                    x.deep = s;
+                    x.n = normal;
+                    x.prim = hits.prim[h];
+                }
+            }
+            h += 1;
+        }
+        keep_patches(w, at, i, ps[0..n]);
+    }
+}
+
+// Puts a body's patches in its slots: each where the one with its normal was.
+fn keep_patches(w: *World, at: u32, i: u32, ps: []Patch)
+{
+    var used: u32 = 0;
+    var slot: [4]u32 = [NONE, NONE, NONE, NONE];
+    let n = trunc(u32, len(ps));
+    for (j in 0..n)
+    {
+        var most: f32 = 0.9;
+        for (k in 0..PATCHES)
+        {
+            let c = patch_of(w, i, k);
+            if ((used & (u32(1) << k)) != 0 || (w.cflags[c] & TOUCHING) == 0) { continue; }
+            let d = dot(get3(&w.man[c * 4], 0), ps[j].n);
+            if (d > most)
+            {
+                most = d;
+                slot[j] = k;
+            }
+        }
+        if (slot[j] != NONE) { used |= u32(1) << slot[j]; }
+    }
+    // What is new takes a slot no one had, or else one just left.
+    for (j in 0..n)
+    {
+        if (slot[j] != NONE) { continue; }
+        for (left in 0..u32(2))
+        {
+            for (k in 0..PATCHES)
+            {
+                if (slot[j] != NONE || (used & (u32(1) << k)) != 0) { continue; }
+                let old = (w.cflags[patch_of(w, i, k)] & TOUCHING) != 0;
+                if (old && left == 0) { continue; }
+                slot[j] = k;
+                used |= u32(1) << k;
+            }
+        }
+    }
+    var news: u32 = 0;
+    for (k in 0..PATCHES)
+    {
+        let was = (w.cflags[patch_of(w, i, k)] & TOUCHING) != 0;
+        let is = (used & (u32(1) << k)) != 0;
+        if (is && !was) { news |= BEGINS << (k * 2); }
+        if (was && !is) { news |= ENDS << (k * 2); }
+    }
+    w.scratch[at] = news;
+    for (j in 0..n) { write_patch(w, patch_of(w, i, slot[j]), &ps[j]); }
+}
+
+fn write_patch(w: *World, c: u32, x: *Patch)
+{
+    four_points(x);
+    let was = (w.cflags[c] & TOUCHING) != 0;
+    var old: [2]Row = [w.man[c * 4 + 1], w.man[c * 4 + 2]];
+    var push = w.man[c * 4 + 3];
+    var l: [4]f32 = [0.0, 0.0, 0.0, 0.0];
+    for (k in 0..x.count)
+    {
+        var near: f32 = SAME_POINT * SAME_POINT;
+        for (j in 0..POINTS)
+        {
+            let r = &old[j / 2];
+            let d = get3(r, (j % 2) * 4) - x.p[k];
+            if (was && r.v[(j % 2) * 4 + 3] != NO_POINT && dot(d, d) < near)
+            {
+                near = dot(d, d);
+                l[k] = push.v[j];
+            }
+        }
+    }
+    w.cb[c] = x.prim;
+    put3(&w.man[c * 4], 0, x.n);
+    for (k in 0..POINTS)
+    {
+        let r = &w.man[c * 4 + 1 + k / 2];
+        let on = k < x.count;
+        put3(r, (k % 2) * 4, select(on, x.p[k], f32x3(0.0)));
+        r.v[(k % 2) * 4 + 3] = select(on, x.s[k], NO_POINT);
+        push.v[k] = l[k];
+        if (!was) { push.v[4 + k] = 0.0; }
+    }
+    w.man[c * 4 + 3] = push;
+}
+
+// Patches that came and went, in the bodies' order.
+fn apply_ground(w: *World)
+{
+    if (w.level == null) { return; }
+    // Beginning a contact here wakes no one.
+    for (at in 0..w.awake_count)
+    {
+        let news = w.scratch[at];
+        if (news == 0) { continue; }
+        let i = w.awake[at];
+        for (k in 0..PATCHES)
+        {
+            let s = (news >> (k * 2)) & 3;
+            if (s == SAME) { continue; }
+            let c = patch_of(w, i, k);
+            if (s == ENDS)
+            {
+                uncolor(w, c);
+                report(w, c, .end);
+                w.cflags[c] = 0;
+                continue;
+            }
+            w.ca[c] = i;
+            w.cflags[c] = TRI | ALONE | TOUCHING;
+            if ((w.flags[i] & IS_SENSOR) != 0) { w.cflags[c] |= SENSOR; }
+            w.ccolor[c] = NO_COLOR;
+            w.cmu[c] = sqrt(w.friction[i] * w.ground_friction);
+            w.crest[c] = max(w.restitution[i], w.ground_restitution);
+            color_contact(w, c);
+            report(w, c, .begin);
+        }
+    }
+}
+
+// A body leaves the world, or its patches do.
+fn clear_patches(w: *World, i: u32)
+{
+    for (k in 0..PATCHES)
+    {
+        let c = patch_of(w, i, k);
+        if ((w.cflags[c] & TOUCHING) != 0) { uncolor(w, c); }
+        w.cflags[c] = 0;
+        w.ccolor[c] = NO_COLOR;
+    }
+}

@@ -1,0 +1,300 @@
+// eng.physics: contacts that begin and end, and bodies that rest and wake.
+//
+// Islands are bodies that touch, through any number of others that move. When
+// every body of one has been at rest for REST_TIME, all of them sleep: off
+// the list of awake bodies, their contacts off the lists the step goes
+// through, impulses kept. The bodies of a sleeping island are linked in a
+// ring, so that waking one wakes all, without a search.
+//
+// All of it runs on one thread, in an order that is a function of the state.
+
+import eng.collision;
+
+const SLEEP_EVERY: u64 = 8;   // steps
+
+// ---------------------------------------------------------------------------
+// Contacts that changed
+
+spmd fn gather_changes(w: uniform *World, kind: uniform u32, n: uniform u32) -> uniform u32
+{
+    let base = w.list_base[kind];
+    let l = w.list[kind];
+    var at: uniform u32 = n;
+    foreach (k in 0..w.list_count[kind])
+    {
+        let s = w.status[base + k];
+        if (any(s != SAME))
+        {
+            let one = select(s != SAME, u32(1), u32(0));
+            let slot = at + prefix_add(one);
+            if (s != SAME) { scatter(w.changed, slot, l[k] | (s << 28)); }
+            at += reduce_add(one);
+        }
+    }
+    return at;
+}
+
+fn apply_changes(w: *World)
+{
+    var n: u32 = 0;
+    for (kind in 0..KINDS) { n = gather_changes(w, kind, n); }
+    w.stats.events_lost = 0;
+    for (k in 0..n)
+    {
+        let c = w.changed[k] & 0x0FFFFFFF;
+        let s = w.changed[k] >> 28;
+        if (s == BEGINS)
+        {
+            w.cflags[c] |= TOUCHING;
+            if ((w.cflags[c] & SENSOR) == 0)
+            {
+                if ((w.flags[w.ca[c]] & DYNAMIC) != 0) { wake_slot(w, w.ca[c]); }
+                if ((w.flags[w.cb[c]] & DYNAMIC) != 0) { wake_slot(w, w.cb[c]); }
+            }
+            color_contact(w, c);
+            report(w, c, .begin);
+            continue;
+        }
+        if ((w.cflags[c] & TOUCHING) != 0)
+        {
+            uncolor(w, c);
+            w.cflags[c] &= ~TOUCHING;
+            report(w, c, .end);
+        }
+        if (s == PARTS) { destroy_contact(w, c); }
+    }
+}
+
+fn report(w: *World, c: u32, kind: EventKind)
+{
+    let tri = (w.cflags[c] & TRI) != 0;
+    let a = w.ca[c];
+    let b = w.cb[c];
+
+    if (u64(w.event_count) >= len(w.events))
+    {
+        w.stats.events_lost += 1;
+        return;
+    }
+    let n = get3(&w.man[c * 4], 0);
+    let r = get3(&w.man[c * 4 + 1], 0);
+    let at = get3(&w.pose[a], 0) + r;
+    var v = get3(&w.motion[a], 0) + cross(get3(&w.motion[a], 4), r);
+    if (!tri)
+    {
+        let s = at - get3(&w.pose[b], 0);
+        v = v - get3(&w.motion[b], 0) - cross(get3(&w.motion[b], 4), s);
+    }
+    w.events[w.event_count] = {
+        kind = kind,
+        sensor = (w.cflags[c] & SENSOR) != 0,
+        a = body_at(w, a),
+        b = select(tri, NO_BODY, body_at(w, select(tri, a, b))),
+        prim = select(tri, b, NONE),
+        point = at,
+        normal = n,
+        speed = max(dot(v, n), 0.0),
+    };
+    w.event_count += 1;
+}
+
+// The last step's events, in a fixed order: valid until the next step.
+pub fn events(w: *const World) -> []const Event { return w.events[0..w.event_count]; }
+
+// ---------------------------------------------------------------------------
+// Waking
+
+// Onto the list of the awake.
+fn wake_one(w: *World, i: u32)
+{
+    if (w.awake_at[i] != NONE) { return; }
+    w.awake_at[i] = w.awake_count;
+    w.awake[w.awake_count] = i;
+    w.awake_count += 1;
+    w.fat[i].v[3] = 0.0;
+    w.isle[i] = i;
+    // Neighbours that slept too are only looked for now.
+    note_moved(w, i);
+    w.grid_dirty = true;
+    w.still_dirty = true;
+    var e = w.edges[i];
+    while (e != NONE)
+    {
+        let c = e >> 1;
+        list_contact(w, c);
+        if ((w.cflags[c] & TOUCHING) != 0) { color_contact(w, c); }
+        e = w.next[e];
+    }
+    for (k in 0..PATCHES)
+    {
+        let c = patch_of(w, i, k);
+        if ((w.cflags[c] & TOUCHING) != 0) { color_contact(w, c); }
+    }
+}
+
+// Wakes a body and its island, or starts its rest anew. A kinematic body
+// wakes what touches it.
+fn wake_slot(w: *World, i: u32)
+{
+    if ((w.flags[i] & (DYNAMIC | KINEMATIC)) == 0) { return; }
+    if (w.awake_at[i] != NONE)
+    {
+        w.fat[i].v[3] = 0.0;
+        return;
+    }
+    var k = i;
+    while (true)
+    {
+        let next = w.isle[k];
+        wake_one(w, k);
+        k = next;
+        if (k == i) { break; }
+    }
+    if ((w.flags[i] & KINEMATIC) != 0) { wake_touching(w, i); }
+}
+
+fn wake_touching(w: *World, i: u32)
+{
+    var e = w.edges[i];
+    while (e != NONE)
+    {
+        let c = e >> 1;
+        let f = w.cflags[c];
+        if ((f & TOUCHING) != 0 && (f & SENSOR) == 0)
+        {
+            let other = select(w.ca[c] == i, w.cb[c], w.ca[c]);
+            if ((w.flags[other] & DYNAMIC) != 0) { wake_slot(w, other); }
+        }
+        e = w.next[e];
+    }
+}
+
+// Off the list of the awake: to sleep, or out of the world.
+fn drop_awake(w: *World, i: u32)
+{
+    let at = w.awake_at[i];
+    w.awake_count -= 1;
+    let last = w.awake[w.awake_count];
+    w.awake[at] = last;
+    w.awake_at[last] = at;
+    w.awake_at[i] = NONE;
+    w.grid_dirty = true;
+    w.still_dirty = true;
+    put3(&w.motion[i], 0, f32x3(0.0));
+    put3(&w.motion[i], 4, f32x3(0.0));
+    let dynamic = (w.flags[i] & DYNAMIC) != 0;
+    var e = w.edges[i];
+    while (e != NONE)
+    {
+        let c = e >> 1;
+        e = w.next[e];
+        if (dynamic) { uncolor(w, c); }
+        let f = w.cflags[c];
+        let other = select(w.ca[c] == i, w.cb[c], w.ca[c]);
+        if (w.awake_at[other] == NONE) { unlist_contact(w, c); }
+    }
+    if (!dynamic) { return; }
+    for (k in 0..PATCHES) { uncolor(w, patch_of(w, i, k)); }
+}
+
+// ---------------------------------------------------------------------------
+// Sleeping
+
+fn root_of(w: *World, i: u32) -> u32
+{
+    var k = i;
+    while (w.parent[k] != k)
+    {
+        w.parent[k] = w.parent[w.parent[k]];
+        k = w.parent[k];
+    }
+    return k;
+}
+
+fn at_rest(w: *const World, i: u32) -> bool
+{
+    if ((w.flags[i] & CAN_SLEEP) == 0) { return false; }
+    return w.fat[i].v[3] >= REST_TIME;
+}
+
+fn is_still(w: *const World, i: u32) -> bool
+{
+    let v = get3(&w.motion[i], 0);
+    let s = get3(&w.motion[i], 4);
+    return dot(v, v) + dot(s, s) == 0.0;
+}
+
+// Puts the islands to sleep whose every body is at rest.
+fn rest(w: *World)
+{
+    if (w.ready == 0) { return; }
+    // By place among the awake. A kinematic body belongs to no island.
+    let n = w.awake_count;
+    var moving = false;
+    for (k in 0..n)
+    {
+        w.parent[k] = k;
+        let i = w.awake[k];
+        if ((w.flags[i] & KINEMATIC) != 0 && !is_still(w, i)) { moving = true; }
+    }
+    for (c in 0..COLORS)
+    {
+        let l = w.color[c * 2];
+        for (k in 0..w.color_count[c * 2])
+        {
+            let x = root_of(w, w.awake_at[w.ca[l[k]]]);
+            let y = root_of(w, w.awake_at[w.cb[l[k]]]);
+            if (x != y) { w.parent[max(x, y)] = min(x, y); }
+        }
+    }
+    // scratch: by root, whether one of the island is up; then who goes.
+    let up = w.scratch[0..n];
+    let go = w.scratch[w.cap + 1..];
+    for (k in 0..n) { up[k] = 0; }
+    for (k in 0..n)
+    {
+        if (!at_rest(w, w.awake[k])) { up[root_of(w, k)] = 1; }
+    }
+    if (moving)
+    {
+        // What a moving body carries does not rest.
+        for (c in 0..COLORS)
+        {
+            let l = w.color[c * 2 + 1];
+            for (k in 0..w.color_count[c * 2 + 1])
+            {
+                let x = l[k];
+                if ((w.cflags[x] & TRI) != 0) { continue; }
+                let flip = (w.cflags[x] & FLIP) != 0;
+                let other = select(flip, w.ca[x], w.cb[x]);
+                let mine = select(flip, w.cb[x], w.ca[x]);
+                if ((w.flags[other] & KINEMATIC) != 0 && !is_still(w, other))
+                {
+                    up[root_of(w, w.awake_at[mine])] = 1;
+                }
+            }
+        }
+    }
+    // Rings, by each island's lowest place, which is its root.
+    var count: u32 = 0;
+    for (k in 0..n)
+    {
+        let r = root_of(w, k);
+        let i = w.awake[k];
+        if (up[r] != 0) { continue; }
+        if ((w.flags[i] & KINEMATIC) != 0 && !is_still(w, i)) { continue; }
+        go[count] = i;
+        count += 1;
+        if (r == k)
+        {
+            w.isle[i] = i;
+        }
+        else
+        {
+            let first = w.awake[r];
+            w.isle[i] = w.isle[first];
+            w.isle[first] = i;
+        }
+    }
+    for (k in 0..count) { drop_awake(w, go[k]); }
+}

@@ -1,0 +1,433 @@
+// eng.physics: which bodies are near each other, and the contacts that
+// remember it: made when two fat boxes meet, kept while they do, with the
+// impulses that start the next step's solving. All of this is one thread's
+// work, in an order that is a function of the state; only the search for new
+// pairs is shared out.
+
+import std.cpu;
+import eng.collision;
+
+// ---------------------------------------------------------------------------
+// The set of pairs
+
+fn pair_key(a: u32, b: u32) -> u64 { return (u64(min(a, b)) << 32) | u64(max(a, b)); }
+
+fn pair_home(key: u64) -> u32 { return trunc(u32, (key * 0x9E3779B97F4A7C15) >> 32); }
+
+fn has_pair(w: *const World, key: u64) -> bool
+{
+    var i = pair_home(key) & w.pair_mask;
+    while (w.pairs[i] != 0)
+    {
+        if (w.pairs[i] == key + 1) { return true; }
+        i = (i + 1) & w.pair_mask;
+    }
+    return false;
+}
+
+fn put_pair(w: *World, key: u64)
+{
+    var i = pair_home(key) & w.pair_mask;
+    while (w.pairs[i] != 0) { i = (i + 1) & w.pair_mask; }
+    w.pairs[i] = key + 1;
+}
+
+fn drop_pair(w: *World, key: u64)
+{
+    var i = pair_home(key) & w.pair_mask;
+    while (w.pairs[i] != key + 1)
+    {
+        if (w.pairs[i] == 0) { return; }
+        i = (i + 1) & w.pair_mask;
+    }
+    // Close the gap: whoever would no longer be found moves back into it.
+    var j = i;
+    while (true)
+    {
+        j = (j + 1) & w.pair_mask;
+        if (w.pairs[j] == 0) { break; }
+        let home = pair_home(w.pairs[j] - 1) & w.pair_mask;
+        if (((j - home) & w.pair_mask) >= ((j - i) & w.pair_mask))
+        {
+            w.pairs[i] = w.pairs[j];
+            i = j;
+        }
+    }
+    w.pairs[i] = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Contacts
+
+fn link(w: *World, body: u32, edge: u32)
+{
+    let head = w.edges[body];
+    w.next[edge] = head;
+    w.prev[edge] = NONE;
+    if (head != NONE) { w.prev[head] = edge; }
+    w.edges[body] = edge;
+    w.edge_count[body] += 1;
+}
+
+fn unlink(w: *World, body: u32, edge: u32)
+{
+    let p = w.prev[edge];
+    let n = w.next[edge];
+    if (p == NONE) { w.edges[body] = n; } else { w.next[p] = n; }
+    if (n != NONE) { w.prev[n] = p; }
+    w.edge_count[body] -= 1;
+}
+
+// Two bodies whose fat boxes meet.
+fn create_contact(w: *World, x: u32, y: u32)
+{
+    var c: u32 = 0;
+    if (w.contact_free_count > 0)
+    {
+        w.contact_free_count -= 1;
+        c = w.contact_free[w.contact_free_count];
+    }
+    else
+    {
+        if (w.contact_high >= w.contact_cap)
+        {
+            w.stats.dropped += 1;
+            return;
+        }
+        c = w.contact_high;
+        w.contact_high += 1;
+    }
+    var a = x;
+    var b = y;
+    var kind: u32 = 0;
+    var f: u32 = 0;
+    // The rounder one first, and a capsule before a sphere.
+    let ka = w.shape_kind[a];
+    let kb = w.shape_kind[b];
+    let swap = (ka == collision.BOX && kb != collision.BOX)
+        || (ka == collision.SPHERE && kb == collision.CAPSULE);
+    if (swap)
+    {
+        a = y;
+        b = x;
+    }
+    let sa = w.shape_kind[a];
+    if (w.shape_kind[b] == collision.BOX)
+    {
+        kind = BOX_BOX;
+        if (sa == collision.SPHERE) { kind = SPHERE_BOX; }
+        if (sa == collision.CAPSULE) { kind = CAPSULE_BOX; }
+    }
+    else
+    {
+        kind = select(sa == collision.CAPSULE, CAPSULE_ROUND, SPHERE_SPHERE);
+    }
+    let fa = w.flags[a];
+    let fb = w.flags[b];
+    if (((fa | fb) & IS_SENSOR) != 0) { f |= SENSOR; }
+    if ((fa & fb & DYNAMIC) == 0) { f |= ALONE; }
+    if ((fa & DYNAMIC) == 0) { f |= FLIP; }
+    w.cmu[c] = sqrt(w.friction[a] * w.friction[b]);
+    w.crest[c] = max(w.restitution[a], w.restitution[b]);
+    w.ca[c] = a;
+    w.cb[c] = b;
+    w.ckind[c] = kind;
+    w.cflags[c] = f;
+    w.ccolor[c] = NO_COLOR;
+    let empty = Row{ v = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+    let apart = Row{ v = [0.0, 0.0, 0.0, NO_POINT, 0.0, 0.0, 0.0, NO_POINT] };
+    w.man[c * 4] = empty;
+    w.man[c * 4 + 1] = apart;
+    w.man[c * 4 + 2] = apart;
+    w.man[c * 4 + 3] = empty;
+    link(w, a, c * 2);
+    link(w, b, c * 2 + 1);
+    put_pair(w, pair_key(a, b));
+    list_contact(w, c);
+}
+
+fn destroy_contact(w: *World, c: u32)
+{
+    uncolor(w, c);
+    unlist_contact(w, c);
+    unlink(w, w.ca[c], c * 2);
+    unlink(w, w.cb[c], c * 2 + 1);
+    drop_pair(w, pair_key(w.ca[c], w.cb[c]));
+    w.cflags[c] = 0;
+    w.contact_free[w.contact_free_count] = c;
+    w.contact_free_count += 1;
+}
+
+// Into its kind's list: the narrow phase looks at it each step.
+fn list_contact(w: *World, c: u32)
+{
+    if ((w.cflags[c] & LISTED) != 0) { return; }
+    let k = w.ckind[c];
+    w.cpos[c] = w.list_count[k];
+    w.list[k][w.list_count[k]] = c;
+    w.list_count[k] += 1;
+    w.cflags[c] |= LISTED;
+}
+
+fn unlist_contact(w: *World, c: u32)
+{
+    if ((w.cflags[c] & LISTED) == 0) { return; }
+    let k = w.ckind[c];
+    let last = w.list_count[k] - 1;
+    let moved = w.list[k][last];
+    w.list[k][w.cpos[c]] = moved;
+    w.cpos[moved] = w.cpos[c];
+    w.list_count[k] = last;
+    w.cflags[c] &= ~LISTED;
+}
+
+// Gives a touching contact the first colour none of its moving bodies uses.
+fn color_contact(w: *World, c: u32)
+{
+    if (w.ccolor[c] != NO_COLOR || (w.cflags[c] & SENSOR) != 0) { return; }
+    let a = w.ca[c];
+    let b = w.cb[c];
+    let f = w.cflags[c];
+    let has_a = (f & FLIP) == 0;
+    let has_b = (f & TRI) == 0 && (w.flags[b] & DYNAMIC) != 0;
+    // Both asleep and moving bodies: not until it is awake.
+    if (has_a && w.awake_at[a] == NONE) { return; }
+    if (has_b && w.awake_at[b] == NONE) { return; }
+    var used: u64 = 0;
+    if (has_a) { used |= w.colors[a]; }
+    if (has_b) { used |= w.colors[b]; }
+    var color = ctz(~used);
+    if (color >= OVERFLOW)
+    {
+        color = OVERFLOW;
+    }
+    else
+    {
+        let bit = u64(1) << color;
+        if (has_a) { w.colors[a] |= bit; }
+        if (has_b) { w.colors[b] |= bit; }
+    }
+    let l = color * 2 + select((f & ALONE) != 0, u32(1), u32(0));
+    w.ccolor[c] = color;
+    w.cslot[c] = w.color_count[l];
+    w.color[l][w.color_count[l]] = c;
+    w.color_count[l] += 1;
+}
+
+fn uncolor(w: *World, c: u32)
+{
+    let color = w.ccolor[c];
+    if (color == NO_COLOR) { return; }
+    let f = w.cflags[c];
+    let l = color * 2 + select((f & ALONE) != 0, u32(1), u32(0));
+    let last = w.color_count[l] - 1;
+    let moved = w.color[l][last];
+    w.color[l][w.cslot[c]] = moved;
+    w.cslot[moved] = w.cslot[c];
+    w.color_count[l] = last;
+    w.ccolor[c] = NO_COLOR;
+    if (color == OVERFLOW) { return; }
+    let bit = u64(1) << color;
+    if ((f & FLIP) == 0) { w.colors[w.ca[c]] &= ~bit; }
+    if ((f & TRI) == 0 && (w.flags[w.cb[c]] & DYNAMIC) != 0) { w.colors[w.cb[c]] &= ~bit; }
+}
+
+// ---------------------------------------------------------------------------
+// Fat boxes
+
+// A body's own box: half extents about its centre.
+fn extents(w: *const World, i: u32) -> f32x3
+{
+    let r = w.pose[i];
+    let q = f32x4(r.v[4], r.v[5], r.v[6], r.v[7]);
+    let h = get3(&w.shape[i], 0);
+    let x = turn(q, f32x3(1.0, 0.0, 0.0));
+    let y = turn(q, f32x3(0.0, 1.0, 0.0));
+    let z = turn(q, f32x3(0.0, 0.0, 1.0));
+    return abs(x) * h.x + abs(y) * h.y + abs(z) * h.z + f32x3(w.shape[i].v[3]);
+}
+
+fn note_moved(w: *World, i: u32)
+{
+    w.flags[i] |= LOOK;
+    if ((w.flags[i] & MOVED) != 0 || (w.flags[i] & (LIVE | LEVEL)) != LIVE) { return; }
+    w.flags[i] |= MOVED;
+    w.moved[w.moved_count] = i;
+    w.moved_count += 1;
+}
+
+// A new fat box around the body where it is, to look for pairs with.
+fn fatten(w: *World, i: u32)
+{
+    let p = get3(&w.pose[i], 0);
+    let e = extents(w, i) + f32x3(MARGIN);
+    put3(&w.fat[i], 0, p - e);
+    put3(&w.fat[i], 4, p + e);
+    note_moved(w, i);
+    w.grid_dirty = true;
+}
+
+// ---------------------------------------------------------------------------
+// New pairs
+
+const FIND_CHUNK: u32 = 16;
+const NEAR: u64 = 1024;   // most neighbours one body is asked about at once
+
+// Both grids, when something in them moved.
+fn refresh_grids(w: *World)
+{
+    if (w.grid_dirty)
+    {
+        build_hash_grid(&w.grid, w.fat, w.awake, w.awake_count, w.cell);
+        w.grid_dirty = false;
+    }
+    if (w.still_dirty)
+    {
+        var n: u32 = 0;
+        for (i in 0..w.high)
+        {
+            // The level's are found through its tree.
+            if ((w.flags[i] & (LIVE | LEVEL)) == LIVE && w.awake_at[i] == NONE)
+            {
+                w.scratch[n] = i;
+                n += 1;
+            }
+        }
+        build_hash_grid(&w.still, w.fat, w.scratch, n, w.cell);
+        w.still_dirty = false;
+    }
+}
+
+fn wants(w: *const World, a: u32, b: u32) -> bool
+{
+    return (w.layers[a] & w.mask[b]) != 0 && (w.layers[b] & w.mask[a]) != 0;
+}
+
+fn report_pairs(w: *World, keys: []const u64, n: u32)
+{
+    if (n == 0) { return; }
+    let at = cpu.atomic_add(&w.found_count, n, .relaxed);
+    for (k in 0..n)
+    {
+        if (u64(at + k) < len(w.found)) { w.found[at + k] = keys[k]; }
+    }
+}
+
+// The new pairs of moved bodies chunk * FIND_CHUNK and on.
+fn find_chunk(w: *World, chunk: u32)
+{
+    var near: [1024]u32 = undefined;
+    var keys: [256]u64 = undefined;
+    var n: u32 = 0;
+    let last = min((chunk + 1) * FIND_CHUNK, w.moved_count);
+    for (m in chunk * FIND_CHUNK..last)
+    {
+        let i = w.moved[m];
+        let fi = w.flags[i];
+        if ((fi & LIVE) == 0) { continue; }
+        let lo = get3(&w.fat[i], 0);
+        let hi = get3(&w.fat[i], 4);
+        let awake = w.awake_at[i] != NONE;
+        for (pass in 0..u32(2))
+        {
+            let g = select(pass == 0, &w.grid, &w.still);
+            let found = search(g, lo, hi, near[..]);
+            for (k in 0..found)
+            {
+                let j = near[k];
+                if (j == i) { continue; }
+                let fj = w.flags[j];
+                // Both moved: the lower one reports it.
+                if ((fj & MOVED) != 0 && j < i) { continue; }
+                if (((fi | fj) & DYNAMIC) == 0) { continue; }
+                if (pass == 1 && (w.awake_at[j] != NONE || !awake)) { continue; }
+                if (!wants(w, i, j)) { continue; }
+                let key = pair_key(i, j);
+                if (has_pair(w, key)) { continue; }
+                keys[n] = key;
+                n += 1;
+                if (n == 256)
+                {
+                    report_pairs(w, keys[..], n);
+                    n = 0;
+                }
+            }
+        }
+    }
+    report_pairs(w, keys[..], n);
+}
+
+// Keys ascending: by the 21 bits of each half that say anything.
+fn sort_pairs(a: []u64, b: []u64, n: u32)
+{
+    if (n <= 48)
+    {
+        for (i in 1..n)
+        {
+            let x = a[i];
+            var k = i;
+            while (k > 0 && a[k - 1] > x)
+            {
+                a[k] = a[k - 1];
+                k -= 1;
+            }
+            a[k] = x;
+        }
+        return;
+    }
+    // Radix passes over bits 0..31 and 32..53, in 11s: an even number.
+    var start: [2048]u32 = undefined;
+    let shifts: [6]u32 = [0, 11, 22, 32, 43, 54];
+    for (p in 0..u32(6))
+    {
+        let s = shifts[p];
+        let mask: u64 = select(p == 2, u64(0x3FF), u64(0x7FF));
+        let from = select((p & 1) == 0, a, b);
+        let to = select((p & 1) == 0, b, a);
+        for (k in 0..u32(2048)) { start[k] = 0; }
+        for (i in 0..n) { start[trunc(u32, (from[i] >> s) & mask)] += 1; }
+        var sum: u32 = 0;
+        for (k in 0..u32(2048))
+        {
+            let c = start[k];
+            start[k] = sum;
+            sum += c;
+        }
+        for (i in 0..n)
+        {
+            let k = trunc(u32, (from[i] >> s) & mask);
+            to[start[k]] = from[i];
+            start[k] += 1;
+        }
+    }
+}
+
+// Finds the pairs of every body whose fat box is new and makes their contacts.
+fn update_pairs(w: *World)
+{
+    if (w.moved_count == 0) { return; }
+    refresh_grids(w);
+    w.found_count = 0;
+    run(w, .find, 0, (w.moved_count + FIND_CHUNK - 1) / FIND_CHUNK);
+    if (u64(w.found_count) > len(w.found))
+    {
+        // Which are lost must not be the threads' doing: again, in order.
+        let helpers = w.jobs.helpers;
+        w.jobs.helpers = 0;
+        w.found_count = 0;
+        run(w, .find, 0, (w.moved_count + FIND_CHUNK - 1) / FIND_CHUNK);
+        w.jobs.helpers = helpers;
+        w.stats.dropped += w.found_count - trunc(u32, len(w.found));
+        w.found_count = trunc(u32, len(w.found));
+    }
+    sort_pairs(w.found, w.sort, w.found_count);
+    for (k in 0..w.found_count)
+    {
+        let key = w.found[k];
+        // A body rarely moves and is found twice; the set knows.
+        if (has_pair(w, key)) { continue; }
+        create_contact(w, trunc(u32, key >> 32), trunc(u32, key));
+    }
+    for (k in 0..w.moved_count) { w.flags[w.moved[k]] &= ~MOVED; }
+    w.moved_count = 0;
+}
