@@ -80,6 +80,28 @@ nothing. Sounds come from a `Resolver`: the editor asks its asset database (a `.
 once per version), the player loads the project's files (cached by path). `lane test
 eng/game` checks the host with a mixer and no device.
 
+## Animation
+
+The scene's [animators](../scene/README.md#animators) play one clip each with no code. To choose
+clips in a game, keep an [`anim.Playback`](../anim/README.md#playback) in the game's state (it has
+no pointers, so digests, replays and restarts work) and hand it over in `pose`:
+
+~~~lane
+// configure: look the clips up once, by name
+s.idle = scene.find_clip(w, s.hero, "idle");
+s.walk = scene.find_clip(w, s.hero, "walk");
+// step: play() carries on when the clip is already playing, else fades to it
+anim.play(&s.body, select(moving, s.walk, s.idle), 0.2);
+s.body.speed = select(moving, speed / WALK_COVERS, 1.0);   // feet that do not slide
+anim.advance(&s.body, gameplay.DT);
+// pose: as far between the last two steps as everything else (Frame.alpha)
+scene.set_playback(w, s.hero, anim.earlier(s.body, (1.0 - s.alpha) * gameplay.DT));
+~~~
+
+`anim.restart` plays a clip from its start, `anim.finished` says when one that does not loop is
+over, `anim.weight` how far a fade is. [Stroll](../../samples/games/stroll/README.md) is this and
+little else.
+
 ## A game's DLL
 
 A game is a project whose `project.lane` builds `build.dll("game", "src")`. Its root module exports one function, filled in by `entry`:

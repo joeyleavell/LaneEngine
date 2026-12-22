@@ -177,6 +177,41 @@ scene.set_sound(&w, e, s);                                       // clamped; cle
   that is not a sound, or an unknown group, is `bad_schema`. Packages ship every `.wav` of
   the project as it is.
 
+## Animators
+
+```lane
+var a = scene.default_animator();                                  // the first clip, looping, autoplay
+scene.set_clip_name(&a, "walk");
+a.files[0] = scene.add_clip_file(&w, "assets/anims/walk.fbx");     // another file's clips
+a.file_count = 1;
+scene.set_animator(&w, character, a);
+```
+
+- **The component** (`animator.lane`): `Animator{ clip, files, speed, looping, autoplay }`. It
+  moves the skinned meshes of its entity and everything under it, down to the next animator.
+  Spawning a model with a skeleton and meshes gives its root one.
+- **Its clips** are its model's own and those of `files` (up to 16 model files), matched by joint
+  names: Mixamo's "without skin" downloads, a file an animation. A clip without a name of its own
+  (`mixamo.com`, `Take 001`) goes by its file's: `walk.fbx` is `walk`. `clip_count` and
+  `clip_label` list them; `find_clip(w, e, name)` gives a game an `anim.ClipRef` to play.
+- **Who plays it.** Until a game says otherwise, the component: hosts call `advance_animators`
+  each fixed step (Play, the player, the editor's preview). A game that wants more keeps an
+  `anim.Playback` of its own and gives it to `set_playback` in `pose`
+  ([eng.game](../game/README.md#animation)); from then on the component leaves the entity alone,
+  until `restart_animators` (Play, Stop).
+- **Drawing.** `sync_render` samples the animators that changed and can be seen, 32 to a batch, and
+  gives the renderer their palettes ([skinned meshes](../render/README.md#skinned-meshes)). A
+  paused or hidden character costs nothing. Each skinned entity has its own skinned vertices, and
+  the meshes drawn for it are the file's own with an animator taken off (the bind pose).
+- **Loading.** `mount_asset` takes a file's skeleton and clips along. `load_animation` takes only
+  those, with no renderer: tests, headless runs, and files that only have clips.
+  `animation_needs(w, ai)` says which records the animators need.
+- **Prefabs** follow their base's animator with one override bit, `OVER_ANIMATOR`. Snapshots,
+  undo, duplicates and delete-undo carry it.
+- **Files.** `"animator": { "clip": "walk", "files": [2], "speed": 1, "loop": true, "autoplay":
+  true }`; `files` are records of kind `file` in `assets`, so packages ship them converted.
+  Scenes without animators load as before (still version 1).
+
 ## `.lscene` format
 
 Human-readable JSON (`SCENE_VERSION = 1`) parsed with `eng.asset.json` and

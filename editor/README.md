@@ -276,6 +276,10 @@ duplicate or delete is one undo step.
 - `history.lane`: fixed-capacity POD undo/redo ring buffer with drag coalescing; light, environment and Add > Light (`spawn_light`) steps; a dropped-in model (`spawn`): undo keeps its subtree (names, parents, transforms, meshes, materials, lights) and redo makes it again, pointing the history at the new handles.
 - `quality.lane`: the Quality menu, and the user's choice (kept with `eng.quality`).
 - `panel_light.lane`: the Inspector's Light section and the Render Settings panel.
+- `animators.lane`: the Inspector's Animation section (the clip, other files' clips, Speed, Loop,
+  Autoplay; Preview plays the scene's animators while editing and Time scrubs the selected one) and
+  loading the clip files animators name. An animation file dropped on the viewport joins the
+  selected character's clips. `commands_animator.lane`: `set_component "animator"` for tools.
 - `sounds.lane`: Play's sound (eng.game's `SoundHost` on the asset previews' mixer: the
   game's sounds and the scene's emitters, the listener at the camera, everything stopped
   with Stop, replays muted) and the Inspector's Sound section (the sound from the

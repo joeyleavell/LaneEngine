@@ -22,6 +22,16 @@ place them with sound emitters ([eng.game](eng/game/README.md#sound),
 [eng.scene](eng/scene/README.md#sound-emitters)). [samples/sound](samples/sound/README.md)
 has an FPS's effects, two songs and a walk among emitters.
 
+## Characters
+
+Skinned characters from glTF and binary FBX, as Mixamo exports them (a character with its skin, and
+an animation a file without): [eng.anim](eng/anim/README.md) samples and crossfades clips on the
+CPU, one [compute pass](eng/render/README.md#skinned-meshes) skins every character once a frame for
+all passes, with motion vectors. Scenes hold them as
+[animators](eng/scene/README.md#animators), the editor previews them, and games drive them
+([eng.game](eng/game/README.md#animation)). [Stroll](samples/games/stroll/README.md) walks one;
+[samples/character](samples/character/README.md) measures crowds.
+
 ## Gameplay and Arena
 
 [Running gameplay handoff](docs/gameplay.md) | [Sample games: Arena and Spin](samples/games/README.md)

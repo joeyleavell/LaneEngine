@@ -112,6 +112,11 @@ in step.
   `list_entities` names its sound. `play_sound` plays a `.wav` of the project in the
   editor for the user to hear (`stop: true` stops it); to judge a sound yourself, bake
   its recipe with `bake_asset` (its waveform, spectrogram and loudness).
+- **Animation:** a character's root has the built-in component `"animator"`: `set_component`
+  fields `clip` (a name; `get_entity` lists its `clips`), `files` (model files whose clips it can
+  play too, matched by joint names: Mixamo animations without a skin), `speed`, `loop`,
+  `autoplay`. Import a character and its animations with `import_asset`, `create_entity` the
+  character, then set `files`.
 - **Assets:** `write_material` (a `.lmat`), `write_texture` (RGBA pixels as a PNG:
   procedural textures), `import_asset` (copies a .png, .jpg, .glb, .wav, .lmat or
   .lscene into the project), `rescan_assets`. These wait until the asset database has
