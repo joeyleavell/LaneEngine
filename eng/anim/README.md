@@ -29,6 +29,7 @@ let box = anim.palette(&lib, skin, joints, rows);            // 3x4 matrices to 
 | `library.lane` | `Library`: everything loaded, in shared tables; names |
 | `playback.lane` | `Playback`: what a character plays |
 | `pose.lane` | `sample_of`; `pose_models`, `palette` (the CPU's) |
+| `joint.lane` | `joint_job`, `pose_joints`: single joints on the CPU, a lane each, sampling only the joints above them |
 
 ## Data
 
