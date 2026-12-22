@@ -32,6 +32,7 @@ world.sync(&w, &renderer, alpha);                          // moved rows, interp
 | `set_locals(w, entities, pos_scale, rotation) -> u32` | Many at once, in one SPMD pass (stale handles are skipped) |
 | `local_of`, `world_of(w, e)`, `interpolated_of(w, e, alpha)` | The local transform; the world transform as of the last update; the one rendering draws |
 | `set_mount(w, e, t)`, `clear_mount`, `mount_of` | A transform between `e` and its parent: world = parent, mount, local. What `e` is attached to on its parent (a bone) moves without its local transform changing |
+| `set_placed(w, e, on)`, `is_placed` | The GPU has `e`'s render row's transform (`render.attach`): `sync` writes only its mesh, material and visibility. `world_of` is then not where it is drawn |
 | `frame_of(w, e)` | What `e`'s local transform is relative to: its parent's world transform and its mount |
 | `parent_of`, `depth_of`, `valid`, `entity_at(w, row)` | |
 | `attach_mesh(w, e, mesh, material)`, `detach_mesh`, `set_visible` | `e` is drawn: it owns one of the world's render rows |
