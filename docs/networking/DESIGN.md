@@ -112,7 +112,7 @@ One packet per send, at most 1,200 bytes, never fragmented. Every packet after j
 | up to 1,160 | Body, encrypted |
 | 16 | Authentication tag |
 
-Kind, number and tag are the 24 bytes to reserve. They are there from milestone 3, with an empty tag until milestone 5.
+Kind, number and tag are the 24 bytes of overhead.
 
 | Server to player: header | Bytes | | Player to server: header | Bytes |
 |---|---|---|---|---|
@@ -248,20 +248,20 @@ This does not stop aimbots. `per_seat` lets a game hide what a player should not
 
 ## Encryption and joining
 
-**Ciphers** come from Windows (`bcrypt.dll`): X25519 for keys, AES-256-GCM for packets. On this PC, sealing a full packet took 0.9 µs, so 16 players at 60 a second cost under 1 ms of CPU a second. A key agreement took 57 µs.
+**Ciphers** come from Windows (`bcrypt.dll`): X25519 for keys, AES-256-GCM for packets. On this PC, sealing a full packet took 0.9 µs, so 16 players at 60 a second cost under 1 ms of CPU a second. Letting one player in takes 0.8 ms.
 
 **The handshake is Noise NK**, a small published pattern for exactly this case: the client already knows the server's public key and the server does not know the client.
 
 | Step | Packet | Size |
 |---|---|---|
 | 1 | Client: "hello", padded | 1,200 |
-| 2 | Server: a cookie tied to the client's address. It stores nothing | under 40 |
+| 2 | Server: a cookie tied to the client's address. It stores nothing | 29 |
 | 3 | Client: cookie, its one-time key, and (encrypted) name, game build, scene | 1,200 |
-| 4 | Server: its one-time key, and (encrypted) seat or the reason for refusing | under 150 |
+| 4 | Server: its one-time key, and (encrypted) seat or the reason for refusing | 59 |
 
 Each side repeats its packet every 250 ms and gives up after 10 s.
 
-- **The right server:** the join link holds the server's address and public key, such as `lane://203.0.113.5:27960/<43 characters>`. Only the server with the matching private key can answer. The key is made on the server's first start and kept in a file beside it.
+- **The right server:** the join link holds the server's address and public key, such as `lane://203.0.113.5:27960/<43 characters>`. Only the server with the matching private key can answer. The key is made on the server's first start and kept in the user's own folder (`%APPDATA%\LaneEngine\server.key`).
 - **Spoofed requests:** the server's answer is always smaller than the request, and it does no costly work before the cookie comes back. It is useless for amplifying an attack.
 - **Repeated packets:** each number is accepted once, within a window of the last 64.
 - **Nonces:** the packet number, with a separate key for each direction, so none is ever used twice. New one-time keys for every connection keep old recordings unreadable if the server's key leaks later.
@@ -281,7 +281,7 @@ Anyone with the link can join. Before internet play I would want someone other t
 | 2, **done** | Breach split into server and client, solo through memory packets | It plays as now: the feel and smoothness scripts give the same numbers, and no added delay |
 | 3, **done** | UDP on this PC, fake network, `--server`, several clients in the editor | Two players finish a wave at 80 ms and 5% loss; fuzz tests pass; 16 scripted players stay under the bandwidth ceiling |
 | 4, **done** | Prediction | Moving and shooting feel immediate at 80 ms, with no visible snapping |
-| 5 | Encryption, join links, play beyond this PC | Noise's published test vectors pass; replayed, altered and spoofed packets are refused |
+| 5, **done** | Encryption, join links, play beyond this PC | Noise's published test vectors pass; replayed, altered and spoofed packets are refused |
 
 **Milestone 1 as built** ([eng/net](../../eng/net/README.md), [eng/game](../../eng/game/README.md#more-than-one-player)): all eight samples gave the same digests for 3,000 steps with and without input, and recordings made before it replay. The parts for later milestones are `send_every` and `predict`, which nothing reads yet.
 
@@ -303,7 +303,6 @@ What differs from the text above:
 - The command buffer has no target worked out from jitter. A late command makes it one longer by itself, and the client only ever runs slower, to shorten it.
 - Commands go out every second step, whatever the state's rate is.
 - A different build and a different scene get one message, since both show as the same mismatch.
-- Joining has no proof of address yet. It comes with the encrypted handshake; until then only this PC can join.
 - I did not count bolts again with more players. The cap of 32 keeps the packet small enough whatever the count.
 
 **Milestone 4 as built** ([how a game does it](../../eng/game/README.md#ahead-of-the-server)), measured with one scripted player who walks, turns, jumps and fires:
@@ -322,4 +321,20 @@ What differs from the text above:
 - **`Frame.own_alpha`** is new, since a player's own steps and the world now run on two clocks.
 - **Hits are still the server's word.** Without lag compensation, a player at 80 ms must lead a moving drone by about 0.15 s more than alone.
 
-**Left out:** matchmaking, accounts, a server browser, anti-cheat, relays, voice, text chat, and carrying a match over when the host leaves.
+**Milestone 5 as built** ([joining and encryption](../../eng/net/README.md#joining-and-encryption), [playing from other PCs](../../eng/player/README.md)):
+
+- **Published values:** both handshake messages and the four packets after them match Noise's test vector for `Noise_NK_25519_AESGCM_SHA256` byte for byte, and X25519 matches RFC 7748.
+- **Attacks, as tests:** repeated packets, every byte altered in turn, packets in another's name, a stolen cookie, a join packet sent again later, another server's key, and someone reading along. None gets a seat, moves a player or ends a line. Fuzzing now seals its nonsense as a real player would, so it still reaches the readers.
+- **Network:** a server opened to the network was joined at this PC's network address, from this same PC. **A second PC, a router and the internet are untried.**
+
+- **Reviewed** by a second AI agent that had not written it. It found no way to read packets, take a seat over or write out of bounds, but several ways to disturb a server, the worst a small flood of empty packets that stopped it. Those are fixed and tested. No person has reviewed it.
+
+What differs from the text above:
+
+- **The key is not beside the game,** since a game's folder gets zipped and given away.
+- **A seated player cannot be pushed out** by another join from their address. A player whose program crashed can come back from the same address once the old seat has timed out, after 5 s.
+- **A join packet that someone copied** can hold a free seat for 5 s while its cookie is good (at most 20 s). Nobody can play on it, and nobody is told of it.
+- **A host cannot throw a player out,** and a new link means moving the key file away. Whoever has the link can fill the seats.
+- **On one PC the address is enough,** because server and player share the user's key file.
+
+**Left out:** IPv6, names instead of addresses in links, matchmaking, accounts, a server browser, anti-cheat, relays, voice, text chat, and carrying a match over when the host leaves.

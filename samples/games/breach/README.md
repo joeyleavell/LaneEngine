@@ -115,10 +115,10 @@ Before, the frames that held no step stood still, and the editor drew the camera
 
 *A teammate firing, in a test with scripted players.*
 
-Up to 8 play against the drones together, in one run with one score. For now all on one PC; other PCs come with milestone 5 of [the design](../../../docs/networking/DESIGN.md).
+Up to 8 play against the drones together, in one run with one score. They can be on one PC or on several.
 
 - **In the editor:** the Players menu in the tool row: how many, who is shown, how bad their connection is, and Open Another Window.
-- **Without it:** `breach.exe --server`, then `breach.exe --join 127.0.0.1:27960` in as many windows as you like.
+- **Without it:** `breach.exe --server`, then `breach.exe --join 127.0.0.1:27960` in as many windows as you like. For other PCs, [`--listen network` and the link it prints](../../../eng/player/README.md).
 
 **On a bad connection** you move, jump, reload and fire at once: your client steps your own body and rifle itself, and the server's answers correct it. The rest is the server's, so it shows a round trip later: hit markers, kills, damage to you. Drones and teammates are shown about 40 ms in the past plus half the ping, and shots count where a drone is when the server gets them, so lead a moving drone a little more than you would alone.
 
