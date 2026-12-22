@@ -257,6 +257,19 @@ def rebuild(e, project):
     check("the scene saves without a warning", r["ok"] and "warning" not in r["result"], r)
     r = e.call("open_scene", path="scenes/spin.lscene")
     check("and opens again with the new game", r["ok"], r)
+    # built outside the editor: the same components, then others
+    edit(src, ("i64(s.ticks) + 1000", "i64(s.ticks) + 2000"))
+    build(project)
+    r = e.call("status")
+    check("a newer build with the same components is not outdated", "game_outdated" not in r["result"], r)
+    text = open(src).read()
+    edit(src, ("@range(0.0, 1.0) @label(\"Lift\")", "@range(0.0, 3.0) @label(\"Lift\")"))
+    build(project)
+    r = e.call("status")
+    check("one with others is", says(r, "game_outdated", "is newer"), r)
+    r = e.call("save_scene")
+    check("saving with other components than the project's game warns", r["ok"] and says(r, "warning", "is newer"), r)
+    open(src, "w").write(text)
     edit(src, ("    let d = Spinner{ .. };\n", "    let d = Spinner{ .. };\n    if (d.speed == 1.0) { return false; }\n"))
     r = e.call("build_game", 120)
     check("a game that cannot load is refused with the reason",
@@ -267,7 +280,7 @@ def rebuild(e, project):
     check("and the game before it still plays", r["ok"], r)
     e.call("stop")
     r = e.call("save_scene")
-    check("saving with an older game than the project's warns", r["ok"] and says(r, "warning", "is newer"), r)
+    check("saving with a game that did not load, of the same components, does not warn", r["ok"] and "warning" not in r["result"], r)
 
 
 def minimized(e):
@@ -402,6 +415,11 @@ def other_compiler(good):
             e.close()
     finally:
         open(mark, "wb").write(was)
+
+
+def build(project):
+    lane = open(os.path.join(ROOT, "lane-out", "editor", ".compiler-path")).read().strip()
+    subprocess.run([lane, "request", project, "build"], capture_output=True, check=True)
 
 
 def stop_builds(project):
