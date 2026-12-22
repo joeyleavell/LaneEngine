@@ -1,0 +1,148 @@
+import eng.render.data;
+
+// Shared exponent HDR and RGB10 transmittance keep each entry at three words.
+spmd fn encode(rgb: varying f32x3) -> varying u32
+{
+    let c = min(max(rgb, f32x3(0.0)), f32x3(65408.0));
+    let peak = max(c.x, max(c.y, c.z));
+    let e = max(bitcast(u32, peak) >> 23, u32(111)) - 111;
+    let scale = bitcast(f32, (151 - e) << 23);
+    let v = min(round(c * scale), f32x3(511.0));
+    return u32(v.x) | (u32(v.y) << 9) | (u32(v.z) << 18) | (e << 27);
+}
+
+spmd fn transmit(t: varying f32x3) -> varying u32
+{
+    let v = round(clamp(t, 0.0, 1.0) * 1023.0);
+    return u32(v.x) | (u32(v.y) << 10) | (u32(v.z) << 20);
+}
+
+// Only the four-byte indirect X count is reset. Tile entries, backgrounds
+// and layer slots outside this frame's coverage are never read.
+pub kernel classify(
+    size: u32x2,
+    mask: tex2d<f32>,
+    hdr: tex2d<f32x4>,
+    words: []u32,
+    tiles: []u32,
+    args: []u32,
+) grid(2) group(256, 1)
+{
+    group_shared var overlap: [1]u32;
+    let tid = local_id.x;
+    if (tid == 0) { overlap[0] = 0; }
+    group_barrier();
+    let p = u32x2(group_id.x * 16 + (tid & 15), group_id.y * 16 + (tid >> 4));
+    let valid = p.x < size.x && p.y < size.y;
+    let count = select(valid, u32(round(load(mask, min(p, size - 1)) * 255.0)), u32(0));
+    let pixels = size.x * size.y;
+    let i = p.y * size.x + p.x;
+    if (any(count > 0))
+    {
+        if (count > 0) { scatter(words, i, encode(load(hdr, min(p, size - 1)).xyz)); }
+        if (count > 1)
+        {
+            scatter(words, pixels + i, u32(0));
+            if (count > 3)
+            {
+                for (k in u32(0)..u32(7)) { scatter(words, 2 * pixels + 9 * i + k, u32(0)); }
+            }
+        }
+        if (any(count > 1) && lane_id == 0) { atomic_max(&overlap[0], u32(1), .group, .relaxed); }
+    }
+    group_barrier();
+    if (tid == 0)
+    {
+        // Above the portable 65535-group indirect limit, dispatch a 2D
+        // grid directly. The resolve still gates all layer reads on the mask.
+        let grid = (size + 15) / 16;
+        let dense = grid.x * grid.y > 65535;
+        if (group_id.x == 0 && group_id.y == 0)
+        {
+            if (dense) { args[0] = grid.x; }
+            args[1] = select(dense, grid.y, u32(1));
+            args[2] = 1;
+        }
+        if (!dense && overlap[0] != 0)
+        {
+            let index = atomic_add(&args[0], u32(1));
+            scatter(tiles, index, group_id.x | (group_id.y << 16));
+        }
+    }
+}
+
+spmd fn layer(words: uniform []const u32, at: varying u32) -> varying u32x3
+{
+    return u32x3(gather(words, at), gather(words, at + 1), gather(words, at + 2));
+}
+
+// Back to front for reverse Z, with a deterministic tie for coplanar layers.
+spmd fn after(a: varying u32x3, b: varying u32x3) -> varying bool
+{
+    return a.x > b.x || (a.x == b.x && (a.y > b.y || (a.y == b.y && a.z > b.z)));
+}
+
+spmd fn over(a: varying u32x3, b: varying f32x3) -> varying f32x3
+{
+    let t = f32x3(f32(a.z & 1023), f32((a.z >> 10) & 1023), f32(a.z >> 20)) / 1023.0;
+    return data.unpack_rgb9e5(a.y) + t * b;
+}
+
+// Keep the predicated image store in its own SPIR-V function (as in SSR).
+spmd fn write_pixel(dst: uniform rwtex2d<f32x4>, p: varying u32x2, color: varying f32x4)
+{
+    store(dst, p, color);
+}
+
+pub kernel resolve(
+    size: u32x2,
+    mask: tex2d<f32>,
+    hdr: rwtex2d<f32x4>,
+    words: []const u32,
+    tiles: []const u32,
+) grid(2) group(256, 1)
+{
+    let grid = (size + 15) / 16;
+    var tile = group_id.x | (group_id.y << 16);
+    if (grid.x * grid.y <= 65535) { tile = tiles[group_id.x]; }
+    let p = u32x2((tile & 65535) * 16 + (local_id.x & 15), (tile >> 16) * 16 + (local_id.x >> 4));
+    let count = u32(round(load(mask, min(p, size - 1)) * 255.0));
+    if (p.x < size.x && p.y < size.y && count >= 2)
+    {
+        let i = p.y * size.x + p.x;
+        let pixels = size.x * size.y;
+        let at = 2 * pixels + 9 * i;
+        var color = data.unpack_rgb9e5(gather(words, i));
+        if (count > 3)
+        {
+            let rgb = layer(words, at);
+            let od = layer(words, at + 4);
+            let t = exp(f32x3(f32(od.x), f32(od.y), f32(od.z)) * (-1.0 / 65536.0));
+            let avg = f32x3(f32(rgb.x), f32(rgb.y), f32(rgb.z))
+                * (16.0 / max(f32(gather(words, at + 3)), 1.0));
+            color = avg * (f32x3(1.0) - t) + color * t;
+        }
+        else if (gather(words, pixels + i) == count)
+        {
+            let a = layer(words, at);
+            let b = layer(words, at + 3);
+            let swap = after(a, b);
+            let lo = select(swap, b, a);
+            let hi = select(swap, a, b);
+            if (count == 3)
+            {
+                let c = layer(words, at + 6);
+                let s = after(hi, c);
+                let mid = select(s, c, hi);
+                let near = select(s, hi, c);
+                let t = after(lo, mid);
+                color = over(near, over(select(t, lo, mid), over(select(t, mid, lo), color)));
+            }
+            else
+            {
+                color = over(hi, over(lo, color));
+            }
+        }
+        write_pixel(hdr, p, f32x4(min(color, f32x3(64512.0)), 1.0));
+    }
+}

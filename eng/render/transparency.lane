@@ -1,0 +1,212 @@
+import std.gpu;
+import eng.render.data;
+import eng.render.frame;
+import eng.render.shaders.oit;
+
+struct Transparency
+{
+    count: gpu.Pipeline,
+    shade: gpu.Pipeline,
+    classify: gpu.Pipeline,
+    resolve: gpu.Pipeline,
+    words: gpu.Buffer,
+    args: gpu.Buffer,
+    tiles: gpu.Buffer,
+    ready: bool,
+    failed: bool,
+}
+
+fn ensure_glass(r: *Renderer) -> bool
+{
+    if (r.oit.ready) { return true; }
+    if (r.oit.failed) { return false; }
+    r.oit.failed = true;
+    if (r.oit.resolve.handle == 0)
+    {
+        gpu.check_pipeline(oit.glass_vs, oit.count_fs);
+        gpu.check_pipeline(oit.glass_vs, oit.shade_fs);
+        let count: [1]gpu.ColorTarget = [
+            { format = .r8_unorm, blend = true, src_color = .one, dst_color = .one, .. },
+        ];
+        let shade: [1]gpu.ColorTarget = [
+            {
+                format = r.hdr_format,
+                blend = true,
+                src_color = .one,
+                dst_color = .one_minus_src_alpha,
+                ..
+            },
+        ];
+        let (a, e1) = gpu.create_graphics_pipeline(
+            r.dev,
+            {
+                vs = { code = gpu.spirv(oit.glass_vs), entry = gpu.stage_info(oit.glass_vs).name },
+                fs = { code = gpu.spirv(oit.count_fs), entry = gpu.stage_info(oit.count_fs).name },
+                colors = count[..],
+                cull = .none,
+                front_face = .ccw,
+                name = "OIT count",
+                ..
+            },
+        );
+        if (!ok(r.dev, e1, "OIT count")) { return false; }
+        r.oit.count = a;
+        let (b, e2) = gpu.create_graphics_pipeline(
+            r.dev,
+            {
+                vs = { code = gpu.spirv(oit.glass_vs), entry = gpu.stage_info(oit.glass_vs).name },
+                fs = { code = gpu.spirv(oit.shade_fs), entry = gpu.stage_info(oit.shade_fs).name },
+                colors = shade[..],
+                cull = .none,
+                front_face = .ccw,
+                name = "OIT shade",
+                ..
+            },
+        );
+        if (!ok(r.dev, e2, "OIT shade")) { return false; }
+        r.oit.shade = b;
+        let (c, e3) = gpu.create_compute_pipeline(
+            r.dev,
+            { code = gpu.spirv(oit.classify), info = gpu.kernel_info(oit.classify), .. },
+        );
+        if (!ok(r.dev, e3, "OIT classification")) { return false; }
+        r.oit.classify = c;
+        let (d, e4) = gpu.create_compute_pipeline(
+            r.dev,
+            { code = gpu.spirv(oit.resolve), info = gpu.kernel_info(oit.resolve), .. },
+        );
+        if (!ok(r.dev, e4, "OIT resolve")) { return false; }
+        r.oit.resolve = d;
+    }
+    let (mask, em) = gpu.create_image(
+        r.dev,
+        {
+            format = .r8_unorm,
+            width = r.width,
+            height = r.height,
+            usage = { sampled = 1, color_target = 1, .. },
+            name = "Transparency count",
+            ..
+        },
+    );
+    if (!ok(r.dev, em, "OIT mask")) { return false; }
+    r.targets[bitcast(u8, frame.Res.oit_count)] = mask;
+    let pixels = u64(r.width) * u64(r.height);
+    let (words, ew) = gpu.create_buffer(
+        r.dev,
+        { size = pixels * 44, usage = { storage = 1, .. }, name = "OIT layers", .. },
+    );
+    if (!ok(r.dev, ew, "OIT layers")) { return false; }
+    r.oit.words = words;
+    let (args, ea) = gpu.create_buffer(
+        r.dev,
+        {
+            size = 12,
+            usage = { storage = 1, indirect = 1, copy_dst = 1, .. },
+            name = "OIT dispatch",
+            ..
+        },
+    );
+    if (!ok(r.dev, ea, "OIT args")) { return false; }
+    r.oit.args = args;
+    let (tiles, et) = gpu.create_buffer(
+        r.dev,
+        {
+            size = u64((r.width + 15) / 16) * u64((r.height + 15) / 16) * 4,
+            usage = { storage = 1, .. },
+            name = "OIT tiles",
+            ..
+        },
+    );
+    if (!ok(r.dev, et, "OIT tiles")) { return false; }
+    r.oit.tiles = tiles;
+    r.oit.ready = true;
+    r.oit.failed = false;
+    return true;
+}
+
+fn release_glass(r: *Renderer)
+{
+    if (!r.oit.ready) { return; }
+    gpu.destroy_image(r.dev, target(r, .oit_count));
+    gpu.destroy_buffer(r.dev, r.oit.words);
+    gpu.destroy_buffer(r.dev, r.oit.args);
+    gpu.destroy_buffer(r.dev, r.oit.tiles);
+    r.oit.ready = false;
+}
+
+fn record_glass(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer, shade: bool)
+{
+    let dev = r.dev;
+    let t = r.tables;
+    if (!shade) { gpu.fill_buffer(dev, cmd, gpu.range(r.oit.args, 0, 4), 0); }
+    var colors: [1]gpu.Attachment = [{ image = target(r, .oit_count), .. }];
+    if (shade) { colors[0] = { image = target(r, .hdr), load = .load, .. }; }
+    gpu.begin_rendering(dev, cmd, { width = r.width, height = r.height, colors = colors[..], .. });
+    gpu.set_viewport(dev, cmd, { width = f32(r.width), height = f32(r.height), .. });
+    gpu.set_scissor(dev, cmd, 0, 0, r.width, r.height);
+    gpu.bind_pipeline(dev, cmd, select(shade, r.oit.shade, r.oit.count));
+    var volume: u32 = 0;
+    if (r.graph_cfg.fog) { volume = gpu.texture(target(r, .fog_volume)); }
+    var push = gpu.push_constants(
+        oit.glass_vs,
+        up,
+        gpu.range(up, offset_of(data.FrameUpload, lighting), size_of(data.LightingHeader)),
+        t.positions,
+        t.attrs,
+        t.meshes,
+        t.objects,
+        t.materials,
+        t.lights,
+        t.cluster_counts,
+        t.cluster_lights,
+        r.oit.words,
+        gpu.range(
+            up,
+            offset_of(data.FrameUpload, cascades),
+            u64(data.CASCADES) * size_of(data.Cascade),
+        ),
+        bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+        bitcast(tex2d<f32>, gpu.texture(target(r, .oit_count))),
+        bitcast(tex2d<f32x4>, gpu.texture(r.environment)),
+        bitcast(sampler, r.linear_clamp),
+        bitcast(tex2d<f32>, gpu.texture(target(r, .shadow_map))),
+        bitcast(sampler, r.shadow_cmp),
+        bitcast(tex2d<f32>, gpu.texture(r.stbn)),
+        bitcast(tex2d<f32x4>, volume),
+    );
+    gpu.push(dev, cmd, push[..]);
+    draw_visible(r, cmd, u32(r.surf.key_bucket[GLASS_KEY]));
+    gpu.end_rendering(dev, cmd);
+}
+
+fn classify_glass(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    gpu.bind_pipeline(r.dev, cmd, r.oit.classify);
+    var push = gpu.push_constants(
+        oit.classify,
+        u32x2(r.width, r.height),
+        bitcast(tex2d<f32>, gpu.texture(target(r, .oit_count))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .hdr))),
+        r.oit.words,
+        r.oit.tiles,
+        r.oit.args,
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, (r.width + 15) / 16, (r.height + 15) / 16, 1);
+}
+
+fn resolve_glass(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    gpu.bind_pipeline(r.dev, cmd, r.oit.resolve);
+    var push = gpu.push_constants(
+        oit.resolve,
+        u32x2(r.width, r.height),
+        bitcast(tex2d<f32>, gpu.texture(target(r, .oit_count))),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .hdr))),
+        r.oit.words,
+        r.oit.tiles,
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch_indirect(r.dev, cmd, r.oit.args);
+}

@@ -92,6 +92,39 @@ The material attachment costs eight bytes per pixel, up from one. Lighting combi
 - `samples/model --capture prefix` renders an asset once without a window and writes these targets as PNGs (albedo, normal, metalness, roughness).
 - **`render.clear_scene`** empties the scene (every vertex, index, mesh, material and object row is free again, and `add_asset`'s images are destroyed; lights and settings stay), waiting for the GPU. It is for a renderer that draws one thing at a time: `eng.assetdb`'s thumbnail thread renders each asset with a headless renderer of its own (`lit`, `readback`, 256 × 256), so the main renderer's frame graph is untouched. `add_asset` keeps the images' handles for it (`texture_images`, a slice in the renderer's arena).
 
+## Adaptive transparency
+
+Standard Surface glass and alpha blends share one forward draw bucket. The
+G-buffer and shadow draws exclude them. Editor picking still sees the geometry.
+The GPU device must enable `fragmentStoresAndAtomics`. See the
+[showroom](../../samples/transparency/README.md) for setup.
+
+After fog and before bloom, both raster passes use the same reverse-Z test
+against opaque depth, sidedness and alpha cutoff. The first adds 1/255 to
+an R8_UNORM count. A 16 × 16 compute pass saves the opaque HDR background
+at covered pixels and schedules tiles with overlap. The second draw uses
+clustered forward lighting, sun shadows, the environment probe and fog at
+each pane. For an already fogged background B, pane throughput T, surface
+radiance L and front fog (F, f), it composes `f L + (1 - T) F + T B`.
+
+* One layer writes directly to HDR. Two or three append to per-pixel
+  slots with a 32-bit atomic. An indirect compute pass sorts in reverse-Z
+  order and resolves from back to front. Equal depths break ties on the
+  packed colors and transmittance.
+* Four or more use weighted accumulation for all contributions at that
+  pixel and sum optical depth per channel. Very dense stacks can saturate
+  the R8 count and eventually overflow fixed-point sums.
+* The first glass bucket triggers allocation. Each pixel reserves a background
+  word, a cursor and three depth/RGB9E5/RGB10 records, plus R8 coverage.
+  Only the count image and dispatch X are cleared globally. Classification
+  initializes cursors and overflow sums only where needed. Above 65,535
+  possible tiles the resolve dispatch uses a full 2D grid with mask checks.
+  The bucket stays resident until renderer teardown, so hiding every pane
+  still leaves the count and classification passes.
+* Transparent surfaces do not write opaque velocity or depth, cast shadows,
+  receive local shadow maps, or refract. The transmission texture is retained
+  on glTF model materials. Standalone `.lmat` files expose the factor.
+
 ## The frame
 
 With editor picking enabled, the renderer replays the
@@ -182,7 +215,7 @@ The frame decides what to draw in three compute passes, over the object table's 
 - **`scan_blocks`**, one workgroup: per draw bucket, the blocks' exclusive prefix sum into `offsets` (in place over each block's count), the bucket's total into `count[b]` (at most the bucket's capacity), and the frame's `DrawStats`.
 - **`build_draws`**, a lane per object again: each visible object writes its draw into its bucket's region, at its block's offset plus its rank among the block's objects of that bucket (`prefix_add` across the gang, gang totals across the workgroup).
 
-**Buckets.** A pass's draw list is split into `FrameHeader.buckets` equal regions, bucket b's at `b × bucket_capacity` (capacity: the list's size over the bucket count), and the CPU records one `draw_indexed_indirect_count` per bucket with that bucket's pipeline: the region, and `count[b]`. A bucket is today a material's coverage (`data.bucket_of`: opaque, or masked or double-sided; one bucket while no masked material is loaded); the material system's surface definitions will be more (`docs/materials/PROPOSAL.md`, `data.MAX_BUCKETS` = 16). The CPU never reads a count, and does not track which object uses which material: regions are equal, so a scene with more visible objects of one bucket than its region holds drops the rest, as a cascade's list always has past `MAX_SHADOW_DRAWS`. The local atlas's `local_cull` appends with an atomic count per bucket into the same kind of regions.
+**Buckets.** A pass's draw list is split into `FrameHeader.buckets` equal regions, bucket b's at `b × bucket_capacity` (capacity: the list's size over the bucket count), and the CPU records one `draw_indexed_indirect_count` per bucket with that bucket's pipeline: the region, and `count[b]`. A view bucket selects a surface definition and coverage or the shared forward transparency pipeline. Shadow views use coverage buckets. The limit is `data.MAX_BUCKETS` (32). The CPU never reads a count, and does not track which object uses which material: regions are equal, so a scene with more visible objects of one bucket than its region holds drops the rest, as a cascade's list always has past `MAX_SHADOW_DRAWS`. The local atlas's `local_cull` appends with an atomic count per bucket into the same kind of regions.
 
 The compaction is a prefix sum rather than an atomic counter, so the draw list comes out in object order in every bucket, every frame. Workgroups past the live rows return at once, and the scan stops before them.
 

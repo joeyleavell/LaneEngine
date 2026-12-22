@@ -1,0 +1,244 @@
+// R8 count and shade share coverage and opaque depth rejection. Depth is
+// sampled explicitly so hidden fragments cannot perform storage side effects.
+import eng.render.data;
+import eng.render.shaders.deferred;
+import eng.render.shaders.clustered;
+import eng.render.shaders.shadows;
+import eng.render.shaders.fog;
+
+pub vertex glass_vs(
+    frame: *const data.FrameHeader,
+    l: *const data.LightingHeader,
+    positions: *const u32x2,
+    attrs: *const data.VertexAttr,
+    meshes: *const data.Mesh,
+    objects: *const data.Object,
+    rows: *const data.Material,
+    lights: *const data.Light,
+    counts: *const u32,
+    ids: *const u16,
+    storage: *u32,
+    cascades: *const data.Cascade,
+    depth: tex2d<f32>,
+    mask: tex2d<f32>,
+    env: tex2d<f32x4>,
+    smp: sampler,
+    shadow: tex2d<f32>,
+    cmp: sampler,
+    stbn: tex2d<f32>,
+    volume: tex2d<f32x4>,
+) -> deferred.GVaryings
+{
+    let o = gather(slice(objects, data.MAX_OBJECTS), instance_id);
+    let mesh = gather(slice(meshes, data.MAX_MESHES), u32(o.refs.mesh));
+    let pos = gather(slice(positions, data.MAX_VERTICES), vertex_id);
+    let a = gather(slice(attrs, data.MAX_VERTICES), vertex_id);
+    let world = data.object_to_world(o, data.decode_position(pos, mesh.bounds));
+    let clip = frame.view.view_proj * f32x4(world, 1.0);
+    let size = f32x2(f32(frame.view.size.x), f32(frame.view.size.y));
+    return {
+        clip = clip + f32x4(frame.jitter * (2.0 * clip.w) / size, 0.0, 0.0),
+        previous = clip,
+        normal = data.rotate(data.unpack_quat(o.rotation), data.unpack_normal(a.normal)),
+        world = world,
+        uv = data.unpack_half2(a.uv),
+        material = u32(o.refs.material),
+    };
+}
+
+pub struct Count { @target(0) value: f32, }
+pub struct Color { @target(0) value: f32x4, }
+
+spmd fn hidden(
+    m: varying data.Material,
+    input: varying deferred.GVaryings,
+    front: varying bool,
+    depth: uniform tex2d<f32>,
+) -> varying bool
+{
+    let p = u32x2(u32(input.clip.x), u32(input.clip.y));
+    var reject = !front && (u32(m.flags) & data.TWO_SIDED) == 0;
+    if (any(m.params.alpha_cutoff != 0)) { reject = data.cut_out(m, input.uv, front); }
+    return reject || input.clip.z <= load(depth, p);
+}
+
+pub fragment count_fs(
+    frame: *const data.FrameHeader,
+    l: *const data.LightingHeader,
+    positions: *const u32x2,
+    attrs: *const data.VertexAttr,
+    meshes: *const data.Mesh,
+    objects: *const data.Object,
+    rows: *const data.Material,
+    lights: *const data.Light,
+    counts: *const u32,
+    ids: *const u16,
+    storage: *u32,
+    cascades: *const data.Cascade,
+    depth: tex2d<f32>,
+    mask: tex2d<f32>,
+    env: tex2d<f32x4>,
+    smp: sampler,
+    shadow: tex2d<f32>,
+    cmp: sampler,
+    stbn: tex2d<f32>,
+    volume: tex2d<f32x4>,
+    input: deferred.GVaryings,
+) -> Count
+{
+    if (hidden(gather(slice(rows, data.MAX_MATERIALS), input.material), input, front_facing, depth))
+    {
+        discard;
+    }
+    return { value = 1.0 / 255.0 };
+}
+
+pub fragment shade_fs(
+    frame: *const data.FrameHeader,
+    l: *const data.LightingHeader,
+    positions: *const u32x2,
+    attrs: *const data.VertexAttr,
+    meshes: *const data.Mesh,
+    objects: *const data.Object,
+    rows: *const data.Material,
+    lights: *const data.Light,
+    counts: *const u32,
+    ids: *const u16,
+    storage: *u32,
+    cascades: *const data.Cascade,
+    depth: tex2d<f32>,
+    mask: tex2d<f32>,
+    env: tex2d<f32x4>,
+    smp: sampler,
+    shadow: tex2d<f32>,
+    cmp: sampler,
+    stbn: tex2d<f32>,
+    volume: tex2d<f32x4>,
+    input: deferred.GVaryings,
+) -> Color
+{
+    let materials = slice(rows, data.MAX_MATERIALS);
+    let m = gather(materials, input.material);
+    let o = deferred.standard(materials, input, !front_facing);
+    if (hidden(m, input, front_facing, depth)) { discard; }
+    let p = u32x2(u32(input.clip.x), u32(input.clip.y));
+    let count = u32(round(load(mask, p) * 255.0));
+    let bits = bitcast(u32, m.surface.strength);
+    var t = 0.0;
+    if ((u32(m.flags) & data.TRANSMIT) != 0)
+    {
+        t = f32((bits >> 8) & 255) / 255.0;
+        if ((bits >> 16) != 0)
+        {
+            t *= sample(
+                bitcast(tex2d<f32x4>, bits >> 16),
+                bitcast(sampler, u32(m.params.sampler)),
+                input.uv,
+            ).x;
+        }
+    }
+    let alpha = select((u32(m.flags) & data.BLEND) != 0, o.opacity, 1.0);
+    let n = o.normal;
+    let v = normalize(l.camera.xyz - input.world);
+    let nv = clamp(dot(n, v), 0.0, 1.0);
+    let f = 1.0 - nv;
+    let tau = f32x3(1.0 - alpha)
+        + o.base_color * (alpha * t * (1.0 - o.metalness) * 0.96 * (1.0 - f * f * f * f * f));
+    let base = o.base_color * (1.0 - t * (1.0 - o.metalness));
+    let z = l.camera.w / max(input.clip.z, 1.0e-10);
+    var sun = 1.0;
+    if (l.flags.shadows == 1)
+    {
+        sun = shadows.direct_visibility(
+            shadows.SunShadowMode.pcf,
+            l,
+            slice(cascades, data.CASCADES),
+            shadow,
+            cmp,
+            stbn,
+            p,
+            input.world,
+            n,
+            z,
+        );
+    }
+    var lit = deferred.brdf(n, v, l.sun_dir.xyz, base, o.roughness, o.metalness)
+        * l.sun_color.xyz
+        * sun;
+    let cluster = clustered.cluster_of(l.cluster, l.size, input.clip.xy, z);
+    let total = min(gather(slice(counts, data.CLUSTERS), cluster), data.MAX_CLUSTER_LIGHTS);
+    for (k in u32(0)..total)
+    {
+        let id = u32(
+            gather(slice(ids, data.LIGHT_TILES_AT), cluster * data.MAX_CLUSTER_LIGHTS + k),
+        );
+        let light = gather(slice(lights, data.MAX_LIGHTS), id);
+        let d = light.pos_radius.xyz - input.world;
+        lit += deferred.brdf(n, v, d / max(length(d), 1.0e-6), base, o.roughness, o.metalness)
+            * data.unpack_rgb9e5(light.color)
+            * deferred.falloff(light, d);
+    }
+    let diffuse = deferred.probe(env, smp, n, 5.0) * base * (1.0 - o.metalness) * o.occlusion;
+    let spec = deferred.probe(env, smp, n * (2.0 * dot(n, v)) - v, o.roughness * 4.0)
+        * deferred.specular_factor(
+            nv,
+            o.base_color,
+            o.roughness,
+            o.metalness,
+            o.occlusion,
+            l.ao_shape,
+        );
+    lit += (diffuse + spec) * data.unpack_rgb9e5(l.ambient) * l.post.z;
+    var src = (select(o.unlit, base, lit) + o.emission) * alpha;
+    // Background already contains fog. Restore only the part in front of this pane.
+    if (bitcast(u32, volume) != 0)
+    {
+        let level = log(1.0 + z) / l.fog_grid.z;
+        let uv = (input.clip.xy - l.jitter.xy) / f32x2(f32(l.size.x), f32(l.size.y));
+        let fogged = fog.lookup(volume, smp, l.fog_grid.xy, l.fog_local.zw, uv, level - 1.0);
+        let clear = f32x4(0.0, 0.0, 0.0, 1.0);
+        let media = clear + (fogged - clear) * min(level, 1.0);
+        src = src * media.w + media.xyz * (f32x3(1.0) - tau);
+    }
+    let pixels = l.size.x * l.size.y;
+    let words = slice(storage, u64(pixels) * 11);
+    let i = p.y * l.size.x + p.x;
+    if (count == 1)
+    {
+        return {
+            value = f32x4(
+                min(src + tau * data.unpack_rgb9e5(gather(words, i)), f32x3(64512.0)),
+                1.0,
+            ),
+        };
+    }
+    let at = pixels * 2 + i * 9;
+    if (count > 3)
+    {
+        // Order-independent weighted fallback. Sum optical depth per channel
+        // so even a stack of tinted panes preserves its background color.
+        let a = max(1.0 - dot(tau, f32x3(1.0 / 3.0)), 0.001);
+        let weight = clamp(10.0 / max(z, 0.01), 0.1, 1.0);
+        let od = -log(max(tau, f32x3(0.00001)));
+        atomic_add(&words[at], u32(min(src.x * weight, 1024.0) * 4096.0));
+        atomic_add(&words[at + 1], u32(min(src.y * weight, 1024.0) * 4096.0));
+        atomic_add(&words[at + 2], u32(min(src.z * weight, 1024.0) * 4096.0));
+        atomic_add(&words[at + 3], u32(a * weight * 65536.0));
+        atomic_add(&words[at + 4], u32(od.x * 65536.0));
+        atomic_add(&words[at + 5], u32(od.y * 65536.0));
+        atomic_add(&words[at + 6], u32(od.z * 65536.0));
+    }
+    else if (count > 1)
+    {
+        let slot = atomic_add(&words[pixels + i], u32(1));
+        if (slot < 3)
+        {
+            let dst = at + slot * 3;
+            scatter(words, dst, bitcast(u32, input.clip.z));
+            scatter(words, dst + 1, encode(src));
+            scatter(words, dst + 2, transmit(tau));
+        }
+    }
+    // Alpha zero leaves HDR untouched until the overlap resolve.
+    return { value = f32x4(0.0) };
+}
