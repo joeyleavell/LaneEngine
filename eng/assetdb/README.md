@@ -153,7 +153,7 @@ With `Desc.procgen` (the editor sets it for a project whose `project.lane` build
 - **A rebuild job** builds the project with its Lane build coordinator (`Desc.compiler`,
   the editor's own `lane.exe`) and loads the recipe library from the working build. Opening
   the database queues one; so does a `.lane` file saved under a root (the watcher passes
-  `.lane` events on), however many are saved at once. When the library's bytes changed,
+  `.lane` events on), however many are saved at once. When the library changed (its link time and debug record aside),
   every `.lproc` is asked again. `Desc.recipes` registers recipes of the program itself
   instead (tests, tools): nothing is built.
 - **A `.lproc` job** bakes it (`bake.bake_file`). The `.lmat` it writes holds a
@@ -217,6 +217,7 @@ No delete or rename yet. `db.stats`, `db.gpu.stats` and `db.sounds` have the cou
 - A folder added, removed or renamed, or a buffer overflow, asks for a rescan of the root.
 
 **Converting.** One thread with a `cpu.Pool` of its own (half the cores, so conversions leave the frame room) and a fresh arena per job.
+- Bakes (`.lproc`) and recipe library rebuilds wait in a ring of their own, taken only while no other job waits. So a scene's textures and materials show from their caches at once, even while a project's sounds bake for many seconds.
 - A source's job reads its cache's header. With a trusted hash that matches, it is done. Otherwise it reads and hashes the source, and converts when the cache is missing or stale.
 - Caches and generated files go to `<file>.partial` and are moved over the old ones (`MoveFileExW`), so a reader sees the old file or the new one, never half of one.
 - A result's dependencies come just before it, in a ring of their own.
