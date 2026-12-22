@@ -1,0 +1,730 @@
+// eng.scene: animators, and the characters they move.
+//
+// An animator is a built-in component like a sound emitter: one per entity,
+// by slot. It animates every skinned mesh under its entity, up to the next
+// animator below: put it on a model's root. Its clips are the model's own and
+// those of the files it lists (Mixamo's animations are files of their own),
+// matched to the model's joints by name.
+//
+// Who plays: a game that calls set_playback, from the state it keeps itself;
+// otherwise the component (advance_animators, by the host, in Play). Then
+// sync_render samples what changed and hands the renderer the palettes.
+//
+// The runtime half (Rigs) is made when the first skeleton is loaded, so a
+// scene without one pays for nothing but the component's table.
+
+import std.mem;
+import std.str;
+import std.bits;
+import eng.anim;
+import eng.asset;
+import eng.render;
+import eng.world;
+
+pub const CLIP_NAME_CAP: u32 = 48;
+pub const MAX_CLIP_FILES: u32 = 16;
+
+pub struct Animator
+{
+    // The clip it starts with, as clip_label shows it; empty: the first.
+    clip: [48]u8,
+    clip_len: u32,
+    // Asset records of kind .file whose clips it can play besides the model's own.
+    files: [16]u32,
+    file_count: u32,
+    speed: f32 = 1.0,        // negative: backwards
+    looping: bool = true,
+    autoplay: bool = true,   // plays from the start of Play; false: holds the clip's first frame
+}
+
+pub const MAX_CLIP_SPEED: f32 = 100.0;
+
+// A skinned mesh being drawn: its own vertices in the renderer (render.add_skinned).
+struct Draw
+{
+    entity: Entity,
+    animator: u32,   // slot
+    model: u32,
+    skin: u32,
+    loaded: u32,     // the renderer's row of the mesh it was made from
+    row: u32,
+}
+
+// An animator with something to move: draws[first..first + count].
+struct Actor
+{
+    slot: u32,
+    model: u32,
+    first: u32,
+    count: u32,
+}
+
+const BATCH: u32 = 32;   // characters sampled at a time
+
+struct Rigs
+{
+    arena: mem.Arena,
+    lib: anim.Library,
+    dirty: bool,     // who draws what, or what an animator plays, may have changed
+    stale: bool,     // the renderer's rows are behind `next`
+    draws: []Draw,   // by actor
+    draw_count: u32,
+    next: []Draw,    // the list being built, by slot
+    next_count: u32,
+    actors: []Actor,
+    actor_count: u32,
+    order: []Actor,
+    // by slot
+    row: []u32,                 // the entity's skinned row, or NONE
+    loaded: []u32,
+    at: []u32,                  // in next
+    actor_of: []u32,
+    playing: []anim.Playback,   // clips numbered as clip_label numbers them
+    shown: []anim.Playback,     // what the renderer has
+    posed: bits.Bitset,
+    driven: bits.Bitset,        // a game plays it
+    // a batch
+    plays: []anim.Playback,
+    who: []u32,
+    samples: []anim.Sample,
+    work: []f32,
+    models: []anim.Mat,
+}
+
+pub fn default_animator() -> Animator { return { .. }; }
+
+pub fn clip_name_of(a: *const Animator) -> []const u8 { return a.clip[0..a.clip_len]; }
+
+pub fn set_clip_name(a: *Animator, name: []const u8)
+{
+    for (i in 0..len(a.clip)) { a.clip[i] = 0; }   // (so equal names are equal bytes)
+    a.clip_len = copy_text(a.clip[..], name, CLIP_NAME_CAP);
+}
+
+pub fn clamp_animator(a: Animator) -> Animator
+{
+    var k = a;
+    k.speed = clamp(a.speed, -MAX_CLIP_SPEED, MAX_CLIP_SPEED);
+    k.file_count = min(a.file_count, MAX_CLIP_FILES);
+    k.clip_len = min(a.clip_len, CLIP_NAME_CAP);
+    return k;
+}
+
+pub fn same_animator(a: *const Animator, b: *const Animator) -> bool
+{
+    if (a.file_count != b.file_count) { return false; }
+    for (i in 0..a.file_count)
+    {
+        if (a.files[i] != b.files[i]) { return false; }
+    }
+    return str.equal(clip_name_of(a), clip_name_of(b))
+        && a.speed == b.speed
+        && a.looping == b.looping
+        && a.autoplay == b.autoplay;
+}
+
+pub fn has_animator_of(w: *const World, e: Entity) -> bool
+{
+    if (!is_alive(w, e)) { return false; }
+    return bits.get(&w.has_animator, e.index);
+}
+
+// e's animator (the default when it has none).
+pub fn animator_of(w: *const World, e: Entity) -> Animator
+{
+    if (!has_animator_of(w, e)) { return default_animator(); }
+    return w.animators[e.index];
+}
+
+// Gives e animator `a` (clamped), or changes the one it has. Files that are not asset records
+// of kind .file are left out.
+pub fn set_animator(w: *World, e: Entity, a: Animator) -> bool
+{
+    if (!is_alive(w, e)) { return false; }
+    var k = clamp_animator(a);
+    var n: u32 = 0;
+    for (i in 0..k.file_count)
+    {
+        let f = k.files[i];
+        if (f >= w.asset_count || w.assets[f].kind != .file) { continue; }
+        k.files[n] = f;
+        n += 1;
+    }
+    k.file_count = n;
+    w.animators[e.index] = k;
+    bits.set(&w.has_animator, e.index);
+    touch_rigs(w);
+    return true;
+}
+
+pub fn clear_animator(w: *World, e: Entity) -> bool
+{
+    if (!is_alive(w, e)) { return false; }
+    bits.clear(&w.has_animator, e.index);
+    touch_rigs(w);
+    return true;
+}
+
+pub fn animator_count(w: *const World) -> u32 { return bits.count(&w.has_animator); }
+
+// The asset record of the clip file at `path`: the one there is, else a new one (its host has to
+// load it: load_animation, or remount_asset). NONE when the table is full.
+pub fn add_clip_file(w: *World, path: []const u8) -> u32
+{
+    let found = find_asset(w, .file, path);
+    if (found != NONE) { return found; }
+    let (id, ok) = add_asset_record(w, .file, path, f32x4(0.0));
+    return select(ok, id, NONE);
+}
+
+fn touch_rigs(w: *World)
+{
+    if (w.rigs != null) { w.rigs.dirty = true; }
+}
+
+// ---------------------------------------------------------------------------
+// Loading
+
+fn make_rigs(w: *World)
+{
+    // Address space of its own (its pages are used as it fills), kept as long as the world.
+    var arena = mem.arena_reserve(u64(2) << 30);
+    let n = u64(w.cap);
+    let draws = u64(min(w.cap, u32(4096)));
+    let g = &mem.alloc(&arena, Rigs, 1)[0];
+    slice(g, 1)[0] = {
+        lib = anim.make(&arena, { .. }),
+        dirty = true,
+        draws = mem.alloc(&arena, Draw, draws),
+        next = mem.alloc(&arena, Draw, draws),
+        actors = mem.alloc(&arena, Actor, draws),
+        order = mem.alloc(&arena, Actor, draws),
+        row = mem.alloc(&arena, u32, n),
+        loaded = mem.alloc(&arena, u32, n),
+        at = mem.alloc(&arena, u32, n),
+        actor_of = mem.alloc(&arena, u32, n),
+        playing = mem.alloc(&arena, anim.Playback, n),
+        shown = mem.alloc(&arena, anim.Playback, n),
+        posed = bits.create(&arena, w.cap),
+        driven = bits.create(&arena, w.cap),
+        plays = mem.alloc(&arena, anim.Playback, u64(BATCH)),
+        who = mem.alloc(&arena, u32, u64(BATCH)),
+        samples = mem.alloc(&arena, anim.Sample, u64(BATCH)),
+        work = mem.alloc(&arena, f32, anim.work_size(anim.MAX_JOINTS)),
+        models = mem.alloc(&arena, anim.Mat, u64(BATCH) * u64(anim.MAX_JOINTS)),
+        ..
+    };
+    for (i in 0..w.cap)
+    {
+        g.row[i] = NONE;
+        g.playing[i] = { .. };
+    }
+    g.arena = arena;
+    w.rigs = g;
+}
+
+// Asset aid's skeleton, skins and clips from `a` (nothing when it has none), for hosts that
+// need clips before the renderer has the model, or run without one: a game may ask for them
+// in configure. mount_asset and remount_asset do it too.
+pub fn load_animation(w: *World, aid: u32, a: *const asset.Asset) -> bool
+{
+    if (aid >= w.asset_count) { return false; }
+    let ar = &w.assets[aid];
+    ar.model = NONE;
+    ar.animation_loaded = true;
+    if (len(a.anim.joints) == 0) { return false; }
+    if (w.rigs == null) { make_rigs(w); }
+    ar.model = anim.add_model(&w.rigs.lib, &a.anim);
+    for (i in 0..w.mesh_count)
+    {
+        let rec = &w.meshes[i];
+        if (rec.asset == aid) { rec.skin = skin_of_mesh(w, aid, a, rec.asset_mesh); }
+    }
+    w.rigs.dirty = true;
+    return ar.model != NONE;
+}
+
+// As load_animation, for one that is about to be mounted: once when the host just called it.
+fn mount_animation(w: *World, aid: u32, a: *const asset.Asset)
+{
+    if (!w.assets[aid].animation_loaded) { load_animation(w, aid, a); }
+    w.assets[aid].animation_loaded = false;
+}
+
+// The library's skin that moves mesh k of asset aid, or NONE.
+fn skin_of_mesh(w: *const World, aid: u32, a: *const asset.Asset, k: u32) -> u32
+{
+    let m = w.assets[aid].model;
+    if (m == NONE || u64(k) >= len(a.meshes) || a.meshes[k].skin == 0) { return NONE; }
+    return w.rigs.lib.models[m].first_skin + a.meshes[k].skin - 1;
+}
+
+// An animator reads asset aid: a clip file, or the model of a mesh under it.
+pub fn animation_needs(w: *const World, aid: u32) -> bool
+{
+    if (aid >= w.asset_count || w.assets[aid].kind != .file) { return false; }
+    var it = bits.iter(&w.has_animator);
+    while (bits.next(&it))
+    {
+        let a = &w.animators[it.index];
+        for (i in 0..a.file_count)
+        {
+            if (a.files[i] == aid) { return true; }
+        }
+        var s = it.index;
+        while (s != NONE)
+        {
+            if (bits.get(&w.has_mesh, s) && w.meshes[w.mesh[s]].asset == aid) { return true; }
+            s = next_under(w, s, it.index);
+        }
+    }
+    return false;
+}
+
+// The slot after s in a walk of root's subtree; NONE after the last.
+fn next_under(w: *const World, s: u32, root: u32) -> u32
+{
+    if (w.first_child[s] != NONE) { return w.first_child[s]; }
+    var q = s;
+    while (q != root)
+    {
+        if (w.next_sibling[q] != NONE) { return w.next_sibling[q]; }
+        q = parent_slot(w, q);
+    }
+    return NONE;
+}
+
+// ---------------------------------------------------------------------------
+// Clips
+
+// The nearest animator at or above slot s, or NONE.
+fn animator_above(w: *const World, s: u32) -> u32
+{
+    var q = s;
+    while (q != NONE && !bits.get(&w.has_animator, q)) { q = parent_slot(w, q); }
+    return q;
+}
+
+// The library's model an animator moves: that of the first skinned mesh it has.
+fn model_under(w: *const World, slot: u32) -> u32
+{
+    if (w.rigs == null) { return NONE; }
+    var s = slot;
+    while (s != NONE)
+    {
+        if (bits.get(&w.has_mesh, s))
+        {
+            let rec = &w.meshes[w.mesh[s]];
+            if (rec.skin != NONE && animator_above(w, s) == slot)
+            {
+                return w.assets[rec.asset].model;
+            }
+        }
+        s = next_under(w, s, slot);
+    }
+    return NONE;
+}
+
+// An animator's clip i, in the library, and the asset it is from (NONE: the model's own). Its own
+// model's clips come first, then each file's: a numbering that depends on the scene and its files
+// alone, so a game can keep it in its state.
+fn library_clip(w: *const World, slot: u32, model: u32, i: u32) -> (u32, u32)
+{
+    if (w.rigs == null || model == NONE) { return (NONE, NONE); }
+    let l = &w.rigs.lib;
+    var at = i;
+    let own = l.models[model];
+    if (at < own.clips) { return (own.first_clip + at, NONE); }
+    at -= own.clips;
+    let a = &w.animators[slot];
+    for (f in 0..a.file_count)
+    {
+        let m = w.assets[a.files[f]].model;
+        if (m == NONE) { continue; }
+        if (at < l.models[m].clips) { return (l.models[m].first_clip + at, a.files[f]); }
+        at -= l.models[m].clips;
+    }
+    return (NONE, NONE);
+}
+
+// How many clips e's animator can play. 0 while its model is not loaded.
+pub fn clip_count(w: *const World, e: Entity) -> u32
+{
+    if (!has_animator_of(w, e)) { return 0; }
+    let model = model_under(w, u32(e.index));
+    if (model == NONE) { return 0; }
+    let l = &w.rigs.lib;
+    var n = l.models[model].clips;
+    let a = &w.animators[e.index];
+    for (f in 0..a.file_count)
+    {
+        let m = w.assets[a.files[f]].model;
+        if (m != NONE) { n += l.models[m].clips; }
+    }
+    return n;
+}
+
+fn file_stem(path: []const u8) -> []const u8
+{
+    var from: u64 = 0;
+    var to = len(path);
+    for (i in 0..len(path))
+    {
+        if (path[i] == '/' || path[i] == '\\') { from = i + 1; }
+    }
+    for (i in from..len(path))
+    {
+        if (path[i] == '.') { to = i; }
+    }
+    return path[from..to];
+}
+
+fn label_in(w: *const World, slot: u32, model: u32, i: u32) -> []const u8
+{
+    let (c, file) = library_clip(w, slot, model, i);
+    if (c == NONE) { return ""; }
+    let name = anim.name_of_clip(&w.rigs.lib, c);
+    // Exporters that write one clip a file give every one the same name.
+    let nameless = len(name) == 0 || str.equal(name, "mixamo.com") || str.equal(name, "Take 001");
+    if (!nameless) { return name; }
+    let from = select(file == NONE, w.meshes[first_skinned(w, slot)].asset, file);
+    return file_stem(asset_path(w, from));
+}
+
+// The mesh record of the first skinned mesh of an animator that has a model.
+fn first_skinned(w: *const World, slot: u32) -> u32
+{
+    var s = slot;
+    while (s != NONE)
+    {
+        if (bits.get(&w.has_mesh, s)
+            && w.meshes[w.mesh[s]].skin != NONE
+            && animator_above(w, s) == slot)
+        {
+            return w.mesh[s];
+        }
+        s = next_under(w, s, slot);
+    }
+    return 0;
+}
+
+// Clip i of e's animator: its name, or its file's when the file does not name it (Mixamo's).
+pub fn clip_label(w: *const World, e: Entity, i: u32) -> []const u8
+{
+    if (!has_animator_of(w, e)) { return ""; }
+    return label_in(w, u32(e.index), model_under(w, u32(e.index)), i);
+}
+
+fn clip_in(w: *const World, slot: u32, model: u32, name: []const u8) -> anim.ClipRef
+{
+    if (model == NONE) { return { .. }; }
+    var i: u32 = 0;
+    while (true)
+    {
+        let (c, _) = library_clip(w, slot, model, i);
+        if (c == NONE) { return { .. }; }
+        // (a component keeps the name's first CLIP_NAME_CAP bytes)
+        let label = label_in(w, slot, model, i);
+        let kept = label[0..min(len(label), u64(CLIP_NAME_CAP))];
+        if (len(name) == 0 || str.equal(label, name) || str.equal(kept, name))
+        {
+            return { id = i, duration = w.rigs.lib.clips[c].duration };
+        }
+        i += 1;
+    }
+    return { .. };
+}
+
+// The clip `name` ("walk": a clip's name, or the name of the file it is alone in) of e's
+// animator, for anim.play on a Playback a game gives set_playback. Its id is anim.NONE when
+// there is none: playing it is the rest pose.
+pub fn find_clip(w: *const World, e: Entity, name: []const u8) -> anim.ClipRef
+{
+    if (!has_animator_of(w, e)) { return { .. }; }
+    return clip_in(w, u32(e.index), model_under(w, u32(e.index)), name);
+}
+
+// ---------------------------------------------------------------------------
+// Playing
+
+// Shows e's character at `p` from now on, instead of what its component plays: a game calls it
+// each frame (in pose) with a Playback from its own state.
+pub fn set_playback(w: *World, e: Entity, p: anim.Playback) -> bool
+{
+    if (!has_animator_of(w, e) || w.rigs == null) { return false; }
+    w.rigs.playing[e.index] = p;
+    bits.set(&w.rigs.driven, e.index);
+    return true;
+}
+
+// What e's animator plays now.
+pub fn playback_of(w: *const World, e: Entity) -> anim.Playback
+{
+    if (!has_animator_of(w, e) || w.rigs == null) { return { .. }; }
+    return w.rigs.playing[e.index];
+}
+
+// Every animator back to the start of its component's clip, none driven by a game: when Play
+// starts and when it stops.
+pub fn restart_animators(w: *World)
+{
+    if (w.rigs == null) { return; }
+    bits.clear_all(&w.rigs.driven);
+    for (i in 0..w.cap) { w.rigs.playing[i] = { .. }; }
+    w.rigs.dirty = true;
+}
+
+// The component's clip in `playing`, where a game does not drive it.
+fn follow_component(w: *World, slot: u32, model: u32)
+{
+    let g = w.rigs;
+    if (bits.get(&g.driven, slot)) { return; }
+    let a = &w.animators[slot];
+    let p = &g.playing[slot];
+    let c = clip_in(w, slot, model, clip_name_of(a));
+    if (p.clip != c.id || p.duration != c.duration)
+    {
+        slice(p, 1)[0] = { clip = c.id, duration = c.duration, .. };
+    }
+    p.speed = a.speed;
+    p.looping = a.looping;
+}
+
+// One step of `dt` seconds for the animators no game drives. Hosts call it in Play.
+pub fn advance_animators(w: *World, dt: f32)
+{
+    let g = w.rigs;
+    if (g == null) { return; }
+    refresh_actors(w);
+    for (i in 0..g.actor_count)
+    {
+        let slot = g.order[i].slot;
+        if (bits.get(&g.driven, slot) || !w.animators[slot].autoplay) { continue; }
+        anim.advance(&g.playing[slot], dt);
+    }
+}
+
+// Puts e's animator `seconds` into its component's clip (an editor's preview).
+pub fn seek_animator(w: *World, e: Entity, seconds: f32) -> bool
+{
+    if (!has_animator_of(w, e) || w.rigs == null) { return false; }
+    refresh_actors(w);
+    let p = &w.rigs.playing[e.index];
+    p.time = anim.wrap_time(seconds, p.duration, p.looping);
+    p.faded = p.fade;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Who moves what
+
+// The lists of draws and actors, when something they come from changed. No renderer: the rows
+// follow in sync_animators.
+fn refresh_actors(w: *World)
+{
+    let g = w.rigs;
+    if (!g.dirty) { return; }
+    g.dirty = false;
+    g.stale = true;
+    // Skinned meshes with an animator above them, in slot order.
+    var n: u32 = 0;
+    g.actor_count = 0;
+    var it = bits.iter(&w.has_mesh);
+    while (bits.next(&it))
+    {
+        let s = it.index;
+        let rec = &w.meshes[w.mesh[s]];
+        if (rec.skin == NONE || u64(n) == len(g.next)) { continue; }
+        let a = animator_above(w, s);
+        if (a == NONE) { continue; }
+        // One model an animator: that of the first.
+        var i: u32 = 0;
+        let model = w.assets[rec.asset].model;
+        if (g.actor_of[a] < g.actor_count && g.actors[g.actor_of[a]].slot == a)
+        {
+            i = g.actor_of[a];
+            if (g.actors[i].model != model) { continue; }
+        }
+        else
+        {
+            i = g.actor_count;
+            g.actor_count += 1;
+            g.actor_of[a] = i;
+            g.actors[i] = { slot = a, model = model, .. };
+        }
+        g.actors[i].count += 1;
+        g.next[n] = {
+            entity = entity_at(w, s),
+            animator = a,
+            model = model,
+            skin = rec.skin,
+            loaded = rec.gpu_mesh,
+            row = NONE,
+        };
+        n += 1;
+    }
+    g.next_count = n;
+    // Actors of a model together, to be sampled together.
+    var k: u32 = 0;
+    for (m in 0..g.lib.model_count)
+    {
+        for (i in 0..g.actor_count)
+        {
+            if (g.actors[i].model == m)
+            {
+                g.order[k] = g.actors[i];
+                k += 1;
+            }
+        }
+    }
+    var first: u32 = 0;
+    for (i in 0..g.actor_count)
+    {
+        let q = &g.order[i];
+        q.first = first;
+        first += q.count;
+        q.count = 0;
+        g.actor_of[q.slot] = i;
+        follow_component(w, q.slot, q.model);
+    }
+}
+
+// The renderer's side of the lists: skinned rows for new draws, the old ones given back, and
+// each entity's render row pointed at its own vertices.
+fn bind_draws(w: *World, r: *render.Renderer)
+{
+    let g = w.rigs;
+    g.stale = false;
+    for (i in 0..g.next_count) { g.at[g.next[i].entity.index] = i; }
+    for (k in 0..g.draw_count)
+    {
+        let d = g.draws[k];
+        let s = u32(d.entity.index);
+        let i = g.at[s];
+        if (d.row != NONE
+            && i < g.next_count
+            && same(g.next[i].entity, d.entity)
+            && g.next[i].loaded == d.loaded)
+        {
+            g.next[i].row = d.row;                        // goes on from its last pose
+            continue;
+        }
+        if (d.row != NONE) { render.remove_skinned(r, d.row); }
+        g.row[s] = NONE;
+        if (is_alive(w, d.entity)) { bind_mesh(w, s); }   // the bind pose
+    }
+    for (i in 0..g.next_count)
+    {
+        let d = &g.next[i];
+        if (d.row == NONE && d.loaded != NONE)
+        {
+            let (row, ok) = render.add_skinned(r, d.loaded);
+            if (ok) { d.row = row; }
+        }
+        let q = &g.order[g.actor_of[d.animator]];
+        g.draws[q.first + q.count] = g.next[i];
+        q.count += 1;
+        let s = u32(d.entity.index);
+        g.row[s] = d.row;
+        g.loaded[s] = d.loaded;
+        bind_mesh(w, s);
+    }
+    g.draw_count = g.next_count;
+    bits.clear_all(&g.posed);
+}
+
+// The renderer's row slot s is drawn with: its own vertices when an animator moves it.
+fn drawn_mesh(w: *const World, s: u32) -> u32
+{
+    let gpu = w.meshes[w.mesh[s]].gpu_mesh;
+    if (w.rigs == null || w.rigs.row[s] == NONE || w.rigs.loaded[s] != gpu) { return gpu; }
+    return w.rigs.row[s];
+}
+
+pub struct AnimatorStats
+{
+    actors: u32,   // animators with something to move
+    posed: u32,    // sampled this frame: visible, and not where they were
+    meshes: u32,   // skinned this frame
+}
+
+// Between begin_frame and end_frame, before the render rows are written: this frame's poses.
+fn sync_animators(w: *World, r: *render.Renderer) -> AnimatorStats
+{
+    var stats = AnimatorStats{ .. };
+    let g = w.rigs;
+    if (g == null) { return stats; }
+    refresh_actors(w);
+    if (g.stale) { bind_draws(w, r); }
+    stats.actors = g.actor_count;
+    var n: u32 = 0;
+    for (i in 0..g.actor_count)
+    {
+        let q = g.order[i];
+        if (n > 0 && (n == BATCH || g.order[g.who[0]].model != q.model))
+        {
+            pose_batch(w, r, n, &stats);
+            n = 0;
+        }
+        if (!bits.get(&w.world_visible, q.slot)) { continue; }
+        let p = &g.playing[q.slot];
+        if (bits.get(&g.posed, q.slot) && anim.same_pose(p, &g.shown[q.slot])) { continue; }
+        g.plays[n] = g.playing[q.slot];
+        g.plays[n].clip = clip_for(w, q.slot, q.model, p.clip);
+        if (anim.weight(p) < 1.0) { g.plays[n].from = clip_for(w, q.slot, q.model, p.from); }
+        g.who[n] = i;
+        n += 1;
+    }
+    if (n > 0) { pose_batch(w, r, n, &stats); }
+    return stats;
+}
+
+// Clip i of an animator as its model plays it.
+fn clip_for(w: *World, slot: u32, model: u32, i: u32) -> u32
+{
+    let (c, _) = library_clip(w, slot, model, i);
+    if (c == NONE) { return NONE; }
+    return anim.borrow_clip(&w.rigs.lib, model, c);
+}
+
+fn pose_batch(w: *World, r: *render.Renderer, n: u32, stats: *AnimatorStats)
+{
+    let g = w.rigs;
+    let model = g.order[g.who[0]].model;
+    let joints = u64(g.lib.models[model].joints);
+    anim.pose_models(&g.lib, model, g.plays[0..n], g.samples, g.work, g.models);
+    for (c in 0..n)
+    {
+        let q = g.order[g.who[c]];
+        let models = g.models[u64(c) * joints..(u64(c) + 1) * joints];
+        var skin = NONE;
+        var first: u32 = 0;
+        var box = anim.Box{ .. };
+        var whole = true;
+        for (k in q.first..q.first + q.count)
+        {
+            let d = &g.draws[k];
+            let rr = w.core.rows.render_row[w.core.row_of[d.entity.index]];
+            if (d.row == NONE || rr == world.NO_ROW) { continue; }
+            if (d.skin != skin)
+            {
+                let (at, rows) = render.reserve_palette(r, g.lib.skins[d.skin].count);
+                if (len(rows) == 0) { whole = false; break; }
+                box = anim.palette(&g.lib, d.skin, models, rows);
+                first = at;
+                skin = d.skin;
+            }
+            let object = w.core.render_first + rr;
+            if (!render.skin(r, d.row, first, box.lo, box.hi, object, false))
+            {
+                whole = false;
+                break;
+            }
+            stats.meshes += 1;
+        }
+        // (no room left in this frame: again in the next)
+        bits.put(&g.posed, q.slot, whole);
+        g.shown[q.slot] = g.playing[q.slot];
+        stats.posed += 1;
+    }
+}
