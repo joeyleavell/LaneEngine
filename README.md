@@ -172,7 +172,7 @@ per configuration. Times in ms. Each pair is **reference / 4+4**. The last colum
 compares 64-frame bookmark 0 captures after tone mapping and TAA, in 8-bit RGB
 levels per channel. A still image cannot measure flicker.
 
-| Lights | Mean visible | Cull + clusters median | HDR lighting median | GPU frame median | GPU frame p95 | Mean absolute difference |
+| Lights | Mean visible | Cull + clusters median | Deferred shading median | GPU frame median | GPU frame p95 | Mean absolute difference |
 |---:|---:|---:|---:|---:|---:|---:|
 | 43 | 41 | 0.009 / 0.045 | 0.843 / 0.406 | 2.583 / 2.198 | 2.879 / 2.830 | 1.49 |
 | 250 | 192 | 0.013 / 0.105 | 1.381 / 0.402 | 3.133 / 2.258 | 3.402 / 2.501 | 1.80 |

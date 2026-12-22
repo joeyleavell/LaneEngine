@@ -167,7 +167,7 @@ and the gizmo work. The status bar shows scene messages, frame timings and entit
 
 ### GPU profiler
 
-Click **GPU profiler** in View & Stats or launch with `--gpu-profiler`. Scroll the window for the full frame in execution order. Each row shows microseconds and the fraction of GPU frame time. **Freeze frame** holds a single completed frame while rendering continues. The UI overlay has its own timestamp after tone mapping. Present and host barrier rows measure GPU synchronization only. They exclude display latency and CPU work.
+Click **GPU profiler** in View & Stats or launch with `--gpu-profiler`. Scroll the window for the full frame in execution order. Passes are grouped by technique: culling, shadows, light culling, GTAO, deferred shading, SSGI, SSR, fog, transparency and so on, each with its total. Each row shows microseconds and the fraction of GPU frame time. **Freeze frame** holds a single completed frame while rendering continues. The UI overlay has its own timestamp after tone mapping. Present and host barrier rows measure GPU synchronization only. They exclude display latency and CPU work.
 
 ### Rendering
 
