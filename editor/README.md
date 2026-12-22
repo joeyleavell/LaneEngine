@@ -305,6 +305,8 @@ Submit the outgoing frame before closing the old database. Its atlas, previews a
 
 The status bar's last field is the Lane build coordinator (`lane serve`) of the engine's source folder, when one runs ([build_status.lane](build_status.lane)): the build in progress, the latest result and its error count, or "Build N ready: restart the editor to use it" when this editor runs from an older working build (`lane-out\builds\<id>\`). Start one with `lane request build` from the engine root, or F7 in FastIDE.
 
+**When something fails.** A project that does not open, or a game that stops on a runtime error, shows a window with the whole reason ([faults.lane](faults.lane)); the status bar cuts long texts with "..." and has them whole in its tooltip. A project that fails to open leaves the one before it open. A build made through the `build_game` tool is loaded into the open project with its new components; one made outside the editor needs the project reopened for more than its step.
+
 ## Native fixed-step reload
 
 From the LaneEngine root, run `powershell -ExecutionPolicy Bypass -File tools/reload/play.ps1` for Arena. Add `-Game Spin` for Spin. The launcher uses LANE or the adjacent Lane-stages compiler, asks for a build and runs that snapshot's editor with `--play --reload`. An existing ordinary editor can stay open. Lane 91c17d0 links directly into the snapshot when the ordinary executable is locked. Use that revision or later and restart any older coordinator with `lane request stop`.

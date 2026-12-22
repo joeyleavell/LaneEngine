@@ -27,7 +27,30 @@ A screenshot's reply adds `"image"`, a base64 PNG. Requests run between the fram
 and its submit, one a frame; a screenshot, an import or a build replies on a later frame.
 `mcp.exe` turns MCP's `tools/call` into these requests and the replies into tool results
 (text, and an image for screenshots). With no editor running, every tool says so;
-`start_editor` opens one (`lane-out\editor\editor.exe`, beside `lane-out\mcp`).
+`start_editor` opens one (`lane-out\editor\editor.exe`, beside `lane-out\mcp`) and
+replies with its `status`, as an error when the project did not open.
+
+**Every command answers.** When something goes wrong while one waits, its reply is the
+reason, at once:
+
+- The game stops on a runtime error (an index out of range, a failed `expect`): the error's
+  text with its file, line and column, and where the game was. Play has stopped and the
+  editor goes on; `status` keeps it as `last_error`. A crash (a bad pointer, a stack
+  overflow) or an arena out of space still ends the editor.
+- Play stops, the project changes or the editor exits while a command waits: the reply
+  says which. An editor that ends without a word: `mcp.exe` gives its exit code.
+- The project did not open: every command that fails for it ends with `The project did not
+  open: ...` and the whole reason, which the editor shows the user too.
+- The editor is minimized, so no frame runs: a command that needs one says so.
+- Another tool is connected: the pipe serves one at a time, and `mcp.exe` says so.
+
+A native file dialog is the exception: the editor answers nothing while one is open.
+
+**What a long command waits for.** With `"progress": true` beside `"command"`, a command
+that waits longer than two seconds sends lines `{"id": 3, "progress": "Waiting for 12
+assets: ..."}` before its reply, every two seconds (`mcp.exe` asks for them when the client
+gives a `progressToken`, and passes them on as `notifications/progress`). The status bar
+and the log say the same every ten. A reply that gave up names the assets and their states.
 
 A request's `id` may be a number or a string; the reply echoes it as sent.
 
@@ -58,14 +81,18 @@ in step.
   editor's overlays, scaled to `max_width`; in Play with the game's HUD unless `hud:
   false`, and the reply carries `state`, as `game_state`). A screenshot waits until the
   material library, model conversions and the scene's render rows are done, so it never
-  shows a half-loaded scene.
+  shows a half-loaded scene. After `wait` seconds (default 120) it takes the picture anyway
+  and `warning` names what is missing.
 - **Editing the scene:** `create_entity` (empty, cube, sphere, a project model, a light),
   `delete_entities`, `set_transform`, `rename_entity`, `set_parent`, `set_visible`,
   `set_material`, `set_light`, `remove_light`, `set_component`, `remove_component`
   (gameplay components and the built-in `collider`),
   `set_environment` (the scene's render settings), `set_quality` (a preset or single
   settings, for this run only: no undo step, and the user's saved choice stays), `batch`, `undo`, `redo`, `select`,
-  `save_scene`, `open_scene`.
+  `save_scene`, `open_scene`. `set_component` refuses a value outside its field's range;
+  `open_scene` says which entity, component and field, or which count and limit, a scene
+  failed on; `save_scene` adds a `warning` when the project's game is newer than the loaded
+  one and has other components.
 - **Collision:** `raycast` (a ray, or a sphere with `radius`, through the scene's
   colliders: entity, distance, point and normal, the first hit or `all` of them nearest
   first) and `overlap` (the entities whose colliders a sphere or upright capsule at
@@ -89,6 +116,9 @@ in step.
   procedural textures), `import_asset` (copies a .png, .jpg, .glb, .wav, .lmat or
   .lscene into the project), `rescan_assets`. These wait until the asset database has
   the file converted, and fail with its message when the conversion does.
+  `list_assets` leaves generated assets out, but counts all that are not ready in `pending`
+  and names some in `pending_names`; `state: "pending"` or `"failed"` lists them all,
+  generated ones too.
 - **Procedural assets:** `bake_asset` bakes a `.lproc` (a recipe from the project's Lane
   recipe library, [eng/procgen](../../eng/procgen/README.md#texture-recipes), and its
   parameters) and returns a contact sheet image with the bake's numbers. Give `recipe` and
@@ -121,7 +151,10 @@ in step.
   `extras.lmat`), as a model dragged from the Content panel does.
 - **Code:** `build_game` builds the project's game through its Lane build coordinator
   (`lane request --json <project> build`) and returns its diagnostics (file, line,
-  column, message). A working build reloads into Play by itself (native reload). When
+  column, message). A working build is loaded into the open project, at Stop if it plays:
+  components keep their values by field name, and `editor` in the reply says what happened
+  (`game_loaded`, `components_changed`, `scene_unsaved`, and `why`). `needs_reopen` is true
+  when the game could not be loaded into the open project, which then keeps the one it has. When
   the build came from another Lane compiler than the editor's (its `lane.exe` was
   replaced after the editor was built), it fails with that reason instead of leaving a
   build the editor cannot load: rebuild the editor with the new compiler.
@@ -169,6 +202,12 @@ An agent plays through three tools, deterministically:
 through these tools alone, with screenshots on the way:
 [play_chamber1.py](../../samples/games/prism/tools/play_chamber1.py) (it starts its own
 editor on `--pipe agent`).
+
+## Checking the failure cases
+
+`python tools/mcp/check_editor.py` (after `lane build --target editor` and `--target mcp`)
+runs an editor of its own on a copy of Spin made to fail in each of these ways, over the
+pipe and through `mcp.exe`: about 40 seconds, `all passed` at the end.
 
 ## Measured
 

@@ -57,7 +57,11 @@ A sound the host cannot load when it is looked up (the editor binds a game while
 database is still reading the project) comes back deferred: the host looks it up again when it
 plays. One that never loads plays nothing, and the host counts it (`SoundHost.stats`: `finds`,
 `unresolved`, `silent_plays`, `loudest`) and tells it once (`Resolver.warn`: the editor's status
-bar and log, the player's console); the editor's `game_state` shows them as `sound`.
+bar and log, the player's console), with the reason: no such file, still loading, its
+conversion failed, or the mixer's pool is full (`audio.Desc.max_samples`, 16.8 million samples
+for all of a project's sounds together). The editor's `game_state` shows them as `sound`, with
+the sounds the game looked up that have not loaded (`not_loaded`). A play before the sound is
+loaded returns `NO_VOICE` and starts nothing later: a game that must hear it tries again.
 
 Any `audio.PlayParams` work (volume, pitch, looping, group, fade-in, 3D: position, radius,
 cone, Doppler; [eng.audio](../audio/README.md#3d)). Sounds are presentation: they never
@@ -84,4 +88,6 @@ A game is a project whose `project.lane` builds `build.dll("game", "src")`. Its 
 @export pub fn lane_game(out: *game.Module) { game.entry(out, make, destroy, step_layout(), step); }
 ~~~
 
-`Module` carries the interface hash (`interface_id`, so a host refuses a game built against another engine), the step API, the reload contract (`layout`) and the create, destroy and fixed-step functions. [host.lane](host.lane) loads a project's game for any host: `load_working` reads `lane-out/builds/current.json` and loads that build's `game/game.dll`. When there is no working build, or another Lane compiler made it, it first runs `lane request <project> build` with the compiler that built the host (`.compiler-path` beside the host's build), since a game must come from the host's compiler.
+`Module` carries the interface hash (`interface_id`, so a host refuses a game built against another engine), the step API, the reload contract (`layout`) and the create, destroy and fixed-step functions. [host.lane](host.lane) loads a project's game for any host: `load_working` reads `lane-out/builds/current.json` and loads that build's `game/game.dll`. When there is no working build, or another Lane compiler made it, it first runs `lane request <project> build` with the compiler that built the host (`.compiler-path` beside the host's build), since a game must come from the host's compiler. A game that does not compile is refused with its first errors.
+
+The editor calls a game through [eng.guard](../guard/guard.lane): a runtime error in it stops Play and is shown with its file and line, and the editor goes on. The player does not: there the error ends the program, as before.

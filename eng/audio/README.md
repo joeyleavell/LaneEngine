@@ -195,7 +195,8 @@ disk, then a Vorbis decoder if packaged size matters.
 ## Limits
 
 - 256 voices, 3 groups, stereo output; sounds are mono or stereo.
-- Sounds are decoded whole into one pool (`max_samples` f32, 64 MB by default); there is
+- Sounds are decoded whole into one pool (`max_samples` f32, 64 MB by default; one that does
+  not fit is refused, and `room_problem` says by how much); there is
   no unloading yet (the pool is append-only, like an arena).
 - When every voice is busy, `play` returns `NO_VOICE`; nothing is stolen.
 - Voices pause while no device is open.
