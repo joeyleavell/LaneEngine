@@ -32,6 +32,9 @@ every character once a frame for all passes, with motion vectors. Scenes hold th
 ([eng.game](eng/game/README.md#animation)). [Stroll](samples/games/stroll/README.md) walks one;
 [samples/character](samples/character/README.md) measures crowds.
 
+[Contact shadows](eng/render/README.md#contact-shadows) add what the sun's shadow maps are too
+coarse for; `samples/grass` is a dense field to judge and time them with.
+
 ## Multiplayer
 
 In progress: a game splits into a server and clients that share one contract

@@ -171,6 +171,7 @@ particle_sort   compute    radix sort, far to near, and the draw's arguments
 gbuffer         graphics   albedo, normal, material, depth ← one indirect multi-draw, `count` draws
 depth_range     compute    per 64² tile, the nearest and farthest covered depth → stats (the split range)
 ao_depth        compute    depth → weighted linear AO depths and nearest reverse Z for SSR and SSGI in separate R32F images
+contact_shadow  compute    `Lighting.contact_shadows`: depth marched toward the sun -> R8 visibility
 shadow × 4      graphics   the shadow atlas, one quarter per cascade ← the cascade's draws, positions only
 local_shadow    graphics   the local atlas, scheduled tiles in one indirect multi-draw, positions only
 gtao            graphics   depth, normals, STBN and the depth levels -> visibility and view depth
@@ -510,6 +511,66 @@ See the [Sponza comparison](../../README.md#stochastic-local-light-benchmark).
 
 **Shading** (`compose`, one fragment per pixel): the world position from the depth (the inverse view-projection), the cluster from the pixel and the view depth (`near / depth`), then GGX specular (height-correlated Smith visibility, Schlick Fresnel) and Lambert diffuse, with roughness and metalness from the G-buffer. Lights fall off as the inverse square, windowed to zero at their radius; spots by their cone. The lighting pass and bloom use linear R11G11B10F by default. Set `Desc.rgba16f` to use RGBA16F for both. The probe also uses packed RGB by default. Set `Desc.float_probe` to retain RGBA32F for the probe. Only the indirect term receives ambient occlusion.
 
+### Contact shadows
+
+`Lighting.contact_shadows` adds screen-space shadows for the sun. Shadow maps lose what is
+a few texels wide: a blade of grass, a pocket's flap, the gap where a thing meets the floor.
+`contact_shadow` marches the depth buffer from each pixel toward the sun, and the lighting
+takes `min(maps, contact)`, so nothing is darkened twice. Off, there is no pass and no image;
+on, one R8 image of the target's size.
+
+It follows [Bend Studio's method](https://www.bendstudio.com/blog/inside-bend-screen-space-shadows/)
+and is ported from their code (Apache 2.0: `shaders/contact/LICENSE-bend.txt`; what differs is
+listed at the top of `shaders/contact/contact.lane`). All rays to the sun meet at one place on
+the screen, so 64 pixels along a ray are one workgroup and share the depths they read. There
+is no noise and no history.
+
+| Setting | Where | Default | |
+|---|---|---|---|
+| `contact_shadows` | scene | off | needs `shadows`; "Contact shadows" in Render Settings |
+| `contact_length` | scene | 0.3 | how far a shadow reaches toward the sun, in world units |
+| `contact_thickness` | scene | 0.05 | how thick what is seen is taken to be |
+| `allow_contact_shadows` | quality | on from Medium | |
+| `contact_samples` | quality | 28, 60, 124 (Medium, High, Ultra) | pixels a ray marches at most |
+
+It is off by default, as SSGI and reflections are: scenes saved before keep their look, and
+the thickness is a guess that suits some scenes and not others. A thickness of 0.1 smears
+grass; under 0.02 its shadows break up.
+
+An object that does not cast (`ObjectRefs.no_shadow`, "Casts shadows" off) is still in the
+depth buffer, so it still has contact shadows. Grass is what the pair is for.
+
+Limits:
+
+- **The reach is in pixels.** 60 pixels end a shadow before `contact_length` does when it is
+  close to the camera, and sooner at a higher resolution. Long evening shadows of grass need
+  the maps (or Ultra, for twice the reach).
+- **What the camera does not see casts nothing**: off the screen, or behind something nearer.
+- The thickness is assumed. A thin stick has a few dark pixels along its far edge, and dense
+  grass seen against the sun a few on its blades.
+- A surface facing away from the sun that its normals light anyway (grass shaded like the
+  ground) does not shadow itself. The maps do shadow it, so backlit grass is brighter.
+- Grass in motion flickers more than with maps: with a still camera 0.88 levels of mean change
+  between frames against 0.76, and 0.61 with neither. TAA is what steadies it.
+
+#### Measured
+
+`samples/grass --bench`, 48,000 tufts, High, RX 7900 XTX, GPU idle otherwise, median of 5 runs
+(they agree within 2%). In ms:
+
+| Grass is in | Contact pass, 1440p | Sun maps, 1440p | Frame, 1440p | Contact pass, 4K | Sun maps, 4K | Frame, 4K |
+|---|---|---|---|---|---|---|
+| nothing | - | 0.08 | 2.39 | - | 0.09 | 4.97 |
+| the maps | - | 1.15 | 3.57 | - | 1.22 | 6.44 |
+| contact shadows | 0.35 | 0.08 | 2.76 | 0.79 | 0.09 | 5.77 |
+| both | 0.33 | 1.18 | 3.95 | 0.75 | 1.23 | 7.20 |
+
+The pass alone: 0.22 at Medium and 0.63 at Ultra at 1440p, 0.50 and 1.41 at 4K. Its cost goes
+with the pixels, not with the grass. A frame's error against 8192-texel maps with the grass in
+them (mean difference in levels, standing in the field): 12.3 without grass shadows, 9.5 with
+contact shadows, 4.8 with 2048 maps, 5.7 with both. So contact shadows ground grass for a
+fraction of the maps' cost; they do not replace maps where the shadows are long.
+
 ### View modes
 
 The runtime renderer has none: compose, tone mapping and the rest of post carry
@@ -559,6 +620,7 @@ make targets again and wait for the GPU once, so it is not meant for every frame
 | Ambient occlusion | off | on | on | on |
 | Global illumination, if the scene wants it | off | off | on | on |
 | Reflections, if the scene wants them | off | on | on | on, traces run to the end |
+| Contact shadows, if the scene wants them | off | 28 pixels | 60 | 124 |
 | Stochastic lights | off | off | off | off |
 | Particles: alive at most, size | 32,768, half | 65,536, half | 131,072, full | 262,144, full |
 
