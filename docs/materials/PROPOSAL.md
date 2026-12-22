@@ -194,7 +194,7 @@ Budgets are set in the material library (`mat.Budgets`, [§6](#6-compilation-reg
   - `fog_integrate` (compute) and `fog_apply` (blend into HDR) follow.
   - Volumes are not culled per froxel. Because the stage is predicated, the noise of every volume runs for every froxel, whether or not the froxel is inside the volume.
 - **Formats.**
-  - HDR is `b10g11r11_float` by default (`rgba16_float` with `Desc.rgba16f`).
+  - HDR is `rgba16_float` (`b10g11r11_float` with `Desc.packed_hdr`).
   - After the tone map, the targets are rgba8_unorm perceptual sRGB. The output is `bgra8_srgb`.
   - The UI draws after TAA, on the same attachment.
 - **Hot reload of shaders: none.** Engine shaders are SPIR-V embedded in the executable.
