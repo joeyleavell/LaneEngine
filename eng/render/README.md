@@ -916,7 +916,12 @@ from High, must allow it) lights the frame with the probes. In the editor: Rende
 Global Illumination. In the sample: `samples/voxels --view lit --gi --ssgi`.
 
 - *Diffuse*: `gather_light` writes each pixel's light from the probes, and `compose` takes it
-  instead of the environment's, times AO.
+  instead of the environment's, times AO. The pixel averages it over up to 16 frames, each
+  counted by how well its probes fit the pixel (`probe_held`), and over 4 where they fit well and
+  have long averaged themselves. The probes average too, but on a
+  thing a few pixels wide, or round, one frame's probe is on it and the next one's is not, and
+  what it knew is lost: such things flickered. The images take 32 bytes a pixel, 112 MiB at
+  2560 x 1440. When the sun goes out, 95% of the change shows within 10 frames.
 - *Reflections of the environment* are dimmed by how much less light comes to the pixel than an
   open sky would give, or walls indoors would shine with the sky behind them.
 - *SSGI* becomes a correction (`gi_trace_probes`): a hit brings how much what it sees differs from
@@ -924,14 +929,17 @@ Global Illumination. In the sample: `samples/voxels --view lit --gi --ssgi`.
   voxels count. Further ones made the picture depend on what is on screen, and grainy while the
   camera moved.
 
+In a gap no wider than a voxel (two boxes 10 cm apart), rays begin in the wall across from them:
+its sides are darker than they should be.
+
 It uses no light from what is not in the voxels. Glass, particles and fog still take the
 environment's light.
 
 | Every frame, 2560 x 1440, us | Lighting voxels | Probes: rays, averages, pixels | SSGI alone | SSGI with it |
 |---|---|---|---|---|
-| Room | 112 | 485 + 23 + 218 | 560 | 610 |
-| Sponza | 129 | 551 + 25 + 263 | 630 | 675 |
-| 50 characters of 8,700 triangles | 267 | 887 + 18 + 168 | 400 | 445 |
+| Room | 112 | 485 + 23 + 354 | 560 | 610 |
+| Sponza | 129 | 551 + 25 + 390 | 630 | 675 |
+| 50 characters of 8,700 triangles | 267 | 887 + 18 + 270 | 400 | 445 |
 
 Filling the voxels comes on top. This is the first version that looks right, not a fast one.
 

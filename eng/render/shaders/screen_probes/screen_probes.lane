@@ -23,7 +23,12 @@ const RAYS: u32 = data.PROBE_RAYS;   // the last one looks at the probe's own su
 const UP: u32 = 63;                  // the others: what is before it
 const FAR: f32 = 400.0;
 const PI: f32 = 3.14159265;
-const MOST: f32 = 12.0;              // frames averaged
+const MOST: f32 = 12.0;              // frames averaged, of a probe
+const HELD: f32 = 16.0;              // and of a pixel, each as much as its probes fit it;
+const SETTLED: f32 = 4.0;            // where they fit and have averaged for long themselves
+
+// What a cosine over the hemisphere takes of each order, over pi.
+spmd fn cosine() -> uniform f32x3 { return f32x3(1.0, 2.0 / 3.0, 0.25); }
 
 pub struct Harmonics
 {
@@ -390,8 +395,15 @@ spmd fn told_by(
     return e;
 }
 
+struct Told
+{
+    light: f32x3,   // not exposed
+    fit: f32,       // 0..1: how well the probes fit the pixel
+    age: f32,       // 0..1: how long those that do have averaged
+}
+
 // What the probes about a pixel hold, those on a surface like its own above all, in the way `y`
-// is of. Not exposed; w: 0..1, how well the four about it fit.
+// is of.
 spmd fn of_probes(
     l: uniform *const data.LightingHeader,
     probes: uniform []const f32x4,
@@ -401,7 +413,7 @@ spmd fn of_probes(
     n: varying f32x3,
     y: varying Harmonics,
     orders: uniform f32x3,
-) -> varying f32x4
+) -> varying Told
 {
     let columns = data.probe_tiles(l.size.x);
     let last = f32x2(f32(columns - 1), f32(data.probe_tiles(l.size.y) - 1));
@@ -413,6 +425,7 @@ spmd fn of_probes(
     var sum = f32x3(0.0);
     var total: f32 = 0.0;
     var fit: f32 = 0.0;
+    var age: f32 = 0.0;
     for (i in 0..u32(4))
     {
         let c = f32x2(f32(i & 1), f32(i >> 1));
@@ -421,7 +434,9 @@ spmd fn of_probes(
         let at = (u32(t.x) + u32(t.y) * columns) * data.PROBE_WORDS;
         let probe = gather(probes, at);
         let share = near.x * near.y;
-        let f = fits(place, n, z, probe, gather(probes, at + data.PROBE_NORMAL).xyz);
+        let faces = gather(probes, at + data.PROBE_NORMAL);
+        let f = fits(place, n, z, probe, faces.xyz);
+        age += share * f * faces.w;
         let w = select(probe.w > 0.0, share * f + 1.0e-4 * (share + 0.01), 0.0);
         sum += told_by(probes, at, y, orders) * w;
         total += w;
@@ -430,6 +445,7 @@ spmd fn of_probes(
     // The four can all be on something else (the ground between two legs): then the twelve around
     // them are asked. Where none of those is on this surface either, the nearest have to do.
     let lost = d > 0.0 && fit < 0.02;
+    var found: f32 = 0.0;
     if (any(lost))
     {
         for (i in 0..u32(16))
@@ -449,11 +465,20 @@ spmd fn of_probes(
                     gather(probes, at + data.PROBE_NORMAL).xyz,
                 );
                 let w = select(lost, f / (1.0 + dot(off, off)), 0.0);
-                if (any(w > 0.0)) { sum += told_by(probes, at, y, orders) * w; total += w; }
+                if (any(w > 0.0))
+                {
+                    sum += told_by(probes, at, y, orders) * w;
+                    total += w;
+                    found += w;
+                }
             }
         }
     }
-    return f32x4(select(d > 0.0, sum / max(total, 1.0e-9), f32x3(0.0)), fit);
+    return {
+        light = select(d > 0.0, sum / max(total, 1.0e-9), f32x3(0.0)),
+        fit = max(fit, 0.5 * min(found, 1.0)),
+        age = age / (max(fit, 1.0e-6) * MOST),
+    };
 }
 
 // A pixel's light: what comes to it from all it faces, as the radiance a white surface there
@@ -467,9 +492,8 @@ pub spmd fn probe_light(
     n: varying f32x3,
 ) -> varying f32x4
 {
-    // a cosine over the hemisphere takes 1, 2/3 and 1/4 of the orders, over pi
-    let e = of_probes(l, probes, frame, p, d, n, harmonics(n), f32x3(1.0, 2.0 / 3.0, 0.25));
-    return f32x4(max(e.xyz, f32x3(0.0)), e.w);
+    let e = of_probes(l, probes, frame, p, d, n, harmonics(n), cosine());
+    return f32x4(max(e.light, f32x3(0.0)), e.fit);
 }
 
 // What the probes think comes to a pixel along one ray, not exposed. Smooth, so below zero
@@ -485,7 +509,7 @@ pub spmd fn probe_radiance(
     to: varying f32x3,
 ) -> varying f32x3
 {
-    return of_probes(l, probes, frame, p, d, n, harmonics(to), f32x3(1.0)).xyz;
+    return of_probes(l, probes, frame, p, d, n, harmonics(to), f32x3(1.0)).light;
 }
 
 spmd fn write_light(dst: uniform rwtex2d<f32x4>, p: varying u32x2, c: varying f32x4)
@@ -493,34 +517,106 @@ spmd fn write_light(dst: uniform rwtex2d<f32x4>, p: varying u32x2, c: varying f3
     store(dst, p, c);
 }
 
+// 0..1: whether what a pixel held was of the surface at view depth z that faces n. `held`: that
+// one's normal, folded, its view depth and how much it had seen.
+spmd fn held_fits(n: varying f32x3, z: varying f32, held: varying f32x4) -> varying f32
+{
+    let off = abs(held.z - z) / (slack(z) * 2.0);
+    let facing = clamp((dot(n, data.unfold_normal(held.xy)) - 0.8) / 0.15, 0.0, 1.0);
+    return select(held.w > 0.0, max(1.0 - off * off, 0.0) * facing, 0.0);
+}
+
 // Every pixel's light, exposed: the lit frame's diffuse ambient (LightingHeader.contact.y).
 // w: how much light that is beside what an open sky would give there, at most 1. Reflections of
 // the environment, which know nothing of walls, are dimmed by as much.
+//
+// A pixel averages its light over the frames. The probes do so too, but a probe's place moves: on
+// a thing a few pixels wide, or round, one frame's is on it and the next frame's is not, in step
+// all along it, and what such a probe knew is lost each time. The pixel keeps it, and a frame
+// whose probes are all on something else hardly counts.
 pub kernel gather_light(
     frame: *const data.VoxelFrame,
     l: *const data.LightingHeader,
     probes: []const f32x4,
     depth: tex2d<f32>,
     normal: tex2d<f32x2>,
+    velocity: tex2d<f32x2>,
     sky: tex2d<f32x4>,
     smp: sampler,
+    last: tex2d<f32x4>,
+    last_held: tex2d<f32x4>,
+    use_old: u32,
     out: rwtex2d<f32x4>,
+    held: rwtex2d<f32x4>,
 ) grid(2) group(64, 1)
 {
     let p = u32x2(group_id.x, group_id.y) * 8 + u32x2(local_id.x & 7, local_id.x >> 3);
     if (p.x >= l.size.x || p.y >= l.size.y) { return; }
     let d = load(depth, p);
     var c = f32x4(0.0);
+    var keep = f32x4(0.0);
     if (d > 0.0)
     {
-        let n = data.unfold_normal(load(normal, p));
-        let light = probe_light(l, probes, frame.frame, p, d, n).xyz * l.exposure.x;
+        let folded = load(normal, p);
+        let n = data.unfold_normal(folded);
+        let z = l.camera.w / d;
+        let now = of_probes(l, probes, frame.frame, p, d, n, harmonics(n), cosine());
+        var light = max(now.light, f32x3(0.0)) * l.exposure.x;
+        let trust = max(now.fit, 0.002);
+        // (squared: a probe half way there is still a noisy one)
+        let steady = min(now.fit * 2.0, 1.0) * now.age * now.age;
+        let most = HELD + (SETTLED - HELD) * steady;
+        var seen = trust;
+        if (use_old != 0)
+        {
+            let at = f32x2(f32(p.x), f32(p.y)) + load(velocity, p) - l.jitter.xy + l.jitter.zw;
+            let base = floor(at);
+            let part = at - base;
+            var was = f32x4(0.0);
+            var known: f32 = 0.0;
+            // the four it was between, and where none is of its surface, those around them
+            for (i in 0..u32(4))
+            {
+                let step = f32x2(f32(i & 1), f32(i >> 1));
+                let q = base + step;
+                let on = min(q.x, q.y) >= 0.0 && q.x < f32(l.size.x) && q.y < f32(l.size.y);
+                let t = min(u32x2(u32(max(q.x, 0.0)), u32(max(q.y, 0.0))), l.size - 1);
+                let near = 1.0 - abs(part - step);
+                let h = load(last_held, t);
+                let w = select(on, held_fits(n, z, h) * (near.x * near.y + 0.001), 0.0);
+                was += f32x4(load(last, t).xyz, h.w) * w;
+                known += w;
+            }
+            let lost = known < 0.0005;
+            if (any(lost))
+            {
+                for (i in 0..u32(16))
+                {
+                    let q = base + f32x2(f32(i & 3), f32(i >> 2)) - 1.0;
+                    let on = min(q.x, q.y) >= 0.0 && q.x < f32(l.size.x) && q.y < f32(l.size.y);
+                    let t = min(u32x2(u32(max(q.x, 0.0)), u32(max(q.y, 0.0))), l.size - 1);
+                    let h = load(last_held, t);
+                    let w = select(on && lost, held_fits(n, z, h), 0.0);
+                    was += f32x4(load(last, t).xyz, h.w) * w;
+                    known += w;
+                }
+            }
+            if (known >= 0.0005)
+            {
+                was /= known;
+                seen = max(min(was.w + trust, most), trust);
+                let old = was.xyz * l.exposure.z;
+                light = old + (light - old) * (trust / seen);
+            }
+        }
         let open = deferred.probe(sky, smp, n, 5.0) * data.unpack_rgb9e5(l.ambient) * l.post.z;
         let gray = f32x3(0.2126, 0.7152, 0.0722);
         c = f32x4(
             min(light, f32x3(64512.0)),
             min(dot(light, gray) / max(dot(open, gray), 1.0e-6), 1.0),
         );
+        keep = f32x4(folded, z, seen);
     }
     write_light(out, p, c);
+    write_light(held, p, keep);
 }
