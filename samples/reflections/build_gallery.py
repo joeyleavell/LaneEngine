@@ -1,10 +1,21 @@
 """Regenerate the editable reflection gallery and its shared geometry (Python 3)."""
 import json
+import sys
 from math import cos, sin, pi, sqrt
 from pathlib import Path
 from struct import pack
 
 ROOT = Path(__file__).resolve().parent
+glass = "--glass" in sys.argv
+layers = int(sys.argv[2]) if glass and len(sys.argv)>2 else None
+if glass:
+    ROOT = ROOT.parent / "transparency"
+    if layers is not None:
+        ROOT = ROOT / ".cache" / f"panes{layers}"
+    ROOT.mkdir(parents=True,exist_ok=True)
+    project = json.loads(Path(__file__).with_name("Reflections.lproject").read_text())
+    project["name"] = "Transparency"
+    (ROOT / "Transparency.lproject").write_text(json.dumps(project,indent=2)+"\n")
 MODEL = "assets/gallery.glb"
 SCENE = "scenes/gallery.lscene"
 for path in (MODEL, SCENE):
@@ -200,7 +211,7 @@ for x, mat, scale in [(-4.95, ivory, 0.74), (-2.75, copper, 0.95), (0, gold, 1.2
 
 base = drum(0.46, 0.18, 0.022)
 band = drum(0.463, 0.018, 0.003)
-for i in range(11):
+for i in range(0 if glass and layers is None else 11):
     roughness = i/20
     name = f"Chrome {roughness:.2f}"
     mat = material(name, [0.89, 0.92, 0.96], roughness, 1)
@@ -211,6 +222,51 @@ for i in range(11):
 
 place("Travelling copper", sphere, copper, (0, 0.42, 0.25), -1, 0.42)
 
+if glass:
+    group = node("05  |  Transmission")
+    def pane(name, tint, pos, width, height, yaw=0, blend=False):
+        mat = material(name, tint, 0.17)
+        row = materials[mat]
+        row.update(model=0, model_material=len(lamps))
+        if blend:
+            row["base_color"][3] = 0.38
+        lamps.append(dict(name=name, doubleSided=True,
+                          alphaMode="BLEND" if blend else "OPAQUE",
+                          pbrMetallicRoughness=dict(baseColorFactor=row["base_color"],
+                                                   metallicFactor=0, roughnessFactor=0.17),
+                          extensions={} if blend else {"KHR_materials_transmission":{"transmissionFactor":0.97}}))
+        quad = mesh([(x*width/2,y*height/2,0) for x,y in ((-1,-1),(1,-1),(1,1),(-1,1))],
+                    [(0,0,1)]*4,[0,1,2,0,2,3],row["model_material"])
+        holder = place(name,quad,mat,pos,group,rot=(0,sin(yaw/2),0,cos(yaw/2)))
+        if layers is None:
+            for sign in (-1,1):
+                panel("Edge", brass, (0.024,height,0.026),(sign*width/2,0,0),holder)
+                panel("Cap", steel, (width,0.034,0.04),(0,sign*height/2,0),holder)
+                panel("Light trim", white, (width*0.23,0.009,0.012),
+                      (sign*width*0.38,height/2,0.024),holder)
+
+    tints = [[0.48,0.94,1],[1,0.68,0.32],[0.93,0.51,0.94],[0.52,1,0.68]]
+    if layers is None:
+        for j,x in enumerate((-4.8,-1.6,1.6,4.8)):
+            for i in range(j+1):
+                pane(f"Bay {j+1} / sheet {i+1}",tints[i],(x+0.34*(i-j/2),1.91,1+0.14*i),
+                     2.35,3.48,(-1)**i*0.26)
+            panel("Brass shoe",brass,(2.98,0.16,1.12),(x,0.08,1.18),group)
+            for i in range(j+1):
+                panel("Layer marker",white,(0.12,0.03,0.018),(x+(i-j/2)*0.22,0.09,1.75),group)
+        pane("Alpha veil",[0.2,0.38,0.95],(0,0.82,3.55),2.3,1.18,0.22,True)
+        panel("Veil base",steel,(2.48,0.23,0.72),(0,0.115,3.55),group)
+        panel("Veil light",ice,(2.18,0.018,0.02),(0,0.145,3.92),group)
+        for j in range(4):
+            x = (j-1.5)*3.2
+            place("Chrome reference", sphere, mirror, (x,0.7,-0.32), group, 0.49)
+            place("Stand", base, steel, (x,0.09,-0.32), group)
+    else:
+        # Scale about bookmark 0's eye to keep the same projected rectangle.
+        for i in range(layers):
+            s = 1-0.035*i
+            pane(f"Sheet {i+1}",tints[i%4],(0,2.15-0.56*s,10-5.6*s),6.2*s,2.75*s)
+
 environment = dict(ssr=True, ssr_current=False, ssr_min_lanes=4,
                    sun_intensity=0, shadows=False, local_shadows=True,
                    local_shadow_max=1024, local_shadow_budget=0,
@@ -218,6 +274,8 @@ environment = dict(ssr=True, ssr_current=False, ssr_min_lanes=4,
                    ambient_intensity=0.65, ambient=[0.76, 0.84, 1], sky=[0.012, 0.019, 0.035],
                    exposure=1.1, bloom=0.075, ao=True, ao_radius=0.65, ao_strength=1,
                    aa="smaa", taa=True, temporal_ao=True)
+if glass:
+    del environment["local_shadow_budget"]
 assets = [dict(kind="file", path=MODEL, bounds=[0, 0, 0, 12.1])]
 scene = dict(version=1, environment=environment, assets=assets, materials=materials,
              meshes=meshes, entities=entities)
@@ -233,7 +291,7 @@ for key, value in scene.items():
 
 doc = dict(asset={"version": "2.0"}, scene=0, scenes=[dict(nodes=[0])], nodes=[dict(mesh=0)],
            meshes=[dict(primitives=primitives)], materials=lamps,
-           extensionsUsed=["KHR_materials_emissive_strength"], buffers=[dict(byteLength=len(blob))],
+           extensionsUsed=["KHR_materials_emissive_strength"] + (["KHR_materials_transmission"] if glass else []), buffers=[dict(byteLength=len(blob))],
            bufferViews=views, accessors=accessors)
 header = json.dumps(doc, separators=(",", ":")).encode()
 header += b" " * (-len(header) % 4)

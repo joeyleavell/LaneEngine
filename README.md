@@ -26,6 +26,13 @@ has an FPS's effects, two songs and a walk among emitters.
 
 [Running gameplay handoff](docs/gameplay.md) | [Sample games: Arena and Spin](samples/games/README.md)
 
+## Transparency showroom
+
+Open [Transparency.lproject](samples/transparency/Transparency.lproject) or run
+`lane-out/sponza/sponza.exe --glass`. The four bays show one through four
+overlapping sheets. See [the showroom guide](samples/transparency/README.md)
+for the Lane GPU dependency and matched-coverage benchmarks.
+
 ## Reflection showroom
 
 Open [Reflections](samples/reflections/README.md) in the editor or use
