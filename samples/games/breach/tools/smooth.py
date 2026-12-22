@@ -4,13 +4,14 @@ the rifle's jump in view, frames that held no step. The game logs its last 240 f
 (breach.lane's FrameLog) and shows them through inspect.
 
     python tools/smooth.py            # the editor (an editor of its own, --pipe breach), then the exe
+    python tools/smooth.py poor       # the editor alone, on that connection (good, poor, terrible)
 
 The editor part walks, circle-strafes, pushes into a wall and jumps with play_run (real
 time, look each frame). The exe part runs lane-out/breach/breach.exe --walk --frames 360
 (strafing right along the start row). Each prints the p95 of how far a frame strays from
 the run's median: under 0.01 is smooth.
 """
-import json, os, subprocess
+import json, os, subprocess, sys
 from editor_pipe import Editor, SAMPLE
 from play import step
 
@@ -23,12 +24,19 @@ def show(name, vals):
 
 ed = Editor()
 ed.raw("stop")
+line = sys.argv[1] if len(sys.argv) > 1 else "perfect"
+ed.call("set_players", count=1, connection=line)
 step(ed, 1, {})
 step(ed, 30, {"hold": ["a"]})
+if line != "perfect":
+    step(ed, 240, {})   # the line finds its timing
 for name, inp in [("walk+turn", {"hold": ["w"], "look": [2, 0]}), ("circle-strafe", {"hold": ["d"], "look": [3, 0]}),
                   ("into a wall", {"hold": ["w", "d"]}), ("jumping", {"hold": ["s", "space"]})]:
     show("editor " + name, ed.raw("play_run", seconds=2, input=inp)["result"]["values"])
 ed.raw("stop")
+ed.close()
+if line != "perfect":
+    sys.exit(0)
 
 exe = os.path.join(SAMPLE, "lane-out", "breach", "breach.exe")
 out = subprocess.run([exe, "--walk", "--frames", "360"], cwd=os.path.dirname(exe), capture_output=True, text=True).stdout

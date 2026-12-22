@@ -120,7 +120,7 @@ Up to 8 play against the drones together, in one run with one score. For now all
 - **In the editor:** the Players menu in the tool row: how many, who is shown, how bad their connection is, and Open Another Window.
 - **Without it:** `breach.exe --server`, then `breach.exe --join 127.0.0.1:27960` in as many windows as you like.
 
-On a bad connection your own steps and shots lag (turning does not) until milestone 4 brings prediction.
+**On a bad connection** you move, jump, reload and fire at once: your client steps your own body and rifle itself, and the server's answers correct it. The rest is the server's, so it shows a round trip later: hit markers, kills, damage to you. Drones and teammates are shown about 40 ms in the past plus half the ping, and shots count where a drone is when the server gets them, so lead a moving drone a little more than you would alone.
 
 - **Down:** a player whose health is gone is back at the start after 5 seconds, as long as someone stands. With everyone down the run is over, and anyone's R or trigger starts it again. Alone, that is the game as it always was.
 - **Drones** each go after one player, the nearest when they come in, and look again after every shot or when their player goes down.
@@ -160,7 +160,7 @@ Conventions the scene follows:
 
 ## Tests
 
-`lane test src` in this folder: 25 tests at lane counts 4, 8, 16 and 64, about two minutes; `--lanes 8` runs one of them. Every Play in them goes through real packets.
+`lane test src` in this folder: 26 tests at lane counts 4, 8, 16 and 64, about two minutes; `--lanes 8` runs one of them. Every Play in them goes through real packets.
 
 - The rifle: ADS eases in over 120 ms and narrows FOV, sensitivity and speed; the rate is exact and recoil climbs then recovers to its kept part; the first shot is tight, sustained fire and movement bloom it, aiming tightens it; a reload is faster with a round chambered, the magazine goes in part way and nothing fires meanwhile.
 - The camera's frame and `atan2` agree.
@@ -170,6 +170,7 @@ Conventions the scene follows:
 - Several players: a second comes in beside the first, is seen and heard shooting, scores for the team and leaves; no friendly fire; one down comes back after 5 s, both down ends the run and either starts it again; a drone keeps its player until they go down.
 - Packets: every shot shows once with six of seven states lost; the fullest yard fits one packet and arrives; 400 packets of random bytes leave everything in range, and so do nonsense commands from every player.
 - A bad line: two scripted players, 80 ms away with 5% of packets lost, finish wave 1 together, aiming with what their own screens show.
+- Ahead of the server: a scripted player walks, turns, jumps and fires alone, on a poor line and on a terrible one. On all three, moving and firing show in the same step, every shot and footstep is heard once, and at rest both ends have the player in the same place.
 - The shipped scene: it configures with every template found, the start is clear, a perfect aim clears two waves, and the posed viewmodel sits in front of the eye.
 
 ## Tools
@@ -178,7 +179,7 @@ Scripts in [tools](tools) play the game through the editor's pipe, on an editor 
 - `fight.py [SECONDS] [--die] [--balcony]`: an agent's game: aims with `look_to_drone`, aims down the sights, fires in bursts, reloads, and screenshots the moments that matter; it reports where the drones were over or under the player. `--die` stops fighting after wave 1 to check death and restart; `--balcony` walks up the stairs and fights from there. 45 s of play takes about 9 s.
 - `two_players.py [OUT]`: two players in one editor on a poor connection finish wave 1, then `breach.exe` joins from its own window. Prints each one's ping, loss and delay, and saves both views. About 20 s.
 - `feel.py`: the measurements above.
-- `smooth.py`: the frame-rate measurements, in the editor (`play_run` with input) and in `breach.exe --walk`.
+- `smooth.py`: the frame-rate measurements, in the editor (`play_run` with input) and in `breach.exe --walk`. `smooth.py poor` measures the editor on that connection.
 - `breach.exe --hold KEYS --frames N --captures K DIR`: real-time frames with a scripted input (here `primary` to fire, `none` to stand), each of the last K saved; `glow.py DIR ...` measures them.
 - `breach.exe --gpu-stats`: the player's median GPU time a frame and a pass when it closes (with `--walk --frames N` for a repeatable run; `--scene` for a variant).
 - `sound_check.py`: plays in real time in an editor and reads `game_state`'s `sound` (voices started, plays that found no sound, the loudest peak); exits 1 when the game was silent.

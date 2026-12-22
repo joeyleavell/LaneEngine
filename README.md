@@ -41,7 +41,7 @@ In progress: a game splits into a server and clients that share one contract
 ([eng.game](eng/game/README.md#more-than-one-player)) and describe their packets once for both
 directions ([eng.net](eng/net/README.md)). Playing alone goes through the same packets in memory. The editor
 plays up to 4 players at once on a connection as bad as you like, and other windows can join over
-UDP. Prediction comes next, then playing from other PCs ([the design](docs/networking/DESIGN.md)).
+UDP; a player's own steps and shots show at once all the same. Playing from other PCs comes next ([the design](docs/networking/DESIGN.md)).
 
 ## Gameplay and Arena
 

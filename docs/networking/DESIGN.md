@@ -45,7 +45,7 @@ pub struct Net
     packets: u32 = 1,                                // packets a send, at most 4; Stream.part says which
     per_seat: bool = false,                          // write `state` once per player; Stream.seat says whose
     own: fn (*void, u32, *net.Stream) = null,        // both: what only this seat's player needs
-    predict: fn (*void, u32, *const Seat) = null,    // client: one step of its own player, ahead of the server
+    predict: fn (*void, u32, []const Seat) = null,   // client: steps of its own player, ahead of the server
 }
 
 // One player's place in a server, as a step sees it.
@@ -280,7 +280,7 @@ Anyone with the link can join. Before internet play I would want someone other t
 | 1, **done** | `Net`, `Seat`, `net.Stream`, `Session`; both hosts use it | Every sample's digests and old replays match today's |
 | 2, **done** | Breach split into server and client, solo through memory packets | It plays as now: the feel and smoothness scripts give the same numbers, and no added delay |
 | 3, **done** | UDP on this PC, fake network, `--server`, several clients in the editor | Two players finish a wave at 80 ms and 5% loss; fuzz tests pass; 16 scripted players stay under the bandwidth ceiling |
-| 4 | Prediction | Moving and shooting feel immediate at 80 ms, with no visible snapping |
+| 4, **done** | Prediction | Moving and shooting feel immediate at 80 ms, with no visible snapping |
 | 5 | Encryption, join links, play beyond this PC | Noise's published test vectors pass; replayed, altered and spoofed packets are refused |
 
 **Milestone 1 as built** ([eng/net](../../eng/net/README.md), [eng/game](../../eng/game/README.md#more-than-one-player)): all eight samples gave the same digests for 3,000 steps with and without input, and recordings made before it replay. The parts for later milestones are `send_every` and `predict`, which nothing reads yet.
@@ -306,6 +306,20 @@ What differs from the text above:
 - Joining has no proof of address yet. It comes with the encrypted handshake; until then only this PC can join.
 - I did not count bolts again with more players. The cap of 32 keeps the packet small enough whatever the count.
 
-Moving and shooting lag on a bad connection until milestone 4; aiming does not. That is expected.
+**Milestone 4 as built** ([how a game does it](../../eng/game/README.md#ahead-of-the-server)), measured with one scripted player who walks, turns, jumps and fires:
+
+| | Alone | Poor, before | Poor | Terrible |
+|---|---|---|---|---|
+| Key to moving, trigger to flash | same step | 150 ms | same step | same step |
+| Most the eye moves in a step beyond its speed | 0 | not measured | 1.8 mm | 6.2 mm |
+| Shots and footsteps heard, of those made | all, once | all, once | all, once | all, once |
+| Where both ends have the player at rest | same | same | same | same |
+
+- **On a poor line the walk is the one alone, to the millimetre.** In a window joined over UDP the camera's speed strays from the steps' by 0.4% (0.35% alone).
+- **Corrections** come from commands that arrive too late, about 5 cm each, and fade over a tenth of a second.
+- **Solo play is unchanged:** the feel script prints the same text.
+- **`predict` takes a list**, not one step: the new command, or all the unused ones after an answer. The game then knows when an answer is worked through.
+- **`Frame.own_alpha`** is new, since a player's own steps and the world now run on two clocks.
+- **Hits are still the server's word.** Without lag compensation, a player at 80 ms must lead a moving drone by about 0.15 s more than alone.
 
 **Left out:** matchmaking, accounts, a server browser, anti-cheat, relays, voice, text chat, and carrying a match over when the host leaves.
