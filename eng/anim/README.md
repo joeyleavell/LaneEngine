@@ -30,6 +30,8 @@ let box = anim.palette(&lib, skin, joints, rows);            // 3x4 matrices to 
 | `playback.lane` | `Playback`: what a character plays |
 | `mix.lane` | `Mix`: layers of clips by weight; its `Row`s, and `mixed_pose`, the GPU's and the CPU's |
 | `space.lane` | `Space`: clips on a line or a plane, and the weights at a point between them |
+| `graph.lane` | `Graph`, `Machine`: a state machine, the character that is in it, `step`, `mix_of`, `pack_machine` |
+| `graph_file.lane` | `read_graph`: the `.lanim` file |
 | `additive.lane` | clips to add (`additive`), and masks |
 | `pose.lane` | `sample_of`; `pose_models`, `palette` (the CPU's) |
 | `joint.lane` | `joint_job`, `pose_joints`: single joints on the CPU, a lane each, sampling only the joints above them |
@@ -126,6 +128,76 @@ phase = anim.next_phase(phase, dt, anim.duration_at(&moves, clips, &w), true);
   whole lasts what the weights make of the clips' durations. Walks and runs must put the same foot
   down at the same fraction. A `still` point (idle) does not count in that time, or a slow walk would
   be slower than its feet.
+
+## State machines
+
+What a character plays, decided by a file: states (a clip or a blend space), the transitions between
+them with their conditions and fades, in up to four layers (the body, arms over it, an aim added to
+both). The game sets named values and steps; it names no clip and no state.
+
+```lane
+// configure: the scene has loaded the file (scene.find_rig), or anim.read_graph
+s.speed = anim.value_of(rig, "speed");                 // by name, once (NONE: there is none)
+anim.begin(rig, &s.machine);
+// step
+anim.set(&s.machine, s.speed, speed);
+anim.set_flag(&s.machine, s.grounded, on_ground);
+anim.fire(&s.machine, s.jump);                         // a trigger: true for one step
+anim.step(rig, &s.machine, dt);
+// shown: `back` seconds before the last step, for frames between steps
+anim.mix_of(rig, &s.machine, back, &mix);              // (scene.set_machine does this)
+```
+
+```json
+{
+  "version": 1,
+  "values": {
+    "speed": { "start": 0, "min": 0, "max": 4, "smooth": 0.1 },
+    "grounded": true,
+    "wave": "trigger"
+  },
+  "masks": { "arms": { "Spine1": 1 } },
+  "layers": [
+    { "name": "Body", "start": "Move",
+      "states": {
+        "Move": { "blend": "speed", "points": [
+          { "clip": "idle", "at": 0, "still": true }, { "clip": "walk", "at": 1.45 }, { "clip": "run", "at": 3.2 } ] },
+        "Fall": { "clip": "fall" }
+      },
+      "transitions": [
+        { "from": "Move", "to": "Fall", "when": "!grounded", "fade": 0.2 },
+        { "from": "Fall", "to": "Move", "when": "grounded", "fade": 0.1 }
+      ] },
+    { "name": "Arms", "mask": "arms", "start": "None",
+      "states": { "None": {}, "Wave": { "clip": "wave", "loop": false } },
+      "transitions": [
+        { "from": "None", "to": "Wave", "when": "wave", "fade": 0.2 },
+        { "from": "Wave", "to": "None", "when": "remaining < 0.3", "fade": 0.3 }
+      ] }
+  ]
+}
+```
+
+- **The whole format** is at the top of [graph_file.lane](graph_file.lane); a file that uses all of it is
+  [Parade's](../../samples/games/parade/assets/figure.lanim).
+- **Conditions** compare values, and what the state is doing: `time` and `remaining` (seconds), `phase`
+  (0 to 1), `done`; with `!`, `&&` and `||`. A layer's transitions are tried in the file's order, once
+  a step, and the first that holds is taken. One without `when` is taken at once.
+- **Fades** may be interrupted: up to four states of a layer show at a time, and the oldest goes when a
+  fifth comes. `keep_phase` goes on in step with the state it leaves.
+- **Errors** name the line, the column and the place: `42:33: layer "Body", transition 6: there is no
+  state "Landd" (states: Move, Jump, Fall, Land)`. An unknown member is an error too. A clip or a bone
+  that the character does not have is not: the file may be for several (`scene.machine_notes` says
+  which are missing, and the editor shows it).
+- **A `Machine` is state:** 468 bytes with no pointers, the same for the same values and steps. It can
+  be copied, hashed and put back. `pack_machine` writes what a restored one needs, in 32-bit words
+  (140 to 200 bytes for Parade's file), and `unpack_machine` refuses what does not fit the graph.
+- **A reload** keeps where every machine is, though states and values have moved in the file, unless
+  the layers changed: then it begins again.
+- **Nothing is allocated** by `step` or `mix_of`. Sizes are fixed: 16 values, 4 layers, 64 states, 128
+  transitions, 64 clips.
+- **A ragdoll** will be one more layer's source: a layer already goes over the ones below by a weight
+  and a mask.
 
 ## Root motion
 

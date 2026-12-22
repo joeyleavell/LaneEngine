@@ -237,6 +237,13 @@ scene.set_animator(&w, character, a);
   One that blends clips gives `set_mix` an [`anim.Mix`](../anim/README.md#mixes) the same way, its
   clips by `find_clip`'s numbers and its masks from `find_mask(w, e, bones)`; what is on its bones
   follows.
+- **State machines** (`machine.lane`). An animator with a `machine` (a `.lanim`,
+  `add_machine_asset(w, path)`) plays what [that file](../anim/README.md#state-machines) says,
+  instead of `clip`. Hosts read the file (`load_machine(w, id, text, &why)`, again when it changes:
+  characters go on where they were). Until a game says otherwise the component steps it, with the
+  values it starts with. A game keeps an `anim.Machine` of its own: `find_rig(w, e)` in `configure`
+  (null: no machine, or its file or model is not loaded), and `set_machine(w, e, &m, back)` in
+  `pose`. `machine_notes` says which clips and bones it names that the character does not have.
 - **Root motion.** With `root_motion` on, a clip that goes somewhere (a walk not made "in place", a
   turn) is shown in place, and `advance_animators` moves the entity by what was taken out, so its
   feet land where the clip has them and a loop goes on from where it got to
@@ -255,6 +262,7 @@ scene.set_animator(&w, character, a);
   undo, duplicates and delete-undo carry it.
 - **Files.** `"animator": { "clip": "walk", "files": [2], "speed": 1, "loop": true, "autoplay":
   true }`, and `"root_motion": true` when it is on; `files` are records of kind `file` in `assets`, so packages ship them converted.
+  `"machine": 3` is a record of kind `machine` (`{ "kind": "machine", "path": "assets/hero.lanim" }`).
   Scenes without animators load as before (still version 1).
 
 ## Bones
@@ -386,6 +394,7 @@ first, then parented).
 - `transform.lane`: quaternion wrappers, YXZ Euler conversion, transform access, world/scene bounds.
 - `sync.lane`: `pack_material`, `object_of`, `bind_render`, `mount_asset`, `spawn_asset_instances`, `sync_render`.
 - `collider.lane`: `Collider`, `set_collider`/`clear_collider`/`collider_of`, `place_collider`.
+- `machine.lane`: `add_machine_asset`, `load_machine`, `find_rig`, `set_machine`, `machine_notes`.
 - `emitter.lane`: `Emitter`, `set_emitter`/`clear_emitter`/`emitter_of`, `add_effect_asset`, `effect_path`.
 - `sound.lane`: `SoundEmitter`, `set_sound`/`clear_sound`/`sound_of`, `add_sound_asset`, `sound_path`.
 - `light.lane`: `Light`, `Environment`, `set_light`/`clear_light`/`light_of`, `active_sun`, the light sync, `apply_environment`.

@@ -289,6 +289,15 @@ duplicate or delete is one undo step.
   Autoplay, Root motion; Preview plays the scene's animators while editing and Time scrubs the selected one) and
   loading the clip files animators name. An animation file dropped on the viewport joins the
   selected character's clips. `commands_animator.lane`: `set_component "animator"` for tools.
+- `machines.lane`: [state machines](../eng/anim/README.md#state-machines) (`.lanim`). State machine in the
+  Animation section chooses the character's file (or drop one on it). Below it, a bar a layer says
+  the state it is in and how far along, and each value has its control: a slider, a checkbox, or a
+  button for a trigger. They try the file while editing (Preview on); in Play they show what the game
+  sets. A clip or a bone the character does not have is said there. Edit the file in any text
+  editor: it is read again when saved, characters go on where they were, and an error is
+  in the status bar and the log with its line while the last good version plays on. **New state
+  machine** in the Content panel's menu makes one. `commands_machine.lane`: `write_machine` and
+  `set_machine_values` for tools.
 - `bones.lane`: the Inspector's Attachment section: Character puts the selected entity under a
   character, where it is; Bone puts it on one of its bones (the first time, at the bone itself).
   Tools: `set_parent` with `bone`.

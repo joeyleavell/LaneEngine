@@ -46,6 +46,7 @@ breach.exe --join LINK [--name Ann] [--net good|poor|terrible]
 | `<Name>.lproject`, every `.lscene` | the project, at the same relative paths |
 | `cooked\<path>.lasset` | each file asset and texture the scenes name, converted; sources are not shipped |
 | `<path>.lmat` | each material file the scenes name, as it is, with its textures in `cooked\` |
+| `<path>.lanim` | every state machine of the project, checked first |
 | `materials\materials.dll` | the project's material library, when it builds one |
 
 `python tools/package/check.py` packages Arena (own executable), Spin without `standalone` (player and DLL), Spin with an imported model, and a project made by File > New Project, runs each package from a folder away from the engine (headless digests equal the player's in the project) and in a window under Vulkan validation.

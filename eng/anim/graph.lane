@@ -1,0 +1,580 @@
+// State machines: what a character plays, decided by a file (.lanim, graph_file.lane) from values
+// a game sets. The game says how fast it goes and whether it stands on something; the file says
+// that this is a blend of three walks, and that leaving the ground fades to a fall.
+//
+//     let rig = scene.find_rig(w, hero);                    // once: the file, for this character
+//     let speed = anim.value_of(rig, "speed");
+//     anim.begin(rig, &s.body);                             // s.body: an anim.Machine
+//     ...
+//     anim.set(&s.body, speed, length(velocity));           // each fixed step
+//     anim.step(rig, &s.body, dt);
+//     ...
+//     scene.set_machine(w, hero, &s.body, (1.0 - alpha) * dt);   // to draw it
+//
+// A Graph is the file, read: names, states, transitions. A Rig is a Graph with one character's
+// clips and masks looked up. A Machine is where a character is in it: a value without pointers, so
+// it is part of a game's state, and equal steps from equal machines are equal to the bit.
+
+import std.mem;
+import std.str;
+
+pub const MAX_VALUES: u32 = 16;
+pub const MAX_GRAPH_LAYERS: u32 = 4;
+pub const MAX_STATES: u32 = 64;          // of all layers
+pub const MAX_TRANSITIONS: u32 = 128;
+pub const MAX_CONDITIONS: u32 = 256;
+pub const MAX_GRAPH_CLIPS: u32 = 64;
+pub const MAX_GRAPH_SPACES: u32 = 16;
+pub const MAX_GRAPH_MASKS: u32 = 8;
+pub const MAX_MASK_BONES: u32 = 8;
+pub const MAX_FADES: u32 = 4;            // states of a layer that show at once
+pub const ANY_STATE: u32 = 0xFFFFFFFE;   // Transition.from
+
+pub struct Name
+{
+    text: [48]u8,
+    len: u32,
+}
+
+pub enum ValueKind : u8 { number, flag, trigger }
+
+pub struct Value
+{
+    name: Name,
+    kind: ValueKind,
+    live: bool,    // the file has it; else only its number is taken (a reload keeps them)
+    start: f32,
+    lo: f32,
+    hi: f32,
+    smooth: f32,   // seconds in which blends follow it; 0: at once
+}
+
+pub enum StateKind : u8
+{
+    nothing,   // a layer over others: they show as they are
+    clip,
+    blend,
+}
+
+pub struct State
+{
+    name: Name,
+    kind: StateKind,
+    live: bool,
+    looping: bool,
+    layer: u32,
+    clip: u32,          // in clips
+    space: u32,         // in spaces
+    x: u32,             // the values that say where in the space; y NONE: a line
+    y: u32,
+    speed: f32,
+    speed_value: u32,   // times this value; NONE: no
+}
+
+pub struct Transition
+{
+    layer: u32,
+    from: u32,          // a state, or ANY_STATE
+    to: u32,
+    fade: f32,          // seconds
+    keep_phase: bool,   // the new state goes on where in its cycle the old one was
+    again: bool,        // also from `to` itself, which then starts over
+    first: u32,         // conditions
+    count: u32,
+}
+
+pub enum Subject : u8
+{
+    value,
+    time,        // seconds in the state
+    phase,       // of its clip, 0 to 1
+    remaining,   // seconds to the clip's end
+    done,        // it does not loop, and is over
+}
+
+pub enum Compare : u8 { less, at_most, more, at_least, equal, differs }
+
+pub struct Condition
+{
+    subject: Subject,
+    compare: Compare,
+    ends: bool,   // an "or" follows: those since the last one are enough
+    value: u32,
+    number: f32,
+}
+
+pub struct GraphLayer
+{
+    name: Name,
+    mask: u32,           // in masks; NONE: all
+    base: u32,           // in clips: the layer is added, from that clip's first frame
+    weight: f32,
+    weight_value: u32,   // times this value; NONE: no
+    start: u32,          // state
+}
+
+pub struct GraphMask
+{
+    name: Name,
+    bones: [8]Name,
+    weights: [8]f32,
+    count: u32,
+}
+
+pub struct Graph
+{
+    epoch: u32,   // another one when a reload changed the layers: machines begin again
+    values: [16]Value,
+    value_count: u32,
+    layers: [4]GraphLayer,
+    layer_count: u32,
+    states: [64]State,
+    state_count: u32,
+    transitions: [128]Transition,
+    transition_count: u32,
+    conditions: [256]Condition,
+    condition_count: u32,
+    clips: [64]Name,
+    clip_count: u32,
+    spaces: [16]Space,
+    space_count: u32,
+    masks: [8]GraphMask,
+    mask_count: u32,
+}
+
+// A graph for one character (or several of one model and clips).
+pub struct Rig
+{
+    graph: *const Graph,
+    clips: [64]ClipRef,   // by the graph's numbers; id NONE: the character has no such clip
+    shown: [64]u32,       // the library's clips for them
+    masks: [8]u32,        // the library's
+}
+
+// A state that shows.
+pub struct Playing
+{
+    state: u32,
+    phase: f32,   // 0 to 1
+    time: f32,    // seconds since it began
+    fade: f32,    // seconds it takes to cover the ones before it
+    faded: f32,
+}
+
+pub struct LayerState
+{
+    playing: [4]Playing,   // the oldest first; the last is the state it is in
+    count: u32,
+}
+
+pub struct Machine
+{
+    epoch: u32,
+    given: [16]f32,   // as the game set them
+    now: [16]f32,     // smoothed: what blends go by
+    layers: [4]LayerState,
+}
+
+pub fn name_text(n: *const Name) -> []const u8 { return n.text[0..u64(n.len)]; }
+
+// ---------------------------------------------------------------------------
+// Names
+
+// Value `name`, for set; NONE: the file has none. A reload keeps the number.
+pub fn value_of(rig: *const Rig, name: []const u8) -> u32
+{
+    if (rig == null) { return NONE; }
+    let g = rig.graph;
+    for (i in 0..g.value_count)
+    {
+        if (g.values[i].live && str.equal(name_text(&g.values[i].name), name)) { return i; }
+    }
+    return NONE;
+}
+
+pub fn layer_of(rig: *const Rig, name: []const u8) -> u32
+{
+    if (rig == null) { return NONE; }
+    for (i in 0..rig.graph.layer_count)
+    {
+        if (str.equal(name_text(&rig.graph.layers[i].name), name)) { return i; }
+    }
+    return NONE;
+}
+
+// The state layer `layer` is in (fading to, in a fade).
+pub fn current(m: *const Machine, layer: u32) -> *const Playing
+{
+    let k = &m.layers[min(layer, MAX_GRAPH_LAYERS - 1)];
+    return &k.playing[max(k.count, 1) - 1];
+}
+
+pub fn state_name(rig: *const Rig, m: *const Machine, layer: u32) -> []const u8
+{
+    if (rig == null || layer >= rig.graph.layer_count || m.layers[layer].count == 0) { return ""; }
+    return name_text(&rig.graph.states[current(m, layer).state].name);
+}
+
+// ---------------------------------------------------------------------------
+// Values
+
+pub fn set(m: *Machine, value: u32, x: f32) { if (value < MAX_VALUES) { m.given[value] = x; } }
+
+pub fn set_flag(m: *Machine, value: u32, on: bool) { set(m, value, f32(u32(u1(on)))); }
+
+// A trigger, for the next step: a transition that waits for it takes it then, or none does.
+pub fn fire(m: *Machine, value: u32) { set(m, value, 1.0); }
+
+// ---------------------------------------------------------------------------
+// Steps
+
+// The machine at its start: every layer in its first state, every value at its own.
+pub fn begin(rig: *const Rig, m: *Machine)
+{
+    slice(m, 1)[0] = { .. };
+    if (rig == null) { return; }
+    for (i in 0..rig.graph.value_count)
+    {
+        m.given[i] = rig.graph.values[i].start;
+        m.now[i] = m.given[i];
+    }
+    enter_layers(rig.graph, m);
+}
+
+fn enter_layers(g: *const Graph, m: *Machine)
+{
+    m.epoch = g.epoch;
+    for (i in 0..MAX_GRAPH_LAYERS)
+    {
+        m.layers[i] = { .. };
+        if (i >= g.layer_count) { continue; }
+        m.layers[i].count = 1;
+        m.layers[i].playing[0].state = g.layers[i].start;
+    }
+}
+
+// A reload can take a state away.
+fn known(g: *const Graph, layer: u32, state: u32) -> bool
+{
+    return state < g.state_count && g.states[state].live && g.states[state].layer == layer;
+}
+
+// What stands for it until the next step then: the layer's first.
+fn shown_state(g: *const Graph, layer: u32, state: u32) -> u32
+{
+    return select(known(g, layer, state), state, g.layers[layer].start);
+}
+
+fn point_in(s: *const State, now: []const f32) -> f32x2
+{
+    var at = f32x2(0.0);
+    if (s.x != NONE) { at.x = now[s.x]; }
+    if (s.y != NONE) { at.y = now[s.y]; }
+    return at;
+}
+
+// Seconds state s takes at speed 1, and its speed.
+fn pace_of(rig: *const Rig, s: *const State, now: []const f32) -> (f32, f32)
+{
+    var speed = s.speed;
+    if (s.speed_value != NONE) { speed *= now[s.speed_value]; }
+    if (s.kind == .clip) { return (rig.clips[s.clip].duration, speed); }
+    if (s.kind == .blend)
+    {
+        let space = &rig.graph.spaces[s.space];
+        let w = weights_at(space, point_in(s, now));
+        return (duration_at(space, rig.clips[..], &w), speed);
+    }
+    return (0.0, speed);
+}
+
+fn holds(rig: *const Rig, m: *const Machine, p: *const Playing, c: *const Condition) -> bool
+{
+    let s = &rig.graph.states[p.state];
+    var x: f32 = 0.0;
+    switch (c.subject)
+    {
+        case .value: { x = m.given[c.value]; }
+        case .time: { x = p.time; }
+        case .phase: { x = p.phase; }
+        case .remaining:
+        {
+            let (duration, speed) = pace_of(rig, s, m.now[..]);
+            x = select(speed > 0.0, (1.0 - p.phase) * duration / max(speed, 1.0e-6), 3.0e38);
+        }
+        case .done:
+        {
+            let (duration, _) = pace_of(rig, s, m.now[..]);
+            x = f32(u32(u1(!s.looping && (p.phase >= 1.0 || !(duration > 0.0)))));
+        }
+    }
+    switch (c.compare)
+    {
+        case .less: { return x < c.number; }
+        case .at_most: { return x <= c.number; }
+        case .more: { return x > c.number; }
+        case .at_least: { return x >= c.number; }
+        case .equal: { return x == c.number; }
+        case .differs: { return x != c.number; }
+    }
+}
+
+fn takes(rig: *const Rig, m: *const Machine, p: *const Playing, t: *const Transition) -> bool
+{
+    if (t.from != ANY_STATE && t.from != p.state) { return false; }
+    if (t.to == p.state && !t.again) { return false; }
+    var all = true;
+    for (i in t.first..t.first + t.count)
+    {
+        let c = &rig.graph.conditions[i];
+        all = all && holds(rig, m, p, c);
+        if (c.ends)
+        {
+            if (all) { return true; }
+            all = true;
+        }
+    }
+    return all;
+}
+
+fn enter(k: *LayerState, t: *const Transition)
+{
+    let phase = select(t.keep_phase, k.playing[k.count - 1].phase, f32(0.0));
+    if (!(t.fade > 0.0)) { k.count = 0; }
+    if (k.count == MAX_FADES)
+    {
+        // The oldest is all but covered.
+        for (i in 1..k.count) { k.playing[i - 1] = k.playing[i]; }
+        k.count -= 1;
+    }
+    k.playing[k.count] = { state = t.to, phase = phase, fade = t.fade, .. };
+    k.count += 1;
+}
+
+// One step of `dt` seconds: the first transition of each layer whose conditions hold is taken, then
+// everything that shows goes on. Triggers are gone after it.
+pub fn step(rig: *const Rig, m: *Machine, dt: f32)
+{
+    if (rig == null) { return; }
+    let g = rig.graph;
+    if (m.epoch != g.epoch) { enter_layers(g, m); }
+    for (i in 0..g.value_count)
+    {
+        let v = &g.values[i];
+        m.given[i] = clamp(m.given[i], v.lo, v.hi);
+        let far = m.given[i] - m.now[i];
+        m.now[i] = select(v.smooth > dt, m.now[i] + far * (dt / max(v.smooth, 1.0e-6)), m.given[i]);
+    }
+    for (l in 0..g.layer_count)
+    {
+        let k = &m.layers[l];
+        for (i in 0..k.count)
+        {
+            if (!known(g, l, k.playing[i].state))
+            {
+                k.playing[i] = { state = g.layers[l].start, fade = k.playing[i].fade, .. };
+            }
+        }
+        for (i in 0..g.transition_count)
+        {
+            let t = &g.transitions[i];
+            if (t.layer == l && takes(rig, m, &k.playing[k.count - 1], t))
+            {
+                enter(k, t);
+                break;
+            }
+        }
+        var covered: u32 = 0;   // by one that is all there
+        for (i in 0..k.count)
+        {
+            let p = &k.playing[i];
+            let s = &g.states[p.state];
+            let (duration, speed) = pace_of(rig, s, m.now[..]);
+            p.phase = next_phase(p.phase, dt * speed, duration, s.looping);
+            p.time += dt;
+            p.faded = min(p.faded + dt, p.fade);
+            if (p.faded >= p.fade) { covered = i; }
+        }
+        if (covered > 0)
+        {
+            k.count -= covered;
+            for (i in 0..k.count) { k.playing[i] = k.playing[i + covered]; }
+        }
+        // (what does not show is zero: two machines are the same when their bytes are)
+        for (i in k.count..MAX_FADES) { k.playing[i] = { .. }; }
+    }
+    for (i in 0..g.value_count)
+    {
+        if (g.values[i].kind == .trigger) { m.given[i] = 0.0; m.now[i] = 0.0; }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What shows
+
+// What a machine shows, `back` seconds before its last step (for drawing between two), as a mix of
+// the library's clips.
+pub fn mix_of(rig: *const Rig, m: *const Machine, back: f32, out: *Mix)
+{
+    out.part_count = 0;
+    out.layer_count = 0;
+    if (rig == null || m.epoch != rig.graph.epoch) { return; }
+    let g = rig.graph;
+    for (l in 0..g.layer_count)
+    {
+        let k = &m.layers[l];
+        let d = &g.layers[l];
+        var over = d.weight;
+        if (d.weight_value != NONE) { over *= clamp(m.now[d.weight_value], 0.0, 1.0); }
+        if (!(over > 0.0) || k.count == 0) { continue; }
+        // How much of each shows: the newest covers the others by its fade.
+        var shares: [4]f32 = undefined;
+        var left: f32 = 1.0;
+        var nothing: f32 = 0.0;
+        for (q in 0..k.count)
+        {
+            let i = k.count - 1 - q;
+            let p = &k.playing[i];
+            var f: f32 = 1.0;
+            if (i > 0 && p.fade > 0.0) { f = clamp((p.faded - back) / p.fade, 0.0, 1.0); }
+            shares[i] = left * f;
+            left *= 1.0 - f;
+            if (g.states[shown_state(g, l, p.state)].kind == .nothing) { nothing += shares[i]; }
+        }
+        // (an added layer's parts are not scaled up, so nothing is nothing by itself)
+        if (d.base == NONE) { over *= 1.0 - nothing; }
+        if (!(over > 0.0)) { continue; }
+        var layer = Layer{ weight = over, .. };
+        if (d.mask != NONE) { layer.mask = rig.masks[d.mask]; }
+        if (d.mask != NONE && layer.mask == NONE) { continue; }   // its bones are not there
+        if (d.base != NONE) { layer.base = rig.shown[d.base]; }
+        if (d.base != NONE && layer.base == NONE) { continue; }
+        add_layer(out, layer);
+        for (i in 0..k.count)
+        {
+            if (!(shares[i] > 0.0)) { continue; }
+            let p = &k.playing[i];
+            let s = &g.states[shown_state(g, l, p.state)];
+            let (duration, speed) = pace_of(rig, s, m.now[..]);
+            let phase = next_phase(p.phase, -min(back, p.time) * speed, duration, s.looping);
+            if (s.kind == .clip)
+            {
+                let c = &rig.clips[s.clip];
+                add_part(out, rig.shown[s.clip], phase * c.duration, shares[i]);
+            }
+            else if (s.kind == .blend)
+            {
+                let space = &g.spaces[s.space];
+                let w = weights_at(space, point_in(s, m.now[..]));
+                for (q in 0..w.count)
+                {
+                    let c = space.points[w.point[q]].clip;
+                    let time = phase * rig.clips[c].duration;
+                    add_part(out, rig.shown[c], time, w.weight[q] * shares[i]);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Packets and saves
+
+// Words pack_machine needs at most.
+pub const MACHINE_WORDS: u32 = 1 + 2 * MAX_VALUES + MAX_GRAPH_LAYERS * (1 + 5 * MAX_FADES);
+
+// The machine in as few words as it has to say (a walk: about ten), for a packet; unpack_machine
+// gives the same machine back to the bit. Returns how many; 0: `out` is too short.
+pub fn pack_machine(rig: *const Rig, m: *const Machine, out: []u32) -> u32
+{
+    let g = rig.graph;
+    var size = 1 + g.value_count * 2;
+    for (l in 0..g.layer_count) { size += 1 + 5 * m.layers[l].count; }
+    if (u64(size) > len(out)) { return 0; }
+    out[0] = m.epoch;
+    var n: u32 = 1;
+    for (i in 0..g.value_count)
+    {
+        out[n] = bitcast(u32, m.given[i]);
+        out[n + 1] = bitcast(u32, m.now[i]);
+        n += 2;
+    }
+    for (l in 0..g.layer_count)
+    {
+        out[n] = m.layers[l].count;
+        n += 1;
+        for (i in 0..m.layers[l].count)
+        {
+            let p = &m.layers[l].playing[i];
+            out[n] = p.state;
+            out[n + 1] = bitcast(u32, p.phase);
+            out[n + 2] = bitcast(u32, p.time);
+            out[n + 3] = bitcast(u32, p.fade);
+            out[n + 4] = bitcast(u32, p.faded);
+            n += 5;
+        }
+    }
+    return n;
+}
+
+fn finite(x: f32) -> bool { return abs(x) < 3.0e38; }
+
+// False: the words are not a machine of this graph (a packet from another version, or a forged
+// one); `m` is then as it was.
+pub fn unpack_machine(rig: *const Rig, words: []const u32, m: *Machine) -> bool
+{
+    let g = rig.graph;
+    let size = trunc(u32, len(words));
+    if (size < 1 + g.value_count * 2 || words[0] != g.epoch) { return false; }
+    var out = Machine{ epoch = g.epoch, .. };
+    var n: u32 = 1;
+    for (i in 0..g.value_count)
+    {
+        out.given[i] = bitcast(f32, words[n]);
+        out.now[i] = bitcast(f32, words[n + 1]);
+        if (!finite(out.given[i]) || !finite(out.now[i])) { return false; }
+        n += 2;
+    }
+    for (l in 0..g.layer_count)
+    {
+        if (n >= size) { return false; }
+        let count = words[n];
+        n += 1;
+        if (count == 0 || count > MAX_FADES || n + count * 5 > size) { return false; }
+        out.layers[l].count = count;
+        for (i in 0..count)
+        {
+            let p = Playing{
+                state = words[n],
+                phase = bitcast(f32, words[n + 1]),
+                time = bitcast(f32, words[n + 2]),
+                fade = bitcast(f32, words[n + 3]),
+                faded = bitcast(f32, words[n + 4]),
+            };
+            if (!known(g, l, p.state)
+                || !(p.phase >= 0.0 && p.phase <= 1.0)
+                || !finite(p.time)
+                || !finite(p.fade)
+                || !finite(p.faded))
+            {
+                return false;
+            }
+            out.layers[l].playing[i] = p;
+            n += 5;
+        }
+    }
+    if (n != size) { return false; }
+    slice(m, 1)[0] = out;
+    return true;
+}
+
+pub fn same_machine(a: *const Machine, b: *const Machine) -> bool
+{
+    let x = slice(ptr_cast(u32, a), size_of(Machine) / 4);
+    let y = slice(ptr_cast(u32, b), size_of(Machine) / 4);
+    for (i in 0..len(x))
+    {
+        if (x[i] != y[i]) { return false; }
+    }
+    return true;
+}

@@ -209,6 +209,24 @@ scene.set_playback(w, s.hero, anim.earlier(s.body, (1.0 - s.alpha) * gameplay.DT
 over, `anim.weight` how far a fade is. [Stroll](../../samples/games/stroll/README.md) is this and
 little else.
 
+With more than a few clips, let a [state machine](../anim/README.md#state-machines) choose: a
+`.lanim` file on the character's animator, which can be changed while the game runs. The game sets
+values, and keeps an `anim.Machine` where it kept the playback:
+
+~~~lane
+// configure
+s.rig = scene.find_rig(w, s.hero);          // null: it has no state machine
+s.speed = anim.value_of(s.rig, "speed");
+anim.begin(s.rig, &s.machine);
+// step
+anim.set(&s.machine, s.speed, speed);
+anim.step(s.rig, &s.machine, gameplay.DT);
+// pose
+scene.set_machine(w, s.hero, &s.machine, (1.0 - s.alpha) * gameplay.DT);
+~~~
+
+[Parade](../../samples/games/parade/README.md) does this, for one character and for a thousand.
+
 A clip that goes somewhere (a walk not made "in place") can move the character, so its feet do not
 slide whatever its speed. Turn on **Root motion** in its animator, and step it with
 `anim.advance_moving`, which says how far the clips took it, in its own space:

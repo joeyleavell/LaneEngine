@@ -365,6 +365,7 @@ for 1,000 with `--bench`, both; its CPU part went from 0.197 to 0.211):
 | a blend of 2 | 0.58 | 0.048 |
 | a blend of 3 | 0.63 | 0.055 |
 | a blend of 3, an arm of its own, a clip added | 0.79 | 0.081 |
+| a [state machine](../anim/README.md#state-machines): a blend of 3 and an arm, stepped once | 1.24 | 0.063 |
 | 532 with a skeleton each: one clip | 0.22 | 0.120 |
 | those, with the mix of 5 | 0.44 | 0.380 |
 

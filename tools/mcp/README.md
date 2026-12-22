@@ -125,6 +125,10 @@ in step.
   entity in Play). Import a character and its animations with `import_asset`, `create_entity` the
   character, then set `files`. To put something in its hand: `set_parent` with `parent` the
   character and `bone` a name of its `bones` (`get_entity`), then `set_transform` from the bone.
+- **State machines:** `write_machine` writes a `.lanim` ([the format](../../eng/anim/README.md#state-machines));
+  a mistake writes nothing and names its line and place. `set_component "animator"` with `machine`
+  gives it to a character. `set_machine_values` sets its values and steps it some seconds, and answers
+  with the state each layer is in: with `screenshot`, a way to check every transition without the game.
 - **Assets:** `write_material` (a `.lmat`), `write_texture` (RGBA pixels as a PNG:
   procedural textures), `import_asset` (copies a .png, .jpg, .glb, .wav, .lmat, .lfx or
   .lscene into the project), `rescan_assets`. These wait until the asset database has
