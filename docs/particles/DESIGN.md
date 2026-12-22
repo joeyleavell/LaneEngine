@@ -269,9 +269,18 @@ fog_apply -> OIT count -> particles behind -> OIT classify, shade, resolve -> pa
 - **Fog:** the integrated volume, read per vertex and applied per pixel, as Frostbite does.
 - **Soft intersections:** opacity × `saturate((scene depth - sprite depth) / soften)`, also faded
   near the camera. The scene's depth is sampled, not tested; the depth test is the glass's (section 5).
-- **Collision:** against last frame's depth and normals in `step`, with a thickness; nothing off
-  screen collides. A layer can use a fixed plane instead, which is repeatable: tests and previews
-  use it, and it is what step 2 builds.
+- **Collision** (`"collide": true`): `step` runs before the G-buffer, so the depth image still holds
+  the last frame, and the tick's header carries its index and that frame's matrices, jitter included
+  (`data.Screen`). A particle that ends a tick behind the pixel it is on reads the four around it.
+  Their positions, from the neighbour nearer in depth each way, give the surface's plane, and it bounces
+  if its way crossed that plane from the front.
+  - **The plane test replaces a thickness.** What passes behind a pillar, or was behind it all along,
+    did not cross its plane, so it goes on. 10 cm of slack (`SKIN`) keeps what rests on a surface
+    from sinking when the surface moves or curves.
+  - **Normals come from depth,** not the G-buffer: those have normal maps in them.
+  - **Only what the camera saw collides.** Off the screen, behind a thing, and in the frame after a
+    camera cut particles fall on; what falls through a floor out of view stays gone. `"plane"` is a height that
+    always works, and a layer can have both.
 - **Pre-exposure:** the HDR image is exposed already (`eng/render/exposure.lane`). Sprites multiply their emission, in nits, by `LightingHeader.exposure.x`, and light rows by `.y`. A layer's `nits` says how bright its unlit part is; 0, the default, is as
   bright as an unlit surface at any exposure, so a fire looks the same by day and by night.
 - **Bloom, exposure, tone mapping:** sprites write linear HDR before bloom, so sparks bloom.
@@ -344,7 +353,7 @@ tools of section 9. Left, in order:
    (`set_step` returns it) as `retire_pipeline` does.
 3. `eng/render/shaders/fog`: read the injected density in `global_medium`, for volume layers, and
    `"render": "volume"` in `.lfx`.
-4. Depth collision in `step`, from last frame's depth. Motion vectors, if a double is seen.
+4. Motion vectors, if a double is seen.
 5. Measure section 4.5, items 3 to 5.
 
 ## 12. Results
@@ -409,6 +418,8 @@ light. Smoke is 2.5 m wide, so it covers the screen many times over; the rest is
   1.29, and a stage without texture code 0.88: that one is used while no effect has a texture.
 - **Budgets stay** as in section 8: they bound the simulation and the sparks, which are cheap. They
   do not bound smoke. An effect's own sizes and rates do, and quality's half size.
+- **Bouncing off the scene** costs 4 us: 100,000 sparks on the ground, a step of 17 us instead of 13
+  (measured later, 1080p, `--fill`).
 - **A pane in view** adds 15 us at 1080p (44 at 4K), and what is drawn behind it: 13 to 134 us at
   1080p in the cases above.
 - The table is of the scene without glass. **At 4K most rows hold 400 to 540 us that are not the

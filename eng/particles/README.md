@@ -41,7 +41,12 @@ gpu.draw_indirect(dev, cmd, particles.draw_args(&g), 1, 16);   // six vertices a
   `effect_dropped`, and `full_text` for a status line. Emitters without a free source row are
   `Stats.refused`; ticks a long frame skipped are `Stats.late`.
 - **Repeatable.** A particle's random numbers come from the system's seed, its emitter's and its
-  number, never its slot. After `reset` the same calls give the same particles.
+  number, never its slot. After `reset` the same calls give the same particles. A layer with
+  `"collide"` is not: it also depends on the camera and the frame rate.
+- **`"collide": true` bounces off what the last frame showed** (`record_step`'s `screen`, which the
+  renderer fills). Nothing off the screen or behind something collides; `"plane"` is a height that
+  always does, and a layer can have both. Without a renderer (`record`, `--sheet`, `--bench`)
+  only the plane works.
 - **Visual only.** Nothing here may feed the game: GPUs may differ in the last bits.
 - **Pause** by not calling `begin_frame`: `record` with 0 ticks still culls and sorts for the camera.
 
@@ -55,7 +60,7 @@ A library's kernel has the built-in's parameters and body with a switch in it, r
 
 ```lane
 let at = sim.start(h, l, s, page, motion, looks, global_id.x, local_id.x);
-var p = sim.look(l, s, sim.move(l, at.particle, at.input), at.input);
+var p = sim.look(l, s, sim.move(h, l, at.particle, at.input), at.input);
 switch (l.definition)
 {
     case 1: { p = vortex(p, at.input, sim.params(Vortex, layers, s.layer)); }

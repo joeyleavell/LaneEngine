@@ -164,7 +164,7 @@ light_cull      compute    visible lights (view space, compacted), their count  
 clusters        compute    cluster counts and lists  ← visible lights × each cluster's box
 local_select    compute    one workgroup: the shadowed lights in view, their tiles packed into the local atlas
 local_cull      compute    every object × scheduled tiles → the local atlas's draws (an atomic append)
-particle_step   compute    a system is set: births and movement, one dispatch a tick
+particle_step   compute    a system is set: births and movement, one dispatch a tick, bouncing off the last frame's depth
 particle_cull   compute    pages x the view -> keys and slots of the living sprites
 particle_sort   compute    radix sort, far to near, and the draw's arguments
 gbuffer         graphics   albedo, normal, material, depth ← one indirect multi-draw, `count` draws
