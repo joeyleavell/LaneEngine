@@ -27,6 +27,7 @@ gpu.draw_indirect(dev, cmd, particles.draw_args(&g), 1, 16);   // six vertices a
 |---|---|
 | Effects, emitters, the pool's pages, ticks, `Stats` | `particles.lane` |
 | `.lfx` files: `read_lfx`, `bind_definition` | `file.lane` (the format is at its top) |
+| Writing one again, and a layer's keys over life, for editors: `write_lfx`, `key_at`, `set_keys` | `write.lane` |
 | Buffers, pipelines, `record` | `gpu.lane` |
 | How long an effect runs, and where its particles go (for pictures of it) | `measure.lane` |
 | Tables shared with the GPU | `data/data.lane` |

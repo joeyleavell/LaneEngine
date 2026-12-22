@@ -25,6 +25,10 @@
 // the image's top-left PREVIEW_RENDER / 2 square (like thumbnails: alpha is
 // the share of pixels that are not sky). Textures are decoded on the CPU
 // (eng.asset.bc), at the level asked for, fitted into the whole image.
+//
+// An effect runs: while a viewer keeps asking, the thread draws it again and again, moved on
+// by the time that passed. Its settings are the request's (as edited), and what is alive takes
+// them.
 
 import std.cpu;
 import std.mem;
@@ -34,6 +38,8 @@ import std.time;
 import eng.asset;
 import eng.asset.bc;
 import eng.asset.image;
+import eng.particles;
+import eng.particles.data as pdata;
 import eng.render;
 import eng.render.data;
 import eng.render.camera;
@@ -74,10 +80,16 @@ pub struct PreviewRequest
     show_source: bool,     // textures: the source image instead of the compressed one
     // textures: metallic-roughness (BC5 shown as glTF's G and B), not a normal map
     data_usage: bool,
-    yaw: f32,         // the orbit camera (models, materials): radians
+    yaw: f32,                // the orbit camera (models, materials): radians
     pitch: f32,
-    zoom: f32,        // distance, in the asset's framed distance (1: fits)
-    material: Lmat,   // materials: as edited (not necessarily saved)
+    zoom: f32,               // distance, in the asset's framed distance (1: fits)
+    material: Lmat,          // materials: as edited (not necessarily saved)
+    effect: particles.Lfx,   // effects: as edited
+    effect_ok: bool,         // it was read
+    muted: u32,              // bit k: layer k is not shown
+    restarts: u32,           // another number: from the beginning
+    framings: u32,           // another number: look at all of it again
+    paused: bool,
 }
 
 pub struct PreviewMesh
@@ -109,6 +121,8 @@ pub struct PreviewInfo
     level_width: u32,                      // a texture's level, as decoded (before fitting)
     level_height: u32,
     render_ns: u64,
+    order: u32,                            // of the pictures drawn
+    slots: u32,                            // effects: particles the running one has room for
 }
 
 // Shared by the main thread and the preview thread.
@@ -119,6 +133,7 @@ pub struct PreviewShared
     seq: u32,                // requests published
     req: PreviewRequest,     // the latest (under lock)
     wake: u64,
+    asked: u32,              // calls of preview_request: an effect runs while they come
     cache_dir: Root,
     cwd: Root,
     validation: bool,
@@ -197,6 +212,11 @@ pub fn set_request_record(db: *Db, q: *PreviewRequest, id: u32)
         q.source.len = trunc(u32, copy_text(q.source.path[..], path_at(db, s)));
     }
     q.data_usage = q.kind == .texture && db.texture[s].usage == .data;
+    if (q.kind == .effect)
+    {
+        q.path.len = trunc(u32, copy_text(q.path.path[..], path_at(db, s)));
+        q.effect_ok = load_lfx(path_at(db, s), &q.effect);
+    }
     if (q.kind == .material)
     {
         q.path.len = trunc(u32, copy_text(q.path.path[..], path_at(db, s)));
@@ -306,6 +326,10 @@ fn make_preview(db: *Db) -> bool
 pub fn preview_request(db: *Db, q: *const PreviewRequest)
 {
     if (db.preview.held) { return; }
+    if (db.preview.made && q.kind == .effect)
+    {
+        cpu.atomic_store(&db.preview.shared.asked, db.preview.shared.asked + 1, .release);
+    }
     publish_request(db, q);
 }
 
@@ -378,7 +402,10 @@ fn preview_poll(db: *Db)
         }
         if (st == SLOT_WRITTEN)
         {
-            if (newest == NONE || sh.slot_info[k].seq > sh.slot_info[newest].seq) { newest = k; }
+            if (newest == NONE || sh.slot_info[k].order > sh.slot_info[newest].order)
+            {
+                newest = k;
+            }
         }
     }
     if (newest == NONE) { return; }
@@ -496,6 +523,19 @@ struct Stage
     has_model: bool,
     pool: cpu.Pool,
     has_pool: bool,
+    // the running effect
+    system: *particles.System,   // null: none
+    emitter: particles.Emitter,
+    ended: f32,                  // seconds since it was over
+    seen: u32,                   // frames drawn, for the view
+    at: u64,                     // when it was drawn last (ns)
+    restarts: u32,
+    framings: u32,
+    layers: u32,
+    floor: f32,
+    fx_maps: [particles.MAX_LAYERS]u16,
+    fx_names: [particles.MAX_LAYERS]Root,
+    fx_texels: [particles.MAX_LAYERS]f32x2,
 }
 
 fn make_stage(sh: *PreviewShared, st: *Stage, arena: *mem.Arena) -> bool
@@ -557,10 +597,15 @@ fn preview_loop(sh: *PreviewShared)
     let st = &mem.alloc(&arena, Stage, 1)[0];      // zeroed
     let q = &mem.alloc(&arena, PreviewRequest, 1)[0];
     var drawn: u32 = 0;
+    var asked: u32 = 0;
+    var asked_at: u64 = 0;
     while (cpu.atomic_load(&sh.quit, .acquire) == 0)
     {
         let seq = cpu.atomic_load(&sh.seq, .acquire);
-        if (seq == drawn)
+        let calls = cpu.atomic_load(&sh.asked, .acquire);
+        if (calls != asked) { asked = calls; asked_at = time.now_ns(); }
+        let running = st.system != null && !q.paused && time.now_ns() - asked_at < 250000000;
+        if (seq == drawn && !running)
         {
             wait_event(sh.wake, 50);
             continue;
@@ -589,6 +634,10 @@ fn preview_loop(sh: *PreviewShared)
         info.id = q.id;
         info.render_ns = time.now_ns() - t0;
         sh.renders += 1;
+        info.order = sh.renders;
+        // (nobody needs more than 60 a second)
+        let took = info.render_ns / 1000000;
+        if (q.kind == .effect && took < 15) { sleep_ms(15 - trunc(u32, took)); }
         drawn = at;
         cpu.atomic_store(&sh.slot_state[slot], SLOT_WRITTEN, .release);
     }
@@ -634,7 +683,12 @@ fn draw_request(
         draw_texture(sh, st, q, out, info);
         return;
     }
-    if (q.kind != .model && q.kind != .material)
+    if (q.kind == .effect && !q.effect_ok)
+    {
+        fail_info(info, "the effect does not read");
+        return;
+    }
+    if (q.kind != .model && q.kind != .material && q.kind != .effect)
     {
         fail_info(info, "no preview for this kind");
         return;
@@ -649,7 +703,17 @@ fn draw_request(
         fail_info(info, "no GPU for previews");
         return;
     }
+    if (st.staged && st.kind == .effect && q.kind == .effect && st.id == q.id)
+    {
+        if (same_effect_textures(st, q))
+        {
+            // new settings, for what is alive too
+            draw_effect(st, arena, q, out, info);
+            return;
+        }
+    }
     let restage = !st.staged
+        || q.kind == .effect
         || st.kind != q.kind
         || st.id != q.id
         || st.revision != q.revision
@@ -658,6 +722,8 @@ fn draw_request(
     if (restage)
     {
         st.staged = false;
+        st.system = null;
+        render.set_particles(&st.r, null);
         if (!render.clear_scene(&st.r))
         {
             fail_info(info, "the preview renderer failed");
@@ -689,6 +755,12 @@ fn draw_request(
                 st.bounds = a.header.bounds;
             }
         }
+        else if (q.kind == .effect)
+        {
+            let (good, m) = stage_preview_effect(sh, st, arena, q);
+            ok = good;
+            msg = m;
+        }
         else
         {
             let (good, m) = stage_preview_material(sh, st, arena, q);
@@ -707,6 +779,7 @@ fn draw_request(
         st.shape = q.shape;
         st.staged = true;
     }
+    if (q.kind == .effect) { draw_effect(st, arena, q, out, info); return; }
     if (st.has_model) { model_info(&st.model, info); }
     let bounds = st.bounds;
     let view = orbit_view(bounds, q.yaw, q.pitch, q.zoom);
@@ -890,6 +963,8 @@ fn scene_color(m: data.Material) -> f32x4
     );
 }
 
+const NO_SKY: u32 = 0xFFFFFFFF;   // shrink: every pixel is of the picture
+
 // PREVIEW_RENDER squared pixels averaged 2 x 2 into the image's top-left
 // half square (RGBA8 sRGB, straight alpha: the share of pixels that are not
 // sky in `key`). `normals`: `src` holds octahedral normals, shown as colors.
@@ -906,7 +981,7 @@ fn shrink(c: *const Color, src: []const u32, key: []const u32, sky: u32, out: []
             for (k in u32(0)..4)
             {
                 let i = u64((y * 2 + (k >> 1)) * s + x * 2 + (k & 1));
-                if ((key[i] & 0xFFFFFF) == (sky & 0xFFFFFF)) { continue; }
+                if (sky != NO_SKY && (key[i] & 0xFFFFFF) == (sky & 0xFFFFFF)) { continue; }
                 let p = src[i];
                 if (normals)
                 {
@@ -1173,4 +1248,159 @@ fn copy_request(dst: *PreviewRequest, src: *const PreviewRequest)
     let d = slice(ptr_cast(u8, dst), size_of(PreviewRequest));
     let s = slice(ptr_cast(u8, src), size_of(PreviewRequest));
     for (i in 0..len(d)) { d[i] = s[i]; }
+}
+
+// ---------------------------------------------------------------------------
+// Effects, running
+
+fn same_effect_textures(st: *const Stage, q: *const PreviewRequest) -> bool
+{
+    for (k in 0..particles.MAX_LAYERS)
+    {
+        var name: []const u8 = "";
+        if (k < q.effect.effect.count) { name = particles.texture_name(&q.effect.names[k]); }
+        if (!str.equal(root_path(&st.fx_names[k]), name)) { return false; }
+    }
+    return true;
+}
+
+// The request's effect, with the staged textures and without the muted layers.
+fn bind_effect(st: *const Stage, q: *const PreviewRequest, e: *particles.Effect)
+{
+    let from = &q.effect.effect;
+    e.count = from.count;
+    particles.set_effect_name(e, "preview");
+    for (k in 0..from.count)
+    {
+        e.layers[k] = from.layers[k];
+        let d = &e.layers[k];
+        d.row.texture = 0;
+        if (st.fx_maps[k] != 0)
+        {
+            d.row.texture = u32(st.fx_maps[k]) + 1;
+            d.row.texels = st.fx_texels[k];
+        }
+        if ((q.muted >> k & 1) != 0) { d.rate = 0.0; d.burst = 0; }
+    }
+}
+
+// Where the effect's particles go, and so the camera and the floor.
+fn frame_effect(st: *Stage, q: *const PreviewRequest)
+{
+    var scratch = mem.arena_reserve(u64(1) << 30);
+    defer mem.arena_release(&scratch);
+    let e = &mem.alloc(&scratch, particles.Effect, 1)[0];
+    bind_effect(st, q, e);
+    let (length, _) = particles.effect_length(e);
+    var box = particles.Extent{ .. };
+    var living: [1]u32 = [0];
+    let ticks = max(u32(min(length, 8.0) * 60.0), 4);
+    let ok = measure_on_floor(st.r.dev, &scratch, e, ticks, living[..], &box);
+    if (!ok || !box.any) { box.low = f32x3(-0.5, 0.0, -0.5); box.high = f32x3(0.5, 1.0, 0.5); }
+    st.bounds = f32x4((box.low + box.high) * 0.5, max(length3(box.high - box.low) * 0.5, 0.1));
+    st.floor = min(box.low.y, 0.0);
+}
+
+fn stage_preview_effect(
+    sh: *PreviewShared,
+    st: *Stage,
+    arena: *mem.Arena,
+    q: *const PreviewRequest,
+) -> (bool, []const u8)
+{
+    for (k in 0..particles.MAX_LAYERS)
+    {
+        var name: []const u8 = "";
+        if (k < q.effect.effect.count) { name = particles.texture_name(&q.effect.names[k]); }
+        st.fx_names[k].len = trunc(u32, copy_text(st.fx_names[k].path[..], name));
+        st.fx_maps[k] = 0;
+        if (len(name) == 0) { continue; }
+        let cwd = root_path(&sh.cwd);
+        let cache = root_path(&sh.cache_dir);
+        st.fx_maps[k] = stage_texture_in(cwd, cache, &st.r, arena, name);
+        st.fx_texels[k] = staged_texels(cwd, cache, arena, name);
+    }
+    frame_effect(st, q);
+    if (!stage_floor(&st.r, &st.asset_arena, st.floor, st.bounds.w * 2.0))
+    {
+        return (false, "too large for the preview renderer");
+    }
+    let s = &mem.alloc(&st.asset_arena, particles.System, 1)[0];
+    slice(s, 1)[0] = particles.create(
+        &st.asset_arena,
+        { particles = EFFECT_POOL, effects = 1, sources = 64, .. },
+    );
+    if (!render.set_particles(&st.r, s)) { return (false, "no room on the GPU"); }
+    particles.set_budget(s, EFFECT_POOL);
+    st.system = s;
+    st.layers = 0;   // it starts with the first frame
+    st.restarts = q.restarts;
+    st.framings = q.framings;
+    return (true, "");
+}
+
+// The next frame of the staged effect, as `q` has it now.
+fn draw_effect(
+    st: *Stage,
+    arena: *mem.Arena,
+    q: *const PreviewRequest,
+    out: []u32,
+    info: *PreviewInfo,
+)
+{
+    let s = st.system;
+    if (q.framings != st.framings) { st.framings = q.framings; frame_effect(st, q); }
+    let mark = arena.used;
+    let e = &mem.alloc(arena, particles.Effect, 1)[0];
+    bind_effect(st, q, e);
+    let now = time.now_ns();
+    var seconds = min(f64(now - st.at) / 1.0e9, 1.0 / 15.0);
+    st.at = now;
+    if (q.paused) { seconds = 0.0; }
+    if (st.layers != e.count || st.restarts != q.restarts)
+    {
+        particles.reset(s);
+        st.layers = e.count;
+        st.restarts = q.restarts;
+        st.ended = 0.0;
+        st.emitter = particles.start(s, particles.add_effect(s, e), particles.at(f32x3(0.0)));
+        seconds = 1.0 / 60.0;
+    }
+    else
+    {
+        particles.add_effect(s, e);
+    }
+    arena.used = mark;
+    // what ends by itself starts again after a moment
+    if (!particles.is_running(s, st.emitter))
+    {
+        st.ended += f32(seconds);
+        if (st.ended > 0.4)
+        {
+            st.ended = 0.0;
+            st.emitter = particles.start(
+                s,
+                particles.find_effect(s, "preview"),
+                particles.at(f32x3(0.0)),
+            );
+        }
+    }
+    let radius = st.bounds.w;
+    var view = orbit_view(st.bounds, q.yaw, max(q.pitch, 0.02), q.zoom);
+    st.seen += 1;
+    view.frame = st.seen;
+    render.set_lighting(&st.r, { environment_intensity = 1.0, shadows = false, .. });
+    if (!render.begin_frame(&st.r)) { fail_info(info, "the preview renderer failed"); return; }
+    render.step_particles(&st.r, seconds);
+    if (!render.end_frame(&st.r, view) || !render.wait_idle(&st.r))
+    {
+        fail_info(info, "the preview renderer failed");
+        return;
+    }
+    let lit = render.lit_pixels(&st.r);
+    shrink(&st.color, lit, lit, NO_SKY, out, false);
+    info.width = PREVIEW_RENDER / 2;
+    info.height = PREVIEW_RENDER / 2;
+    info.bounds = f32x4(st.bounds.xyz, radius);
+    info.slots = s.stats.pages * pdata.PAGE;
 }

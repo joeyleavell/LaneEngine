@@ -80,6 +80,13 @@ tab, drawn from `eng.assetdb`'s live preview:
   tiling, offset and rotation globally or per texture. Surface controls include
   Unlit, Double sided, Opaque and Masked with a cutoff. Changes appear live.
   Save writes the `.lmat` and Revert reloads it.
+- **effect** (a `.lfx`): it runs over a floor (hold it still, restart it, frame it; one that
+  ends starts again), with its layers: add, duplicate, move, delete, name, or hide one in the
+  preview only. Every setting of the chosen layer is below, with its color, opacity and size over
+  life as a strip whose keys can be dragged. A change shows at once and is written to the file
+  as you drag, so emitters in the scene follow; each finished edit is one undo step. A file that
+  does not read shows why and is left alone. **New effect** in the Content panel's menu makes one;
+  **Edit effect** in the Inspector's Particles section opens an emitter's;
 - **audio:** the waveform, Play, Stop and Loop with a playhead, its length,
   rate and channels;
 - **scene:** its thumbnail, entity and asset counts, Open.
@@ -304,7 +311,7 @@ duplicate or delete is one undo step.
 - `panel_stats.lane`: FPS, CPU/GUI/GPU pass timings (`render.pass_ns`), `DrawStats`, and culling toggles.
 - `workspace.lane`: the open project and its asset database (`Assets`), opening a project, scene assets loaded from the database's cache, `.lmat` materials bound to shared rows, drop handling (`ground_point`, `place_spawned`, `assign_file_material`) and hot reload (`follow_changes`).
 - `panel_assets.lane`: the Content, Details and Viewer panels, the drag ghost and the save prompt.
-- `viewers/viewers.lane`: the viewer widget for each kind (`editor.viewers`).
+- `viewers/viewers.lane`: the viewer widget for each kind (`editor.viewers`); `viewers/effect.lane`: the effect editor.
 - `dialogs.lane`: the Windows open and save dialogs.
 - `tests.lane`, `tests_lights.lane`: `lane test editor`.
 

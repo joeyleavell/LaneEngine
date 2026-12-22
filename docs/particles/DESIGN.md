@@ -346,7 +346,7 @@ flipbooks, half size, glass, the quality fields, the profiler's group; and the c
 API, `.lfx` files with their textures as assets, the editor, the player and its packages, and the
 tools of section 9. Left, in order:
 
-1. An editor for a layer's members: today a `.lfx` is edited as text (or with `write_effect`).
+1. (Built: the editor for a layer's members, `editor/viewers/effect.lane`.)
 2. `eng/material`: the library's shade stage (`particle_stages`), whose inputs are already in
    `particle.lane`, and `bind_definition` after a library reload. Until then a layer that names a
    `"material"` runs as the Standard Particle, and the host says so. Retire a replaced step pipeline

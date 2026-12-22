@@ -333,7 +333,7 @@ Everything runs clean under the Khronos validation layer with synchronization va
 ## Previews
 
 The editor's viewers (`editor/viewers`) draw from one live preview: a model
-turned and lit (or its normals, or its wireframe), a material on a sphere,
+turned and lit (or its normals, or its wireframe), an effect running, a material on a sphere,
 cube or plane while it is edited, a texture's level and channels. It reuses
 the thumbnail machinery rather than the main renderer:
 
@@ -354,6 +354,10 @@ the thumbnail machinery rather than the main renderer:
   thumbnails. Wireframes are CPU lines over the decoded positions (at most
   400,000 triangles). Textures are decoded on the CPU (`eng.asset.bc`, or the
   source image for the Source view) at the level asked for.
+- **An effect runs.** While `preview_request` keeps coming, the thread draws it again, at most 60
+  times a second, moved on by the time that passed; a quarter of a second after the last call it
+  rests. The request holds the effect as edited (`effect`), and what is alive takes a change; another
+  number of layers or `restarts` starts it again. `save_lfx` writes it to its file.
 - **The one renderer change:** the lit readback also copies the normal target
   (`READBACK_LIT` in `eng/render/frame` uses it as a copy source), which the
   Normals view shows. Nothing else in `eng.render` changed.
