@@ -1,0 +1,156 @@
+// The sky as the environment probe, so ambient light, reflections, glass and particles follow
+// the sun: the same octahedral image and levels as the bake at load (environment.lane) makes.
+//
+//   capture   the sky view into the finest level, blended over time: `kept`, in full floats
+//   gloss     levels 1 to 4 out of `kept`, GGX for the roughness of each
+//   diffuse   level 5 out of `kept`: spherical harmonics, convolved with the cosine
+//
+// They write `levels`, one after another as half floats, which are copied into the image.
+
+import std.gpu;
+import eng.render.data;
+
+pub const PROBE: u32 = 256;
+pub const PROBE_TEXELS: u32 = 65536 + 16384 + 4096 + 1024 + 256 + 64;
+const SH_SAMPLES: u32 = 1024;
+
+// Where level `level` starts in `levels`.
+pub fn probe_level(level: u32) -> u32
+{
+    var at: u32 = 0;
+    for (i in u32(0)..level) { at += (PROBE >> i) * (PROBE >> i); }
+    return at;
+}
+
+spmd fn probe_direction(i: varying u32, side: uniform u32) -> varying f32x3
+{
+    let p = f32x2(f32(i % side), f32(i / side)) + 0.5;
+    return data.unfold_normal(p * (2.0 / f32(side)) - 1.0);
+}
+
+spmd fn half4(c: varying f32x3) -> varying u32x2
+{
+    let v = min(c, f32x3(65504.0));
+    return u32x2(data.encode_half2(f32x2(v.x, v.y)), data.encode_half2(f32x2(v.z, 1.0)));
+}
+
+spmd fn kept_at(kept: uniform []const f32x4, dir: varying f32x3) -> varying f32x3
+{
+    let n = f32(PROBE);
+    let q = clamp((data.fold_normal(dir) * 0.5 + 0.5) * n, f32x2(0.0), f32x2(n - 1.0));
+    return gather(kept, u32(q.y) * PROBE + u32(q.x)).xyz;
+}
+
+pub kernel capture(
+    s: *const data.Sky,
+    view: tex2d<f32x4>,
+    smp: sampler,
+    kept: []f32x4,
+    levels: []u32x2,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    let now = sky(s, view, smp, probe_direction(i, PROBE));
+    var c = now;
+    if (s.range.z > 0.0) { c += (gather(kept, i).xyz - now) * s.range.z; }
+    scatter(kept, i, f32x4(c, 1.0));
+    scatter(levels, i, half4(c));
+}
+
+pub kernel gloss(kept: []const f32x4, levels: []u32x2, level: u32, first: u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    let n = probe_direction(i, PROBE >> level);
+    let up = select(abs(n.y) < 0.99, f32x3(0.0, 1.0, 0.0), f32x3(1.0, 0.0, 0.0));
+    let t = normalize(cross(up, n));
+    let b = cross(n, t);
+    let rough = f32(level) * 0.25;
+    let a2 = rough * rough * rough * rough;
+    var total = f32x3(0.0);
+    var weight = 0.0;
+    let count = u32(16) << level;
+    for (k in u32(0)..count)
+    {
+        let u = (f32(k) + 0.5) / f32(count);
+        let turn = f32(k) * 2.39996323;
+        let z = 2.0 * (1.0 - u) / (1.0 + (a2 - 1.0) * u) - 1.0;
+        if (z > 0.0)
+        {
+            let side = sqrt(max(1.0 - z * z, 0.0));
+            let dir = n * z + (t * cos(turn) + b * sin(turn)) * side;
+            total += kept_at(kept, dir) * z;
+            weight += z;
+        }
+    }
+    scatter(levels, first + i, half4(total / max(weight, 1.0e-6)));
+}
+
+// One group: each invocation projects its share of the directions, then makes its own texel
+// of the 8 x 8.
+pub kernel diffuse(kept: []const f32x4, levels: []u32x2, first: u32) grid(1) group(64)
+{
+    group_shared var parts: [9 * 16]f32x3;   // per gang
+    var c0 = f32x3(0.0);
+    var c1 = f32x3(0.0);
+    var c2 = f32x3(0.0);
+    var c3 = f32x3(0.0);
+    var c4 = f32x3(0.0);
+    var c5 = f32x3(0.0);
+    var c6 = f32x3(0.0);
+    var c7 = f32x3(0.0);
+    var c8 = f32x3(0.0);
+    for (k in u32(0)..SH_SAMPLES / 64)
+    {
+        let d = spread(k * 64 + local_id.x, SH_SAMPLES);
+        let c = kept_at(kept, d);
+        c0 += c;
+        c1 += c * d.x;
+        c2 += c * d.y;
+        c3 += c * d.z;
+        c4 += c * (d.x * d.y);
+        c5 += c * (d.y * d.z);
+        c6 += c * (d.x * d.z);
+        c7 += c * (3.0 * d.y * d.y - 1.0);
+        c8 += c * (d.x * d.x - d.z * d.z);
+    }
+    let s0 = reduce_add(c0);
+    let s1 = reduce_add(c1);
+    let s2 = reduce_add(c2);
+    let s3 = reduce_add(c3);
+    let s4 = reduce_add(c4);
+    let s5 = reduce_add(c5);
+    let s6 = reduce_add(c6);
+    let s7 = reduce_add(c7);
+    let s8 = reduce_add(c8);
+    if (lane_id == 0)
+    {
+        let at = subgroup_id * 9;
+        parts[at] = s0;
+        parts[at + 1] = s1;
+        parts[at + 2] = s2;
+        parts[at + 3] = s3;
+        parts[at + 4] = s4;
+        parts[at + 5] = s5;
+        parts[at + 6] = s6;
+        parts[at + 7] = s7;
+        parts[at + 8] = s8;
+    }
+    group_barrier();
+    let n = probe_direction(local_id.x, 8);
+    // Each band's basis constants squared times 4 pi, times the cosine's share of the band
+    // (1, 2/3, 1/4): a mean of light that is the same all around comes out as it is.
+    var sum = f32x3(0.0);
+    for (g in 0..64 / lane_count)
+    {
+        let at = g * 9;
+        sum += parts[at]
+            + (parts[at + 1] * n.x + parts[at + 2] * n.y + parts[at + 3] * n.z) * 2.0
+            + (parts[at + 4] * (n.x * n.y)
+                + parts[at + 5] * (n.y * n.z)
+                + parts[at + 6] * (n.x * n.z))
+                * 3.75
+            + parts[at + 7] * ((3.0 * n.y * n.y - 1.0) * 0.3125)
+            + parts[at + 8] * ((n.x * n.x - n.z * n.z) * 0.9375);
+    }
+    scatter(levels, first + local_id.x, half4(max(sum / f32(SH_SAMPLES), f32x3(0.0))));
+}

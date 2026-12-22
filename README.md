@@ -50,6 +50,11 @@ Open [Reflections](samples/reflections/README.md) in the editor or use
 reflection test. The gallery is self-contained and starts with SSR enabled.
 For the polished floor in Sponza itself, use `--polished --ssr` without `--showroom`.
 
+## Sky showcase
+
+Open [Sky](samples/sky/README.md): a lake valley under the physically based atmosphere,
+where turning the sun changes the sky, the haze, the ambient light and the reflections.
+
 ## Showcase: Sponza at night
 
 `samples/sponza` is the engine's flagship scene: Crytek's Sponza atrium at night, an editor

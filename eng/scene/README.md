@@ -72,7 +72,8 @@ scene.apply_environment(&w, &r);   // render.set_sun + render.set_lighting
 - **Units.** `intensity` is in `unit` for point and spot lights: `.candela` (code's default) or
   `.lumen`, spread over the sphere or over the cone of a spot's outer angle (`light_candela`,
   `light_in_unit`). A directional light's is lux. `new_light(kind, exposure)` is one that shows
-  at an exposure; `daylight_environment()` a sun of 100,000 lux at EV 15. A file's light without
+  at an exposure; `daylight_environment()` a sun of 128,000 lux above an atmosphere
+  (`sky_mode`), at EV 15. A file's light without
   a `"unit"` is in candela, and an old `"exposure"` multiplier is read as compensation.
 - **Sync.** `sync_render` gives each point and spot light a renderer light row
   (`render.add_light`, or a row the scene freed earlier: `light_free`), and rewrites it when
@@ -253,6 +254,9 @@ written with `std.str.Builder`:
     "sun_toward": [0.37, 0.74, 0.56], "sun_color": [1.0, 0.97, 0.92], "sun_intensity": 2.7,
     "sky": [0.463, 0.51, 0.584], "ambient": [1, 1, 1], "ambient_intensity": 1.0,
     "exposure_mode": "manual", "ev100": -0.263034, "exposure_compensation": 0.0,
+    "sky_mode": "atmosphere", "air_rayleigh": 1.0, "air_mie": 1.0, "air_ozone": 1.0,
+    "air_anisotropy": 0.8, "air_distance": 1.0, "sea_level": 0.0, "sun_size": 0.53,
+    "ground_color": [0.584, 0.584, 0.584], "sun_through_air": true,
     "ssgi": false, "ssr": false,
     "fog_density": 0.022, "fog_height": 0, "fog_falloff": 0.1, "fog_distance": 64,
     "fog_albedo": [0.917647, 0.917647, 0.917647], "fog_anisotropy": 0.35,

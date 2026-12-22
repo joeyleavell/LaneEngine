@@ -27,6 +27,7 @@ import eng.render.shaders.deferred;
 import eng.render.shaders.clustered;
 import eng.render.shaders.ao;
 import eng.render.shaders.fog;
+import eng.render.shaders.sky;
 import eng.render.shaders.aa;
 import eng.render.shaders.post;
 import eng.render.shaders.shadows;
@@ -311,6 +312,20 @@ pub struct Lighting
 {
     ssgi: bool = false,   // screen-space bounce light, where Quality.allow_ssgi
     ssr: bool = false,    // screen-space reflections, where Quality.allow_ssr
+    // What the sky is, and with it the ambient light and what reflections miss to: the
+    // environment image, or an atmosphere lit by the sun (sky.lane).
+    sky_mode: SkyMode = .image,
+    air_rayleigh: f32 = 1.0,          // the air's density over Earth's: the blue of the sky
+    air_mie: f32 = 1.0,               // dust and haze: a white glow around the sun
+    air_ozone: f32 = 1.0,             // keeps the sky blue when the sun is low
+    air_anisotropy: f32 = 0.8,        // how tightly haze glows around the sun
+    air_distance: f32 = 1.0,          // how much air is in front of things, over the true amount
+    sea_level: f32 = 0.0,             // the world Y of altitude 0 (a world unit is a meter)
+    ground_color: u32 = 0xFF959595,   // the planet below the horizon (sRGB)
+    sun_size: f32 = 0.53,             // the sun's disk in the sky, degrees across (0: none)
+    // The air dims and reddens the sun's light on the scene, as it does the disk's. The
+    // sun's lux are then those above the air: 128,000 for ours.
+    sun_through_air: bool = true,
     // Not drawn by lit frames: the environment is their sky. Kept for scenes and unlit uses.
     sky: u32 = 0xFF958276,          // RGBA8, sRGB; alpha unused
     ambient: u32 = 0xFFFFFFFF,      // tints the environment light (RGBA8, sRGB; alpha unused)...
@@ -597,6 +612,7 @@ pub struct Renderer
     retired: [8]gpu.Pipeline,
     retired_frame: [8]u64,
     retired_count: u32,
+    sky: SkyState,
     fog_integrate: gpu.Pipeline,
     fog_apply: gpu.Pipeline,
     // Post-process materials (post_materials.lane): a pipeline per library stage, the
@@ -1225,6 +1241,11 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
         case .oit_classify: { classify_glass(r, cmd); }
         case .oit_shade: { record_glass(r, cmd, up, true); }
         case .oit_resolve: { resolve_glass(r, cmd); }
+        case .sky_tables: { record_sky_tables(r, cmd, up); }
+        case .sky_view: { record_sky_view(r, cmd, up); }
+        case .sky_air: { record_sky_air(r, cmd, up); }
+        case .sky_light: { record_sky_light(r, cmd, up); }
+        case .sky_apply: { record_sky_apply(r, cmd, up); }
         case .fog_apply: { record_fog(r, cmd, lights_header); }
         case .particle_step: { record_particle_step(r, cmd); }
         case .particle_cull: { record_particle_cull(r, cmd); }
@@ -1281,7 +1302,7 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                 ),
                 bitcast(tex2d<f32>, gpu.texture(r.stbn)),
                 bitcast(tex2d<f32x2>, gpu.texture(target(r, .ao_history))),
-                bitcast(tex2d<f32x4>, gpu.texture(r.environment)),
+                bitcast(tex2d<f32x4>, gpu.texture(probe_image(r))),
                 bitcast(sampler, r.linear_clamp),
                 local,
                 bitcast(tex2d<f32>, gpu.texture(local_atlas)),
@@ -2032,6 +2053,10 @@ fn update_graph(r: *Renderer)
         oit = glass,
         particles = lit && ensure_sprites(r, half, glass),
         particle_half = half && r.sprites.system != null,
+        atmosphere = lit
+            && l.sky_mode == SkyMode.atmosphere
+            && !r.sky.failed
+            && (r.sky.ready || make_sky(r)),
         fog = lit
             && (l.fog_density > 0.0 || r.fog_count > 0)
             && r.view_pass == null
@@ -2066,6 +2091,7 @@ fn update_graph(r: *Renderer)
     r.gi_valid = false;
     r.ssr_valid = false;
     r.fog_valid = false;
+    r.sky.valid = false;
     r.split_range = { .. };
 }
 
@@ -4121,6 +4147,14 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
     }
     let seconds = material_seconds(r);
     let (exposure, rescale) = step_exposure(r);
+    var sun_light = r.sun_color;
+    var sky_level = max(l.environment_intensity, 0.0);
+    if (r.graph_cfg.atmosphere)
+    {
+        up.sky = step_sky(r, view.camera_pos.y);
+        sun_light = sun_on_scene(r, &up.sky);
+        sky_level = brightest(r.sun_color) / data.SKY_SCALE;
+    }
     up.header.exposure = exposure;
     up.lighting = {
         fog_local = f32x4(f32(volumes), seconds, f32(grid.z), f32(fog.slice_columns(grid.z))),
@@ -4143,7 +4177,7 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
         inv_view_proj = camera.inverse(shift * view.view_proj),
         camera = f32x4(view.camera_pos.xyz, shape.near),
         sun_dir = f32x4(r.sun_toward, clamp(l.shadow_softness, 0.0, 0.1)),
-        sun_color = f32x4(r.sun_color * exposure, max(l.shadow_distance, 1.0)),
+        sun_color = f32x4(sun_light * exposure, max(l.shadow_distance, 1.0)),
         exposure = f32x4(
             exposure,
             exposure * data.LIGHT_SCALE,
@@ -4153,7 +4187,7 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
         post = f32x4(
             0.0,
             clamp(l.bloom, 0.0, 1.0),
-            max(l.environment_intensity, 0.0) * exposure,
+            sky_level * exposure,
             select(l.tone_map == ToneMap.reinhard, 1.0, 0.0),
         ),
         // (zero without the GTAO passes: compose then reads no AO and does none of its math)
@@ -4178,6 +4212,7 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
         flags = flags,
         noise_frame = select(l.temporal_ao, trunc(u32, r.frame), u32(0)),
         ambient = data.pack_rgb9e5(srgb_to_linear(l.ambient) * max(l.ambient_intensity, 0.0)),
+        air = sky_air(r),
     };
     var cull = data.CullFlags{ .. };
     cull.frustum = 1;

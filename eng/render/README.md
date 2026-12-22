@@ -755,6 +755,45 @@ or capture a repeatable frame. The default follows the renderer's clock.
   bilinear taps clamped inside their slices. HDR blending adds the scattered radiance
   to the attenuated scene after stochastic lighting and before bloom.
 
+### Sky and atmosphere
+
+`Lighting.sky_mode = .atmosphere` replaces the environment image with
+[Hillaire's 2020 sky](https://sebh.github.io/publications/egsr2020.pdf), seen from near the
+ground (`sky.lane`, `shaders/sky/`). The default is `.image`; new scenes from the editor use
+the atmosphere. Rayleigh scattering, Mie scattering and ozone are Earth's, times `air_rayleigh`,
+`air_mie` and `air_ozone`. A world unit is a meter, and `sea_level` is the world Y of altitude 0.
+
+- **The sun** is in lux above the atmosphere (about 128,000). With `sun_through_air` (on by
+  default) its light on the scene is colored and dimmed by the air in front of it, and is gone
+  below the horizon; off, the scene gets it as authored. `sun_size` is the disk in degrees.
+- **Tables** (`sky_tables`): transmittance, 256 x 64, and multiple scattering, 32 x 32. They
+  hold no sun, so they are made only when the air changes.
+- **View** (`sky_view`): the sky in 192 x 108, with rows packed toward the horizon and columns
+  by the angle from the sun. Made when the sun, the air or the camera's altitude changes.
+- **Air** (`sky_air`): light and transmittance in front of things, 32 x 32 x 32 out to 32 km,
+  every frame. `air_distance` scales how much air there is.
+- **Light** (`sky_light`): the sky in a 256-square octahedral probe, blended over time on the
+  GPU. Each update makes the glossy levels from the blended image, and the diffuse level by
+  projecting it into spherical harmonics (L2) and convolving with the cosine. It stops 1.5 s
+  after the last change. SSR, SSGI, glass, particles and fog read this probe.
+- **Composition** (`sky_apply`): the sky, the sun's disk and the air go over the opaque scene
+  after lighting and before the froxel fog, so the fog lies on top with its own transmittance.
+  Glass and particles apply the air at their own depth, then the fog.
+
+Distance haze has no shadows: a mountain does not darken the air behind it. The froxel fog does
+have them, up close. Space views, the moon, stars and clouds are not done.
+
+On an RX 7900 XTX (`--project samples/sky/Sky.lproject`, median ms):
+
+| Pass | 1440p, still sun | 1440p, moving sun | 4K, moving sun |
+| --- | --- | --- | --- |
+| View | 0 | 0.018 | 0.018 |
+| Air | 0.025 | 0.024 | 0.024 |
+| Light | 0 | 0.053 | 0.054 |
+| Composition | 0.072 | 0.072 | 0.162 |
+
+A change of the air itself adds 0.03 ms for the tables.
+
 ### Environment and post-processing
 
 - **Image-based lighting.** Set `Desc.environment` to a square octahedral image of linear RGB floats, in row order with +Z at the center and the same axes as `data.fold_normal`. The source only needs to live through `create`. An empty image selects the built-in daylight sky. At startup the CPU bakes a 256-square probe with GGX specular levels 0 through 4 and cosine-weighted diffuse at level 5. The shader uses a split-sum BRDF fit and samples level 0 for the sky. The probe stays fixed when the direct sun moves.

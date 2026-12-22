@@ -1,0 +1,138 @@
+import std.cpu;
+import std.gpu;
+import std.mem;
+import eng.render.data;
+
+fn earth(elevation: f32) -> data.Sky
+{
+    return {
+        rayleigh = f32x4(5.802e-3, 13.558e-3, 33.1e-3, 1.0 / 8.0),
+        mie = f32x4(3.996e-3, 3.996e-3, 3.996e-3, 1.0 / 1.2),
+        mie_extinction = f32x4(8.396e-3, 8.396e-3, 8.396e-3, 0.8),
+        ozone = f32x4(0.650e-3, 1.881e-3, 0.085e-3, 0.0),
+        ground = f32x4(0.3, 0.3, 0.3, 6360.0),
+        sun = f32x4(cos(elevation), sin(elevation), 0.0, 0.00465),
+        sun_side = f32x4(1.0, 0.0, -0.000561, cos(elevation)),
+        sun_color = f32x4(1.0, 1.0, 1.0, 0.001),
+        range = f32x4(32.0, 0.0, 0.0, 100.0),
+    };
+}
+
+struct Tables
+{
+    trans: rwtex2d<f32x4>,
+    multi: rwtex2d<f32x4>,
+}
+
+fn make_tables(pool: *cpu.Pool, s: *const data.Sky) -> Tables
+{
+    let smp = gpu.sampler(.linear, .clamp);
+    let trans = gpu.texture2d(f32x4, TRANS_W, TRANS_H);
+    let multi = gpu.texture2d(f32x4, MULTI, MULTI);
+    cpu.dispatch(pool, transmittance, u32x2(TRANS_W / 8 * 64, TRANS_H / 8), s, trans);
+    cpu.dispatch(pool, multi_scatter, u32x2(MULTI * 64, MULTI), s, trans, smp, multi);
+    return { trans = trans, multi = multi };
+}
+
+fn make_view(pool: *cpu.Pool, s: *const data.Sky, t: Tables) -> rwtex2d<f32x4>
+{
+    let smp = gpu.sampler(.linear, .clamp);
+    let view = gpu.texture2d(f32x4, VIEW_W, VIEW_H);
+    let groups = u32x2(VIEW_W / 8 * 64, (VIEW_H + 7) / 8);
+    cpu.dispatch(pool, sky_view, groups, s, t.trans, t.multi, smp, view);
+    return view;
+}
+
+kernel look(
+    s: *const data.Sky,
+    trans: tex2d<f32x4>,
+    view: tex2d<f32x4>,
+    smp: sampler,
+    dirs: []const f32x4,
+    out: []f32x4,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    let d = gather(dirs, i);
+    out[i] = f32x4(
+        select(d.w > 0.0, sunlight(s, trans, smp, 0.001, d.y), sky(s, view, smp, d.xyz)),
+        1.0,
+    );
+}
+
+test "a blue noon sky, a red sunset, a dark night, and the light left by the air"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 4 });
+    let smp = gpu.sampler(.linear, .clamp);
+    let dirs = mem.alloc(&arena, f32x4, 64);
+    let out = mem.alloc(&arena, f32x4, 64);
+    for (i in 0..64) { dirs[i] = f32x4(0.0, 1.0, 0.0, 0.0); }
+    dirs[1] = f32x4(normalize(f32x3(1.0, 0.02, 0.0)), 0.0);    // low toward the sun
+    dirs[2] = f32x4(normalize(f32x3(-1.0, 0.02, 0.0)), 0.0);   // and away from it
+    dirs[3] = f32x4(0.0, 1.0, 0.0, 1.0);                       // the sun's light at the zenith
+    dirs[4] = f32x4(0.0, -0.05, 0.0, 1.0);                     // below the horizon
+
+    var noon = earth(1.2);
+    let t = make_tables(&pool, &noon);   // the same for any sun
+    let a = make_view(&pool, &noon, t);
+    cpu.dispatch(&pool, look, 64, &noon, t.trans, a, smp, dirs, out);
+    let zenith = out[0];
+    expect(zenith.z > 2.0 * zenith.x && zenith.z > zenith.y && zenith.y > zenith.x);
+    // a clear zenith is a few thousand nits under 128,000 lux
+    expect(zenith.y * 128000.0 > 1500.0 && zenith.y * 128000.0 < 9000.0);
+    expect(out[1].x > 2.0 * zenith.x);   // whiter at the horizon
+    // the same as the sum on the CPU (eng.render's sky.lane)
+    expect(abs(out[3].x - 0.936) < 0.004 && abs(out[3].z - 0.759) < 0.004);
+    expect(out[4].x == 0.0);
+
+    var dusk = earth(0.01);
+    let b = make_view(&pool, &dusk, t);
+    cpu.dispatch(&pool, look, 64, &dusk, t.trans, b, smp, dirs, out);
+    expect(out[1].x > 1.5 * out[1].z && out[1].x > 4.0 * out[2].x);
+    expect(out[0].z > out[0].x && out[0].y < 0.2 * zenith.y);
+
+    var night = earth(-0.3);
+    let c = make_view(&pool, &night, t);
+    cpu.dispatch(&pool, look, 64, &night, t.trans, c, smp, dirs, out);
+    expect(out[0].y < 1.0e-4 * zenith.y && out[0].y >= 0.0);
+}
+
+fn level_texel(levels: []const u32x2, i: u32) -> f32
+{
+    let h = levels[i].x & 0xFFFF;
+    return bitcast(f32, (((h >> 10) + 112) << 23) | ((h & 1023) << 13));
+}
+
+test "the probe's levels: light that is even stays so, and a cosine's share of a gradient is 2/3"
+{
+    var arena = mem.arena_reserve(16 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 4 });
+    let kept = mem.alloc(&arena, f32x4, u64(PROBE) * u64(PROBE));
+    let levels = mem.alloc(&arena, u32x2, u64(PROBE_TEXELS));
+    for (i in 0..len(kept)) { kept[i] = f32x4(3.0, 3.0, 3.0, 1.0); }
+    cpu.dispatch(&pool, gloss, 32 * 32, kept, levels, 3, probe_level(3));
+    cpu.dispatch(&pool, diffuse, 64, kept, levels, probe_level(5));
+    for (i in u32(0)..1024) { expect(abs(level_texel(levels, probe_level(3) + i) - 3.0) < 0.01); }
+    for (i in u32(0)..64) { expect(abs(level_texel(levels, probe_level(5) + i) - 3.0) < 0.02); }
+
+    // 2 + z over the octahedron, whose middle is +z
+    for (y in u32(0)..PROBE)
+    {
+        for (x in u32(0)..PROBE)
+        {
+            let p = (f32x2(f32(x), f32(y)) + 0.5) * (2.0 / f32(PROBE)) - 1.0;
+            let z = 1.0 - abs(p.x) - abs(p.y);
+            let t = max(-z, 0.0);
+            let d = normalize(f32x3(abs(p.x) - t, abs(p.y) - t, z));
+            kept[y * PROBE + x] = f32x4(f32x3(2.0 + d.z), 1.0);
+        }
+    }
+    cpu.dispatch(&pool, diffuse, 64, kept, levels, probe_level(5));
+    // the texel nearest the middle looks along (1, 1, 6) / 8 folded: z = 0.75 of the square's
+    let n = normalize(f32x3(0.125, 0.125, 0.75));
+    let got = level_texel(levels, probe_level(5) + 4 * 8 + 4);
+    expect(abs(got - (2.0 + n.z * 2.0 / 3.0)) < 0.02);
+}

@@ -1,0 +1,440 @@
+// The sky and the air in front of the scene, after Hillaire 2020, "A Scalable and Production
+// Ready Sky and Atmosphere Rendering Technique": air (Rayleigh), dust and haze (Mie) and ozone
+// around a round planet. Seen from the ground, or not far above it.
+//
+//   transmittance   what is left of light from space at an altitude, per sun angle
+//   multi_scatter   light that bounced in the air more than once, per altitude and sun angle
+//   sky_view        the whole sky from the camera, most of its rows near the horizon
+//   aerial          the air between the camera and what it sees, in slices over the view
+//   capture ..      the sky as the environment probe (probe.lane)
+//
+// Everything is in kilometers. What the tables hold is luminance over the sun's illuminance
+// above the air (its brightest channel), times data.SKY_SCALE: half floats hold noon and
+// twilight alike, and a change of the sun's strength or of exposure needs no new table.
+// LightingHeader.post.z turns it into the frame's light.
+
+import std.gpu;
+import eng.render.data;
+import eng.render.shaders.common;
+import eng.render.shaders.fog;
+
+pub const TRANS_W: u32 = 256;
+pub const TRANS_H: u32 = 64;
+const TRANS_STEPS: u32 = 40;
+pub const MULTI: u32 = 32;
+const MULTI_STEPS: u32 = 20;
+pub const VIEW_W: u32 = 192;
+pub const VIEW_H: u32 = 108;     // half of the rows above the horizon
+const VIEW_STEPS: u32 = 30;
+pub const AIR_TILES: u32 = 32;   // columns, rows and slices
+const AIR_COLUMNS: u32 = 8;      // slices in a row of the texture
+const AIR_STEPS: u32 = 2;        // per slice
+pub const AIR_W: u32 = AIR_TILES * AIR_COLUMNS;
+pub const AIR_H: u32 = AIR_TILES * AIR_TILES / AIR_COLUMNS;
+
+const PI: f32 = 3.14159265;
+
+struct Medium
+{
+    rayleigh: f32x3,   // scattering
+    mie: f32x3,
+    extinction: f32x3,
+}
+
+spmd fn medium(s: uniform *const data.Sky, h: varying f32) -> varying Medium
+{
+    let r = s.rayleigh.xyz * exp(-h * s.rayleigh.w);
+    let d = exp(-h * s.mie.w);
+    let ozone = max(1.0 - abs(h - 25.0) / 15.0, 0.0);
+    return {
+        rayleigh = r,
+        mie = s.mie.xyz * d,
+        extinction = r + s.mie_extinction.xyz * d + s.ozone.xyz * ozone,
+    };
+}
+
+// Altitudes, not radii: a radius of 6,360 km leaves f32 half a meter. Where a ray from
+// altitude h, its elevation's sine mu, is after t.
+spmd fn altitude(
+    s: uniform *const data.Sky,
+    h: varying f32,
+    mu: varying f32,
+    t: varying f32,
+) -> varying f32
+{
+    let g = s.ground.w;
+    let r = g + h;
+    let c = h * (g + r) + t * (2.0 * r * mu + t);   // the new radius squared, less g squared
+    return max(c / (g + sqrt(max(g * g + c, 0.0))), 0.0);
+}
+
+// How far a ray goes until space.
+spmd fn to_space(s: uniform *const data.Sky, h: varying f32, mu: varying f32) -> varying f32
+{
+    let r = s.ground.w + h;
+    let top = s.ground.w + s.range.w;
+    let gap = (s.range.w - h) * (top + r);
+    let b = r * mu;
+    let root = sqrt(max(b * b + gap, 0.0));
+    // (the form without a difference of near numbers)
+    return max(select(b > 0.0, gap / max(b + root, 1.0e-6), root - b), 0.0);
+}
+
+// How far a ray that meets the ground goes.
+spmd fn to_ground(s: uniform *const data.Sky, h: varying f32, mu: varying f32) -> varying f32
+{
+    let r = s.ground.w + h;
+    let c = h * (s.ground.w + r);
+    let b = -r * mu;
+    return c / max(b + sqrt(max(b * b - c, 0.0)), 1.0e-6);
+}
+
+// The sine of the horizon's elevation at altitude h: at most 0.
+spmd fn horizon(s: uniform *const data.Sky, h: varying f32) -> varying f32
+{
+    let r = s.ground.w + h;
+    return -sqrt(h * (s.ground.w + r)) / r;
+}
+
+// The transmittance table's mapping (Bruneton and Neyret 2008).
+spmd fn trans_uv(s: uniform *const data.Sky, h: varying f32, mu: varying f32) -> varying f32x2
+{
+    let g = s.ground.w;
+    let whole = sqrt(s.range.w * (2.0 * g + s.range.w));
+    let rho = sqrt(max(h * (2.0 * g + h), 0.0));
+    let near = s.range.w - h;
+    let x = clamp((to_space(s, h, mu) - near) / max(rho + whole - near, 1.0e-6), 0.0, 1.0);
+    let size = f32x2(f32(TRANS_W), f32(TRANS_H));
+    return (f32x2(x, rho / whole) * (size - 1.0) + 0.5) / size;
+}
+
+// The sun's light left at altitude h where its elevation's sine is mu; none in the planet's
+// shadow, its edge as soft as the sun is wide.
+pub spmd fn sunlight(
+    s: uniform *const data.Sky,
+    trans: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    h: varying f32,
+    mu: varying f32,
+) -> varying f32x3
+{
+    let t = sample_lod(trans, smp, trans_uv(s, h, mu), 0.0).xyz;
+    let wide = max(s.sun.w, 0.001);
+    let x = clamp((mu - horizon(s, h)) / (2.0 * wide) + 0.5, 0.0, 1.0);
+    return t * (x * x * (3.0 - 2.0 * x));
+}
+
+spmd fn multi_uv(s: uniform *const data.Sky, h: varying f32, mu: varying f32) -> varying f32x2
+{
+    let n = f32(MULTI);
+    let uv = f32x2(mu * 0.5 + 0.5, clamp(h / s.range.w, 0.0, 1.0));
+    return (uv * (n - 1.0) + 0.5) / n;
+}
+
+spmd fn rayleigh_phase(c: varying f32) -> varying f32 { return 0.05968310 * (1.0 + c * c); }
+
+// Cornette-Shanks.
+spmd fn mie_phase(g: uniform f32, c: varying f32) -> varying f32
+{
+    let q = max(1.0 + g * g - 2.0 * g * c, 1.0e-4);
+    return 0.11936621 * (1.0 - g * g) * (1.0 + c * c) / ((2.0 + g * g) * q * sqrt(q));
+}
+
+// What a kilometer of air at altitude h sends to the eye. `sun_mu`: the sun's elevation's
+// sine there; `toward`: the cosine between the eye's ray and the sun.
+spmd fn glow(
+    s: uniform *const data.Sky,
+    trans: uniform tex2d<f32x4>,
+    multi: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    m: varying Medium,
+    h: varying f32,
+    sun_mu: varying f32,
+    toward: varying f32,
+) -> varying f32x3
+{
+    let once = m.rayleigh * rayleigh_phase(toward) + m.mie * mie_phase(s.mie_extinction.w, toward);
+    let more = sample_lod(multi, smp, multi_uv(s, h, sun_mu), 0.0).xyz;
+    return once * sunlight(s, trans, smp, h, sun_mu) + (m.rayleigh + m.mie) * more;
+}
+
+// The exact integral of a constant source over a step.
+spmd fn over_step(
+    source: varying f32x3,
+    extinction: varying f32x3,
+    kept: varying f32x3,
+    ds: varying f32,
+) -> varying f32x3
+{
+    let thin = extinction * ds;
+    let exact = (f32x3(1.0) - kept) / max(extinction, f32x3(1.0e-9));
+    let near = f32x3(ds) * (f32x3(1.0) - thin * 0.5);
+    return source
+        * f32x3(
+            select(thin.x < 0.001, near.x, exact.x),
+            select(thin.y < 0.001, near.y, exact.y),
+            select(thin.z < 0.001, near.z, exact.z),
+        );
+}
+
+spmd fn fade(extinction: varying f32x3, ds: varying f32) -> varying f32x3
+{
+    let t = extinction * -ds;
+    return f32x3(exp(t.x), exp(t.y), exp(t.z));
+}
+
+pub kernel transmittance(s: *const data.Sky, dst: rwtex2d<f32x4>) grid(2) group(64, 1)
+{
+    let p = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    let uv = f32x2(f32(p.x) / f32(TRANS_W - 1), f32(p.y) / f32(TRANS_H - 1));
+    let g = s.ground.w;
+    let whole = sqrt(s.range.w * (2.0 * g + s.range.w));
+    let rho = uv.y * whole;
+    let h = rho * rho / (g + sqrt(g * g + rho * rho));
+    let near = s.range.w - h;
+    let d = near + uv.x * (rho + whole - near);
+    let r = g + h;
+    let mu = select(
+        d <= 0.0,
+        1.0,
+        clamp((near * (2.0 * g + s.range.w + h) - d * d) / max(2.0 * r * d, 1.0e-6), -1.0, 1.0),
+    );
+    let ds = to_space(s, h, mu) / f32(TRANS_STEPS);
+    var depth = f32x3(0.0);
+    for (i in u32(0)..TRANS_STEPS)
+    {
+        depth += medium(s, altitude(s, h, mu, (f32(i) + 0.5) * ds)).extinction;
+    }
+    store(dst, p, f32x4(fade(depth, ds), 1.0));
+}
+
+// Direction i of n, spread evenly over the sphere.
+pub spmd fn spread(i: varying u32, n: uniform u32) -> varying f32x3
+{
+    let y = 1.0 - (2.0 * f32(i) + 1.0) / f32(n);
+    let turn = f32(i) * 2.39996323;
+    let r = sqrt(max(1.0 - y * y, 0.0));
+    return f32x3(cos(turn) * r, y, sin(turn) * r);
+}
+
+// One texel a group, one direction an invocation: the light that reaches the texel's point
+// after two bounces, times all the bounces that follow (the paper's equations 5 to 10).
+pub kernel multi_scatter(
+    s: *const data.Sky,
+    trans: tex2d<f32x4>,
+    smp: sampler,
+    dst: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    group_shared var light: [16]f32x3;   // per gang
+    group_shared var share: [16]f32x3;
+    let n = f32(MULTI - 1);
+    let sun_mu = f32(group_id.x) / n * 2.0 - 1.0;
+    let h = clamp(f32(group_id.y) / n, 0.0001, 0.9999) * s.range.w;
+    let sun = f32x3(sqrt(max(1.0 - sun_mu * sun_mu, 0.0)), sun_mu, 0.0);
+    let dir = spread(local_id.x, 64);
+    let down = dir.y < horizon(s, h);
+    let far = select(down, to_ground(s, h, dir.y), to_space(s, h, dir.y));
+    let ds = far / f32(MULTI_STEPS);
+    let toward = dot(dir, sun);
+    let r = s.ground.w + h;
+    var second = f32x3(0.0);
+    var again = f32x3(0.0);
+    var kept = f32x3(1.0);
+    for (i in u32(0)..MULTI_STEPS)
+    {
+        let t = (f32(i) + 0.3) * ds;
+        let at = altitude(s, h, dir.y, t);
+        let m = medium(s, at);
+        let mu = clamp((r * sun_mu + t * toward) / (s.ground.w + at), -1.0, 1.0);
+        let step = fade(m.extinction, ds);
+        let scatter = m.rayleigh + m.mie;
+        second += kept
+            * over_step(
+                scatter * sunlight(s, trans, smp, at, mu) * 0.07957747,
+                m.extinction,
+                step,
+                ds,
+            );
+        again += kept * over_step(scatter, m.extinction, step, ds);
+        kept *= step;
+    }
+    if (down)
+    {
+        let mu = clamp((r * sun_mu + far * toward) / s.ground.w, -1.0, 1.0);
+        second += kept * sunlight(s, trans, smp, 0.0, mu) * s.ground.xyz * (max(mu, 0.0) / PI);
+    }
+    let a = reduce_add(second);
+    let b = reduce_add(again);
+    if (lane_id == 0) { light[subgroup_id] = a; share[subgroup_id] = b; }
+    group_barrier();
+    if (local_id.x == 0)
+    {
+        var all = f32x3(0.0);
+        var part = f32x3(0.0);
+        for (k in 0..64 / lane_count) { all += light[k]; part += share[k]; }
+        let value = all / 64.0 / max(f32x3(1.0) - part / 64.0, f32x3(0.01));
+        store(dst, group_id.xy, f32x4(value, 1.0));
+    }
+}
+
+// An elevation (radians) from its sine.
+spmd fn elevation(y: varying f32) -> varying f32
+{
+    let a = min(abs(y), 1.0);
+    let c = sqrt(1.0 - a) * (1.5707288 + a * (-0.2121144 + a * (0.0742610 - a * 0.0187293)));
+    return select(y < 0.0, c - PI * 0.5, PI * 0.5 - c);
+}
+
+// Where direction `dir` is in the sky view. Up and down are counted from the horizon, and by
+// a square root, so most rows are near it, where the sky changes. The sky is the same left
+// and right of the sun: the columns go from the sun to its opposite, most of them near it.
+spmd fn view_uv(s: uniform *const data.Sky, dir: varying f32x3) -> varying f32x2
+{
+    let flat = f32x2(dir.x, dir.z);
+    let c = dot(flat, s.sun_side.xy) / max(length(flat), 1.0e-6);
+    let x = sqrt(clamp(0.5 - 0.5 * c, 0.0, 1.0));
+    let low = s.sun_side.z;
+    let e = elevation(dir.y) - low;
+    let part = select(e >= 0.0, e / (PI * 0.5 - low), -e / (PI * 0.5 + low));
+    // (either half has its own first and last row: the horizon stays sharp)
+    let v = sqrt(clamp(part, 0.0, 1.0)) * f32(VIEW_H / 2 - 1) + 0.5;
+    let middle = f32(VIEW_H / 2);
+    return f32x2(
+        (x * f32(VIEW_W - 1) + 0.5) / f32(VIEW_W),
+        select(e >= 0.0, middle + v, middle - v) / f32(VIEW_H),
+    );
+}
+
+// The sky (without the sun's disk) in direction `dir`, and the ground below the horizon.
+pub spmd fn sky(
+    s: uniform *const data.Sky,
+    view: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    dir: varying f32x3,
+) -> varying f32x3
+{
+    return sample_lod(view, smp, view_uv(s, dir), 0.0).xyz;
+}
+
+pub kernel sky_view(
+    s: *const data.Sky,
+    trans: tex2d<f32x4>,
+    multi: tex2d<f32x4>,
+    smp: sampler,
+    dst: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let p = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    // (the last groups reach past the texture, where a store does nothing)
+    let up = p.y >= VIEW_H / 2;
+    let row = select(up, p.y - VIEW_H / 2, VIEW_H / 2 - 1 - p.y);
+    let v = f32(row) / f32(VIEW_H / 2 - 1);
+    let low = s.sun_side.z;
+    let e = select(up, low + v * v * (PI * 0.5 - low), low - v * v * (PI * 0.5 + low));
+    let mu = sin(e);
+    let x = f32(p.x) / f32(VIEW_W - 1);
+    let toward = clamp((1.0 - 2.0 * x * x) * cos(e) * s.sun_side.w + mu * s.sun.y, -1.0, 1.0);
+
+    let h = s.sun_color.w;
+    let r = s.ground.w + h;
+    let far = select(up, to_space(s, h, mu), to_ground(s, h, mu));
+    var sum = f32x3(0.0);
+    var kept = f32x3(1.0);
+    var from = 0.0;
+    for (i in u32(0)..VIEW_STEPS)
+    {
+        // short steps near the eye, where the air is densest
+        let part = f32(i + 1) / f32(VIEW_STEPS);
+        let end = far * part * part;
+        let ds = end - from;
+        let t = from + ds * 0.3;
+        let at = altitude(s, h, mu, t);
+        let m = medium(s, at);
+        let sun_mu = clamp((r * s.sun.y + t * toward) / (s.ground.w + at), -1.0, 1.0);
+        let step = fade(m.extinction, ds);
+        sum += kept
+            * over_step(glow(s, trans, multi, smp, m, at, sun_mu, toward), m.extinction, step, ds);
+        kept *= step;
+        from = end;
+    }
+    // (not an `if`: a store after a varying one, as here, makes invalid SPIR-V)
+    let sun_mu = clamp((r * s.sun.y + far * toward) / s.ground.w, -1.0, 1.0);
+    let lit = sunlight(s, trans, smp, 0.0, sun_mu) * (max(sun_mu, 0.0) / PI)
+        + sample_lod(multi, smp, multi_uv(s, 0.0, sun_mu), 0.0).xyz;
+    sum += kept * lit * s.ground.xyz * select(up, 0.0, 1.0);
+    store(dst, p, f32x4(sum * s.sun_color.xyz, 1.0));
+}
+
+// Slice k ends at reach * ((k + 1) / 32)^2: thin slices near the eye.
+pub kernel aerial(
+    s: *const data.Sky,
+    l: *const data.LightingHeader,
+    trans: tex2d<f32x4>,
+    multi: tex2d<f32x4>,
+    smp: sampler,
+    dst: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let p = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    let pixel = (f32x2(f32(p.x), f32(p.y)) + 0.5)
+        / f32(AIR_TILES)
+        * f32x2(f32(l.size.x), f32(l.size.y));
+    // (without the raster's jitter: a grid that stays put)
+    let dir = normalize(common.ray(l, pixel + l.jitter.xy));
+    let toward = dot(dir, s.sun.xyz);
+    let h = s.sun_color.w;
+    let r = s.ground.w + h;
+    var sum = f32x3(0.0);
+    var kept = f32x3(1.0);
+    var from = 0.0;
+    for (k in u32(0)..AIR_TILES)
+    {
+        let part = f32(k + 1) / f32(AIR_TILES);
+        let ds = (s.range.x * part * part - from) / f32(AIR_STEPS);
+        for (i in u32(0)..AIR_STEPS)
+        {
+            let t = from + (f32(i) + 0.5) * ds;
+            let at = altitude(s, h, dir.y, t);
+            let m = medium(s, at);
+            let sun_mu = clamp((r * s.sun.y + t * toward) / (s.ground.w + at), -1.0, 1.0);
+            let step = fade(m.extinction, ds);
+            sum += kept
+                * over_step(
+                    glow(s, trans, multi, smp, m, at, sun_mu, toward),
+                    m.extinction,
+                    step,
+                    ds,
+                );
+            kept *= step;
+        }
+        from = s.range.x * part * part;
+        let at = p + u32x2(k % AIR_COLUMNS, k / AIR_COLUMNS) * AIR_TILES;
+        store(dst, at, f32x4(sum * s.sun_color.xyz, (kept.x + kept.y + kept.z) / 3.0));
+    }
+}
+
+// The air between the camera and a point `away` world units from it, at uv in the view: its
+// light (exposed), and what is left of the light behind it. Clear without an atmosphere.
+pub spmd fn air(
+    l: uniform *const data.LightingHeader,
+    smp: uniform sampler,
+    uv: varying f32x2,
+    away: varying f32,
+) -> varying f32x4
+{
+    if (l.air.x == 0) { return f32x4(0.0, 0.0, 0.0, 1.0); }
+    let n = f32(AIR_TILES);
+    let k = sqrt(clamp(away * bitcast(f32, l.air.y), 0.0, 1.0)) * n;
+    let a = fog.lookup(
+        bitcast(tex2d<f32x4>, l.air.x),
+        smp,
+        f32x2(n),
+        f32x2(n, f32(AIR_COLUMNS)),
+        uv,
+        k - 1.0,
+    );
+    // (the first slice's texel is its far end: less air, in proportion, before it)
+    let near = min(k * k, 1.0);
+    return f32x4(a.xyz * (l.post.z * near), 1.0 + (a.w - 1.0) * near);
+}

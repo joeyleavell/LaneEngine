@@ -1,0 +1,506 @@
+// The atmosphere as the scene's sky (Lighting.sky_mode; the shaders and what each table is:
+// shaders/sky). Its passes come first in a frame. The tables, the sky and the probe are made
+// again only when the sun, the air or the camera's altitude changed; the air in front of the
+// scene every frame. The CPU only fills data.Sky.
+import std.gpu;
+import std.mem;
+import std.time;
+import eng.render.data;
+import eng.render.shaders.sky;
+
+pub enum SkyMode : u8
+{
+    image,   // the environment image, or the built-in gradient (environment.lane)
+    atmosphere,
+}
+
+const EARTH: f32 = 6360.0;        // kilometers
+const AIR_HEIGHT: f32 = 100.0;
+const AIR_REACH: f32 = 32.0;      // the aerial slices, in kilometers of air
+const PROBE_RATE: f32 = 8.0;      // how fast the probe follows a change (1/s)
+const PROBE_SETTLED: f32 = 1.5;   // after this long (s) it has
+const KEPT_SIZE: u64 = 256 * 256 * 16;
+
+struct SkyState
+{
+    ready: bool,
+    failed: bool,
+    valid: bool,        // what the images hold is `last`
+    new_air: bool,      // this frame makes the tables again (no sun in them)
+    changed: bool,      // and this frame the sky
+    relight: bool,      // and this frame the probe
+    unsettled: f32,     // seconds of blending the probe still needs
+    clock: u64,
+    last: data.Sky,
+    trans: gpu.Image,
+    multi: gpu.Image,
+    view: gpu.Image,
+    air: gpu.Image,
+    probe: gpu.Image,
+    kept: gpu.Buffer,   // the probe's history, then its levels to copy
+    transmittance: gpu.Pipeline,
+    multi_scatter: gpu.Pipeline,
+    sky_view: gpu.Pipeline,
+    aerial: gpu.Pipeline,
+    capture: gpu.Pipeline,
+    gloss: gpu.Pipeline,
+    diffuse: gpu.Pipeline,
+    apply: gpu.Pipeline,
+}
+
+fn brightest(c: f32x3) -> f32 { return max(c.x, max(c.y, c.z)); }
+
+// What the frame's ambient light, reflections, glass and particles sample.
+fn probe_image(r: *Renderer) -> gpu.Image
+{
+    return select(r.graph_cfg.atmosphere, r.sky.probe, r.environment);
+}
+
+// LightingHeader.air.
+fn sky_air(r: *Renderer) -> u32x4
+{
+    if (!r.graph_cfg.atmosphere) { return u32x4(0); }
+    let per_unit = 0.001 * clamp(r.lighting.air_distance, 0.0, 1000.0);
+    return u32x4(
+        gpu.texture(r.sky.air),
+        bitcast(u32, per_unit / AIR_REACH),
+        gpu.texture(r.sky.probe),
+        0,
+    );
+}
+
+fn sky_image(r: *Renderer, w: u32, h: u32, name: []const u8) -> (gpu.Image, bool)
+{
+    let (image, e) = gpu.create_image(
+        r.dev,
+        {
+            format = .rgba16_float,
+            usage = { sampled = 1, storage = 1, .. },
+            width = w,
+            height = h,
+            name = name,
+            ..
+        },
+    );
+    return (image, ok(r.dev, e, name));
+}
+
+fn sky_kernel(r: *Renderer, code: []const u32, info: gpu.KernelInfo) -> (gpu.Pipeline, bool)
+{
+    let (p, e) = gpu.create_compute_pipeline(r.dev, { code = code, info = info, .. });
+    return (p, ok(r.dev, e, "sky pipeline"));
+}
+
+// Made by the first frame with an atmosphere, and kept.
+fn make_sky(r: *Renderer) -> bool
+{
+    r.sky.failed = true;
+    let (trans, a) = sky_image(r, sky.TRANS_W, sky.TRANS_H, "sky transmittance");
+    if (!a) { return false; }
+    let (multi, b) = sky_image(r, sky.MULTI, sky.MULTI, "sky multiple scattering");
+    if (!b) { return false; }
+    let (view, c) = sky_image(r, sky.VIEW_W, sky.VIEW_H, "sky view");
+    if (!c) { return false; }
+    let (air, d) = sky_image(r, sky.AIR_W, sky.AIR_H, "sky air");
+    if (!d) { return false; }
+    let (probe, e) = gpu.create_image(
+        r.dev,
+        {
+            format = .rgba16_float,
+            usage = { sampled = 1, copy_dst = 1, .. },
+            width = sky.PROBE,
+            height = sky.PROBE,
+            mips = 6,
+            name = "sky probe",
+            ..
+        },
+    );
+    if (!ok(r.dev, e, "sky probe")) { return false; }
+    let (kept, f) = gpu.create_buffer(
+        r.dev,
+        {
+            size = KEPT_SIZE + u64(sky.PROBE_TEXELS) * 8,
+            usage = { storage = 1, copy_src = 1, .. },
+            name = "sky probe levels",
+            ..
+        },
+    );
+    if (!ok(r.dev, f, "sky probe levels")) { return false; }
+    let (p0, k0) = sky_kernel(r, gpu.spirv(sky.transmittance), gpu.kernel_info(sky.transmittance));
+    let (p1, k1) = sky_kernel(r, gpu.spirv(sky.multi_scatter), gpu.kernel_info(sky.multi_scatter));
+    let (p2, k2) = sky_kernel(r, gpu.spirv(sky.sky_view), gpu.kernel_info(sky.sky_view));
+    let (p3, k3) = sky_kernel(r, gpu.spirv(sky.aerial), gpu.kernel_info(sky.aerial));
+    let (p4, k4) = sky_kernel(r, gpu.spirv(sky.capture), gpu.kernel_info(sky.capture));
+    let (p5, k5) = sky_kernel(r, gpu.spirv(sky.gloss), gpu.kernel_info(sky.gloss));
+    let (p6, k6) = sky_kernel(r, gpu.spirv(sky.diffuse), gpu.kernel_info(sky.diffuse));
+    if (!k0 || !k1 || !k2 || !k3 || !k4 || !k5 || !k6) { return false; }
+    gpu.check_pipeline(sky.sky_vs, sky.sky_fs);
+    // the air's light + what it leaves of the scene's
+    let colors: [1]gpu.ColorTarget = [
+        { format = r.hdr_format, blend = true, src_color = .one, dst_color = .src_alpha, .. },
+    ];
+    let (apply, g) = gpu.create_graphics_pipeline(
+        r.dev,
+        {
+            vs = { code = gpu.spirv(sky.sky_vs), entry = gpu.stage_info(sky.sky_vs).name },
+            fs = { code = gpu.spirv(sky.sky_fs), entry = gpu.stage_info(sky.sky_fs).name },
+            colors = colors[..],
+            cull = .none,
+            name = "sky_apply",
+            ..
+        },
+    );
+    if (!ok(r.dev, g, "sky apply")) { return false; }
+    r.sky = {
+        ready = true,
+        trans = trans,
+        multi = multi,
+        view = view,
+        air = air,
+        probe = probe,
+        kept = kept,
+        transmittance = p0,
+        multi_scatter = p1,
+        sky_view = p2,
+        aerial = p3,
+        capture = p4,
+        gloss = p5,
+        diffuse = p6,
+        apply = apply,
+        ..
+    };
+    return true;
+}
+
+// The atmosphere of lighting l under a sun, seen from altitude h (km).
+fn sky_header(l: *const FrameLighting, toward: f32x3, color: f32x3, h: f32) -> data.Sky
+{
+    let mie = clamp(l.air_mie, 0.0, 100.0);
+    let flat = length(f32x2(toward.x, toward.z));
+    let side = select(
+        flat > 1.0e-4,
+        f32x2(toward.x, toward.z) / max(flat, 1.0e-4),
+        f32x2(1.0, 0.0),
+    );
+    let dip = sqrt(h * (2.0 * EARTH + h)) / EARTH;   // its angle's tangent, 0.13 at most
+    let low = dip * (dip * dip * (1.0 / 3.0 - dip * dip * 0.2) - 1.0);
+    return {
+        // the paper's table 1, per kilometer
+        rayleigh = f32x4(
+            f32x3(5.802e-3, 13.558e-3, 33.1e-3) * clamp(l.air_rayleigh, 0.0, 100.0),
+            1.0 / 8.0,
+        ),
+        mie = f32x4(f32x3(3.996e-3) * mie, 1.0 / 1.2),
+        mie_extinction = f32x4(f32x3(8.396e-3) * mie, clamp(l.air_anisotropy, -0.95, 0.95)),
+        ozone = f32x4(f32x3(0.650e-3, 1.881e-3, 0.085e-3) * clamp(l.air_ozone, 0.0, 100.0), 0.0),
+        ground = f32x4(srgb_to_linear(l.ground_color), EARTH),
+        sun = f32x4(toward, clamp(l.sun_size, 0.0, 20.0) * 0.00872664626),
+        sun_side = f32x4(side.x, side.y, low, flat),
+        sun_color = f32x4(color * (data.SKY_SCALE / max(brightest(color), 1.0e-12)), h),
+        range = f32x4(AIR_REACH, 0.0, 0.0, AIR_HEIGHT),
+    };
+}
+
+// What the air leaves of light from the sun at the camera (shaders/sky's transmittance and
+// sunlight, on the CPU: one ray).
+fn sun_left(s: *const data.Sky) -> f32x3
+{
+    let g = s.ground.w;
+    let h = s.sun_color.w;
+    let mu = s.sun.y;
+    let r = g + h;
+    let gap = (s.range.w - h) * (g + s.range.w + r);
+    let b = r * mu;
+    let far = sqrt(max(b * b + gap, 0.0)) - b;
+    let ds = far / 40.0;
+    var depth = f32x3(0.0);
+    for (i in u32(0)..40)
+    {
+        let t = (f32(i) + 0.5) * ds;
+        let c = h * (g + r) + t * (2.0 * r * mu + t);
+        let at = max(c / (g + sqrt(max(g * g + c, 0.0))), 0.0);
+        depth += (s.rayleigh.xyz * exp(-at * s.rayleigh.w)
+            + s.mie_extinction.xyz * exp(-at * s.mie.w)
+            + s.ozone.xyz * max(1.0 - abs(at - 25.0) / 15.0, 0.0))
+            * ds;
+    }
+    let low = -sqrt(h * (g + r)) / r;
+    let x = clamp((mu - low) / (2.0 * max(s.sun.w, 0.001)) + 0.5, 0.0, 1.0);
+    return f32x3(exp(-depth.x), exp(-depth.y), exp(-depth.z)) * (x * x * (3.0 - 2.0 * x));
+}
+
+// The sun's light on the scene, in lux.
+fn sun_on_scene(r: *Renderer, s: *const data.Sky) -> f32x3
+{
+    if (!r.lighting.sun_through_air) { return r.sun_color; }
+    return r.sun_color * sun_left(s);
+}
+
+fn same4(a: f32x4, b: f32x4) -> bool
+{
+    return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+}
+
+fn same_air(a: *const data.Sky, b: *const data.Sky) -> bool
+{
+    return same4(a.rayleigh, b.rayleigh)
+        && same4(a.mie, b.mie)
+        && same4(a.mie_extinction, b.mie_extinction)
+        && same4(a.ozone, b.ozone)
+        && same4(a.ground, b.ground)
+        && a.sun.w == b.sun.w
+        && a.range.w == b.range.w;
+}
+
+fn same_sun(a: *const data.Sky, b: *const data.Sky) -> bool
+{
+    return same4(a.sun, b.sun) && same4(a.sun_side, b.sun_side) && same4(a.sun_color, b.sun_color);
+}
+
+// This frame's atmosphere, and which of its passes have work.
+fn step_sky(r: *Renderer, camera_y: f32) -> data.Sky
+{
+    let x = &r.sky;
+    let now = time.now_ns();
+    var seconds: f32 = 1.0 / 60.0;   // (frames to memory: as step_exposure has it)
+    if (r.presenting) { seconds = min(f32(f64(now - x.clock) * 1.0e-9), 0.1); }
+    x.clock = now;
+    // At least a meter up. A step or a jump changes nothing one could see in the sky.
+    var h = clamp((camera_y - r.lighting.sea_level) * 0.001, 0.001, 0.5 * AIR_HEIGHT);
+    let was = x.last.sun_color.w;
+    if (x.valid && abs(h - was) < max(0.002, was * 0.02)) { h = was; }
+    var s = sky_header(&r.lighting, r.sun_toward, r.sun_color, h);
+    x.new_air = !x.valid || !same_air(&s, &x.last);
+    x.changed = x.new_air || !same_sun(&s, &x.last);
+    x.last = s;
+    if (x.changed) { x.unsettled = PROBE_SETTLED; }
+    x.relight = x.unsettled > 0.0;
+    x.unsettled -= seconds;
+    if (x.valid)
+    {
+        s.range.z = exp(-seconds * PROBE_RATE);
+    }
+    else
+    {
+        x.unsettled = 0.0;
+    }   // the first is whole at once
+    x.valid = true;
+    return s;
+}
+
+// Every pass's work is done by the time the next starts: from any use to a kernel's, or back.
+fn sky_barrier(
+    r: *Renderer,
+    cmd: gpu.CommandBuffer,
+    image: gpu.Image,
+    from: gpu.Layout,
+    to: gpu.Layout,
+)
+{
+    let users = gpu.Stages{
+        compute_shader = 1,
+        vertex_shader = 1,
+        fragment_shader = 1,
+        copy = 1,
+        ..
+    };
+    gpu.barrier(
+        r.dev,
+        cmd,
+        [],
+        [
+            {
+                image = image,
+                src_stages = users,
+                src_access = { memory_write = 1, .. },
+                dst_stages = users,
+                dst_access = { memory_read = 1, memory_write = 1, .. },
+                old_layout = from,
+                new_layout = to,
+                ..
+            },
+        ],
+    );
+}
+
+fn sky_memory(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    let users = gpu.Stages{ compute_shader = 1, copy = 1, .. };
+    gpu.barrier(
+        r.dev,
+        cmd,
+        [
+            {
+                src_stages = users,
+                src_access = { memory_write = 1, .. },
+                dst_stages = users,
+                dst_access = { memory_read = 1, memory_write = 1, .. },
+            },
+        ],
+        [],
+    );
+}
+
+fn sky_part(up: gpu.Buffer) -> gpu.Buffer
+{
+    return gpu.range(up, offset_of(data.FrameUpload, sky), size_of(data.Sky));
+}
+
+fn sky_texture(image: gpu.Image) -> tex2d<f32x4>
+{
+    return bitcast(tex2d<f32x4>, gpu.texture(image));
+}
+
+fn record_sky_tables(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer)
+{
+    let x = &r.sky;
+    if (!x.new_air) { return; }
+    sky_barrier(r, cmd, x.trans, .discard, .general);
+    sky_barrier(r, cmd, x.multi, .discard, .general);
+    gpu.bind_pipeline(r.dev, cmd, x.transmittance);
+    var a = gpu.push_constants(
+        sky.transmittance,
+        sky_part(up),
+        bitcast(rwtex2d<f32x4>, gpu.texture(x.trans)),
+    );
+    gpu.push(r.dev, cmd, a[..]);
+    gpu.dispatch(r.dev, cmd, sky.TRANS_W / 8, sky.TRANS_H / 8, 1);
+    sky_barrier(r, cmd, x.trans, .general, .read);
+    gpu.bind_pipeline(r.dev, cmd, x.multi_scatter);
+    var b = gpu.push_constants(
+        sky.multi_scatter,
+        sky_part(up),
+        sky_texture(x.trans),
+        bitcast(sampler, r.linear_clamp),
+        bitcast(rwtex2d<f32x4>, gpu.texture(x.multi)),
+    );
+    gpu.push(r.dev, cmd, b[..]);
+    gpu.dispatch(r.dev, cmd, sky.MULTI, sky.MULTI, 1);
+    sky_barrier(r, cmd, x.multi, .general, .read);
+}
+
+fn record_sky_view(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer)
+{
+    let x = &r.sky;
+    if (!x.changed) { return; }
+    sky_barrier(r, cmd, x.view, .discard, .general);
+    gpu.bind_pipeline(r.dev, cmd, x.sky_view);
+    var push = gpu.push_constants(
+        sky.sky_view,
+        sky_part(up),
+        sky_texture(x.trans),
+        sky_texture(x.multi),
+        bitcast(sampler, r.linear_clamp),
+        bitcast(rwtex2d<f32x4>, gpu.texture(x.view)),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, (sky.VIEW_W + 7) / 8, (sky.VIEW_H + 7) / 8, 1);
+    sky_barrier(r, cmd, x.view, .general, .read);
+}
+
+fn record_sky_air(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer)
+{
+    let x = &r.sky;
+    sky_barrier(r, cmd, x.air, .discard, .general);
+    gpu.bind_pipeline(r.dev, cmd, x.aerial);
+    var push = gpu.push_constants(
+        sky.aerial,
+        sky_part(up),
+        gpu.range(up, offset_of(data.FrameUpload, lighting), size_of(data.LightingHeader)),
+        sky_texture(x.trans),
+        sky_texture(x.multi),
+        bitcast(sampler, r.linear_clamp),
+        bitcast(rwtex2d<f32x4>, gpu.texture(x.air)),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, sky.AIR_TILES / 8, sky.AIR_TILES / 8, 1);
+    sky_barrier(r, cmd, x.air, .general, .read);
+}
+
+fn record_sky_light(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer)
+{
+    let x = &r.sky;
+    if (!x.relight) { return; }
+    let kept = gpu.range(x.kept, 0, KEPT_SIZE);
+    let levels = gpu.range(x.kept, KEPT_SIZE, u64(sky.PROBE_TEXELS) * 8);
+    sky_memory(r, cmd);
+    gpu.bind_pipeline(r.dev, cmd, x.capture);
+    var a = gpu.push_constants(
+        sky.capture,
+        sky_part(up),
+        sky_texture(x.view),
+        bitcast(sampler, r.linear_clamp),
+        kept,
+        levels,
+    );
+    gpu.push(r.dev, cmd, a[..]);
+    gpu.dispatch(r.dev, cmd, sky.PROBE * sky.PROBE / 64, 1, 1);
+    sky_memory(r, cmd);
+    gpu.bind_pipeline(r.dev, cmd, x.gloss);
+    for (level in u32(1)..5)
+    {
+        var b = gpu.push_constants(sky.gloss, kept, levels, level, sky.probe_level(level));
+        gpu.push(r.dev, cmd, b[..]);
+        let side = sky.PROBE >> level;
+        gpu.dispatch(r.dev, cmd, side * side / 64, 1, 1);
+    }
+    gpu.bind_pipeline(r.dev, cmd, x.diffuse);
+    var c = gpu.push_constants(sky.diffuse, kept, levels, sky.probe_level(5));
+    gpu.push(r.dev, cmd, c[..]);
+    gpu.dispatch(r.dev, cmd, 1, 1, 1);
+    sky_memory(r, cmd);
+    sky_barrier(r, cmd, x.probe, .discard, .copy_dst);
+    for (level in u32(0)..6)
+    {
+        let side = select(level == 5, u32(8), sky.PROBE >> level);
+        gpu.copy_buffer_to_image(
+            r.dev,
+            cmd,
+            gpu.range(levels, u64(sky.probe_level(level)) * 8, u64(side) * u64(side) * 8),
+            x.probe,
+            { mip = level, width = side, height = side, depth = 1, .. },
+        );
+    }
+    sky_barrier(r, cmd, x.probe, .copy_dst, .read);
+}
+
+fn record_sky_apply(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer)
+{
+    let x = &r.sky;
+    let colors: [1]gpu.Attachment = [{ image = target(r, .hdr), load = .load, .. }];
+    gpu.begin_rendering(
+        r.dev,
+        cmd,
+        { width = r.width, height = r.height, colors = colors[..], .. },
+    );
+    gpu.set_viewport(r.dev, cmd, { width = f32(r.width), height = f32(r.height), .. });
+    gpu.set_scissor(r.dev, cmd, 0, 0, r.width, r.height);
+    gpu.bind_pipeline(r.dev, cmd, x.apply);
+    var push = gpu.push_constants(
+        sky.sky_vs,
+        sky_part(up),
+        gpu.range(up, offset_of(data.FrameUpload, lighting), size_of(data.LightingHeader)),
+        bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+        sky_texture(x.view),
+        sky_texture(x.trans),
+        bitcast(sampler, r.linear_clamp),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.draw(r.dev, cmd, 3, 1, 0, 0);
+    gpu.end_rendering(r.dev, cmd);
+}
+
+test "the sun's light through the air: white and strong at noon, red and weak at dusk, gone at night"
+{
+    let l = combine({ .. }, quality_preset(.high));
+    let white = f32x3(1.0);
+    var noon = sky_header(&l, f32x3(0.0, 1.0, 0.0), white, 0.001);
+    let a = sun_left(&noon);
+    // by hand: 8 km of air, 1.2 of haze and 15 of ozone, each as dense as at its densest
+    expect(abs(a.x - 0.936) < 0.004 && abs(a.y - 0.863) < 0.004 && abs(a.z - 0.759) < 0.004);
+    var dusk = sky_header(&l, normalize(f32x3(1.0, 0.03, 0.0)), white, 0.001);
+    let b = sun_left(&dusk);
+    expect(b.x > 0.1 && b.x < 0.8 && b.y < b.x * 0.7 && b.z < b.y * 0.4);
+    var night = sky_header(&l, normalize(f32x3(1.0, -0.1, 0.0)), white, 0.001);
+    expect(brightest(sun_left(&night)) == 0.0);
+}
