@@ -1,0 +1,302 @@
+// The screen probes on planes under a known sky, with an empty off-screen scene (lane test, also
+// --native). With walls and lamps they are in eng/render/shaders/voxel_scenes.
+
+import std.mem;
+import std.cpu;
+import std.gpu;
+import eng.render.camera;
+import eng.render.data;
+import eng.render.shaders.common;
+import eng.render.shaders.voxels;
+
+const W: u32 = 128;
+const H: u32 = 96;
+const COLUMNS: u32 = W / data.PROBE_TILE;
+const ROWS: u32 = H / data.PROBE_TILE;
+const COUNT: u32 = COLUMNS * ROWS;
+
+struct Screen
+{
+    pool: cpu.Pool,
+    frame: []data.VoxelFrame,
+    header: []data.LightingHeader,
+    still: []u32,
+    moving: []u32,
+    light: []u32,
+    depth: rwtex2d<f32>,
+    normal: rwtex2d<f32x2>,
+    velocity: rwtex2d<f32x2>,
+    sky: rwtex2d<f32x4>,
+    smp: sampler,
+    raw: []f32x4,
+    even: []f32x4,
+    odd: []f32x4,
+    rays: []f32x4,
+}
+
+// The depth and normal of a plane through `at`; right of the middle, where `far` is not 0, of one
+// that much farther along the view.
+kernel draw_plane(
+    l: *const data.LightingHeader,
+    at: f32x3,
+    n: f32x3,
+    far: f32,
+    depth: rwtex2d<f32>,
+    normal: rwtex2d<f32x2>,
+    velocity: rwtex2d<f32x2>,
+) grid(2) group(8, 8)
+{
+    let p = global_id.xy;
+    let r = common.ray(l, f32x2(f32(p.x), f32(p.y)) + 0.5);
+    let facing = dot(r, n);
+    var t = dot(at - l.camera.xyz, n) / select(abs(facing) < 1.0e-6, 1.0e-6, facing);
+    if (p.x >= W / 2) { t += far; }
+    store(depth, p, select(t > 0.0, l.camera.w / t, 0.0));
+    store(normal, p, data.fold_normal(n));
+    store(velocity, p, f32x2(0.0));
+}
+
+// A sky as bright as 1 + x of the direction.
+kernel draw_sky(sky: rwtex2d<f32x4>) grid(2) group(8, 8)
+{
+    let p = global_id.xy;
+    let d = data.unfold_normal((f32x2(f32(p.x), f32(p.y)) + 0.5) / 32.0 - 1.0);
+    store(sky, p, f32x4(f32x3(1.0 + d.x), 1.0));
+}
+
+// Velocities from off the screen.
+kernel draw_far(velocity: rwtex2d<f32x2>) grid(2) group(8, 8)
+{
+    store(velocity, global_id.xy, f32x2(1000.0, 0.0));
+}
+
+kernel read_light(
+    l: *const data.LightingHeader,
+    probes: []const f32x4,
+    frame: u32,
+    depth: tex2d<f32>,
+    normal: tex2d<f32x2>,
+    out: []f32x4,
+) grid(2) group(8, 8)
+{
+    let p = global_id.xy;
+    let n = data.unfold_normal(load(normal, p));
+    scatter(out, p.x + p.y * W, probe_light(l, probes, frame, p, load(depth, p), n));
+}
+
+fn screen(arena: *mem.Arena, eye: f32x3, at: f32x3, n: f32x3, far: f32) -> Screen
+{
+    let words = u64(COUNT * data.PROBE_WORDS);
+    let grid = u64(data.voxel_level_words(data.VOXEL_BRICKS, false));
+    var s = Screen{
+        pool = cpu.create_pool(arena, { threads = 0 }),
+        frame = mem.alloc(arena, data.VoxelFrame, 1),
+        header = mem.alloc(arena, data.LightingHeader, 1),
+        still = mem.alloc(arena, u32, grid),
+        moving = mem.alloc(arena, u32, u64(data.VOXEL_MOVING_WORDS)),
+        light = mem.alloc(arena, u32, u64(data.VOXEL_LIGHT_WORDS)),
+        depth = gpu.texture2d(f32, W, H),
+        normal = gpu.texture2d(f32x2, W, H),
+        velocity = gpu.texture2d(f32x2, W, H),
+        sky = gpu.texture2d(f32x4, 64, 64),
+        smp = gpu.sampler(.linear, .clamp),
+        raw = mem.alloc(arena, f32x4, words),
+        even = mem.alloc(arena, f32x4, words),
+        odd = mem.alloc(arena, f32x4, words),
+        rays = mem.alloc(arena, f32x4, u64(COUNT * data.PROBE_RAYS)),
+    };
+    s.frame[0].levels = 1;
+    s.frame[0].distances = 1;
+    voxels.place_windows(&s.frame[0], eye, true);
+    // no brick is ready, and the box around what moves is empty
+    let bricks = data.VOXEL_BRICKS * data.VOXEL_BRICKS * data.VOXEL_BRICKS;
+    for (k in u64(bricks * data.VOXEL_DISTANCE_AT)..grid) { s.still[k] = 0xFFFFFFFF; }
+    s.moving[data.VOXEL_BOX_AT] = 1;
+    let up = select(abs(n.y) > 0.9, f32x3(0.0, 0.0, 1.0), f32x3(0.0, 1.0, 0.0));
+    let vp = camera.perspective(1.0, f32(W) / f32(H), 0.1) * camera.look_at(eye, at, up);
+    let h = &s.header[0];
+    h.inv_view_proj = camera.inverse(vp);
+    h.camera = f32x4(eye, 0.1);
+    h.size = u32x2(W, H);
+    h.exposure = f32x4(0.5, 0.5 * data.LIGHT_SCALE, 1.0, 1.0);
+    h.ambient = data.pack_rgb9e5(f32x3(1.0, 0.5, 0.25));
+    h.post = f32x4(0.0, 0.0, 3.0 * 0.5, 0.0);   // a luminance of 3
+    let size = u32x2(W, H);
+    cpu.dispatch(&s.pool, draw_plane, size, h, at, n, far, s.depth, s.normal, s.velocity);
+    cpu.dispatch(&s.pool, draw_sky, u32x2(64, 64), s.sky);
+    return s;
+}
+
+fn trace_probes(s: *Screen)
+{
+    let f = &s.frame[0];
+    let h = &s.header[0];
+    cpu.dispatch(
+        &s.pool,
+        gather_trace,
+        COUNT * 64,
+        f,
+        h,
+        s.still,
+        s.moving,
+        s.light,
+        s.depth,
+        s.normal,
+        s.sky,
+        s.smp,
+        COLUMNS,
+        s.raw,
+        s.rays,
+    );
+    cpu.dispatch(&s.pool, gather_sum, COUNT * 64, f, s.rays, s.raw);
+}
+
+fn smooth_probes(s: *Screen, use_old: bool) -> []f32x4
+{
+    let odd = (s.frame[0].frame & 1) != 0;
+    let now = select(odd, s.odd, s.even);
+    let old = select(odd, s.even, s.odd);
+    cpu.dispatch(
+        &s.pool,
+        gather_smooth,
+        (COUNT + 63) / 64 * 64,
+        &s.frame[0],
+        &s.header[0],
+        s.velocity,
+        s.raw,
+        old,
+        COLUMNS,
+        ROWS,
+        u32(u1(use_old)),
+        now,
+    );
+    return now;
+}
+
+fn light_of(s: *Screen, arena: *mem.Arena, probes: []const f32x4) -> []f32x4
+{
+    let out = mem.alloc(arena, f32x4, u64(W * H));
+    let frame = s.frame[0].frame;
+    let size = u32x2(W, H);
+    cpu.dispatch(&s.pool, read_light, size, &s.header[0], probes, frame, s.depth, s.normal, out);
+    return out;
+}
+
+kernel squares(out: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    let z = 1.0 - (f32(i) + 0.5) / 2048.0;
+    let phi = f32(i) * 2.3999632;
+    let q = sqrt(1.0 - z * z);
+    let y = harmonics(f32x3(q * cos(phi), q * sin(phi), z));
+    for (a in 0..u32(9))
+    {
+        for (b in 0..u32(9)) { scatter(out, i * 81 + a * 9 + b, pick(y, a) * pick(y, b)); }
+    }
+}
+
+test "the harmonics are orthogonal and of length one"
+{
+    var arena = mem.arena_reserve(1 << 28);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let out = mem.alloc(&arena, f32, 4096 * 81);
+    cpu.dispatch(&pool, squares, 4096, out);
+    for (k in 0..u64(81))
+    {
+        var sum: f32 = 0.0;
+        for (i in 0..u64(4096)) { sum += out[i * 81 + k]; }
+        expect(abs(sum * 12.5663706 / 4096.0 - select(k / 9 == k % 9, 1.0, 0.0)) < 0.01);
+    }
+}
+
+test "a surface under an open sky gets what faces it, whichever way it faces"
+{
+    let normals: [4]f32x3 = [
+        f32x3(0.0, 1.0, 0.0),
+        f32x3(0.8, 0.6, 0.0),
+        f32x3(-0.8, 0.0, 0.6),
+        f32x3(0.48, -0.6, 0.64),
+    ];
+    for (k in 0..4)
+    {
+        var arena = mem.arena_reserve(1 << 30);
+        defer mem.arena_release(&arena);
+        let n = normals[k];
+        var s = screen(&arena, n * 3.0, f32x3(0.0), n, 0.0);
+        trace_probes(&s);
+        let seen = light_of(&s, &arena, smooth_probes(&s, false));
+        // (a cosine over a hemisphere of 1 + x: 1 + 2/3 of the normal's x)
+        let want = f32x3(1.0, 0.5, 0.25) * (3.0 * (1.0 + n.x * 2.0 / 3.0));
+        for (i in 0..u64(W * H))
+        {
+            let off = abs(seen[i].xyz - want) / want;
+            expect(max(off.x, max(off.y, off.z)) < 0.06);
+            expect(seen[i].w > 0.5);
+        }
+    }
+}
+
+test "light does not cross from a surface to one behind it"
+{
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    let n = f32x3(0.0, 0.0, 1.0);
+    var s = screen(&arena, n * 3.0, f32x3(0.0), n, 4.0);
+    trace_probes(&s);
+    // the near one's probes red, the far one's green
+    for (k in 0..u64(COUNT))
+    {
+        let at = k * u64(data.PROBE_WORDS);
+        let near = s.raw[at].w < 5.0;
+        for (i in 0..u64(9))
+        {
+            let w = at + u64(data.PROBE_LIGHT) + i;
+            let one = select(i == 0, 1.0, 0.0);
+            let c = select(near, f32x3(one, 0.0, 0.0), f32x3(0.0, one, 0.0));
+            s.raw[w] = f32x4(c, s.raw[w].w);
+        }
+    }
+    let seen = light_of(&s, &arena, smooth_probes(&s, false));
+    var counted: u32 = 0;
+    for (i in 0..u64(W * H))
+    {
+        // (beside the edge a pixel may have no probe of its own surface near)
+        if (seen[i].w < 0.05) { continue; }
+        counted += 1;
+        let near = i % u64(W) < u64(W / 2);
+        let own = select(near, seen[i].x, seen[i].y);
+        let other = select(near, seen[i].y, seen[i].x);
+        expect(own > 0.27 && other < 0.01);
+    }
+    expect(counted > W * H * 4 / 5);
+}
+
+test "probes are averaged over twelve frames while they show the same place"
+{
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    let n = f32x3(0.0, 1.0, 0.0);
+    var s = screen(&arena, n * 3.0, f32x3(0.0), n, 0.0);
+    for (k in 0..u32(15))
+    {
+        s.frame[0].frame = 100 + k;
+        trace_probes(&s);
+        let now = smooth_probes(&s, k > 0);
+        for (p in 0..u64(COUNT))
+        {
+            let age = now[p * u64(data.PROBE_WORDS) + u64(data.PROBE_NORMAL)].w;
+            expect(abs(age - min(f32(k + 1), 12.0)) < 0.01);
+        }
+    }
+    // what was not on the last frame's screen begins anew
+    s.velocity = gpu.texture2d(f32x2, W, H);
+    cpu.dispatch(&s.pool, draw_far, u32x2(W, H), s.velocity);
+    s.frame[0].frame += 1;
+    trace_probes(&s);
+    let now = smooth_probes(&s, true);
+    for (p in 0..u64(COUNT))
+    {
+        expect(now[p * u64(data.PROBE_WORDS) + u64(data.PROBE_NORMAL)].w == 1.0);
+    }
+}

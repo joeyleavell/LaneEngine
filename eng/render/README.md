@@ -29,6 +29,7 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one Lane m
 | `shaders/clustered` | `light_cull.lane` compacts visible lights and `clusters.lane` assigns them to clusters. `common.lane` maps pixels and depths to clusters | yes, tested |
 | `shaders/ssr` | Shared Hi-Z tracing, stochastic reflections, diffuse GI and HDR filtering | yes, coordinates tested |
 | `shaders/voxels` | The off-screen scene: finding what changed, filling the grids, the distances, and `trace.lane`, the rays through them; its tests that need whole scenes are in `shaders/voxel_scenes` | yes, tested; the scenes on the CPU |
+| `shaders/screen_probes` | The off-screen scene's light, gathered at a probe per 16 x 16 pixels | yes, tested |
 | `shaders/ao` | Ground-truth ambient occlusion in `gtao.lane`, its prefiltered depth levels in `depth.lane` and history accumulation in `temporal.lane` | yes, projection tested |
 | `shaders/aa` | Spatial and temporal anti-aliasing in `fxaa.lane`, `smaa.lane` and `taa.lane` | yes |
 | `shaders/post` | `bloom.lane` runs the reduction and reconstruction passes and calls `tonemap.lane` for display through the same pipeline | yes |
@@ -699,12 +700,14 @@ with AO and SSR and excluded from the sample's SSGI total.
 ### Off-screen scene (voxels)
 
 The geometry around the camera as voxels, for rays that leave the screen or pass behind
-something. It is built, traced and lit, but **the lit frame does not use it yet**: gathering its
-light on screen is the next step. It is off by default, and then has no passes and no memory.
+something. It is built, traced, lit, and its light is gathered at the screen, but **the lit frame
+does not use it yet**: that is the next step. It is off by default, and then has no passes and no
+memory.
 
 ```
 render.set_voxel_scene(&r, { on = true, .. });   // build it (a view of it does so by itself)
 render.set_voxel_scene(&r, { on = true, light = true, .. });   // and light it
+render.set_voxel_scene(&r, { on = true, gather = true, .. });  // and gather that light on screen
 let st = render.voxel_stats(&r);                 // what the last finished frame did
 let bytes = render.voxel_bytes(&r);
 ```
@@ -849,6 +852,55 @@ stands on the floor stay dark.
 
 A single voxel's light is noisy with many lamps, or a small opening to the sky; it is meant to be
 read by many rays.
+
+#### Screen probes
+
+![The light that reaches each surface: brute force and the probes, in Sponza (brightened) and the shapes scene](screen_probes.jpg)
+
+`shaders/screen_probes` (`VoxelSettings.gather`, `gather.lane`) gives every pixel the light that
+comes to it from all around, off the screen too. `screen_probes.probe_light` reads it.
+
+- *Place*: a probe per tile of 16 x 16 pixels, on the surface of one of its pixels, another one
+  each frame.
+- *Rays*: 64 a probe, so one for every four pixels. 63 go out, spread by the cosine, and bring
+  the voxels' light or the sky's. One goes back to its own surface, for pixels that face a bit
+  away from it. A ray brings at most 16 (exposed): a small thing far brighter than that would
+  show as specks, so it gives less light than it should.
+- *Sum*: spherical harmonics, second order, 9 numbers a color. A pixel takes them for its normal.
+- *Smooth*: with the 8 probes beside it, then over up to 12 frames, only among probes on the same
+  surface. A change in the light takes about that long to show in full.
+- *Pixel*: the four probes about it that lie on its surface. Where none does, on a thin thing or
+  at an edge, the nearest ones have to do; `Probe Fit` shows where (black).
+
+Against the brute-force view (16 rays a pixel, the mean of 40 frames), means of 4 x 4 pixels:
+
+| Scene | Mean light | Error, median | 90% are within |
+|---|---|---|---|
+| Shapes | -0.4% | 1.3% | 8% |
+| Room | -0.2% | 7% | 23% |
+| Sponza | -0.2% | 11% | 52% |
+
+What is wrong is what is small: contact shadows, folds of cloth, the inside of corners. A probe
+every 16 pixels cannot have it; SSGI, which works at that scale, is to add it. From one frame to
+the next, at rest, a pixel in Sponza changes by 1.1% (median), and one in ten by more than 11%, in
+the darkest parts. In the walled-up room the probes stay black.
+
+| Every frame, 2560 x 1440, us | Rays | Averages | Each pixel's light | With filling and lighting the voxels |
+|---|---|---|---|---|
+| Room | 540 | 24 | 308 | 1000 |
+| Shapes | 620 | 20 | 303 | |
+| Sponza | 610 | 26 | 313 | 1100 |
+| 50 characters of 8,700 triangles | 900 | 20 | 299 | 1700 |
+| 50 characters of 35,196 triangles | 1240 | 20 | 300 | 2400 |
+
+These are 10th percentiles: another program had most of the GPU, and the medians of the rays were
+10 to 100% higher (`--bench --probes-only` prints both). With the camera walking, rays among
+characters take 10 to 17% more. Global illumination is to take 2 ms in all, so **the last row is
+over it**, before SSGI. The probes take 24 MiB.
+
+The cost is in the rays, and most of that in the few that go far along the ground. Spreading them
+by the cosine sends fewer there, and adding them up in a pass of its own frees the lanes whose
+rays are done: together 2.0 to 1.0 ms with 50 characters.
 
 ### Stochastic screen-space reflections
 

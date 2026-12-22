@@ -1,0 +1,167 @@
+// The screen probes (shaders/screen_probes, data/gather.lane): the light that comes to what the
+// screen shows from all around, asked of the off-screen scene (voxels.lane). VoxelSettings.gather
+// turns them on; nothing in the lit frame reads them yet, only eng.render.debug's views.
+
+import std.gpu;
+import eng.render.data;
+import eng.render.shaders.screen_probes;
+
+struct Gather
+{
+    // three sets: traced; averaged, in this frame and the last; then what each ray brought
+    probes: gpu.Buffer,
+    room: u32,     // probes a set has room for
+    trace: gpu.Pipeline,
+    sum: gpu.Pipeline,
+    smooth: gpu.Pipeline,
+    failed: bool,
+    valid: bool,   // the last frame had them
+}
+
+fn release_gather(r: *Renderer)
+{
+    let g = &r.voxels.gather;
+    if (g.probes.handle == 0 || !wait(r, r.submitted)) { return; }
+    gpu.destroy_buffer(r.dev, g.probes);
+    g.probes = { .. };
+    g.room = 0;
+    g.valid = false;
+}
+
+fn make_gather_pipelines(r: *Renderer) -> bool
+{
+    let g = &r.voxels.gather;
+    if (g.smooth.handle != 0) { return true; }
+    let (trace, e1) = gpu.create_compute_pipeline(
+        r.dev,
+        {
+            code = gpu.spirv(screen_probes.gather_trace),
+            info = gpu.kernel_info(screen_probes.gather_trace),
+            ..
+        },
+    );
+    if (!ok(r.dev, e1, "screen probes")) { return false; }
+    g.trace = trace;
+    let (sum, e3) = gpu.create_compute_pipeline(
+        r.dev,
+        {
+            code = gpu.spirv(screen_probes.gather_sum),
+            info = gpu.kernel_info(screen_probes.gather_sum),
+            ..
+        },
+    );
+    if (!ok(r.dev, e3, "screen probes")) { return false; }
+    g.sum = sum;
+    let (smooth, e2) = gpu.create_compute_pipeline(
+        r.dev,
+        {
+            code = gpu.spirv(screen_probes.gather_smooth),
+            info = gpu.kernel_info(screen_probes.gather_smooth),
+            ..
+        },
+    );
+    if (!ok(r.dev, e2, "screen probes")) { return false; }
+    g.smooth = smooth;
+    return true;
+}
+
+fn gather_count(r: *const Renderer) -> u32
+{
+    return data.probe_tiles(r.width) * data.probe_tiles(r.height);
+}
+
+// Its buffer, with room for the frame's probes.
+fn ensure_gather(r: *Renderer) -> bool
+{
+    let g = &r.voxels.gather;
+    if (g.failed) { return false; }
+    let need = gather_count(r);
+    if (g.probes.handle != 0 && g.room >= need) { return true; }
+    release_gather(r);
+    g.failed = true;
+    if (!make_gather_pipelines(r)) { return false; }
+    let room = trunc(u32, align_up(u64(need), 4096));   // a window dragged larger asks seldom
+    let (made, e) = gpu.create_buffer(
+        r.dev,
+        {
+            size = u64(room) * (3 * data.PROBE_WORDS + data.PROBE_RAYS) * 16,
+            usage = { storage = 1, .. },
+            name = "screen probes",
+            ..
+        },
+    );
+    if (!ok(r.dev, e, "screen probes")) { return false; }
+    g.probes = made;
+    g.room = room;
+    g.failed = false;
+    return true;
+}
+
+// Set 0: traced; 1 and 2 take turns.
+fn gather_set(r: *Renderer, k: u32) -> gpu.Buffer
+{
+    let g = r.voxels.gather;
+    let size = u64(g.room * data.PROBE_WORDS) * 16;
+    return gpu.range(g.probes, u64(k) * size, u64(gather_count(r) * data.PROBE_WORDS) * 16);
+}
+
+fn gather_rays(r: *Renderer) -> gpu.Buffer
+{
+    let g = r.voxels.gather;
+    let at = u64(g.room * data.PROBE_WORDS) * 16 * 3;
+    return gpu.range(g.probes, at, u64(gather_count(r) * data.PROBE_RAYS) * 16);
+}
+
+// What this frame's pixels read.
+fn gather_probes(r: *Renderer) -> gpu.Buffer { return gather_set(r, 1 + trunc(u32, r.frame & 1)); }
+
+fn record_gather_trace(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, header: gpu.Buffer)
+{
+    gpu.bind_pipeline(r.dev, cmd, r.voxels.gather.trace);
+    var push = gpu.push_constants(
+        screen_probes.gather_trace,
+        voxel_frame_range(r, s),
+        header,
+        voxel_grid(r, false),
+        voxel_grid(r, true),
+        r.voxels.light,
+        bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+        bitcast(tex2d<f32x2>, gpu.texture(target(r, .normal))),
+        bitcast(tex2d<f32x4>, gpu.texture(probe_image(r))),
+        bitcast(sampler, r.linear_clamp),
+        data.probe_tiles(r.width),
+        gather_set(r, 0),
+        gather_rays(r),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, gather_count(r), 1, 1);
+    voxel_barrier(r, cmd);
+    gpu.bind_pipeline(r.dev, cmd, r.voxels.gather.sum);
+    var sum = gpu.push_constants(
+        screen_probes.gather_sum,
+        voxel_frame_range(r, s),
+        gather_rays(r),
+        gather_set(r, 0),
+    );
+    gpu.push(r.dev, cmd, sum[..]);
+    gpu.dispatch(r.dev, cmd, gather_count(r), 1, 1);
+}
+
+fn record_gather_smooth(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, header: gpu.Buffer)
+{
+    gpu.bind_pipeline(r.dev, cmd, r.voxels.gather.smooth);
+    var push = gpu.push_constants(
+        screen_probes.gather_smooth,
+        voxel_frame_range(r, s),
+        header,
+        bitcast(tex2d<f32x2>, gpu.texture(target(r, .velocity))),
+        gather_set(r, 0),
+        gather_set(r, 2 - trunc(u32, r.frame & 1)),
+        data.probe_tiles(r.width),
+        data.probe_tiles(r.height),
+        u32(u1(r.voxels.gather.valid)),
+        gather_probes(r),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, (gather_count(r) + 63) / 64, 1, 1);
+}

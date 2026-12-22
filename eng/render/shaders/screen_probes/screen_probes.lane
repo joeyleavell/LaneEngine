@@ -1,0 +1,421 @@
+// eng.render.shaders.screen_probes: light from everywhere, gathered at the screen. A probe per tile
+// of 16 x 16 pixels, on the surface one of its pixels shows (another pixel each frame), sends 64
+// rays through the off-screen scene (shaders/voxels), whose hits bring the light kept there and
+// whose misses bring the sky. A pixel then takes the light of the four probes about it, those on
+// surfaces like its own, for the way it faces.
+//
+//   gather_trace    places the probes and sends their rays
+//   gather_sum      adds up what the rays brought
+//   gather_smooth   averages each with its neighbors, then with the last frames'
+//   probe_light     a pixel's light
+//
+// The rays go straight into spherical harmonics up to the second order, nine numbers a color.
+// What a surface gets from all of its hemisphere is so smooth that these hold it to a percent or
+// two (Ramamoorthi and Hanrahan 2001), and they can be averaged and turned to any normal.
+
+import eng.render.data;
+import eng.render.shaders.common;
+import eng.render.shaders.deferred;
+import eng.render.shaders.voxels;
+
+const RAYS: u32 = data.PROBE_RAYS;   // the last one looks at the probe's own surface
+const UP: u32 = 63;                  // the others: what is before it
+const FAR: f32 = 400.0;
+const PI: f32 = 3.14159265;
+const MOST: f32 = 12.0;              // frames averaged
+
+pub struct Harmonics
+{
+    a: f32x4,   // 1; y, z, x
+    b: f32x4,   // xy, yz, 3z^2 - 1, xz
+    c: f32,     // x^2 - y^2
+}
+
+pub spmd fn harmonics(d: varying f32x3) -> varying Harmonics
+{
+    return {
+        a = f32x4(0.282095, 0.488603 * d.y, 0.488603 * d.z, 0.488603 * d.x),
+        b = f32x4(
+            1.092548 * d.x * d.y,
+            1.092548 * d.y * d.z,
+            0.315392 * (3.0 * d.z * d.z - 1.0),
+            1.092548 * d.x * d.z,
+        ),
+        c = 0.546274 * (d.x * d.x - d.y * d.y),
+    };
+}
+
+spmd fn pick(h: varying Harmonics, k: varying u32) -> varying f32
+{
+    let v = select(k < 4, h.a, h.b);
+    let i = k & 3;
+    let low = select(i == 0, v.x, v.y);
+    let high = select(i == 2, v.z, v.w);
+    return select(k == 8, h.c, select(i < 2, low, high));
+}
+
+spmd fn hash(a: varying u32, b: varying u32) -> varying u32
+{
+    var h = (a * 0x9E3779B1) ^ (b * 0x85EBCA77);
+    h ^= h >> 15;
+    h *= 0x2C1B3C6D;
+    h ^= h >> 12;
+    h *= 0x297A2D39;
+    return h ^ (h >> 15);
+}
+
+spmd fn unit(h: varying u32) -> varying f32 { return f32(h >> 8) / 16777216.0; }
+
+fn part(x: f32) -> f32 { return x - floor(x); }
+
+// Which pixel of its tile a frame's probe is on, the same in all tiles: over a few frames every
+// part of the tile has had it (the R2 sequence).
+pub fn shift_of(frame: u32) -> u32x2
+{
+    let k = f32(frame & 1023);
+    return u32x2(
+        u32(part(0.5 + k * 0.7548777) * f32(data.PROBE_TILE)),
+        u32(part(0.5 + k * 0.5698403) * f32(data.PROBE_TILE)),
+    );
+}
+
+spmd fn place_of(
+    l: uniform *const data.LightingHeader,
+    p: varying u32x2,
+    d: varying f32,
+) -> varying f32x3
+{
+    let ray = common.ray(l, f32x2(f32(p.x), f32(p.y)) + 0.5);
+    return l.camera.xyz + ray * (l.camera.w / max(d, 1.0e-9));
+}
+
+// Which way a probe's ray goes. Spread over the hemisphere by the cosine: most where the
+// surface gets most from, and few along it, which go far and take the longest. Turned at random,
+// each probe its own way and each frame as far from the last ones as it can be. The last ray goes
+// back.
+spmd fn way_of(
+    probe: varying u32,
+    lane: varying u32,
+    frame: uniform u32,
+    n: varying f32x3,
+) -> varying f32x3
+{
+    let own = hash(probe, 0x51ED);
+    let count = f32(frame & 1023);
+    let u = unit(own) + count * 0.7548777;
+    let v = unit(hash(own, 1)) + count * 0.5698403;
+    let z = sqrt((f32(lane) + u - floor(u)) / f32(UP));
+    let turn = f32(lane) * 0.6180340 + v;
+    let phi = 6.2831853 * (turn - floor(turn));
+    let q = sqrt(max(1.0 - z * z, 0.0));
+    let up = select(abs(n.z) < 0.99, f32x3(0.0, 0.0, 1.0), f32x3(0.0, 1.0, 0.0));
+    let x = normalize(cross(up, n));
+    let to = (x * cos(phi) + cross(n, x) * sin(phi)) * q + n * z;
+    return select(lane == UP, -n, to);
+}
+
+// A workgroup per probe, a lane per ray. (Nothing here waits for a probe's other rays: some take
+// many times as long as others, and those done would hold their place on the GPU.)
+pub kernel gather_trace(
+    frame: *const data.VoxelFrame,
+    l: *const data.LightingHeader,
+    still: []const u32,
+    moving: []const u32,
+    light: []const u32,
+    depth: tex2d<f32>,
+    normal: tex2d<f32x2>,
+    sky: tex2d<f32x4>,
+    smp: sampler,
+    columns: u32,
+    out: []f32x4,
+    rays: []f32x4,
+) grid(1) group(64)
+{
+    let lane = local_id.x;
+    let tile = u32x2(group_id.x % columns, group_id.x / columns);
+    let at = group_id.x * data.PROBE_WORDS;
+    // the pixel; where that shows the sky, another of the tile
+    let corner = tile * data.PROBE_TILE;
+    var p = min(corner + shift_of(frame.frame), l.size - 1);
+    var d = load(depth, p);
+    for (k in 0..u32(8))
+    {
+        if (d <= 0.0)
+        {
+            let h = hash(group_id.x, frame.frame * 8 + k);
+            p = min(corner + u32x2(h & 15, (h >> 4) & 15), l.size - 1);
+            d = load(depth, p);
+        }
+    }
+    if (d <= 0.0)
+    {
+        if (lane < data.PROBE_WORDS) { scatter(out, at + lane, f32x4(0.0)); }
+        return;
+    }
+    let n = data.unfold_normal(load(normal, p));
+    let place = place_of(l, p, d);
+    let size = voxels.size_at(frame, place);
+    let from = place + n * (size * voxels.clear_of(n));
+    let to = way_of(group_id.x, lane, frame.frame, n);
+    let h = voxels.trace_off(
+        frame,
+        still,
+        moving,
+        voxels.DISTANCES,
+        size * 2.5,
+        from,
+        to,
+        select(lane == UP, size * 4.0, FAR),
+    );
+    var c = voxels.bounded(voxels.radiance(light, h, to), l.exposure.x);
+    if (!h.hit && lane != UP)
+    {
+        c = deferred.probe(sky, smp, to, voxels.SKY_LOD)
+            * data.unpack_rgb9e5(l.ambient)
+            * (l.post.z / max(l.exposure.x, 1.0e-20));
+    }
+    scatter(rays, group_id.x * RAYS + lane, f32x4(c, 0.0));
+    // (the pixel, for gather_smooth, in the w of the first words of light)
+    if (lane == 0) { scatter(out, at, f32x4(place, l.camera.w / d)); }
+    if (lane == 1) { scatter(out, at + data.PROBE_NORMAL, f32x4(n, 1.0)); }
+    if (lane == 2) { scatter(out, at + data.PROBE_LIGHT, f32x4(f32x3(0.0), f32(p.x))); }
+    if (lane == 3) { scatter(out, at + data.PROBE_LIGHT + 1, f32x4(f32x3(0.0), f32(p.y))); }
+}
+
+// A workgroup per probe, a lane per ray.
+pub kernel gather_sum(
+    frame: *const data.VoxelFrame,
+    rays: []const f32x4,
+    out: []f32x4,
+) grid(1) group(64)
+{
+    group_shared var brings: [64]f32x4;
+    group_shared var ways: [64]f32x4;
+    let lane = local_id.x;
+    let at = group_id.x * data.PROBE_WORDS;
+    if (out[at].w <= 0.0) { return; }
+    let n = out[at + data.PROBE_NORMAL].xyz;
+    scatter(brings, lane, gather(rays, group_id.x * RAYS + lane));
+    scatter(ways, lane, f32x4(way_of(group_id.x, lane, frame.frame, n), 0.0));
+    group_barrier();
+    if (lane < 9)
+    {
+        var sum = f32x3(0.0);
+        // (over how likely the way was; a ray along the surface stands for no more than twenty)
+        for (k in 0..UP)
+        {
+            let way = ways[k].xyz;
+            sum += brings[k].xyz * (pick(harmonics(way), lane) / max(dot(way, n), 0.05));
+        }
+        sum *= PI / f32(UP);
+        // Behind it is its own surface, all of one light: that of its ray, over a hemisphere (the
+        // second order's integral over one is 0).
+        let behind = pick(harmonics(n), lane)
+            * select(lane == 0, 2.0 * PI, select(lane < 4, -PI, 0.0));
+        sum += brings[UP].xyz * behind;
+        let word = at + data.PROBE_LIGHT + lane;
+        scatter(out, word, f32x4(sum, gather(out, word).w));
+    }
+}
+
+// How far a place at view depth z may be from a surface's plane and still be on it.
+spmd fn slack(z: varying f32) -> varying f32 { return 0.02 + 0.015 * z; }
+
+// 0..1: whether a probe's light is that of a surface at `place`.
+spmd fn fits(
+    place: varying f32x3,
+    n: varying f32x3,
+    z: varying f32,
+    probe: varying f32x4,
+    probe_normal: varying f32x3,
+) -> varying f32
+{
+    let off = max(abs(dot(probe.xyz - place, n)), abs(dot(probe.xyz - place, probe_normal)))
+        / slack(z);
+    let facing = clamp((dot(n, probe_normal) - 0.6) / 0.35, 0.0, 1.0);
+    return select(probe.w > 0.0, max(1.0 - off * off, 0.0) * facing, 0.0);
+}
+
+// 1 in the i-th place: to read and write one of four.
+spmd fn only(i: uniform u32) -> uniform f32x4
+{
+    return f32x4(f32(u1(i == 0)), f32(u1(i == 1)), f32(u1(i == 2)), f32(u1(i == 3)));
+}
+
+// The probes with their neighbors', and the last frame's where they show the same place.
+pub kernel gather_smooth(
+    frame: *const data.VoxelFrame,
+    l: *const data.LightingHeader,
+    velocity: tex2d<f32x2>,
+    raw: []const f32x4,
+    old: []const f32x4,
+    columns: u32,
+    rows: u32,
+    use_old: u32,
+    out: []f32x4,
+) grid(1) group(64)
+{
+    let id = global_id.x;
+    if (id >= columns * rows) { return; }
+    let at = id * data.PROBE_WORDS;
+    let place = gather(raw, at);
+    let n = gather(raw, at + data.PROBE_NORMAL).xyz;
+    let tile = u32x2(id % columns, id / columns);
+    let last = u32x2(columns - 1, rows - 1);
+    // how much of each neighbor it takes: the four at its sides, the four at its corners
+    var sides = f32x4(0.0);
+    var corners = f32x4(0.0);
+    for (i in 0..u32(4))
+    {
+        let one = only(i);
+        let a = beside(tile, i, last, columns);
+        let b = beside(tile, i + 4, last, columns);
+        let na = gather(raw, a + data.PROBE_NORMAL).xyz;
+        let nb = gather(raw, b + data.PROBE_NORMAL).xyz;
+        sides += one * fits(place.xyz, n, place.w, gather(raw, a), na);
+        corners += one * fits(place.xyz, n, place.w, gather(raw, b), nb);
+    }
+    let total = 1.0 + dot(sides + corners, f32x4(1.0));
+    // where this place was on the last frame's screen, among its probes
+    let full = f32x2(f32(l.size.x), f32(l.size.y));
+    let p = f32x2(gather(raw, at + data.PROBE_LIGHT).w, gather(raw, at + data.PROBE_LIGHT + 1).w);
+    let before = p + 0.5 + load(velocity, u32x2(u32(p.x), u32(p.y))) - l.jitter.xy + l.jitter.zw;
+    let shift = shift_of(frame.frame - 1);
+    let g = (before - 0.5 - f32x2(f32(shift.x), f32(shift.y))) / f32(data.PROBE_TILE);
+    let base = floor(g);
+    var olds = f32x4(0.0);
+    var age: f32 = 1.0;
+    if (use_old != 0 && place.w > 0.0)
+    {
+        var ages: f32 = 0.0;
+        for (i in 0..u32(4))
+        {
+            let one = only(i);
+            let near = 1.0 - abs(g - base - f32x2(f32(i & 1), f32(i >> 1)));
+            let from = about(base, i, last, columns);
+            let other = gather(old, from + data.PROBE_NORMAL);
+            let w = fits(place.xyz, n, place.w, gather(old, from), other.xyz)
+                * (near.x * near.y + 0.01);
+            olds += one * w;
+            ages += other.w * w;
+        }
+        let known = dot(olds, f32x4(1.0));
+        let on = min(before.x, before.y) >= 0.0 && before.x < full.x && before.y < full.y;
+        if (on && known > 0.05) { age = min(ages / known + 1.0, MOST); }
+        olds /= max(known, 1.0e-6);
+    }
+    scatter(out, at, place);
+    scatter(out, at + data.PROBE_NORMAL, f32x4(n, age));
+    for (k in 0..u32(9))
+    {
+        let word = data.PROBE_LIGHT + k;
+        var now = gather(raw, at + word).xyz;
+        for (i in 0..u32(4))
+        {
+            now += gather(raw, beside(tile, i, last, columns) + word).xyz * dot(sides, only(i));
+            now += gather(raw, beside(tile, i + 4, last, columns) + word).xyz
+                * dot(corners, only(i));
+        }
+        now /= total;
+        if (age > 1.0)
+        {
+            var was = f32x3(0.0);
+            for (i in 0..u32(4))
+            {
+                was += gather(old, about(base, i, last, columns) + word).xyz * dot(olds, only(i));
+            }
+            now = was + (now - was) / age;
+        }
+        scatter(out, at + word, f32x4(now, 0.0));
+    }
+}
+
+// Where a neighbor's words are: 0..3 beside a tile, 4..7 across its corners (past the screen's
+// edge, the tile nearest).
+spmd fn beside(
+    tile: varying u32x2,
+    i: uniform u32,
+    last: uniform u32x2,
+    columns: uniform u32,
+) -> varying u32
+{
+    let to = (i & 1) * 2;   // before it or after
+    var off = u32x2(to, i & 2);
+    if (i < 2)
+    {
+        off = u32x2(to, 1);
+    }
+    else if (i < 4)
+    {
+        off = u32x2(1, to);
+    }
+    let t = min(max(tile + off, u32x2(1)) - 1, last);
+    return (t.x + t.y * columns) * data.PROBE_WORDS;
+}
+
+// The words of the i-th of the four probes that `base` begins.
+spmd fn about(
+    base: varying f32x2,
+    i: uniform u32,
+    last: uniform u32x2,
+    columns: uniform u32,
+) -> varying u32
+{
+    let c = base + f32x2(f32(i & 1), f32(i >> 1));
+    let t = clamp(c, f32x2(0.0), f32x2(f32(last.x), f32(last.y)));
+    return (u32(t.x) + u32(t.y) * columns) * data.PROBE_WORDS;
+}
+
+// A pixel's light: what comes to it from all it faces, as the radiance a white surface there
+// sends back (irradiance over pi), not exposed; w: 0..1, how well the probes about it fit it.
+// Where none does, a thin thing between them say, it is the nearest ones' all the same.
+pub spmd fn probe_light(
+    l: uniform *const data.LightingHeader,
+    probes: uniform []const f32x4,
+    frame: uniform u32,
+    p: varying u32x2,
+    d: varying f32,
+    n: varying f32x3,
+) -> varying f32x4
+{
+    let columns = data.probe_tiles(l.size.x);
+    let last = f32x2(f32(columns - 1), f32(data.probe_tiles(l.size.y) - 1));
+    let place = place_of(l, p, d);
+    let z = l.camera.w / max(d, 1.0e-9);
+    let shift = shift_of(frame);
+    let g = (f32x2(f32(p.x), f32(p.y)) - f32x2(f32(shift.x), f32(shift.y))) / f32(data.PROBE_TILE);
+    let base = floor(g);
+    let y = harmonics(n);
+    var sum = f32x3(0.0);
+    var total: f32 = 0.0;
+    var fit: f32 = 0.0;
+    for (i in 0..u32(4))
+    {
+        let c = f32x2(f32(i & 1), f32(i >> 1));
+        let t = clamp(base + c, f32x2(0.0), last);
+        let near = 1.0 - abs(g - base - c);
+        let at = (u32(t.x) + u32(t.y) * columns) * data.PROBE_WORDS;
+        let probe = gather(probes, at);
+        let share = near.x * near.y;
+        let f = fits(place, n, z, probe, gather(probes, at + data.PROBE_NORMAL).xyz);
+        let w = select(probe.w > 0.0, share * f + 1.0e-4 * (share + 0.01), 0.0);
+        // a cosine over the hemisphere takes 1, 2/3 and 1/4 of the orders, over pi
+        let one = at + data.PROBE_LIGHT;
+        var e = gather(probes, one).xyz * y.a.x;
+        e += (gather(probes, one + 1).xyz * y.a.y
+            + gather(probes, one + 2).xyz * y.a.z
+            + gather(probes, one + 3).xyz * y.a.w)
+            * (2.0 / 3.0);
+        e += (gather(probes, one + 4).xyz * y.b.x
+            + gather(probes, one + 5).xyz * y.b.y
+            + gather(probes, one + 6).xyz * y.b.z
+            + gather(probes, one + 7).xyz * y.b.w
+            + gather(probes, one + 8).xyz * y.c)
+            * 0.25;
+        sum += e * w;
+        total += w;
+        fit += share * f;
+    }
+    let out = max(sum / max(total, 1.0e-9), f32x3(0.0));
+    return f32x4(select(d > 0.0, out, f32x3(0.0)), fit);
+}

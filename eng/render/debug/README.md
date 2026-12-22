@@ -40,6 +40,8 @@ module, with its pipeline, from `shaders/views.lane`.
 | `.voxel_rays` | what a random ray from each pixel's surface hits, as bounce light would trace it |
 | `.voxel_light` | what the camera's rays hit, as lit as the voxels are |
 | `.voxel_bounce` | the light 16 random rays from each pixel's surface bring: one bounce and the sky, without the surface's own color (slow: 10 to 30 ms) |
+| `.probe_light` | the same light as the screen probes give it (`shaders/screen_probes`) |
+| `.probe_fit` | how well the probes about a pixel fit its surface: white, well; black, none does |
 
 The voxel modes build the off-screen scene while one is shown, and free it after.
 `Views.method` picks how they trace: `.blocks` or `.distances`. Their two pipelines are
