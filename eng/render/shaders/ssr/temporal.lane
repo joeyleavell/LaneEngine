@@ -1,6 +1,8 @@
 import eng.render.data;
 import eng.render.shaders.common;
 
+const STILL = 0.0025;   // squared pixels a frame
+
 struct History
 {
     color: f32x4,
@@ -47,7 +49,124 @@ spmd fn update_history(
     return { color = prior + (current - prior) / count, age = count };
 }
 
-// Virtual-image reprojection follows parallax on static glossy planes.
+// A block whose pixel reflects nothing, beside ones that do. At rest, jitter
+// swaps it with its neighbour across the edge, so dropping its history would
+// restart the rim from one ray every few frames. It takes the reflective
+// neighbours' rays instead, and keeps what it had. Such pixels never show it.
+spmd fn beside(
+    l: uniform *const data.LightingHeader,
+    b: varying u32x2,
+    depth: uniform tex2d<f32>,
+    albedo: uniform tex2d<f32x4>,
+    velocity: uniform tex2d<f32x2>,
+    raw: uniform tex2d<f32x4>,
+    previous: uniform tex2d<f32x4>,
+    geometry: uniform tex2d<f32x4>,
+    control: uniform u32,
+) -> varying History
+{
+    let extent = (l.size + 1) / 2;
+    var sum = f32x4(0.0);
+    var total = 0.0;
+    var fastest = 0.0;
+    for (i in u32(0)..9)
+    {
+        let tap = min(max(b + u32x2(i % 3, i / 3), u32x2(1)) - 1, extent - 1);
+        let q = block_pixel(tap, l.size);
+        let speed = load(velocity, q);
+        fastest = max(fastest, dot(speed, speed));
+        let reflects = load(albedo, q).w < 0.6 && load(depth, q) > 0.0;
+        let weight = select(reflects, 1.0, 0.0);
+        sum += load(raw, tap) * weight;
+        total += weight;
+    }
+    if (total <= 0.0) { return { color = f32x4(0.0), age = 0.0 }; }
+    let current = sum / total;
+    let moving = fastest >= STILL;
+    let age = load(geometry, b).w;   // below zero: something moved here
+    if ((control & 32) == 0 || moving || age <= 0.0)
+    {
+        return { color = current, age = select(moving, -1.0, 1.0) };
+    }
+    let history = load(previous, b) * f32x4(f32x3(l.exposure.z), 1.0);
+    let count = min(age + 1.0, 64.0);
+    return { color = history + (current - history) / count, age = count };
+}
+
+// Five-tap Catmull-Rom. Bilinear history widens a mirrored line a little every
+// frame the camera moves. Lights here are far over 1, so keep the result inside
+// the four texels around it rather than let it ring.
+spmd fn sharp_history(
+    tex: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    at: varying f32x2,
+    extent: uniform u32x2,
+) -> varying f32x4
+{
+    let inv_size = 1.0 / f32x2(f32(extent.x), f32(extent.y));
+    let tc = floor(at - 0.5) + 0.5;
+    let f = at - tc;
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let w0 = f2 - (f3 + f) * 0.5;
+    let w1 = f3 * 1.5 - f2 * 2.5 + 1.0;
+    let w3 = (f3 - f2) * 0.5;
+    let w12 = f32x2(1.0) - w0 - w3;
+    let low = (tc - 1.0) * inv_size;
+    let mid = (tc + (w12 - w1) / w12) * inv_size;
+    let high = (tc + 2.0) * inv_size;
+    let sum = sample_lod(tex, smp, f32x2(mid.x, low.y), 0.0) * (w12.x * w0.y)
+        + sample_lod(tex, smp, f32x2(low.x, mid.y), 0.0) * (w0.x * w12.y)
+        + sample_lod(tex, smp, mid, 0.0) * (w12.x * w12.y)
+        + sample_lod(tex, smp, f32x2(high.x, mid.y), 0.0) * (w3.x * w12.y)
+        + sample_lod(tex, smp, f32x2(mid.x, high.y), 0.0) * (w12.x * w3.y);
+    let total = w12.x * (w0.y + w12.y + w3.y) + (w0.x + w3.x) * w12.y;
+    let q = pixel_at(tc, extent);
+    let r = min(q + 1, extent - 1);
+    let a = load(tex, q);
+    let b = load(tex, u32x2(r.x, q.y));
+    let c = load(tex, u32x2(q.x, r.y));
+    let d = load(tex, r);
+    return clamp(sum / total, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
+}
+
+// How far last frame's eye was from this frame's, from the camera it had.
+fn eye_step(l: *const data.LightingHeader) -> f32x3
+{
+    let x = l.prev_view_proj * f32x4(1.0, 0.0, 0.0, 0.0);
+    let y = l.prev_view_proj * f32x4(0.0, 1.0, 0.0, 0.0);
+    let z = l.prev_view_proj * f32x4(0.0, 0.0, 1.0, 0.0);
+    let w = l.prev_view_proj * f32x4(l.camera.xyz, 1.0);
+    // The eye is where clip x, y and w are all zero.
+    let a = f32x3(x.x, y.x, z.x);
+    let b = f32x3(x.y, y.y, z.y);
+    let c = f32x3(x.w, y.w, z.w);
+    let det = dot(a, cross(b, c));
+    if (abs(det) < 1.0e-12) { return f32x3(0.0); }
+    return (cross(b, c) * w.x + cross(c, a) * w.y + cross(a, b) * w.w) * (-1.0 / det);
+}
+
+// How far behind a curved mirror its image stands: the mirror equation,
+// 1/image = 1/dist + 2 k / cos in the plane of incidence and 2 k cos across it.
+// `bend` is k along and across that plane. The eye's step says which counts.
+spmd fn image_distance(
+    dist: varying f32,
+    bend: varying f32x2,
+    nv: varying f32,
+    along: varying f32,
+    across: varying f32,
+    reach: varying f32,
+) -> varying f32
+{
+    let c = max(nv, 0.05);
+    let wa = along * along / (c * c) + 1.0e-12;
+    let wb = across * across + 1.0e-12;
+    let k = 2.0 * (bend.x / c * wa + bend.y * c * wb) / (wa + wb);
+    // A hollow mirror can throw the image past the eye. Stop short of it.
+    return 1.0 / max(1.0 / max(dist, 0.0001) + k, 0.1 / reach);
+}
+
+// Virtual-image reprojection follows parallax on static glossy surfaces.
 // Test the reflector at the candidate, not the virtual object's depth.
 spmd fn accumulate(
     l: uniform *const data.LightingHeader,
@@ -66,6 +185,7 @@ spmd fn accumulate(
     geometry: uniform tex2d<f32x4>,
     radiance: uniform tex2d<f32x4>,
     smp: uniform sampler,
+    step: uniform f32x3,
     control: uniform u32,
 ) -> varying History
 {
@@ -84,12 +204,24 @@ spmd fn accumulate(
     var far = d;
     var bend = 0.0;
     var grain = 0.0;
+    // The surface's curvature, along the plane of incidence and across it.
+    let ray = common.ray(l, center(p));
+    let away = normalize(ray);
+    let origin = ray * (l.camera.w / d);
+    let nv = max(-dot(n, away), 0.001);
+    let up = select(abs(n.z) < 0.99, f32x3(0.0, 0.0, 1.0), f32x3(0.0, 1.0, 0.0));
+    let flat = away + n * nv;
+    let ax = normalize(select(dot(flat, flat) > 1.0e-6, flat, cross(up, n)));
+    let ay = cross(n, ax);
+    var turn = f32x2(0.0);
+    var span = f32x2(0.0);
     for (i in u32(0)..9)
     {
         let tap = min(max(cell + u32x2(i % 3, i / 3), u32x2(1)) - 1, extent - 1);
         let q = block_pixel(tap, l.size);
         let c = load(raw, tap);
-        let alignment = dot(n, data.unfold_normal(load(normal, q)));
+        let nq = data.unfold_normal(load(normal, q));
+        let alignment = dot(n, nq);
         let dq = load(depth, q);
         let dz = abs(dq - d);
         let dr = abs(load(albedo, q).w - rough);
@@ -104,6 +236,12 @@ spmd fn accumulate(
         grain = max(grain, dr);
         let edge = max(dz / (0.025 * d), max((1.0 - alignment) / 0.015, dr / 0.06));
         let delta = center(q) - center(p);
+        let part = common.ray(l, center(q)) * (l.camera.w / max(dq, 1.0e-20)) - origin;
+        let px = dot(part, ax);
+        let py = dot(part, ay);
+        let same = select(dz < 0.05 * d && alignment > 0.7, 1.0, 0.0);
+        turn += f32x2(dot(nq - n, ax) * px, dot(nq - n, ay) * py) * same;
+        span += f32x2(px * px, py * py) * same;
         let spatial = 1.0 / (1.0 + dot(delta, delta) * (1.0 - 0.8 * strength));
         let weight = spatial
             * clamp(1.0 - edge, 0.0, 1.0)
@@ -114,19 +252,27 @@ spmd fn accumulate(
     }
     mean /= max(total, 0.000001);
     let current = center_value + (mean - center_value) * strength;
-    if ((control & 32) == 0) { return { color = current, age = 1.0 }; }
+    let still = fastest < STILL;
+    if ((control & 32) == 0) { return { color = current, age = select(still, 1.0, -1.0) }; }
     let size = f32x2(f32(l.size.x), f32(l.size.y));
     let pixel = center(p);
     let surface = pixel + motion + l.jitter.zw - l.jitter.xy;
     let clip = common.previous_clip(l, pixel, d);
     let static_uv = (clip.xy / max(clip.w, 0.0001) * 0.5 + 0.5) * size + l.jitter.zw;
-    let away = normalize(common.ray(l, pixel));
-    let virtual_clip = clip + l.prev_view_proj * f32x4(away * dist, 0.0);
+    let curve = turn / max(span, f32x2(1.0e-12));
+    let image = image_distance(
+        dist,
+        curve,
+        nv,
+        dot(step, ax) - dot(step, away) * dot(away, ax),
+        dot(step, ay),
+        length(origin),
+    );
+    let virtual_clip = clip + l.prev_view_proj * f32x4(away * image, 0.0);
     let candidate = (virtual_clip.xy / max(virtual_clip.w, 0.0001) * 0.5 + 0.5) * size
         + l.jitter.zw;
     // At rest, jitter flips a block on an edge between the surfaces around it.
     // Accept history from any of them, unless something here is moving.
-    let still = fastest < 0.0025;
     if (!still) { near = d; far = d; bend = 0.0; grain = 0.0; }
     let front = l.camera.w / near;
     let back = select(far > 0.0, l.camera.w / max(far, 1.0e-20), 65504.0);
@@ -159,9 +305,12 @@ spmd fn accumulate(
             max(0.0, abs(geo.z - rough) - grain),
             max(0.0, 1.0 - dot(n, data.unfold_normal(geo.xy)) - bend),
         );
-        if (error >= 1.0 || geo.w <= 0.0) { continue; }
+        // A thinner feature can flip further than this neighbourhood shows. Unless
+        // something was moving here last frame too, it is still only jitter.
+        let settled = still && geo.w > 0.0;
+        if ((error >= 1.0 && !settled) || geo.w == 0.0) { continue; }
         let mismatch = clamp((error - 0.2) * 1.25, 0.0, 1.0);
-        rejection = mismatch * mismatch;
+        rejection = select(settled, 0.0, mismatch * mismatch);
         if (i == 1 && dist > 0.0)
         {
             // Surface fallback loses virtual-image parallax.
@@ -170,14 +319,15 @@ spmd fn accumulate(
         if (signed_distance < 0.0) { rejection = 1.0; }
         old = uv;
         movement = weight;
-        age = geo.w;
+        age = abs(geo.w);
         break;
     }
-    if (age <= 0.0) { return { color = current, age = 1.0 }; }
-    let history = sample_lod(previous, smp, old / f32x2(f32(extent.x), f32(extent.y)), 0.0)
-        * f32x4(f32x3(l.exposure.z), 1.0);   // w is a confidence
+    if (age <= 0.0) { return { color = current, age = select(still, 1.0, -1.0) }; }
+    // w is a confidence
+    let history = sharp_history(previous, smp, old, extent) * f32x4(f32x3(l.exposure.z), 1.0);
     let sigma = sqrt(max(square / max(total, 0.000001) - mean * mean, f32x4(0.0)));
-    return update_history(current, history, age, movement, rejection, mean, sigma);
+    let next = update_history(current, history, age, movement, rejection, mean, sigma);
+    return { color = next.color, age = select(still, next.age, -next.age) };
 }
 
 pub kernel temporal(
@@ -200,10 +350,11 @@ pub kernel temporal(
     let b = u32x2(group_id.x, group_id.y) * 8 + u32x2(local_id.x & 7, local_id.x >> 3);
     if (b.x * 2 >= l.size.x || b.y * 2 >= l.size.y) { return; }
     let p = block_pixel(b, l.size);
+    let step = eye_step(l);
     let encoded = load(normal, p);
     let rough = load(albedo, p).w;
     var result = History{ color = f32x4(0.0), age = 0.0 };
-    if (any(rough < 0.6 && load(depth, p) > 0.0))
+    if (rough < 0.6 && load(depth, p) > 0.0)
     {
         result = accumulate(
             l,
@@ -222,6 +373,21 @@ pub kernel temporal(
             ssr_old_geometry,
             radiance_previous,
             smp,
+            step,
+            control,
+        );
+    }
+    else
+    {
+        result = beside(
+            l,
+            b,
+            depth,
+            albedo,
+            velocity,
+            ssr_raw,
+            ssr_previous,
+            ssr_old_geometry,
             control,
         );
     }

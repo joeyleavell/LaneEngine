@@ -977,10 +977,20 @@ HDR, budget about 87 MiB at 1080p or 341 MiB at 4K before driver alignment.
   Invalid reprojections sample current lighting. `Quality.ssr_current` forces
   that unfiltered source for comparison. Misses retain probe lighting.
 - The separate reflection history tracks the virtual image behind a static
-  reflector using weighted ray length. Moving reflectors and failed candidates
-  fall back to surface velocity. Depth, normal and roughness reject mismatches.
+  reflector using weighted ray length, shortened by the mirror equation where the
+  surface curves (`image_distance`; the curvature comes from the 3×3 normals, along
+  and across the plane of incidence). A ball's image stands just behind its surface,
+  so a flat mirror's distance would drag ghosts over it. Moving reflectors and failed
+  candidates fall back to surface velocity. Depth, normal and roughness reject mismatches.
   Where nothing in the 3×3 neighbourhood moves, history from any surface in it is
-  accepted, because jitter alone flips which one a block on an edge shows.
+  accepted, because jitter alone flips which one a block on an edge shows. The sign
+  of the stored age marks blocks where something moved: if nothing moved there last
+  frame either, history is kept whatever the geometry says, because ribs and rims
+  thinner than a block flip further than the neighbourhood shows. A block that lands
+  on a surface without reflections beside one with them takes its neighbours' rays
+  and keeps its history (`beside`). Dropping it restarted rims from one ray.
+  History is read with a Catmull-Rom filter held inside its four texels
+  (`sharp_history`), since bilinear widens mirrored lines while the camera moves.
   The resolve reduces the weight of bright ray hits before reconstruction.
   A 3×3 filter on the ray grid combines premultiplied
   radiance and confidence. Weights fall with distance, luminance and changes
