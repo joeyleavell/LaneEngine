@@ -31,6 +31,8 @@ world.sync(&w, &renderer, alpha);                          // moved rows, interp
 | `set_local(w, e, t)`, `teleport(w, e, t)` | The local transform from the next update on; a teleport is not interpolated |
 | `set_locals(w, entities, pos_scale, rotation) -> u32` | Many at once, in one SPMD pass (stale handles are skipped) |
 | `local_of`, `world_of(w, e)`, `interpolated_of(w, e, alpha)` | The local transform; the world transform as of the last update; the one rendering draws |
+| `set_mount(w, e, t)`, `clear_mount`, `mount_of` | A transform between `e` and its parent: world = parent, mount, local. What `e` is attached to on its parent (a bone) moves without its local transform changing |
+| `frame_of(w, e)` | What `e`'s local transform is relative to: its parent's world transform and its mount |
 | `parent_of`, `depth_of`, `valid`, `entity_at(w, row)` | |
 | `attach_mesh(w, e, mesh, material)`, `detach_mesh`, `set_visible` | `e` is drawn: it owns one of the world's render rows |
 | `spawn_asset(w, &asset, first_mesh, first_material, parent, place) -> Entity` | An `eng.asset` file's instances as entities with meshes, under one new root (after `render.add_asset`) |
@@ -106,6 +108,7 @@ With `--systems 40` (19,921 entities, 9,960 rows with meshes, over the cap), `wo
 - hierarchy: every table invariant (levels, parent before child, child lists, row maps) after 400 random creates, 300 random reparents (with and without `keep_world`, cycles refused) and destroys; the depth cap;
 - transforms: against a scalar reference that walks up to the root, after creation, a subtree change (only that subtree moves), reparenting with `keep_world`, and random changes;
 - interpolation: halfway between two updates, ends that meet after a quiet step, teleports, and what `collect` packs;
+- mounts: against the reference, one moving only its subtree, through reparents, snapshots and reused slots;
 - render rows: the 4,096 cap, the rest in the next frame, round robin, one more write when a row stops, then none;
 - destroy and render-row reuse; `spawn_asset`; `set_locals` against `set_local`; the pool's kernel against one thread, bit for bit.
 - snapshots: capture, then creates, destroys, a reparent, moves and render rows taken, then restore: the same handles, rows, parents and transforms bit for bit, rows to clear only where no restored entity draws, the same next handle; twice from one snapshot.
