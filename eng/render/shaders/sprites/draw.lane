@@ -2,7 +2,7 @@
 // (docs/particles/DESIGN.md, sections 4 to 6).
 //
 //   draw.lane      one draw of the sorted list, far to near, premultiplied: light and fog
-//                  per vertex; texture, soft depth and the glass test per pixel
+//                  per vertex; texture and soft depth per pixel
 //   half.lane      Quality.particle_half: the nearest of four depths, and the half-size
 //                  sprite image over HDR
 //
@@ -24,10 +24,10 @@ pub struct Sprite
     uv: f32x2,            // -1..1
     color: f32x4,         // what it sends toward the eye, exposed, not times opacity; opacity
     media: f32x4,         // the fog in front: its light, and what it lets through
-    depth: f32,           // view depth
-    @flat look: f32x4,    // 1 / soften, additive, frame, flipbook columns
+    cells: f32x4,         // texture coordinates in this flipbook frame and in the next
+    @flat look: f32x4,    // 1 / soften, additive, view depth, how far into the next frame
     @flat texture: u32,   // bindless image + 1
-    @flat frames: u32,
+    @flat level: f32,     // its mip level
 }
 
 const SMOKE_G: f32 = 0.35;       // forward scattering, as most smoke and dust
@@ -119,6 +119,47 @@ spmd fn light_at(
         i += 1;
     }
     return lit;
+}
+
+struct Cells
+{
+    at: f32x4,
+    next: f32,
+    level: f32,
+}
+
+// Where a corner is in its layer's flipbook (left to right, top to bottom) at frame `f`, and
+// the mip level of a sprite `px` pixels wide.
+spmd fn flipbook(
+    row: varying pdata.Layer,
+    corner: varying f32x2,
+    f: varying f32,
+    px: varying f32,
+) -> varying Cells
+{
+    if (row.texture == 0) { return { at = f32x4(0.0), next = 0.0, level = 0.0 }; }
+    let n = max(f32(row.frames), 1.0);
+    let columns = f32(max(row.columns, 1));
+    let grid = f32x2(columns, ceil(n / columns));
+    let at = clamp(f, 0.0, n);
+    let first = min(floor(at), n - 1.0);
+    let next = select(first + 1.0 >= n, 0.0, first + 1.0);
+    let texels = max(row.texels / grid, f32x2(1.0));
+    let level = max(log(max(texels.x, texels.y) / max(px, 1.0)) * 1.442695, 0.0);
+    // (v runs down in images and up in sprites; half a texel in, so frames do not bleed)
+    let inset = min(f32x2(0.5 * exp(level * 0.6931472)) / texels, f32x2(0.25));
+    let uv = clamp(f32x2(corner.x, -corner.y) * 0.5 + 0.5, inset, 1.0 - inset);
+    return {
+        at = f32x4((cell(first, columns) + uv) / grid, (cell(next, columns) + uv) / grid),
+        next = select(row.frames > 1, at - first, 0.0),
+        level = level,
+    };
+}
+
+spmd fn cell(frame: varying f32, columns: varying f32) -> varying f32x2
+{
+    let r = floor(frame / columns);
+    return f32x2(frame - r * columns, r);
 }
 
 pub vertex sprite_vs(
@@ -217,77 +258,58 @@ pub vertex sprite_vs(
     }
     // it fades as the camera enters it, before the near plane cuts it
     let near = clamp(2.0 * (z - l.camera.w) / max(size, 1.0e-4), 0.0, 1.0);
+    let cells = flipbook(row, corner, faded.y, size * v.px_per_unit / (z * v.scale));
     return {
         clip = clip + f32x4(l.jitter.xy * (2.0 * clip.w) / full, 0.0, 0.0),
         uv = corner,
         color = f32x4(data.unpack_rgb9e5(look.color) * shine, faded.x * near / (grow * grow)),
         media = media,
-        depth = z,
-        look = f32x4(
-            1.0 / max(row.soften, 1.0e-4),
-            row.additive,
-            faded.y,
-            f32(max(row.columns, 1)),
-        ),
+        cells = cells.at,
+        look = f32x4(1.0 / max(row.soften, 1.0e-4), row.additive, z, cells.next),
         texture = row.texture,
-        frames = row.frames,
+        level = cells.level,
     };
 }
 
 pub struct Pixel { @target(0) color: f32x4 }
 
-// One frame of a flipbook (left to right, top to bottom), or the whole texture.
-spmd fn cell(
-    texture: varying u32,
-    smp: uniform sampler,
-    uv: varying f32x2,
-    frame: varying f32,
-    columns: varying f32,
-    rows: varying f32,
-) -> varying f32x4
-{
-    let r = floor(frame / columns);
-    let at = f32x2(frame - r * columns, r);
-    return sample(bitcast(tex2d<f32x4>, texture - 1), smp, (at + uv) / f32x2(columns, rows));
-}
-
-// The sprite's own color and cover at uv: its texture, or a soft round blob.
-spmd fn picture(i: varying Sprite, smp: uniform sampler) -> varying f32x4
+spmd fn blob(i: varying Sprite) -> varying f32x4
 {
     let edge = max(1.0 - dot(i.uv, i.uv), 0.0);
-    var c = f32x4(f32x3(1.0), edge * edge);
+    return f32x4(f32x3(1.0), edge * edge);
+}
+
+// The sprite's own color and cover: its texture, or a soft round blob. Everything that is the
+// same over a sprite comes from its corners, the mip level too: this runs for every layer of
+// smoke over every pixel, and with derivatives and the flipbook's arithmetic here even sprites
+// without a texture cost twice as much.
+spmd fn picture(i: varying Sprite, smp: uniform sampler) -> varying f32x4
+{
+    var c = blob(i);
     if (i.texture != 0)
     {
-        // (v runs down in images and up in sprites)
-        let uv = clamp(f32x2(i.uv.x, -i.uv.y) * 0.5 + 0.5, 0.002, 0.998);
-        let n = max(f32(i.frames), 1.0);
-        let columns = i.look.w;
-        let rows = ceil(n / columns);
-        let f = clamp(i.look.z, 0.0, n);
-        let first = min(floor(f), n - 1.0);
-        c = cell(i.texture, smp, uv, first, columns, rows);
-        if (i.frames > 1)
+        let image = bitcast(tex2d<f32x4>, i.texture - 1);
+        c = sample_lod(image, smp, i.cells.xy, i.level);
+        if (i.look.w > 0.0)
         {
-            let next = select(first + 1.0 >= n, 0.0, first + 1.0);
-            c += (cell(i.texture, smp, uv, next, columns, rows) - c) * (f - first);
+            c += (sample_lod(image, smp, i.cells.zw, i.level) - c) * i.look.w;
         }
     }
     return c;
 }
 
 // The premultiplied pixel, or opacity 0 color 0 where something hides it. In front of a
-// surface at view depth `scene`; on the asked side of the glass.
+// surface at view depth `scene`; `c` is the sprite's own color and cover.
 spmd fn shade(
     i: varying Sprite,
     l: uniform *const data.LightingHeader,
     depth: uniform tex2d<f32>,
-    smp: uniform sampler,
+    c: varying f32x4,
 ) -> varying f32x4
 {
     let q = u32x2(u32(i.clip.x), u32(i.clip.y));
     let scene = l.camera.w / max(load(depth, q), 1.0e-10);
-    let fade = clamp((scene - i.depth) * i.look.x, 0.0, 1.0);
-    let c = picture(i, smp);
+    let fade = clamp((scene - i.look.z) * i.look.x, 0.0, 1.0);
     let a = i.color.w * c.w * fade;
     let hides = a * (1.0 - i.look.y);
     // the fog's own light in front of it counts for as much as it hides
@@ -319,5 +341,33 @@ pub fragment sprite_fs(
     input: Sprite,
 ) -> Pixel
 {
-    return { color = shade(input, l, depth, smp) };
+    return { color = shade(input, l, depth, picture(input, smp)) };
+}
+
+// While no effect has a texture: only having the code for one in the stage costs smoke half as
+// much again, taken or not.
+pub fragment sprite_plain_fs(
+    v: *const pdata.View,
+    slots: *const u32,
+    pages: *const pdata.Page,
+    layers: *const pdata.Layer,
+    motion: *const pdata.Motion,
+    looks: *const pdata.Look,
+    l: *const data.LightingHeader,
+    lights: *const data.Light,
+    counts: *const u32,
+    ids: *const u16,
+    cascades: *const data.Cascade,
+    local: *const data.LocalShadows,
+    shadow: tex2d<f32>,
+    atlas: tex2d<f32>,
+    cmp: sampler,
+    env: tex2d<f32x4>,
+    smp: sampler,
+    volume: tex2d<f32x4>,
+    depth: tex2d<f32>,
+    input: Sprite,
+) -> Pixel
+{
+    return { color = shade(input, l, depth, blob(input)) };
 }
