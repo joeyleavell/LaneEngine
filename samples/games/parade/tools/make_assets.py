@@ -5,11 +5,12 @@
 # Writes (all committed):
 #   assets/figure.glb       the figure of tools/assetc/make_character.py with the clips a character
 #                           needs to be steered: Idle, Walk, Run, Back, Left, Right, Jump, Fall,
-#                           Land, Wave, Aim, Aim up, Aim down and Reload
+#                           Land, Wave, Aim, Aim up, Aim down, Reload and Strike (which goes 0.9 m ahead)
+#   assets/step.wav, hit.wav   a foot down, and a strike that lands
 #   assets/yard.glb         a checkered floor, steps, a ramp, a platform, curbs: a mesh each
 #   scenes/parade.lscene    the yard, a player and a few others
 #   scenes/crowd.lscene     a wide floor, the player and a thousand
-import json, math, os, sys
+import json, math, os, random, struct, sys, wave as wav
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GAME = os.path.dirname(HERE)
@@ -114,6 +115,31 @@ def reload(u):
     return pose(t)
 
 
+def strike(u):
+    """A lunge: a step ahead with the left foot, a punch with the right hand at 0.45, the right foot after it."""
+    go = smooth(u / 0.45)
+    back = smooth((u - 0.6) / 0.4)
+    k = go * (1 - back)
+    t = {}
+    left = max(math.sin(math.pi * min(u / 0.45, 1.0)), 0.0)
+    right = max(math.sin(math.pi * max((u - 0.6) / 0.4, 0.0)), 0.0)
+    t['LeftUpLeg'] = axis(1, 0, 0, -34 * k - 26 * left)
+    t['LeftLeg'] = axis(1, 0, 0, 36 * k + 44 * left)
+    t['LeftFoot'] = axis(1, 0, 0, -4 * k)
+    t['RightUpLeg'] = axis(1, 0, 0, 30 * k - 20 * right)
+    t['RightLeg'] = axis(1, 0, 0, 10 * k + 44 * right)
+    t['RightFoot'] = axis(1, 0, 0, 12 * k)
+    wind = smooth(u / 0.2) * (1 - smooth((u - 0.25) / 0.2))
+    out = smooth((u - 0.25) / 0.2) * (1 - back)
+    t['Spine'] = qmul(axis(0, 1, 0, -22 * wind + 26 * out), axis(1, 0, 0, 12 * k))
+    t['Spine2'] = axis(0, 1, 0, -14 * wind + 18 * out)
+    t['Head'] = axis(0, 1, 0, 28 * wind - 36 * out)
+    t.update(down('Left', 24 * k, 14, 14 + 74 * max(wind, out)))
+    guard = down('Right', -26 * wind, 14, 14 + 90 * wind)
+    t = merge(dict(t, **guard), {'RightArm': axis(0, 1, 0, 82), 'RightForeArm': axis(0, 1, 0, 4)}, out)
+    return pose(t, (0, -0.10 * k, 0.9 * (0.62 * go + 0.38 * back)))
+
+
 CLIPS = [
     mc.CLIPS[0], mc.CLIPS[1], mc.CLIPS[2],
     ('Back', 1.0, lambda u: stride(1.0 - u, 19, (8, 44), 15, 16, -2, 0.010, 8)),
@@ -123,7 +149,28 @@ CLIPS = [
     mc.CLIPS[3],
     ('Aim', 3.0, aim), ('Aim up', 0.1, aim_at(55)), ('Aim down', 0.1, aim_at(-55)),
     ('Reload', 1.6, reload),
+    ('Strike', 0.8, strike),
 ]
+
+# ---------------------------------------------------------------- sounds
+
+
+def sound(path, seconds, pitch, dull, loud):
+    """A thud: a falling tone under noise that dies away."""
+    rate, r = 48000, random.Random(5)
+    out, low, turn = [], 0.0, 0.0
+    for i in range(int(rate * seconds)):
+        t = i / rate
+        low += (r.uniform(-1, 1) - low) * dull
+        turn += TAU * pitch * (0.5 + 0.5 * math.exp(-t * 30)) / rate
+        x = (low * 1.6 * math.exp(-t * 55) + 0.6 * math.sin(turn) * math.exp(-t * 28)) * min(t * 2000, 1.0)
+        out.append(int(max(min(x * loud, 1.0), -1.0) * 32767))
+    with wav.open(path, 'wb') as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(rate)
+        f.writeframes(struct.pack('<%dh' % len(out), *out))
+
 
 # ---------------------------------------------------------------- the yard
 
@@ -269,6 +316,8 @@ def write_scene(path, yard_bounds, wide, others):
 
 if __name__ == '__main__':
     mc.write_character(os.path.join(GAME, 'assets', 'figure.glb'), 0.038, CLIPS)
+    sound(os.path.join(GAME, 'assets', 'step.wav'), 0.16, 95.0, 0.12, 0.5)
+    sound(os.path.join(GAME, 'assets', 'hit.wav'), 0.3, 70.0, 0.4, 0.9)
     b = write_yard(os.path.join(GAME, 'assets', 'yard.glb'))
     write_scene(os.path.join(GAME, 'scenes', 'parade.lscene'), b, False, 12)
     write_scene(os.path.join(GAME, 'scenes', 'crowd.lscene'), b, True, 1000)
