@@ -1,0 +1,271 @@
+// eng.particles.shaders.sort: the sprites a view draws, far to near.
+//
+//   cull      one lane per slot: its key, or NO_KEY when there is no particle or it is
+//             out of view; each workgroup's count
+//   scan      one workgroup: the counts' prefix sum, the total, the indirect arguments
+//   pack      one lane per slot: keys and slots packed together, in slot order
+//   count, digits, scatter   twice, 8 bits of the key each time: a stable radix sort
+//
+// The key is 65535 less the view depth's logarithm (nearly: depth_key) in 16 bits, so ascending is
+// far to near. Everything is a prefix sum, with no order left to the GPU: equal keys stay in slot
+// order and the list is the same on every run and at every lane count.
+
+import eng.particles.data;
+import eng.render.data as scene;
+import eng.render.shaders.culling;
+
+const NEAR: u32 = 0x3D800000;   // the bits of 0.0625
+
+// The key of view depth d: 0 farthest, 65535 nearest. A float's own top bits are its
+// logarithm, with the mantissa for a straight line inside each octave: 4096 steps in each of
+// the 16 octaves from 6.25 cm to 4096 m, and the same key on every device.
+pub spmd fn depth_key(d: varying f32) -> varying u32
+{
+    let bits = bitcast(u32, max(d, 0.0625));
+    return 65535 - min((bits - NEAR) >> 11, u32(65535));
+}
+
+spmd fn outside(p: uniform f32x4, c: varying f32x3, r: varying f32) -> varying bool
+{
+    return dot(p.xyz, c) + p.w < -r;
+}
+
+pub kernel cull(
+    v: *const data.View,
+    pages: []const data.Page,
+    motion: []const data.Motion,
+    looks: []const data.Look,
+    keys: []u32,
+    counts: []u32,   // per data.BLOCK slots
+) grid(1) group(256)
+{
+    group_shared var gangs: [data.BLOCK / 4]u32;
+    if (group_id.x * data.BLOCK >= v.slots) { return; }
+    let i = global_id.x;
+    var key: u32 = data.NO_KEY;
+    if (i < v.slots)
+    {
+        let page = gather(pages, i / data.PAGE);
+        // a slot past the page's births may still hold its last owner's particle
+        let m = motion[i];
+        if (page.source != 0 && i % data.PAGE < page.used && m.life > 0.0)
+        {
+            let shape = scene.unpack_half2(looks[i].size_stretch);
+            let f = culling.frustum_of(v.view_proj, v.size.y);
+            let p = m.position + m.velocity * v.ahead;
+            let r = shape.x * 0.7072 * (1.0 + shape.y);
+            let d = dot(f.depth.xyz, p) + f.depth.w;
+            let out = outside(f.left, p, r)
+                || outside(f.right, p, r)
+                || outside(f.bottom, p, r)
+                || outside(f.top, p, r)
+                || outside(f.near, p, r)
+                || shape.x * f.px_per_unit < v.min_px * max(d, 1.0e-6);
+            if (!out) { key = depth_key(d); }
+        }
+        keys[i] = key;
+    }
+    let n = reduce_add(u32(u1(key != data.NO_KEY)));
+    if (lane_id == 0) { gangs[subgroup_id] = n; }
+    group_barrier();
+    if (subgroup_id == 0)
+    {
+        var total: u32 = 0;
+        for (g in 0..data.BLOCK / lane_count) { total += gangs[g]; }
+        if (lane_id == 0) { counts[group_id.x] = total; }
+    }
+}
+
+pub kernel scan(v: *const data.View, counts: []u32, args: *data.Args) grid(1) group(256)
+{
+    group_shared var gangs: [64]u32;
+    let blocks = (v.slots + data.BLOCK - 1) / data.BLOCK;
+    let per = (blocks + 255) / 256;
+    let first = local_id.x * per;
+    var sum: u32 = 0;
+    for (k in 0..per)
+    {
+        if (first + k < blocks) { sum += gather(counts, first + k); }
+    }
+    let rank = prefix_add(sum);
+    let gang = reduce_add(sum);
+    if (lane_id == 0) { gangs[subgroup_id] = gang; }
+    group_barrier();
+    var before: u32 = 0;
+    var total: u32 = 0;
+    for (g in 0..256 / lane_count)
+    {
+        if (g < subgroup_id) { before += gangs[g]; }
+        total += gangs[g];
+    }
+    var at = before + rank;
+    for (k in 0..per)
+    {
+        if (first + k < blocks)
+        {
+            let c = gather(counts, first + k);
+            scatter(counts, first + k, at);
+            at += c;
+        }
+    }
+    if (subgroup_id == 0 && lane_id == 0)
+    {
+        slice(args, 1)[0] = {
+            sort = u32x3((total + data.SORT_BLOCK - 1) / data.SORT_BLOCK, 1, 1),
+            drawn = total,
+            vertex_count = total * 6,
+            instance_count = 1,
+            first_vertex = 0,
+            first_instance = 0,
+        };
+    }
+}
+
+// (`gather` is a builtin's name.)
+pub kernel pack(
+    v: *const data.View,
+    keys: []const u32,
+    offsets: []const u32,
+    out_keys: []u32,
+    out_slots: []u32,
+) grid(1) group(256)
+{
+    group_shared var gangs: [data.BLOCK / 4]u32;
+    if (group_id.x * data.BLOCK >= v.slots) { return; }
+    let i = global_id.x;
+    var key: u32 = data.NO_KEY;
+    if (i < v.slots) { key = keys[i]; }
+    let one = u32(u1(key != data.NO_KEY));
+    let rank = prefix_add(one);
+    let n = reduce_add(one);
+    if (lane_id == 0) { gangs[subgroup_id] = n; }
+    group_barrier();
+    var at: uniform u32 = offsets[group_id.x];
+    for (g in 0..subgroup_id) { at += gangs[g]; }
+    if (key != data.NO_KEY)
+    {
+        scatter(out_keys, at + rank, key);
+        scatter(out_slots, at + rank, i);
+    }
+}
+
+// How often each digit occurs in each block of 4096 keys: table[digit * 256 + block].
+pub kernel count(
+    args: *const data.Args,
+    keys: []const u32,
+    shift: u32,
+    table: []u32,
+) grid(1) group(256)
+{
+    group_shared var bins: [data.DIGITS]u32;
+    bins[local_id.x] = 0;
+    group_barrier();
+    let n = args.drawn;
+    for (k in 0..data.SORT_BLOCK / 256)
+    {
+        let i = group_id.x * data.SORT_BLOCK + k * 256 + local_id.x;
+        if (i < n)
+        {
+            let d = (keys[i] >> shift) & 255;
+            atomic_add(&bins[d], u32(1), .group, .relaxed);
+        }
+    }
+    group_barrier();
+    let at = local_id.x * data.SORT_BLOCKS + group_id.x;
+    scatter(table, at, bins[local_id.x]);
+}
+
+// One workgroup per digit, one lane per block: the digit's prefix sum over the blocks, in
+// place, and its total.
+pub kernel digits(args: *const data.Args, table: []u32, totals: []u32) grid(1) group(256)
+{
+    group_shared var gangs: [64]u32;
+    let at = group_id.x * data.SORT_BLOCKS + local_id.x;
+    var c: u32 = 0;
+    if (local_id.x < args.sort.x) { c = table[at]; }
+    let rank = prefix_add(c);
+    let gang = reduce_add(c);
+    if (lane_id == 0) { gangs[subgroup_id] = gang; }
+    group_barrier();
+    var before: u32 = 0;
+    var total: u32 = 0;
+    for (g in 0..256 / lane_count)
+    {
+        if (g < subgroup_id) { before += gangs[g]; }
+        total += gangs[g];
+    }
+    if (local_id.x < args.sort.x) { table[at] = before + rank; }
+    if (subgroup_id == 0 && lane_id == 0) { totals[group_id.x] = total; }
+}
+
+// A block's keys to their places. `next` starts at each digit's first place for this block;
+// 256 keys at a time, the gangs in turn give their lanes places and move it on.
+pub kernel scatter_keys(
+    args: *const data.Args,
+    keys: []const u32,
+    slots: []const u32,
+    shift: u32,
+    table: []const u32,
+    totals: []const u32,
+    out_keys: []u32,
+    out_slots: []u32,
+) grid(1) group(256)
+{
+    group_shared var next: [data.DIGITS]u32;
+    group_shared var gangs: [64]u32;
+    let me = local_id.x;
+    // the digits before each digit: the totals' prefix sum
+    let mine = totals[me];
+    let rank0 = prefix_add(mine);
+    let sum0 = reduce_add(mine);
+    if (lane_id == 0) { gangs[subgroup_id] = sum0; }
+    group_barrier();
+    var base: uniform u32 = 0;
+    for (g in 0..subgroup_id) { base += gangs[g]; }
+    next[me] = base + rank0 + gather(table, me * data.SORT_BLOCKS + group_id.x);
+    group_barrier();
+
+    let n = args.drawn;
+    // the lanes before this one, as bits (a shift by the width or more gives 0)
+    let low = (u32(1) << lane_id) - 1;
+    let high = select(lane_id < 32, u32(0), (u32(1) << (lane_id - 32)) - 1);
+    for (k in 0..data.SORT_BLOCK / 256)
+    {
+        let i = group_id.x * data.SORT_BLOCK + k * 256 + me;
+        let on = i < n;
+        var key: u32 = 0;
+        var slot: u32 = 0;
+        if (on) { key = keys[i]; slot = slots[i]; }
+        let d = (key >> shift) & 255;
+        // the gang's lanes with this lane's digit
+        let all_on = ballot(on);
+        var lo: varying u32 = trunc(u32, all_on);
+        var hi: varying u32 = trunc(u32, all_on >> 32);
+        @unroll for (b in 0..8)
+        {
+            let one = ((d >> b) & 1) == 1;
+            let with = ballot(one);
+            let l = trunc(u32, with);
+            let h = trunc(u32, with >> 32);
+            lo &= select(one, l, ~l);
+            hi &= select(one, h, ~h);
+        }
+        let rank = popcount(lo & low) + popcount(hi & high);
+        let same = popcount(lo) + popcount(hi);
+        var at: varying u32 = 0;
+        for (g in 0..256 / lane_count)
+        {
+            if (g == subgroup_id)
+            {
+                if (on) { at = gather(next, d) + rank; }
+                if (on && rank == 0) { scatter(next, d, at + same); }
+            }
+            group_barrier();
+        }
+        if (on)
+        {
+            scatter(out_keys, at, key);
+            scatter(out_slots, at, slot);
+        }
+    }
+}

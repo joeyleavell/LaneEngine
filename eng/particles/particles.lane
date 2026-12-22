@@ -1,0 +1,625 @@
+// eng.particles: GPU particles (docs/particles/DESIGN.md, README.md).
+//
+// This file is the CPU's side: effects, the emitters that run them, and the pool's
+// pages. It decides every birth and never touches a particle. A page (64 slots) belongs
+// to one source (a running layer) until its last birth plus the layer's longest life has
+// passed, so the CPU knows when it is free without asking the GPU, and a full pool is
+// known, and counted, at the birth that does not fit.
+//
+// A frame: begin_frame (how many ticks fit), tick for each (what the GPU needs for it),
+// then gpu.lane's record, or, in tests, the kernels on the CPU.
+
+import std.mem;
+import std.str;
+import eng.particles.data;
+import eng.render.data as scene;
+
+pub const MAX_LAYERS: u32 = 8;   // layers of one effect
+pub const MAX_TICKS: u32 = 4;    // ticks a frame may run
+const NONE: u32 = 0xFFFFFFFF;
+
+// ---------------------------------------------------------------------------
+// Effects
+
+// One layer: the GPU's settings and when it gives birth.
+pub struct LayerDesc
+{
+    row: data.Layer,
+    rate: f32,       // births per second
+    burst: u32,      // births at once, at the start
+    interval: f32,   // seconds between bursts; 0: one
+    delay: f32,      // seconds before anything
+    duration: f32,   // seconds of births; 0: until stopped
+}
+
+pub struct Effect
+{
+    name: [64]u8,
+    name_len: u32,
+    layers: [MAX_LAYERS]LayerDesc,
+    count: u32,
+}
+
+pub fn effect_name(e: *const Effect) -> []const u8 { return e.name[0..u64(e.name_len)]; }
+
+// Standard Particle's settings: a white, soft, camera-facing sprite that fades out.
+pub fn default_layer() -> LayerDesc
+{
+    return {
+        row = {
+            shape = .point,
+            direction = f32x3(0.0, 1.0, 0.0),
+            speed = f32x2(1.0, 1.0),
+            life = f32x2(1.0, 1.0),
+            curl_scale = 1.0,
+            times = f32x4(0.0, 1.0, 1.0, 1.0),
+            sizes = f32x4(1.0),
+            color0 = f32x4(1.0),
+            color1 = f32x4(1.0, 1.0, 1.0, 0.0),
+            color2 = f32x4(1.0, 1.0, 1.0, 0.0),
+            color3 = f32x4(1.0, 1.0, 1.0, 0.0),
+            size = f32x2(0.1, 0.1),
+            columns = 1,
+            soften = 0.2,
+            lit = 1.0,
+            ..
+        },
+        ..
+    };
+}
+
+// ---------------------------------------------------------------------------
+// The system
+
+pub struct Desc
+{
+    // the pool's slots: rounded up to whole pages, at most data.MAX_PARTICLES
+    particles: u32 = 131072,
+    effects: u32 = 256,
+    sources: u32 = 1024,   // running layers
+    seed: u32 = 1,
+}
+
+// Where an emitter is.
+pub struct Placement
+{
+    position: f32x3,
+    rotation: f32x4,   // unit quaternion: the layer's directions turn with it
+    velocity: f32x3,   // what births may inherit
+    tint: f32x3,
+    size: f32 = 1.0,
+    seed: u32 = 0,     // 0: its own
+}
+
+pub fn at(position: f32x3) -> Placement
+{
+    return { position = position, rotation = f32x4(0.0, 0.0, 0.0, 1.0), tint = f32x3(1.0), .. };
+}
+
+// A running effect. The zero handle is none.
+pub struct Emitter { index: u32 = 0, generation: u32 = 0 }
+
+struct EffectSlot
+{
+    name: [64]u8,
+    name_len: u32,
+    count: u32,
+    layers: [MAX_LAYERS]LayerDesc,   // rows are also in System.layers, at index * MAX_LAYERS
+    dropped: u64,
+}
+
+struct SourceSlot
+{
+    live: bool,
+    stopping: bool,   // no more births
+    one_shot: bool,   // its bursts only
+    emitter: u32,
+    effect: u32,
+    layer: u32,       // of the effect
+    ticks: u32,       // lived
+    carry: f32,       // the part of a birth the rate has left over
+    next: u32,        // the next particle's number
+    oldest: u32,      // its pages, oldest first
+    newest: u32,
+    target: f32x3,    // where the emitter was last put
+    row: data.Source,
+}
+
+struct EmitterSlot
+{
+    generation: u32,
+    sources: u32,   // still running or with particles alive
+}
+
+struct PageSlot
+{
+    row: data.Page,
+    next: u32,      // the source's next page
+    expires: u32,   // the tick by which all its particles are dead
+    dirty: bool,
+}
+
+pub struct Stats
+{
+    pages: u32,            // in use
+    page_capacity: u32,
+    sources: u32,
+    born: u64,             // since the start
+    dropped: u64,          // births the full pool or a full table refused
+    dropped_last: u32,     // in the last frame
+    dropped_effect: u32,   // the last effect it happened to (when dropped > 0)
+    refused: u64,          // emitters that found no free source row
+    late: u64,             // ticks skipped because a frame took too long
+}
+
+pub struct System
+{
+    desc: Desc,
+    layers: []data.Layer,
+    layers_version: u32,   // changes when a row does: the GPU's copy is then old
+    effects: []EffectSlot,
+    effect_count: u32,
+    sources: []SourceSlot,
+    source_high: u32,      // rows in use are below
+    emitters: []EmitterSlot,
+    pages: []PageSlot,
+    page_high: u32,
+    page_hint: u32,        // no free page below
+    dirty: []u32,
+    dirty_count: u32,
+    clear: bool,           // the GPU's page table must be zeroed first
+    tick: u32,
+    behind: f64,           // seconds not simulated yet, less than a tick after a frame
+    due: u32,              // ticks left of this frame
+    started: u32,          // emitters so far: their seeds
+    stats: Stats,
+}
+
+pub fn create(arena: *mem.Arena, desc: Desc) -> System
+{
+    let slots = clamp(desc.particles, data.PAGE, data.MAX_PARTICLES);
+    let pages = (slots + data.PAGE - 1) / data.PAGE;
+    var s = System{
+        desc = desc,
+        layers = mem.alloc(arena, data.Layer, u64(desc.effects) * u64(MAX_LAYERS)),
+        effects = mem.alloc(arena, EffectSlot, desc.effects),
+        sources = mem.alloc(arena, SourceSlot, desc.sources),
+        emitters = mem.alloc(arena, EmitterSlot, desc.sources),
+        pages = mem.alloc(arena, PageSlot, pages),
+        dirty = mem.alloc(arena, u32, pages),
+        ..
+    };
+    s.desc.particles = pages * data.PAGE;
+    s.stats.page_capacity = pages;
+    for (k in 0..desc.sources) { s.emitters[k].generation = 1; }
+    reset(&s);
+    return s;
+}
+
+// Everything stops and every page is free: Play, Stop and restart. Effects stay, and the
+// same calls give the same particles again. Handles from before are dead.
+pub fn reset(s: *System)
+{
+    for (k in 0..len(s.sources))
+    {
+        s.sources[k] = { .. };
+        if (s.emitters[k].sources > 0) { s.emitters[k].generation += 1; }
+        s.emitters[k].sources = 0;
+    }
+    for (k in 0..len(s.pages)) { s.pages[k] = { .. }; }
+    s.source_high = 0;
+    s.page_high = 0;
+    s.page_hint = 0;
+    s.dirty_count = 0;
+    s.clear = true;
+    s.tick = 0;
+    s.behind = 0.0;
+    s.due = 0;
+    s.started = 0;
+    s.stats = { page_capacity = trunc(u32, len(s.pages)), .. };
+    for (k in 0..s.effect_count) { s.effects[k].dropped = 0; }
+}
+
+// Adds an effect, or replaces the one of the same name in place (a file edited while it
+// runs: living particles take the new motion and look). -1: the table is full.
+pub fn add_effect(s: *System, e: *const Effect) -> i32
+{
+    var index = find_effect(s, effect_name(e));
+    if (index < 0)
+    {
+        if (s.effect_count == s.desc.effects) { return -1; }
+        index = bitcast(i32, s.effect_count);
+        s.effect_count += 1;
+    }
+    let slot = bitcast(u32, index);
+    let to = &s.effects[slot];
+    to.name = e.name;
+    to.name_len = e.name_len;
+    to.count = min(e.count, MAX_LAYERS);
+    for (k in 0..to.count)
+    {
+        to.layers[k] = e.layers[k];
+        s.layers[slot * MAX_LAYERS + k] = e.layers[k].row;
+    }
+    s.layers_version += 1;
+    return index;
+}
+
+pub fn find_effect(s: *const System, name: []const u8) -> i32
+{
+    for (k in 0..s.effect_count)
+    {
+        let e = &s.effects[k];
+        if (str.equal(e.name[0..u64(e.name_len)], name)) { return bitcast(i32, k); }
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Emitters
+
+fn hash(x: u32) -> u32
+{
+    var h = x * 0x9E3779B1 + 0x7F4A7C15;
+    h = (h ^ (h >> 15)) * 0x85EBCA77;
+    h = (h ^ (h >> 13)) * 0xC2B2AE3D;
+    return h ^ (h >> 16);
+}
+
+fn begin(s: *System, effect: i32, p: Placement, one_shot: bool) -> Emitter
+{
+    if (effect < 0 || bitcast(u32, effect) >= s.effect_count) { return { .. }; }
+    let fx = bitcast(u32, effect);
+    let e = &s.effects[fx];
+    // the emitter's slot, and a source for each layer: all or none
+    var index = NONE;
+    var free: u32 = 0;
+    for (k in 0..trunc(u32, len(s.sources)))
+    {
+        if (index == NONE && s.emitters[k].sources == 0) { index = k; }
+        if (!s.sources[k].live) { free += 1; }
+        if (index != NONE && free >= e.count) { break; }
+    }
+    if (index == NONE || free < e.count || e.count == 0)
+    {
+        s.stats.refused += 1;
+        return { .. };
+    }
+    s.started += 1;
+    let seed = hash(select(p.seed != 0, p.seed, s.started) ^ hash(s.desc.seed));
+    var made: u32 = 0;
+    for (k in 0..trunc(u32, len(s.sources)))
+    {
+        if (made == e.count) { break; }
+        if (s.sources[k].live) { continue; }
+        s.sources[k] = {
+            live = true,
+            one_shot = one_shot,
+            emitter = index,
+            effect = fx,
+            layer = made,
+            oldest = NONE,
+            newest = NONE,
+            target = p.position,
+            row = {
+                position = p.position,
+                previous = p.position,
+                layer = fx * MAX_LAYERS + made,
+                seed = hash(seed + made),
+                rotation = p.rotation,
+                velocity = p.velocity,
+                size = p.size,
+                tint = p.tint,
+                ..
+            },
+            ..
+        };
+        s.source_high = max(s.source_high, k + 1);
+        made += 1;
+    }
+    s.emitters[index].sources = e.count;
+    s.stats.sources += e.count;
+    return { index = index, generation = s.emitters[index].generation };
+}
+
+// Starts effect `effect` (add_effect's index), which runs until its layers' durations end
+// or stop. The zero handle: no such effect, or no free source (Stats.refused).
+pub fn start(s: *System, effect: i32, p: Placement) -> Emitter
+{
+    return begin(s, effect, p, false);
+}
+
+// Fires the effect's bursts once: a hit, a muzzle flash, an explosion. Layers with a rate
+// and a duration run that long; a rate without one gives nothing. False: refused.
+pub fn burst(s: *System, effect: i32, p: Placement) -> bool
+{
+    return begin(s, effect, p, true).generation != 0;
+}
+
+pub fn is_running(s: *const System, h: Emitter) -> bool
+{
+    return h.generation != 0
+        && u64(h.index) < len(s.emitters)
+        && s.emitters[h.index].generation == h.generation
+        && s.emitters[h.index].sources > 0;
+}
+
+// Where the emitter is from the next tick on; its births follow the path in between.
+pub fn move(s: *System, h: Emitter, p: Placement) -> bool
+{
+    if (!is_running(s, h)) { return false; }
+    for (k in 0..s.source_high)
+    {
+        let c = &s.sources[k];
+        if (c.live && c.emitter == h.index)
+        {
+            c.target = p.position;
+            c.row.rotation = p.rotation;
+            c.row.velocity = p.velocity;
+            c.row.size = p.size;
+            c.row.tint = p.tint;
+        }
+    }
+    return true;
+}
+
+// Moves the emitter without a trail of births between.
+pub fn teleport(s: *System, h: Emitter, p: Placement) -> bool
+{
+    if (!move(s, h, p)) { return false; }
+    for (k in 0..s.source_high)
+    {
+        let c = &s.sources[k];
+        if (c.live && c.emitter == h.index) { c.row.position = p.position; }
+    }
+    return true;
+}
+
+// No more births; what lives goes on to its end.
+pub fn stop(s: *System, h: Emitter) -> bool
+{
+    if (!is_running(s, h)) { return false; }
+    for (k in 0..s.source_high)
+    {
+        if (s.sources[k].live && s.sources[k].emitter == h.index) { s.sources[k].stopping = true; }
+    }
+    return true;
+}
+
+// Gone at once, particles too.
+pub fn kill(s: *System, h: Emitter) -> bool
+{
+    if (!is_running(s, h)) { return false; }
+    for (k in 0..s.source_high)
+    {
+        if (s.sources[k].live && s.sources[k].emitter == h.index)
+        {
+            while (s.sources[k].oldest != NONE) { free_oldest(s, k); }
+            free_source(s, k);
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Pages
+
+fn mark(s: *System, page: u32)
+{
+    if (s.pages[page].dirty) { return; }
+    s.pages[page].dirty = true;
+    s.dirty[s.dirty_count] = page;
+    s.dirty_count += 1;
+}
+
+fn free_oldest(s: *System, source: u32)
+{
+    let c = &s.sources[source];
+    let page = c.oldest;
+    c.oldest = s.pages[page].next;
+    if (c.oldest == NONE) { c.newest = NONE; }
+    s.pages[page].row = { .. };
+    mark(s, page);
+    s.page_hint = min(s.page_hint, page);
+    s.stats.pages -= 1;
+    while (s.page_high > 0 && s.pages[s.page_high - 1].row.source == 0) { s.page_high -= 1; }
+}
+
+fn free_source(s: *System, source: u32)
+{
+    let e = &s.emitters[s.sources[source].emitter];
+    e.sources -= 1;
+    if (e.sources == 0) { e.generation += 1; }
+    s.sources[source].live = false;
+    s.stats.sources -= 1;
+    while (s.source_high > 0 && !s.sources[s.source_high - 1].live) { s.source_high -= 1; }
+}
+
+// The lowest free page, or NONE: low pages keep the step's dispatch short.
+fn take_page(s: *System) -> u32
+{
+    let n = trunc(u32, len(s.pages));
+    var k = s.page_hint;
+    while (k < n && s.pages[k].row.source != 0) { k += 1; }
+    s.page_hint = k;
+    if (k == n) { return NONE; }
+    s.page_high = max(s.page_high, k + 1);
+    s.stats.pages += 1;
+    return k;
+}
+
+fn give_birth(s: *System, source: u32, wanted: u32)
+{
+    let c = &s.sources[source];
+    let life = max(s.layers[c.row.layer].life.x, s.layers[c.row.layer].life.y);
+    // (one more: an age is a sum of ticks, and may round to just under its life)
+    let expires = s.tick + u32(ceil(life * data.TICKS_PER_SECOND)) + 1;
+    var left = wanted;
+    while (left > 0)
+    {
+        if (c.newest == NONE || s.pages[c.newest].row.used == data.PAGE)
+        {
+            let page = take_page(s);
+            if (page == NONE) { break; }
+            s.pages[page].row = { source = source + 1, layer = c.row.layer, first = c.next, .. };
+            s.pages[page].next = NONE;
+            if (c.newest == NONE)
+            {
+                c.oldest = page;
+            }
+            else
+            {
+                s.pages[c.newest].next = page;
+            }
+            c.newest = page;
+        }
+        let p = &s.pages[c.newest];
+        let n = min(left, data.PAGE - p.row.used);
+        p.row.born_from = p.row.used;
+        p.row.used += n;
+        p.row.tick = s.tick;
+        p.expires = max(p.expires, expires);
+        if (p.row.born_from == 0) { p.expires = expires; }
+        mark(s, c.newest);
+        c.next += n;
+        left -= n;
+    }
+    c.row.births = wanted - left;
+    c.row.burst = min(c.row.burst, c.row.births);
+    s.stats.born += u64(c.row.births);
+    if (left > 0)
+    {
+        s.stats.dropped += u64(left);
+        s.stats.dropped_last += left;
+        s.stats.dropped_effect = c.effect;
+        s.effects[c.effect].dropped += u64(left);
+    }
+}
+
+// The status line for a full pool or table ("" when nothing was lost in the last frame).
+pub fn full_text(s: *const System, b: *str.Builder)
+{
+    if (s.stats.dropped_last > 0)
+    {
+        let e = &s.effects[s.stats.dropped_effect];
+        str.append(
+            b,
+            f"Particle pool full ({s.desc.particles} slots): {s.stats.dropped_last} births of \"{e.name[0..u64(e.name_len)]}\" dropped; raise the particle budget or lower rates and lives",
+        );
+    }
+}
+
+pub fn effect_dropped(s: *const System, effect: u32) -> u64 { return s.effects[effect].dropped; }
+
+// ---------------------------------------------------------------------------
+// Time
+
+// How many ticks this frame runs: the whole ones in `seconds` and what was left, at most
+// MAX_TICKS (more are skipped and counted). Call tick that many times. Paused: do not call.
+pub fn begin_frame(s: *System, seconds: f64) -> u32
+{
+    let tick = 1.0 / f64(data.TICKS_PER_SECOND);
+    s.stats.dropped_last = 0;
+    s.behind += max(seconds, 0.0);
+    // (a hair more: a frame of exactly one tick always runs one)
+    let whole = u64((s.behind + tick * 1.0e-6) / tick);
+    s.behind = max(s.behind - f64(whole) * tick, 0.0);
+    s.due = trunc(u32, min(whole, u64(MAX_TICKS)));
+    s.stats.late += whole - u64(s.due);
+    return s.due;
+}
+
+// Seconds since the last tick, for data.View.ahead.
+pub fn ahead(s: *const System) -> f32 { return f32(s.behind); }
+
+// What the GPU needs for one tick. The slices are the caller's (upload memory): sources at
+// least Desc.sources long, updates at least the pool's pages.
+pub struct TickData
+{
+    header: []data.TickHeader,   // one
+    sources: []data.Source,
+    updates: []data.PageUpdate,
+}
+
+fn ticks_of(seconds: f32) -> u32 { return u32(round(max(seconds, 0.0) * data.TICKS_PER_SECOND)); }
+
+// Runs one tick on the CPU: ends lives, gives birth, and writes what the GPU needs.
+pub fn tick(s: *System, out: *const TickData)
+{
+    s.tick += 1;
+    let part = 1.0 / f32(max(s.due, 1));   // of the emitters' way left to go
+    if (s.due > 0) { s.due -= 1; }
+    // Free first, so this tick's births find the pages.
+    for (k in 0..s.source_high)
+    {
+        while (s.sources[k].live
+            && s.sources[k].oldest != NONE
+            && s.pages[s.sources[k].oldest].expires < s.tick)
+        {
+            free_oldest(s, k);
+        }
+    }
+    var k: u32 = 0;
+    while (k < s.source_high)
+    {
+        let c = &s.sources[k];
+        if (!c.live) { k += 1; continue; }
+        c.row.previous = c.row.position;
+        c.row.position += (c.target - c.row.position) * part;
+        c.row.births = 0;
+        c.row.burst = 0;
+        c.row.birth_first = c.next;
+        let l = &s.effects[c.effect].layers[c.layer];
+        let delay = ticks_of(l.delay);
+        let length = ticks_of(l.duration);
+        let endless = l.duration <= 0.0;
+        var over = c.stopping;
+        if (!over && c.ticks >= delay)
+        {
+            let t = c.ticks - delay;
+            let every = ticks_of(l.interval);
+            var burst: u32 = 0;
+            if (endless || t < max(length, 1))
+            {
+                if (t == 0 || (every > 0 && t % every == 0 && !(c.one_shot && endless)))
+                {
+                    burst = l.burst;
+                }
+            }
+            var steady: u32 = 0;
+            if ((endless && !c.one_shot) || (!endless && t < length))
+            {
+                let n = c.carry + l.rate * data.TICK;
+                steady = u32(n);
+                c.carry = n - f32(steady);
+            }
+            c.row.burst = burst;
+            if (burst + steady > 0) { give_birth(s, k, burst + steady); }
+            over = select(endless, c.one_shot || (l.rate <= 0.0 && every == 0), t + 1 >= length);
+        }
+        c.ticks += 1;
+        if (over)
+        {
+            c.stopping = true;
+            if (c.oldest == NONE) { free_source(s, k); }
+        }
+        k += 1;
+    }
+    for (i in 0..s.source_high) { out.sources[i] = s.sources[i].row; }
+    for (i in 0..s.dirty_count)
+    {
+        let page = s.dirty[i];
+        s.pages[page].dirty = false;
+        out.updates[i] = { page = page, row = s.pages[page].row };
+    }
+    out.header[0] = {
+        tick = s.tick,
+        pages = s.page_high,
+        updates = s.dirty_count,
+        sources = s.source_high,
+        dt = data.TICK,
+        time = f32(f64(s.tick) / f64(data.TICKS_PER_SECOND)),
+        _pad = u32x2(0),
+    };
+    s.dirty_count = 0;
+}

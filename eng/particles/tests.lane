@@ -1,0 +1,775 @@
+// The particle system on the CPU: the host's pages and births, the same kernels the GPU
+// runs (lane test at 4, 8, 16 and 64 lanes; --gpu runs them on the GPU too), and the sort.
+
+import std.cpu;
+import eng.particles.shaders.sim;
+import eng.particles.shaders.sort;
+import eng.material;
+
+struct Rig
+{
+    pool: cpu.Pool,
+    header: []data.TickHeader,
+    sources: []data.Source,
+    updates: []data.PageUpdate,
+    pages: []data.Page,
+    motion: []data.Motion,
+    looks: []data.Look,
+}
+
+fn rig(arena: *mem.Arena, s: *const System) -> Rig
+{
+    var r = Rig{
+        pool = cpu.create_pool(arena, { threads = 3 }),
+        header = mem.alloc(arena, data.TickHeader, 1),
+        sources = mem.alloc(arena, data.Source, s.desc.sources),
+        updates = mem.alloc(arena, data.PageUpdate, len(s.pages)),
+        pages = mem.alloc(arena, data.Page, len(s.pages)),
+        motion = mem.alloc(arena, data.Motion, s.desc.particles),
+        looks = mem.alloc(arena, data.Look, s.desc.particles),
+    };
+    for (k in 0..len(r.pages)) { r.pages[k] = { .. }; }
+    return r;
+}
+
+fn run(s: *System, r: *Rig, ticks: u32)
+{
+    for (t in 0..ticks)
+    {
+        var out = TickData{ header = r.header, sources = r.sources, updates = r.updates };
+        tick(s, &out);
+        cpu.dispatch(
+            &r.pool,
+            sim.apply_pages,
+            u32(max(r.header[0].updates, 1)),
+            &r.header[0],
+            r.updates,
+            r.pages,
+        );
+        let n = max(r.header[0].pages, 1) * data.PAGE;
+        cpu.dispatch(
+            &r.pool,
+            sim.step,
+            n,
+            &r.header[0],
+            s.layers,
+            r.sources,
+            r.pages,
+            r.motion,
+            r.looks,
+        );
+    }
+}
+
+fn alive(r: *const Rig, k: u32) -> bool
+{
+    let p = r.pages[k / data.PAGE];
+    return p.source != 0 && k % data.PAGE < p.used && r.motion[k].life > 0.0;
+}
+
+fn living(r: *const Rig) -> u32
+{
+    var n: u32 = 0;
+    for (k in 0..trunc(u32, len(r.motion))) { if (alive(r, k)) { n += 1; } }
+    return n;
+}
+
+fn one_layer(name: []const u8, l: LayerDesc) -> Effect
+{
+    var e = Effect{ count = 1, name_len = trunc(u32, len(name)), .. };
+    for (k in 0..len(name)) { e.name[k] = name[k]; }
+    e.layers[0] = l;
+    return e;
+}
+
+test "births at the rate, deaths at the life, and pages that come back"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var s = create(&arena, { particles = 4096, effects = 4, sources = 8, .. });
+    var r = rig(&arena, &s);
+    var l = default_layer();
+    l.rate = 90.0;                  // 1.5 a tick
+    l.row.life = f32x2(0.5, 0.5);   // 30 ticks
+    let e = one_layer("steady", l);
+    let fx = add_effect(&s, &e);
+    let h = start(&s, fx, at(f32x3(0.0)));
+    expect(is_running(&s, h));
+    run(&s, &r, 20);
+    expect(s.stats.born == 30 && living(&r) == 30);
+    run(&s, &r, 60);
+    // steady: half a second of births
+    expect(s.stats.born == 120 && living(&r) >= 44 && living(&r) <= 46);
+    expect(stop(&s, h));
+    run(&s, &r, 32);
+    expect(living(&r) == 0);
+    run(&s, &r, 2);
+    expect(!is_running(&s, h) && s.stats.pages == 0 && s.page_high == 0 && s.stats.sources == 0);
+    expect(s.stats.dropped == 0);
+    expect(!move(&s, h, at(f32x3(1.0))));   // a dead handle
+}
+
+test "a full pool drops the newest births, counts them and names the effect"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var s = create(&arena, { particles = 256, effects = 4, sources = 8, .. });
+    var r = rig(&arena, &s);
+    var l = default_layer();
+    l.burst = 200;
+    l.row.life = f32x2(0.2, 0.2);
+    let e = one_layer("boom", l);
+    let fx = add_effect(&s, &e);
+    expect(begin_frame(&s, 1.0 / 60.0) == 1);
+    expect(burst(&s, fx, at(f32x3(0.0))) && burst(&s, fx, at(f32x3(5.0, 0.0, 0.0))));
+    run(&s, &r, 1);
+    // 200 slots of four pages (56 of the last are its own); none left for the second
+    expect(living(&r) == 200 && s.stats.pages == 4);
+    expect(s.stats.dropped == 200 && s.stats.dropped_last == 200 && effect_dropped(&s, 0) == 200);
+    var text = str.builder(&arena, 256);
+    full_text(&s, &text);
+    let (_, names) = str.find(str.text(&text), "\"boom\"");
+    expect(names);
+    // and it recovers
+    run(&s, &r, 20);
+    expect(living(&r) == 0 && s.stats.pages == 0);
+    expect(begin_frame(&s, 1.0 / 60.0) == 1);
+    expect(burst(&s, fx, at(f32x3(0.0))));
+    run(&s, &r, 1);
+    expect(living(&r) == 200 && s.stats.dropped == 200 && s.stats.dropped_last == 0);
+    // sources: eight, then refused
+    var started: u32 = 0;
+    for (k in 0..12) { if (is_running(&s, start(&s, fx, at(f32x3(0.0))))) { started += 1; } }
+    expect(started == 7 && s.stats.refused == 5);
+}
+
+test "bursts repeat, durations end, one-shots end, delays wait"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var s = create(&arena, { particles = 4096, effects = 4, sources = 8, .. });
+    var r = rig(&arena, &s);
+    var l = default_layer();
+    l.burst = 10;
+    l.interval = 0.25;   // 15 ticks
+    l.delay = 0.1;       // 6 ticks
+    l.duration = 1.0;
+    let a = one_layer("pulse", l);
+    let fx = add_effect(&s, &a);
+    let h = start(&s, fx, at(f32x3(0.0)));
+    run(&s, &r, 6);
+    expect(s.stats.born == 0);
+    run(&s, &r, 1);
+    expect(s.stats.born == 10);
+    run(&s, &r, 200);
+    expect(s.stats.born == 40 && !is_running(&s, h));
+    // endless and steady: burst() fires only the burst
+    var m = default_layer();
+    m.burst = 7;
+    m.rate = 600.0;
+    let b = one_layer("both", m);
+    let both = add_effect(&s, &b);
+    expect(both == 1 && burst(&s, both, at(f32x3(0.0))));
+    run(&s, &r, 100);
+    expect(s.stats.born == 47 && s.stats.sources == 0);
+}
+
+test "motion: gravity, drag to the wind, and the plane"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var s = create(&arena, { particles = 1024, effects = 4, sources = 8, .. });
+    var r = rig(&arena, &s);
+    var l = default_layer();
+    l.burst = 1;
+    l.row.speed = f32x2(3.0, 3.0);
+    l.row.life = f32x2(10.0, 10.0);
+    l.row.gravity = f32x3(0.0, -10.0, 0.0);
+    let e = one_layer("ball", l);
+    expect(burst(&s, add_effect(&s, &e), at(f32x3(0.0, 2.0, 0.0))));
+    run(&s, &r, 30);
+    // semi-implicit Euler: v = 3 - 10 t; y = 2 + 3 t - 5 t (t + dt)
+    expect(abs(r.motion[0].velocity.y + 2.0) < 1.0e-3);
+    expect(abs(r.motion[0].position.y - (2.0 + 1.5 - 5.0 * 0.5 * (0.5 + data.TICK))) < 1.0e-3);
+    reset(&s);
+    for (k in 0..len(r.pages)) { r.pages[k] = { .. }; }
+    l.row.gravity = f32x3(0.0);
+    l.row.drag = 4.0;
+    l.row.wind = f32x3(1.0, 0.0, 0.0);
+    let f = one_layer("ball", l);   // the same name: replaced in place
+    expect(burst(&s, add_effect(&s, &f), at(f32x3(0.0))) && s.effect_count == 1);
+    run(&s, &r, 180);
+    expect(abs(r.motion[0].velocity.x - 1.0) < 1.0e-3 && abs(r.motion[0].velocity.y) < 1.0e-3);
+    reset(&s);
+    for (k in 0..len(r.pages)) { r.pages[k] = { .. }; }
+    l.row.drag = 0.0;
+    l.row.gravity = f32x3(0.0, -10.0, 0.0);
+    l.row.collide = 1;
+    l.row.bounce = 0.5;
+    let g = one_layer("ball", l);
+    expect(burst(&s, add_effect(&s, &g), at(f32x3(0.0, 1.0, 0.0))));
+    var lowest: f32 = 100.0;
+    for (k in 0..240) { run(&s, &r, 1); lowest = min(lowest, r.motion[0].position.y); }
+    expect(lowest > -0.001 && r.motion[0].position.y < 0.1);
+}
+
+test "the look follows the keys, and dead particles stay dead"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var s = create(&arena, { particles = 1024, effects = 4, sources = 8, .. });
+    var r = rig(&arena, &s);
+    var l = default_layer();
+    l.burst = 3;
+    l.row.life = f32x2(1.0, 1.0);
+    l.row.times = f32x4(0.0, 0.5, 1.0, 1.0);
+    l.row.sizes = f32x4(1.0, 3.0, 0.0, 0.0);
+    l.row.color0 = f32x4(4.0, 0.0, 0.0, 0.0);
+    l.row.color1 = f32x4(0.0, 2.0, 0.0, 1.0);
+    l.row.color2 = f32x4(0.0, 2.0, 0.0, 0.0);
+    l.row.color3 = l.row.color2;
+    l.row.size = f32x2(0.5, 0.5);
+    let e = one_layer("keys", l);
+    expect(burst(&s, add_effect(&s, &e), at(f32x3(0.0))));
+    run(&s, &r, 15);   // a quarter: half way to the second key
+    let k = r.looks[2];
+    expect(abs(unpacked(k.size_stretch).x - 1.0) < 0.01);
+    expect(abs(unpacked(k.opacity_frame).x - 0.5) < 0.01);
+    let red = (k.color & 511);
+    let green = ((k.color >> 9) & 511);
+    expect(red > 0 && abs(f32(green) / f32(red) - 0.5) < 0.01);
+    run(&s, &r, 50);
+    expect(living(&r) == 0);
+}
+
+fn half(h: u32) -> f32
+{
+    if ((h & 0x7FFF) < 0x400) { return 0.0; }
+    return bitcast(f32, ((h & 0x8000) << 16) | (((h & 0x7FFF) << 13) + 0x38000000));
+}
+
+fn unpacked(v: u32) -> f32x2 { return f32x2(half(v & 0xFFFF), half(v >> 16)); }
+
+fn wild_layer() -> LayerDesc
+{
+    var l = default_layer();
+    l.rate = 400.0;
+    l.row.shape = .sphere;
+    l.row.extent = f32x3(0.5, 0.0, 0.0);
+    l.row.spread = 1.0;
+    l.row.speed = f32x2(1.0, 4.0);
+    l.row.life = f32x2(0.3, 0.9);
+    l.row.curl = 6.0;
+    l.row.drag = 1.0;
+    l.row.gravity = f32x3(0.0, -3.0, 0.0);
+    // no fade: lane test --gpu allows floats 1e-3 but compares a packed half's bits, and a
+    // GPU's division may round one to its neighbor (the keys test covers fades)
+    l.row.color3 = f32x4(1.0);
+    l.row.color2 = f32x4(1.0);
+    l.row.color1 = f32x4(1.0);
+    return l;
+}
+
+test "a particle depends on the seed and its number, not on its slot"
+{
+    var arena = mem.arena_reserve(1 << 27);
+    defer mem.arena_release(&arena);
+    let e = one_layer("wild", wild_layer());
+    var a = create(&arena, { particles = 2048, effects = 4, sources = 8, seed = 9 });
+    var b = create(&arena, { particles = 4096, effects = 4, sources = 8, seed = 9 });
+    var c = create(&arena, { particles = 2048, effects = 4, sources = 8, seed = 10 });
+    var ra = rig(&arena, &a);
+    var rb = rig(&arena, &b);
+    var rc = rig(&arena, &c);
+    var here = at(f32x3(0.0));
+    here.seed = 77;
+    start(&a, add_effect(&a, &e), here);
+    start(&c, add_effect(&c, &e), here);
+    // in b another emitter takes the low pages first
+    let fx = add_effect(&b, &e);
+    start(&b, fx, at(f32x3(50.0, 0.0, 0.0)));
+    start(&b, fx, here);
+    run(&a, &ra, 50);
+    run(&b, &rb, 50);
+    run(&c, &rc, 50);
+    var same: u32 = 0;
+    var differ: u32 = 0;
+    for (k in 0..a.desc.particles)
+    {
+        if (!alive(&ra, k)) { continue; }
+        let number = ra.pages[k / data.PAGE].first + k % data.PAGE;
+        for (j in 0..b.desc.particles)
+        {
+            let p = rb.pages[j / data.PAGE];
+            if (p.source == 2 && p.first + j % data.PAGE == number && alive(&rb, j))
+            {
+                let x = ra.motion[k];
+                let y = rb.motion[j];
+                expect(x.position.x == y.position.x && x.position.y == y.position.y);
+                expect(x.position.z == y.position.z && x.life == y.life && x.age == y.age);
+                expect(ra.looks[k].color == rb.looks[j].color);
+                same += 1;
+            }
+        }
+        if (ra.motion[k].position.x != rc.motion[k].position.x) { differ += 1; }
+    }
+    expect(same == living(&ra) && same > 150 && differ == same);
+}
+
+test "births follow a moving emitter evenly"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var s = create(&arena, { particles = 1024, effects = 4, sources = 8, .. });
+    var r = rig(&arena, &s);
+    var l = default_layer();
+    l.rate = 600.0;   // ten a tick
+    l.row.speed = f32x2(0.0, 0.0);
+    l.row.life = f32x2(5.0, 5.0);
+    let e = one_layer("trail", l);
+    let h = start(&s, add_effect(&s, &e), at(f32x3(0.0)));
+    for (t in 0..5)
+    {
+        expect(move(&s, h, at(f32x3(f32(t + 1), 0.0, 0.0))));
+        run(&s, &r, 1);
+    }
+    for (k in 0..50) { expect(abs(r.motion[k].position.x - (f32(k) + 0.5) * 0.1) < 1.0e-3); }
+    // two ticks in one frame share the way
+    begin_frame(&s, 2.0 / 60.0);
+    move(&s, h, at(f32x3(7.0, 0.0, 0.0)));
+    run(&s, &r, 2);
+    for (k in 50..70) { expect(abs(r.motion[k].position.x - (f32(k) + 0.5) * 0.1) < 1.0e-3); }
+}
+
+test "ticks are fixed: any frame rate runs the same ones, a long frame loses time and says so"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var s = create(&arena, { particles = 64, effects = 1, sources = 1, .. });
+    var n: u32 = 0;
+    for (k in 0..165) { n += begin_frame(&s, 1.0 / 165.0); }
+    expect(n >= 59 && n <= 60);
+    n = 0;
+    reset(&s);
+    for (k in 0..30) { n += begin_frame(&s, 1.0 / 30.0); }
+    expect(n == 60 && s.stats.late == 0 && ahead(&s) < 1.0e-4);
+    expect(begin_frame(&s, 0.5) == MAX_TICKS && s.stats.late == 26);
+    expect(begin_frame(&s, 0.0) == 0);
+}
+
+test "kill frees the pages at once, and reset starts again the same"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var s = create(&arena, { particles = 2048, effects = 4, sources = 8, .. });
+    var r = rig(&arena, &s);
+    let e = one_layer("wild", wild_layer());
+    let fx = add_effect(&s, &e);
+    let a = start(&s, fx, at(f32x3(0.0)));
+    let b = start(&s, fx, at(f32x3(9.0, 0.0, 0.0)));
+    run(&s, &r, 40);
+    let x = r.motion[100].position;
+    expect(kill(&s, a) && !is_running(&s, a) && is_running(&s, b));
+    run(&s, &r, 1);
+    for (k in 0..len(r.pages)) { expect(r.pages[k].source != 1); }
+    reset(&s);
+    expect(!is_running(&s, b) && s.clear);
+    for (k in 0..len(r.pages)) { r.pages[k] = { .. }; }
+    start(&s, fx, at(f32x3(0.0)));
+    start(&s, fx, at(f32x3(9.0, 0.0, 0.0)));
+    run(&s, &r, 40);
+    let y = r.motion[100].position;
+    expect(x.x == y.x && x.y == y.y && x.z == y.z);
+}
+
+// ---------------------------------------------------------------------------
+// A material library's step: the built-in's parts and a switch
+
+struct Vortex { pull: f32, limit: f32 }
+
+spmd fn vortex(
+    p: varying material.Particle,
+    i: varying material.ParticleInput,
+    v: uniform Vortex,
+) -> varying material.Particle
+{
+    var out = p;
+    out.velocity -= (p.position - i.emitter) * (v.pull * i.dt);
+    out.user = p.user + 1.0;
+    if (p.position.y > v.limit) { out.life = 0.0; }
+    return out;
+}
+
+kernel library_step(
+    h: *const data.TickHeader,
+    layers: []const data.Layer,
+    sources: []const data.Source,
+    pages: []const data.Page,
+    motion: []data.Motion,
+    looks: []data.Look,
+) grid(1) group(64)
+{
+    if (group_id.x >= h.pages) { return; }
+    let page = pages[group_id.x];
+    if (page.source == 0) { return; }
+    let s = &sources[page.source - 1];
+    let l = &layers[s.layer];
+    let at = sim.start(h, l, s, page, motion, looks, global_id.x, local_id.x);
+    var p = sim.look(l, s, sim.move(l, at.particle, at.input), at.input);
+    switch (l.definition)
+    {
+        case 1: { p = vortex(p, at.input, sim.params(Vortex, layers, s.layer)); }
+        default: {}
+    }
+    sim.finish(p, at.live, motion, looks, global_id.x);
+}
+
+test "a definition's update runs on its own layer's pages, keeps its value and can kill"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var s = create(&arena, { particles = 1024, effects = 4, sources = 8, .. });
+    var r = rig(&arena, &s);
+    var e = Effect{ count = 2, .. };
+    var l = default_layer();
+    l.burst = 70;
+    l.row.life = f32x2(5.0, 5.0);
+    l.row.spread = 3.2;
+    e.layers[0] = l;
+    l.row.definition = 1;
+    let v = Vortex{ pull = 0.0, limit = 0.25 };
+    slice(ptr_cast(Vortex, &l.row.params[0]), 1)[0] = v;
+    e.layers[1] = l;
+    expect(burst(&s, add_effect(&s, &e), at(f32x3(0.0))));
+    for (t in 0..30)
+    {
+        var out = TickData{ header = r.header, sources = r.sources, updates = r.updates };
+        tick(&s, &out);
+        cpu.dispatch(
+            &r.pool,
+            sim.apply_pages,
+            u32(max(r.header[0].updates, 1)),
+            &r.header[0],
+            r.updates,
+            r.pages,
+        );
+        cpu.dispatch(
+            &r.pool,
+            library_step,
+            r.header[0].pages * data.PAGE,
+            &r.header[0],
+            s.layers,
+            r.sources,
+            r.pages,
+            r.motion,
+            r.looks,
+        );
+    }
+    var plain: u32 = 0;
+    var custom: u32 = 0;
+    for (k in 0..s.desc.particles)
+    {
+        if (!alive(&r, k)) { continue; }
+        let user = unpacked(r.looks[k].rotation_user).y;
+        if (r.pages[k / data.PAGE].source == 1)
+        {
+            plain += 1;
+            expect(user == 0.0);
+        }
+        else
+        {
+            custom += 1;
+            expect(user == 30.0 && r.motion[k].position.y <= 0.25 + 0.02);
+        }
+    }
+    expect(plain == 70 && custom > 10 && custom < 70);
+}
+
+// ---------------------------------------------------------------------------
+// Culling, packing and sorting
+
+struct Sorter
+{
+    view: []data.View,
+    args: []data.Args,
+    raw: []u32,
+    counts: []u32,
+    table: []u32,
+    totals: []u32,
+    keys0: []u32,
+    keys1: []u32,
+    slots0: []u32,
+    slots1: []u32,
+}
+
+fn sorter(arena: *mem.Arena, n: u32) -> Sorter
+{
+    return {
+        view = mem.alloc(arena, data.View, 1),
+        args = mem.alloc(arena, data.Args, 1),
+        raw = mem.alloc(arena, u32, n),
+        counts = mem.alloc(arena, u32, n / data.BLOCK + 1),
+        table = mem.alloc(arena, u32, data.DIGITS * data.SORT_BLOCKS),
+        totals = mem.alloc(arena, u32, data.DIGITS),
+        keys0 = mem.alloc(arena, u32, n),
+        keys1 = mem.alloc(arena, u32, n),
+        slots0 = mem.alloc(arena, u32, n),
+        slots1 = mem.alloc(arena, u32, n),
+    };
+}
+
+fn sort_round(pool: *cpu.Pool, x: *Sorter, shift: u32, k0: []u32, s0: []u32, k1: []u32, s1: []u32)
+{
+    let lanes = max(x.args[0].sort.x, 1) * 256;
+    cpu.dispatch(pool, sort.count, lanes, &x.args[0], k0, shift, x.table);
+    cpu.dispatch(pool, sort.digits, data.DIGITS * 256, &x.args[0], x.table, x.totals);
+    cpu.dispatch(
+        pool,
+        sort.scatter_keys,
+        lanes,
+        &x.args[0],
+        k0,
+        s0,
+        shift,
+        x.table,
+        x.totals,
+        k1,
+        s1,
+    );
+}
+
+fn sort_all(pool: *cpu.Pool, x: *Sorter)
+{
+    sort_round(pool, x, 0, x.keys0, x.slots0, x.keys1, x.slots1);
+    sort_round(pool, x, 8, x.keys1, x.slots1, x.keys0, x.slots0);
+}
+
+test "the sort is a stable sort, at sizes around a block and with every key equal"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 3 });
+    let sizes: [7]u32 = [0, 1, 255, 4095, 4096, 4097, 9001];
+    var x = sorter(&arena, 9216);
+    let seen = mem.alloc(&arena, u32, 9216);
+    for (z in 0..7)
+    {
+        let n = sizes[z];
+        // few distinct keys (many ties), then all equal for one size
+        for (k in 0..n)
+        {
+            x.keys0[k] = select(
+                z == 3,
+                u32(500),
+                hash(k + bitcast(u32, z) * 77) % select(z == 6, u32(65536), u32(300)),
+            );
+            x.slots0[k] = k;
+            seen[k] = 0;
+        }
+        let first = mem.alloc(&arena, u32, max(n, 1));
+        for (k in 0..n) { first[k] = x.keys0[k]; }
+        x.args[0] = {
+            sort = u32x3((n + data.SORT_BLOCK - 1) / data.SORT_BLOCK, 1, 1),
+            drawn = n,
+            ..
+        };
+        sort_all(&pool, &x);
+        for (k in 0..n)
+        {
+            let slot = x.slots0[k];
+            expect(slot < n && seen[slot] == 0 && first[slot] == x.keys0[k]);
+            seen[slot] = 1;
+            if (k > 0)
+            {
+                expect(x.keys0[k - 1] <= x.keys0[k]);
+                if (x.keys0[k - 1] == x.keys0[k]) { expect(x.slots0[k - 1] < slot); }
+            }
+        }
+    }
+}
+
+fn test_view() -> data.View
+{
+    // at the origin, looking along -z, 90 degrees up and across (camera.perspective's shape)
+    return {
+        view_proj = f32x4x4(
+            f32x4(1.0, 0.0, 0.0, 0.0),
+            f32x4(0.0, -1.0, 0.0, 0.0),
+            f32x4(0.0, 0.0, 0.0, -1.0),
+            f32x4(0.0, 0.0, 0.1, 0.0),
+        ),
+        eye = f32x4(0.0, 0.0, 0.0, 1.0),
+        right = f32x4(1.0, 0.0, 0.0, 0.0),
+        up = f32x4(0.0, 1.0, 0.0, 0.0),
+        size = u32x2(512, 512),
+        ..
+    };
+}
+
+test "a view's list: what is alive and in view, far to near"
+{
+    var arena = mem.arena_reserve(1 << 27);
+    defer mem.arena_release(&arena);
+    var s = create(&arena, { particles = 8192, effects = 4, sources = 8, .. });
+    var r = rig(&arena, &s);
+    var l = wild_layer();
+    l.rate = 0.0;
+    l.burst = 2500;
+    l.row.shape = .box;
+    l.row.extent = f32x3(20.0);
+    l.row.life = f32x2(0.05, 3.0);
+    let e = one_layer("cloud", l);
+    expect(burst(&s, add_effect(&s, &e), at(f32x3(0.0))));
+    run(&s, &r, 60);
+    var x = sorter(&arena, s.desc.particles);
+    x.view[0] = test_view();
+    x.view[0].slots = s.page_high * data.PAGE;
+    let n = x.view[0].slots;
+    cpu.dispatch(&r.pool, sort.cull, n, &x.view[0], r.pages, r.motion, r.looks, x.raw, x.counts);
+    cpu.dispatch(&r.pool, sort.scan, 256, &x.view[0], x.counts, &x.args[0]);
+    cpu.dispatch(&r.pool, sort.pack, n, &x.view[0], x.raw, x.counts, x.keys0, x.slots0);
+    sort_all(&r.pool, &x);
+    let drawn = x.args[0].drawn;
+    var inside: u32 = 0;
+    for (k in 0..n)
+    {
+        if (!alive(&r, k)) { continue; }
+        let p = r.motion[k].position;
+        let radius = unpacked(r.looks[k].size_stretch).x * 0.7072;
+        let d = -p.z;
+        // the side planes' normals are (1, 1) / sqrt 2
+        if (d >= 0.1 - radius
+            && (d - abs(p.x)) * 0.70710678 >= -radius
+            && (d - abs(p.y)) * 0.70710678 >= -radius)
+        {
+            inside += 1;
+        }
+    }
+    expect(drawn == inside && drawn > 100 && drawn < living(&r));
+    expect(x.args[0].vertex_count == drawn * 6 && x.args[0].instance_count == 1);
+    for (k in 0..drawn)
+    {
+        expect(alive(&r, x.slots0[k]));
+        if (k > 0)
+        {
+            let a = -r.motion[x.slots0[k - 1]].position.z;
+            let b = -r.motion[x.slots0[k]].position.z;
+            expect(a >= b * 0.9997);   // a key's step, at most 0.025%
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files
+
+const FIRE: []const u8 =
+    "{\"version\":1,\"layers\":[{\"rate\":60,\"life\":[0.5,1],\"speed\":2,\"shape\":\"disc\",\"radius\":0.3,\"spread\":90,\"plane\":0,\"direction\":[0,2,0],\"texture\":\"a/fire.png\",\"flipbook\":{\"frames\":16,\"columns\":4,\"random\":true},\"over_life\":[{\"color\":[4,2,1],\"opacity\":0.5},{\"at\":0.5,\"size\":2},{\"at\":1,\"opacity\":0}],\"material\":\"vortex\",\"values\":{\"pull\":4,\"glow\":[1,0.5,0.25]}},{\"burst\":20}]}";
+
+test "an effect file: its members, defaults and names"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    let x = &mem.alloc(&arena, Lfx, 1)[0];
+    var why = str.builder(&arena, 512);
+    expect(read_lfx(&arena, FIRE, x, &why) && x.effect.count == 2);
+    let d = &x.effect.layers[0];
+    let l = &d.row;
+    expect(d.rate == 60.0
+        && l.life.x == 0.5
+        && l.life.y == 1.0
+        && l.speed.x == 2.0
+        && l.speed.y == 2.0);
+    expect(l.shape == .disc && abs(l.extent.x - 0.3) < 1.0e-6 && abs(l.spread - 1.5707963) < 1.0e-6);
+    expect(l.collide == 1
+        && l.direction.y == 1.0
+        && l.frames == 16
+        && l.columns == 4
+        && l.random_frame == 1);
+    // keys take what they leave out from the key before, and the last one repeats
+    expect(l.color0.x == 4.0 && l.color0.w == 0.5 && l.color1.x == 4.0 && l.color1.w == 0.5);
+    expect(l.color2.w == 0.0 && l.color3.w == 0.0 && l.color3.x == 4.0);
+    expect(l.sizes.x == 1.0
+        && l.sizes.y == 2.0
+        && l.sizes.z == 2.0
+        && l.times.y == 0.5
+        && l.times.w == 1.0);
+    expect(str.equal(texture_name(&x.names[0]), "a/fire.png"));
+    expect(str.equal(material_name(&x.names[0]), "vortex") && x.names[0].value_count == 2);
+    let e = &x.effect.layers[1];
+    expect(e.burst == 20 && e.rate == 0.0 && e.row.collide == 0 && e.row.life.x == 1.0);
+    expect(x.names[1].material_len == 0);
+}
+
+fn refused(arena: *mem.Arena, layer: []const u8, says: []const u8) -> bool
+{
+    var source = str.builder(arena, 1024);
+    str.append(&source, "{\"version\":1,\"layers\":[{\"rate\":1,");
+    str.append(&source, layer);
+    str.append(&source, "}]}");
+    var why = str.builder(arena, 512);
+    let x = &mem.alloc(arena, Lfx, 1)[0];
+    if (read_lfx(arena, str.text(&source), x, &why)) { return false; }
+    let (_, found) = str.find(str.text(&why), says);
+    return found;
+}
+
+test "an effect file that is wrong is refused, naming the member"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    expect(refused(&arena, "\"colour\":1", "layer 0: \"colour\" is not a member"));
+    expect(refused(&arena, "\"life\":[2,1]", "\"life\" has a wrong type"));
+    expect(refused(&arena, "\"life\":0", "\"life\""));
+    expect(refused(&arena, "\"shape\":\"cube\"", "\"shape\""));
+    expect(refused(&arena, "\"direction\":[0,0,0]", "\"direction\""));
+    expect(refused(&arena, "\"gravity\":[0,1]", "\"gravity\""));
+    expect(refused(&arena, "\"over_life\":[{\"at\":0.5},{\"at\":0.2}]", "\"over_life\""));
+    expect(refused(&arena, "\"over_life\":[{\"alpha\":0.5}]", "\"over_life\""));
+    expect(refused(&arena, "\"shape\":\"box\",\"radius\":1", "a box takes"));
+    expect(refused(&arena, "\"rate\":\"fast\"", "\"rate\""));
+    expect(refused(&arena, "\"flipbook\":{\"columns\":0}", "\"flipbook\""));
+    var why = str.builder(&arena, 512);
+    let x = &mem.alloc(&arena, Lfx, 1)[0];
+    expect(!read_lfx(&arena, "{\"version\":2,\"layers\":[{\"rate\":1}]}", x, &why));
+    expect(!read_lfx(&arena, "{\"version\":1,\"layers\":[]}", x, &why));
+    expect(!read_lfx(&arena, "{\"version\":1,\"layers\":[{}]}", x, &why));
+    expect(!read_lfx(&arena, "{\"version\":1,", x, &why));
+}
+
+struct VortexValues { pull: f32 = 1.0, glow: f32x3 }
+
+fn vortex_library(lib: *material.Library)
+{
+    material.particle(VortexValues, lib, "ash", { .. }, 3);
+    material.particle(VortexValues, lib, "vortex", { .. }, 7);
+    let code: [1]u32 = [0];
+    material.particle_step(lib, code[..], { push_size = 96, .. });
+}
+
+test "a layer finds its definition by name and takes its values"
+{
+    var arena = mem.arena_reserve(1 << 25);
+    defer mem.arena_release(&arena);
+    let l = &mem.alloc(&arena, material.Loaded, 1)[0];
+    let staging = &mem.alloc(&arena, material.Library, 1)[0];
+    expect(material.init_loaded(l, { .. }, false));
+    expect(material.load_entry(l, staging, vortex_library, 1));
+    let x = &mem.alloc(&arena, Lfx, 1)[0];
+    var why = str.builder(&arena, 512);
+    expect(read_lfx(&arena, FIRE, x, &why));
+    expect(bind_definition(x, 0, &l.lib, &why) && bind_definition(x, 1, &l.lib, &why));
+    let row = &x.effect.layers[0].row;
+    expect(row.definition == 7 && row.slot == 2 && x.effect.layers[1].row.definition == 0);
+    let v = slice(ptr_cast(VortexValues, &row.params[0]), 1)[0];
+    expect(v.pull == 4.0 && v.glow.x == 1.0 && v.glow.z == 0.25);
+    set_text(&x.names[0], "vertex");
+    expect(!bind_definition(x, 0, &l.lib, &why) && x.effect.layers[0].row.definition == 0);
+    let (_, says) = str.find(str.text(&why), "no particle material \"vertex\"");
+    expect(says);
+}
+
+fn set_text(n: *LfxNames, s: []const u8)
+{
+    n.material_len = trunc(u32, len(s));
+    for (k in 0..len(s)) { n.material[k] = s[k]; }
+}

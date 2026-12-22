@@ -1,0 +1,376 @@
+// eng.particles.shaders.sim: one tick. A workgroup is a page: 64 particles of one
+// source and so of one layer, whose settings are uniform. The step is made of parts
+// a material library's kernel shares (docs/particles/DESIGN.md §2):
+//
+//     page_of, start (a birth, or the slot as it was), [the definition's spawn],
+//     move, look, [the definition's update], finish
+//
+// Random numbers come from the source's seed and the particle's number, never from
+// its slot, so they do not depend on the pool, the lane count or the GPU's order.
+
+import eng.particles.data;
+import eng.render.data as scene;
+import eng.material;
+
+const TAU: f32 = 6.2831853;
+
+spmd fn mix_bits(x: varying u32) -> varying u32
+{
+    var h = x;
+    h = (h ^ (h >> 16)) * 0x7FEB352D;
+    h = (h ^ (h >> 15)) * 0x846CA68B;
+    return h ^ (h >> 16);
+}
+
+// The k-th random number in [0, 1) of a particle's random bits. Definitions use k >= 32.
+pub spmd fn random(bits: varying u32, k: uniform u32) -> varying f32
+{
+    return f32(mix_bits(bits + k * 0x9E3779B1) >> 8) * (1.0 / 16777216.0);
+}
+
+spmd fn between(range: uniform f32x2, t: varying f32) -> varying f32
+{
+    return range.x + (range.y - range.x) * t;
+}
+
+// ---------------------------------------------------------------------------
+// Curl noise: the cross product of two value noises' gradients, which has no
+// divergence, so particles swirl without gathering.
+
+spmd fn corner(c: varying i32x3, salt: uniform u32) -> varying f32
+{
+    let h = bitcast(u32, c.x) * 0x8DA6B343
+        ^ bitcast(u32, c.y) * 0xD8163841
+        ^ bitcast(u32, c.z) * 0xCB1AB31F;
+    return f32(mix_bits(h ^ salt) >> 8) * (2.0 / 16777216.0) - 1.0;
+}
+
+spmd fn gradient(p: varying f32x3, salt: uniform u32) -> varying f32x3
+{
+    let f = floor(p);
+    let c = i32x3(i32(f.x), i32(f.y), i32(f.z));
+    let t = p - f;
+    let u = t * t * (f32x3(3.0) - t * 2.0);
+    let du = t * (f32x3(1.0) - t) * 6.0;
+    let a = corner(c, salt);
+    let b = corner(c + i32x3(1, 0, 0), salt);
+    let d = corner(c + i32x3(0, 1, 0), salt);
+    let e = corner(c + i32x3(1, 1, 0), salt);
+    let g = corner(c + i32x3(0, 0, 1), salt);
+    let h = corner(c + i32x3(1, 0, 1), salt);
+    let k = corner(c + i32x3(0, 1, 1), salt);
+    let m = corner(c + i32x3(1, 1, 1), salt);
+    // lerps along x at the four edges, then along y, then z
+    let x00 = a + (b - a) * u.x;
+    let x10 = d + (e - d) * u.x;
+    let x01 = g + (h - g) * u.x;
+    let x11 = k + (m - k) * u.x;
+    let y0 = x00 + (x10 - x00) * u.y;
+    let y1 = x01 + (x11 - x01) * u.y;
+    let dx0 = (b - a) + ((e - d) - (b - a)) * u.y;
+    let dx1 = (h - g) + ((m - k) - (h - g)) * u.y;
+    let dy0 = x10 - x00;
+    let dy1 = x11 - x01;
+    return f32x3(
+        (dx0 + (dx1 - dx0) * u.z) * du.x,
+        (dy0 + (dy1 - dy0) * u.z) * du.y,
+        (y1 - y0) * du.z,
+    );
+}
+
+pub spmd fn curl_noise(p: varying f32x3) -> varying f32x3
+{
+    return cross(gradient(p, 0x1B873593), gradient(p + 17.31, 0xE6546B64));
+}
+
+// ---------------------------------------------------------------------------
+// The parts of a step
+
+pub struct Step
+{
+    particle: material.Particle,
+    input: material.ParticleInput,
+    live: bool,   // the slot holds a particle
+}
+
+// This slot's particle: born now, or as the last tick left it.
+pub spmd fn start(
+    h: uniform *const data.TickHeader,
+    l: uniform *const data.Layer,
+    s: uniform *const data.Source,
+    page: uniform data.Page,
+    // (read only, but writable slices: Lane emits another SPIR-V type for a []const one and
+    // passes it a kernel's writable slice as it is, which validation refuses)
+    motion: uniform []data.Motion,
+    looks: uniform []data.Look,
+    slot: varying u32,
+    k: varying u32,   // its place in the page
+) -> varying Step
+{
+    let number = page.first + k;
+    let bits = mix_bits(number * 0x9E3779B1 ^ s.seed);
+    let born = page.tick == h.tick && k >= page.born_from && k < page.used;
+    var p = material.Particle{ .. };
+    var dt: varying f32 = h.dt;
+    if (k < page.used && !born)
+    {
+        let m = gather(motion, slot);
+        p.position = m.position + (s.position - s.previous) * l.follow;
+        p.velocity = m.velocity;
+        p.age = m.age;
+        p.life = m.life;
+        p.user = scene.decode_half(gather(looks, slot).rotation_user >> 16);
+    }
+    if (any(born))
+    {
+        if (born)
+        {
+            let place = number - s.birth_first;
+            // bursts start with the tick; the rest are spread over it and along the path
+            let at = select(
+                place < s.burst,
+                0.0,
+                (f32(place - s.burst) + 0.5) / f32(max(s.births - s.burst, 1)),
+            );
+            dt = h.dt * (1.0 - at);
+            p = birth(l, s, bits, at);
+        }
+    }
+    return {
+        particle = p,
+        input = {
+            emitter = s.position,
+            time = h.time,
+            dt = dt,
+            random = bits,
+            number = number,
+            born = born,
+        },
+        live = p.life > 0.0,
+    };
+}
+
+// A unit vector within `spread` radians of `axis`, evenly over the cap.
+spmd fn cone(
+    axis: varying f32x3,
+    spread: uniform f32,
+    u: varying f32,
+    v: varying f32,
+) -> varying f32x3
+{
+    let c = 1.0 - u * (1.0 - cos(min(spread, 3.14159265)));
+    let r = sqrt(max(1.0 - c * c, 0.0));
+    let helper = select(abs(axis.y) < 0.9, f32x3(0.0, 1.0, 0.0), f32x3(1.0, 0.0, 0.0));
+    let x = normalize(cross(helper, axis));
+    let y = cross(axis, x);
+    return x * (r * cos(v * TAU)) + y * (r * sin(v * TAU)) + axis * c;
+}
+
+spmd fn birth(
+    l: uniform *const data.Layer,
+    s: uniform *const data.Source,
+    bits: varying u32,
+    at: varying f32,
+) -> varying material.Particle
+{
+    let a = random(bits, 0);
+    let b = random(bits, 1);
+    let c = random(bits, 2);
+    var local = f32x3(0.0);
+    var out = f32x3(0.0, 1.0, 0.0);
+    if (l.shape == .sphere)
+    {
+        let y = 1.0 - 2.0 * a;
+        let r = sqrt(max(1.0 - y * y, 0.0));
+        out = f32x3(r * cos(b * TAU), y, r * sin(b * TAU));
+        // between the inner radius `shell` and 1, evenly over the volume
+        let inner = l.shell * l.shell * l.shell;
+        local = out * (l.extent.x * pow(max(inner + (1.0 - inner) * c, 1.0e-9), 1.0 / 3.0));
+    }
+    if (l.shape == .disc)
+    {
+        out = f32x3(cos(b * TAU), 0.0, sin(b * TAU));
+        let inner = l.shell * l.shell;
+        local = out * (l.extent.x * sqrt(inner + (1.0 - inner) * a));
+    }
+    if (l.shape == .box)
+    {
+        local = (f32x3(a, b, c) * 2.0 - 1.0) * l.extent;
+        out = local / max(length(local), 1.0e-6);
+    }
+    let straight = l.direction + (out - l.direction) * l.outward;
+    let axis = straight / max(length(straight), 1.0e-6);
+    let dir = cone(axis, l.spread, random(bits, 3), random(bits, 4));
+    let speed = between(l.speed, random(bits, 5));
+    var p = material.Particle{ .. };
+    p.position = s.previous
+        + (s.position - s.previous) * at
+        + scene.rotate(s.rotation, local * s.size);
+    p.velocity = scene.rotate(s.rotation, dir) * speed + s.velocity * l.inherit;
+    p.age = 0.0;
+    p.life = between(l.life, random(bits, 6));
+    return p;
+}
+
+// The built-in motion over the step's dt, and the end of a life.
+pub spmd fn move(
+    l: uniform *const data.Layer,
+    p: varying material.Particle,
+    i: varying material.ParticleInput,
+) -> varying material.Particle
+{
+    var out = p;
+    var v = p.velocity + l.gravity * i.dt;
+    if (l.curl != 0.0)
+    {
+        let q = p.position * l.curl_scale + f32x3(0.0, i.time * l.curl_speed, 0.0);
+        v += curl_noise(q) * (l.curl * i.dt);
+    }
+    if (l.drag > 0.0) { v = l.wind + (v - l.wind) * exp(-l.drag * i.dt); }
+    out.position = p.position + v * i.dt;
+    if (l.collide == 1)
+    {
+        let under = out.position.y < l.plane && v.y < 0.0;
+        if (under)
+        {
+            out.position.y = l.plane + (l.plane - out.position.y) * l.bounce;
+            v = f32x3(v.x * (1.0 - l.friction), -v.y * l.bounce, v.z * (1.0 - l.friction));
+        }
+    }
+    out.velocity = v;
+    out.age = p.age + i.dt;
+    out.life = select(out.age >= p.life, 0.0, p.life);
+    return out;
+}
+
+spmd fn ramp(t: varying f32, a: uniform f32, b: uniform f32) -> varying f32
+{
+    return clamp((t - a) / max(b - a, 1.0e-5), 0.0, 1.0);
+}
+
+// The built-in look, from the particle's age and random bits.
+pub spmd fn look(
+    l: uniform *const data.Layer,
+    s: uniform *const data.Source,
+    p: varying material.Particle,
+    i: varying material.ParticleInput,
+) -> varying material.Particle
+{
+    var out = p;
+    let t = p.age / max(p.life, 1.0e-6);
+    let a = ramp(t, l.times.x, l.times.y);
+    let b = ramp(t, l.times.y, l.times.z);
+    let c = ramp(t, l.times.z, l.times.w);
+    var color: varying f32x4 = l.color0;
+    color = color + (l.color1 - color) * a;
+    color = color + (l.color2 - color) * b;
+    color = color + (l.color3 - color) * c;
+    var size: varying f32 = l.sizes.x;
+    size = size + (l.sizes.y - size) * a;
+    size = size + (l.sizes.z - size) * b;
+    size = size + (l.sizes.w - size) * c;
+    out.color = color.xyz * s.tint;
+    out.opacity = color.w;
+    out.size = between(l.size, random(i.random, 7)) * size * s.size;
+    out.rotation = between(l.rotation, random(i.random, 8))
+        + between(l.spin, random(i.random, 9)) * p.age;
+    out.stretch = length(p.velocity) * l.stretch / max(out.size, 1.0e-6);
+    out.frame = 0.0;
+    if (l.frames > 1)
+    {
+        let n = f32(l.frames);
+        let begin = select(l.random_frame == 1, floor(random(i.random, 10) * n), 0.0);
+        let at = begin + select(l.fps > 0.0, p.age * l.fps, min(t, 0.99999) * n);
+        out.frame = at - floor(at / n) * n;
+    }
+    return out;
+}
+
+spmd fn pack_rgb9e5(c: varying f32x3) -> varying u32
+{
+    let v = min(max(c, f32x3(0.0)), f32x3(65408.0));
+    let peak = max(v.x, max(v.y, v.z));
+    // the exponent that gives the largest channel nine bits; one more when it rounds up to 512
+    var e = max(bitcast(u32, peak) >> 23, u32(111)) - 111;
+    var scale = bitcast(f32, (151 - e) << 23);
+    if (round(peak * scale) >= 512.0) { e += 1; scale *= 0.5; }
+    let q = round(v * scale);
+    return u32(q.x) | (u32(q.y) << 9) | (u32(q.z) << 18) | (e << 27);
+}
+
+// Writes the particle back (dead ones only as dead). `was`: whether the slot held one.
+pub spmd fn finish(
+    p: varying material.Particle,
+    was: varying bool,
+    motion: uniform []data.Motion,
+    looks: uniform []data.Look,
+    slot: varying u32,
+)
+{
+    if (was)
+    {
+        scatter(
+            motion,
+            slot,
+            { position = p.position, age = p.age, velocity = p.velocity, life = p.life },
+        );
+        scatter(
+            looks,
+            slot,
+            {
+                color = pack_rgb9e5(p.color),
+                opacity_frame = scene.encode_half2(f32x2(clamp(p.opacity, 0.0, 1.0), p.frame)),
+                size_stretch = scene.encode_half2(f32x2(p.size, p.stretch)),
+                rotation_user = scene.encode_half2(f32x2(p.rotation, p.user)),
+            },
+        );
+    }
+}
+
+// A layer's definition parameters as P (its struct in the material library).
+pub spmd fn params(
+    comptime P: type,
+    layers: uniform []const data.Layer,
+    layer: uniform u32,
+) -> uniform P
+{
+    return slice(ptr_cast(P, &layers[layer].params), 1)[0];
+}
+
+// The built-in step: Standard Particle only. A library's kernel has the same parameters
+// and body, with a switch on layers[layer].definition after start (spawn) and look (update).
+pub kernel step(
+    h: *const data.TickHeader,
+    layers: []const data.Layer,
+    sources: []const data.Source,
+    pages: []const data.Page,
+    motion: []data.Motion,
+    looks: []data.Look,
+) grid(1) group(64)
+{
+    if (group_id.x >= h.pages) { return; }
+    let page = pages[group_id.x];
+    if (page.source == 0) { return; }
+    let s = &sources[page.source - 1];
+    let l = &layers[s.layer];
+    let slot = global_id.x;
+    let at = start(h, l, s, page, motion, looks, slot, local_id.x);
+    if (!any(at.live)) { return; }
+    let moved = move(l, at.particle, at.input);
+    finish(look(l, s, moved, at.input), at.live, motion, looks, slot);
+}
+
+// The tick's changed page rows into the page table. Each page is in the list once.
+pub kernel apply_pages(
+    h: *const data.TickHeader,
+    updates: []const data.PageUpdate,
+    pages: []data.Page,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < h.updates)
+    {
+        let u = updates[i];
+        scatter(pages, u.page, u.row);
+    }
+}

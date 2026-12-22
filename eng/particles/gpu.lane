@@ -1,0 +1,481 @@
+// The GPU's side: the pool's buffers and pipelines, and the commands of a frame.
+//
+//     let n = particles.begin_frame(&s, seconds);
+//     particles.record(&g, &s, cmd, slot, n, view);      // ticks, then the sorted list
+//     ... draw: gpu.draw_indirect(dev, cmd, particles.draw_args(&g), 1, 16), with
+//         g.motion, g.looks and particles.sorted(&g) (slots, far to near)
+//
+// The caller owns the device, the command buffer and the frame slots: `slot`'s last
+// submission must be done before record writes its upload memory again.
+
+import std.gpu;
+import eng.particles.shaders.sim;
+import eng.particles.shaders.sort;
+
+// GPU work of record, in order, for timing (record's `stamp`).
+pub enum Phase : u8 { step, cull, sort }
+
+pub struct Gpu
+{
+    dev: *gpu.Device,
+    frames: u32,
+    ok: bool,
+
+    motion: gpu.Buffer,
+    looks: gpu.Buffer,
+    pages: gpu.Buffer,
+    keys: [2]gpu.Buffer,
+    slots: [2]gpu.Buffer,
+    counts: gpu.Buffer,
+    table: gpu.Buffer,
+    totals: gpu.Buffer,
+    args: gpu.Buffer,
+    layers: gpu.Buffer,   // device: copied when a row changes
+    upload: gpu.Buffer,   // per frame slot: MAX_TICKS ticks, the view, the layers
+    slot_bytes: u64,
+    layers_version: u32,
+
+    apply_pages: gpu.Pipeline,
+    step: gpu.Pipeline,
+    cull: gpu.Pipeline,
+    scan: gpu.Pipeline,
+    pack: gpu.Pipeline,
+    count: gpu.Pipeline,
+    digits: gpu.Pipeline,
+    scatter: gpu.Pipeline,
+    custom: gpu.Pipeline,   // a library's step, or none
+}
+
+fn align(n: u64) -> u64 { return (n + 255) & ~u64(255); }
+
+struct Offsets
+{
+    header: u64,
+    sources: u64,
+    updates: u64,
+    tick: u64,   // bytes of one tick
+}
+
+fn offsets_of(s: *const System) -> Offsets
+{
+    let sources = align(size_of(data.TickHeader));
+    let updates = sources + align(u64(s.desc.sources) * size_of(data.Source));
+    return {
+        header = 0,
+        sources = sources,
+        updates = updates,
+        tick = updates + align(len(s.pages) * size_of(data.PageUpdate)),
+    };
+}
+
+fn device_buffer(g: *Gpu, size: u64, name: []const u8) -> gpu.Buffer
+{
+    let (b, e) = gpu.create_buffer(
+        g.dev,
+        {
+            size = size,
+            usage = { storage = 1, indirect = 1, copy_src = 1, copy_dst = 1, .. },
+            name = name,
+            ..
+        },
+    );
+    if (e != .ok) { g.ok = false; }
+    return b;
+}
+
+fn compute(g: *Gpu, code: []const u32, info: gpu.KernelInfo, name: []const u8) -> gpu.Pipeline
+{
+    let (p, e) = gpu.create_compute_pipeline(g.dev, { code = code, info = info, name = name, .. });
+    if (e != .ok) { g.ok = false; }
+    return p;
+}
+
+// The buffers for `s`'s pool and the pipelines. False (gpu.message(dev) says why) when one
+// cannot be made; destroy_gpu then frees what was.
+pub fn create_gpu(dev: *gpu.Device, s: *const System, frames: u32) -> (Gpu, bool)
+{
+    var g = Gpu{ dev = dev, frames = frames, ok = true, .. };
+    let n = u64(s.desc.particles);
+    g.motion = device_buffer(&g, n * size_of(data.Motion), "particle motion");
+    g.looks = device_buffer(&g, n * size_of(data.Look), "particle looks");
+    g.pages = device_buffer(&g, len(s.pages) * size_of(data.Page), "particle pages");
+    for (k in 0..2)
+    {
+        g.keys[k] = device_buffer(&g, n * 4, "particle keys");
+        g.slots[k] = device_buffer(&g, n * 4, "particle slots");
+    }
+    g.counts = device_buffer(
+        &g,
+        u64((s.desc.particles + data.BLOCK - 1) / data.BLOCK) * 4,
+        "particle counts",
+    );
+    g.table = device_buffer(&g, u64(data.DIGITS * data.SORT_BLOCKS) * 4, "particle digits");
+    g.totals = device_buffer(&g, u64(data.DIGITS) * 4, "particle digit totals");
+    g.args = device_buffer(&g, size_of(data.Args), "particle arguments");
+    g.layers = device_buffer(&g, len(s.layers) * size_of(data.Layer), "particle layers");
+    let o = offsets_of(s);
+    g.slot_bytes = o.tick * u64(MAX_TICKS)
+        + align(size_of(data.View))
+        + align(len(s.layers) * size_of(data.Layer));
+    let (upload, e) = gpu.create_buffer(
+        dev,
+        {
+            size = g.slot_bytes * u64(frames),
+            usage = { storage = 1, copy_src = 1, .. },
+            memory = .upload,
+            name = "particle upload",
+            ..
+        },
+    );
+    if (e != .ok) { g.ok = false; }
+    g.upload = upload;
+    g.layers_version = s.layers_version + 1;   // not this one: the first record copies
+    g.apply_pages = compute(
+        &g,
+        gpu.spirv(sim.apply_pages),
+        gpu.kernel_info(sim.apply_pages),
+        "particle pages",
+    );
+    g.step = compute(&g, gpu.spirv(sim.step), gpu.kernel_info(sim.step), "particle step");
+    g.cull = compute(&g, gpu.spirv(sort.cull), gpu.kernel_info(sort.cull), "particle cull");
+    g.scan = compute(&g, gpu.spirv(sort.scan), gpu.kernel_info(sort.scan), "particle scan");
+    g.pack = compute(&g, gpu.spirv(sort.pack), gpu.kernel_info(sort.pack), "particle pack");
+    g.count = compute(
+        &g,
+        gpu.spirv(sort.count),
+        gpu.kernel_info(sort.count),
+        "particle sort count",
+    );
+    g.digits = compute(
+        &g,
+        gpu.spirv(sort.digits),
+        gpu.kernel_info(sort.digits),
+        "particle sort digits",
+    );
+    g.scatter = compute(
+        &g,
+        gpu.spirv(sort.scatter_keys),
+        gpu.kernel_info(sort.scatter_keys),
+        "particle sort scatter",
+    );
+    return (g, g.ok);
+}
+
+// Frees everything. The GPU must be done with it.
+pub fn destroy_gpu(g: *Gpu)
+{
+    let buffers: [15]gpu.Buffer = [
+        g.motion,
+        g.looks,
+        g.pages,
+        g.keys[0],
+        g.keys[1],
+        g.slots[0],
+        g.slots[1],
+        g.counts,
+        g.table,
+        g.totals,
+        g.args,
+        g.layers,
+        g.upload,
+        { .. },
+        { .. },
+    ];
+    for (k in 0..15) { if (buffers[k].handle != 0) { gpu.destroy_buffer(g.dev, buffers[k]); } }
+    let pipelines: [9]gpu.Pipeline = [
+        g.apply_pages,
+        g.step,
+        g.cull,
+        g.scan,
+        g.pack,
+        g.count,
+        g.digits,
+        g.scatter,
+        g.custom,
+    ];
+    for (k in 0..9)
+    {
+        if (pipelines[k].handle != 0) { gpu.destroy_pipeline(g.dev, pipelines[k]); }
+    }
+}
+
+// Bytes of GPU memory the pool takes, the upload memory included.
+pub fn gpu_bytes(g: *const Gpu) -> u64
+{
+    return g.motion.size
+        + g.looks.size
+        + g.pages.size
+        + 2 * (g.keys[0].size + g.slots[0].size)
+        + g.counts.size
+        + g.table.size
+        + g.totals.size
+        + g.args.size
+        + g.layers.size
+        + g.upload.size;
+}
+
+// A material library's step kernel (material.particle_step) in place of the built-in one.
+// Returns the pipeline it replaces (the zero handle: none), for the caller to destroy once no
+// frame in flight uses it; false keeps the one before.
+pub fn set_step(g: *Gpu, code: []const u32, info: gpu.KernelInfo) -> (gpu.Pipeline, bool)
+{
+    let (p, e) = gpu.create_compute_pipeline(
+        g.dev,
+        { code = code, info = info, name = "particle step materials", .. },
+    );
+    if (e != .ok) { return ({ .. }, false); }
+    let before = g.custom;
+    g.custom = p;
+    return (before, true);
+}
+
+// The sorted list: args.drawn slots, far to near.
+pub fn sorted(g: *const Gpu) -> gpu.Buffer { return g.slots[0]; }
+
+// The view record wrote in frame slot `slot`, for the drawing stages (it holds `ahead`).
+pub fn view_buffer(g: *const Gpu, s: *const System, slot: u32) -> gpu.Buffer
+{
+    let at = g.slot_bytes * u64(slot % g.frames) + offsets_of(s).tick * u64(MAX_TICKS);
+    return gpu.range(g.upload, at, size_of(data.View));
+}
+
+// The VkDrawIndirectCommand: six vertices per sprite, one instance.
+pub fn draw_args(g: *const Gpu) -> gpu.Buffer
+{
+    return gpu.range(g.args, offset_of(data.Args, vertex_count), 16);
+}
+
+fn wait_compute(g: *Gpu, cmd: gpu.CommandBuffer)
+{
+    gpu.barrier(
+        g.dev,
+        cmd,
+        [
+            {
+                src_stages = { compute_shader = 1, .. },
+                src_access = { storage_write = 1, .. },
+                dst_stages = { compute_shader = 1, draw_indirect = 1, .. },
+                dst_access = { storage_read = 1, storage_write = 1, indirect_read = 1, .. },
+            },
+        ],
+        [],
+    );
+}
+
+pub struct Timing
+{
+    stamps: gpu.Timestamps,   // or none
+    first: u32,               // record writes first .. first + 3: start, then the end of each Phase
+}
+
+fn stamp(g: *Gpu, cmd: gpu.CommandBuffer, t: Timing, k: u32)
+{
+    if (t.stamps.handle != 0)
+    {
+        gpu.write_timestamp(g.dev, cmd, t.stamps, t.first + k, { all_commands = 1, .. });
+    }
+}
+
+// Records `ticks` ticks (begin_frame's answer) and `view`'s sorted list. Afterwards the
+// list, the particles and draw_args are ready for vertex and fragment stages and an
+// indirect draw.
+pub fn record(
+    g: *Gpu,
+    s: *System,
+    cmd: gpu.CommandBuffer,
+    slot: u32,
+    ticks: u32,
+    view: data.View,
+    timing: Timing,
+)
+{
+    let dev = g.dev;
+    let up = gpu.range(g.upload, g.slot_bytes * u64(slot % g.frames), g.slot_bytes);
+    let o = offsets_of(s);
+    // The tables this frame changes, once last frame's readers are done with them.
+    let view_at = o.tick * u64(MAX_TICKS);
+    let layers_at = view_at + align(size_of(data.View));
+    let reader = gpu.Stages{
+        compute_shader = 1,
+        vertex_shader = 1,
+        fragment_shader = 1,
+        draw_indirect = 1,
+        ..
+    };
+    gpu.barrier(
+        dev,
+        cmd,
+        [
+            {
+                src_stages = reader,
+                src_access = { storage_write = 1, .. },
+                dst_stages = { compute_shader = 1, copy = 1, .. },
+                dst_access = { storage_read = 1, storage_write = 1, copy_write = 1, .. },
+            },
+        ],
+        [],
+    );
+    var copied = false;
+    if (g.layers_version != s.layers_version)
+    {
+        let used = max(u64(s.effect_count) * u64(MAX_LAYERS), 1) * size_of(data.Layer);
+        let staged = gpu.values(dev, gpu.range(up, layers_at, used), data.Layer);
+        for (k in 0..len(staged)) { staged[k] = s.layers[k]; }
+        gpu.copy_buffer(dev, cmd, gpu.range(up, layers_at, used), gpu.range(g.layers, 0, used));
+        g.layers_version = s.layers_version;
+        copied = true;
+    }
+    if (s.clear)
+    {
+        gpu.fill_buffer(dev, cmd, g.pages, 0);
+        s.clear = false;
+        copied = true;
+    }
+    if (copied)
+    {
+        gpu.barrier(
+            dev,
+            cmd,
+            [
+                {
+                    src_stages = { copy = 1, .. },
+                    src_access = { copy_write = 1, .. },
+                    dst_stages = { compute_shader = 1, .. },
+                    dst_access = { storage_read = 1, storage_write = 1, .. },
+                },
+            ],
+            [],
+        );
+    }
+    stamp(g, cmd, timing, 0);
+    for (t in 0..min(ticks, MAX_TICKS))
+    {
+        let base = o.tick * u64(t);
+        let header = gpu.range(up, base, size_of(data.TickHeader));
+        let sources = gpu.range(up, base + o.sources, u64(s.desc.sources) * size_of(data.Source));
+        let updates = gpu.range(up, base + o.updates, len(s.pages) * size_of(data.PageUpdate));
+        var out = TickData{
+            header = gpu.values(dev, header, data.TickHeader),
+            sources = gpu.values(dev, sources, data.Source),
+            updates = gpu.values(dev, updates, data.PageUpdate),
+        };
+        tick(s, &out);
+        let changed = out.header[0].updates;
+        if (changed > 0)
+        {
+            gpu.bind_pipeline(dev, cmd, g.apply_pages);
+            var push = gpu.push_constants(sim.apply_pages, header, updates, g.pages);
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, (changed + 63) / 64, 1, 1);
+            wait_compute(g, cmd);
+        }
+        if (s.page_high > 0)
+        {
+            gpu.bind_pipeline(dev, cmd, select(g.custom.handle != 0, g.custom, g.step));
+            var push = gpu.push_constants(
+                sim.step,
+                header,
+                g.layers,
+                sources,
+                g.pages,
+                g.motion,
+                g.looks,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, s.page_high, 1, 1);
+            wait_compute(g, cmd);
+        }
+    }
+    stamp(g, cmd, timing, 1);
+
+    let v = gpu.range(up, view_at, size_of(data.View));
+    let slots = s.page_high * data.PAGE;
+    gpu.values(dev, v, data.View)[0] = view;
+    gpu.values(dev, v, data.View)[0].slots = slots;
+    gpu.values(dev, v, data.View)[0].ahead = ahead(s);
+    if (slots > 0)
+    {
+        gpu.bind_pipeline(dev, cmd, g.cull);
+        var push = gpu.push_constants(
+            sort.cull,
+            v,
+            g.pages,
+            g.motion,
+            g.looks,
+            g.keys[1],
+            g.counts,
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch(dev, cmd, (slots + data.BLOCK - 1) / data.BLOCK, 1, 1);
+        wait_compute(g, cmd);
+    }
+    gpu.bind_pipeline(dev, cmd, g.scan);
+    var scan_push = gpu.push_constants(sort.scan, v, g.counts, g.args);
+    gpu.push(dev, cmd, scan_push[..]);
+    gpu.dispatch(dev, cmd, 1, 1, 1);
+    wait_compute(g, cmd);
+    if (slots > 0)
+    {
+        gpu.bind_pipeline(dev, cmd, g.pack);
+        var push = gpu.push_constants(sort.pack, v, g.keys[1], g.counts, g.keys[0], g.slots[0]);
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch(dev, cmd, (slots + data.BLOCK - 1) / data.BLOCK, 1, 1);
+        wait_compute(g, cmd);
+    }
+    stamp(g, cmd, timing, 2);
+    if (slots > 0)
+    {
+        let groups = gpu.range(g.args, 0, 12);
+        for (round in u32(0)..2)
+        {
+            let from = round;
+            let to = 1 - round;
+            let shift = round * 8;
+            gpu.bind_pipeline(dev, cmd, g.count);
+            var a = gpu.push_constants(sort.count, g.args, g.keys[from], shift, g.table);
+            gpu.push(dev, cmd, a[..]);
+            gpu.dispatch_indirect(dev, cmd, groups);
+            wait_compute(g, cmd);
+            gpu.bind_pipeline(dev, cmd, g.digits);
+            var b = gpu.push_constants(sort.digits, g.args, g.table, g.totals);
+            gpu.push(dev, cmd, b[..]);
+            gpu.dispatch(dev, cmd, data.DIGITS, 1, 1);
+            wait_compute(g, cmd);
+            gpu.bind_pipeline(dev, cmd, g.scatter);
+            var c = gpu.push_constants(
+                sort.scatter_keys,
+                g.args,
+                g.keys[from],
+                g.slots[from],
+                shift,
+                g.table,
+                g.totals,
+                g.keys[to],
+                g.slots[to],
+            );
+            gpu.push(dev, cmd, c[..]);
+            gpu.dispatch_indirect(dev, cmd, groups);
+            wait_compute(g, cmd);
+        }
+    }
+    gpu.barrier(
+        dev,
+        cmd,
+        [
+            {
+                src_stages = { compute_shader = 1, .. },
+                src_access = { storage_write = 1, .. },
+                dst_stages = {
+                    vertex_shader = 1,
+                    fragment_shader = 1,
+                    draw_indirect = 1,
+                    copy = 1,
+                    ..
+                },
+                dst_access = { storage_read = 1, indirect_read = 1, copy_read = 1, .. },
+            },
+        ],
+        [],
+    );
+    stamp(g, cmd, timing, 3);
+}
