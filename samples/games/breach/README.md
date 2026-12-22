@@ -113,9 +113,14 @@ Before, the frames that held no step stood still, and the editor drew the camera
 
 ![A teammate](docs/teammate.jpg)
 
-*A teammate firing, in a test with scripted players: joining from another window or PC comes with milestone 3 of [the design](../../../docs/networking/DESIGN.md). Until then a Play has one player.*
+*A teammate firing, in a test with scripted players.*
 
-Up to 8 play against the drones together, in one run with one score.
+Up to 8 play against the drones together, in one run with one score. For now all on one PC; other PCs come with milestone 5 of [the design](../../../docs/networking/DESIGN.md).
+
+- **In the editor:** the Players menu in the tool row: how many, who is shown, how bad their connection is, and Open Another Window.
+- **Without it:** `breach.exe --server`, then `breach.exe --join 127.0.0.1:27960` in as many windows as you like.
+
+On a bad connection your own steps and shots lag (turning does not) until milestone 4 brings prediction.
 
 - **Down:** a player whose health is gone is back at the start after 5 seconds, as long as someone stands. With everyone down the run is over, and anyone's R or trigger starts it again. Alone, that is the game as it always was.
 - **Drones** each go after one player, the nearest when they come in, and look again after every shot or when their player goes down.
@@ -155,7 +160,7 @@ Conventions the scene follows:
 
 ## Tests
 
-`lane test src` in this folder: 23 tests at lane counts 4, 8, 16 and 64, about two minutes; `--lanes 8` runs one of them. Every Play in them goes through real packets.
+`lane test src` in this folder: 25 tests at lane counts 4, 8, 16 and 64, about two minutes; `--lanes 8` runs one of them. Every Play in them goes through real packets.
 
 - The rifle: ADS eases in over 120 ms and narrows FOV, sensitivity and speed; the rate is exact and recoil climbs then recovers to its kept part; the first shot is tight, sustained fire and movement bloom it, aiming tightens it; a reload is faster with a round chambered, the magazine goes in part way and nothing fires meanwhile.
 - The camera's frame and `atan2` agree.
@@ -163,13 +168,15 @@ Conventions the scene follows:
 - The ways up, on the balcony's shapes built in code: up the stairs and back down without leaving the ground a single step; up the ramp and down without bouncing off it; a 0.8 m block stops a walk and a jump climbs it, block by block to the balcony; a drop off the edge lands with a cue and a dip that settles, and no damage; drones come over and under a player on the balcony.
 - Smoothness: frames of a 165 Hz display over 120 Hz steps give even camera travel and turn and hold the rifle still in view (and the old way fails both); in the steps themselves, standing does not move the feet, sliding along a wall never bounces off it, and a corner holds the player still.
 - Several players: a second comes in beside the first, is seen and heard shooting, scores for the team and leaves; no friendly fire; one down comes back after 5 s, both down ends the run and either starts it again; a drone keeps its player until they go down.
-- Packets: every shot shows once with six of seven states lost; the fullest yard fits one packet and arrives; 400 packets of random bytes leave everything in range.
+- Packets: every shot shows once with six of seven states lost; the fullest yard fits one packet and arrives; 400 packets of random bytes leave everything in range, and so do nonsense commands from every player.
+- A bad line: two scripted players, 80 ms away with 5% of packets lost, finish wave 1 together, aiming with what their own screens show.
 - The shipped scene: it configures with every template found, the start is clear, a perfect aim clears two waves, and the posed viewmodel sits in front of the eye.
 
 ## Tools
 
 Scripts in [tools](tools) play the game through the editor's pipe, on an editor of their own:
 - `fight.py [SECONDS] [--die] [--balcony]`: an agent's game: aims with `look_to_drone`, aims down the sights, fires in bursts, reloads, and screenshots the moments that matter; it reports where the drones were over or under the player. `--die` stops fighting after wave 1 to check death and restart; `--balcony` walks up the stairs and fights from there. 45 s of play takes about 9 s.
+- `two_players.py [OUT]`: two players in one editor on a poor connection finish wave 1, then `breach.exe` joins from its own window. Prints each one's ping, loss and delay, and saves both views. About 20 s.
 - `feel.py`: the measurements above.
 - `smooth.py`: the frame-rate measurements, in the editor (`play_run` with input) and in `breach.exe --walk`.
 - `breach.exe --hold KEYS --frames N --captures K DIR`: real-time frames with a scripted input (here `primary` to fire, `none` to stand), each of the last K saved; `glow.py DIR ...` measures them.

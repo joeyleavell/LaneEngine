@@ -279,7 +279,7 @@ Anyone with the link can join. Before internet play I would want someone other t
 |---|---|---|
 | 1, **done** | `Net`, `Seat`, `net.Stream`, `Session`; both hosts use it | Every sample's digests and old replays match today's |
 | 2, **done** | Breach split into server and client, solo through memory packets | It plays as now: the feel and smoothness scripts give the same numbers, and no added delay |
-| 3 | UDP on this PC, fake network, `--server`, several clients in the editor | Two players finish a wave at 80 ms and 5% loss; fuzz tests pass; 16 scripted players stay under the bandwidth ceiling |
+| 3, **done** | UDP on this PC, fake network, `--server`, several clients in the editor | Two players finish a wave at 80 ms and 5% loss; fuzz tests pass; 16 scripted players stay under the bandwidth ceiling |
 | 4 | Prediction | Moving and shooting feel immediate at 80 ms, with no visible snapping |
 | 5 | Encryption, join links, play beyond this PC | Noise's published test vectors pass; replayed, altered and spoofed packets are refused |
 
@@ -292,6 +292,20 @@ Anyone with the link can join. Before internet play I would want someone other t
 - **Kept recoil** is the server's, sent apart from the player's own aim. Otherwise the two would both be turning one number, and a late packet would throw the aim off.
 - **Old Breach recordings do not play any more**, since its step changed. Other games' do.
 
-Milestone 3 will feel laggy to move in, though not to aim, until milestone 4. That is expected.
+**Milestone 3 as built** ([lines](../../eng/net/README.md#lines), [sessions](../../eng/game/README.md#more-than-one-player), [tools](../../tools/mcp/README.md#playing-the-game)):
+
+- **Two players finish wave 1 at 80 ms and 5% loss**, as a test and in the editor. Each aims with what their own screen shows. The ping is 97 ms, because packets wait for the next step at both ends. The picture is 42 ms behind the newest state, and 5 to 7 commands of 977 came too late.
+- **Bandwidth:** 16 scripted players with full packets on that line stay within 1.15 MB/s in all (9.2 Mbps). This is a test of the packets, not of a 16-player game. Breach with 8 real players over UDP sent each 20 KB/s (1.3 Mbps in all) and got 6 KB/s from each. They only walked about, so a hard fight costs more; the ceiling for 8 is 4.7 Mbps.
+- **Fuzzing:** random, cut and altered packets to both ends, and nonsense commands to Breach. Only the sender's own line ends.
+
+What differs from the text above:
+
+- The command buffer has no target worked out from jitter. A late command makes it one longer by itself, and the client only ever runs slower, to shorten it.
+- Commands go out every second step, whatever the state's rate is.
+- A different build and a different scene get one message, since both show as the same mismatch.
+- Joining has no proof of address yet. It comes with the encrypted handshake; until then only this PC can join.
+- I did not count bolts again with more players. The cap of 32 keeps the packet small enough whatever the count.
+
+Moving and shooting lag on a bad connection until milestone 4; aiming does not. That is expected.
 
 **Left out:** matchmaking, accounts, a server browser, anti-cheat, relays, voice, text chat, and carrying a match over when the host leaves.
