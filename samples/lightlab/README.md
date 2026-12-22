@@ -4,10 +4,11 @@ Open [LightLab.lproject](LightLab.lproject) in the editor. The startup
 [scene](scenes/lightlab.lscene) has both screen-space effects enabled.
 The model and emissive materials are included. All point lights are neutral.
 
-- Toggle **Screen Space Global Illumination** in Render Settings. Look for
+- In Render Settings, Global Illumination, switch **Diffuse method** between
+  None and Screen Space. Look for
   vermilion and cyan light on the white side walls, steps and chalk spheres.
   Check the occluder edges for leaks.
-- Toggle **Screen Space Reflections**. Look at the halo and colored panels
+- Switch **Specular method** the same way. Look at the halo and colored panels
   reflected in the floor, then compare the chrome sphere and the three pairs
   of satin spheres at roughness 0.09, 0.22 and 0.40.
 - For motion, run the sample viewer. The copper sphere crosses the aisle.

@@ -181,7 +181,7 @@ sun_shadow      graphics   PCSS only, RG8 visibility and width
 shadow_blur     compute    PCSS only, both bilateral filter axes -> R8 visibility
 compose         graphics   G-buffer, shadow atlas or PCSS mask, lights, clusters, AO, environment -> linear HDR
 stochastic_resolve graphics   Quality.stochastic: the sampled lights' history -> added into HDR
-gather_light    compute    Lighting.voxel_gi: the screen probes -> each pixel's diffuse light, before compose
+gather_light    compute    diffuse_gi voxel: the screen probes -> each pixel's diffuse light, before compose
 gi_trace        compute    one diffuse ray per 3x3 pixels, plus receiver normal and depth
 gi_temporal     compute    bilateral filter and temporally accumulate incoming radiance and coverage
 gi_composite    compute    joint bilateral upsample and replace the covered part of diffuse IBL
@@ -644,9 +644,9 @@ mist, the mean of 32 frames, 1080p), 8 px and 128 slices reach 60 dB where 4 px 
 
 ### Screen-space diffuse global illumination
 
-Enable `Lighting.ssgi` for one diffuse bounce. The default is off, and
-`Quality.allow_ssgi` (on from High) must allow it. The editor
-saves the setting as `environment.ssgi`. Press **G** in the sample viewer to
+Set `Lighting.diffuse_gi` to `.screen` for one diffuse bounce. The default is `.none`, and
+`Quality.allow_ssgi` (on from High) must allow it. Scenes save it as
+`environment.diffuse_gi`: `none`, `screen` or `voxel`. Press **G** in the sample viewer to
 toggle it. With the Sponza model installed, compare the same view and run
 the full camera path with these commands.
 
@@ -702,11 +702,11 @@ with AO and SSR and excluded from the sample's SSGI total.
 
 The geometry around the camera as voxels, for rays that leave the screen or pass behind
 something. It is built, traced, lit, and its light is gathered at the screen; with
-`Lighting.voxel_gi` that light is in the frame (see "In the frame"). It is off by default, and then
+`Lighting.diffuse_gi = .voxel` that light is in the frame (see "In the frame"). It is off by default, and then
 has no passes and no memory.
 
 ```
-r.lighting.voxel_gi = true;                      // all of it, in the lit frame
+look.diffuse_gi = .voxel;                        // all of it, in the lit frame (set_lighting)
 render.set_voxel_scene(&r, { on = true, .. });   // build it (a view of it does so by itself)
 render.set_voxel_scene(&r, { on = true, light = true, .. });   // and light it
 render.set_voxel_scene(&r, { on = true, gather = true, .. });  // and gather that light on screen
@@ -911,9 +911,10 @@ rays are done: together 2.0 to 1.0 ms with 50 characters.
 
 #### In the frame
 
-`Lighting.voxel_gi` (saved as `environment.voxel_gi`, off by default; `Quality.allow_voxel_gi`, on
-from High, must allow it) lights the frame with the probes. In the editor: Render Settings, Voxel
-Global Illumination. In the sample: `samples/voxels --view lit --gi --ssgi`.
+`Lighting.diffuse_gi = .voxel` lights the frame with the probes, and with SSGI for what is too small
+for voxels. `Quality.allow_voxel_gi` (on from High) must allow it, or it is `.screen`; without
+`Quality.allow_ssgi` it is the voxels alone, to look at them. In the editor: Render Settings, Global
+Illumination, Diffuse method. In the sample: `samples/voxels --view lit --gi --ssgi`.
 
 - *Diffuse*: `gather_light` writes each pixel's light from the probes, and `compose` takes it
   instead of the environment's, times AO. The pixel averages it over up to 16 frames, each
@@ -945,7 +946,7 @@ Filling the voxels comes on top. This is the first version that looks right, not
 
 ### Stochastic screen-space reflections
 
-Enable `Lighting.ssr` for lit frames (default off; `Quality.allow_ssr`, on from
+Set `Lighting.specular_gi` to `.screen` for lit frames (default `.none`; `Quality.allow_ssr`, on from
 Medium, must allow it). SSR runs after stochastic
 lighting, before after-lighting materials and fog. Tool view passes skip SSR.
 The additional images are allocated on first use and retained. With packed
