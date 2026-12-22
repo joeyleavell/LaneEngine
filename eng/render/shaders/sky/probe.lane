@@ -2,6 +2,7 @@
 // the sun: the same octahedral image and levels as the bake at load (environment.lane) makes.
 //
 //   capture   the sky view into the finest level, blended over time: `kept`, in full floats
+//   shrink    `kept`'s own smaller levels, each the mean of the four texels below
 //   gloss     levels 1 to 4 out of `kept`, GGX for the roughness of each
 //   diffuse   level 5 out of `kept`: spherical harmonics, convolved with the cosine
 //
@@ -12,7 +13,7 @@ import eng.render.data;
 
 pub const PROBE: u32 = 256;
 pub const PROBE_TEXELS: u32 = 65536 + 16384 + 4096 + 1024 + 256 + 64;
-const SH_SAMPLES: u32 = 1024;
+const SH_SAMPLES: u32 = 1024;   // each covers a texel of `kept`'s level 3
 
 // Where level `level` starts in `levels`.
 pub fn probe_level(level: u32) -> u32
@@ -22,10 +23,18 @@ pub fn probe_level(level: u32) -> u32
     return at;
 }
 
+// Texel i's direction. The outermost texels look along the octahedron's edge itself, where the
+// image meets its own mirror: a sampler clamps there, and both sides must have one value.
 spmd fn probe_direction(i: varying u32, side: uniform u32) -> varying f32x3
 {
-    let p = f32x2(f32(i % side), f32(i / side)) + 0.5;
-    return data.unfold_normal(p * (2.0 / f32(side)) - 1.0);
+    let p = (f32x2(f32(i % side), f32(i / side)) + 0.5) * (2.0 / f32(side)) - 1.0;
+    let edge = 1.0 - 1.5 / f32(side);
+    return data.unfold_normal(
+        f32x2(
+            select(abs(p.x) > edge, select(p.x < 0.0, f32(-1.0), f32(1.0)), p.x),
+            select(abs(p.y) > edge, select(p.y < 0.0, f32(-1.0), f32(1.0)), p.y),
+        ),
+    );
 }
 
 spmd fn half4(c: varying f32x3) -> varying u32x2
@@ -34,11 +43,37 @@ spmd fn half4(c: varying f32x3) -> varying u32x2
     return u32x2(data.encode_half2(f32x2(v.x, v.y)), data.encode_half2(f32x2(v.z, 1.0)));
 }
 
-spmd fn kept_at(kept: uniform []const f32x4, dir: varying f32x3) -> varying f32x3
+// `kept`'s level `level` in direction `dir`, between its four nearest texels. Past an edge the
+// octahedron goes on at the same edge, mirrored.
+spmd fn kept_level(
+    kept: uniform []const f32x4,
+    dir: varying f32x3,
+    level: varying u32,
+) -> varying f32x3
 {
-    let n = f32(PROBE);
-    let q = clamp((data.fold_normal(dir) * 0.5 + 0.5) * n, f32x2(0.0), f32x2(n - 1.0));
-    return gather(kept, u32(q.y) * PROBE + u32(q.x)).xyz;
+    let side = PROBE >> level;
+    let first = (PROBE * PROBE - side * side) / 3 * 4;
+    let n = bitcast(i32, side);
+    let q = (data.fold_normal(dir) * 0.5 + 0.5) * f32(side) - 0.5;
+    let low = f32x2(floor(q.x), floor(q.y));
+    let part = q - low;
+    var sum = f32x3(0.0);
+    for (k in 0..4)
+    {
+        let dx = k & 1;
+        let dy = k >> 1;
+        var x = i32(low.x) + dx;
+        var y = i32(low.y) + dy;
+        let out_x = x < 0 || x >= n;
+        let out_y = y < 0 || y >= n;
+        let near_x = clamp(x, 0, n - 1);
+        let near_y = clamp(y, 0, n - 1);
+        x = select(out_y, n - 1 - near_x, near_x);
+        y = select(out_x, n - 1 - near_y, near_y);
+        let w = select(dx == 1, part.x, 1.0 - part.x) * select(dy == 1, part.y, 1.0 - part.y);
+        sum += gather(kept, first + bitcast(u32, y) * side + bitcast(u32, x)).xyz * w;
+    }
+    return sum;
 }
 
 pub kernel capture(
@@ -57,9 +92,22 @@ pub kernel capture(
     scatter(levels, i, half4(c));
 }
 
-pub kernel gloss(kept: []const f32x4, levels: []u32x2, level: u32, first: u32) grid(1) group(64)
+pub kernel shrink(kept: []f32x4, level: u32, from: u32, first: u32) grid(1) group(64)
 {
     let i = global_id.x;
+    let side = PROBE >> level;
+    let at = from + (i / side) * 2 * (side * 2) + (i % side) * 2;
+    let sum = gather(kept, at)
+        + gather(kept, at + 1)
+        + gather(kept, at + side * 2)
+        + gather(kept, at + side * 2 + 1);
+    scatter(kept, first + i, sum * 0.25);
+}
+
+// Each sample reads the level whose texels cover about its share of the lobe: read from the
+// finest, the sun's glow would show once for every sample that hits it.
+spmd fn glossy(kept: uniform []const f32x4, level: uniform u32, i: varying u32) -> varying f32x3
+{
     let n = probe_direction(i, PROBE >> level);
     let up = select(abs(n.y) < 0.99, f32x3(0.0, 1.0, 0.0), f32x3(1.0, 0.0, 0.0));
     let t = normalize(cross(up, n));
@@ -73,23 +121,47 @@ pub kernel gloss(kept: []const f32x4, levels: []u32x2, level: u32, first: u32) g
     {
         let u = (f32(k) + 0.5) / f32(count);
         let turn = f32(k) * 2.39996323;
-        let z = 2.0 * (1.0 - u) / (1.0 + (a2 - 1.0) * u) - 1.0;
+        let c2 = (1.0 - u) / (1.0 + (a2 - 1.0) * u);
+        let z = 2.0 * c2 - 1.0;
         if (z > 0.0)
         {
             let side = sqrt(max(1.0 - z * z, 0.0));
             let dir = n * z + (t * cos(turn) + b * sin(turn)) * side;
-            total += kept_at(kept, dir) * z;
+            // the sample's solid angle, 4 / (count D), in texels of the finest level
+            let d = c2 * (a2 - 1.0) + 1.0;
+            let texels = d * d / (a2 * f32(count)) * f32(PROBE * PROBE);
+            let lod = clamp(log(texels) * 0.72134752 + 1.0, 0.0, 4.999);
+            let fine = u32(lod);
+            let a = kept_level(kept, dir, fine);
+            total += (a + (kept_level(kept, dir, fine + 1) - a) * (lod - f32(fine))) * z;
             weight += z;
         }
     }
-    scatter(levels, first + i, half4(total / max(weight, 1.0e-6)));
+    return total / max(weight, 1.0e-6);
 }
 
-// One group: each invocation projects its share of the directions, then makes its own texel
-// of the 8 x 8.
-pub kernel diffuse(kept: []const f32x4, levels: []u32x2, first: u32) grid(1) group(64)
+pub kernel gloss(kept: []const f32x4, levels: []u32x2, level: u32, first: u32) grid(1) group(64)
 {
-    group_shared var parts: [9 * 16]f32x3;   // per gang
+    scatter(levels, first + global_id.x, half4(glossy(kept, level, global_id.x)));
+}
+
+// Light over the sphere as spherical harmonics up to L2, without the basis constants.
+struct Harmonics
+{
+    c0: f32x3,
+    x: f32x3,
+    y: f32x3,
+    z: f32x3,
+    xy: f32x3,
+    yz: f32x3,
+    xz: f32x3,
+    yy: f32x3,
+    xx: f32x3,
+}
+
+// The gang's share of the directions, projected.
+spmd fn project(kept: uniform []const f32x4, first: varying u32) -> uniform Harmonics
+{
     var c0 = f32x3(0.0);
     var c1 = f32x3(0.0);
     var c2 = f32x3(0.0);
@@ -101,8 +173,8 @@ pub kernel diffuse(kept: []const f32x4, levels: []u32x2, first: u32) grid(1) gro
     var c8 = f32x3(0.0);
     for (k in u32(0)..SH_SAMPLES / 64)
     {
-        let d = spread(k * 64 + local_id.x, SH_SAMPLES);
-        let c = kept_at(kept, d);
+        let d = spread(k * 64 + first, SH_SAMPLES);
+        let c = kept_level(kept, d, 3);
         c0 += c;
         c1 += c * d.x;
         c2 += c * d.y;
@@ -113,44 +185,68 @@ pub kernel diffuse(kept: []const f32x4, levels: []u32x2, first: u32) grid(1) gro
         c7 += c * (3.0 * d.y * d.y - 1.0);
         c8 += c * (d.x * d.x - d.z * d.z);
     }
-    let s0 = reduce_add(c0);
-    let s1 = reduce_add(c1);
-    let s2 = reduce_add(c2);
-    let s3 = reduce_add(c3);
-    let s4 = reduce_add(c4);
-    let s5 = reduce_add(c5);
-    let s6 = reduce_add(c6);
-    let s7 = reduce_add(c7);
-    let s8 = reduce_add(c8);
+    return {
+        c0 = reduce_add(c0),
+        x = reduce_add(c1),
+        y = reduce_add(c2),
+        z = reduce_add(c3),
+        xy = reduce_add(c4),
+        yz = reduce_add(c5),
+        xz = reduce_add(c6),
+        yy = reduce_add(c7),
+        xx = reduce_add(c8),
+    };
+}
+
+// A gang's share of the diffuse light on normal `n`. Each band's basis constants squared times
+// 4 pi, times the cosine's share of the band (1, 2/3, 1/4): a mean of light that is the same
+// all around comes out as it is.
+spmd fn convolved(h: uniform Harmonics, n: varying f32x3) -> varying f32x3
+{
+    return h.c0
+        + (h.x * n.x + h.y * n.y + h.z * n.z) * 2.0
+        + (h.xy * (n.x * n.y) + h.yz * (n.y * n.z) + h.xz * (n.x * n.z)) * 3.75
+        + h.yy * ((3.0 * n.y * n.y - 1.0) * 0.3125)
+        + h.xx * ((n.x * n.x - n.z * n.z) * 0.9375);
+}
+
+// One group: each invocation projects its share of the directions, then makes its own texel
+// of the 8 x 8.
+pub kernel diffuse(kept: []const f32x4, levels: []u32x2, first: u32) grid(1) group(64)
+{
+    group_shared var parts: [9 * 16]f32x3;   // per gang
+    let mine = project(kept, local_id.x);
     if (lane_id == 0)
     {
         let at = subgroup_id * 9;
-        parts[at] = s0;
-        parts[at + 1] = s1;
-        parts[at + 2] = s2;
-        parts[at + 3] = s3;
-        parts[at + 4] = s4;
-        parts[at + 5] = s5;
-        parts[at + 6] = s6;
-        parts[at + 7] = s7;
-        parts[at + 8] = s8;
+        parts[at] = mine.c0;
+        parts[at + 1] = mine.x;
+        parts[at + 2] = mine.y;
+        parts[at + 3] = mine.z;
+        parts[at + 4] = mine.xy;
+        parts[at + 5] = mine.yz;
+        parts[at + 6] = mine.xz;
+        parts[at + 7] = mine.yy;
+        parts[at + 8] = mine.xx;
     }
     group_barrier();
     let n = probe_direction(local_id.x, 8);
-    // Each band's basis constants squared times 4 pi, times the cosine's share of the band
-    // (1, 2/3, 1/4): a mean of light that is the same all around comes out as it is.
     var sum = f32x3(0.0);
     for (g in 0..64 / lane_count)
     {
         let at = g * 9;
-        sum += parts[at]
-            + (parts[at + 1] * n.x + parts[at + 2] * n.y + parts[at + 3] * n.z) * 2.0
-            + (parts[at + 4] * (n.x * n.y)
-                + parts[at + 5] * (n.y * n.z)
-                + parts[at + 6] * (n.x * n.z))
-                * 3.75
-            + parts[at + 7] * ((3.0 * n.y * n.y - 1.0) * 0.3125)
-            + parts[at + 8] * ((n.x * n.x - n.z * n.z) * 0.9375);
+        let h = Harmonics{
+            c0 = parts[at],
+            x = parts[at + 1],
+            y = parts[at + 2],
+            z = parts[at + 3],
+            xy = parts[at + 4],
+            yz = parts[at + 5],
+            xz = parts[at + 6],
+            yy = parts[at + 7],
+            xx = parts[at + 8],
+        };
+        sum += convolved(h, n);
     }
     scatter(levels, first + local_id.x, half4(max(sum / f32(SH_SAMPLES), f32x3(0.0))));
 }

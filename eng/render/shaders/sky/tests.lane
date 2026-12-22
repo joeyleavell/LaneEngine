@@ -74,10 +74,14 @@ test "a blue noon sky, a red sunset, a dark night, and the light left by the air
     dirs[3] = f32x4(0.0, 1.0, 0.0, 1.0);                       // the sun's light at the zenith
     dirs[4] = f32x4(0.0, -0.05, 0.0, 1.0);                     // below the horizon
 
-    var noon = earth(1.2);
-    let t = make_tables(&pool, &noon);   // the same for any sun
-    let a = make_view(&pool, &noon, t);
-    cpu.dispatch(&pool, look, 64, &noon, t.trans, a, smp, dirs, out);
+    // (from the arena: `lane test --gpu` hands the GPU the pointer)
+    let day = mem.alloc(&arena, data.Sky, 3);
+    day[0] = earth(1.2);
+    day[1] = earth(0.01);
+    day[2] = earth(-0.3);
+    let t = make_tables(&pool, &day[0]);   // the same for any sun
+    let a = make_view(&pool, &day[0], t);
+    cpu.dispatch(&pool, look, 64, &day[0], t.trans, a, smp, dirs, out);
     let zenith = out[0];
     expect(zenith.z > 2.0 * zenith.x && zenith.z > zenith.y && zenith.y > zenith.x);
     // a clear zenith is a few thousand nits under 128,000 lux
@@ -87,15 +91,13 @@ test "a blue noon sky, a red sunset, a dark night, and the light left by the air
     expect(abs(out[3].x - 0.936) < 0.004 && abs(out[3].z - 0.759) < 0.004);
     expect(out[4].x == 0.0);
 
-    var dusk = earth(0.01);
-    let b = make_view(&pool, &dusk, t);
-    cpu.dispatch(&pool, look, 64, &dusk, t.trans, b, smp, dirs, out);
+    let b = make_view(&pool, &day[1], t);
+    cpu.dispatch(&pool, look, 64, &day[1], t.trans, b, smp, dirs, out);
     expect(out[1].x > 1.5 * out[1].z && out[1].x > 4.0 * out[2].x);
     expect(out[0].z > out[0].x && out[0].y < 0.2 * zenith.y);
 
-    var night = earth(-0.3);
-    let c = make_view(&pool, &night, t);
-    cpu.dispatch(&pool, look, 64, &night, t.trans, c, smp, dirs, out);
+    let c = make_view(&pool, &day[2], t);
+    cpu.dispatch(&pool, look, 64, &day[2], t.trans, c, smp, dirs, out);
     expect(out[0].y < 1.0e-4 * zenith.y && out[0].y >= 0.0);
 }
 
@@ -105,14 +107,119 @@ fn level_texel(levels: []const u32x2, i: u32) -> f32
     return bitcast(f32, (((h >> 10) + 112) << 23) | ((h & 1023) << 13));
 }
 
+// `gloss` and `diffuse`, but in floats: `lane test --gpu` compares packed halves to the last bit.
+kernel gloss_light(kept: []const f32x4, level: u32, out: []f32x4) grid(1) group(64)
+{
+    out[global_id.x] = f32x4(glossy(kept, level, global_id.x), 1.0);
+}
+
+fn shrink_all(pool: *cpu.Pool, kept: []f32x4)
+{
+    for (level in u32(1)..6)
+    {
+        let side = PROBE >> level;
+        cpu.dispatch(
+            pool,
+            shrink,
+            side * side,
+            kept,
+            level,
+            probe_level(level - 1),
+            probe_level(level),
+        );
+    }
+}
+
+test "a small bright glow is one smooth spot in a rough reflection, without copies of itself"
+{
+    var arena = mem.arena_reserve(16 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 4 });
+    let kept = mem.alloc(&arena, f32x4, u64(PROBE_TEXELS));
+    let light = mem.alloc(&arena, f32x4, 64 * 64);
+    for (y in u32(0)..PROBE)
+    {
+        for (x in u32(0)..PROBE)
+        {
+            let glow = x >= 124 && x < 132 && y >= 124 && y < 132;   // around +z
+            kept[y * PROBE + x] = f32x4(f32x3(select(glow, f32(1000.0), f32(1.0))), 1.0);
+        }
+    }
+    shrink_all(&pool, kept);
+    for (level in u32(2)..4)
+    {
+        let side = PROBE >> level;
+        cpu.dispatch(&pool, gloss_light, side * side, kept, level, light);
+        let half = side / 2;
+        let peak = light[half * side + half].x;
+        // Outward along the map's axis it only ever gets darker, and a quarter turn around the
+        // glow is the same light.
+        var last = peak;
+        for (x in half..side)
+        {
+            let c = light[half * side + x].x;
+            expect(c <= last + 0.02 * peak);
+            let turned = light[x * side + (side - 1 - half)].x;
+            expect(abs(c - turned) < 0.05 * peak);
+            last = c;
+        }
+        // Texels that meet over the image's edge are the same: no seam.
+        for (y in u32(0)..side)
+        {
+            let c = light[y * side + side - 1].x;
+            expect(abs(c - light[(side - 1 - y) * side + side - 1].x) < 0.002 * c);
+        }
+    }
+}
+
+kernel diffuse_light(kept: []const f32x4, out: []f32x4) grid(1) group(64)
+{
+    group_shared var parts: [9 * 16]f32x3;   // per gang
+    let mine = project(kept, local_id.x);
+    if (lane_id == 0)
+    {
+        let at = subgroup_id * 9;
+        parts[at] = mine.c0;
+        parts[at + 1] = mine.x;
+        parts[at + 2] = mine.y;
+        parts[at + 3] = mine.z;
+        parts[at + 4] = mine.xy;
+        parts[at + 5] = mine.yz;
+        parts[at + 6] = mine.xz;
+        parts[at + 7] = mine.yy;
+        parts[at + 8] = mine.xx;
+    }
+    group_barrier();
+    let n = probe_direction(local_id.x, 8);
+    var sum = f32x3(0.0);
+    for (g in 0..64 / lane_count)
+    {
+        let at = g * 9;
+        let h = Harmonics{
+            c0 = parts[at],
+            x = parts[at + 1],
+            y = parts[at + 2],
+            z = parts[at + 3],
+            xy = parts[at + 4],
+            yz = parts[at + 5],
+            xz = parts[at + 6],
+            yy = parts[at + 7],
+            xx = parts[at + 8],
+        };
+        sum += convolved(h, n);
+    }
+    out[global_id.x] = f32x4(sum / f32(SH_SAMPLES), 1.0);
+}
+
 test "the probe's levels: light that is even stays so, and a cosine's share of a gradient is 2/3"
 {
     var arena = mem.arena_reserve(16 << 20);
     defer mem.arena_release(&arena);
     var pool = cpu.create_pool(&arena, { threads = 4 });
-    let kept = mem.alloc(&arena, f32x4, u64(PROBE) * u64(PROBE));
+    let kept = mem.alloc(&arena, f32x4, u64(PROBE_TEXELS));
     let levels = mem.alloc(&arena, u32x2, u64(PROBE_TEXELS));
-    for (i in 0..len(kept)) { kept[i] = f32x4(3.0, 3.0, 3.0, 1.0); }
+    for (i in 0..PROBE * PROBE) { kept[i] = f32x4(3.0, 3.0, 3.0, 1.0); }
+    shrink_all(&pool, kept);
     cpu.dispatch(&pool, gloss, 32 * 32, kept, levels, 3, probe_level(3));
     cpu.dispatch(&pool, diffuse, 64, kept, levels, probe_level(5));
     for (i in u32(0)..1024) { expect(abs(level_texel(levels, probe_level(3) + i) - 3.0) < 0.01); }
@@ -130,9 +237,11 @@ test "the probe's levels: light that is even stays so, and a cosine's share of a
             kept[y * PROBE + x] = f32x4(f32x3(2.0 + d.z), 1.0);
         }
     }
-    cpu.dispatch(&pool, diffuse, 64, kept, levels, probe_level(5));
+    shrink_all(&pool, kept);
+    let light = mem.alloc(&arena, f32x4, 64);
+    cpu.dispatch(&pool, diffuse_light, 64, kept, light);
     // the texel nearest the middle looks along (1, 1, 6) / 8 folded: z = 0.75 of the square's
     let n = normalize(f32x3(0.125, 0.125, 0.75));
-    let got = level_texel(levels, probe_level(5) + 4 * 8 + 4);
+    let got = light[4 * 8 + 4].x;
     expect(abs(got - (2.0 + n.z * 2.0 / 3.0)) < 0.02);
 }

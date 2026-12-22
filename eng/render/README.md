@@ -782,8 +782,9 @@ the atmosphere. Rayleigh scattering, Mie scattering and ozone are Earth's, times
 - **Air** (`sky_air`): light and transmittance in front of things, 32 x 32 x 32 out to 32 km,
   every frame. `air_distance` scales how much air there is.
 - **Light** (`sky_light`): the sky in a 256-square octahedral probe, blended over time on the
-  GPU. Each update makes the glossy levels from the blended image, and the diffuse level by
-  projecting it into spherical harmonics (L2) and convolving with the cosine. It stops 1.5 s
+  GPU. Each update halves the blended image down to 8 x 8, then filters the glossy levels
+  with GGX samples that each read the size covering their share of the lobe (from the finest,
+  the sun's glow showed once per sample), and makes the diffuse level by projecting it into spherical harmonics (L2) and convolving with the cosine. It stops 1.5 s
   after the last change. SSR, SSGI, glass, particles and fog read this probe.
 - **Composition** (`sky_apply`): the sky, the sun's disk and the air go over the opaque scene
   after lighting and before the froxel fog, so the fog lies on top with its own transmittance.
@@ -798,7 +799,7 @@ On an RX 7900 XTX (`--project samples/sky/Sky.lproject`, median ms):
 | --- | --- | --- | --- |
 | View | 0 | 0.018 | 0.018 |
 | Air | 0.025 | 0.024 | 0.024 |
-| Light | 0 | 0.053 | 0.054 |
+| Light | 0 | 0.112 | 0.115 |
 | Composition | 0.072 | 0.072 | 0.162 |
 
 A change of the air itself adds 0.03 ms for the tables.
