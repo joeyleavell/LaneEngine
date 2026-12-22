@@ -201,10 +201,9 @@ def gradient(p):
     return unit(tuple(field(add(p, e)) - field(sub(p, e)) for e in ((h, 0, 0), (0, h, 0), (0, 0, h))))
 
 
-def surface(cell):
-    """Surface nets: a vertex in every cell the surface crosses, a quad for every crossed edge."""
-    lo = (-0.93, -0.03, -0.19)
-    n = [int(math.ceil(e / cell)) + 1 for e in (1.86, 1.87, 0.42)]
+def surface(cell, lo=(-0.93, -0.03, -0.19), size=(1.86, 1.87, 0.42)):
+    """Surface nets over a box that holds the whole figure: a vertex in every cell the surface crosses, a quad for every crossed edge."""
+    n = [int(math.ceil(e / cell)) + 1 for e in size]
     grid = {}
     # only near the surface: the distance bounds how far it is safe to skip
     for x in range(n[0]):
