@@ -47,6 +47,8 @@ The sounds are baked from their recipes when the project opens in the editor. Fo
 
 `lane test src` in this folder: 13 tests at lane counts 4, 8, 16 and 64, about 25 s. They cover piercing, pulling and cutting, buttons, snips, the zip, scoring, patches, death and restart, the marionette through to the notices and the encore, attract mode, equal digests for equal inputs, and the shipped scene.
 
+`lane test assets/recipes` (17 s) checks that no piece of scenery or of the cast has two colors in one plane, which flickers whatever the depth buffer. `python tools/coplanar.py` checks every mesh, and the pieces against each other where the scene puts them: run it after changing a recipe or the layout.
+
 `lane-out\playtest\playtest.exe --runs 5 --skill 0.5` plays whole evenings of the shipped scene natively and returns 1 if one does not finish. `tools/shots.py` plays the shipped scene to a win and to a loss and a restart in the editor.
 
 | Measured in its own exe | |

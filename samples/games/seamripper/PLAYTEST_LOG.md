@@ -38,6 +38,7 @@ The same bot on the finished stage, watched as contact sheets (`tools/watch.py`)
 | A second evening was not quite the first: a jump, a zip or the gun's sway carried over | Everything a player had is cleared, and a test compares two evenings |
 | The string bars and their names lay over the marionette's face and could not be read | They are a card of their own, at the bottom |
 | When she slammed, her hand left her arm behind | The arm stretches to it |
+| *The user, on the tree and backstage:* a ton of z-fighting | Sheets of two colors lay in one plane: the tree's crown and its turned copy, the sea rocks' snow, and in the editor the three acts' backdrops. All moved apart, and a test looks for it. Still pictures had hidden it from me |
 | A click in the last fight's rush could skip the notices | They stay five seconds before a click goes on |
 
 The bot now finishes in 240-305 s at skill 0.5, about half its kills by thread, with 3 to 5 stars. The slowest, shakiest bot takes 300-390 s and sometimes loses an act.

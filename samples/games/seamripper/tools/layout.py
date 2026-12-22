@@ -42,14 +42,14 @@ def spot(name, at, to, color, power, reach, cone, shadows=True, act=None):
     # turned from -y: pitch about x after yaw about y
     yaw = math.degrees(math.atan2(-d[0], -d[2])); pitch = math.degrees(math.acos(max(-1, min(1, -d[1]))))
     entity(name, None, at, (pitch, yaw, 0))
-    cmd("set_light", entity=name, kind="spot", color=srgb(color), intensity=power, range=reach,
+    cmd("set_light", entity=name, kind="spot", color=srgb(color), intensity=power, unit="candela", range=reach,
         inner=cone[0], outer=cone[1], shadows=shadows)
     if act: component(name, "scenery", act=act, away=0)
 
 
 def point(name, at, color, power, reach, act=None, shadows=False):
     entity(name, None, at)
-    cmd("set_light", entity=name, kind="point", color=srgb(color), intensity=power, range=reach, shadows=shadows)
+    cmd("set_light", entity=name, kind="point", color=srgb(color), intensity=power, unit="candela", range=reach, shadows=shadows)
     if act: component(name, "scenery", act=act, away=0)
 
 
@@ -85,7 +85,10 @@ count = {}
 def prop(act, mesh, x, z, y=0.0, turn=0, away=13.0, scale=None):
     count[mesh] = count.get(mesh, 0) + 1
     name = f"{mesh.replace('_', ' ').capitalize()} {count[mesh]}"
-    entity(name, mesh, (x, y, z), (0, turn, 0), scale=scale)
+    # the editor shows all three acts at once: each a few mm off the last, so that none shares a
+    # plane with another (tools/coplanar.py checks)
+    off = 0.004 * (act - 1)
+    entity(name, mesh, (x + off, y - off, z + off), (0, turn, 0), scale=scale)
     component(name, "scenery", act=act, away=away)
     if mesh in COVER:
         c, h = COVER[mesh]
@@ -114,7 +117,7 @@ for i, (x, z, y) in enumerate([(-8, -8.8, 8.4), (5, -9.4, 8.8), (10, -5, 8.2), (
     prop(2, "cloud", x, z, y, away=6)
 prop(2, "fish", 0.5, -8.8, 7.6, away=8); prop(2, "fish", 9.2, -7.6, 6.8, away=8)
 
-prop(3, "palace_back", 0, -11.2)
+prop(3, "palace_back", 0, -11.0)
 for s in (-1, 1):
     prop(3, "palace_wing", s * 13.0, -7.4, turn=-14 * s); prop(3, "palace_wing", s * 13.4, -2.4, turn=-24 * s)
     prop(3, "column", s * 11.6, -9.4); prop(3, "column", s * 11.6, 2.6)
