@@ -917,12 +917,14 @@ for voxels. `Quality.allow_voxel_gi` (on from High) must allow it, or it is `.sc
 Illumination, Diffuse method. In the sample: `samples/voxels --view lit --gi --ssgi`.
 
 - *Diffuse*: `gather_light` writes each pixel's light from the probes, and `compose` takes it
-  instead of the environment's, times AO. The pixel averages it over up to 16 frames, each
-  counted by how well its probes fit the pixel (`probe_held`), and over 4 where they fit well and
-  have long averaged themselves. The probes average too, but on a
-  thing a few pixels wide, or round, one frame's probe is on it and the next one's is not, and
-  what it knew is lost: such things flickered. The images take 32 bytes a pixel, 112 MiB at
-  2560 x 1440. When the sun goes out, 95% of the change shows within 10 frames.
+  instead of the environment's, times AO. The pixel averages it too, each frame counted by how
+  well its probes fit the pixel (`probe_held`): on a thing a few pixels wide, or round, one frame's
+  probe is on it and the next one's is not, and on a ribbed wall one is on a rib and the next
+  between two, so such things flickered. It averages up to 64 frames while the light only wobbles.
+  When the frames stay on one side of the average the light has changed (`probe_drift`: their
+  difference with its sign, against that without), and it averages 16, or 4 where the probes fit
+  well and have long averaged themselves. The images take 40 bytes a pixel, 141 MiB at 2560 x 1440.
+  When the sun goes out, 95% of the change shows within 10 frames.
 - *Reflections of the environment* are dimmed by how much less light comes to the pixel than an
   open sky would give, or walls indoors would shine with the sky behind them.
 - *SSGI* becomes a correction (`gi_trace_probes`): a hit brings how much what it sees differs from
