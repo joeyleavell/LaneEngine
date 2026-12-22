@@ -17,14 +17,23 @@ Scenes may use the built-in meshes and `.glb` or `.lasset` files: from `cooked/`
 
 ## Several players
 
-For a networked game ([eng.game](../game/README.md#more-than-one-player)), on this PC only until packets are encrypted:
+For a networked game ([eng.game](../game/README.md#more-than-one-player)):
 
 ```text
-breach.exe --server [--port 27960] [--ticks N]
-breach.exe --join 127.0.0.1:27960 [--name Ann] [--net good|poor|terrible]
+breach.exe --server [--port 27960] [--listen this-pc|network] [--key FILE] [--ticks N]
+breach.exe --join LINK [--name Ann] [--net good|poor|terrible]
 ```
 
-`--server` has no window, renderer or sound, and runs until it is stopped. `--join` with `--ticks N --patrol` plays without a window. `--net-lag`, `--net-jitter` (ms) and `--net-loss` (percent) make a line of your own. A player whose game ends, or who cannot join, is told why on screen and in the console. The editor can start such a window itself: Players > Open Another Window.
+`--server` has no window, renderer or sound, runs until it is stopped, and prints the join link. On the same PC and as the same user, `--join 127.0.0.1:27960` does too.
+
+**Playing from other PCs:** start the server with `--listen network` and send your friends the link.
+
+- **Everyone needs the same build** of the game and the same scene; others are told so.
+- **On your own network** the link works as printed. Windows may ask whether to allow the program; nothing here changes the firewall.
+- **From the internet** put your public address in the link, and have your router forward the UDP port (27960) to this PC. There is no relay server.
+- **Anyone with the link can join.** The link stays the same from run to run. For a new one, move `%APPDATA%\LaneEngine\server.key` away. Give that file to nobody: whoever has it can pass for your server.
+
+ `--join` with `--ticks N --patrol` plays without a window. `--net-lag`, `--net-jitter` (ms) and `--net-loss` (percent) make a line of your own. A player whose game ends, or who cannot join, is told why on screen and in the console. The editor can start such a window itself: Players > Open Another Window.
 
 ## Packaging
 

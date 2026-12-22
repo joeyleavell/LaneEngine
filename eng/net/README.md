@@ -1,6 +1,6 @@
 # eng.net
 
-What games send between players: the packet's contents ([stream.lane](stream.lane)) and the lines they go over ([below](#lines)). Encryption, and playing beyond this PC, come with a later milestone of [the design](../../docs/networking/DESIGN.md). It knows nothing about games: [eng.game](../game/README.md#more-than-one-player) uses it.
+What games send between players: the packet's contents ([stream.lane](stream.lane)) and the lines they go over ([below](#lines)). Everything that leaves the process is [encrypted](#joining-and-encryption). The reasons are in [the design](../../docs/networking/DESIGN.md). It knows nothing about games: [eng.game](../game/README.md#more-than-one-player) uses it.
 
 A `Stream` writes or reads a packet, bit by bit. One function describes the packet for both, so the two ends cannot disagree about the order of its fields:
 
@@ -43,6 +43,26 @@ A `Server` has seats; a `Client` asks for one and plays on it. Both send on a `P
 - **Joining** checks that both ends have the same game, the same packets, and the same build and scene. If not, the player reads why.
 - **Bad packets:** one that no player sends ends that player's line and nobody else's. More than twice the normal rate is not read. Unknown addresses can only ask to join.
 - **The fake network** (`Conditions`, `preset`: Good 30 ms, Poor 80 ms and 5% lost, Terrible 200 ms and 15% lost) delays, loses, repeats and reorders packets from a seed. In one process it runs on simulated time, the same every run.
-- **Sockets are for this PC only.** They bind 127.0.0.1 and refuse any other address, because packets are not encrypted yet.
+- **Sockets are for this PC only** (127.0.0.1) unless `open_socket` is told `network`, and hosts do that only when a person says so. IPv4 only. Nothing here changes the firewall.
 
 Run `lane test eng/net` (about a minute at four lane counts).
+
+## Joining and encryption
+
+A player joins with a link: the server's address and its public key.
+
+```
+lane://203.0.113.5:27960/<43 characters>
+```
+
+1. **Hello:** the client asks; the server sends back a cookie made for that address and remembers nothing.
+2. **Join:** the client returns the cookie with a [Noise NK](https://noiseprotocol.org/noise.html) message that only the link's server can read: the name, the game, and its build and scene.
+3. **Answer:** a seat or the reason for refusing, which only that server could have written. From here on both ends have keys nobody else has, new for every connection.
+
+- **Files:** [crypto.lane](crypto.lane) calls Windows' ciphers (`bcrypt.dll`), [noise.lane](noise.lane) is the handshake and the sealing of packets, and [link.lane](link.lane) has every packet's layout.
+- **Every packet is sealed** with AES-256-GCM. Its number is the cipher's nonce, so `stamp` must never give a number twice with the same keys.
+- **A packet counts only once it opens.** One that was copied, altered or sent in someone's name changes nothing, not even its player's allowance. One that opens and still makes no sense ends that player's line.
+- **Lines within the process** (`tie_seat`) are not sealed, and such packets are never sent to a socket or taken from one.
+- **Cost on this PC:** 0.9 µs to seal a full packet, 0.8 ms for the server to let someone in. It does at most two of those a step.
+- **Against floods:** junk is thrown away at a glance, up to 4,096 packets a step besides the 512 worth working on. One address gets two seats at a time that nobody has played from yet, and one try with a wrong key a second. Nothing but the answer is sent to a client before it has shown to have the keys.
+- **Tests:** [tests_crypto.lane](tests_crypto.lane) has the published values of RFC 7748 and Noise; [tests_attack.lane](tests_attack.lane) has what an attacker can send.

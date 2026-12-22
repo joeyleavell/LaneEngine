@@ -1,7 +1,7 @@
 // A server's end: who sits where, their commands in order, one a step, and the state to all
 // of them. It knows nothing of the game: commands and states are bytes. A seat is played
 // from this process with nothing in between (`hold_seat`), or over a line, which a host in
-// the same process ties itself (`tie_seat`) and others ask for by a join packet.
+// the same process ties itself (`tie_seat`) and others get by a handshake (`open_server`).
 import std.str;
 
 pub const MAX_PLAYERS: u32 = 16;
@@ -28,7 +28,10 @@ struct Peer
 {
     port: *Port,
     to: Address,
-    nonce: u64,
+    keys: Keys,
+    asked: [32]u8,      // the one-time key it joined with, and what it was answered
+    answer: [59]u8,
+    met: bool,          // something it sealed came
     flow: Flow,
     ring: [32][24]u8,   // by command number
     number: [32]u32,
@@ -54,6 +57,14 @@ pub struct Server
     // Told who came and went and why (null: nobody is).
     tell: fn (*void, []const u8),
     told: *void,
+    // Strangers may join, who know this key's public half.
+    open: bool,
+    key: KeyPair,
+    cookies: [32]u8,   // what cookies are made with
+    work: u32,         // handshakes it may still do in this call
+    // who sent a join that was not for this key, lately: they wait before the next is read
+    wrong: [64]u32,
+    wrong_at: [64]u64,
     refused: u64,   // packets that were not ours, or broke a rule
 }
 
@@ -61,12 +72,22 @@ pub fn make_server(s: *Server, format: Format)
 {
     s.format = format;
     s.refused = 0;
+    s.open = false;
+    for (i in 0..u32(64)) { s.wrong_at[i] = 0; s.wrong[i] = 0; }
     for (i in 0..MAX_PLAYERS)
     {
         s.seat[i] = .empty;
         s.rest[i] = false;
         s.name_len[i] = 0;
     }
+}
+
+// From now on others may ask for a seat over a line.
+pub fn open_server(s: *Server, key: *const KeyPair) -> bool
+{
+    s.key = slice(key, 1)[0];
+    s.open = random_bytes(s.cookies[..]);
+    return s.open;
 }
 
 pub fn seat_name(s: *const Server, i: u32) -> []const u8
@@ -117,7 +138,8 @@ pub fn tie_seat(s: *Server, i: u32, port: *Port, to: Address, name: []const u8)
     let p = &s.peers[i];
     p.port = port;
     p.to = to;
-    p.nonce = 0;
+    p.keys = { .. };
+    p.met = true;
     begin_flow(&p.flow, port.now);
     for (k in 0..u32(32)) { p.number[k] = 0; }
     for (k in 0..u32(24)) { p.last[k] = 0; }
@@ -139,6 +161,7 @@ pub fn leave_seat(s: *Server, i: u32)
     if (s.seat[i] == .empty) { return; }
     s.seat[i] = .empty;
     s.rest[i] = true;
+    s.peers[i].keys = { .. };
 }
 
 fn say(s: *Server, i: u32, what: []const u8)
@@ -156,7 +179,7 @@ fn say(s: *Server, i: u32, what: []const u8)
 
 fn drop(s: *Server, i: u32, why: []const u8)
 {
-    say(s, i, why);
+    if (s.peers[i].met) { say(s, i, why); }
     leave_seat(s, i);
 }
 
@@ -164,23 +187,32 @@ fn drop(s: *Server, i: u32, why: []const u8)
 // What arrives
 
 // Reads what came in at `port`: at most `most` packets, so a flood cannot hold a step up.
-// `open`: strangers may ask to join.
-pub fn server_receive(s: *Server, port: *Port, most: u32, open: bool)
+// Strangers may ask to join at a socket or in a test's air (`strangers`).
+pub fn server_receive(s: *Server, port: *Port, most: u32, strangers: bool)
 {
-    for (k in 0..most)
+    s.work = 2;
+    var worked: u32 = 0;
+    for (k in 0..max(most, JUNK))
     {
+        if (worked == most) { break; }
         var b: [1200]u8 = undefined;
         let (n, from) = receive(port, &b);
         if (n == 0) { break; }
         if (n < HEAD + TAG) { s.refused += 1; continue; }
-        if (b[0] == JOIN && open) { on_join(s, port, from, &b, n); continue; }
-        var i: u32 = 0;
-        while (i < s.format.seats
-            && !(s.seat[i] == .line && s.peers[i].port == port && same_address(s.peers[i].to, from)))
+        if (strangers && s.open && n == PACKET && (b[0] == HELLO || b[0] == JOIN))
         {
-            i += 1;
+            worked += 1;
+            if (b[0] == HELLO) { on_hello(s, port, from, &b); } else { on_join(s, port, from, &b); }
+            continue;
         }
+        let i = seat_at(s, port, from);
         if (i == s.format.seats || b[0] != COMMANDS) { s.refused += 1; continue; }
+        worked += 1;
+        if (!open_sealed(port, &s.peers[i].keys, &b, n))
+        {
+            s.refused += 1;
+            continue;
+        }
         on_commands(s, i, &b, n);
     }
     for (i in 0..s.format.seats)
@@ -192,62 +224,142 @@ pub fn server_receive(s: *Server, port: *Port, most: u32, open: bool)
     }
 }
 
-fn on_join(s: *Server, port: *Port, from: Address, b: *const [1200]u8, n: u32)
+// The seat played from an address; `seats` when there is none.
+fn seat_at(s: *const Server, port: *Port, from: Address) -> u32
 {
-    if (n != PACKET || take(b, HEAD, 4) != u64(MAGIC)) { s.refused += 1; return; }
-    let nonce = take(b, HEAD + 8, 8);
-    var why = Refusal.none;
-    var at: u32 = 0;
-    if (take(b, HEAD + 4, 4) != u64(VERSION))
+    for (i in 0..s.format.seats)
     {
-        why = .protocol;
+        if (s.seat[i] == .line && s.peers[i].port == port && same_address(s.peers[i].to, from))
+        {
+            return i;
+        }
     }
-    else if (take(b, HEAD + 16, 8) != s.format.game)
+    return s.format.seats;
+}
+
+// The cookie of an address and a try of its, good for 10 to 20 seconds.
+fn cookie_of(s: *const Server, from: Address, id: u64, time: u64, out: *[32]u8) -> bool
+{
+    var what: [24]u8 = undefined;
+    for (k in 0..u32(8))
+    {
+        what[k] = trunc(u8, ((u64(from.ip) << 32) | u64(from.port)) >> u64(k * 8));
+        what[8 + k] = trunc(u8, id >> u64(k * 8));
+        what[16 + k] = trunc(u8, time >> u64(k * 8));
+    }
+    return hmac(s.cookies[..], what[..], out);
+}
+
+const COOKIE_TIME: u64 = 10000000000;
+
+fn on_hello(s: *Server, port: *Port, from: Address, b: *const [1200]u8)
+{
+    if (take(b, 9, 4) != u64(MAGIC)) { s.refused += 1; return; }
+    var cookie: [32]u8 = undefined;
+    let id = take(b, 1, 8);
+    if (!cookie_of(s, from, id, port.now / COOKIE_TIME, &cookie)) { return; }
+    var out: [1200]u8 = undefined;
+    out[0] = COOKIE;
+    put(&out, 1, id, 8);
+    put(&out, 9, u64(VERSION), 4);
+    for (k in 0..COOKIE_BYTES) { out[13 + k] = cookie[k]; }
+    send(port, from, out[0..u64(COOKIE_SIZE)]);
+}
+
+fn cookie_good(s: *const Server, port: *const Port, from: Address, b: *const [1200]u8) -> bool
+{
+    let time = port.now / COOKIE_TIME;
+    for (back in 0..u64(2))
+    {
+        var cookie: [32]u8 = undefined;
+        if (back > time || !cookie_of(s, from, take(b, 1, 8), time - back, &cookie)) { continue; }
+        if (same_bytes(cookie[0..u64(COOKIE_BYTES)], slice(&b[COOKIE_AT], u64(COOKIE_BYTES))))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn on_join(s: *Server, port: *Port, from: Address, b: *[1200]u8)
+{
+    if (!cookie_good(s, port, from, b)) { s.refused += 1; return; }
+    let known = seat_at(s, port, from);
+    if (known < s.format.seats)
+    {
+        // Our answer was lost: the same again. Another one from where someone plays has to
+        // wait until that one is gone, so nobody can be pushed out.
+        let p = &s.peers[known];
+        if (p.keys.on && same_bytes(p.asked[..], slice(&b[NOISE_AT], u64(KEY))))
+        {
+            send(port, from, p.answer[..]);
+        }
+        return;
+    }
+    // It asks again in all of these. One place (not this PC) gets two seats at a time that
+    // nobody has played from yet, and one mistaken key a second.
+    if (s.work == 0) { return; }
+    let slot = from.ip % 64;
+    if (from.ip != 0 && !on_this_pc(from))
+    {
+        if (s.wrong[slot] == from.ip && port.now < s.wrong_at[slot] + 1000000000) { return; }
+        var unmet: u32 = 0;
+        for (k in 0..s.format.seats)
+        {
+            let q = &s.peers[k];
+            if (s.seat[k] == .line && !q.met && q.to.ip == from.ip) { unmet += 1; }
+        }
+        if (unmet >= 2) { return; }
+    }
+    s.work -= 1;
+    let id = take(b, 1, 8);
+    let pro = prologue(id);
+    var asked: [32]u8 = undefined;
+    for (k in 0..u64(KEY)) { asked[k] = b[u64(NOISE_AT) + k]; }
+    var n = Noise{ .. };
+    defer wipe(n.mine.secret[..]);
+    if (!noise_asked(&n, pro[..], &s.key, slice(&b[NOISE_AT], u64(PACKET - NOISE_AT))))
+    {
+        s.refused += 1;
+        s.wrong[slot] = from.ip;
+        s.wrong_at[slot] = port.now;
+        return;
+    }
+    // game 8, version 8, name: its size and 24 bytes
+    var why = Refusal.none;
+    let (seat, room) = free_seat(s);
+    if (take(b, WORDS_AT, 8) != s.format.game)
     {
         why = .game;
     }
-    else if (take(b, HEAD + 24, 8) != s.format.version)
+    else if (take(b, WORDS_AT + 8, 8) != s.format.version)
     {
         why = .version;
     }
-    else
+    else if (!room)
     {
-        var known = false;
-        for (i in 0..s.format.seats)
-        {
-            if (s.seat[i] != .line || s.peers[i].port != port) { continue; }
-            if (!same_address(s.peers[i].to, from)) { continue; }
-            // the same one asks again (our welcome was lost), or another program has its port
-            if (s.peers[i].nonce == nonce)
-            {
-                known = true;
-                at = i;
-            }
-            else
-            {
-                drop(s, i, "left");
-            }
-        }
-        if (!known)
-        {
-            let (seat, room) = free_seat(s);
-            at = seat;
-            if (room)
-            {
-                let size = min(trunc(u32, take(b, HEAD + 32, 1)), MAX_NAME);
-                var name: []const u8 = slice(&b[HEAD + 33], u64(size));
-                if (size == 0) { name = "Guest"; }
-                tie_seat(s, at, port, from, name);
-                s.peers[at].nonce = nonce;
-                say(s, at, "joined");
-            }
-            else
-            {
-                why = .full;
-            }
-        }
+        why = .full;
     }
-    if (why != .none && s.tell != null)
+    var out: [59]u8 = undefined;
+    out[0] = ANSWER;
+    for (k in 0..u32(8)) { out[1 + k] = b[1 + k]; }
+    out[9 + KEY] = bitcast(u8, why);
+    out[9 + KEY + 1] = trunc(u8, seat);
+    var keys = Keys{ .. };
+    if (!make_pair(&n.mine) || !noise_answer(&n, out[9..u64(ANSWER_SIZE)], &keys)) { return; }
+    if (why == .none)
+    {
+        let size = min(trunc(u32, take(b, WORDS_AT + 16, 1)), MAX_NAME);
+        var name: []const u8 = slice(&b[WORDS_AT + 17], u64(size));
+        if (size == 0) { name = "Guest"; }
+        tie_seat(s, seat, port, from, name);
+        let p = &s.peers[seat];
+        p.keys = keys;
+        p.asked = asked;
+        p.answer = out;
+        p.met = false;
+    }
+    else if (s.tell != null)
     {
         var text: [240]u8 = undefined;
         var w = str.Builder{ buf = text[..], .. };
@@ -255,12 +367,7 @@ fn on_join(s: *Server, port: *Port, from: Address, b: *const [1200]u8, n: u32)
         str.append(&w, refusal_text(why));
         s.tell(s.told, str.text(&w));
     }
-    var out: [1200]u8 = undefined;
-    for (k in 0..u64(HEAD + 32)) { out[k] = 0; }
-    out[0] = select(why == .none, WELCOME, REFUSE);
-    put(&out, HEAD, nonce, 8);
-    out[HEAD + 8] = select(why == .none, trunc(u8, at), bitcast(u8, why));
-    send(port, from, out[0..u64(HEAD + 16 + TAG)]);
+    send(port, from, out[..]);
 }
 
 // Header: newest command 4, tick shown 4 and a fraction of it 1, how many 1, ack 4, flags 1.
@@ -268,6 +375,9 @@ fn on_commands(s: *Server, i: u32, b: *const [1200]u8, n: u32)
 {
     let p = &s.peers[i];
     let now = p.port.now;
+    // first: a packet that someone repeats must not count as its player's
+    if (!accept(&p.flow, now, b, 18, n)) { return; }
+    if (!p.met) { p.met = true; say(s, i, "joined"); }
     // at most twice what a player sends
     let rate = 2.0e-9 * 1.0e9 / (f64(s.format.step_ns) * f64(COMMAND_EVERY));
     p.credit = min(p.credit + f64(now - p.credit_at) * rate, 60.0);
@@ -283,7 +393,6 @@ fn on_commands(s: *Server, i: u32, b: *const [1200]u8, n: u32)
         drop(s, i, "sent a packet that no player sends");
         return;
     }
-    if (!accept(&p.flow, now, b, 18, n)) { return; }
     if ((b[22] & CLOSING) != 0) { drop(s, i, "left"); return; }
     if (count == 0) { return; }
     let shown = f32(take(b, 12, 4)) + f32(b[16]) / 256.0;
@@ -358,7 +467,8 @@ pub fn send_state(
     paused: bool,
 )
 {
-    if (s.seat[i] != .line) { return; }
+    // nothing to one who has not shown to have the keys: its join may be someone's copy
+    if (s.seat[i] != .line || !s.peers[i].met) { return; }
     let p = &s.peers[i];
     let size = HEAD + TAG + trunc(u32, len(own) + len(state));
     if (size > PACKET || len(own) > 255) { return; }
@@ -376,7 +486,7 @@ pub fn send_state(
     for (k in 0..len(state)) { b[at + k] = state[k]; }
     at += len(state);
     for (k in 0..u64(TAG)) { b[at + k] = 0; }
-    send(p.port, p.to, b[0..u64(size)]);
+    send_sealed(p.port, p.to, &p.keys, &b, size);
     if (part + 1 == s.format.packets) { p.waiting = UNSEEN; }
 }
 
@@ -394,10 +504,15 @@ pub fn close_server(s: *Server)
             stamp(&p.flow, p.port.now, &b, STATE, 16, HEAD + TAG);
             b[21] = trunc(u8, i);
             b[23] = CLOSING;
-            send(p.port, p.to, b[0..u64(HEAD + TAG)]);
+            send_sealed(p.port, p.to, &p.keys, &b, HEAD + TAG);
         }
         s.seat[i] = .empty;
     }
+    // no key stays behind
+    for (i in 0..MAX_PLAYERS) { s.peers[i].keys = { .. }; }
+    s.key = { .. };
+    s.open = false;
+    wipe(s.cookies[..]);
 }
 
 pub fn seat_stats(s: *const Server, i: u32) -> LineStats

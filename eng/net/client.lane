@@ -32,15 +32,23 @@ pub struct Client
     server: Address,
     standing: Standing,
     seat: u32,
-    nonce: u64,
+    // joining: this try's number, the server's lasting key, and the join packet once the
+    // server's cookie is here
+    id: u64,
+    to: [32]u8,
+    noise: Noise,
+    ready: bool,
+    other_at: u64,   // when a server of another version answered; 0: none did
+    join: [1200]u8,
+    keys: Keys,
     name: [24]u8,
     name_len: u32,
-    began: u64,     // joining since, and the last time it asked
+    began: u64,      // joining since, and the last time it asked
     asked: u64,
     flow: Flow,
     why_text: [200]u8,
     why_len: u32,
-    paused: bool,   // the server's game stands still
+    paused: bool,    // the server's game stands still
 
     // commands
     number: u32,   // the last one made
@@ -84,6 +92,9 @@ fn clear_client(c: *Client, port: *Port, server: Address, format: Format)
     c.port = port;
     c.server = server;
     c.seat = 0;
+    c.keys = { .. };
+    c.ready = false;
+    c.other_at = 0;
     c.why_len = 0;
     c.paused = false;
     begin_flow(&c.flow, port.now);
@@ -107,23 +118,31 @@ fn clear_client(c: *Client, port: *Port, server: Address, format: Format)
     c.lossy = false;
 }
 
-// Asks a server for a seat, until it answers or 10 seconds are over (`client_receive`).
-// `nonce`: any number no other try of this program had.
+// Asks the server that has the other half of `key` for a seat, until it answers or 10
+// seconds are over (`client_receive`).
 pub fn client_join(
     c: *Client,
     port: *Port,
     server: Address,
+    key: *const [32]u8,
     format: Format,
     name: []const u8,
-    nonce: u64,
 )
 {
     clear_client(c, port, server, format);
-    c.nonce = nonce;
+    c.to = slice(key, 1)[0];
     c.name_len = trunc(u32, min(len(name), u64(MAX_NAME)));
     for (k in 0..c.name_len) { c.name[k] = name[k]; }
     c.standing = .joining;
     c.began = port.now;
+    var id: [8]u8 = undefined;
+    if (!random_bytes(id[..]) || !make_pair(&c.noise.mine))
+    {
+        end_client(c, "Windows' encryption does not work here");
+        return;
+    }
+    c.id = 0;
+    for (k in 0..u32(8)) { c.id |= u64(id[k]) << u64(k * 8); }
     ask(c);
 }
 
@@ -152,20 +171,77 @@ pub fn end_client(c: *Client, why: []const u8)
     for (k in 0..c.why_len) { c.why_text[k] = why[k]; }
 }
 
+// The hello, or the join packet once there is a cookie: the same bytes every time.
 fn ask(c: *Client)
 {
+    c.asked = c.port.now;
+    if (c.ready) { send(c.port, c.server, c.join[..]); return; }
     var b: [1200]u8 = undefined;
     for (k in 0..u64(PACKET)) { b[k] = 0; }
-    b[0] = JOIN;
-    put(&b, HEAD, u64(MAGIC), 4);
-    put(&b, HEAD + 4, u64(VERSION), 4);
-    put(&b, HEAD + 8, c.nonce, 8);
-    put(&b, HEAD + 16, c.format.game, 8);
-    put(&b, HEAD + 24, c.format.version, 8);
-    b[HEAD + 32] = trunc(u8, c.name_len);
-    for (k in 0..c.name_len) { b[HEAD + 33 + k] = c.name[k]; }
-    c.asked = c.port.now;
+    b[0] = HELLO;
+    put(&b, 1, c.id, 8);
+    put(&b, 9, u64(MAGIC), 4);
+    put(&b, 13, u64(VERSION), 4);
     send(c.port, c.server, b[..]);
+}
+
+fn on_cookie(c: *Client, b: *const [1200]u8, n: u32)
+{
+    // Anyone on the way can write a cookie packet, so none ends the try: another version waits
+    // a second for the real one, and a later cookie takes the place of an earlier.
+    if (n != COOKIE_SIZE) { return; }
+    if (take(b, 9, 4) != u64(VERSION))
+    {
+        if (c.other_at == 0) { c.other_at = c.port.now; }
+        return;
+    }
+    let j = &c.join;
+    if (c.ready)
+    {
+        // only the cookie: the rest is sealed, and must stay the same bytes
+        for (k in 0..COOKIE_BYTES) { j[COOKIE_AT + k] = b[13 + k]; }
+        return;
+    }
+    for (k in 0..u64(PACKET)) { j[k] = 0; }
+    j[0] = JOIN;
+    put(j, 1, c.id, 8);
+    for (k in 0..COOKIE_BYTES) { j[COOKIE_AT + k] = b[13 + k]; }
+    put(j, WORDS_AT, c.format.game, 8);
+    put(j, WORDS_AT + 8, c.format.version, 8);
+    j[WORDS_AT + 16] = trunc(u8, c.name_len);
+    for (k in 0..c.name_len) { j[WORDS_AT + 17 + k] = c.name[k]; }
+    let pro = prologue(c.id);
+    if (!noise_ask(&c.noise, pro[..], &c.to, slice(&j[NOISE_AT], u64(PACKET - NOISE_AT))))
+    {
+        end_client(c, "The key in the join link is not a server's");
+        return;
+    }
+    c.ready = true;
+    ask(c);
+}
+
+fn on_answer(c: *Client, b: *[1200]u8, n: u32)
+{
+    if (n != ANSWER_SIZE || !c.ready) { return; }
+    // not the server's: the right one may still come
+    if (!noise_answered(&c.noise, slice(&b[9], u64(ANSWER_SIZE - 9)), &c.keys)) { return; }
+    let r = b[9 + KEY];
+    let seat = u32(b[9 + KEY + 1]);
+    if (r != 0 || seat >= c.format.seats)
+    {
+        end_client(
+            c,
+            select(
+                r >= 1 && r <= 4,
+                refusal_text(bitcast(Refusal, clamp(r, u8(1), u8(4)))),
+                "The server refused",
+            ),
+        );
+        return;
+    }
+    c.seat = seat;
+    c.standing = .playing;
+    begin_flow(&c.flow, c.port.now);
 }
 
 // Reads what came in and keeps the line going. Once a step or a frame.
@@ -173,39 +249,44 @@ pub fn client_receive(c: *Client)
 {
     if (c.standing != .joining && c.standing != .playing) { return; }
     let now = c.port.now;
-    for (k in 0..u32(256))
+    var worked: u32 = 0;
+    for (k in 0..JUNK)
     {
+        if (worked == 256) { break; }
         var b: [1200]u8 = undefined;
         let (n, from) = receive(c.port, &b);
         if (n == 0) { break; }
-        if (!same_address(from, c.server) || n < HEAD + TAG) { continue; }
+        if (!same_address(from, c.server)) { continue; }
+        worked += 1;
         if (c.standing == .joining)
         {
-            if (n < HEAD + 16 + TAG || take(&b, HEAD, 8) != c.nonce) { continue; }
-            if (b[0] == REFUSE)
+            if (n < 9 || take(&b, 1, 8) != c.id) { continue; }
+            if (b[0] == COOKIE)
             {
-                let r = b[HEAD + 8];
-                end_client(
-                    c,
-                    select(
-                        r >= 1 && r <= 4,
-                        refusal_text(bitcast(Refusal, clamp(r, u8(1), u8(4)))),
-                        "The server refused",
-                    ),
-                );
-                return;
+                on_cookie(c, &b, n);
             }
-            if (b[0] != WELCOME || u32(b[HEAD + 8]) >= c.format.seats) { continue; }
-            c.seat = u32(b[HEAD + 8]);
-            c.standing = .playing;
-            begin_flow(&c.flow, now);
+            else if (b[0] == ANSWER)
+            {
+                on_answer(c, &b, n);
+            }
+            if (c.standing == .over) { return; }
             continue;
         }
-        if (b[0] == STATE && !on_state(c, &b, n)) { return; }
+        if (b[0] != STATE || !open_sealed(c.port, &c.keys, &b, n)) { continue; }
+        if (!on_state(c, &b, n)) { return; }
     }
     if (c.standing == .joining)
     {
-        if (now > c.began + 10000000000) { end_client(c, "No server answered there"); return; }
+        if (now > c.began + 10000000000)
+        {
+            end_client(c, "No server with this key answered there");
+            return;
+        }
+        if (!c.ready && c.other_at > 0 && now > c.other_at + 1000000000)
+        {
+            end_client(c, refusal_text(.protocol));
+            return;
+        }
         if (now > c.asked + 250000000) { ask(c); }
         return;
     }
@@ -346,7 +427,7 @@ fn send_commands(c: *Client, flags: u8)
         let slot = (c.number - count + 1 + k) % COMMANDS_KEPT;
         for (j in 0..size) { b[HEAD + k * size + j] = c.made[slot][j]; }
     }
-    send(c.port, c.server, b[0..u64(bytes)]);
+    send_sealed(c.port, c.server, &c.keys, &b, bytes);
 }
 
 // Goes: the server is told, a few times over.
