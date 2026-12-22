@@ -227,6 +227,10 @@ scene.set_machine(w, s.hero, &s.machine, (1.0 - s.alpha) * gameplay.DT);
 
 [Parade](../../samples/games/parade/README.md) does this, for one character and for a thousand.
 
+Footsteps, the moment a strike lands and a roll that moves the character are in that file too
+([events](../anim/README.md#events-and-moving-by-the-clip)): `anim.step_told` says in the step what
+its clips passed and how far they went.
+
 A clip that goes somewhere (a walk not made "in place") can move the character, so its feet do not
 slide whatever its speed. Turn on **Root motion** in its animator, and step it with
 `anim.advance_moving`, which says how far the clips took it, in its own space:
@@ -249,6 +253,6 @@ A game is a project whose `project.lane` builds `build.dll("game", "src")`. Its 
 @export pub fn lane_game(out: *game.Module) { game.entry(out, make, destroy, step_layout(), step); }
 ~~~
 
-`Module` carries the interface hash (`interface_id`, so a host refuses a game built against another engine), the step API, the reload contract (`layout`) and the create, destroy and fixed-step functions. [host.lane](host.lane) loads a project's game for any host: `load_working` reads `lane-out/builds/current.json` and loads that build's `game/game.dll`. When there is no working build, or another Lane compiler made it, it first runs `lane request <project> build` with the compiler that built the host (`.compiler-path` beside the host's build), since a game must come from the host's compiler. A game that does not compile is refused with its first errors.
+`Module` carries the interface hash (`interface_id`, so a host refuses a game built against another engine, or against other animation tables: `scene.rigs_id`), the step API, the reload contract (`layout`) and the create, destroy and fixed-step functions. [host.lane](host.lane) loads a project's game for any host: `load_working` reads `lane-out/builds/current.json` and loads that build's `game/game.dll`. When there is no working build, or another Lane compiler made it, it first runs `lane request <project> build` with the compiler that built the host (`.compiler-path` beside the host's build), since a game must come from the host's compiler. A game that does not compile is refused with its first errors.
 
 The editor calls a game through [eng.guard](../guard/guard.lane): a runtime error in it stops Play and is shown with its file and line, and the editor goes on. The player does not: there the error ends the program, as before.

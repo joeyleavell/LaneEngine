@@ -244,6 +244,8 @@ scene.set_animator(&w, character, a);
   values it starts with. A game keeps an `anim.Machine` of its own: `find_rig(w, e)` in `configure`
   (null: no machine, or its file or model is not loaded), and `set_machine(w, e, &m, back)` in
   `pose`. `machine_notes` says which clips and bones it names that the character does not have.
+  A component that runs its machine moves the entity in Play by states with `"root_motion": true`
+  (the animator's own `root_motion` is for `clip`), and `last_event` says which event it passed last.
 - **Root motion.** With `root_motion` on, a clip that goes somewhere (a walk not made "in place", a
   turn) is shown in place, and `advance_animators` moves the entity by what was taken out, so its
   feet land where the clip has them and a loop goes on from where it got to

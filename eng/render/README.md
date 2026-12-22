@@ -369,6 +369,11 @@ for 1,000 with `--bench`, both; its CPU part went from 0.197 to 0.211):
 | 532 with a skeleton each: one clip | 0.22 | 0.120 |
 | those, with the mix of 5 | 0.44 | 0.380 |
 
+A machine asked for its [events and travel](../anim/README.md#events-and-moving-by-the-clip)
+(`step_told`), with every character moved by three clips, costs 0.55 ms more CPU for 1,000 (1.90 beside
+1.35 for the plain machine in the same runs, on a machine half busy with other work) and nothing on the
+GPU. One that is not asked pays nothing.
+
 ```lane
 let (id, ok) = render.add_skinned(&r, mesh);                 // load time or in a frame: a mesh row to draw with
 render.use_library(&r, &lib);                                // each frame: what the clips' library got since

@@ -292,7 +292,7 @@ duplicate or delete is one undo step.
 - `machines.lane`: [state machines](../eng/anim/README.md#state-machines) (`.lanim`). State machine in the
   Animation section chooses the character's file (or drop one on it). Below it, a bar a layer says
   the state it is in and how far along, and each value has its control: a slider, a checkbox, or a
-  button for a trigger. They try the file while editing (Preview on); in Play they show what the game
+  button for a trigger; Last event says what the file's events told last. They try the file while editing (Preview on); in Play they show what the game
   sets. A clip or a bone the character does not have is said there. Edit the file in any text
   editor: it is read again when saved, characters go on where they were, and an error is
   in the status bar and the log with its line while the last good version plays on. **New state

@@ -69,6 +69,7 @@ pub struct State
     y: u32,
     speed: f32,
     speed_value: u32,   // times this value; NONE: no
+    travels: bool,      // root motion: shown in place, and the character is moved (told.lane)
 }
 
 pub struct Transition
@@ -123,7 +124,7 @@ pub struct GraphMask
 
 pub struct Graph
 {
-    epoch: u32,   // another one when a reload changed the layers: machines begin again
+    epoch: u32,      // another one when a reload changed the layers: machines begin again
     values: [16]Value,
     value_count: u32,
     layers: [4]GraphLayer,
@@ -140,6 +141,11 @@ pub struct Graph
     space_count: u32,
     masks: [8]GraphMask,
     mask_count: u32,
+    events: [32]EventName,
+    event_count: u32,
+    marks: [128]Mark,
+    mark_count: u32,
+    travels: bool,   // a state does
 }
 
 // A graph for one character (or several of one model and clips).
@@ -148,6 +154,7 @@ pub struct Rig
     graph: *const Graph,
     clips: [64]ClipRef,   // by the graph's numbers; id NONE: the character has no such clip
     shown: [64]u32,       // the library's clips for them
+    placed: [64]u32,      // the same in place, for states with root motion
     masks: [8]u32,        // the library's
 }
 
@@ -259,6 +266,21 @@ fn known(g: *const Graph, layer: u32, state: u32) -> bool
     return state < g.state_count && g.states[state].live && g.states[state].layer == layer;
 }
 
+// A state with root motion plays clip c.
+pub fn clip_travels(g: *const Graph, c: u32) -> bool
+{
+    for (i in 0..g.state_count)
+    {
+        let s = &g.states[i];
+        if (!s.live || !s.travels) { continue; }
+        if (s.kind == .clip && s.clip == c) { return true; }
+        if (s.kind != .blend) { continue; }
+        let space = &g.spaces[s.space];
+        for (k in 0..space.count) { if (space.points[k].clip == c) { return true; } }
+    }
+    return false;
+}
+
 // What stands for it until the next step then: the layer's first.
 fn shown_state(g: *const Graph, layer: u32, state: u32) -> u32
 {
@@ -353,9 +375,14 @@ fn enter(k: *LayerState, t: *const Transition)
 
 // One step of `dt` seconds: the first transition of each layer whose conditions hold is taken, then
 // everything that shows goes on. Triggers are gone after it.
-pub fn step(rig: *const Rig, m: *Machine, dt: f32)
+pub fn step(rig: *const Rig, m: *Machine, dt: f32) { step_told(rig, m, dt, null); }
+
+// step, and what happened in it (told.lane). `told`: null, nobody asks.
+pub fn step_told(rig: *const Rig, m: *Machine, dt: f32, told: *Told)
 {
+    if (told != null) { slice(told, 1)[0] = { travel = { turn = STILL, .. }, .. }; }
     if (rig == null) { return; }
+    var way = STILL;                    // told.travel, as a motion
     let g = rig.graph;
     if (m.epoch != g.epoch) { enter_layers(g, m); }
     for (i in 0..g.value_count)
@@ -384,17 +411,22 @@ pub fn step(rig: *const Rig, m: *Machine, dt: f32)
                 break;
             }
         }
-        var covered: u32 = 0;   // by one that is all there
+        var covered: u32 = 0;           // by one that is all there
+        var from: [4]f32 = undefined;   // phases
+        var by: [4]f32 = undefined;
         for (i in 0..k.count)
         {
             let p = &k.playing[i];
             let s = &g.states[p.state];
             let (duration, speed) = pace_of(rig, s, m.now[..]);
+            from[i] = p.phase;
+            by[i] = select(duration > 0.0, dt * speed / max(duration, 1.0e-6), f32(0.0));
             p.phase = next_phase(p.phase, dt * speed, duration, s.looping);
             p.time += dt;
             p.faded = min(p.faded + dt, p.fade);
             if (p.faded >= p.fade) { covered = i; }
         }
+        if (told != null) { tell_layer(rig, m, l, from[..], by[..], dt, told, &way); }
         if (covered > 0)
         {
             k.count -= covered;
@@ -407,10 +439,88 @@ pub fn step(rig: *const Rig, m: *Machine, dt: f32)
     {
         if (g.values[i].kind == .trigger) { m.given[i] = 0.0; m.now[i] = 0.0; }
     }
+    if (told != null)
+    {
+        told.travel = { move = f32x3(way.x, 0.0, way.y), turn = f32x4(0.0, way.z, 0.0, way.w) };
+    }
+}
+
+// Layer l's part of what a step tells, after its states went on by `by` phases from `from`.
+fn tell_layer(
+    rig: *const Rig,
+    m: *const Machine,
+    l: u32,
+    from: []const f32,
+    by: []const f32,
+    dt: f32,
+    told: *Told,
+    way: *f32x4,
+)
+{
+    let g = rig.graph;
+    let k = &m.layers[l];
+    let d = &g.layers[l];
+    let last = k.count - 1;
+    if (g.mark_count > 0 && weight_of_layer(d, m) > 0.0)
+    {
+        let p = &k.playing[last];
+        let s = &g.states[p.state];
+        let c = main_clip(g, s, m.now[..]);
+        tell_marks(rig, c, from[last], by[last], p.phase, s.looping, dt, l, told);
+    }
+    // Only layers that are the whole pose carry it.
+    if (!g.travels || d.mask != NONE || d.base != NONE) { return; }
+    var shares: [4]f32 = undefined;
+    let nothing = shares_of(g, l, k, 0.0, shares[..]);
+    let over = weight_of_layer(d, m) * (1.0 - nothing);
+    if (!(over > 0.0)) { return; }
+    var motion = STILL;
+    var sum: f32 = 0.0;
+    var driven: f32 = 0.0;
+    for (i in 0..k.count)
+    {
+        let s = &g.states[k.playing[i].state];
+        if (s.kind == .nothing || !(shares[i] > 0.0)) { continue; }
+        weigh_in(&motion, &sum, motion_of_state(rig, s, m.now[..], from[i], by[i]), shares[i]);
+        if (s.travels) { driven += shares[i]; }
+    }
+    if (l == 0) { slice(way, 1)[0] = motion; told.driven = min(driven, 1.0); return; }
+    slice(way, 1)[0] = mixed(slice(way, 1)[0], motion, over);
+    told.driven += (min(driven / sum, 1.0) - told.driven) * over;
+}
+
+fn weight_of_layer(d: *const GraphLayer, m: *const Machine) -> f32
+{
+    if (d.weight_value == NONE) { return d.weight; }
+    return d.weight * clamp(m.now[d.weight_value], 0.0, 1.0);
+}
+
+// How much of each state of layer l shows, `back` seconds ago: the newest covers the others by its
+// fade. Returns the share of those that are nothing.
+fn shares_of(g: *const Graph, l: u32, k: *const LayerState, back: f32, shares: []f32) -> f32
+{
+    var left: f32 = 1.0;
+    var nothing: f32 = 0.0;
+    for (q in 0..k.count)
+    {
+        let i = k.count - 1 - q;
+        let p = &k.playing[i];
+        var f: f32 = 1.0;
+        if (i > 0 && p.fade > 0.0) { f = clamp((p.faded - back) / p.fade, 0.0, 1.0); }
+        shares[i] = left * f;
+        left *= 1.0 - f;
+        if (g.states[shown_state(g, l, p.state)].kind == .nothing) { nothing += shares[i]; }
+    }
+    return nothing;
 }
 
 // ---------------------------------------------------------------------------
 // What shows
+
+fn clip_shown(rig: *const Rig, s: *const State, c: u32) -> u32
+{
+    return select(s.travels, rig.placed[c], rig.shown[c]);
+}
 
 // What a machine shows, `back` seconds before its last step (for drawing between two), as a mix of
 // the library's clips.
@@ -424,23 +534,10 @@ pub fn mix_of(rig: *const Rig, m: *const Machine, back: f32, out: *Mix)
     {
         let k = &m.layers[l];
         let d = &g.layers[l];
-        var over = d.weight;
-        if (d.weight_value != NONE) { over *= clamp(m.now[d.weight_value], 0.0, 1.0); }
+        var over = weight_of_layer(d, m);
         if (!(over > 0.0) || k.count == 0) { continue; }
-        // How much of each shows: the newest covers the others by its fade.
         var shares: [4]f32 = undefined;
-        var left: f32 = 1.0;
-        var nothing: f32 = 0.0;
-        for (q in 0..k.count)
-        {
-            let i = k.count - 1 - q;
-            let p = &k.playing[i];
-            var f: f32 = 1.0;
-            if (i > 0 && p.fade > 0.0) { f = clamp((p.faded - back) / p.fade, 0.0, 1.0); }
-            shares[i] = left * f;
-            left *= 1.0 - f;
-            if (g.states[shown_state(g, l, p.state)].kind == .nothing) { nothing += shares[i]; }
-        }
+        let nothing = shares_of(g, l, k, back, shares[..]);
         // (an added layer's parts are not scaled up, so nothing is nothing by itself)
         if (d.base == NONE) { over *= 1.0 - nothing; }
         if (!(over > 0.0)) { continue; }
@@ -460,7 +557,7 @@ pub fn mix_of(rig: *const Rig, m: *const Machine, back: f32, out: *Mix)
             if (s.kind == .clip)
             {
                 let c = &rig.clips[s.clip];
-                add_part(out, rig.shown[s.clip], phase * c.duration, shares[i]);
+                add_part(out, clip_shown(rig, s, s.clip), phase * c.duration, shares[i]);
             }
             else if (s.kind == .blend)
             {
@@ -470,7 +567,7 @@ pub fn mix_of(rig: *const Rig, m: *const Machine, back: f32, out: *Mix)
                 {
                     let c = space.points[w.point[q]].clip;
                     let time = phase * rig.clips[c].duration;
-                    add_part(out, rig.shown[c], time, w.weight[q] * shares[i]);
+                    add_part(out, clip_shown(rig, s, c), time, w.weight[q] * shares[i]);
                 }
             }
         }

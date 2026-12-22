@@ -128,7 +128,7 @@ in step.
 - **State machines:** `write_machine` writes a `.lanim` ([the format](../../eng/anim/README.md#state-machines));
   a mistake writes nothing and names its line and place. `set_component "animator"` with `machine`
   gives it to a character. `set_machine_values` sets its values and steps it some seconds, and answers
-  with the state each layer is in: with `screenshot`, a way to check every transition without the game.
+  with the state each layer is in, the events its clips passed and how far they carried it: with `screenshot`, a way to check every transition without the game.
 - **Assets:** `write_material` (a `.lmat`), `write_texture` (RGBA pixels as a PNG:
   procedural textures), `import_asset` (copies a .png, .jpg, .glb, .wav, .lmat, .lfx or
   .lscene into the project), `rescan_assets`. These wait until the asset database has

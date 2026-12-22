@@ -31,6 +31,7 @@ let box = anim.palette(&lib, skin, joints, rows);            // 3x4 matrices to 
 | `mix.lane` | `Mix`: layers of clips by weight; its `Row`s, and `mixed_pose`, the GPU's and the CPU's |
 | `space.lane` | `Space`: clips on a line or a plane, and the weights at a point between them |
 | `graph.lane` | `Graph`, `Machine`: a state machine, the character that is in it, `step`, `mix_of`, `pack_machine` |
+| `told.lane` | `step_told`'s `Told`: the events a step passed, how far its clips carried the character |
 | `graph_file.lane` | `read_graph`: the `.lanim` file |
 | `additive.lane` | clips to add (`additive`), and masks |
 | `pose.lane` | `sample_of`; `pose_models`, `palette` (the CPU's) |
@@ -195,9 +196,45 @@ anim.mix_of(rig, &s.machine, back, &mix);              // (scene.set_machine doe
 - **A reload** keeps where every machine is, though states and values have moved in the file, unless
   the layers changed: then it begins again.
 - **Nothing is allocated** by `step` or `mix_of`. Sizes are fixed: 16 values, 4 layers, 64 states, 128
-  transitions, 64 clips.
+  transitions, 64 clips, 32 events at 128 places.
 - **A ragdoll** will be one more layer's source: a layer already goes over the ones below by a weight
   and a mask.
+
+### Events, and moving by the clip
+
+The file also says what happens in a clip, and which states move the character:
+
+```json
+"Strike": { "clip": "strike", "loop": false, "root_motion": true }
+...
+"events": {
+  "walk":   [ { "event": "step", "at": 0 }, { "event": "step", "at": 0.5 } ],
+  "strike": [ { "event": "hit", "seconds": 0.36 } ]
+}
+```
+
+`step_told` is `step` that says what happened in it:
+
+```lane
+var told = anim.Told{ .. };
+anim.step_told(rig, &s.machine, dt, &told);
+if (anim.count_of(&told, s.hit) > 0) { land_strike(s); }      // s.hit = anim.event_of(rig, "hit")
+position += velocity * dt * (1.0 - told.driven) + rotate(facing, told.travel.move);
+facing = facing * told.travel.turn;
+```
+
+- **Each event is told once,** by the step that passes it, whatever the step's length: through loops,
+  backwards, and several times when a step is longer than the clip. `ago` says how long before the
+  step's end. Sixteen fit in a step; `missed` counts the rest.
+- **Who tells:** the state a layer is in, not the ones it is fading from, in a layer whose weight is
+  not 0. Of a blend, the clip that shows most, so walk and run do not both put the same foot down.
+- **`at` or `seconds`:** `at` goes with the clip whatever its length, 0 to 1. The end (1) of a clip that
+  does not loop is told by the step that gets there.
+- **`driven`** is how much of the motion is the clips', 0 to 1, following the fade in and out of a
+  state with `root_motion`; the rest is the game's. The move goes through the game's own collision.
+  Only a layer that is the whole pose, without a mask or `add`, can have such states.
+- **It is no state.** A client that takes a step again is told the same again: a sound or a spark should
+  be counted in the game's state and made when it is shown, as Parade's are.
 
 ## Root motion
 
