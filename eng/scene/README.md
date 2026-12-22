@@ -215,7 +215,8 @@ a.file_count = 1;
 scene.set_animator(&w, character, a);
 ```
 
-- **The component** (`animator.lane`): `Animator{ clip, files, speed, looping, autoplay }`. It
+- **The component** (`animator.lane`): `Animator{ clip, files, speed, looping, autoplay,
+  root_motion }`. It
   moves the skinned meshes of its entity and everything under it, down to the next animator.
   Spawning a model with a skeleton and meshes gives its root one.
 - **Its clips** are its model's own and those of `files` (up to 16 model files), matched by joint
@@ -227,6 +228,13 @@ scene.set_animator(&w, character, a);
   `anim.Playback` of its own and gives it to `set_playback` in `pose`
   ([eng.game](../game/README.md#animation)); from then on the component leaves the entity alone,
   until `restart_animators` (Play, Stop).
+- **Root motion.** With `root_motion` on, a clip that goes somewhere (a walk not made "in place", a
+  turn) is shown in place, and `advance_animators` moves the entity by what was taken out, so its
+  feet land where the clip has them and a loop goes on from where it got to
+  ([eng.anim](../anim/README.md#root-motion)). Heights stay in the pose. Clips that end where they
+  began are not changed. `preview_animators`, the editor's preview, leaves entities where they are;
+  Stop brings them back. Nothing collides: an entity goes where its clip takes it. A game that
+  plays the clips itself moves the entity itself ([eng.game](../game/README.md#animation)).
 - **Drawing.** `sync_render` tells the renderer what the animators that changed and can be seen
   play; the GPU animates them ([skinned meshes](../render/README.md#skinned-meshes)). A
   paused or hidden character costs nothing. Each skinned entity has its own skinned vertices, and
@@ -237,7 +245,7 @@ scene.set_animator(&w, character, a);
 - **Prefabs** follow their base's animator with one override bit, `OVER_ANIMATOR`. Snapshots,
   undo, duplicates and delete-undo carry it.
 - **Files.** `"animator": { "clip": "walk", "files": [2], "speed": 1, "loop": true, "autoplay":
-  true }`; `files` are records of kind `file` in `assets`, so packages ship them converted.
+  true }`, and `"root_motion": true` when it is on; `files` are records of kind `file` in `assets`, so packages ship them converted.
   Scenes without animators load as before (still version 1).
 
 ## Bones

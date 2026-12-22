@@ -121,7 +121,8 @@ in step.
 - **Animation:** a character's root has the built-in component `"animator"`: `set_component`
   fields `clip` (a name; `get_entity` lists its `clips`), `files` (model files whose clips it can
   play too, matched by joint names: Mixamo animations without a skin), `speed`, `loop`,
-  `autoplay`. Import a character and its animations with `import_asset`, `create_entity` the
+  `autoplay`, `root_motion` (a clip that goes somewhere, like a walk not made in place, moves the
+  entity in Play). Import a character and its animations with `import_asset`, `create_entity` the
   character, then set `files`. To put something in its hand: `set_parent` with `parent` the
   character and `bone` a name of its `bones` (`get_entity`), then `set_transform` from the bone.
 - **Assets:** `write_material` (a `.lmat`), `write_texture` (RGBA pixels as a PNG:

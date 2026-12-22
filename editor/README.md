@@ -279,7 +279,7 @@ duplicate or delete is one undo step.
 - `quality.lane`: the Quality menu, and the user's choice (kept with `eng.quality`).
 - `panel_light.lane`: the Inspector's Light section and the Render Settings panel.
 - `animators.lane`: the Inspector's Animation section (the clip, other files' clips, Speed, Loop,
-  Autoplay; Preview plays the scene's animators while editing and Time scrubs the selected one) and
+  Autoplay, Root motion; Preview plays the scene's animators while editing and Time scrubs the selected one) and
   loading the clip files animators name. An animation file dropped on the viewport joins the
   selected character's clips. `commands_animator.lane`: `set_component "animator"` for tools.
 - `bones.lane`: the Inspector's Attachment section: Character puts the selected entity under a

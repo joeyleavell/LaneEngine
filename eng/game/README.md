@@ -133,6 +133,17 @@ scene.set_playback(w, s.hero, anim.earlier(s.body, (1.0 - s.alpha) * gameplay.DT
 over, `anim.weight` how far a fade is. [Stroll](../../samples/games/stroll/README.md) is this and
 little else.
 
+A clip that goes somewhere (a walk not made "in place") can move the character, so its feet do not
+slide whatever its speed. Turn on **Root motion** in its animator, and step it with
+`anim.advance_moving`, which says how far the clips took it, in its own space:
+
+~~~lane
+// step, instead of anim.advance; clips: the ClipRefs find_clip gave
+let by = anim.advance_moving(&s.body, s.clips[..], gameplay.DT);
+s.position += scene.quat_rotate(s.rotation, by.move);   // times the entity's scale
+s.rotation = scene.quat_mul(s.rotation, by.turn);
+~~~
+
 What a character holds is an entity [on one of its bones](../scene/README.md#bones), with no code;
 `scene.bone_transform(w, s.hero, "RightHand")` in `pose` says where a hand is.
 
