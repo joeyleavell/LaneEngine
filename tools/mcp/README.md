@@ -154,7 +154,7 @@ in step.
     occlusion), `device` (`GPU: <name>` or `CPU: 8 threads`), `size`, `sheet` (the tiles'
     names, row by row).
   - It waits for the bake, the outputs' conversion and the pictures: about 0.5 s on a
-    512² recipe.
+    512Â² recipe.
 - `set_mesh` swaps an entity's mesh in place for a built-in shape, `none`, or a project
   model's (a baked mesh recipe's `.glb`), keeping its components, children and transform;
   one undo step. It takes the model's material unless `material` is given.
@@ -215,6 +215,16 @@ An agent plays through three tools, deterministically:
   `dropped` for a full pool, and each effect the game or scene uses, `failed` when it does not
   read. Prism Relay shows the player, the piece at hand, every
   mirror, crystal and door; Lantern Run the player, fuel, phase and nearest shade.
+
+**Several players**, for a networked game such as Breach:
+
+- `set_players {"count": 2, "connection": "poor"}` before Play: how many this editor plays (1 to 4), which is `shown`, and their connection to the game's server (perfect, good, poor, terrible). The connection and the shown player can change during Play. `"window": true` starts the game's own program and joins it to this Play.
+- `play_step`, `game_state` and `screenshot` take `player` (from 1). `game_state` with `player: 0` shows what the server itself has, so you can compare it with what a player sees.
+- `others` in `play_step` and `play_run` says what other players do meanwhile: `"others": [{"player": 2, "hold": ["w", "primary"]}]`. Players not named do nothing.
+- `game_state` lists the `seats`: name, `ping_ms`, `lost_percent`, `bytes_a_second`, `late_steps` and `picture_delay_ms`.
+- Players in the editor are on simulated time, so the same steps give the same state on a bad connection too. A joined window is on real time, so with one they do not.
+
+[two_players.py](../../samples/games/breach/tools/two_players.py) plays both sides of a match this way.
 
 `stop` ends Play and puts the scene back. A session that solves Prism Relay's first chamber
 through these tools alone, with screenshots on the way:

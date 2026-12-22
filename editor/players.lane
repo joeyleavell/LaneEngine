@@ -1,0 +1,292 @@
+// editor/players.lane: Play with several players. A networked game (eng.game's Net) can have
+// up to four of them in the editor: one is shown and has the keyboard and the mouse, the
+// others stand by or do what a tool gives them. Their connection to the game's server can be
+// made bad, and another window can join the running Play over 127.0.0.1.
+//
+// The tool row's Players menu and the set_players command set what is wanted (GameHost's
+// `want_*`); `apply_players` makes it so between two frames, where the renderer is at hand.
+import std.mem;
+import std.str;
+import eng.assetdb;
+import eng.draw2d;
+import eng.game;
+import eng.gameplay;
+import eng.guard;
+import eng.net;
+import eng.project;
+import eng.render;
+import eng.scene;
+import eng.ui;
+
+pub const MAX_LOCAL: u32 = game.MAX_CLIENTS;
+
+// Whether the project's game can have more than one player.
+pub fn has_players(ed: *const Editor) -> bool
+{
+    let h = ed.host;
+    return h.active && game.networked(&h.game) && h.game.net.seats > 1;
+}
+
+pub fn most_players(ed: *const Editor) -> u32
+{
+    if (!has_players(ed)) { return 1; }
+    return min(ed.host.game.net.seats, MAX_LOCAL);
+}
+
+struct ClientCall
+{
+    ed: *Editor,
+    r: *render.Renderer,
+    ok: bool,
+}
+
+// Another instance of the game, with rows of its own to draw with.
+fn client_call(p: *void)
+{
+    let k = ptr_cast(ClientCall, p);
+    let ed = k.ed;
+    let g = game.make_client(ed.host.plugin);
+    if (ed.sounds != null && g.bind_audio != null) { g.bind_audio(g.state, &ed.sounds.api); }
+    if (ed.particles != null && g.bind_particles != null)
+    {
+        g.bind_particles(g.state, &ed.particles.api);
+    }
+    k.ok = g.reserve(g.state, ed.host.arena, k.r);
+}
+
+// What was asked for since the last time. A number of players waits for the next Play.
+pub fn apply_players(ed: *Editor, r: *render.Renderer)
+{
+    let h = ed.host;
+    if (!has_players(ed)) { return; }
+    if (h.online == null)
+    {
+        h.online = game.make_online(h.arena);
+        h.online.server.tell = player_news;
+        h.online.server.told = ed;
+    }
+    h.session.sounds = ed.sounds;
+    h.session.sparks = ed.particles;
+    h.want_players = clamp(h.want_players, u32(1), most_players(ed));
+    if (!ed.playing)
+    {
+        while (h.plugin.client_count + 1 < h.want_players)
+        {
+            var k = ClientCall{ ed = ed, r = r, ok = false };
+            var fault = guard.Fault{ .. };
+            if (!guard.run(ed.guard, client_call, &k, &fault) || !k.ok)
+            {
+                set_status(ed, "The game could not make another player (its make or reserve hook)");
+                h.want_players = h.plugin.client_count + 1;
+                break;
+            }
+        }
+        if (h.session.count != h.want_players || h.session.online == null) { seat_players(ed); }
+    }
+    let show = min(h.want_shown, h.session.count - 1);
+    h.want_shown = show;
+    if (show != h.session.shown) { show_client(ed, r, show); }
+    let c = net.preset(h.want_line);
+    if (h.line != h.want_line)
+    {
+        h.line = h.want_line;
+        game.set_conditions(&h.session, c);
+    }
+    if (h.want_window)
+    {
+        h.want_window = false;
+        open_window(ed);
+    }
+}
+
+// The session of the next Play: the shown game, and the others behind it.
+fn seat_players(ed: *Editor)
+{
+    let h = ed.host;
+    h.session = game.session(&h.game, game.server_of(h.plugin, &h.game));
+    h.session.online = h.online;
+    h.session.sounds = ed.sounds;
+    h.session.sparks = ed.particles;
+    for (i in 1..h.want_players) { game.add_player(&h.session, &h.plugin.clients[i - 1]); }
+    h.line = h.want_line;
+    h.online.conditions = net.preset(h.line);
+}
+
+// Another player's game becomes the one everything here shows (h.game): the two change
+// places, and the session with them.
+fn show_client(ed: *Editor, r: *render.Renderer, i: u32)
+{
+    let h = ed.host;
+    let s = &h.session;
+    let from = &s.players[s.shown];
+    let to = &s.players[i];
+    if (ed.playing) { from.game.clear(from.game.state, r); }
+    let place = to.game;
+    let was = h.game;
+    h.game = slice(place, 1)[0];
+    slice(place, 1)[0] = was;
+    from.game = place;
+    to.game = &h.game;
+    game.show_player(s, i);
+    if (!ed.playing) { return; }
+    ed.camera_cut = true;
+    h.pressed = 0;
+    h.look = f32x2(0.0);
+    sounds_stop(ed);   // what the other one started
+    // what it gathered to be heard and seen while nobody looked is old
+    let sounds = ed.sounds != null && ed.sounds.muted;
+    let sparks = ed.particles != null && ed.particles.muted;
+    if (ed.sounds != null) { ed.sounds.muted = true; }
+    if (ed.particles != null) { ed.particles.muted = true; }
+    h.game.pose(h.game.state, &ed.world);
+    if (ed.sounds != null) { ed.sounds.muted = sounds; }
+    if (ed.particles != null) { ed.particles.muted = sparks; }
+    sounds_start(ed);
+    game_camera(ed);
+}
+
+fn player_news(p: *void, text: []const u8)
+{
+    let ed = ptr_cast(Editor, p);
+    set_status(ed, text);
+    log_line(ed.remote, text);
+}
+
+// ---------------------------------------------------------------------------
+// Another window
+
+// Starts the game's own program (of the build loaded here) and joins it to this Play, which
+// starts when it does not run. False, said, when it cannot.
+fn open_window(ed: *Editor) -> bool
+{
+    let h = ed.host;
+    if (scene_dirty(ed))
+    {
+        set_status(ed, "Save the scene first: the other window reads its file");
+        return false;
+    }
+    if (!ed.playing) { toggle_play(ed); }
+    if (!ed.playing) { return false; }   // the status bar says why
+    let (port, why) = game.listen(&h.session, 0);
+    if (len(why) > 0) { set_status(ed, why); return false; }
+    var room = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&room);
+    let exe = game_program(ed, &room);
+    if (len(exe) == 0)
+    {
+        set_status(
+            ed,
+            "The game's build has no program of its own: add an exe to its project.lane",
+        );
+        return false;
+    }
+    var scene_file: [1040]u8 = undefined;
+    let sn = project.absolute(ed.assets.proj, scene_path_text(ed), scene_file[..]);
+    var b = str.builder(&room, 4096);
+    str.append_byte(&b, '"');
+    str.append(&b, exe);
+    str.append(&b, "\" \"");
+    str.append(&b, project.file_of(ed.assets.proj));
+    str.append(&b, "\" --scene \"");
+    str.append(&b, scene_file[0..sn]);
+    str.append(&b, "\" --join 127.0.0.1:");
+    str.append_uint(&b, u64(port));
+    if (!game.start_program(str.text(&b)))
+    {
+        set_status(ed, "Could not start the game's program");
+        return false;
+    }
+    set_status(ed, "Another window joins this Play...");
+    return true;
+}
+
+// <build>\<name>\<name>.exe, the first there is; "" when the build made none.
+fn game_program(ed: *Editor, room: *mem.Arena) -> []const u8
+{
+    let h = ed.host;
+    let dir = snapshot_path(h, project.dir_of(ed.assets.proj), ed.build.loaded);
+    var f = assetdb.Finder{ .. };
+    if (!assetdb.find_first(dir, &f)) { return ""; }
+    defer assetdb.find_close(&f);
+    var name: [260]u8 = undefined;
+    while (assetdb.find_next(&f))
+    {
+        let n = assetdb.found_name(&f, name[..]);
+        if (!assetdb.found_is_dir(&f)) { continue; }
+        var b = str.builder(room, 1040);
+        str.append(&b, dir);
+        str.append_byte(&b, '\\');
+        str.append(&b, name[0..n]);
+        str.append_byte(&b, '\\');
+        str.append(&b, name[0..n]);
+        str.append(&b, ".exe");
+        if (project.exists(str.text(&b))) { return str.text(&b); }
+    }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// The menu
+
+// What the tool row's button says: "1 player", "Player 2 of 3".
+pub fn players_label(ed: *Editor, out: []u8) -> []const u8
+{
+    let h = ed.host;
+    var b = str.Builder{ buf = out, .. };
+    let n = select(ed.playing, h.session.count, h.want_players);
+    if (n <= 1) { return "1 player"; }
+    str.append(&b, f"Player {min(h.want_shown, n - 1) + 1} of {n}");
+    return str.text(&b);
+}
+
+pub fn draw_players_menu(ed: *Editor, gui: *ui.Context)
+{
+    let h = ed.host;
+    if (!has_players(ed) || !ui.begin_popup_wide(gui, "Players", 380.0)) { return; }
+    let digits: [4][]const u8 = ["1", "2", "3", "4"];
+    let lines: [4][]const u8 = [
+        net.preset_name(0),
+        net.preset_name(1),
+        net.preset_name(2),
+        net.preset_name(3),
+    ];
+    var n = h.want_players - 1;
+    if (ui.choice_row(gui, "Players", digits[0..u64(most_players(ed))], &n))
+    {
+        h.want_players = n + 1;
+        if (ed.playing) { set_status(ed, "The number of players changes with the next Play"); }
+    }
+    ui.tooltip(gui, "In this editor. From the next Play on");
+    let count = select(ed.playing, h.session.count, h.want_players);
+    if (count > 1)
+    {
+        var k = min(h.want_shown, count - 1);
+        if (ui.choice_row(gui, "Shown", digits[0..u64(count)], &k)) { h.want_shown = k; }
+        ui.tooltip(gui, "Who the keys and the mouse play. The others stand by");
+    }
+    var c = h.want_line;
+    if (ui.choice_row(gui, "Connection", lines[..], &c)) { h.want_line = c; }
+    ui.tooltip(
+        gui,
+        "Good: 30 ms ping. Poor: 80 ms, 5% of packets lost. Terrible: 200 ms, 15% lost",
+    );
+    if (ed.playing)
+    {
+        for (i in 0..h.game.net.seats)
+        {
+            let q = game.seat_state(&h.session, i);
+            if (!q.here || !q.on_line) { continue; }
+            var text: [160]u8 = undefined;
+            var b = str.Builder{ buf = text[..], .. };
+            str.append(
+                &b,
+                f"{q.name}: {q.line.ping:.0} ms, {q.line.loss:.1}% lost, {q.line.out_rate / 1024.0:.1} KB/s",
+            );
+            ui.label_dim(gui, str.text(&b));
+        }
+    }
+    ui.separator(gui);
+    if (ui.button(gui, "Open Another Window")) { h.want_window = true; }
+    ui.tooltip(gui, "The game's own program, joined to this Play as one more player");
+    ui.end_popup(gui);
+}
