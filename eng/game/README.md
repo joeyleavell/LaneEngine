@@ -80,6 +80,37 @@ nothing. Sounds come from a `Resolver`: the editor asks its asset database (a `.
 once per version), the player loads the project's files (cached by path). `lane test
 eng/game` checks the host with a mixer and no device.
 
+## Particles
+
+A game makes particles through the `game.Particles` its host hands it once
+(`Game.bind_particles`), with [particles.lane](particles.lane)'s functions. Effects are `.lfx`
+files ([eng.particles](../particles/README.md)):
+
+~~~lane
+// bind_particles or configure: look effects up once by project path
+s.hit = game.find_effect(s.fx, "assets/effects/hit.lfx");
+s.smoke = game.find_effect(s.fx, "assets/effects/smoke.lfx");
+// pose: a one-shot, its up turned to the surface's normal
+game.burst(s.fx, s.hit, point, normal);
+// pose: one that goes on and follows something
+let at = particles.at(rocket);
+if (!game.move_effect(s.fx, s.trail, at)) { s.trail = game.start_effect(s.fx, s.smoke, at); }
+game.stop_effect(s.fx, s.trail);         // no more births; what lives goes on
+game.start_particles(s.fx, s.torch);     // a scene entity's emitter
+~~~
+
+Move first and start when that fails, as above: Play, Stop and a rebuilt game end every effect,
+and a handle from before then moves nothing. `burst_at` and `start_effect` take a
+`particles.Placement` (rotation, size, tint, velocity, seed). There is nothing to read back, so
+digests and replays do not depend on particles; in replays and headless runs the calls do
+nothing. A missing file, or one that does not read, is reported once with the reason.
+
+The host's side is `ParticleHost`, the same in the editor and in [eng.player](../player/README.md):
+`particle_frame` (once a frame, after `pose`) keeps the scene's [particle
+emitters](../scene/README.md#particle-emitters) at their entities and moves everything on by the
+frame's seconds, `effects_changed` reads changed files again, and `append_particle_stats` is
+`game_state`'s `particles`.
+
 ## Animation
 
 The scene's [animators](../scene/README.md#animators) play one clip each with no code. To choose

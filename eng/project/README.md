@@ -101,8 +101,8 @@ already there are left alone.
 
 ## The sample project
 
-`samples/project/Sample.lproject` is the editor's default project: two
-scenes (`main`, with a sun, and `gallery`), two models (`cases.glb`,
+`samples/project/Sample.lproject` is the editor's default project: three
+scenes (`main`, with a sun, `gallery`, and `effects`, with a fountain, a campfire and smoke), two models (`cases.glb`,
 `textures.glb`), a bricks texture set, three `.lmat` materials (bricks with
 textures, gold, clay) and a chime. `samples/project/make_project.py`
 regenerates it.

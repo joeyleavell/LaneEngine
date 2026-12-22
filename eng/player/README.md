@@ -9,6 +9,8 @@ Both take a project (default: the first `.lproject` beside the executable or in 
 
 In a window the player plays sound through the default device: the game's (`game.Audio`) and the scenes' autoplay sound emitters, with the listener at the game camera ([eng.game](../game/README.md#sound)); headless runs and replays are silent. Sound files load from the project's folder (a package has every `.wav` of the project at the same paths).
 
+Particles run in a window: the game's (`game.Particles`) and the scenes' emitters ([eng.game](../game/README.md#particles)). A package has every `.lfx` of the project at the same paths, and the textures they name in `cooked/`.
+
 Scenes may use the built-in meshes and `.glb` or `.lasset` files: from `cooked/` in a package, else through the project's cache. Material files (`kind: "material"`) are not loaded yet.
 
 **Quality options.** The player starts at `--quality`; the scene's own look never changes it. A game's options menu calls `render.set_quality(r, render.quality_preset(.medium))` from its `draw` hook, and can keep the choice with [eng.quality](../quality/README.md).

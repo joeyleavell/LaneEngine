@@ -28,6 +28,7 @@ gpu.draw_indirect(dev, cmd, particles.draw_args(&g), 1, 16);   // six vertices a
 | Effects, emitters, the pool's pages, ticks, `Stats` | `particles.lane` |
 | `.lfx` files: `read_lfx`, `bind_definition` | `file.lane` (the format is at its top) |
 | Buffers, pipelines, `record` | `gpu.lane` |
+| How long an effect runs, and where its particles go (for pictures of it) | `measure.lane` |
 | Tables shared with the GPU | `data/data.lane` |
 | The step, in parts a library's kernel shares | `shaders/sim/sim.lane` |
 | Cull, pack and the radix sort | `shaders/sort/sort.lane` |
@@ -64,6 +65,12 @@ sim.finish(p, at.live, motion, looks, global_id.x);
 ```
 
 An update may end a life (`life = 0`) but not lengthen one: the page goes when its time is up.
+
+## In scenes and games
+
+A scene entity runs an effect with a [particle emitter](../scene/README.md#particle-emitters), a
+game with [`game.burst` and `game.start_effect`](../game/README.md#particles); both take `.lfx`
+files of the project. `samples/project/scenes/effects.lscene` has three.
 
 ## Looking and measuring
 

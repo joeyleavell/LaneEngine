@@ -1,0 +1,405 @@
+// eng.assetdb: pictures of particle effects (.lfx): the browser's thumbnails, and the sheet a
+// tool looks at, an effect at several times from one fixed camera (render_effect_sheet).
+
+import std.cpu;
+import std.fs;
+import std.gpu;
+import std.mem;
+import std.str;
+import eng.asset;
+import eng.particles;
+import eng.particles.data as pdata;
+import eng.render;
+import eng.render.camera;
+import eng.render.data;
+import eng.render.shapes;
+
+pub const SHEET_CELLS: u32 = 16;
+pub const SHEET_COLUMNS: u32 = 4;
+const EFFECT_POOL: u32 = 65536;   // slots: High's budget is 131,072 for a whole scene
+
+// What to draw, and what came of it. The caller's until `done` is 0; then the thread's.
+pub struct EffectSheet
+{
+    // asked
+    path: [PATH_CAP]u8,   // the .lfx
+    path_len: u32,
+    cwd: Root,            // the project's folder
+    cache_dir: Root,      // its textures' caches
+    seconds: f32,         // 0: the effect's own length
+    cells: u32,           // 1..SHEET_CELLS
+    width: u32,           // of a cell, in pixels
+    height: u32,
+    validation: bool,
+    // answered
+    ok: bool,
+    message: [512]u8,
+    message_len: u32,
+    pixels: []u32,   // RGBA8, sheet_size; room for it is the caller's
+    layers: u32,
+    missing: u32,    // textures it names that have no cache yet
+    endless: bool,
+    length: f32,     // seconds the last cell is at
+    times: [SHEET_CELLS]f32,
+    living: [SHEET_CELLS]u32,
+    slots: u32,      // of the pool, the most in use
+    dropped: u64,
+    low: f32x3,
+    high: f32x3,
+    done: u32,       // 1: answered (atomic)
+}
+
+pub fn sheet_size(s: *const EffectSheet) -> u32x2
+{
+    let columns = min(s.cells, SHEET_COLUMNS);
+    return u32x2(s.width * columns, s.height * ((s.cells + SHEET_COLUMNS - 1) / SHEET_COLUMNS));
+}
+
+// Reads the .lfx at `path`, with its textures on renderer `r` when it is not null.
+fn stage_effect(
+    r: *render.Renderer,
+    arena: *mem.Arena,
+    cwd: []const u8,
+    cache_dir: []const u8,
+    path: []const u8,
+    why: *str.Builder,
+    missing: *u32,
+) -> (*particles.Effect, bool)
+{
+    let x = &mem.alloc(arena, particles.Lfx, 1)[0];
+    let (text, e) = fs.read_file(arena, path);
+    if (e != .ok) { str.append(why, fs.describe(e)); return (&x.effect, false); }
+    if (!particles.read_lfx(arena, text, x, why)) { return (&x.effect, false); }
+    particles.set_effect_name(&x.effect, path);
+    for (k in 0..x.effect.count)
+    {
+        let name = particles.texture_name(&x.names[k]);
+        if (len(name) == 0 || r == null) { continue; }
+        let index = stage_texture_in(cwd, cache_dir, r, arena, name);
+        if (index == 0) { slice(missing, 1)[0] += 1; continue; }
+        let row = &x.effect.layers[k].row;
+        row.texture = u32(index) + 1;
+        row.texels = staged_texels(cwd, cache_dir, arena, name);
+    }
+    return (&x.effect, true);
+}
+
+// The size of the texture `ref`'s cache holds (stage_texture_in loaded it).
+fn staged_texels(
+    cwd: []const u8,
+    cache_dir: []const u8,
+    arena: *mem.Arena,
+    ref: []const u8,
+) -> f32x2
+{
+    var full: [PATH_CAP]u8 = undefined;
+    let n = resolve_path(cwd, ref, full[..]);
+    var file: [PATH_CAP]u8 = undefined;
+    let m = texture_file_of(cache_dir, full[0..n], file[..]);
+    var t = asset.Texture{ .. };
+    if (!read_first_texture(file[0..m], &t)) { return f32x2(0.0); }
+    return f32x2(f32(t.width), f32(t.height));
+}
+
+// The camera for an effect between `low` and `high`: from the front, a little above.
+fn effect_view(low: f32x3, high: f32x3, width: u32, height: u32, frame: u32) -> data.View
+{
+    let center = (low + high) * 0.5;
+    let half = max((high - low) * 0.5, f32x3(0.05));
+    let fov: f32 = 0.6;
+    let aspect = f32(width) / f32(max(height, 1));
+    let up = tan(fov * 0.5);
+    let d = max(half.y / up, length(f32x2(half.x, half.z)) / (up * aspect)) * 1.12 + half.z;
+    let eye = center + normalize(f32x3(0.25, 0.22, 1.0)) * d;
+    return {
+        view_proj = camera.perspective(fov, aspect, max(d * 0.02, 0.01))
+            * camera.look_at(eye, center, f32x3(0.0, 1.0, 0.0)),
+        camera_pos = f32x4(eye, 1.0),
+        size = u32x2(width, height),
+        frame = frame,
+        _pad = 0,
+    };
+}
+
+// Runs the effect on `r` to `ticks`, a frame for every four, the last at the end.
+fn run_effect(r: *render.Renderer, low: f32x3, high: f32x3, from: u32, ticks: u32) -> bool
+{
+    var at = from;
+    while (at < ticks)
+    {
+        let n = min(ticks - at, particles.MAX_TICKS);
+        at += n;
+        if (!render.begin_frame(r)) { return false; }
+        render.step_particles(r, f64(n) / 60.0);
+        if (!render.end_frame(r, effect_view(low, high, r.width, r.height, at))) { return false; }
+    }
+    // the picture settles: the same moment again, a few times
+    for (k in u32(1)..5)
+    {
+        if (!render.begin_frame(r)) { return false; }
+        if (!render.end_frame(r, effect_view(low, high, r.width, r.height, at + k)))
+        {
+            return false;
+        }
+    }
+    return render.wait_idle(r);
+}
+
+// ---------------------------------------------------------------------------
+// The sheet
+
+// A cell's label: five rows of three dots a letter, for what labels need.
+fn dots(c: u8) -> u32
+{
+    switch (c)
+    {
+        case '0': { return 0b111_101_101_101_111; }
+        case '1': { return 0b010_110_010_010_111; }
+        case '2': { return 0b111_001_111_100_111; }
+        case '3': { return 0b111_001_111_001_111; }
+        case '4': { return 0b101_101_111_001_001; }
+        case '5': { return 0b111_100_111_001_111; }
+        case '6': { return 0b111_100_111_101_111; }
+        case '7': { return 0b111_001_010_010_010; }
+        case '8': { return 0b111_101_111_101_111; }
+        case '9': { return 0b111_101_111_001_111; }
+        case '.': { return 0b000_000_000_000_010; }
+        case 's': { return 0b000_011_110_011_110; }
+        case 'l': { return 0b110_010_010_010_111; }
+        case 'i': { return 0b010_000_110_010_111; }
+        case 'v': { return 0b000_101_101_101_010; }
+        case 'e': { return 0b010_101_111_100_011; }
+        default: { return 0; }
+    }
+}
+
+fn label(pixels: []u32, stride: u32, x0: u32, y0: u32, text: []const u8)
+{
+    let dot: u32 = 2;
+    let w = trunc(u32, len(text)) * 4 * dot + 6;
+    for (y in 0..5 * dot + 8)
+    {
+        for (x in 0..w) { pixels[u64((y0 + y) * stride + x0 + x)] = 0xFF101010; }
+    }
+    for (k in 0..trunc(u32, len(text)))
+    {
+        let bits = dots(text[k]);
+        for (p in 0..15 * dot * dot)
+        {
+            let cell = p / (dot * dot);
+            if (((bits >> (14 - cell)) & 1) == 0) { continue; }
+            let x = x0 + 4 + (k * 4 + cell % 3) * dot + p % dot;
+            let y = y0 + 4 + (cell / 3) * dot + (p / dot) % dot;
+            pixels[u64(y * stride + x)] = 0xFFFFFFFF;
+        }
+    }
+}
+
+fn sheet_failed(s: *EffectSheet, why: []const u8)
+{
+    s.ok = false;
+    s.message_len = trunc(u32, copy_text(s.message[..], why));
+}
+
+const TILES: u32 = 32;   // the floor's squares a side
+
+// The project's folder and cache, for the textures.
+pub fn set_sheet_folders(s: *EffectSheet, db: *const Db)
+{
+    s.cwd = db.cwd;
+    s.cache_dir = db.cache_dir;
+}
+
+fn draw_sheet(s: *EffectSheet, arena: *mem.Arena)
+{
+    var why = str.builder(arena, 512);
+    let (created, made) = render.create(
+        arena,
+        {
+            width = s.width,
+            height = s.height,
+            readback = true,
+            lit = true,
+            validation = s.validation,
+            timestamps = false,
+            shadow_size = 512,
+            local_shadow_size = 0,
+            max_shapes = 256,
+            ..
+        },
+    );
+    var r = created;
+    if (!made) { sheet_failed(s, "no GPU for the preview"); return; }
+    defer render.destroy(&r);
+    let (e, good) = stage_effect(
+        &r,
+        arena,
+        root_path(&s.cwd),
+        root_path(&s.cache_dir),
+        s.path[0..u64(s.path_len)],
+        &why,
+        &s.missing,
+    );
+    if (!good) { sheet_failed(s, str.text(&why)); return; }
+    let (length, endless) = particles.effect_length(e);
+    s.layers = e.count;
+    s.endless = endless;
+    s.cells = clamp(s.cells, 1, SHEET_CELLS);
+    s.length = clamp(select(s.seconds > 0.0, s.seconds, min(length, 8.0)), 1.0 / 60.0, 30.0);
+    let ticks = max(u32(round(s.length * 60.0)), s.cells);
+    s.length = f32(ticks) / 60.0;
+    let pool = particles.Desc{ particles = EFFECT_POOL, effects = 1, sources = 16, .. };
+    var box = particles.Extent{ .. };
+    let cells = s.cells;
+    if (!particles.measure_effect(r.dev, arena, e, pool, ticks, s.living[0..u64(cells)], &box))
+    {
+        sheet_failed(s, "the GPU refused the effect");
+        return;
+    }
+    if (!box.any) { box.low = f32x3(-0.5); box.high = f32x3(0.5); }
+    s.low = box.low;
+    s.high = box.high;
+
+    // A floor of dark and light squares under a sun: sparks, dark smoke and pale smoke
+    // all show against some of it.
+    let size = length3(box.high - box.low);
+    let c = shapes.cube(arena);
+    let half = f32x3(size * 40.0, size, size * 40.0);
+    for (k in 0..len(c.positions)) { c.positions[k] = c.positions[k] * half; }
+    let (mesh, _) = render.add_mesh(&r, c.positions, c.attrs, c.indices);
+    let square = shapes.cube(arena);
+    let cell = size * 0.25;
+    for (k in 0..len(square.positions))
+    {
+        square.positions[k] = square.positions[k] * f32x3(cell * 0.5, size * 0.002, cell * 0.5);
+    }
+    let (tile, _) = render.add_mesh(&r, square.positions, square.attrs, square.indices);
+    let rows: [2]data.Material = [
+        data.material(f32x4(0.07, 0.07, 0.075, 1.0), 0.9, 0.0),
+        data.material(f32x4(0.3, 0.3, 0.31, 1.0), 0.9, 0.0),
+    ];
+    let (material, _) = render.add_materials(&r, rows[..]);
+    var o: [1]data.Object = [
+        {
+            pos_scale = f32x4(0.0, min(box.low.y, 0.0) - size, 0.0, 1.0),
+            rotation = data.pack_quat(f32x4(0.0, 0.0, 0.0, 1.0)),
+            _pad = 0,
+            ..
+        },
+    ];
+    o[0].refs.mesh = trunc(u13, mesh);
+    o[0].refs.material = trunc(u12, material);
+    o[0].refs.visible = 1;
+    render.add_objects(&r, o[..]);
+    let tiles = mem.alloc(arena, data.Object, u64(TILES) * u64(TILES) / 2);
+    for (k in 0..trunc(u32, len(tiles)))
+    {
+        let z = k * 2 / TILES;
+        let x = k * 2 % TILES + (z & 1);
+        tiles[k] = o[0];
+        tiles[k].pos_scale = f32x4(
+            (f32(x) - f32(TILES / 2)) * cell,
+            min(box.low.y, 0.0),
+            (f32(z) - f32(TILES / 2)) * cell,
+            1.0,
+        );
+        tiles[k].refs.mesh = trunc(u13, tile);
+        tiles[k].refs.material = trunc(u12, material + 1);
+    }
+    render.add_objects(&r, tiles);
+    render.set_lighting(&r, { environment_intensity = 1.0, shadows = false, .. });
+    render.set_sun(&r, normalize(f32x3(-0.6, 0.6, 0.5)), f32x3(1.0, 0.95, 0.88), 3.0);
+
+    let sys = &mem.alloc(arena, particles.System, 1)[0];
+    slice(sys, 1)[0] = particles.create(arena, pool);
+    if (!render.set_particles(&r, sys)) { sheet_failed(s, "no room on the GPU"); return; }
+    particles.set_budget(sys, EFFECT_POOL);
+    particles.start(sys, particles.add_effect(sys, e), particles.at(f32x3(0.0)));
+    let stride = sheet_size(s).x;
+    var from: u32 = 0;
+    for (k in 0..cells)
+    {
+        let until = ticks * (k + 1) / cells;
+        if (!run_effect(&r, box.low, box.high, from, until))
+        {
+            sheet_failed(s, "the preview's renderer failed");
+            return;
+        }
+        from = until;
+        s.times[k] = f32(until) / 60.0;
+        s.slots = max(s.slots, sys.stats.pages * pdata.PAGE);
+        let x0 = (k % SHEET_COLUMNS) * s.width;
+        let y0 = (k / SHEET_COLUMNS) * s.height;
+        let lit = render.lit_pixels(&r);
+        for (y in 0..s.height)
+        {
+            for (x in 0..s.width)
+            {
+                let p = lit[u64(y * s.width + x)];
+                let edge = x + 1 == s.width || y + 1 == s.height;
+                s.pixels[u64((y0 + y) * stride + x0 + x)] = select(
+                    edge,
+                    0xFF000000,
+                    ((p >> 16) & 0xFF) | (p & 0xFF00) | ((p & 0xFF) << 16) | 0xFF000000,
+                );
+            }
+        }
+        var text: [48]u8 = undefined;
+        var b = str.Builder{ buf = text[..], .. };
+        str.append(&b, f"{s.times[k]:.2}s {s.living[k]} live");
+        label(s.pixels, stride, x0 + 4, y0 + 4, str.text(&b));
+    }
+    s.dropped = sys.stats.dropped;
+    s.ok = true;
+}
+
+fn length3(v: f32x3) -> f32 { return max(length(v), 0.1); }
+
+// Draws the sheet: a thread's body (a renderer of its own is made and destroyed: a second or
+// so, and the caller's frames go on).
+pub fn render_effect_sheet(s: *EffectSheet)
+{
+    var arena = mem.arena_reserve(16 << 30);
+    defer mem.arena_release(&arena);
+    draw_sheet(s, &arena);
+    cpu.atomic_store(&s.done, 1, .release);
+}
+
+pub fn sheet_done(s: *const EffectSheet) -> bool
+{
+    return cpu.atomic_load(&s.done, .acquire) != 0;
+}
+
+// ---------------------------------------------------------------------------
+// The thumbnail
+
+// The effect a good part into its life, on the thumbnail renderer.
+fn paint_effect(
+    r: *render.Renderer,
+    arena: *mem.Arena,
+    cwd: []const u8,
+    cache_dir: []const u8,
+    path: []const u8,
+) -> (bool, []const u8)
+{
+    var why = str.builder(arena, 512);
+    var missing: u32 = 0;
+    let (e, good) = stage_effect(r, arena, cwd, cache_dir, path, &why, &missing);
+    if (!good) { return (false, str.text(&why)); }
+    let (length, endless) = particles.effect_length(e);
+    let ticks = max(u32(min(length, 8.0) * 60.0 * select(endless, 1.0, 0.35)), 4);
+    let pool = particles.Desc{ particles = EFFECT_POOL, effects = 1, sources = 16, .. };
+    var box = particles.Extent{ .. };
+    var living: [1]u32 = [0];
+    if (!particles.measure_effect(r.dev, arena, e, pool, ticks, living[..], &box) || !box.any)
+    {
+        return (false, "nothing of it to see");
+    }
+    let sys = &mem.alloc(arena, particles.System, 1)[0];
+    slice(sys, 1)[0] = particles.create(arena, pool);
+    if (!render.set_particles(r, sys)) { return (false, "no room on the GPU"); }
+    particles.start(sys, particles.add_effect(sys, e), particles.at(f32x3(0.0)));
+    let ran = run_effect(r, box.low, box.high, 0, ticks);
+    render.set_particles(r, null);
+    return (ran, "the thumbnail renderer failed");
+}

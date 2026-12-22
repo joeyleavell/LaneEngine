@@ -1,0 +1,276 @@
+// editor/effects.lane: particle effects in the editor. Play hosts the game's particles and
+// the scene's emitters through eng.game's ParticleHost, as the player does. While editing,
+// the scene's emitters run too (Overlays > Preview particles), with the selected entity's
+// even when it waits for its game, and an effect that ends starts again. A .lfx or a texture
+// saved while it runs is read again at once. The Inspector's Particles section edits an
+// entity's emitter, every edit one undo step.
+
+import std.mem;
+import std.str;
+import std.time;
+import eng.assetdb;
+import eng.game;
+import eng.gameplay;
+import eng.project;
+import eng.render;
+import eng.scene;
+import eng.ui;
+
+const FULL_EVERY: u64 = 10000000000;   // the full pool is told at most this often (ns)
+
+fn locate_editor_effect(state: *void, path: []const u8, out: []u8) -> u64
+{
+    let a = ptr_cast(Editor, state).assets;
+    if (!a.has_project) { return 0; }
+    return project.absolute(a.proj, path, out);
+}
+
+fn editor_effect_texture(state: *void, path: []const u8) -> game.EffectTexture
+{
+    let a = ptr_cast(Editor, state).assets;
+    if (!a.has_db || !a.has_project) { return { state = .missing, .. }; }
+    var full: [1040]u8 = undefined;
+    let n = project.absolute(a.proj, path, full[..]);
+    let id = assetdb.find(a.db, full[0..n]);
+    if (id == assetdb.NONE)
+    {
+        // the database may still be reading the project
+        let there = n > 0 && project.exists(full[0..n]);
+        return { state = select(there, game.TextureState.loading, game.TextureState.missing), .. };
+    }
+    let (rec, ok) = assetdb.get(a.db, id);
+    if (!ok || rec.kind != .texture || rec.state == .failed) { return { state = .missing, .. }; }
+    let (index, ready) = assetdb.texture_handle(a.db, id);
+    if (!ready) { return { state = .loading, .. }; }
+    return {
+        state = .ready,
+        index = index,
+        size = f32x2(f32(rec.texture.width), f32(rec.texture.height)),
+    };
+}
+
+fn warn_editor_effect(state: *void, text: []const u8) { set_status(ptr_cast(Editor, state), text); }
+
+pub fn init_particles(ed: *Editor, arena: *mem.Arena)
+{
+    ed.particles = game.make_particle_host(
+        arena,
+        ed.world.cap,
+        {
+            state = ed,
+            locate = locate_editor_effect,
+            texture = editor_effect_texture,
+            warn = warn_editor_effect,
+        },
+    );
+}
+
+// Play and Stop, and a scene opened: every emitter begins again.
+pub fn particles_restart(ed: *Editor)
+{
+    if (ed.particles == null) { return; }
+    let editing = select(ed.preview_particles, game.EmitterMode.edit, game.EmitterMode.off);
+    game.restart_particles(ed.particles, select(ed.playing, game.EmitterMode.play, editing));
+    ed.particle_ticks = 0;
+}
+
+// What changed on disk, after assetdb.poll.
+fn follow_effect_files(ed: *Editor, changes: []const assetdb.Change)
+{
+    if (ed.particles == null || ed.particles.file_count == 0) { return; }
+    let db = ed.assets.db;
+    for (i in 0..len(changes))
+    {
+        let (rec, ok) = assetdb.get(db, changes[i].id);
+        let kind = changes[i].kind;
+        if (ok
+            && rec.kind == .effect
+            && (kind == .modified || kind == .renamed || kind == .added || kind == .ready))
+        {
+            game.effects_changed(ed.particles, true);
+        }
+        if (ok && rec.kind == .texture && kind == .gpu)
+        {
+            game.effects_changed(ed.particles, false);
+        }
+    }
+}
+
+// A frame's particles, between begin_frame and end_frame.
+fn particles_frame(ed: *Editor, r: *render.Renderer, dt: f32)
+{
+    let h = ed.particles;
+    if (h == null) { return; }
+    let mode = select(ed.preview_particles, game.EmitterMode.edit, game.EmitterMode.off);
+    if (!ed.playing && h.mode != mode) { particles_restart(ed); }
+    h.preview = ed.selected;
+    var seconds = f64(dt);
+    if (ed.playing && ed.paused) { seconds = 0.0; }
+    // play_step and the toolbar's step: the ticks they ran, not the time they took
+    seconds += f64(ed.particle_ticks) * f64(gameplay.DT);
+    ed.particle_ticks = 0;
+    if (h.file_count > 0 || scene.emitter_count(&ed.world) > 0)
+    {
+        scene.update_transforms(&ed.world);
+        game.particle_frame(h, r, &ed.world, seconds);
+    }
+    if (h.system == null || h.system.stats.dropped_last == 0) { return; }
+    let now = time.now_ns();
+    if (now < ed.particles_full_at) { return; }
+    ed.particles_full_at = now + FULL_EVERY;
+    var buf: [360]u8 = undefined;
+    var b = str.Builder{ buf = buf[..], .. };
+    game.full_pool_text(h, &b);
+    set_status(ed, str.text(&b));
+}
+
+// ---------------------------------------------------------------------------
+// Inspector
+
+fn track_emitter(ed: *Editor, gui: *ui.Context, e: scene.Entity)
+{
+    if (ui.item_deactivated(gui)) { commit_emitter_edit(&ed.history, &ed.world); }
+    if (ui.item_activated(gui)) { begin_emitter_edit(&ed.history, &ed.world, e); }
+}
+
+// Gives e a particle emitter (undoable), running `path` when it is not empty.
+pub fn add_emitter_component(ed: *Editor, e: scene.Entity, path: []const u8)
+{
+    if (!scene.is_alive(&ed.world, e)) { return; }
+    let had = scene.has_emitter_of(&ed.world, e);
+    let before = scene.emitter_of(&ed.world, e);
+    var s = before;
+    if (len(path) > 0) { s.effect = scene.add_effect_asset(&ed.world, path); }
+    scene.set_emitter(&ed.world, e, s);
+    push_emitter_action(&ed.history, e, had, before, true, scene.emitter_of(&ed.world, e));
+}
+
+// An entity at `point` that runs the effect at `path` ("" for none yet), as one undo step.
+pub fn spawn_emitter(ed: *Editor, point: f32x3, path: []const u8) -> scene.Entity
+{
+    var name = "Particles";
+    if (len(path) > 0) { name = assetdb.stem(path); }
+    let (e, ok) = scene.spawn(&ed.world, name);
+    if (!ok) { return scene.NO_ENTITY; }
+    var s = scene.default_emitter();
+    if (len(path) > 0) { s.effect = scene.add_effect_asset(&ed.world, path); }
+    scene.set_emitter(&ed.world, e, s);
+    place_spawned(ed, e, point);
+    return e;
+}
+
+// The project's .lfx files, relative to it where they are in it: up to len(out).
+fn effect_files(ed: *Editor, arena: *mem.Arena, out: [][]const u8) -> u32
+{
+    let a = ed.assets;
+    if (a == null || !a.has_db) { return 0; }
+    var f = assetdb.Filter{ text = "", kind = .effect, .. };
+    let ids = assetdb.view(a.db, &f);
+    var n: u32 = 0;
+    for (i in 0..len(ids))
+    {
+        if (u64(n) >= len(out)) { break; }
+        let (rec, ok) = assetdb.get(a.db, ids[i]);
+        if (!ok) { continue; }
+        out[n] = project_path_of(a, arena, rec.path);
+        n += 1;
+    }
+    return n;
+}
+
+fn project_path_of(a: *const Assets, arena: *mem.Arena, path: []const u8) -> []const u8
+{
+    let buf = mem.alloc(arena, u8, 1040);
+    var n: u64 = 0;
+    if (a.has_project) { n = project.relative(a.proj, path, buf); }
+    if (n == 0) { n = assetdb.copy_text(buf, path); }
+    return buf[0..n];
+}
+
+pub fn draw_emitter_section(ed: *Editor, gui: *ui.Context, sel: scene.Entity)
+{
+    if (!ui.header(gui, "Particles", scene.has_emitter_of(&ed.world, sel))) { return; }
+    var scratch = mem.arena_reserve(u64(4) << 20);
+    defer mem.arena_release(&scratch);
+    if (!scene.has_emitter_of(&ed.world, sel))
+    {
+        ui.label_dim(gui, "No particle emitter.");
+        if (ui.button(gui, "Add Particle Emitter")) { add_emitter_component(ed, sel, ""); }
+        return;
+    }
+    let names = mem.alloc(&scratch, []const u8, 257);
+    names[0] = "(None)";
+    let count = effect_files(ed, &scratch, names[1..]);
+    let before = scene.emitter_of(&ed.world, sel);
+    var s = before;
+    let path = scene.effect_path(&ed.world, sel);
+    var pick: u32 = 0;
+    for (i in 0..count) { if (str.equal(names[i + 1], path)) { pick = i + 1; } }
+    if (len(path) > 0 && pick == 0) { ui.label_dim(gui, path); }   // not in the database (yet)
+    if (ui.combo(gui, "Effect", names[0..u64(count) + 1], &pick))
+    {
+        s.effect = scene.NONE;
+        if (pick > 0) { s.effect = scene.add_effect_asset(&ed.world, names[pick]); }
+        scene.set_emitter(&ed.world, sel, s);
+        push_emitter_action(&ed.history, sel, true, before, true, scene.emitter_of(&ed.world, sel));
+        return;
+    }
+    if (count == 0) { ui.label_dim(gui, "No .lfx files in the project yet."); }
+    let why = effect_problem(ed, path);
+    if (len(why) > 0) { ui.label_dim(gui, why); }
+    var changed = false;
+    changed = ui.drag_f32(gui, "Size", &s.size, 0.01, 0.001, scene.MAX_EMITTER_SIZE) || changed;
+    track_emitter(ed, gui, sel);
+    ui.tooltip(gui, "Times the entity's scale: sprites, speeds and the shape");
+    changed = ui.color_edit3(gui, "Tint", &s.tint, .linear) || changed;
+    track_emitter(ed, gui, sel);
+    var seed = f32(min(s.seed, u32(1000000)));
+    if (ui.drag_f32(gui, "Seed", &seed, 1.0, 0.0, 1.0e6))
+    {
+        s.seed = u32(round(max(seed, 0.0)));
+        changed = true;
+    }
+    track_emitter(ed, gui, sel);
+    ui.tooltip(gui, "0: another each time it starts");
+    if (changed) { scene.set_emitter(&ed.world, sel, s); }
+    var auto = s.autoplay;
+    if (ui.checkbox(gui, "Autoplay", &auto))
+    {
+        let b = scene.emitter_of(&ed.world, sel);
+        var k = b;
+        k.autoplay = auto;
+        scene.set_emitter(&ed.world, sel, k);
+        push_emitter_action(&ed.history, sel, true, b, true, k);
+    }
+    ui.tooltip(gui, "Starts with Play (games can start it with start_particles)");
+    if (!ed.playing)
+    {
+        ui.checkbox(gui, "Preview in the viewport", &ed.preview_particles);
+        ui.tooltip(gui, "The scene's particles run while you edit");
+    }
+    if (ui.button(gui, "Restart") && ed.particles != null) { particles_restart(ed); }
+    ui.same_line(gui);
+    if (ui.button(gui, "Remove Particle Emitter"))
+    {
+        let b = scene.emitter_of(&ed.world, sel);
+        scene.clear_emitter(&ed.world, sel);
+        push_emitter_action(&ed.history, sel, true, b, false, b);
+    }
+}
+
+// Why the effect at `path` does not read, or "".
+fn effect_problem(ed: *Editor, path: []const u8) -> []const u8
+{
+    let a = ed.assets;
+    if (len(path) == 0 || a == null || !a.has_db || !a.has_project) { return ""; }
+    var full: [1040]u8 = undefined;
+    let n = project.absolute(a.proj, path, full[..]);
+    if (n == 0) { return ""; }
+    let id = assetdb.find(a.db, full[0..n]);
+    if (id == assetdb.NONE)
+    {
+        return select(project.exists(full[0..n]), "", "There is no such file.");
+    }
+    let (rec, ok) = assetdb.get(a.db, id);
+    return select(ok && rec.state == .failed, rec.message, "");
+}

@@ -1,0 +1,652 @@
+// Particles for games: what a host gives a game (Particles), the calls game code makes with
+// it, and the host's side (ParticleHost), shared by the editor and eng.player so an effect
+// looks the same in both.
+//
+// A game gets its Particles once through Game.bind_particles and keeps the pointer. Then, in
+// configure, step or pose:
+//
+//     let hit = game.find_effect(p, "assets/effects/hit.lfx");       // once (configure)
+//     game.burst(p, hit, point, normal);                             // a one-shot
+//     if (!game.move_effect(p, trail, place))                        // each step or pose:
+//     { trail = game.start_effect(p, smoke, place); }                // follows the rocket
+//     game.stop_effect(p, trail);                                    // what lives goes on
+//     game.start_particles(p, torch);                                // a scene entity's emitter
+//
+// Particles are presentation: there are only commands and nothing to read, so replays and
+// digests do not depend on them. A host that draws nothing takes the same calls and does
+// nothing. A file that is missing or refused is reported once, with the reason.
+
+import std.bits;
+import std.fs;
+import std.mem;
+import std.str;
+import eng.particles;
+import eng.particles.data as pdata;
+import eng.render;
+import eng.scene;
+
+// An effect a game holds. The zero one is none.
+pub struct Effect { id: u32 = 0 }
+
+pub const NO_EFFECT = Effect{ id = 0 };
+
+// What a host gives a game to make particles with. Call it through the functions below;
+// `host` is the host's own state.
+pub struct Particles
+{
+    host: *void,
+    find: fn (*void, []const u8) -> Effect,
+    burst: fn (*void, Effect, *const particles.Placement) -> bool,
+    start: fn (*void, Effect, *const particles.Placement) -> particles.Emitter,
+    move: fn (*void, particles.Emitter, *const particles.Placement, bool) -> bool,
+    stop: fn (*void, particles.Emitter, bool) -> bool,
+    emitter: fn (*void, scene.Entity, bool) -> bool,
+}
+
+// The effect of a project file ("assets/effects/hit.lfx", relative to the project's folder).
+// Look effects up once (in configure) and keep them. NO_EFFECT without a host or a path.
+pub fn find_effect(p: *const Particles, path: []const u8) -> Effect
+{
+    if (p == null) { return NO_EFFECT; }
+    return p.find(p.host, path);
+}
+
+// Fires an effect's bursts once at `position`, its up turned to `direction` (a surface's
+// normal, a barrel's direction). False: nothing was started (no host, no such effect, or
+// every source is running).
+pub fn burst(p: *const Particles, fx: Effect, position: f32x3, direction: f32x3) -> bool
+{
+    var at = particles.at(position);
+    at.rotation = up_to(direction);
+    return burst_at(p, fx, at);
+}
+
+// The same with everything a placement has: size, tint, velocity, seed.
+pub fn burst_at(p: *const Particles, fx: Effect, at: particles.Placement) -> bool
+{
+    if (p == null) { return false; }
+    return p.burst(p.host, fx, &at);
+}
+
+// Starts an effect that runs until stop_effect, or until its layers' durations end.
+pub fn start_effect(p: *const Particles, fx: Effect, at: particles.Placement) -> particles.Emitter
+{
+    if (p == null) { return { .. }; }
+    return p.start(p.host, fx, &at);
+}
+
+// Where a started effect is now; its births fill the way there. False: it does not run (it
+// ended, or Play started again since): start it, so a game keeps one effect going with
+//     if (!move_effect(p, h, at)) { h = start_effect(p, fx, at); }
+pub fn move_effect(p: *const Particles, h: particles.Emitter, at: particles.Placement) -> bool
+{
+    if (p == null) { return false; }
+    return p.move(p.host, h, &at, false);
+}
+
+// The same without births on the way: a respawn, a portal.
+pub fn teleport_effect(p: *const Particles, h: particles.Emitter, at: particles.Placement) -> bool
+{
+    if (p == null) { return false; }
+    return p.move(p.host, h, &at, true);
+}
+
+// No more births; what lives goes on to its end.
+pub fn stop_effect(p: *const Particles, h: particles.Emitter) -> bool
+{
+    if (p == null) { return false; }
+    return p.stop(p.host, h, false);
+}
+
+// Gone at once, particles too.
+pub fn kill_effect(p: *const Particles, h: particles.Emitter) -> bool
+{
+    if (p == null) { return false; }
+    return p.stop(p.host, h, true);
+}
+
+// Starts entity e's emitter (the scene's; autoplay or not), from the start if it runs.
+pub fn start_particles(p: *const Particles, e: scene.Entity) -> bool
+{
+    if (p == null) { return false; }
+    return p.emitter(p.host, e, true);
+}
+
+pub fn stop_particles(p: *const Particles, e: scene.Entity) -> bool
+{
+    if (p == null) { return false; }
+    return p.emitter(p.host, e, false);
+}
+
+// The rotation that turns up (0, 1, 0) to `direction`; none for a zero one.
+pub fn up_to(direction: f32x3) -> f32x4
+{
+    let n = length(direction);
+    if (!(n > 1.0e-6)) { return f32x4(0.0, 0.0, 0.0, 1.0); }
+    let d = direction / n;
+    if (d.y < -0.9999) { return f32x4(1.0, 0.0, 0.0, 0.0); }   // straight down: half a turn
+    return normalize(f32x4(d.z, 0.0, -d.x, 1.0 + d.y));
+}
+
+// ---------------------------------------------------------------------------
+// The host's side
+
+pub const MAX_EFFECTS: u32 = 256;
+const PATH: u32 = 256;
+const EDIT_PAUSE: f32 = 0.75;   // seconds before the editor runs an ended effect again
+
+pub enum TextureState : u8
+{
+    missing,
+    loading,   // asked for: ask again
+    ready,
+}
+
+pub struct EffectTexture
+{
+    state: TextureState,
+    index: u32,    // bindless
+    size: f32x2,   // texels, of the whole image
+}
+
+// How a host finds files and reaches the user.
+pub struct EffectSource
+{
+    state: *void,
+    // the full path of a project-relative one (0: there is no project, or it is too long)
+    locate: fn (*void, []const u8, []u8) -> u64,
+    texture: fn (*void, []const u8) -> EffectTexture,
+    warn: fn (*void, []const u8),
+}
+
+struct EffectFile
+{
+    path: [PATH]u8,
+    path_len: u32,
+    lfx: *particles.Lfx,     // the last good one
+    spare: *particles.Lfx,   // what the next read fills
+    index: i32,              // in the system; -1: it was never read well
+    failed: bool,            // as it is on disk now
+    missing: bool,           // there is no such file, and that was said
+    loading: bool,           // a texture is on its way
+}
+
+pub enum EmitterMode : u8
+{
+    play,   // autoplay emitters start once
+    off,    // none runs (what a game starts still does)
+    edit,   // autoplay ones, and the preview entity's; an effect that ends starts again
+}
+
+pub struct ParticleHost
+{
+    api: Particles,
+    source: EffectSource,
+    arena: *mem.Arena,
+    system: *particles.System,   // null until something needs it
+    attached: bool,              // the renderer has it
+    files: [MAX_EFFECTS]*EffectFile,
+    file_count: u32,
+    reread: bool,                // files changed on disk
+    rebind: bool,                // textures did
+    muted: bool,                 // a replay's ticks run at once
+    mode: EmitterMode,
+    preview: scene.Entity,       // edit: runs though it is not autoplay
+    world: *const scene.World,   // where start_particles finds its entities
+    // per entity slot: the emitter that runs there
+    running: bits.Bitset,
+    asked: bits.Bitset,   // the game started it
+    ended: bits.Bitset,   // it ran to its end, or was stopped
+    entity: []scene.Entity,
+    handle: []particles.Emitter,
+    was: []scene.Emitter,
+    at: []particles.Placement,
+    rest: []f32,          // edit: seconds since it ended
+    owed: f64,            // seconds not simulated yet
+}
+
+fn host_of(p: *void) -> *ParticleHost { return ptr_cast(ParticleHost, p); }
+
+// `cap` is the world's entity capacity. Everything lives in `arena`, which must be used by
+// this thread only: effects and the pool are made when something first needs them.
+pub fn make_particle_host(arena: *mem.Arena, cap: u32, source: EffectSource) -> *ParticleHost
+{
+    let h = &mem.alloc(arena, ParticleHost, 1)[0];
+    h.source = source;
+    h.arena = arena;
+    h.preview = scene.NO_ENTITY;
+    h.running = bits.create(arena, cap);
+    h.asked = bits.create(arena, cap);
+    h.ended = bits.create(arena, cap);
+    h.entity = mem.alloc(arena, scene.Entity, cap);
+    h.handle = mem.alloc(arena, particles.Emitter, cap);
+    h.was = mem.alloc(arena, scene.Emitter, cap);
+    h.at = mem.alloc(arena, particles.Placement, cap);
+    h.rest = mem.alloc(arena, f32, cap);
+    h.api = {
+        host = h,
+        find = api_find,
+        burst = api_burst,
+        start = api_start,
+        move = api_move,
+        stop = api_stop,
+        emitter = api_emitter,
+    };
+    return h;
+}
+
+fn say(h: *ParticleHost, path: []const u8, what: []const u8)
+{
+    var buf: [512]u8 = undefined;
+    var b = str.Builder{ buf = buf[..], .. };
+    str.append(&b, "Effect ");
+    str.append(&b, path);
+    str.append(&b, ": ");
+    str.append(&b, what);
+    h.source.warn(h.source.state, str.text(&b));
+}
+
+fn file_path(f: *const EffectFile) -> []const u8 { return f.path[0..u64(f.path_len)]; }
+
+fn same_text(a: []const u8, b: []const u8) -> bool
+{
+    if (len(a) != len(b)) { return false; }
+    for (k in 0..len(a))
+    {
+        let x = select(a[k] == '\\', '/', a[k]);
+        let y = select(b[k] == '\\', '/', b[k]);
+        if (x != y) { return false; }
+    }
+    return true;
+}
+
+fn ensure_system(h: *ParticleHost)
+{
+    if (h.system != null) { return; }
+    h.system = &mem.alloc(h.arena, particles.System, 1)[0];
+    slice(h.system, 1)[0] = particles.create(h.arena, { effects = MAX_EFFECTS, .. });
+}
+
+// Reads the file and gives the system its effect. A refused one keeps the last good one.
+fn read_file(h: *ParticleHost, f: *EffectFile)
+{
+    var scratch = mem.arena_reserve(64 << 20);
+    defer mem.arena_release(&scratch);
+    f.failed = true;
+    f.loading = false;
+    let path = file_path(f);
+    var full: [1040]u8 = undefined;
+    let n = h.source.locate(h.source.state, path, full[..]);
+    let (text, e) = fs.read_file(&scratch, full[0..n]);
+    if (n == 0 || e != .ok)
+    {
+        if (!f.missing) { say(h, path, select(n == 0, "no project is open", fs.describe(e))); }
+        f.missing = true;
+        return;
+    }
+    f.missing = false;
+    let x = f.spare;
+    var why = str.builder(&scratch, 512);
+    if (!particles.read_lfx(&scratch, text, x, &why)) { say(h, path, str.text(&why)); return; }
+    f.spare = f.lfx;
+    f.lfx = x;
+    particles.set_effect_name(&f.lfx.effect, path);
+    f.failed = false;
+    for (k in 0..f.lfx.effect.count)
+    {
+        // (the library's particle stages are not built into the step and the draw yet)
+        if (len(particles.material_name(&f.lfx.names[k])) > 0)
+        {
+            say(h, path, "\"material\" is not run yet: the layer is a Standard Particle");
+        }
+    }
+    bind_file(h, f, true);
+}
+
+// The layers' textures as they are now, and the effect in the system.
+fn bind_file(h: *ParticleHost, f: *EffectFile, tell: bool)
+{
+    f.loading = false;
+    for (k in 0..f.lfx.effect.count)
+    {
+        let row = &f.lfx.effect.layers[k].row;
+        let name = particles.texture_name(&f.lfx.names[k]);
+        if (len(name) == 0) { continue; }
+        // (until one is there the layer shows its soft round sprite)
+        row.texture = 0;
+        let t = h.source.texture(h.source.state, name);
+        if (t.state == .ready)
+        {
+            row.texture = t.index + 1;
+            row.texels = t.size;
+        }
+        f.loading = f.loading || t.state == .loading;
+        if (t.state == .missing && tell)
+        {
+            var b: [360]u8 = undefined;
+            var s = str.Builder{ buf = b[..], .. };
+            str.append(&s, "no texture ");
+            str.append(&s, name);
+            say(h, file_path(f), str.text(&s));
+        }
+    }
+    ensure_system(h);
+    f.index = particles.add_effect(h.system, &f.lfx.effect);
+}
+
+fn api_find(p: *void, path: []const u8) -> Effect
+{
+    let h = host_of(p);
+    if (len(path) == 0) { return NO_EFFECT; }
+    for (k in 0..h.file_count)
+    {
+        if (same_text(file_path(h.files[k]), path)) { return { id = k + 1 }; }
+    }
+    if (h.file_count == MAX_EFFECTS || len(path) > u64(PATH))
+    {
+        say(h, path, select(len(path) > u64(PATH), "path too long", "over 256 effects"));
+        return NO_EFFECT;
+    }
+    let f = &mem.alloc(h.arena, EffectFile, 1)[0];
+    for (k in 0..len(path)) { f.path[k] = path[k]; }
+    f.path_len = trunc(u32, len(path));
+    f.lfx = &mem.alloc(h.arena, particles.Lfx, 1)[0];
+    f.spare = &mem.alloc(h.arena, particles.Lfx, 1)[0];
+    f.index = -1;
+    h.files[h.file_count] = f;
+    h.file_count += 1;
+    read_file(h, f);
+    return { id = h.file_count };
+}
+
+fn index_of(h: *const ParticleHost, fx: Effect) -> i32
+{
+    if (fx.id == 0 || fx.id > h.file_count) { return -1; }
+    return h.files[fx.id - 1].index;
+}
+
+fn drawing(h: *const ParticleHost) -> bool { return h.attached && !h.muted; }
+
+fn api_burst(p: *void, fx: Effect, at: *const particles.Placement) -> bool
+{
+    let h = host_of(p);
+    return drawing(h) && particles.burst(h.system, index_of(h, fx), slice(at, 1)[0]);
+}
+
+fn api_start(p: *void, fx: Effect, at: *const particles.Placement) -> particles.Emitter
+{
+    let h = host_of(p);
+    if (!drawing(h)) { return { .. }; }
+    return particles.start(h.system, index_of(h, fx), slice(at, 1)[0]);
+}
+
+fn api_move(p: *void, e: particles.Emitter, at: *const particles.Placement, jump: bool) -> bool
+{
+    let h = host_of(p);
+    if (h.system == null) { return false; }
+    if (jump) { return particles.teleport(h.system, e, slice(at, 1)[0]); }
+    return particles.move(h.system, e, slice(at, 1)[0]);
+}
+
+fn api_stop(p: *void, e: particles.Emitter, now: bool) -> bool
+{
+    let h = host_of(p);
+    if (h.system == null) { return false; }
+    if (now) { return particles.kill(h.system, e); }
+    return particles.stop(h.system, e);
+}
+
+fn api_emitter(p: *void, e: scene.Entity, start: bool) -> bool
+{
+    let h = host_of(p);
+    let w = h.world;
+    if (w == null || !scene.has_emitter_of(w, e)) { return false; }
+    end_emitter(h, e.index, false);
+    bits.set(&h.ended, e.index);
+    if (start)
+    {
+        bits.set(&h.asked, e.index);   // the next frame starts it
+        bits.clear(&h.ended, e.index);
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// The scene's emitters
+
+fn end_emitter(h: *ParticleHost, slot: u32, now: bool)
+{
+    if (!bits.get(&h.running, slot)) { return; }
+    bits.clear(&h.running, slot);
+    if (now)
+    {
+        particles.kill(h.system, h.handle[slot]);
+    }
+    else
+    {
+        particles.stop(h.system, h.handle[slot]);
+    }
+}
+
+fn placement_of(w: *const scene.World, e: scene.Entity, m: scene.Emitter) -> particles.Placement
+{
+    let t = scene.world_transform(w, e);
+    return {
+        position = t.position,
+        rotation = t.rotation,
+        tint = m.tint,
+        size = m.size * t.scale,
+        seed = m.seed,
+        ..
+    };
+}
+
+fn same_place(a: particles.Placement, b: particles.Placement) -> bool
+{
+    let p = a.position - b.position;
+    let r = a.rotation - b.rotation;
+    let v = a.velocity - b.velocity;
+    let t = a.tint - b.tint;
+    return dot(p, p) + dot(r, r) + dot(v, v) + dot(t, t) == 0.0 && a.size == b.size;
+}
+
+fn follow_emitters(h: *ParticleHost, w: *const scene.World, seconds: f32)
+{
+    var gone = bits.iter(&h.running);
+    while (bits.next(&gone))
+    {
+        if (!scene.has_emitter_of(w, h.entity[gone.index])) { end_emitter(h, gone.index, false); }
+    }
+    var it = bits.iter(&w.has_emitter);
+    while (bits.next(&it))
+    {
+        let slot = it.index;
+        let e = scene.entity_at(w, slot);
+        let m = scene.emitter_of(w, e);
+        if (!scene.same(h.entity[slot], e))
+        {
+            // another entity than the one the slot's state is of
+            h.entity[slot] = e;
+            bits.clear(&h.asked, slot);
+            bits.clear(&h.ended, slot);
+        }
+        let wanted = h.mode != .off
+            && m.effect != scene.NONE
+            && scene.is_world_visible(w, e)
+            && (m.autoplay
+                || bits.get(&h.asked, slot)
+                || (h.mode == .edit && scene.same(e, h.preview)));
+        if (!wanted)
+        {
+            end_emitter(h, slot, false);
+            bits.clear(&h.ended, slot);
+            continue;
+        }
+        let was = h.was[slot];
+        if (bits.get(&h.running, slot))
+        {
+            if (m.effect != was.effect || m.seed != was.seed)
+            {
+                end_emitter(h, slot, true);
+            }
+            else if (!particles.is_running(h.system, h.handle[slot]))
+            {
+                bits.clear(&h.running, slot);
+                bits.set(&h.ended, slot);
+                h.rest[slot] = 0.0;
+            }
+        }
+        if (bits.get(&h.ended, slot))
+        {
+            h.rest[slot] += seconds;
+            let again = h.mode == .edit && h.rest[slot] >= EDIT_PAUSE;
+            if (!again && m.effect == was.effect && m.seed == was.seed) { continue; }
+            bits.clear(&h.ended, slot);
+        }
+        var place = placement_of(w, e, m);
+        if (!bits.get(&h.running, slot))
+        {
+            let fx = index_of(h, api_find(h, scene.effect_path(w, e)));
+            h.was[slot] = m;
+            h.at[slot] = place;
+            if (fx < 0) { continue; }
+            h.handle[slot] = particles.start(h.system, fx, place);
+            // (no free source: it asks again, and the refusal is counted)
+            if (h.handle[slot].generation != 0) { bits.set(&h.running, slot); }
+            continue;
+        }
+        h.was[slot] = m;
+        let step = place.position - h.at[slot].position;
+        if (seconds > 0.0 && h.mode == .play)
+        {
+            let v = step / seconds;
+            if (length(v) < 200.0) { place.velocity = v; }   // faster is a cut, not a move
+        }
+        if (same_place(place, h.at[slot])) { continue; }
+        if (length(step) > 200.0 * max(seconds, 0.001))
+        {
+            particles.teleport(h.system, h.handle[slot], place);
+        }
+        else
+        {
+            particles.move(h.system, h.handle[slot], place);
+        }
+        h.at[slot] = place;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What a host calls
+
+// Everything stops and the world's emitters begin again: Play and Stop. The effects stay.
+pub fn restart_particles(h: *ParticleHost, mode: EmitterMode)
+{
+    h.mode = mode;
+    h.owed = 0.0;
+    bits.clear_all(&h.running);
+    bits.clear_all(&h.asked);
+    bits.clear_all(&h.ended);
+    if (h.system != null) { particles.reset(h.system); }
+}
+
+// An effect's file or a texture changed on disk: read or bound again before the next frame.
+pub fn effects_changed(h: *ParticleHost, files: bool)
+{
+    h.reread = h.reread || files;
+    h.rebind = true;
+}
+
+// Whether a texture of an effect in use is still loading, or time still to be simulated:
+// what a picture should wait for.
+pub fn particles_busy(h: *const ParticleHost) -> bool
+{
+    if (h.attached && h.owed >= f64(pdata.TICK)) { return true; }
+    for (k in 0..h.file_count) { if (h.files[k].loading) { return true; } }
+    return false;
+}
+
+// The files and textures the effects need, read and bound; the pool on the renderer once
+// there is an effect. particle_frame does this; a host that knows its scene calls it before
+// its first frame, so loading does not fall into it.
+pub fn prepare_particles(h: *ParticleHost, r: *render.Renderer, w: *const scene.World)
+{
+    var it = bits.iter(&w.has_emitter);
+    while (bits.next(&it)) { api_find(h, scene.effect_path(w, scene.entity_at(w, it.index))); }
+    for (k in 0..h.file_count)
+    {
+        let f = h.files[k];
+        if (h.reread)
+        {
+            read_file(h, f);
+        }
+        else if (f.loading || (h.rebind && f.index >= 0))
+        {
+            bind_file(h, f, f.loading);   // (a missing one is told once: when it is first known)
+        }
+    }
+    h.reread = false;
+    h.rebind = false;
+    if (h.system != null && !h.attached)
+    {
+        h.attached = render.set_particles(r, h.system);
+        if (!h.attached) { h.source.warn(h.source.state, "Particles: no room on the GPU"); }
+    }
+}
+
+// A frame, between render.begin_frame and end_frame, after the world was posed and its
+// transforms updated: the scene's emitters follow their entities, and the particles move
+// `seconds` on (0: they stand still). More than four ticks (1/15 s) catch up over the next
+// frames.
+pub fn particle_frame(h: *ParticleHost, r: *render.Renderer, w: *const scene.World, seconds: f64)
+{
+    h.world = w;
+    prepare_particles(h, r, w);
+    if (!h.attached) { return; }
+    follow_emitters(h, w, f32(seconds));
+    h.owed = min(h.owed + max(seconds, 0.0), 10.0);
+    if (h.owed <= 0.0) { return; }
+    let most = f64(particles.MAX_TICKS) * f64(pdata.TICK);
+    let now = min(h.owed, most);
+    h.owed -= now;
+    render.step_particles(r, now);
+}
+
+// Hands the game its Particles, when the game takes them. The last game's effects stop.
+pub fn bind_game_particles(h: *ParticleHost, g: *Game)
+{
+    restart_particles(h, h.mode);
+    if (g.bind_particles != null) { g.bind_particles(g.state, &h.api); }
+}
+
+// The status line for a full pool ("" when the last frame lost nothing).
+pub fn full_pool_text(h: *const ParticleHost, b: *str.Builder)
+{
+    if (h.system != null) { particles.full_text(h.system, b); }
+}
+
+// What the particles are doing, as JSON members (game_state's "particles").
+pub fn append_particle_stats(h: *const ParticleHost, b: *str.Builder)
+{
+    let s = h.system;
+    var st = particles.Stats{ .. };
+    if (s != null) { st = s.stats; }
+    str.append(
+        b,
+        f"\"slots\":{st.pages * pdata.PAGE},\"budget\":{st.page_capacity * pdata.PAGE},\"born\":{st.born},\"dropped\":{st.dropped},\"refused\":{st.refused},\"late_ticks\":{st.late}",
+    );
+    str.append(b, ",\"effects\":[");
+    for (k in 0..h.file_count)
+    {
+        let f = h.files[k];
+        if (k > 0) { str.append(b, ","); }
+        str.append(b, "{\"path\":");
+        value_text(b, file_path(f));
+        var dropped: u64 = 0;
+        if (f.index >= 0) { dropped = particles.effect_dropped(s, bitcast(u32, f.index)); }
+        str.append(b, f",\"dropped\":{dropped}");
+        if (f.failed) { str.append(b, ",\"failed\":true"); }
+        if (f.loading) { str.append(b, ",\"loading\":true"); }
+        str.append(b, "}");
+    }
+    str.append(b, "]");
+}

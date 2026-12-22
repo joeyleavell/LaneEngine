@@ -53,6 +53,7 @@ while (frame)
 | `types.lane` | Kinds and formats (`Kind`, `Format`, `Usage`), states, per-kind metadata (`Info`, `TextureInfo`, `MaterialInfo`, `AudioInfo`, `SceneInfo`), `Change`; the messages between threads (`Event`, `Job`, `JobResult`, `Dep`, `ThumbJob`, `ThumbDone`) |
 | `lmat.lane` | `.lmat`: `Lmat`, `read_lmat`, `write_lmat`, `load_lmat`, `save_lmat` |
 | `gpu.lane` | Textures streamed onto the main renderer (`texture_handle`), material rows (`material_row`, `edit_material`), the loader thread |
+| `effects.lane` | An effect's thumbnail, and `render_effect_sheet`: a picture of it at several times (`preview_effect`), on the caller's thread |
 | `sounds.lane` | Previews through `eng.audio`: `play_sound`, `stop_sound`, `sound_playing`, `sound_of` |
 | `ring.lane` | `Ring`: a single-producer, single-consumer queue with atomics, slots filled and read in place |
 | `watch.lane`, `debounce.lane` | The watcher thread (`ReadDirectoryChangesW` on every root); coalescing a path's events, due after 100 ms of quiet |
@@ -109,6 +110,7 @@ A file that appears for the first time, such as a texture converted after its ma
 | material (`.lmat`) | read: its constants, its textures (dependencies), how many are missing | rendered: a sphere with the material, its textures loaded into the thumbnail renderer | read again; its row is written again, so every object using it changes in that frame |
 | audio (`.wav`) | its header (`eng.audio`'s parser): length, rate, channels, bits | its waveform (lowest and highest sample per column) | read again; its preview sound loads again at its next play |
 | procedural (`.lproc`) | with `Desc.procgen`: baked by the converter's `eng.procgen.bake` baker (see below), unless its output carries the current stamp; its output (`<stem>.lmat`, or `<stem>.glb` for a mesh recipe) is a dependency | its output's: the material on a sphere, or the model | baked again; the watcher then converts the PNGs and the `.lmat`, so every object using the material changes |
+| effect (`.lfx`) | read: its layers, how long it runs, its textures (dependencies); a refused one's reason names the member | rendered: the effect part of the way through, on a renderer | read again, and told when a texture it uses changes; the host (`game.effects_changed`) takes it up |
 | scene (`.lscene`) | read: entity, asset, mesh and material counts; its file assets (dependencies) | rendered through `eng.scene`: loaded, its assets' caches and the builtin shapes mounted, materials uploaded, rows bound and synced, framed from `scene_bounds` | read again, and told (`Change.modified`, and `Change.dependency` when a model it uses changes); the editor decides |
 
 **Texture usage.** A texture's usage is color, normal or data (glTF's metallic-roughness: roughness in G, metalness in B). It comes from its name, unless a sidecar file overrides it:

@@ -112,6 +112,12 @@ in step.
   `list_entities` names its sound. `play_sound` plays a `.wav` of the project in the
   editor for the user to hear (`stop: true` stops it); to judge a sound yourself, bake
   its recipe with `bake_asset` (its waveform, spectrogram and loudness).
+- **Particles:** `write_effect` writes a `.lfx` (its `layers`; an error names the member and
+  writes nothing), `preview_effect` draws it at several times in one picture, with how many
+  particles live in each, so look before placing it, and `list_effects` lists them. An entity runs
+  one with the built-in component `"particles"`: fields `effect`, `autoplay` (starts with Play; it
+  runs while editing too), `size`, `seed` (0: another each time), `tint`. Writing an effect again
+  changes the ones that run. Textures come first (`write_texture`, `import_asset`).
 - **Animation:** a character's root has the built-in component `"animator"`: `set_component`
   fields `clip` (a name; `get_entity` lists its `clips`), `files` (model files whose clips it can
   play too, matched by joint names: Mixamo animations without a skin), `speed`, `loop`,
@@ -119,7 +125,7 @@ in step.
   character, then set `files`. To put something in its hand: `set_parent` with `parent` the
   character and `bone` a name of its `bones` (`get_entity`), then `set_transform` from the bone.
 - **Assets:** `write_material` (a `.lmat`), `write_texture` (RGBA pixels as a PNG:
-  procedural textures), `import_asset` (copies a .png, .jpg, .glb, .wav, .lmat or
+  procedural textures), `import_asset` (copies a .png, .jpg, .glb, .wav, .lmat, .lfx or
   .lscene into the project), `rescan_assets`. These wait until the asset database has
   the file converted, and fail with its message when the conversion does.
   `list_assets` leaves generated assets out, but counts all that are not ready in `pending`
@@ -201,7 +207,9 @@ An agent plays through three tools, deterministically:
   what the game shows tools through its `inspect` hook (player position, health, score,
   flags; see eng/game's README), and `sound`: the audio device, voices playing, the output's peak
   and loudest peak since Play, and the game's sounds (voices started, `silent_plays` that found no
-  sound, lookups and `unresolved` ones, the last `warning`). A silent game shows why there. Prism Relay shows the player, the piece at hand, every
+  sound, lookups and `unresolved` ones, the last `warning`). A silent game shows why there. `particles` has the pool (`slots` of `budget`), what was `born`,
+  `dropped` for a full pool, and each effect the game or scene uses, `failed` when it does not
+  read. Prism Relay shows the player, the piece at hand, every
   mirror, crystal and door; Lantern Run the player, fuel, phase and nearest shade.
 
 `stop` ends Play and puts the scene back. A session that solves Prism Relay's first chamber

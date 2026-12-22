@@ -290,6 +290,12 @@ duplicate or delete is one undo step.
   with Stop, replays muted) and the Inspector's Sound section (the sound from the
   project's `.wav` files, volume, pitch, near and radius, Loop, Autoplay, 3D, the group,
   Preview); `commands_sound.lane`: `set_component "sound"` and `play_sound` for tools.
+- `effects.lane`: particles (eng.game's `ParticleHost`): the scene's emitters while editing
+  (Overlays > Preview particles) and in Play, files and textures read again when they change, a full
+  pool told in the status bar, and the Inspector's Particles section (the effect from the project's
+  `.lfx` files, Size, Tint, Seed, Autoplay). + Add > Particles, or an effect dropped on the
+  viewport, makes an entity with one. `commands_effects.lane`: `set_component "particles"`,
+  `write_effect`, `list_effects` and `preview_effect` for tools.
 - `titlebar.lane`: the title bar (menus, project and scene name, caption buttons) and what it tells the window for hit-testing (`window.set_title_bar`).
 - `toolbar.lane`: the tool row (Save, Play/Pause/Stop, + Add, settings), the Add menu, the viewport's floating tool bar and play mode's frame, the W/E/R/Space keys, recent scenes.
 - `panel_hierarchy.lane`: `draw_toolbar` (title bar, tool row, viewport bar), the File/Edit/Window menus, the hierarchy tree and the scene context menu shared with the viewport.

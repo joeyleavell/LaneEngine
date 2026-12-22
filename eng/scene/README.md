@@ -183,6 +183,28 @@ scene.set_sound(&w, e, s);                                       // clamped; cle
   that is not a sound, or an unknown group, is `bad_schema`. Packages ship every `.wav` of
   the project as it is.
 
+## Particle emitters
+
+```lane
+var s = scene.default_emitter();                                      // autoplay, size 1, white
+s.effect = scene.add_effect_asset(&w, "assets/effects/torch.lfx");    // an asset record of kind .effect
+s.tint = f32x3(0.4, 0.6, 1.0);
+scene.set_emitter(&w, e, s);                                          // clamped; clear_emitter takes it off
+```
+
+- **The component** (`emitter.lane`): `Emitter{ effect, autoplay, size, seed, tint }` by slot
+  (`has_emitter`, `emitters`), one per entity. `effect` is an asset record of kind `.effect` (a
+  `.lfx`, [eng.particles](../particles/README.md)). `size` multiplies the entity's own scale, and
+  `seed` 0 is another each start.
+- **Who runs it.** The scene only stores emitters. eng.game's `ParticleHost` runs them, in the
+  editor (while editing too) and in the player: `autoplay` ones start with Play and follow their
+  entities, a hidden entity's stops, and games start the others with `game.start_particles`.
+- **Prefabs** follow their base's emitter with one override bit, `OVER_EMITTER`. Snapshots, undo,
+  duplicates and delete-undo carry it.
+- **Files.** `"particles": { "asset": 2, "autoplay": true, "size": 1, "seed": 0,
+  "tint": [1, 1, 1] }` (no `asset` when none is chosen) and `{ "kind": "effect", "path":
+  "assets/effects/torch.lfx" }` in `assets`. An asset that is not an effect is `bad_schema`.
+
 ## Animators
 
 ```lane
@@ -340,6 +362,7 @@ first, then parented).
 - `transform.lane`: quaternion wrappers, YXZ Euler conversion, transform access, world/scene bounds.
 - `sync.lane`: `pack_material`, `object_of`, `bind_render`, `mount_asset`, `spawn_asset_instances`, `sync_render`.
 - `collider.lane`: `Collider`, `set_collider`/`clear_collider`/`collider_of`, `place_collider`.
+- `emitter.lane`: `Emitter`, `set_emitter`/`clear_emitter`/`emitter_of`, `add_effect_asset`, `effect_path`.
 - `sound.lane`: `SoundEmitter`, `set_sound`/`clear_sound`/`sound_of`, `add_sound_asset`, `sound_path`.
 - `light.lane`: `Light`, `Environment`, `set_light`/`clear_light`/`light_of`, `active_sun`, the light sync, `apply_environment`.
 - `io.lane`: `.lscene` JSON `write_json` / `read_json` and `save_file` / `load_file`.

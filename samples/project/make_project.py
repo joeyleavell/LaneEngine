@@ -12,7 +12,10 @@ small, in a project's folder layout.
   assets/materials/clay.lmat
   assets/audio/chime.wav              half a second of a decaying chord (22050 Hz, 16-bit mono)
   scenes/main.lscene                  the startup scene: a floor, the textures.glb shapes, a bricks cube, a sun
+  assets/textures/puff.png            four puffs of smoke, 2 x 2 (128 x 128, with alpha)
+  assets/effects/*.lfx                particle effects: a campfire, a fountain, smoke from puff.png
   scenes/gallery.lscene               a second scene (cases.glb and two spheres)
+  scenes/effects.lscene               the three effects on entities
 
 Paths in the files are relative to the project's folder.
 
@@ -158,6 +161,82 @@ scene("scenes/gallery.lscene",
     [entity("Gold Orb", -1, (-1.5, 0.6, 0), 0.6, 0, 0),
      entity("Clay Orb", -1, (1.5, 0.6, 0), 0.6, 0, 1),
      entity("Case", -1, (0, 0.5, -1), 1, 1, 1)])
+
+# Four puffs of smoke: soft lumps, white, the shape in alpha.
+def puff_png(rel):
+    r = random.Random(11)
+    H = N // 2
+    puffs = [[(r.uniform(-0.42, 0.42), r.uniform(-0.42, 0.42), r.uniform(0.2, 0.42), r.uniform(0.5, 1.0))
+              for _ in range(14)] for _ in range(4)]
+    raw = bytearray()
+    for y in range(N):
+        raw.append(0)
+        for x in range(N):
+            u = ((x % H) + 0.5) / H * 2 - 1
+            v = ((y % H) + 0.5) / H * 2 - 1
+            clear = 1.0
+            shade = 0.0
+            weight = 0.0
+            for (cx, cy, size, dense) in puffs[(y // H) * 2 + x // H]:
+                d = math.hypot(u - cx, v - cy) / size
+                if d < 1:
+                    a = dense * (1 - d * d) ** 2
+                    clear *= 1 - 0.75 * a
+                    shade += a * (0.86 - 0.14 * (v - cy) / size)
+                    weight += a
+            edge = max(0.0, 1 - max(0.0, math.hypot(u, v) - 0.72) / 0.24)
+            a = (1 - clear) * min(1.0, edge)
+            c = int(255 * min(1.0, shade / weight)) if weight > 0 else 255
+            raw += bytes([c, c, c, int(255 * a)])
+    def chunk(t, b):
+        return struct.pack(">I", len(b)) + t + b + struct.pack(">I", zlib.crc32(t + b) & 0xFFFFFFFF)
+    data = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", N, N, 8, 6, 0, 0, 0))
+    data += chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
+    open(path(*rel.split("/")), "wb").write(data)
+
+puff_png("assets/textures/puff.png")
+for name in ("campfire.lfx", "fountain.lfx"):
+    shutil.copyfile(os.path.join(repo, "samples", "particles", "effects", name), path("assets", "effects", name))
+text("assets/effects/smoke.lfx", """{
+  "version": 1,
+  "layers": [
+    {
+      "rate": 16, "shape": "disc", "radius": 0.12, "spread": 6,
+      "speed": [0.9, 1.3], "life": [3, 4.5], "drag": 0.35, "wind": [0.35, 0.8, 0],
+      "curl": 0.7, "curl_scale": 0.6,
+      "size": [0.7, 1.0], "rotation": [0, 360], "spin": [-20, 20],
+      "texture": "assets/textures/puff.png",
+      "flipbook": { "frames": 4, "columns": 2, "fps": 0, "random": true },
+      "over_life": [
+        { "color": [0.9, 0.9, 0.92], "opacity": 0, "size": 0.35 },
+        { "at": 0.12, "opacity": 0.6, "size": 0.7 },
+        { "at": 1, "color": [1, 1, 1], "opacity": 0, "size": 2.8 }
+      ]
+    }
+  ]
+}
+""")
+
+def emitter(name, pos, asset, more=""):
+    return entity(name, -1, pos, 1)[:-2] + ',\n      "particles": { "asset": %d%s } }' % (asset, more)
+
+scene("scenes/effects.lscene",
+    ['    { "kind": "builtin", "path": "cube", "bounds": [0, 0, 0, 1.7320508] }',
+     '    { "kind": "effect", "path": "assets/effects/campfire.lfx", "bounds": [0, 0, 0, 0] }',
+     '    { "kind": "effect", "path": "assets/effects/fountain.lfx", "bounds": [0, 0, 0, 0] }',
+     '    { "kind": "effect", "path": "assets/effects/smoke.lfx", "bounds": [0, 0, 0, 0] }'],
+    ['    { "name": "Floor", "base_color": [0.42, 0.42, 0.41, 1], "roughness": 0.9, "metallic": 0 }',
+     '    { "name": "Stone", "base_color": [0.3, 0.29, 0.28, 1], "roughness": 0.8, "metallic": 0 }'],
+    ['    { "asset": 0, "asset_mesh": 0, "bounds": [0, 0, 0, 1.7320508] }'],
+    [entity("Floor", -1, (0, -8, 0), 8, 0, 0),
+     entity("Chimney", -1, (3, 0.4, -0.5), 0.4, 0, 1),
+     emitter("Fountain", (-3, 0, 0), 2),
+     emitter("Campfire", (0, 0.05, 0.5), 1),
+     emitter("Smoke", (3, 0.8, -0.5), 3, ', "size": 1.2'),
+     '    { "name": "Fire Light", "parent": -1, "visible": true, "position": [0, 0.7, 0.5], "rotation": [0, 0, 0, 1], "scale": 1,\n'
+     '      "light": { "kind": "point", "color": [1, 0.5, 0.18], "intensity": 6, "range": 7 } }',
+     '    { "name": "Sun", "parent": -1, "visible": true, "position": [0, 6, 0], "rotation": [0.2369, 0, -0.2106, 0.9484], "scale": 1,\n'
+     '      "light": { "kind": "directional", "color": [1, 0.97, 0.92], "intensity": 2, "shadows": true } }'])
 
 text("Sample.lproject", """{
   "version": 1,

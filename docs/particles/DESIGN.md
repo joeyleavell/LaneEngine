@@ -283,10 +283,15 @@ fog_apply -> OIT count -> particles behind -> OIT classify, shade, resolve -> pa
 
 - **Never read back.** `game.Particles` has only commands. Particles are left out of digests and
   recordings, so replays stay exact whether they are on, off or full.
-- **Game:** `find_effect(p, "assets/effects/hit.lfx")`, `burst(p, fx, position, direction)`,
-  `start(...) -> handle`, `move(handle, ...)`, `stop(handle)`. Like `game.Audio`: null is a silent
-  host, and a missing file is reported once.
-- **Scene:** an `emitter` component: effect, playing, seed, scale, tint.
+- **Game** (`eng/game/particles.lane`, `Game.bind_particles`): `find_effect(p,
+  "assets/effects/hit.lfx")`, `burst(p, fx, position, direction)`, `start_effect(...) -> handle`,
+  `move_effect(p, handle, at)`, `stop_effect`, and `start_particles(p, entity)` for a scene's
+  emitter. Like `game.Audio`: null is a host that draws nothing, and a missing file is reported once.
+- **Scene** (`eng/scene/emitter.lane`): an emitter component: effect, autoplay, size, seed, tint.
+- **Host** (`game.ParticleHost`): one for the editor and the player, so an effect looks the same in
+  both. While editing, effects that end start again after 0.75 s, and the selected entity's emitter
+  runs even without autoplay. A changed `.lfx` or texture is read again at once; one that no longer
+  reads keeps its last good version running.
 - **`.lfx`:** JSON, version 1, layers with the members of section 2.1, all optional. A wrong type,
   an unknown shape or a range out of order is refused with the member's name.
 
@@ -306,8 +311,12 @@ births when it is reached and says so.
 - `write_effect` (path, layers; errors name the member), `list_effects`.
 - **`preview_effect`**: one PNG with the effect at several times (default 8, evenly spaced) from
   one fixed camera framed on its bounds, each cell labeled with its time and live count. Fixed
-  ticks make it repeatable. The reply has peak live count, pages, dropped births and mean overdraw.
-- `game_state` gains `particles`: live, budget, dropped by effect, late ticks.
+  ticks make it repeatable. The reply has the live counts, the pool slots taken, dropped births and
+  the bounds. It is drawn by a renderer of its own on a thread, so the editor's frames go on. The
+  floor is checkered: dark smoke, pale smoke and sparks each need a different background.
+- `game_state` has `particles`: slots, budget, dropped by effect, late ticks. The living are not
+  there: only the GPU knows them.
+- `set_component` with `"particles"` puts an effect on an entity.
 
 ## 10. Scope
 
@@ -324,14 +333,15 @@ scene lighting and fog, plane and depth collision. Later, and what must not bloc
 ## 11. Integration steps that wait
 
 Built: the passes and resources (`frame.lane`), the sprite stages with lighting, fog, soft depth and
-flipbooks, half size, glass, the quality fields, and the profiler's group. Left, in order:
+flipbooks, half size, glass, the quality fields, the profiler's group; and the component, the game
+API, `.lfx` files with their textures as assets, the editor, the player and its packages, and the
+tools of section 9. Left, in order:
 
-1. `eng/scene` (component, `.lscene`), `eng/game` (`game.Particles`), `eng/assetdb` (`.lfx` kind,
-   sprite textures, `bind_definition` after a library reload), `editor` (Inspector, preview, status
-   line from `full_text`), `eng/tooling` and `editor/commands.lane` (section 9; the sample's
-   `--sheet` is the image `preview_effect` needs). Until then only code can set a layer's texture.
+1. An editor for a layer's members: today a `.lfx` is edited as text (or with `write_effect`).
 2. `eng/material`: the library's shade stage (`particle_stages`), whose inputs are already in
-   `particle.lane`. Retire a replaced step pipeline (`set_step` returns it) as `retire_pipeline` does.
+   `particle.lane`, and `bind_definition` after a library reload. Until then a layer that names a
+   `"material"` runs as the Standard Particle, and the host says so. Retire a replaced step pipeline
+   (`set_step` returns it) as `retire_pipeline` does.
 3. `eng/render/shaders/fog`: read the injected density in `global_medium`, for volume layers, and
    `"render": "volume"` in `.lfx`.
 4. Depth collision in `step`, from last frame's depth. Motion vectors, if a double is seen.
