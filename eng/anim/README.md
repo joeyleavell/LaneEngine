@@ -9,9 +9,9 @@ var lib = anim.make(&arena, { .. });                         // tables for every
 let model = anim.add_model(&lib, &source);                   // a file's skeleton, skins and clips
 anim.add_clips(&lib, model, &walk_source);                   // clips from another file, by joint name
 var p = anim.Playback{ .. };
-anim.play(&p, anim.find_clip(&lib, model, "Walk"), 0.0);
+anim.play(&p, anim.clip_of(&lib, anim.find_clip(&lib, model, "Walk")), 0.0);
 ...
-anim.advance(&p, &lib, dt);                                  // once per fixed step
+anim.advance(&p, dt);                                  // once per fixed step
 anim.play(&p, run, 0.25);                                    // crossfade over a quarter of a second
 ...
 anim.pose_models(&lib, model, plays, samples, work, joints);  // joint transforms, in the model's space
@@ -56,14 +56,15 @@ A `Source` is views into a loaded [`.lasset`](../asset/README.md). `add_model` c
 Mixamo's "without skin" files hold a skeleton and a clip and no mesh. `add_clips`
 matches the file's joints to the model's by name, ignoring any namespace (`mixamorig:Hips`
 matches `Hips` and `mixamorig1:Hips`). A joint the file lacks stays at rest. It returns how many
-matched. This is not retargeting: clips are expected to be made for the same
+matched. `borrow_clip` does the same from one loaded model to another, sharing the keys: a clip
+file can be loaded once and played by every character it fits. This is not retargeting: clips are expected to be made for the same
 skeleton, or one with the same rest rotations.
 
 ## Playback
 
 `Playback` is a small value (clip, time, the clip it fades from and its time, the fade, speed,
-flags). It holds no pointers, so a game keeps it in its own state: snapshots, replays and digests
-get it for free. Equal steps give equal bits: sampling uses
+flags, both durations). It holds no pointers and steps without the library, so a game keeps it in
+its own state: snapshots, replays and digests get it for free. Equal steps give equal bits: sampling uses
 no transcendental functions, and Lane's floats are the same on every target.
 
 A crossfade blends local transforms, not matrices: translation and scale linearly, rotation by
