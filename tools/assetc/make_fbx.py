@@ -9,6 +9,7 @@
 #                   pre-rotations and Mixamo's names; one clip, the wave ("mixamo.com")
 #   walk.fbx        the skeleton and the walk only ("without skin"), FBX 7.4 (32-bit records),
 #                   authored z up in metres; arrays not deflated; the hips have cubic keys
+#   cutout.fbx      two cards: images shared by name, opacity in an image of its own, an empty take
 # and to samples/games/stroll/assets: character.fbx again, and idle, walk and run.fbx
 import math, os, struct, sys, zlib
 
@@ -233,6 +234,49 @@ def write_character(path):
     write(path, 7700, d.roots(False, 1.0), True)
 
 
+def png(width, height, rows):
+    """An RGB or RGBA PNG of 8-bit rows."""
+    channels = len(rows[0]) // width
+    raw = b''.join(b'\0' + bytes(r) for r in rows)
+    def chunk(name, body):
+        return struct.pack('>I', len(body)) + name + body + struct.pack('>I', zlib.crc32(name + body))
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, {3: 2, 4: 6}[channels], 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
+
+
+def write_cutout(path):
+    """Materials as Mixamo's characters have them: a body, and lashes that name the body's image
+    (embedded once) and have their opacity in one of their own. And a "Take 001" of no curves."""
+    d = Doc()
+    model = d.add('Model', 'Card', 'Model', 'Mesh', [('Version', [232])])
+    d.link(model, 0)
+    geo = d.add('Geometry', 'Card', 'Geometry', 'Mesh', [
+        ('Vertices', [Arr('d', [0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0., 2., 0., 0., 2., 1., 0.])]),
+        ('PolygonVertexIndex', [Arr('i', [0, 1, 2, ~3, 1, 4, 5, ~2])]), ('GeometryVersion', [124]),
+        ('LayerElementUV', [0], [('MappingInformationType', ['ByPolygonVertex']), ('ReferenceInformationType', ['Direct']),
+                                 ('UV', [Arr('d', [0., 0., 1., 0., 1., 1., 0., 1.] * 2)])]),
+        ('LayerElementMaterial', [0], [('MappingInformationType', ['ByPolygon']), ('ReferenceInformationType', ['IndexToDirect']),
+                                       ('Materials', [Arr('i', [0, 1])])])])
+    d.link(geo, model)
+    skin = png(8, 8, [[200, 120, 80] * 8] * 8)
+    mask = png(4, 4, [[255, 255, 255, 255] * 2 + [0, 0, 0, 255] * 2] * 4)   # solid at the left
+
+    def texture(name, file, data, material, prop):
+        t = d.add('Texture', name, 'Texture', '', [('RelativeFilename', ['a.fbm\\' + file])])
+        v = d.add('Video', name, 'Video', 'Clip', [('RelativeFilename', ['b/' + file])] + ([('Content', [data])] if data else []))
+        d.link(v, t)
+        d.link(t, material, prop)
+    for name, files in (('Body', [('Skin', 'Skin.png', skin, 'DiffuseColor')]),
+                        ('Lash', [('Skin1', 'Skin.png', None, 'DiffuseColor'), ('Opacity', 'Opacity.png', mask, 'TransparentColor')])):
+        m = d.add('Material', name, 'Material', '', [('ShadingModel', ['phong'])])
+        d.link(m, model)
+        for n, file, data, prop in files:
+            texture(n, file, data, m, prop)
+    stack = d.add('AnimationStack', 'Take 001', 'AnimStack', '', [])
+    d.link(d.add('AnimationLayer', 'Base Layer', 'AnimLayer', '', []), stack)
+    write(path, 7700, d.roots(False, 1.0), True)
+
+
 def write_clip(path, clip):
     d = Doc()
     root = axis(1, 0, 0, 90)                 # y up to z up
@@ -245,6 +289,7 @@ if __name__ == '__main__':
     out = os.path.join(mc.ROOT, 'samples', 'model', 'data')
     write_character(os.path.join(out, 'character.fbx'))
     write_clip(os.path.join(out, 'walk.fbx'), mc.CLIPS[1])
+    write_cutout(os.path.join(out, 'cutout.fbx'))
     # Stroll's: a character and an animation a file, as one downloads them from Mixamo
     out = os.path.join(mc.ROOT, 'samples', 'games', 'stroll', 'assets')
     os.makedirs(out, exist_ok=True)

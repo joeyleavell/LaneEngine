@@ -178,11 +178,11 @@ The names of joints and clips are in section **16 names** (bytes).
 
 - **Meshes** as polygons (fans), with normals and the first UV set by corner, control point, polygon or for all, direct or indexed; a primitive per material.
 - **Skins**: clusters with their bind matrices. The mesh is baked to where it was bound, whatever node, geometric offset or units it had. A mesh without a skin that hangs from a bone moves with that bone.
-- **Clips**: each animation stack's first layer, evaluated at 30 frames a second (constant, linear and cubic keys, the last without weighted tangents) through FBX's whole transform: rotation orders, pre- and post-rotation, pivots and offsets. Clips called `mixamo.com` or `Take 001` come out without a name.
-- **Materials**: diffuse color and map, normal map, emission, roughness from the shininess; a transparency map makes the material alpha tested. Embedded PNG and JPEG textures; one the file only names is counted (`Stats.images_missing`).
-- **Units and axes** are baked in: metres, y up. Bone scale compensation and spheric rotation are not read; text FBX, files older than 7.0 and left-handed axes are refused with a message saying what to do.
+- **Clips**: each animation stack's first layer, evaluated at 30 frames a second (constant, linear and cubic keys, the last without weighted tangents) through FBX's whole transform: rotation orders, pre- and post-rotation, pivots and offsets. Clips called `mixamo.com` or `Take 001` come out without a name. A stack without curves is not a clip.
+- **Materials**: diffuse color and map, normal map, emission, roughness from the shininess; a transparency map makes the material alpha tested, its brightness (white is solid) put in the base color's alpha when it is an image of its own, as Mixamo's hair and lashes have it. Embedded PNG and JPEG textures, found by file name when several textures share one; one the file only names is counted (`Stats.images_missing`).
+- **Units and axes** are baked in: metres, y up. Bone scale compensation and spheric rotation are not read; a character is as tall as its file says (Mixamo's Remy is 3.8 m: scale the entity). Text FBX, files older than 7.0 and left-handed axes are refused with a message saying what to do.
 
-`tools/assetc/make_fbx.py` writes the test files (nothing in them is Mixamo's).
+`tools/assetc/make_fbx.py` writes the test files (nothing in them is Mixamo's). Checked by hand with Mixamo's Remy, Walking and Hip Hop Dancing (FBX 7.7): 66 joints, all 52 of each animation's matched.
 
 ## The converter
 

@@ -2,7 +2,9 @@
 
 import std.mem;
 import std.str;
+import std.cpu;
 import eng.anim;
+import eng.asset.image;
 
 struct Chunk
 {
@@ -102,27 +104,96 @@ fn put_floats(b: *str.Builder, v: []const f32)
 // ---------------------------------------------------------------------------
 // Materials
 
-fn image_of_texture(o: *Out, texture: u32) -> u32
+// The file an object names, without its folders.
+fn file_name(s: *const Scene, object: u32) -> []const u8
+{
+    let r = s.objects[object].record;
+    var path = text(s.f, child(s.f, r, "RelativeFilename"), 0);
+    if (len(path) == 0) { path = text(s.f, child(s.f, r, "Filename"), 0); }
+    if (len(path) == 0) { path = text(s.f, child(s.f, r, "FileName"), 0); }
+    var from: u64 = 0;
+    for (i in 0..len(path))
+    {
+        if (path[i] == '/' || path[i] == '\\') { from = i + 1; }
+    }
+    return path[from..];
+}
+
+// A texture's embedded PNG or JPEG; empty: only named. A file that several textures use is
+// embedded once, under one of them (Mixamo's lashes share the body's), so the name decides.
+fn texture_bytes(o: *const Out, texture: u32) -> []const u8
 {
     let s = o.s;
-    if (o.image_of[texture] != NONE) { return o.image_of[texture]; }
     let video = first_child(s, o.g, texture, "Video", "");
-    var data: []const u8 = "";
-    if (video != NONE) { data = text(s.f, child(s.f, s.objects[video].record, "Content"), 0); }
-    let png = len(data) > 8 && data[0] == 0x89 && data[1] == 'P';
-    let jpg = len(data) > 8 && data[0] == 0xFF && data[1] == 0xD8;
-    if (!png && !jpg)
+    if (video != NONE)
+    {
+        let data = text(s.f, child(s.f, s.objects[video].record, "Content"), 0);
+        if (image.kind_of(data) != .unknown) { return data; }
+    }
+    let name = file_name(s, texture);
+    if (len(name) == 0) { return ""; }
+    for (i in 0..trunc(u32, len(s.objects)))
+    {
+        if (!str.equal(s.f.records[s.objects[i].record].name, "Video")) { continue; }
+        if (!str.equal(file_name(s, i), name)) { continue; }
+        let data = text(s.f, child(s.f, s.objects[i].record, "Content"), 0);
+        if (image.kind_of(data) != .unknown) { return data; }
+    }
+    return "";
+}
+
+fn image_of_texture(o: *Out, texture: u32) -> u32
+{
+    if (o.image_of[texture] != NONE) { return o.image_of[texture]; }
+    let data = texture_bytes(o, texture);
+    if (len(data) == 0)
     {
         o.missing_images += 1;
         return NONE;
     }
+    o.image_of[texture] = add_image(o, data);
+    return o.image_of[texture];
+}
+
+fn add_image(o: *Out, data: []const u8) -> u32
+{
+    let png = image.kind_of(data) == .png;
     let view = add_chunk(o, data.ptr, len(data));
     if (o.image_count > 0) { str.append(&o.images, ","); }
     let mime = select(png, "image/png", "image/jpeg");
     str.append(&o.images, f"{{\"bufferView\":{view},\"mimeType\":\"{mime}\"}}");
-    o.image_of[texture] = o.image_count;
     o.image_count += 1;
     return o.image_count - 1;
+}
+
+// The base color with another image's brightness as its alpha: Mixamo keeps opacity (white is
+// solid) in an image of its own, and glTF has it in the base color. NONE: one cannot be read.
+fn cutout_image(o: *Out, base: []const u8, opacity: []const u8) -> u32
+{
+    let arena = o.s.arena;
+    let start = arena.used;
+    var pool = cpu.create_pool(arena, { threads = 1 });
+    let (size, probed) = image_size(base);
+    if (!probed) { arena.used = start; return NONE; }
+    let out = mem.alloc(arena, u8, stored_png_bytes(size.x, size.y));
+    let mark = arena.used;
+    let (color, e0) = image.decode(arena, &pool, base);
+    let (mask, e1) = image.decode(arena, &pool, opacity);
+    if (e0 != .ok || e1 != .ok) { arena.used = start; return NONE; }
+    for (y in 0..color.height)
+    {
+        let row = u64(u64(y) * u64(mask.height) / u64(color.height)) * u64(mask.width);
+        for (x in 0..color.width)
+        {
+            let m = mask.texels[row + u64(x) * u64(mask.width) / u64(color.width)];
+            let at = u64(y) * u64(color.width) + u64(x);
+            let alpha = (m & 255) * (m >> 24) / 255;
+            color.texels[at] = (color.texels[at] & 0xFFFFFF) | (alpha << 24);
+        }
+    }
+    store_png(out, &color);
+    arena.used = mark;
+    return add_image(o, out);
 }
 
 fn material_map(o: *Out, material: u32, prop: []const u8) -> u32
@@ -137,13 +208,29 @@ fn material_index(o: *Out, material: u32) -> u32
     if (o.material_of[material] != NONE) { return o.material_of[material]; }
     let f = o.s.f;
     let r = o.s.objects[material].record;
-    let base = material_map(o, material, "DiffuseColor");
+    // a texture that cuts holes: hair and lashes
+    var holes = first_child(o.s, o.g, material, "Texture", "TransparentColor");
+    if (holes == NONE)
+    {
+        holes = first_child(o.s, o.g, material, "Texture", "TransparencyFactor");
+    }
+    let cut = holes != NONE;
+    var base = NONE;
+    let paint = first_child(o.s, o.g, material, "Texture", "DiffuseColor");
+    if (cut && paint != NONE)
+    {
+        let color_bytes = texture_bytes(o, paint);
+        let mask_bytes = texture_bytes(o, holes);
+        // (the same file: its own alpha)
+        if (len(color_bytes) > 0 && len(mask_bytes) > 0 && color_bytes.ptr != mask_bytes.ptr)
+        {
+            base = cutout_image(o, color_bytes, mask_bytes);
+        }
+    }
+    if (base == NONE) { base = material_map(o, material, "DiffuseColor"); }
     var normal = material_map(o, material, "NormalMap");
     if (normal == NONE) { normal = material_map(o, material, "Bump"); }
     let glow = material_map(o, material, "EmissiveColor");
-    // a texture that cuts holes: hair and lashes
-    var cut = first_child(o.s, o.g, material, "Texture", "TransparentColor") != NONE;
-    if (first_child(o.s, o.g, material, "Texture", "TransparencyFactor") != NONE) { cut = true; }
 
     // A texture replaces the color.
     var color = setting_vector(f, r, "DiffuseColor", f32x3(0.8))
@@ -786,11 +873,8 @@ fn write_clips(o: *Out, b: *str.Builder)
                 last = min(last, to);
             }
         }
-        if (last < first)
-        {
-            first = 0;
-            last = 0;
-        }
+        // no curves: the "Take 001" exporters leave beside the clip
+        if (last < first) { continue; }
         let steps = round(f64(last - first) / TICKS * RATE);
         if (!(steps < f64(MAX_FRAMES)))
         {
@@ -934,6 +1018,7 @@ fn write(s: *const Scene, g: *const Graph) -> Result
             primitives += 1;
         }
     }
+    images += materials;   // a cutout's own
     let accessors = primitives * 6 + stacks * (nodes * 3 + 1) + 1;
     let (up_first, up) = group(arena, s.links, objects, true);
     var o = Out{
