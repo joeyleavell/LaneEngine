@@ -103,6 +103,17 @@ pub enum Pass : u8
     // the before-UI chain's last image into the display's target (it stays open for the
     // grid, the selection and the overlay, as the anti-aliasing's would)
     post_display,
+    // compute (Config.particles): the ticks due, the view's particles packed, and sorted
+    particle_step,
+    particle_cull,
+    particle_sort,
+    particle_depth,   // compute (Config.particle_half): the nearest depth of each 2x2 pixels
+    // graphics: the sorted sprites, into HDR or (particle_half) an image of their own: those
+    // behind the nearest glass, before it is shaded; then the rest, which is all without glass
+    particles_back,
+    particles_front,
+    particle_blend,   // graphics (Config.particle_half): that image over HDR
+    particle_pane,    // graphics (with glass): the nearest pane as a depth buffer for the sprites
 }
 
 // The resources passes hand to each other, in the order of RESOURCES.
@@ -201,8 +212,14 @@ pub enum Res : u8
     oit_args,
     oit_tiles,
     oit_data,
-    hdr_alt,   // the HDR format
-    sdr_alt,   // RGBA8_UNORM
+    oit_near,         // R32F: the nearest glass's depth (with Config.particles)
+    particle_data,    // eng.particles' tables and its sorted list
+    particle_draws,   // its indirect arguments
+    particle_depth,   // R32F, half size
+    particle_color,   // RGBA16F, half size: light, and what gets through
+    particle_pane,    // depth, of the sprites' size: oit_near
+    hdr_alt,          // the HDR format
+    sdr_alt,          // RGBA8_UNORM
 }
 
 pub const RESOURCE_COUNT: u32 = u32(bitcast(u8, Res.sdr_alt)) + 1;
@@ -221,6 +238,48 @@ fn use(r: Res, u: graph.Use) -> graph.Access
 fn pass(name: []const u8, p: Pass, accesses: []const graph.Access) -> graph.PassDesc
 {
     return { name = name, pass = bitcast(u8, p), accesses = accesses };
+}
+
+// What the sprites' draws read and write.
+struct SpriteAccesses
+{
+    draw: [14]graph.Access,
+    count: u32,
+    blend: [3]graph.Access,
+}
+
+fn sprite_accesses(cfg: Config) -> SpriteAccesses
+{
+    var a = SpriteAccesses{ .. };
+    a.draw[0] = use(select(cfg.particle_half, Res.particle_color, Res.hdr), .color_update);
+    a.draw[1] = use(.particle_draws, .indirect_read);
+    a.draw[2] = use(.particle_data, .vertex_read);
+    a.draw[3] = use(select(cfg.particle_half, Res.particle_depth, Res.depth), .fragment_read);
+    a.draw[4] = use(.lights, .vertex_read);
+    a.draw[5] = use(.clusters, .vertex_read);
+    a.count = 6;
+    if (cfg.shadows) { a.draw[a.count] = use(.shadow_map, .vertex_read); a.count += 1; }
+    if (cfg.fog) { a.draw[a.count] = use(.fog_volume, .vertex_read); a.count += 1; }
+    if (cfg.local_shadows)
+    {
+        a.draw[a.count] = use(.local_atlas, .vertex_read);
+        a.draw[a.count + 1] = use(.local_shadows, .vertex_read);
+        a.count += 2;
+    }
+    if (cfg.oit) { a.draw[a.count] = use(.particle_pane, .depth_target); a.count += 1; }
+    if (cfg.particle_half) { a.draw[0] = use(.particle_color, .color_target); }
+    a.blend = [
+        use(.particle_color, .fragment_read),
+        use(.particle_depth, .fragment_read),
+        use(.hdr, .color_update),
+    ];
+    return a;
+}
+
+fn add_sprites(list: *List, a: *const SpriteAccesses, half: bool, p: Pass, name: []const u8)
+{
+    add(list, pass(name, p, a.draw[0..u64(a.count)]));
+    if (half) { add(list, pass("particle blend", .particle_blend, a.blend[..])); }
 }
 
 fn shadow_pass(name: []const u8, cascade: u8, accesses: []const graph.Access) -> graph.PassDesc
@@ -255,10 +314,12 @@ pub struct Config
     skinned: bool = false,         // characters were added (Renderer.add_skinned)
     stochastic: bool = false,   // compose splits sampled lights out; the stochastic passes add them
     // post-process passes at each point (POST_POINTS), MAX_POST_PER_POINT at most each
+    particles: bool = false,       // a particle system is set (Renderer.set_particles)
+    particle_half: bool = false,   // its sprites are drawn at half size
     post_lighting: u8 = 0,
     post_hdr: u8 = 0,
     post_sdr: u8 = 0,
-    post_ui: u8 = 0,   // after anti-aliasing, before the grid and the UI
+    post_ui: u8 = 0,               // after anti-aliasing, before the grid and the UI
 }
 
 pub fn same(a: Config, b: Config) -> bool
@@ -285,6 +346,8 @@ pub fn same(a: Config, b: Config) -> bool
         && a.oit == b.oit
         && a.skinned == b.skinned
         && a.stochastic == b.stochastic
+        && a.particles == b.particles
+        && a.particle_half == b.particle_half
         && a.post_lighting == b.post_lighting
         && a.post_hdr == b.post_hdr
         && a.post_sdr == b.post_sdr
@@ -449,6 +512,12 @@ pub fn build(cfg: Config) -> graph.Graph
         { name = "OIT args", kind = .buffer },
         { name = "OIT tiles", kind = .buffer },
         { name = "OIT data", kind = .buffer },
+        { name = "OIT near", kind = .color_image },
+        { name = "particle data", kind = .buffer },
+        { name = "particle draws", kind = .buffer },
+        { name = "particle depth", kind = .color_image },
+        { name = "particle color", kind = .color_image },
+        { name = "particle pane", kind = .depth_image },
         { name = "hdr alt", kind = .color_image },
         { name = "sdr alt", kind = .color_image },
     ];
@@ -637,6 +706,9 @@ pub fn build(cfg: Config) -> graph.Graph
     let PRESENT: [1]graph.Access = [use(.swapchain, .present)];
     let CANVAS: [1]graph.Access = [use(.swapchain, .color_target)];
 
+    let sprites = sprite_accesses(cfg);
+    let sprite_half = cfg.particle_half;
+    let draw_sprites = cfg.particles && !cfg.view;
     var list = List{ .. };
     var post_acc = PostAccesses{ .. };
     if (!cfg.has_scene)
@@ -804,6 +876,35 @@ pub fn build(cfg: Config) -> graph.Graph
         {
             add(&list, pass("local select", .local_select, LOCAL_SELECT[..]));
             add(&list, pass("local cull", .local_cull, LOCAL_CULL[..]));
+        }
+        if (cfg.particles)
+        {
+            add(
+                &list,
+                pass("particle step", .particle_step, [use(.particle_data, .compute_update)]),
+            );
+            if (draw_sprites)
+            {
+                add(
+                    &list,
+                    pass(
+                        "particle cull",
+                        .particle_cull,
+                        [
+                            use(.particle_data, .compute_update),
+                            use(.particle_draws, .compute_write),
+                        ],
+                    ),
+                );
+                add(
+                    &list,
+                    pass(
+                        "particle sort",
+                        .particle_sort,
+                        [use(.particle_data, .compute_update), use(.particle_draws, .compute_read)],
+                    ),
+                );
+            }
         }
     }
     add(&list, pass("g-buffer", .gbuffer, GBUFFER_PASS[..]));
@@ -1027,6 +1128,28 @@ pub fn build(cfg: Config) -> graph.Graph
                 ),
             );
         }
+        if (draw_sprites && sprite_half)
+        {
+            add(
+                &list,
+                pass(
+                    "particle depth",
+                    .particle_depth,
+                    [use(.depth, .compute_read), use(.particle_depth, .compute_write)],
+                ),
+            );
+        }
+        // the nearest pane's depth is a second target of the count, for the sprites only
+        let count_uses: [8]graph.Access = [
+            use(.draws, .indirect_read),
+            use(.count, .indirect_read),
+            use(.objects, .vertex_read),
+            use(.materials, .fragment_read),
+            use(.depth, .fragment_read),
+            use(.oit_count, .color_target),
+            use(.oit_args, .copy_dst),
+            use(.oit_near, .color_target),
+        ];
         let glass: [12]graph.Access = [
             use(.draws, .indirect_read),
             use(.count, .indirect_read),
@@ -1045,20 +1168,20 @@ pub fn build(cfg: Config) -> graph.Graph
         {
             add(
                 &list,
-                pass(
-                    "OIT count",
-                    .oit_count,
-                    [
-                        use(.draws, .indirect_read),
-                        use(.count, .indirect_read),
-                        use(.objects, .vertex_read),
-                        use(.materials, .fragment_read),
-                        use(.depth, .fragment_read),
-                        use(.oit_count, .color_target),
-                        use(.oit_args, .copy_dst),
-                    ],
-                ),
+                pass("OIT count", .oit_count, count_uses[0..select(draw_sprites, u32(8), u32(7))]),
             );
+            if (draw_sprites)
+            {
+                add(
+                    &list,
+                    pass(
+                        "particle pane",
+                        .particle_pane,
+                        [use(.oit_near, .fragment_read), use(.particle_pane, .depth_target)],
+                    ),
+                );
+                add_sprites(&list, &sprites, sprite_half, .particles_back, "particles behind");
+            }
             add(
                 &list,
                 pass(
@@ -1088,6 +1211,10 @@ pub fn build(cfg: Config) -> graph.Graph
                     ],
                 ),
             );
+        }
+        if (draw_sprites)
+        {
+            add_sprites(&list, &sprites, sprite_half, .particles_front, "particles");
         }
         if (!cfg.view)
         {
@@ -1884,6 +2011,8 @@ test "every combination of features fits the graph's pass and barrier limits"
                 stochastic = (i & 128) != 0,
                 smaa = (i & 1024) != 0 && !view,
                 capture = (i & 4096) != 0,
+                particles = true,
+                particle_half = (i & 32) != 0,
                 fxaa = (i & 2048) != 0 && !view,
                 view = view,
                 // full post chains on every other combination (with view, none run)
@@ -1977,6 +2106,79 @@ test "OIT resolves after fog and before bloom, and has no mask when disabled"
         }
     }
     expect(found);
+}
+
+test "particles: simulated before the G-buffer, drawn after fog and around the glass"
+{
+    let plain = build({ lit = true, fog = true, bloom = true, .. });
+    let g = build({ lit = true, fog = true, bloom = true, particles = true, .. });
+    expect(g.pass_count == plain.pass_count + 4);
+    expect(plain.end_layout[bitcast(u8, Res.particle_color)] == .discard);
+    var order: [16]Pass = undefined;
+    for (half in u32(0)..2)
+    {
+        for (oit in u32(0)..2)
+        {
+            let f = build(
+                {
+                    lit = true,
+                    fog = true,
+                    bloom = true,
+                    particles = true,
+                    oit = oit == 1,
+                    particle_half = half == 1,
+                    ..
+                },
+            );
+            var n: u32 = 0;
+            var drawing = false;
+            for (p in 0..f.pass_count)
+            {
+                let what = bitcast(Pass, f.passes[p]);
+                if (what == .bloom_down) { drawing = false; }
+                if (drawing) { order[n] = what; n += 1; }
+                if (what == .fog_apply) { drawing = true; }
+                if (what == .particle_step)
+                {
+                    // after the last frame's draws read them
+                    let (b, found) = find(f, p, .particle_data);
+                    expect(found && b.src_stages.vertex_shader == 1);
+                }
+                if (what == .particles_front)
+                {
+                    let (args, found) = find(f, p, .particle_draws);
+                    expect(oit == 1 || (found && args.dst_access.indirect_read == 1));
+                }
+            }
+            var want: [10]Pass = undefined;
+            var w: u32 = 0;
+            if (half == 1) { want[w] = .particle_depth; w += 1; }
+            if (oit == 1)
+            {
+                want[w] = .oit_count;
+                want[w + 1] = .particle_pane;
+                want[w + 2] = .particles_back;
+                w += 3;
+                if (half == 1) { want[w] = .particle_blend; w += 1; }
+                want[w] = .oit_classify;
+                want[w + 1] = .oit_shade;
+                want[w + 2] = .oit_resolve;
+                w += 3;
+            }
+            want[w] = .particles_front;
+            w += 1;
+            if (half == 1) { want[w] = .particle_blend; w += 1; }
+            expect(n == w);
+            for (k in 0..w) { expect(order[k] == want[k]); }
+        }
+    }
+    // a view mode simulates on and draws none
+    let view = build({ lit = true, bloom = false, taa = false, view = true, particles = true, .. });
+    for (p in 0..view.pass_count)
+    {
+        let what = bitcast(Pass, view.passes[p]);
+        expect(what != .particles_front && what != .particle_cull);
+    }
 }
 
 test "skinning is three passes after the updates, waited for by culling and vertex stages"

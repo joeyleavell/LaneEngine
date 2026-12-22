@@ -1,8 +1,9 @@
 # GPU particles (design)
 
 Status, 2026-12-21: simulation, sort, emitters, files and the domain's registration are built
-([`eng/particles`](../../eng/particles/README.md)); drawing in the main frame waits
-([section 11](#11-integration-steps-that-wait)). Numbers marked *estimate* are arithmetic, not
+([`eng/particles`](../../eng/particles/README.md)), and the renderer draws them, lit, in fog and
+around glass (`eng/render/sprites.lane`, `eng/render/shaders/sprites`). What waits is in
+[section 11](#11-integration-steps-that-wait). Numbers marked *estimate* are arithmetic, not
 measurements; measured ones are in [section 12](#12-results).
 
 ## 1. Summary
@@ -247,11 +248,12 @@ fog_apply -> OIT count -> particles behind -> OIT classify, shade, resolve -> pa
 
 - The glass then tints, reflects over and (later) refracts what is behind it, and sprites in front
   cover it. With one pane this is exact, per pixel, also for a sprite that crosses the pane.
-- **Needs from OIT:** the nearest pane's depth. The count pass can write it to a second R32F target
-  with `max` blending (reverse Z). Sprites behind must be in HDR before `classify` copies it.
-- **Cost without glass:** none, one draw. **With glass:** the sorted list is drawn twice. The vertex
-  stage drops sprites wholly on the other side, using the glass depth's range per 16-pixel tile.
-  Only sprites that overlap glass can pay twice, and each pixel is shaded once.
+- **The nearest pane's depth** is a second R32F target of the count pass, with `max` blending
+  (reverse Z). `particle_pane` copies it to a depth buffer of the sprites' size, and the depth test
+  splits the two draws. Sprites behind are in HDR before `classify` copies it.
+- **Cost without glass:** none, one draw. **With glass:** the sorted list is drawn twice, but the
+  hardware drops whole tiles with no pane. A `discard` in the shader gave the same picture and made
+  the draw behind cost 1,350 us where it now costs 134 (1,000 smoke sprites, 1080p).
 - **Wrong case:** smoke between two panes counts as behind both, so the far pane draws over it.
   Fixing it means putting sprites in the per-pixel lists, which hold three layers: smoke would
   overflow them at once. A volume layer is right there.
@@ -266,11 +268,12 @@ fog_apply -> OIT count -> particles behind -> OIT classify, shade, resolve -> pa
   is the later step for very large sprites.
 - **Fog:** the integrated volume, read per vertex and applied per pixel, as Frostbite does.
 - **Soft intersections:** opacity × `saturate((scene depth - sprite depth) / soften)`, also faded
-  near the camera. There is no hardware depth test, so depth can be sampled in the same pass.
+  near the camera. The scene's depth is sampled, not tested; the depth test is the glass's (section 5).
 - **Collision:** against last frame's depth and normals in `step`, with a thickness; nothing off
   screen collides. A layer can use a fixed plane instead, which is repeatable: tests and previews
   use it, and it is what step 2 builds.
-- **Pre-exposure:** the HDR image is exposed already (`eng/render/exposure.lane`). Sprites multiply their emission, in nits, by `LightingHeader.exposure.x`, and light rows by `.y`.
+- **Pre-exposure:** the HDR image is exposed already (`eng/render/exposure.lane`). Sprites multiply their emission, in nits, by `LightingHeader.exposure.x`, and light rows by `.y`. A layer's `nits` says how bright its unlit part is; 0, the default, is as
+  bright as an unlit surface at any exposure, so a fire looks the same by day and by night.
 - **Bloom, exposure, tone mapping:** sprites write linear HDR before bloom, so sparks bloom.
 - **Anti-aliasing:** sprites write no motion vectors at first; SMAA T2x averages two frames, so a
   fast spark shows a faint double. The velocity is known (previous = position - velocity × dt), so
@@ -293,7 +296,7 @@ fog_apply -> OIT count -> particles behind -> OIT classify, shade, resolve -> pa
 |---|---:|---:|---:|---:|
 | `particle_budget` | 32,768 | 65,536 | 131,072 | 262,144 |
 | `particle_half` | on | on | off | off |
-| Volume layers | sprites | on | on | on |
+| Volume layers (later) | sprites | on | on | on |
 
 By the engine's rule the scene says what an effect is; quality only limits it. A lower budget drops
 births when it is reached and says so.
@@ -320,33 +323,19 @@ scene lighting and fog, plane and depth collision. Later, and what must not bloc
 
 ## 11. Integration steps that wait
 
-Nothing in the renderer's shared core was edited. In order:
+Built: the passes and resources (`frame.lane`), the sprite stages with lighting, fog, soft depth and
+flipbooks, half size, glass, the quality fields, and the profiler's group. Left, in order:
 
-1. `eng/render/frame/frame.lane`: passes `particle_step`, `particle_cull`, `particle_sort`,
-   `particles_back`, `particles_front`; resources `particle_data`, `particle_draws`; `Config.particles`
-   and `Config.particle_half`. Without particles no pass is listed. With no glass bucket there is
-   one draw, after fog.
-2. `eng/render/graph/graph.lane`: check that `MAX_PASSES` (88) and `MAX_BARRIERS` (224) still hold
-   with five more passes. The frame's own barriers replace the first and last one in
-   `particles.record`.
-3. `eng/render/renderer.lane`: own a `particles.System` and `particles.Gpu`, call `record`, count its
-   time in the profiler, retire a replaced step pipeline (`set_step` returns it) as
-   `retire_pipeline` does. `eng/render/data/data.lane` needs nothing: `eng.particles` has its own
-   upload buffer, a slot per frame in flight.
-4. New `eng/render/shaders/particles`: the real vertex and shade stages (lighting, fog, soft depth,
-   textures), and in `eng/material` the library's shade stage (`particle_stages`), whose inputs are
-   already in `particle.lane`. `samples/particles/draw.lane` shows how a stage finds its slot.
-5. `eng/render/shaders/oit` and `transparency.lane`: the nearest pane's depth from the count pass,
-   and `particles_back` between count and classify (section 5).
-6. `eng/render/shaders/fog`: read the injected density in `global_medium`, for volume layers, and
-   `"render": "volume"` in `.lfx`.
-7. `eng/render/quality.lane`: the three fields of section 8, in every preset and the field table.
-8. Depth collision in `step`, from last frame's depth.
-9. `eng/scene` (component, `.lscene`), `eng/game` (`game.Particles`), `eng/assetdb` (`.lfx` kind,
+1. `eng/scene` (component, `.lscene`), `eng/game` (`game.Particles`), `eng/assetdb` (`.lfx` kind,
    sprite textures, `bind_definition` after a library reload), `editor` (Inspector, preview, status
    line from `full_text`), `eng/tooling` and `editor/commands.lane` (section 9; the sample's
-   `--sheet` is the image `preview_effect` needs).
-10. Measure section 4.5, items 2 to 5, and check with validation and sync validation.
+   `--sheet` is the image `preview_effect` needs). Until then only code can set a layer's texture.
+2. `eng/material`: the library's shade stage (`particle_stages`), whose inputs are already in
+   `particle.lane`. Retire a replaced step pipeline (`set_step` returns it) as `retire_pipeline` does.
+3. `eng/render/shaders/fog`: read the injected density in `global_medium`, for volume layers, and
+   `"render": "volume"` in `.lfx`.
+4. Depth collision in `step`, from last frame's depth. Motion vectors, if a double is seen.
+5. Measure section 4.5, items 3 to 5.
 
 ## 12. Results
 
@@ -381,3 +370,33 @@ messages, in the bench and in three effects drawn with the sample's own stages.
 Tests (`lane test eng/particles`) run at 4, 8, 16 and 64 lanes, natively (bit for bit), and on the
 GPU at 32 and 64. A definition's `update` runs there through a kernel written as a library's would
 be; `set_step`, which loads such a kernel as a pipeline, has only been type-checked.
+
+### Drawing in the frame
+
+`samples/particles --fill`, Radeon RX 7900 XTX, 1080p and 4K, High, the user's desktop and an
+editor running. Sprites stand still in a box before the camera, lit by the sun, the sky and one shadowed
+light. Smoke is 2.5 m wide, so it covers the screen many times over; the rest is 4 cm. Medians of
+200 frames, in microseconds, of the passes that draw (not of the simulation and sort, under 85).
+
+| Alive | 1080p full | 1080p half | 4K full | 4K half |
+|---:|---:|---:|---:|---:|
+| 200 smoke | 352 | 132 | 1,335 | 590 |
+| 1,000 smoke | 1,715 | 481 | 6,606 | 2,040 |
+| 10,000 sparks | 34 | 55 | 46 | 240 |
+| 100,000 sparks | 259 | 244 | 385 | 510 |
+| 100,000 lit dust | 275 | 267 | 391 | 560 |
+
+- **Fill is the cost,** as expected: smoke filling the screen takes 1.7 ms at 1080p, more than
+  100,000 sparks simulated, sorted and drawn. Half size makes it about 3.5 times cheaper. For small
+  sprites it saves nothing: the depth and the blend cost what the pixels save.
+- **Budgets stay** as in section 8: they bound the simulation and the sparks, which are cheap. They
+  do not bound smoke. An effect's own sizes and rates do, and quality's half size.
+- **A pane in view** adds 15 us at 1080p (44 at 4K), and what is drawn behind it: 13 to 134 us at
+  1080p in the cases above.
+- The 1080p columns are of a scene without glass, the 4K ones of one with a pane, less its passes. At
+  4K the profiler also gives the half-size depth pass about 450 us that are not its own: with full
+  size the same wait shows in the glass count after it. The table leaves them out.
+
+Full size with and without the hardware split is the same picture, to the bit. Validation and
+synchronization validation gave no messages in the scene at Low, Medium and High, with fog, without glass, at 4K,
+in a window, and while systems and sizes changed.

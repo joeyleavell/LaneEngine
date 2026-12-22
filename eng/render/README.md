@@ -33,6 +33,7 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one Lane m
 | `shaders/post` | `bloom.lane` runs the reduction and reconstruction passes and calls `tonemap.lane` for display through the same pipeline | yes |
 | `shaders/shadows` | Cascade rendering in `depth.lane`, split range in `depth_range.lane` and hard, PCF and PCSS sampling in `sampling.lane` | yes, `depth_range` tested |
 | `shaders/local_shadows` | Point and spot light shadows in one atlas: `select.lane` (tile sizes and packing), `schedule.lane` (cache and budget), `cull.lane` (objects against scheduled tiles), `depth.lane` (one render pass, clip distances per tile) and `sampling.lane` (PCF in compose) | yes, select, faces and cull tested |
+| `shaders/sprites` | Particles: `draw.lane` lights and shades the sorted sprites, `half.lane` is their half-size depth and blend, `pane.lane` the glass's depth | yes, half size tested |
 | `shapes` | Procedural cube and sphere meshes, a sphere with LODs, hue colors | yes |
 | `camera` | `look_at`, reverse-Z infinite `perspective`, `inverse`, quaternions | yes, tested |
 | `cascades` | Fitting the sun's cascades to the view (host): practical splits, the split range (quantized, with hysteresis), stable bounding spheres, texel snapping | yes, tested |
@@ -163,6 +164,9 @@ light_cull      compute    visible lights (view space, compacted), their count  
 clusters        compute    cluster counts and lists  ← visible lights × each cluster's box
 local_select    compute    one workgroup: the shadowed lights in view, their tiles packed into the local atlas
 local_cull      compute    every object × scheduled tiles → the local atlas's draws (an atomic append)
+particle_step   compute    a system is set: births and movement, one dispatch a tick
+particle_cull   compute    pages x the view -> keys and slots of the living sprites
+particle_sort   compute    radix sort, far to near, and the draw's arguments
 gbuffer         graphics   albedo, normal, material, depth ← one indirect multi-draw, `count` draws
 depth_range     compute    per 64² tile, the nearest and farthest covered depth → stats (the split range)
 ao_depth        compute    depth → weighted linear AO depths and nearest reverse Z for SSR and SSGI in separate R32F images
@@ -181,6 +185,11 @@ ssr_trace       compute    one visible GGX reflection ray per 2x2 pixels through
 ssr_resolve     compute    four nearby hits and the radiance pyramid -> radiance, confidence and distance
 ssr_temporal    compute    reproject, reject and clip history -> filtered half-resolution reflections
 ssr_composite   compute    replace specular IBL and generate next frame's radiance pyramid
+particle_depth  compute    Quality.particle_half: the nearest of 2x2 depths
+particle_pane   graphics   with glass: its nearest depth as a depth buffer of the sprites' size
+particles_back  graphics   the sprites behind the nearest pane -> HDR, before the glass (oit_* passes)
+particles_front graphics   the rest -> HDR, after the glass
+particle_blend  graphics   Quality.particle_half, after each of the two: the half-size image over HDR
 bloom_down x5   graphics   HDR -> half through 1/32 resolution
 bloom_up x4     graphics   tent reconstruction with detail from each finer level
 tonemap         graphics   HDR and bloom -> perceptual sRGB SDR
@@ -502,6 +511,17 @@ in place of `tonemap` (bloom and TAA off) that reads the frame's targets
 (`render.ViewInputs`) and writes the SDR image. A build that never sets one
 compiles none of it and records the same frame as before.
 
+### Particles
+
+`set_particles(&r, &system)` gives the renderer an [eng.particles](../particles/README.md) system to
+simulate, sort and draw; `step_particles(&r, seconds)`, once in each frame, moves it on (without it they
+stand still). The system stays the caller's, who starts and stops its emitters. Sprites are
+lit at their corners by the sun, the sky and the cluster's lights with their shadows, take the fog, fade into
+surfaces, and pass behind and in front of glass. Smoke between two panes counts as behind both. They
+write no motion vectors and cast no shadows. A set system keeps its passes when nothing is alive, so
+that an explosion does not reset the temporal history. `sprites.lane`, `shaders/sprites`;
+measurements in [docs/particles/DESIGN.md](../../docs/particles/DESIGN.md#drawing-in-the-frame).
+
 ### Quality
 
 `render.Lighting` is the scene's look, `render.Quality` what the user's machine spends on it.
@@ -529,6 +549,7 @@ make targets again and wait for the GPU once, so it is not meant for every frame
 | Global illumination, if the scene wants it | off | off | on | on |
 | Reflections, if the scene wants them | off | on | on | on, traces run to the end |
 | Stochastic lights | off | off | off | off |
+| Particles: alive at most, size | 32,768, half | 65,536, half | 131,072, full | 262,144, full |
 
 GPU frame medians of `samples/sponza --bench` on an RX 7900 XTX, the lowest of 4 to 7 runs (another
 program shared the GPU, so read them as upper bounds):
@@ -728,7 +749,7 @@ or capture a repeatable frame. The default follows the renderer's clock.
   change or fog distance change resets history.
 - **Volume materials.** A material library's injection stage (`render.set_volume_stage`; `eng/material/README.md`) replaces `fog_inject` in frames that have a volume whose `FogVolume.material.x` (its definition's slot) is not 0, Standard Volume. The stage is built from the same steps as the built-in one (`froxel`, `global_medium`, `shape`, `add_standard`, `add_custom`, `light` in `shaders/fog`), so the built-in frame is bit for bit what it was. Each volume record carries its material instance's 96 parameter bytes. With volume materials the anisotropy is the scattering-weighted mean of each volume's `g` and the global one. A volume whose slot the library does not have is left out.
 - **Surface materials** (`surface_materials.lane`, `eng/material/README.md`): a library's G-buffer stage per definition slot (`render.set_surface_stage`: an opaque and a no-cull pipeline). The view's draw buckets are one per (definition, coverage) pair material rows use, assigned as rows are written (`assign_bucket`, into the row's flags; up to `data.MAX_BUCKETS`, 32); culling reads the row's bucket in the view (`FrameHeader.bucket_view`) and its coverage in depth views. Buckets are kept for the renderer's life, not reset with the scene, since rows written by others (an asset database's) keep theirs, so custom surfaces cast shadows like Standard Surface. `render.surface_row` makes an instance's row. Sponza with 16 definitions: G-buffer 0.175 → 0.126 ms at 1080p (simpler than Standard's five maps), culling 0.017 → 0.036 ms.
-- **Post-process materials** (`post_materials.lane`, `eng/material/README.md`) run at four points of the frame: after compose and stochastic lighting (HDR, before fog), after fog (HDR, before bloom and tone mapping), after tone mapping (SDR, before anti-aliasing) and before UI (SDR, after anti-aliasing: TAA does not smear what it adds). Before UI, TAA and FXAA write `sdr_alt` still sRGB-encoded (`taa_gamma_fs`, `fxaa_gamma_fs`), the chain alternates it with `sdr_raw`, and `Pass.post_display` writes the display's target, which the grid, the selection and the overlay continue (`Config.post_ui`). A screenshot's capture is taken before anti-aliasing, so it leaves the before-UI chain out. `render.set_post_stage` makes a library stage a pipeline; `render.set_post_chain` sets the frame's passes (4 per point, 8 in all), which `frame.build` lists as `Pass.post` (arg: the chain entry) from `Config.post_lighting`, `post_hdr` and `post_sdr`. A chain ping-pongs between the point's target (`hdr`, `sdr_raw`) and its alternate (`hdr_alt`, `sdr_alt`, made on first use); an odd chain ends with a `post_copy` back, so the passes after the point read their usual target. Without a chain the frame is what it was. `graph.MAX_PASSES` is 80 and `MAX_BARRIERS` 200 for the longest chains.
+- **Post-process materials** (`post_materials.lane`, `eng/material/README.md`) run at four points of the frame: after compose and stochastic lighting (HDR, before fog), after fog (HDR, before bloom and tone mapping), after tone mapping (SDR, before anti-aliasing) and before UI (SDR, after anti-aliasing: TAA does not smear what it adds). Before UI, TAA and FXAA write `sdr_alt` still sRGB-encoded (`taa_gamma_fs`, `fxaa_gamma_fs`), the chain alternates it with `sdr_raw`, and `Pass.post_display` writes the display's target, which the grid, the selection and the overlay continue (`Config.post_ui`). A screenshot's capture is taken before anti-aliasing, so it leaves the before-UI chain out. `render.set_post_stage` makes a library stage a pipeline; `render.set_post_chain` sets the frame's passes (4 per point, 8 in all), which `frame.build` lists as `Pass.post` (arg: the chain entry) from `Config.post_lighting`, `post_hdr` and `post_sdr`. A chain ping-pongs between the point's target (`hdr`, `sdr_raw`) and its alternate (`hdr_alt`, `sdr_alt`, made on first use); an odd chain ends with a `post_copy` back, so the passes after the point read their usual target. Without a chain the frame is what it was. `graph.MAX_PASSES` is 88 and `MAX_BARRIERS` 256 for the longest chains.
 - **Fog composition** samples the integrated volume at the surface depth with two
   bilinear taps clamped inside their slices. HDR blending adds the scattered radiance
   to the attenuated scene after stochastic lighting and before bloom.

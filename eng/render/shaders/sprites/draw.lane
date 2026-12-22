@@ -1,0 +1,319 @@
+// eng.render.shaders.sprites: the particles of eng.particles in the lit frame
+// (docs/particles/DESIGN.md, sections 4 to 6).
+//
+//   draw.lane      one draw of the sorted list, far to near, premultiplied: light and fog
+//                  per vertex; texture, soft depth and the glass test per pixel
+//   half.lane      Quality.particle_half: the nearest of four depths, and the half-size
+//                  sprite image over HDR
+//
+// Sprites are inside the medium: they have no surface normal, so light reaches them by a
+// phase function, and the integrated fog in front of them is applied to each.
+
+import eng.particles.data as pdata;
+import eng.render.data;
+import eng.render.shaders.clustered;
+import eng.render.shaders.deferred;
+import eng.render.shaders.fog;
+import eng.render.shaders.local_shadows;
+import eng.render.shaders.shadows;
+
+pub struct Sprite
+{
+    @position clip: f32x4,
+    uv: f32x2,            // -1..1
+    color: f32x4,         // what it sends toward the eye, exposed, not times opacity; opacity
+    media: f32x4,         // the fog in front: its light, and what it lets through
+    depth: f32,           // view depth
+    @flat look: f32x4,    // 1 / soften, additive, frame, flipbook columns
+    @flat texture: u32,   // bindless image + 1
+    @flat frames: u32,
+}
+
+const SMOKE_G: f32 = 0.35;       // forward scattering, as most smoke and dust
+const MAX_FALLOFF: f32 = 16.0;   // of a light inside a sprite (the fog's bound)
+
+// Light scattered toward the eye per unit of illuminance, for light traveling along `to`'s
+// opposite. Even scattering gives 1 / (2 pi), what a white matte ball shows on average.
+spmd fn scatter(forward: varying f32x3, to: varying f32x3) -> varying f32
+{
+    return 2.0 * fog.phase(SMOKE_G, dot(forward, to));
+}
+
+// The light at a point in the air: ambient, the sun and the cluster's lights, exposed.
+spmd fn light_at(
+    l: uniform *const data.LightingHeader,
+    lights: uniform *const data.Light,
+    counts: uniform *const u32,
+    ids: uniform *const u16,
+    cascades: uniform *const data.Cascade,
+    local: uniform *const data.LocalShadows,
+    shadow: uniform tex2d<f32>,
+    atlas: uniform tex2d<f32>,
+    cmp: uniform sampler,
+    env: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    world: varying f32x3,
+    pixel: varying f32x2,
+    depth: varying f32,
+    size: varying f32,
+) -> varying f32x3
+{
+    let forward = normalize(world - l.camera.xyz);
+    // no normal: the diffuse probe's mean over a few directions
+    var ambient = deferred.probe(env, smp, f32x3(0.0, 1.0, 0.0), 5.0)
+        + deferred.probe(env, smp, f32x3(0.0, -1.0, 0.0), 5.0)
+        + deferred.probe(env, smp, -forward, 5.0);
+    ambient *= data.unpack_rgb9e5(l.ambient) * (l.post.z / 3.0);
+    var sun = 1.0;
+    if (l.flags.shadows == 1)
+    {
+        if (depth <= l.splits.w)
+        {
+            let cascade = gather(
+                slice(cascades, data.CASCADES),
+                shadows.cascade_of(l.splits, depth),
+            );
+            let pos = f32x4(world, 1.0);
+            let xy = f32x2(dot(cascade.row0, pos), dot(cascade.row1, pos)) * 0.25 + 0.25;
+            let border = 0.25 / f32(l.shadow_size);
+            let tap = cascade.params.zw + clamp(xy, f32x2(border), f32x2(0.5 - border));
+            sun = sample_cmp_lod(shadow, cmp, tap, dot(cascade.row2, pos), 0.0);
+        }
+    }
+    var lit = ambient + l.sun_color.xyz * (sun * scatter(forward, l.sun_dir.xyz));
+    let c = clustered.cluster_of(l.cluster, l.size, pixel, depth);
+    let n = min(gather(slice(counts, data.CLUSTERS), c), data.MAX_CLUSTER_LIGHTS);
+    // A light inside the sprite lights it from half its size away, not from its center.
+    let most = min(4.0 / max(size * size, 1.0e-4), MAX_FALLOFF);
+    var i: u32 = 0;
+    while (i < n)
+    {
+        let row = u32(gather(slice(ids, data.LIGHT_TILES_AT), c * data.MAX_CLUSTER_LIGHTS + i));
+        let light = gather(slice(lights, data.MAX_LIGHTS), row);
+        let delta = light.pos_radius.xyz - world;
+        let falloff = min(deferred.falloff(light, delta), most);
+        if (falloff > 0.0)
+        {
+            var vis = 1.0;
+            if (l.flags.local_shadows == 1)
+            {
+                if (light.info.shadows == 1)
+                {
+                    vis = local_shadows.local_visibility(
+                        local,
+                        atlas,
+                        cmp,
+                        row,
+                        light,
+                        world,
+                        f32x3(0.0),
+                        0.0,
+                    );
+                }
+            }
+            let to = delta / max(length(delta), 1.0e-5);
+            lit += data.unpack_rgb9e5(light.color)
+                * (falloff * vis * scatter(forward, to) * l.exposure.y);
+        }
+        i += 1;
+    }
+    return lit;
+}
+
+pub vertex sprite_vs(
+    v: *const pdata.View,
+    slots: *const u32,
+    pages: *const pdata.Page,
+    layers: *const pdata.Layer,
+    motion: *const pdata.Motion,
+    looks: *const pdata.Look,
+    l: *const data.LightingHeader,
+    lights: *const data.Light,
+    counts: *const u32,
+    ids: *const u16,
+    cascades: *const data.Cascade,
+    local: *const data.LocalShadows,
+    shadow: tex2d<f32>,
+    atlas: tex2d<f32>,
+    cmp: sampler,
+    env: tex2d<f32x4>,
+    smp: sampler,
+    volume: tex2d<f32x4>,   // 0: no fog
+    depth: tex2d<f32>,      // of the target's size
+) -> Sprite
+{
+    let slot = gather(slice(slots, pdata.MAX_PARTICLES), vertex_id / 6);
+    let k = vertex_id % 6;
+    let corner = f32x2(
+        select(k == 1 || k == 2 || k == 4, 1.0, -1.0),
+        select(k == 2 || k == 4 || k == 5, 1.0, -1.0),
+    );
+    let page = gather(slice(pages, pdata.MAX_PARTICLES / pdata.PAGE), slot / pdata.PAGE);
+    let m = gather(slice(motion, pdata.MAX_PARTICLES), slot);
+    let look = gather(slice(looks, pdata.MAX_PARTICLES), slot);
+    let row = gather(slice(layers, pdata.MAX_LAYER_ROWS), page.layer);
+    let shape = data.unpack_half2(look.size_stretch);
+    let turn = data.unpack_half2(look.rotation_user).x;
+    let faded = data.unpack_half2(look.opacity_frame);
+    let p = m.position + m.velocity * v.ahead;
+    // The billboard faces the camera's plane: all its corners have its center's view depth.
+    let z = max((v.view_proj * f32x4(p, 1.0)).w, 1.0e-4);
+    // Under a pixel it keeps a pixel and gives up opacity: far sparks dim, not flicker.
+    let px = shape.x * v.px_per_unit / z;
+    let grow = select(v.px_per_unit > 0.0, max(1.0 / max(px, 1.0e-4), 1.0), 1.0);
+    let size = shape.x * grow;
+    // a stretched sprite's long axis is the velocity's direction on the screen
+    let flat = f32x2(dot(m.velocity, v.right.xyz), dot(m.velocity, v.up.xyz));
+    let speed = length(flat);
+    let along = select(
+        shape.y > 0.0 && speed > 1.0e-4,
+        flat / max(speed, 1.0e-4),
+        f32x2(cos(turn), sin(turn)),
+    );
+    let x = along * (corner.x * size * 0.5 * (1.0 + shape.y));
+    let y = f32x2(-along.y, along.x) * (corner.y * size * 0.5);
+    let world = p + v.right.xyz * (x.x + y.x) + v.up.xyz * (x.y + y.y);
+    let clip = v.view_proj * f32x4(world, 1.0);
+    let full = f32x2(f32(l.size.x), f32(l.size.y));
+    let uv = clamp(clip.xy / max(clip.w, 1.0e-4) * 0.5 + 0.5, 0.0, 1.0);
+
+    // `nits` 0: like an unlit surface, as bright at any exposure as its color says
+    let glow = select(row.nits > 0.0, row.nits * l.exposure.x, l.exposure.w);
+    var shine = f32x3((1.0 - row.lit) * glow);
+    if (row.lit > 0.0)
+    {
+        // a little inside the sprite: its corners are clear
+        let at = p + (world - p) * 0.6;
+        shine += light_at(
+            l,
+            lights,
+            counts,
+            ids,
+            cascades,
+            local,
+            shadow,
+            atlas,
+            cmp,
+            env,
+            smp,
+            at,
+            uv * full,
+            z,
+            size,
+        )
+            * row.lit;
+    }
+    var media = f32x4(0.0, 0.0, 0.0, 1.0);
+    if (bitcast(u32, volume) != 0)
+    {
+        // the texel at slice k holds the fog to its far end, k + 1
+        let level = log(1.0 + z) / l.fog_grid.z;
+        let fogged = fog.lookup(volume, smp, l.fog_grid.xy, l.fog_local.zw, uv, level - 1.0);
+        media += (fogged - media) * min(level, 1.0);
+    }
+    // it fades as the camera enters it, before the near plane cuts it
+    let near = clamp(2.0 * (z - l.camera.w) / max(size, 1.0e-4), 0.0, 1.0);
+    return {
+        clip = clip + f32x4(l.jitter.xy * (2.0 * clip.w) / full, 0.0, 0.0),
+        uv = corner,
+        color = f32x4(data.unpack_rgb9e5(look.color) * shine, faded.x * near / (grow * grow)),
+        media = media,
+        depth = z,
+        look = f32x4(
+            1.0 / max(row.soften, 1.0e-4),
+            row.additive,
+            faded.y,
+            f32(max(row.columns, 1)),
+        ),
+        texture = row.texture,
+        frames = row.frames,
+    };
+}
+
+pub struct Pixel { @target(0) color: f32x4 }
+
+// One frame of a flipbook (left to right, top to bottom), or the whole texture.
+spmd fn cell(
+    texture: varying u32,
+    smp: uniform sampler,
+    uv: varying f32x2,
+    frame: varying f32,
+    columns: varying f32,
+    rows: varying f32,
+) -> varying f32x4
+{
+    let r = floor(frame / columns);
+    let at = f32x2(frame - r * columns, r);
+    return sample(bitcast(tex2d<f32x4>, texture - 1), smp, (at + uv) / f32x2(columns, rows));
+}
+
+// The sprite's own color and cover at uv: its texture, or a soft round blob.
+spmd fn picture(i: varying Sprite, smp: uniform sampler) -> varying f32x4
+{
+    let edge = max(1.0 - dot(i.uv, i.uv), 0.0);
+    var c = f32x4(f32x3(1.0), edge * edge);
+    if (i.texture != 0)
+    {
+        // (v runs down in images and up in sprites)
+        let uv = clamp(f32x2(i.uv.x, -i.uv.y) * 0.5 + 0.5, 0.002, 0.998);
+        let n = max(f32(i.frames), 1.0);
+        let columns = i.look.w;
+        let rows = ceil(n / columns);
+        let f = clamp(i.look.z, 0.0, n);
+        let first = min(floor(f), n - 1.0);
+        c = cell(i.texture, smp, uv, first, columns, rows);
+        if (i.frames > 1)
+        {
+            let next = select(first + 1.0 >= n, 0.0, first + 1.0);
+            c += (cell(i.texture, smp, uv, next, columns, rows) - c) * (f - first);
+        }
+    }
+    return c;
+}
+
+// The premultiplied pixel, or opacity 0 color 0 where something hides it. In front of a
+// surface at view depth `scene`; on the asked side of the glass.
+spmd fn shade(
+    i: varying Sprite,
+    l: uniform *const data.LightingHeader,
+    depth: uniform tex2d<f32>,
+    smp: uniform sampler,
+) -> varying f32x4
+{
+    let q = u32x2(u32(i.clip.x), u32(i.clip.y));
+    let scene = l.camera.w / max(load(depth, q), 1.0e-10);
+    let fade = clamp((scene - i.depth) * i.look.x, 0.0, 1.0);
+    let c = picture(i, smp);
+    let a = i.color.w * c.w * fade;
+    let hides = a * (1.0 - i.look.y);
+    // the fog's own light in front of it counts for as much as it hides
+    let rgb = i.color.xyz * c.xyz * (i.media.w * a) + i.media.xyz * hides;
+    return f32x4(min(rgb, f32x3(64512.0)), hides);
+}
+
+// With glass, the depth test keeps what is on the asked side of it (pane.lane).
+pub fragment sprite_fs(
+    v: *const pdata.View,
+    slots: *const u32,
+    pages: *const pdata.Page,
+    layers: *const pdata.Layer,
+    motion: *const pdata.Motion,
+    looks: *const pdata.Look,
+    l: *const data.LightingHeader,
+    lights: *const data.Light,
+    counts: *const u32,
+    ids: *const u16,
+    cascades: *const data.Cascade,
+    local: *const data.LocalShadows,
+    shadow: tex2d<f32>,
+    atlas: tex2d<f32>,
+    cmp: sampler,
+    env: tex2d<f32x4>,
+    smp: sampler,
+    volume: tex2d<f32x4>,
+    depth: tex2d<f32>,
+    input: Sprite,
+) -> Pixel
+{
+    return { color = shade(input, l, depth, smp) };
+}

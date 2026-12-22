@@ -1,0 +1,509 @@
+// Particles in the lit frame: eng.particles' simulation and sort as passes of the graph,
+// and the sorted sprites drawn with the scene's light, fog, depth and glass
+// (docs/particles/DESIGN.md; shaders/sprites).
+//
+//     var s = particles.create(&arena, { .. });          // the caller's
+//     render.set_particles(&r, &s);
+//     ... between begin_frame and end_frame:
+//     render.step_particles(&r, seconds);                // paused: do not call it
+//
+// The caller starts, moves and stops emitters on its System; the renderer owns the GPU's
+// side. A set system keeps its passes even with nothing alive: a frame whose list of passes
+// changed would drop the temporal history, and an explosion must not do that.
+
+import std.gpu;
+import eng.particles;
+import eng.particles.data as pdata;
+import eng.render.camera;
+import eng.render.data;
+import eng.render.frame;
+import eng.render.shaders.common;
+import eng.render.shaders.oit;
+import eng.render.shaders.sprites;
+
+const MIN_SPRITE_PX: f32 = 0.05;   // smaller ones are not worth their pixel
+
+struct Sprites
+{
+    system: *particles.System,
+    gpu: particles.Gpu,
+    made: bool,        // gpu is, for a pool like `pool`
+    pool: particles.Desc,
+    failed: bool,
+    ticks: u32,        // due in this frame
+    view: data.View,   // the frame's
+    // [into HDR, into the half-size image][every sprite, behind the glass, in front of it]
+    draws: [6]gpu.Pipeline,
+    depth: gpu.Pipeline,
+    blend: gpu.Pipeline,
+    pane: gpu.Pipeline,
+    count_near: gpu.Pipeline,   // the glass's count with its nearest depth
+    half_ready: bool,           // the half-size images are made
+    near_ready: bool,           // oit_near is
+    pane_scale: u32,            // particle_pane is, of the full size over this (0: not made)
+}
+
+// The particle system the frames draw from now on, or null for none. The system stays the
+// caller's and must live as long; it must be new or just reset. Between frames. False:
+// its GPU side could not be made, and nothing is drawn.
+pub fn set_particles(r: *Renderer, s: *particles.System) -> bool
+{
+    let p = r.sprites;
+    p.system = null;
+    p.ticks = 0;
+    if (s == null) { return true; }
+    let same_pool = p.made
+        && p.pool.particles == s.desc.particles
+        && p.pool.effects == s.desc.effects
+        && p.pool.sources == s.desc.sources;
+    if (!same_pool)
+    {
+        if (p.made)
+        {
+            if (!wait(r, r.submitted)) { return false; }
+            particles.destroy_gpu(&p.gpu);
+            p.made = false;
+        }
+        let (made, good) = particles.create_gpu(r.dev, s, data.FRAMES);
+        p.gpu = made;
+        if (!good)
+        {
+            io.print("render: particles: ");
+            io.print(gpu.message(r.dev));
+            io.print("\n");
+            particles.destroy_gpu(&p.gpu);
+            return false;
+        }
+        p.made = true;
+        p.pool = s.desc;
+    }
+    p.gpu.layers_version = particles.NO_LAYERS;   // its settings are not the GPU's yet
+    p.system = s;
+    particles.set_budget(s, r.lighting.particle_budget);
+    return true;
+}
+
+// Moves the particles `seconds` on, in this frame: call it once, between begin_frame and
+// end_frame. Without it they stand still, and are drawn as they were.
+pub fn step_particles(r: *Renderer, seconds: f64)
+{
+    let p = r.sprites;
+    if (p.system == null) { return; }
+    p.ticks = particles.begin_frame(p.system, seconds);
+}
+
+fn make_sprite_pipelines(r: *Renderer) -> bool
+{
+    let p = r.sprites;
+    if (p.blend.handle != 0) { return true; }
+    gpu.check_pipeline(sprites.sprite_vs, sprites.sprite_fs);
+    gpu.check_pipeline(sprites.pane_vs, sprites.pane_fs);
+    gpu.check_pipeline(sprites.blend_vs, sprites.blend_fs);
+    for (k in 0..6)
+    {
+        // at half size, alpha keeps what gets through: the product of 1 - alpha
+        let half = k >= 3;
+        let side = k % 3;   // of the glass: 0 there is none, 1 behind, 2 in front
+        let colors: [1]gpu.ColorTarget = [
+            {
+                format = select(half, gpu.Format.rgba16_float, r.hdr_format),
+                blend = true,
+                src_color = .one,
+                dst_color = .one_minus_src_alpha,
+                src_alpha = .zero,
+                dst_alpha = .one_minus_src_alpha,
+                ..
+            },
+        ];
+        let (pipeline, e) = gpu.create_graphics_pipeline(
+            r.dev,
+            {
+                vs = {
+                    code = gpu.spirv(sprites.sprite_vs),
+                    entry = gpu.stage_info(sprites.sprite_vs).name,
+                },
+                fs = {
+                    code = gpu.spirv(sprites.sprite_fs),
+                    entry = gpu.stage_info(sprites.sprite_fs).name,
+                },
+                colors = colors[..],
+                depth_format = select(side == 0, gpu.Format.none, DEPTH_FORMAT),
+                depth_test = side != 0,
+                depth_compare = select(side == 1, gpu.Compare.less, gpu.Compare.greater_equal),
+                cull = .none,
+                name = "particles",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "particle sprites")) { return false; }
+        p.draws[k] = pipeline;
+    }
+    let (depth, e1) = gpu.create_compute_pipeline(
+        r.dev,
+        {
+            code = gpu.spirv(sprites.nearest_depth),
+            info = gpu.kernel_info(sprites.nearest_depth),
+            ..
+        },
+    );
+    if (!ok(r.dev, e1, "particle depth")) { return false; }
+    p.depth = depth;
+    let (pane, e3) = gpu.create_graphics_pipeline(
+        r.dev,
+        {
+            vs = {
+                code = gpu.spirv(sprites.pane_vs),
+                entry = gpu.stage_info(sprites.pane_vs).name,
+            },
+            fs = {
+                code = gpu.spirv(sprites.pane_fs),
+                entry = gpu.stage_info(sprites.pane_fs).name,
+            },
+            cull = .none,
+            depth_format = DEPTH_FORMAT,
+            depth_test = true,
+            depth_write = true,
+            depth_compare = .always,
+            name = "particle pane",
+            ..
+        },
+    );
+    if (!ok(r.dev, e3, "particle pane")) { return false; }
+    p.pane = pane;
+    let over: [1]gpu.ColorTarget = [
+        { format = r.hdr_format, blend = true, src_color = .one, dst_color = .src_alpha, .. },
+    ];
+    let (blend, e2) = gpu.create_graphics_pipeline(
+        r.dev,
+        {
+            vs = {
+                code = gpu.spirv(sprites.blend_vs),
+                entry = gpu.stage_info(sprites.blend_vs).name,
+            },
+            fs = {
+                code = gpu.spirv(sprites.blend_fs),
+                entry = gpu.stage_info(sprites.blend_fs).name,
+            },
+            colors = over[..],
+            cull = .none,
+            name = "particle blend",
+            ..
+        },
+    );
+    if (!ok(r.dev, e2, "particle blend")) { return false; }
+    p.blend = blend;
+    return true;
+}
+
+fn sprite_image(
+    r: *Renderer,
+    res: frame.Res,
+    format: gpu.Format,
+    size: u32x2,
+    usage: gpu.ImageUsage,
+) -> bool
+{
+    let (image, e) = gpu.create_image(
+        r.dev,
+        { format = format, usage = usage, width = size.x, height = size.y, name = "particles", .. },
+    );
+    if (!ok(r.dev, e, "particle target")) { return false; }
+    r.targets[bitcast(u8, res)] = image;
+    r.image_layout[bitcast(u8, res)] = .discard;
+    return true;
+}
+
+// Whether the frame can have particles, making what it needs the first time: the
+// pipelines, the half-size images, and with glass its nearest depth.
+fn ensure_sprites(r: *Renderer, half: bool, glass: bool) -> bool
+{
+    let p = r.sprites;
+    if (p.system == null || p.failed) { return false; }
+    p.failed = true;
+    if (!make_sprite_pipelines(r)) { return false; }
+    if (half && !p.half_ready)
+    {
+        let size = sprites.half_size(u32x2(r.width, r.height));
+        if (!sprite_image(r, .particle_depth, .r32_float, size, { sampled = 1, storage = 1, .. }))
+        {
+            return false;
+        }
+        if (!sprite_image(
+            r,
+            .particle_color,
+            .rgba16_float,
+            size,
+            { sampled = 1, color_target = 1, .. },
+        ))
+        {
+            gpu.destroy_image(r.dev, target(r, .particle_depth));
+            return false;
+        }
+        p.half_ready = true;
+    }
+    if (glass && p.count_near.handle == 0)
+    {
+        gpu.check_pipeline(oit.glass_vs, oit.count_near_fs);
+        let colors: [2]gpu.ColorTarget = [
+            { format = .r8_unorm, blend = true, src_color = .one, dst_color = .one, .. },
+            {
+                format = .r32_float,
+                blend = true,
+                src_color = .one,
+                dst_color = .one,
+                color_op = .max,   // reverse Z: the nearest
+                ..
+            },
+        ];
+        let (pipeline, e) = gpu.create_graphics_pipeline(
+            r.dev,
+            {
+                vs = { code = gpu.spirv(oit.glass_vs), entry = gpu.stage_info(oit.glass_vs).name },
+                fs = {
+                    code = gpu.spirv(oit.count_near_fs),
+                    entry = gpu.stage_info(oit.count_near_fs).name,
+                },
+                colors = colors[..],
+                cull = .none,
+                front_face = .ccw,
+                name = "OIT count and depth",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "OIT count and depth")) { return false; }
+        p.count_near = pipeline;
+    }
+    if (glass && !p.near_ready)
+    {
+        let usage = gpu.ImageUsage{ sampled = 1, color_target = 1, .. };
+        if (!sprite_image(r, .oit_near, .r32_float, u32x2(r.width, r.height), usage))
+        {
+            return false;
+        }
+        p.near_ready = true;
+    }
+    let scale = select(half, u32(2), u32(1));
+    if (glass && p.pane_scale != scale)
+    {
+        if (p.pane_scale != 0)
+        {
+            if (!wait(r, r.submitted)) { return false; }
+            gpu.destroy_image(r.dev, target(r, .particle_pane));
+            p.pane_scale = 0;
+        }
+        var size = u32x2(r.width, r.height);
+        if (half) { size = sprites.half_size(size); }
+        if (!sprite_image(r, .particle_pane, DEPTH_FORMAT, size, { depth_target = 1, .. }))
+        {
+            return false;
+        }
+        p.pane_scale = scale;
+    }
+    p.failed = false;
+    return true;
+}
+
+// The images of the frame's size, before a resize.
+fn release_sprites(r: *Renderer)
+{
+    let p = r.sprites;
+    // (a smaller size may fit after a failure)
+    if (p.blend.handle != 0) { p.failed = false; }
+    if (p.half_ready)
+    {
+        gpu.destroy_image(r.dev, target(r, .particle_depth));
+        gpu.destroy_image(r.dev, target(r, .particle_color));
+        p.half_ready = false;
+    }
+    if (p.near_ready)
+    {
+        gpu.destroy_image(r.dev, target(r, .oit_near));
+        p.near_ready = false;
+    }
+    if (p.pane_scale != 0)
+    {
+        gpu.destroy_image(r.dev, target(r, .particle_pane));
+        p.pane_scale = 0;
+    }
+}
+
+fn record_particle_step(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    let p = r.sprites;
+    particles.record_step(&p.gpu, p.system, cmd, slot(r), p.ticks);
+}
+
+fn record_particle_cull(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    let p = r.sprites;
+    let view = p.view;
+    let rows = common.view_rows(view.view_proj);
+    particles.record_cull(
+        &p.gpu,
+        p.system,
+        cmd,
+        slot(r),
+        {
+            view_proj = view.view_proj,
+            eye = view.camera_pos,
+            right = f32x4(rows.x.xyz, 0.0),
+            up = f32x4(-rows.y.xyz, 0.0),
+            size = u32x2(r.width, r.height),
+            min_px = MIN_SPRITE_PX,
+            px_per_unit = rows.fy * f32(r.height) * 0.5,
+            scale = select(r.graph_cfg.particle_half, 2.0, 1.0),
+            ..
+        },
+    );
+}
+
+fn record_particle_sort(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    particles.record_sort(&r.sprites.gpu, r.sprites.system, cmd);
+}
+
+fn record_particle_depth(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    let size = u32x2(r.width, r.height);
+    let half = sprites.half_size(size);
+    gpu.bind_pipeline(r.dev, cmd, r.sprites.depth);
+    var push = gpu.push_constants(
+        sprites.nearest_depth,
+        size,
+        bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+        bitcast(rwtex2d<f32>, gpu.texture(target(r, .particle_depth))),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, (half.x + 7) / 8, (half.y + 7) / 8, 1);
+}
+
+fn record_particle_pane(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    let full = u32x2(r.width, r.height);
+    let scale = r.sprites.pane_scale;
+    var size = full;
+    if (scale == 2) { size = sprites.half_size(full); }
+    let depth = gpu.Attachment{ image = target(r, .particle_pane), .. };
+    gpu.begin_rendering(r.dev, cmd, { width = size.x, height = size.y, depth = depth, .. });
+    gpu.set_viewport(r.dev, cmd, { width = f32(size.x), height = f32(size.y), .. });
+    gpu.set_scissor(r.dev, cmd, 0, 0, size.x, size.y);
+    gpu.bind_pipeline(r.dev, cmd, r.sprites.pane);
+    var push = gpu.push_constants(
+        sprites.pane_vs,
+        full,
+        scale,
+        bitcast(tex2d<f32>, gpu.texture(target(r, .oit_near))),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.draw(r.dev, cmd, 3, 1, 0, 0);
+    gpu.end_rendering(r.dev, cmd);
+}
+
+// The sorted sprites behind the nearest glass (`back`), or the rest.
+fn record_sprites(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer, back: bool)
+{
+    let p = r.sprites;
+    let dev = r.dev;
+    let t = r.tables;
+    let half = r.graph_cfg.particle_half;
+    var size = u32x2(r.width, r.height);
+    var depth = target(r, .depth);
+    var colors: [1]gpu.Attachment = [{ image = target(r, .hdr), load = .load, .. }];
+    if (half)
+    {
+        size = sprites.half_size(size);
+        depth = target(r, .particle_depth);
+        colors[0] = {
+            image = target(r, .particle_color),
+            load = .clear,
+            clear = f32x4(0.0, 0.0, 0.0, 1.0),
+            ..
+        };
+    }
+    var pane = gpu.Attachment{ .. };
+    if (r.graph_cfg.oit) { pane = { image = target(r, .particle_pane), load = .load, .. }; }
+    gpu.begin_rendering(
+        dev,
+        cmd,
+        { width = size.x, height = size.y, colors = colors[..], depth = pane, .. },
+    );
+    // (full pixels over two, so an odd size's last column keeps its place)
+    let scale = select(half, 0.5, 1.0);
+    gpu.set_viewport(
+        dev,
+        cmd,
+        { width = f32(r.width) * scale, height = f32(r.height) * scale, .. },
+    );
+    gpu.set_scissor(dev, cmd, 0, 0, size.x, size.y);
+    if (p.system.page_high > 0)
+    {
+        var which: u32 = 0;
+        if (r.graph_cfg.oit) { which = select(back, u32(1), u32(2)); }
+        gpu.bind_pipeline(dev, cmd, p.draws[select(half, which + 3, which)]);
+        // Off, any image and buffer stand in: the header's flags keep them unread.
+        var local = gpu.range(r.scene, 0, size_of(data.LocalShadows));
+        var atlas = r.white;
+        if (r.graph_cfg.local_shadows)
+        {
+            local = local_part(r, 0, size_of(data.LocalShadows));
+            atlas = target(r, .local_atlas);
+        }
+        var shadow = r.white;
+        if (r.graph_cfg.shadows) { shadow = target(r, .shadow_map); }
+        var volume: u32 = 0;
+        if (r.graph_cfg.fog) { volume = gpu.texture(target(r, .fog_volume)); }
+        var push = gpu.push_constants(
+            sprites.sprite_vs,
+            particles.view_buffer(&p.gpu, p.system, slot(r)),
+            particles.sorted(&p.gpu),
+            p.gpu.pages,
+            p.gpu.layers,
+            p.gpu.motion,
+            p.gpu.looks,
+            gpu.range(up, offset_of(data.FrameUpload, lighting), size_of(data.LightingHeader)),
+            t.lights,
+            t.cluster_counts,
+            t.cluster_lights,
+            gpu.range(
+                up,
+                offset_of(data.FrameUpload, cascades),
+                u64(data.CASCADES) * size_of(data.Cascade),
+            ),
+            local,
+            bitcast(tex2d<f32>, gpu.texture(shadow)),
+            bitcast(tex2d<f32>, gpu.texture(atlas)),
+            bitcast(sampler, r.shadow_cmp),
+            bitcast(tex2d<f32x4>, gpu.texture(r.environment)),
+            bitcast(sampler, r.linear_clamp),
+            bitcast(tex2d<f32x4>, volume),
+            bitcast(tex2d<f32>, gpu.texture(depth)),
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.draw_indirect(dev, cmd, particles.draw_args(&p.gpu), 1, 16);
+    }
+    gpu.end_rendering(dev, cmd);
+}
+
+fn record_particle_blend(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    if (r.sprites.system.page_high == 0) { return; }
+    let colors: [1]gpu.Attachment = [{ image = target(r, .hdr), load = .load, .. }];
+    gpu.begin_rendering(
+        r.dev,
+        cmd,
+        { width = r.width, height = r.height, colors = colors[..], .. },
+    );
+    gpu.set_viewport(r.dev, cmd, { width = f32(r.width), height = f32(r.height), .. });
+    gpu.set_scissor(r.dev, cmd, 0, 0, r.width, r.height);
+    gpu.bind_pipeline(r.dev, cmd, r.sprites.blend);
+    var push = gpu.push_constants(
+        sprites.blend_vs,
+        u32x2(r.width, r.height),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .particle_color))),
+        bitcast(tex2d<f32>, gpu.texture(target(r, .particle_depth))),
+        bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.draw(r.dev, cmd, 3, 1, 0, 0);
+    gpu.end_rendering(r.dev, cmd);
+}

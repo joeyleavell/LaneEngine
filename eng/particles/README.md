@@ -1,7 +1,7 @@
 # eng.particles
 
 GPU particles: effects from files, emitters and bursts, simulation, and the far-to-near list a draw
-needs. The renderer does not draw them yet. Design, choices and measurements:
+needs. The renderer draws them in the lit frame ([eng.render](../render/README.md#particles)). Design, choices and measurements:
 [docs/particles/DESIGN.md](../../docs/particles/DESIGN.md).
 
 ```lane
@@ -11,7 +11,14 @@ let torch = particles.start(&s, fx, particles.at(position));   // until stop, ki
 particles.burst(&s, fx, particles.at(hit));                    // once
 particles.move(&s, torch, particles.at(there));                // births follow the way between
 
-let ticks = particles.begin_frame(&s, seconds);                // fixed 1/60 s ticks, at most 4
+render.set_particles(&r, &s);                                  // once; then in each frame
+render.step_particles(&r, seconds);                            // fixed 1/60 s ticks, at most 4
+```
+
+Without the renderer:
+
+```lane
+let ticks = particles.begin_frame(&s, seconds);
 particles.record(&g, &s, cmd, slot, ticks, view, { .. });      // barriers included
 gpu.draw_indirect(dev, cmd, particles.draw_args(&g), 1, 16);   // six vertices a sprite
 ```
@@ -37,6 +44,9 @@ gpu.draw_indirect(dev, cmd, particles.draw_args(&g), 1, 16);   // six vertices a
 - **Visual only.** Nothing here may feed the game: GPUs may differ in the last bits.
 - **Pause** by not calling `begin_frame`: `record` with 0 ticks still culls and sorts for the camera.
 
+- **A budget below the pool** (`set_budget`, quality's `particle_budget`) stops births at that many
+  slots; what lives already lives on.
+
 ## Custom updates
 
 A library's kernel has the built-in's parameters and body with a switch in it, registered with
@@ -61,7 +71,13 @@ An update may end a life (`life = 0`) but not lengthen one: the page goes when i
 lane build --target particles
 lane-out\particles\particles.exe --sheet samples\particles\effects\explosion.lfx sheet.png
 lane-out\particles\particles.exe --bench
+lane-out\particles\particles.exe
+lane-out\particles\particles.exe --shot yard.png --time 5.2 --day --quality medium
+lane-out\particles\particles.exe --fill
 ```
+
+Without an option it opens a lit yard with a campfire, a fountain cut by a pane of glass and an
+explosion every three seconds. `--shot` draws one frame of it, and `--fill` measures drawing.
 
 `--sheet` draws eight moments of an effect in one image (`--seconds`, `--distance`, `--height`,
 `--moving`) with plain round sprites: no textures, lighting or depth.

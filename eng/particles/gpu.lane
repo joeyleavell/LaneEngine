@@ -129,7 +129,7 @@ pub fn create_gpu(dev: *gpu.Device, s: *const System, frames: u32) -> (Gpu, bool
     );
     if (e != .ok) { g.ok = false; }
     g.upload = upload;
-    g.layers_version = s.layers_version + 1;   // not this one: the first record copies
+    g.layers_version = NO_LAYERS;   // the first record copies
     g.apply_pages = compute(
         &g,
         gpu.spirv(sim.apply_pages),
@@ -160,6 +160,10 @@ pub fn create_gpu(dev: *gpu.Device, s: *const System, frames: u32) -> (Gpu, bool
     );
     return (g, g.ok);
 }
+
+// Gpu.layers_version when it holds no system's settings. (Not "the system's, plus one": adding
+// an effect before the first record makes that the system's.)
+pub const NO_LAYERS: u32 = 0xFFFFFFFF;
 
 // Frees everything. The GPU must be done with it.
 pub fn destroy_gpu(g: *Gpu)
@@ -276,9 +280,10 @@ fn stamp(g: *Gpu, cmd: gpu.CommandBuffer, t: Timing, k: u32)
     }
 }
 
-// Records `ticks` ticks (begin_frame's answer) and `view`'s sorted list. Afterwards the
-// list, the particles and draw_args are ready for vertex and fragment stages and an
-// indirect draw.
+// Records `ticks` ticks (begin_frame's answer) and `view`'s sorted list, with its own
+// barriers. Afterwards the list, the particles and draw_args are ready for vertex and
+// fragment stages and an indirect draw. A caller that keeps its own barriers (the
+// renderer's graph) records the three parts instead.
 pub fn record(
     g: *Gpu,
     s: *System,
@@ -289,12 +294,38 @@ pub fn record(
     timing: Timing,
 )
 {
-    let dev = g.dev;
-    let up = gpu.range(g.upload, g.slot_bytes * u64(slot % g.frames), g.slot_bytes);
-    let o = offsets_of(s);
-    // The tables this frame changes, once last frame's readers are done with them.
-    let view_at = o.tick * u64(MAX_TICKS);
-    let layers_at = view_at + align(size_of(data.View));
+    wait_readers(g, cmd);
+    stamp(g, cmd, timing, 0);
+    record_step(g, s, cmd, slot, ticks);
+    stamp(g, cmd, timing, 1);
+    record_cull(g, s, cmd, slot, view);
+    stamp(g, cmd, timing, 2);
+    record_sort(g, s, cmd);
+    gpu.barrier(
+        g.dev,
+        cmd,
+        [
+            {
+                src_stages = { compute_shader = 1, .. },
+                src_access = { storage_write = 1, .. },
+                dst_stages = {
+                    vertex_shader = 1,
+                    fragment_shader = 1,
+                    draw_indirect = 1,
+                    copy = 1,
+                    ..
+                },
+                dst_access = { storage_read = 1, indirect_read = 1, copy_read = 1, .. },
+            },
+        ],
+        [],
+    );
+    stamp(g, cmd, timing, 3);
+}
+
+// The tables a frame changes, once the frame before's readers are done with them.
+fn wait_readers(g: *Gpu, cmd: gpu.CommandBuffer)
+{
     let reader = gpu.Stages{
         compute_shader = 1,
         vertex_shader = 1,
@@ -303,7 +334,7 @@ pub fn record(
         ..
     };
     gpu.barrier(
-        dev,
+        g.dev,
         cmd,
         [
             {
@@ -315,7 +346,18 @@ pub fn record(
         ],
         [],
     );
+}
+
+// The ticks: changed settings, pages and births, then a step over the pages in use, each.
+pub fn record_step(g: *Gpu, s: *System, cmd: gpu.CommandBuffer, slot: u32, ticks: u32)
+{
+    let dev = g.dev;
+    let up = gpu.range(g.upload, g.slot_bytes * u64(slot % g.frames), g.slot_bytes);
+    let o = offsets_of(s);
+    let layers_at = o.tick * u64(MAX_TICKS) + align(size_of(data.View));
     var copied = false;
+    // (a copy waits for the frame before's draws itself: a graph only knows of compute)
+    if (g.layers_version != s.layers_version || s.clear) { wait_readers(g, cmd); }
     if (g.layers_version != s.layers_version)
     {
         let used = max(u64(s.effect_count) * u64(MAX_LAYERS), 1) * size_of(data.Layer);
@@ -347,7 +389,6 @@ pub fn record(
             [],
         );
     }
-    stamp(g, cmd, timing, 0);
     for (t in 0..min(ticks, MAX_TICKS))
     {
         let base = o.tick * u64(t);
@@ -386,9 +427,15 @@ pub fn record(
             wait_compute(g, cmd);
         }
     }
-    stamp(g, cmd, timing, 1);
+}
 
-    let v = gpu.range(up, view_at, size_of(data.View));
+// What `view` sees, packed in slot order with its keys, and the arguments of the sort and
+// the draw.
+pub fn record_cull(g: *Gpu, s: *System, cmd: gpu.CommandBuffer, slot: u32, view: data.View)
+{
+    let dev = g.dev;
+    let up = gpu.range(g.upload, g.slot_bytes * u64(slot % g.frames), g.slot_bytes);
+    let v = gpu.range(up, offsets_of(s).tick * u64(MAX_TICKS), size_of(data.View));
     let slots = s.page_high * data.PAGE;
     gpu.values(dev, v, data.View)[0] = view;
     gpu.values(dev, v, data.View)[0].slots = slots;
@@ -422,8 +469,13 @@ pub fn record(
         gpu.dispatch(dev, cmd, (slots + data.BLOCK - 1) / data.BLOCK, 1, 1);
         wait_compute(g, cmd);
     }
-    stamp(g, cmd, timing, 2);
-    if (slots > 0)
+}
+
+// Sorts record_cull's list far to near.
+pub fn record_sort(g: *Gpu, s: *const System, cmd: gpu.CommandBuffer)
+{
+    let dev = g.dev;
+    if (s.page_high > 0)
     {
         let groups = gpu.range(g.args, 0, 12);
         for (round in u32(0)..2)
@@ -458,24 +510,4 @@ pub fn record(
             wait_compute(g, cmd);
         }
     }
-    gpu.barrier(
-        dev,
-        cmd,
-        [
-            {
-                src_stages = { compute_shader = 1, .. },
-                src_access = { storage_write = 1, .. },
-                dst_stages = {
-                    vertex_shader = 1,
-                    fragment_shader = 1,
-                    draw_indirect = 1,
-                    copy = 1,
-                    ..
-                },
-                dst_access = { storage_read = 1, indirect_read = 1, copy_read = 1, .. },
-            },
-        ],
-        [],
-    );
-    stamp(g, cmd, timing, 3);
 }
