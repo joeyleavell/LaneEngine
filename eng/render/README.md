@@ -280,7 +280,25 @@ then costs nothing.
 **Bounds.** Both ranges are quantized in one cube, the union of this pose's bounds and the last
 one's. It is what culling and the local shadows' staleness test see.
 
-**With no skinned mesh** in a frame the pass is not in the graph, and the frame is the one it was.
+**With no skinned mesh** in a frame the pass is not in the graph. The G-buffer's vertex shader still
+has the code for a skinned vertex's previous position, whatever shape it is written in (a branch, a
+flag, selects). That costs 3.5% of the G-buffer when vertices are all there is to it: a million
+objects at LOD 0, 41.6 to 43.0 ms. With LODs on the same scene does not lose (5.58, now 5.47 ms),
+nor do the 40,000 objects of `samples/lights` (0.285 ms both; frames within 1%). A second pipeline
+per material would remove it.
+
+**Measured** with `samples/character --bench` (RX 7900 XTX, 1920x1080, medians of 200 frames; the
+crowd figure: 1,970 vertices, 23 joints; all in view, each at its own time in its clip; ms):
+
+| Characters | Vertices | Skinning | G-buffer | Sun cascades | GPU frame | CPU: poses and palettes, one thread |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 0 | 0 | 0.064 | 0.040 | 1.009 | 0 |
+| 1 | 1,970 | 0.005 | 0.065 | 0.044 | 1.029 | 0.011 |
+| 100 | 197,000 | 0.014 | 0.115 | 0.217 | 1.409 | 0.356 |
+| 1,000 | 1,970,000 | 0.092 | 0.279 | 1.071 | 2.463 | 3.517 |
+
+Characters that hold their pose skin nothing (0.001 ms) and take no CPU time. The CPU's part is
+what limits a crowd: a third of it sampling, the rest palettes and bounds.
 
 ```lane
 let (id, ok) = render.add_skinned(&r, mesh);                 // load time or in a frame: a mesh row to draw with
