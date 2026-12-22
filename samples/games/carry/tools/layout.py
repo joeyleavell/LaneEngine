@@ -8,7 +8,7 @@ cmd("set_environment", environment={
     "sky_mode": "atmosphere", "sun_toward": [-0.63, 0.53, 0.56], "sun_color": [1, 1, 1], "sun_intensity": 128000,
     "sun_through_air": True, "sun_size": 1.6, "environment_intensity": 37000, "exposure_mode": "manual", "ev100": 14.6,
     "fog_density": 0.0012, "fog_height": 0, "fog_falloff": 0.012, "fog_distance": 900, "fog_anisotropy": 0.6,
-    "shadow_distance": 260, "shadow_back": 500, "bloom": 0.07, "ssgi": False, "ssr": True, "air_mie": 1.6})
+    "shadow_distance": 260, "shadow_back": 500, "contact_shadows": True, "contact_length": 0.8, "contact_thickness": 0.05, "bloom": 0.07, "ssgi": False, "ssr": True, "air_mie": 1.6})
 
 
 def glow(light, color=FIRE, flicker=0.25, soft=0.6):

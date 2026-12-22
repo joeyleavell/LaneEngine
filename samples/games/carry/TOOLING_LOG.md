@@ -44,7 +44,7 @@ Written after the game, from the code and from new measurements. Two corrections
 
 **Worked around**
 - No vertex colours from recipes, so no root-to-tip shade and no bend weight: a blade is one colour all along.
-- An object row has no "casts no shadow" flag. Every tuft is drawn into the sun's shadows, and that is most of what grass costs (below).
+- An object row has no "casts no shadow" flag. Every tuft is drawn into the sun's shadows, and that is most of what grass costs (below). (Since added: `refs.no_shadow`. The tufts use it now, and contact shadows ground them.)
 - Plants exist only in Play. The edit view shows a bare mountain, and nothing can be moved, painted or erased by hand. Every change of density was a constant and a new run.
 
 **Wanted and not built**
