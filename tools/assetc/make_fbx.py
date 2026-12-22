@@ -9,6 +9,7 @@
 #                   pre-rotations and Mixamo's names; one clip, the wave ("mixamo.com")
 #   walk.fbx        the skeleton and the walk only ("without skin"), FBX 7.4 (32-bit records),
 #                   authored z up in metres; arrays not deflated; the hips have cubic keys
+# and to samples/games/stroll/assets: character.fbx again, and idle, walk and run.fbx
 import math, os, struct, sys, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -232,15 +233,21 @@ def write_character(path):
     write(path, 7700, d.roots(False, 1.0), True)
 
 
-def write_walk(path):
+def write_clip(path, clip):
     d = Doc()
     root = axis(1, 0, 0, 90)                 # y up to z up
     ids = skeleton(d, 1.0, root)
-    animate(d, ids, mc.CLIPS[1], 1.0, root, True, TICKS // 2)
+    animate(d, ids, clip, 1.0, root, True, TICKS // 2)
     write(path, 7400, d.roots(True, 100.0), False)
 
 
 if __name__ == '__main__':
     out = os.path.join(mc.ROOT, 'samples', 'model', 'data')
     write_character(os.path.join(out, 'character.fbx'))
-    write_walk(os.path.join(out, 'walk.fbx'))
+    write_clip(os.path.join(out, 'walk.fbx'), mc.CLIPS[1])
+    # Stroll's: a character and an animation a file, as one downloads them from Mixamo
+    out = os.path.join(mc.ROOT, 'samples', 'games', 'stroll', 'assets')
+    os.makedirs(out, exist_ok=True)
+    write_character(os.path.join(out, 'character.fbx'))
+    for name, clip in (('idle', 0), ('walk', 1), ('run', 2)):
+        write_clip(os.path.join(out, name + '.fbx'), mc.CLIPS[clip])
