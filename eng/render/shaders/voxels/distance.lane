@@ -1,0 +1,141 @@
+// The end of a job: its bricks count from here on (finish), and the distances around them.
+
+import eng.render.data;
+
+pub kernel finish(work: *const data.VoxelWork, words: []u32) grid(1) group(256)
+{
+    let count = data.VOXEL_BRICKS * data.VOXEL_BRICKS * data.VOXEL_BRICKS;
+    let slot = global_id.x;
+    if (slot >= count) { return; }
+    let base = work.job.level * data.voxel_level_words(data.VOXEL_BRICKS, false);
+    let state = gather(words, base + slot);
+    if ((state & data.VOXEL_JOB) != 0)
+    {
+        scatter(words, base + slot, (state & 255) | data.VOXEL_READY | data.VOXEL_FRESH);
+    }
+}
+
+// A workgroup per brick near a finished one. A voxel's distance is how many voxels the
+// nearest filled one is along the axis it is farthest on, so a cube of that many voxels less
+// one around it is empty. The brick and its neighbors, as rows of bits, are spread by a voxel
+// at a time: the step that reaches a voxel is its distance.
+const SPAN: u32 = 24;   // three bricks
+
+pub kernel distances(
+    frame: *const data.VoxelFrame,
+    work: *const data.VoxelWork,
+    words: []u32,
+) grid(1) group(64)
+{
+    group_shared var states: [27]u32;
+    group_shared var rows: [576]u32;   // SPAN x SPAN, y fastest: 24 bits along x
+    group_shared var spread: [576]u32;
+    let count = data.VOXEL_BRICKS * data.VOXEL_BRICKS * data.VOXEL_BRICKS;
+    let slot = group_id.x;
+    if (slot >= count) { return; }
+    let lane = local_id.x;
+    let n = bitcast(i32, data.VOXEL_BRICKS);
+    let base = work.job.level * data.voxel_level_words(data.VOXEL_BRICKS, false);
+    let bits = base + count * data.VOXEL_BITS_AT;
+    let origin = frame.still[work.job.level].origin;
+    let here = brick_of(slot, origin, data.VOXEL_BRICKS);
+    if (lane < 27)
+    {
+        let near = here
+            + i32x3(
+                bitcast(i32, lane % 3) - 1,
+                bitcast(i32, (lane / 3) % 3) - 1,
+                bitcast(i32, lane / 9) - 1,
+            );
+        let c = near - origin;
+        let inside = min(c.x, min(c.y, c.z)) >= 0 && max(c.x, max(c.y, c.z)) < n;
+        let state = gather(words, base + slot_of(near, data.VOXEL_BRICKS));
+        // past the window there is nothing to know: rays leave the level there
+        states[lane] = select(inside, state | (u32(1) << 31), u32(0));
+    }
+    group_barrier();
+    var wanted: uniform u32 = 0;
+    var known: uniform u32 = data.VOXEL_READY;
+    for (k in 0..u32(27))
+    {
+        wanted |= states[k];
+        if ((states[k] >> 31) != 0) { known &= states[k]; }
+    }
+    if ((wanted & data.VOXEL_FRESH) == 0 || (states[13] & data.VOXEL_READY) == 0) { return; }
+    if ((wanted & 255) == 0 && known != 0)   // nothing around, as in most bricks
+    {
+        words[base + count * data.VOXEL_DISTANCE_AT + slot * 64 + lane] = 0x88888888;
+        return;
+    }
+    for (r in 0..u32(9))
+    {
+        let row = r * 64 + lane;
+        let y = row % SPAN;
+        let z = row / SPAN;
+        var bitsx: u32 = 0;
+        for (bx in 0..u32(3))
+        {
+            let k = bx + (y / 8) * 3 + (z / 8) * 9;
+            let state = gather(states, k);
+            let v = u32x3(0, y & 7, z & 7);
+            let at = bits
+                + slot_of(
+                    here
+                        + i32x3(
+                            bitcast(i32, bx) - 1,
+                            bitcast(i32, y / 8) - 1,
+                            bitcast(i32, z / 8) - 1,
+                        ),
+                    data.VOXEL_BRICKS,
+                )
+                    * 16;
+            let a = (gather(words, at + bit_word(v)) >> bit_shift(v)) & 15;
+            let v4 = u32x3(4, y & 7, z & 7);
+            let b = (gather(words, at + bit_word(v4)) >> bit_shift(v4)) & 15;
+            var line = a | (b << 4);
+            // not known yet: as if filled, so that no ray jumps over it
+            line = select((state & data.VOXEL_READY) == 0, u32(0xFF), line);
+            line = select((state >> 31) == 0, u32(0), line);
+            bitsx |= line << (bx * 8);
+        }
+        scatter(rows, row, bitsx);
+    }
+    group_barrier();
+    // each lane's own row of the brick
+    let mine = (lane & 7) + 8 + ((lane >> 3) + 8) * SPAN;
+    var seen: u32 = 0;
+    var out = u32(0x88888888);
+    for (d in 0..data.VOXEL_REACH)
+    {
+        let now = (gather(rows, mine) >> 8) & 255;
+        let fresh = now & ~seen;
+        for (x in 0..u32(8))
+        {
+            let bit = (fresh >> x) & 1;
+            out = select(bit != 0, (out & ~(u32(15) << (x * 4))) | (d << (x * 4)), out);
+        }
+        seen |= now;
+        if (d + 1 == data.VOXEL_REACH) { break; }
+        for (r in 0..u32(9))
+        {
+            let row = r * 64 + lane;
+            let y = row % SPAN;
+            var s = gather(rows, row);
+            if (y > 0) { s |= gather(rows, row - 1); }
+            if (y < SPAN - 1) { s |= gather(rows, row + 1); }
+            scatter(spread, row, s | (s << 1) | (s >> 1));
+        }
+        group_barrier();
+        for (r in 0..u32(9))
+        {
+            let row = r * 64 + lane;
+            let z = row / SPAN;
+            var s = gather(spread, row);
+            if (z > 0) { s |= gather(spread, row - SPAN); }
+            if (z < SPAN - 1) { s |= gather(spread, row + SPAN); }
+            scatter(rows, row, s);
+        }
+        group_barrier();
+    }
+    words[base + count * data.VOXEL_DISTANCE_AT + slot * 64 + lane] = out;
+}

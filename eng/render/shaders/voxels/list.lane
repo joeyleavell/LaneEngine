@@ -1,0 +1,238 @@
+// The triangles of a frame, in clusters of 64. For the grids at rest, three passes that keep
+// the clusters in the order of the object rows, so a job that is too big for a frame goes on
+// in the next one where it stopped: count (each row's clusters), scan (each block's first) and
+// emit. For the moving grids one pass, in any order: everything that moves, every frame.
+
+import eng.render.data;
+
+struct RowClusters
+{
+    lod: u32,
+    first: u32,
+    count: u32,
+}
+
+// What of row `row` the job still has to draw.
+spmd fn job_clusters(
+    work: uniform *const data.VoxelWork,
+    size: uniform f32,
+    objects: uniform []const data.Object,
+    meshes: uniform []const data.Mesh,
+    tracks: uniform []const data.VoxelTrack,
+    row: varying u32,
+    on: varying bool,
+) -> varying RowClusters
+{
+    let job = work.job;
+    let side = size * 8.0;
+    let margin = f32x3(size);
+    let lo = f32x3(f32(job.lo.x), f32(job.lo.y), f32(job.lo.z)) * side - margin;
+    let hi = f32x3(f32(job.hi.x), f32(job.hi.y), f32(job.hi.z)) * side + margin;
+    var out = RowClusters{ .. };
+    var t = data.VoxelTrack{ .. };
+    if (on) { t = gather(tracks, row); }
+    let takes = on
+        && row >= job.row
+        && (t.state & data.VOXEL_AT_REST) != 0
+        && touches(t.sphere, lo, hi);
+    if (takes)
+    {
+        let o = gather(objects, row);
+        let m = gather(meshes, u32(o.refs.mesh));
+        out.lod = lod_for(m, size * LOD_ERROR / max(o.pos_scale.w, 1.0e-9));
+        let n = clusters_of(lod_range(m, out.lod));
+        out.first = select(row == job.row, min(job.cluster, n), u32(0));
+        out.count = n - out.first;
+    }
+    return out;
+}
+
+// `counts`: a word per row, then from `blocks_at` one per block of 256 rows.
+pub kernel count(
+    frame: *const data.VoxelFrame,
+    work: *const data.VoxelWork,
+    objects: []const data.Object,
+    meshes: *const data.Mesh,
+    tracks: []const data.VoxelTrack,
+    counts: []u32,
+    blocks_at: u32,
+) grid(1) group(256)
+{
+    group_shared var sums: [ROW_GROUP / 4]u32;
+    let row = global_id.x;
+    let c = job_clusters(
+        work,
+        frame.still[work.job.level].size,
+        objects,
+        slice(meshes, data.MESH_ROWS),
+        tracks,
+        row,
+        row < frame.object_count,
+    );
+    if (row < frame.object_count) { counts[row] = c.count; }
+    let n = reduce_add(c.count);
+    if (lane_id == 0) { sums[subgroup_id] = n; }
+    group_barrier();
+    var total: u32 = 0;
+    for (g in 0..ROW_GROUP / lane_count) { total += sums[g]; }
+    if (subgroup_id == 0 && lane_id == 0) { counts[blocks_at + group_id.x] = total; }
+}
+
+// One workgroup: each block's count becomes its first cluster, and the frame's total says
+// whether the job ends.
+pub kernel scan(
+    frame: *const data.VoxelFrame,
+    work: *data.VoxelWork,
+    stats: *data.VoxelStats,
+    counts: []u32,
+    blocks_at: u32,
+) grid(1) group(256)
+{
+    group_shared var sums: [ROW_GROUP / 4]u32;
+    let n = (frame.object_count + ROW_GROUP - 1) / ROW_GROUP;
+    let per = (n + 255) / 256;
+    let first = local_id.x * per;
+    var sum: u32 = 0;
+    for (k in 0..per)
+    {
+        if (first + k < n) { sum += gather(counts, blocks_at + first + k); }
+    }
+    let rank = prefix_add(sum);
+    let gang = reduce_add(sum);
+    if (lane_id == 0) { sums[subgroup_id] = gang; }
+    group_barrier();
+    var before: u32 = 0;
+    var total: u32 = 0;
+    for (g in 0..ROW_GROUP / lane_count)
+    {
+        if (g < subgroup_id) { before += sums[g]; }
+        total += sums[g];
+    }
+    var at = before + rank;
+    for (k in 0..per)
+    {
+        if (first + k < n)
+        {
+            let c = gather(counts, blocks_at + first + k);
+            scatter(counts, blocks_at + first + k, at);
+            at += c;
+        }
+    }
+    if (subgroup_id == 0 && lane_id == 0)
+    {
+        let budget = min(frame.budget, data.MAX_VOXEL_CLUSTERS);
+        let now = min(total, budget);
+        let done = total <= budget;
+        let w = slice(work, 1);
+        w[0].cluster_count = now;
+        w[0].triangle_args[0] = now;
+        w[0].job.total = total;
+        if (done)
+        {
+            let slots_ = data.VOXEL_BRICKS * data.VOXEL_BRICKS * data.VOXEL_BRICKS;
+            w[0].job.done = 1;
+            w[0].job.active = 0;
+            w[0].job.next_row = 0;
+            w[0].job.next_cluster = 0;
+            w[0].finish_args[0] = slots_ / 256;
+            w[0].distance_args[0] = slots_;
+        }
+        let out = slice(stats, 1);
+        out[0].clusters = now;
+        out[0].left = total - now;
+    }
+}
+
+pub kernel emit(
+    frame: *const data.VoxelFrame,
+    work: *data.VoxelWork,
+    objects: []const data.Object,
+    meshes: *const data.Mesh,
+    tracks: []const data.VoxelTrack,
+    counts: []const u32,
+    blocks_at: u32,
+) grid(1) group(256)
+{
+    group_shared var sums: [ROW_GROUP / 4]u32;
+    let row = global_id.x;
+    let level = work.job.level;
+    let c = job_clusters(
+        work,
+        frame.still[level].size,
+        objects,
+        slice(meshes, data.MESH_ROWS),
+        tracks,
+        row,
+        row < frame.object_count,
+    );
+    let rank = prefix_add(c.count);
+    let n = reduce_add(c.count);
+    if (lane_id == 0) { sums[subgroup_id] = n; }
+    group_barrier();
+    var at = counts[blocks_at + group_id.x];
+    for (g in 0..ROW_GROUP / lane_count)
+    {
+        if (g < subgroup_id) { at += sums[g]; }
+    }
+    let mine = at + rank;
+    let budget = min(frame.budget, data.MAX_VOXEL_CLUSTERS);
+    let room = select(mine < budget, min(budget - mine, c.count), u32(0));
+    var k: u32 = 0;
+    while (k < room)
+    {
+        scatter(work.clusters, mine + k, data.pack_voxel_cluster(row, level, c.lod, c.first + k));
+        k += 1;
+    }
+    // the row the frame's last cluster leaves unfinished: the next frame begins there
+    if (c.count > 0 && mine <= budget && mine + c.count > budget)
+    {
+        atomic_exchange(&work.job.next_row, row);
+        atomic_exchange(&work.job.next_cluster, c.first + room);
+    }
+}
+
+// Everything that moves, into the moving grids. A ray uses the finest level that holds a
+// place, so an object goes into the finest that holds all of it, and those inside it touches.
+pub kernel emit_moving(
+    frame: *const data.VoxelFrame,
+    work: *data.VoxelWork,
+    objects: []const data.Object,
+    meshes: *const data.Mesh,
+    tracks: []const data.VoxelTrack,
+) grid(1) group(256)
+{
+    let row = global_id.x;
+    if (row >= frame.object_count) { return; }
+    let t = tracks[row];
+    var on = (t.state & 0xFFFF) != 0;
+    if (!any(on)) { return; }
+    let o = objects[row];
+    let m = gather(slice(meshes, data.MESH_ROWS), u32(o.refs.mesh));
+    for (l in 0..frame.levels)
+    {
+        let level = frame.moving[l];
+        let lo = window_lo(level);
+        let hi = lo + f32x3(level.size * 8.0 * f32(data.VOXEL_MOVING_BRICKS));
+        if (on && touches(t.sphere, lo, hi))
+        {
+            let lod = lod_for(m, level.size * LOD_ERROR / max(o.pos_scale.w, 1.0e-9));
+            let n = clusters_of(lod_range(m, lod));
+            let at = atomic_add(&work.cluster_count, n);
+            let end = min(at + n, data.MAX_VOXEL_CLUSTERS);
+            atomic_max(&work.triangle_args[0], end);
+            if (at + n > data.MAX_VOXEL_CLUSTERS)
+            {
+                atomic_add(&work.dropped, at + n - max(at, data.MAX_VOXEL_CLUSTERS));
+            }
+            var k = at;
+            while (k < end)
+            {
+                scatter(work.clusters, k, data.pack_voxel_cluster(row, l, lod, k - at));
+                k += 1;
+            }
+        }
+        let a = t.sphere.xyz - t.sphere.w - lo;
+        let b = hi - t.sphere.xyz - t.sphere.w;
+        if (min(min(a.x, min(a.y, a.z)), min(b.x, min(b.y, b.z))) >= 0.0) { on = false; }
+    }
+}

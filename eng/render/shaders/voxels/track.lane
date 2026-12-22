@@ -1,0 +1,157 @@
+// Which objects changed since the last frame, found by comparing each row of the object table
+// with what is known of it, whoever wrote the row. An object that moves goes to the moving
+// grids at once, and its old place in the grids at rest is redone; when it has stood still for
+// VOXEL_SETTLE frames the grids at rest take it back, and the moving ones keep it a little
+// longer while they do. An object that only looks different is redone where it is.
+
+import eng.render.data;
+
+pub const ROW_GROUP: u32 = 256;
+
+spmd fn mix(h: varying u32, v: varying u32) -> varying u32
+{
+    let a = (h ^ v) * 0x9E3779B1;
+    return (a << 13) | (a >> 19);
+}
+
+// The bricks a sphere's box touches, in every level's window: to be redone.
+spmd fn mark(
+    frame: uniform *const data.VoxelFrame,
+    work: uniform *data.VoxelWork,
+    on: varying bool,
+    s: varying f32x4,
+)
+{
+    if (!any(on)) { return; }
+    let n = bitcast(i32, data.VOXEL_BRICKS);
+    for (l in 0..frame.levels)
+    {
+        let level = frame.still[l];
+        let side = 1.0 / (level.size * 8.0);
+        // a voxel's margin: a triangle's voxels reach a little past it
+        let r = s.w + level.size;
+        let a = floor((s.xyz - r) * side);
+        let b = floor((s.xyz + r) * side);
+        let big = 1.0e6;
+        let x0 = max(i32(clamp(a.x, -big, big)) - level.origin.x, 0);
+        let y0 = max(i32(clamp(a.y, -big, big)) - level.origin.y, 0);
+        let z0 = max(i32(clamp(a.z, -big, big)) - level.origin.z, 0);
+        let x1 = min(i32(clamp(b.x, -big, big)) - level.origin.x, n - 1);
+        let y1 = min(i32(clamp(b.y, -big, big)) - level.origin.y, n - 1);
+        let z1 = min(i32(clamp(b.z, -big, big)) - level.origin.z, n - 1);
+        if (on && x0 <= x1 && y0 <= y1 && z0 <= z1)
+        {
+            // a row of 16 bricks at a time: its bits, turned to where the window begins
+            let ones = (u32(0xFFFF) >> bitcast(u32, n - 1 - (x1 - x0))) << bitcast(u32, x0);
+            let turn = bitcast(u32, level.origin.x) & 15;
+            let bits = ((ones << turn) | (ones >> (16 - turn))) & 0xFFFF;
+            var z = z0;
+            while (z <= z1)
+            {
+                var y = y0;
+                while (y <= y1)
+                {
+                    let sy = bitcast(u32, y + level.origin.y) & 15;
+                    let sz = bitcast(u32, z + level.origin.z) & 15;
+                    let row = sy + sz * 16;
+                    atomic_or(
+                        &work.dirty[l * 128 + row / 2],
+                        select((row & 1) != 0, bits << 16, bits),
+                    );
+                    y += 1;
+                }
+                z += 1;
+            }
+        }
+    }
+}
+
+// The material rows' hashes: the objects' looks have them.
+pub kernel hash_materials(materials: *const u32, work: *data.VoxelWork) grid(1) group(64)
+{
+    let m = global_id.x;
+    if (m >= data.MAX_MATERIALS) { return; }
+    let words = slice(materials, data.MAX_MATERIALS * data.MATERIAL_WORDS);
+    var h: u32 = 1;
+    for (k in 0..data.MATERIAL_WORDS) { h = mix(h, gather(words, m * data.MATERIAL_WORDS + k)); }
+    work.material_hash[m] = h;
+}
+
+pub kernel track(
+    frame: *const data.VoxelFrame,
+    work: *data.VoxelWork,
+    objects: []const data.Object,
+    meshes: *const data.Mesh,
+    materials: *const u32,
+    tracks: []data.VoxelTrack,
+) grid(1) group(256)
+{
+    let row = global_id.x;
+    if (row >= frame.row_count) { return; }
+    let words = slice(materials, data.MAX_MATERIALS * data.MATERIAL_WORDS);
+    var t = tracks[row];
+    if (frame.reset != 0) { t = data.VoxelTrack{ .. }; }
+    let o = objects[row];
+    let mesh = u32(o.refs.mesh);
+    let m = gather(slice(meshes, data.MESH_ROWS), mesh);
+    // Glass lets light through: it is not in the grids.
+    let live = row < frame.object_count
+        && u32(o.refs.visible) == 1
+        && !data.transparent_row(words, u32(o.refs.material))
+        && m.lod0.index_count > 0;
+    let sphere = f32x4(data.object_to_world(o, m.bounds.xyz), m.bounds.w * o.pos_scale.w);
+    var place: u32 = 7;
+    place = mix(place, bitcast(u32, o.pos_scale.x));
+    place = mix(place, bitcast(u32, o.pos_scale.y));
+    place = mix(place, bitcast(u32, o.pos_scale.z));
+    place = mix(place, bitcast(u32, o.pos_scale.w));
+    place = mix(place, o.rotation.x);
+    place = mix(place, o.rotation.y);
+    var look = mix(mesh, gather(work.material_hash, u32(o.refs.material)));
+    look = mix(look, bitcast(u32, m.info));
+    look = mix(look, m.lod0.first_index);
+    let skinned = mesh >= data.FIRST_SKINNED_MESH;
+
+    let rested = (t.state & data.VOXEL_AT_REST) != 0;
+    let known = (t.state & data.VOXEL_KNOWN) != 0;
+    var left = t.state & 0xFFFF;
+    var rests = rested;
+    var redo_old = false;
+    var redo_new = false;
+    if (!live || skinned)
+    {
+        redo_old = rested;
+        rests = false;
+        left = select(live, u32(1), u32(0));
+    }
+    else if (frame.reset != 0)
+    {
+        rests = true;   // (every brick is redone)
+        left = 0;
+    }
+    else if (!known || place != t.place)
+    {
+        redo_old = rested;
+        rests = false;
+        left = data.VOXEL_SETTLE;
+    }
+    else
+    {
+        redo_new = rested && look != t.look;
+        left = select(left > 0, left - 1, u32(0));
+        if (!rested && left <= data.VOXEL_LINGER)
+        {
+            rests = true;
+            redo_new = true;
+        }
+    }
+    mark(frame, work, redo_old, t.sphere);
+    mark(frame, work, redo_new, sphere);
+    t.sphere = sphere;
+    t.place = place;
+    t.look = look;
+    t.state = left
+        | select(rests, data.VOXEL_AT_REST, u32(0))
+        | select(live, data.VOXEL_KNOWN, u32(0));
+    tracks[row] = t;
+}

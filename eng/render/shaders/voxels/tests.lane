@@ -1,0 +1,212 @@
+// The off-screen scene's passes on grids painted by hand, on the CPU and the GPU (lane test,
+// --native, --gpu). `voxel_scenes` has the tests that begin with triangles.
+
+import std.mem;
+import std.cpu;
+import eng.render.data;
+
+kernel pack_words(out: []f32x4) grid(1) group(64)
+{
+    let i = global_id.x;
+    let y = 1.0 - (f32(i) + 0.5) / 128.0;
+    let r = sqrt(max(1.0 - y * y, 0.0));
+    let n = f32x3(cos(f32(i) * 2.4) * r, y, sin(f32(i) * 2.4) * r);
+    let offset = f32(i % 17) / 16.0 * 1.7 - 0.85;
+    let s = data.pack_voxel_surface(n, offset, i & 15);
+    let far = 1.0 - dot(data.voxel_normal(s), n);
+    let glow = f32x3(3.0, 0.5, 0.0) * f32(i);
+    let c = data.pack_voxel_color(f32x3(0.5, 0.2, 0.8), glow);
+    let e = data.voxel_emission(c) - glow;
+    out[i] = f32x4(
+        far,
+        abs(data.voxel_offset(s) - offset),
+        length(data.voxel_base(c) - f32x3(0.5, 0.2, 0.8)),
+        length(e) / max(length(glow), 1.0),
+    );
+}
+
+test "a voxel's words keep its surface and color"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let out = mem.alloc(&arena, f32x4, 256);
+    cpu.dispatch(&pool, pack_words, 256, out);
+    for (i in 0..256)
+    {
+        expect(out[i].x < 1.0e-4);
+        expect(out[i].y < 0.004);
+        expect(out[i].z < 0.04);
+        expect(out[i].w < 0.08);
+    }
+}
+
+kernel places(out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    let origin = i32x3(-9, 5, -40);
+    let b = brick_of(i, origin, 16);
+    let c = b - origin;
+    let good = slot_of(b, 16) == i
+        && min(c.x, min(c.y, c.z)) >= 0
+        && max(c.x, max(c.y, c.z)) < 16
+        && data.voxel_key(b) != data.voxel_key(b + i32x3(16, 0, 0))
+        && data.voxel_key(b) != data.voxel_key(b - i32x3(0, 0, 16));
+    out[i] = u32(u1(good));
+}
+
+test "slots wrap around the window, also below zero"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let out = mem.alloc(&arena, u32, 4096);
+    cpu.dispatch(&pool, places, 4096, out);
+    for (i in 0..4096) { expect(out[i] == 1); }
+}
+
+test "windows move by bricks, and not back and forth on a border"
+{
+    var f = data.VoxelFrame{ levels = 2, .. };
+    place_windows(&f, f32x3(0.0), true);
+    expect(f.still[0].origin.x == -8 && f.moving[0].origin.x == -4);
+    expect(f.still[1].size == data.VOXEL_SIZE * 2.0);
+    place_windows(&f, f32x3(1.0, 0.0, 0.0), false);
+    expect(f.still[0].origin.x == -8);
+    place_windows(&f, f32x3(1.3, 0.0, 0.0), false);
+    expect(f.still[0].origin.x == -7 && f.still[1].origin.x == -8);
+    place_windows(&f, f32x3(0.9, 0.0, 0.0), false);
+    expect(f.still[0].origin.x == -7);
+}
+
+// Fills voxels no triangle made: a sphere's shell, a slab, a few loose ones.
+kernel paint(work: *const data.VoxelWork, words: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    let count: u32 = 4096;
+    let v = u32x3((i & 31) + 48, ((i >> 5) & 31) + 48, (i >> 10) + 48);
+    let c = f32x3(f32(v.x), f32(v.y), f32(v.z)) - 63.5;
+    let r = dot(c, c);
+    let on = (r > 100.0 && r < 144.0 && c.x < 6.0) || v.y == 50 || i * 2654435 % 4096 == 7;
+    if (on)
+    {
+        let b = work.job.lo
+            + i32x3(bitcast(i32, v.x >> 3), bitcast(i32, v.y >> 3), bitcast(i32, v.z >> 3));
+        let slot = slot_of(b, data.VOXEL_BRICKS);
+        let voxel = slot * 512 + voxel_in_brick(v);
+        atomic_or(
+            &words[count * data.VOXEL_BITS_AT + slot * 16 + bit_word(v)],
+            u32(1) << bit_shift(v),
+        );
+        atomic_or(&words[slot], u32(1) << block_of(v));
+        atomic_max(
+            &words[count * data.VOXEL_SURFACE_AT + voxel],
+            data.pack_voxel_surface(f32x3(0.0, 1.0, 0.0), 0.0, 1),
+        );
+    }
+}
+
+// The distances again, one voxel at a time.
+kernel compare(frame: *const data.VoxelFrame, words: []const u32, wrong: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    let v = u32x3((i & 7) * 5 + 44, ((i >> 3) & 7) * 5 + 44, (i >> 6) * 5 + 44);
+    let origin = frame.still[0].origin;
+    var nearest: i32 = 8;
+    for (z in 0..i32(15))
+    {
+        for (y in 0..i32(15))
+        {
+            for (x in 0..i32(15))
+            {
+                let o = i32x3(x - 7, y - 7, z - 7);
+                let p = u32x3(
+                    bitcast(u32, bitcast(i32, v.x) + o.x),
+                    bitcast(u32, bitcast(i32, v.y) + o.y),
+                    bitcast(u32, bitcast(i32, v.z) + o.z),
+                );
+                let far = max(abs(o.x), max(abs(o.y), abs(o.z)));
+                if (far < nearest)
+                {
+                    let slot = slot_of(
+                        origin
+                            + i32x3(
+                                bitcast(i32, p.x >> 3),
+                                bitcast(i32, p.y >> 3),
+                                bitcast(i32, p.z >> 3),
+                            ),
+                        data.VOXEL_BRICKS,
+                    );
+                    let bits = gather(words, 4096 * data.VOXEL_BITS_AT + slot * 16 + bit_word(p));
+                    if (((bits >> bit_shift(p)) & 1) != 0) { nearest = far; }
+                }
+            }
+        }
+    }
+    let slot = slot_of(
+        origin + i32x3(bitcast(i32, v.x >> 3), bitcast(i32, v.y >> 3), bitcast(i32, v.z >> 3)),
+        data.VOXEL_BRICKS,
+    );
+    let word = gather(words, 4096 * data.VOXEL_DISTANCE_AT + slot * 64 + (voxel_in_brick(v) >> 3));
+    wrong[i] = u32(u1(((word >> ((v.x & 7) * 4)) & 15) != bitcast(u32, nearest)));
+}
+
+kernel both(
+    frame: *const data.VoxelFrame,
+    still: []const u32,
+    moving: []const u32,
+    out: []u32x2,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    let y = 1.0 - (f32(i) + 0.5) / 256.0;
+    let r = sqrt(max(1.0 - y * y, 0.0));
+    let d = f32x3(cos(f32(i) * 2.4) * r, y, sin(f32(i) * 2.4) * r);
+    let from = f32x3(0.031, 0.047, 0.023) + d.zxy;
+    let a = trace(frame, still, moving, BLOCKS, from, d, 0.0, 60.0);
+    let b = trace(frame, still, moving, DISTANCES, from, d, 0.0, 60.0);
+    out[i] = u32x2(
+        u32(u1(a.hit == b.hit && a.voxel == b.voxel && abs(a.t - b.t) < 0.01)),
+        u32(u1(a.hit)),
+    );
+}
+
+test "distances are what a search finds, and both walks end in the same voxel"
+{
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let frame = mem.alloc(&arena, data.VoxelFrame, 1);
+    let work = mem.alloc(&arena, data.VoxelWork, 1);
+    let stats = mem.alloc(&arena, data.VoxelStats, 1);
+    let words = mem.alloc(&arena, u32, u64(data.voxel_level_words(data.VOXEL_BRICKS, false)));
+    let moving = mem.alloc(
+        &arena,
+        u32,
+        u64(data.voxel_level_words(data.VOXEL_MOVING_BRICKS, true)),
+    );
+    frame[0].levels = 1;
+    frame[0].reset = 1;
+    place_windows(&frame[0], f32x3(0.0), true);
+    cpu.dispatch(&pool, slots, 4096, &frame[0], &work[0], words);
+    cpu.dispatch(&pool, plan, 64, &frame[0], &work[0], &stats[0]);
+    expect(stats[0].bricks == 4096 && stats[0].unready == 4096 && work[0].job.active == 1);
+    cpu.dispatch(&pool, clear, 4096 * 64, &work[0], words);
+    cpu.dispatch(&pool, paint, 32768, &work[0], words);
+    cpu.dispatch(&pool, finish, 4096, &work[0], words);
+    cpu.dispatch(&pool, distances, 4096 * 64, &frame[0], &work[0], words);
+    let wrong = mem.alloc(&arena, u32, 512);
+    cpu.dispatch(&pool, compare, 512, &frame[0], words, wrong);
+    var sum: u32 = 0;
+    for (i in 0..512) { sum += wrong[i]; }
+    expect(sum == 0);
+    let out = mem.alloc(&arena, u32x2, 512);
+    cpu.dispatch(&pool, both, 512, &frame[0], words, moving, out);
+    var hits: u32 = 0;
+    for (i in 0..512)
+    {
+        expect(out[i].x == 1);
+        hits += out[i].y;
+    }
+    expect(hits > 100);
+}

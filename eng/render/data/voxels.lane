@@ -1,0 +1,247 @@
+// The off-screen scene (eng/render/voxels.lane, shaders/voxels): the geometry around the
+// camera as voxels, for rays that leave the screen. Grids nested around the camera, each
+// twice as coarse and twice as wide as the one before. Objects at rest are in one set,
+// kept between frames; moving ones in a smaller set, filled again every frame.
+//
+// A set is one []u32. A level is `bricks` x bricks x bricks bricks of 8 x 8 x 8 voxels, and
+// wraps around: a brick of the world lives in the slot of its coordinates modulo `bricks`,
+// so when the camera moves only the bricks that come into the level's window are redone.
+//
+// A level's parts, in order (B: its bricks, bricks^3):
+//
+//   bricks     B       a brick's state: bits 0..7, which of its 4 x 4 x 4 blocks hold
+//                      anything; VOXEL_READY, VOXEL_JOB, VOXEL_FRESH
+//   keys       B       which brick of the world the slot holds (voxel_key)
+//   bits       16 B    a bit per voxel: 2 words per block
+//   surface    512 B   per voxel, its surface: normal, and where along it (pack_voxel_surface)
+//   color      512 B   per voxel, base color and emission (pack_voxel_color)
+//   distance   64 B    (at rest only) 4 bits per voxel: how many voxels to the nearest
+//                      filled one, along the longest axis, up to VOXEL_REACH
+
+pub const VOXEL_LEVELS: u32 = 5;
+pub const VOXEL_SIZE: f32 = 0.2;          // the finest level's voxels, in world units
+pub const VOXEL_BRICKS: u32 = 16;         // bricks along a side at rest: 128 voxels
+pub const VOXEL_MOVING_BRICKS: u32 = 8;   // and moving: 64 voxels
+pub const VOXEL_REACH: u32 = 8;           // the farthest a distance says: one brick
+pub const VOXEL_UNREADY: u32 = 15;        // a distance in a brick that is not ready
+
+pub const VOXEL_READY: u32 = 1 << 8;    // its voxels are the scene's
+pub const VOXEL_JOB: u32 = 1 << 9;      // being filled
+pub const VOXEL_FRESH: u32 = 1 << 10;   // filled by the job that ends in this frame
+
+pub const VOXEL_KEYS_AT: u32 = 1;   // in bricks^3 words
+pub const VOXEL_BITS_AT: u32 = 2;
+pub const VOXEL_SURFACE_AT: u32 = 18;
+pub const VOXEL_COLOR_AT: u32 = 530;
+pub const VOXEL_DISTANCE_AT: u32 = 1042;
+pub const VOXEL_PARTS: u32 = 1106;
+
+// A level's words in a set of `bricks` a side; the moving set has no distances.
+pub fn voxel_level_words(bricks: u32, moving: bool) -> u32
+{
+    return bricks * bricks * bricks * select(moving, VOXEL_DISTANCE_AT, VOXEL_PARTS);
+}
+
+pub const VOXEL_CLUSTER: u32 = 64;           // triangles
+pub const MAX_VOXEL_CLUSTERS: u32 = 65535;   // listed in a frame, per set
+pub const MAX_VOXEL_TILES: u32 = 65535;      // large triangles' tiles in a frame, per set
+pub const VOXEL_TILE: u32 = 16;              // voxel columns along a tile's side
+pub const VOXEL_SETTLE: u32 = 32;   // frames an object rests before the still grids take it
+pub const VOXEL_LINGER: u32 = 16;            // and stays in the moving ones while they do
+
+// A level's window, in bricks of the world: origin .. origin + bricks.
+pub struct VoxelLevel
+{
+    origin: i32x3,
+    size: f32,   // a voxel's side
+}
+
+// Per frame, from the host.
+pub struct VoxelFrame
+{
+    still: [VOXEL_LEVELS]VoxelLevel,
+    moving: [VOXEL_LEVELS]VoxelLevel,
+    levels: u32,
+    object_count: u32,
+    row_count: u32,   // rows to look at: the live ones, and those that were
+    budget: u32,      // clusters of triangles the still grids may take in this frame
+    reset: u32,       // the scene is new: everything in it rests, every brick is redone
+    distances: u32,   // keep the distances up to date
+    frame: u32,
+    _pad: u32,
+}
+
+// What the voxels know of an object row, between frames.
+pub struct VoxelTrack
+{
+    sphere: f32x4,   // where it is, or was when it came to rest
+    place: u32,      // hashes of the row: where it is,
+    look: u32,       // and what it looks like
+    // VOXEL_AT_REST, VOXEL_KNOWN, and the frames left in the moving grids
+    state: u32,
+    _pad: u32,
+}
+
+pub const VOXEL_AT_REST: u32 = 1 << 31;   // in the still grids
+pub const VOXEL_KNOWN: u32 = 1 << 30;     // the row was live
+
+// The bricks being filled: all that a level needed when the job began. A job lasts until
+// every triangle at rest that touches them was drawn, `budget` clusters a frame.
+pub struct VoxelJob
+{
+    active: u32,
+    level: u32,
+    start: u32,      // it begins in this frame
+    done: u32,       // it ends in this frame
+    row: u32,        // where the next frame goes on: an object row,
+    cluster: u32,    // and a cluster of its triangles
+    next_row: u32,   // the same, for the frame after this one
+    next_cluster: u32,
+    last: u32,       // the last level done for changes
+    total: u32,      // clusters left at this frame's start
+    lo: i32x3,       // the bricks' box in the level's window: lo .. hi
+    hi: i32x3,
+}
+
+// The GPU's own state of a set, and its work lists.
+pub struct VoxelWork
+{
+    // dispatch_indirect's arguments: three words each
+    clear_args: [4]u32,
+    list_args: [4]u32,
+    scan_args: [4]u32,
+    triangle_args: [4]u32,
+    tile_args: [4]u32,
+    finish_args: [4]u32,
+    distance_args: [4]u32,
+    job: VoxelJob,
+    tile_count: u32,
+    cluster_count: u32,
+    dropped: u32,   // clusters past MAX_VOXEL_CLUSTERS
+    // per level: bricks to redo, those of them that hold nothing meanwhile, and their box
+    unready: [8]u32,
+    stale: [8]u32,
+    box_lo: [24]i32,
+    box_hi: [24]i32,
+    dirty: [VOXEL_LEVELS * 128]u32,        // a bit per brick slot
+    material_hash: [MAX_MATERIALS]u32,
+    clusters: [MAX_VOXEL_CLUSTERS]u32x2,   // pack_voxel_cluster
+    tiles: [MAX_VOXEL_TILES]u32,
+}
+
+// Read back by the host.
+pub struct VoxelStats
+{
+    level: u32,      // the job's
+    active: u32,
+    bricks: u32,     // it took, when it began
+    clusters: u32,   // drawn in this frame at rest,
+    left: u32,       // left for later frames,
+    tiles: u32,
+    moving: u32,     // and moving
+    moving_tiles: u32,
+    waiting: u32,    // bricks to redo, over all levels
+    dropped: u32,
+    unready: u32,    // of them, those the tracer sees nothing in
+    _pad: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Packing
+
+// Which brick of the world a slot of the grids at rest holds: the coordinates' bits above the
+// slot's own (never 0, which is a slot that holds none).
+pub spmd fn voxel_key(brick: varying i32x3) -> varying u32
+{
+    static_assert(VOXEL_BRICKS == 16, "the shift below");
+    return (bitcast(u32, brick.x >> 4) & 1023)
+        | ((bitcast(u32, brick.y >> 4) & 1023) << 10)
+        | ((bitcast(u32, brick.z >> 4) & 1023) << 20)
+        | (u32(1) << 30);
+}
+
+// A voxel's surface: of the triangles in it, the largest value wins (an atomic max, so the
+// order they come in does not matter): `rank` first, the triangle's size.
+//   28..31 rank, 20..27 offset, 10..19 and 0..9 the octahedral normal
+// `offset` is the plane's distance from the voxel's center along the normal, in voxels.
+pub spmd fn pack_voxel_surface(
+    normal: varying f32x3,
+    offset: varying f32,
+    rank: varying u32,
+) -> varying u32
+{
+    let p = fold_normal(normal);
+    let x = u32(round((clamp(p.x, -1.0, 1.0) * 0.5 + 0.5) * 1022.0));
+    let y = u32(round((clamp(p.y, -1.0, 1.0) * 0.5 + 0.5) * 1022.0));
+    let o = u32(round((clamp(offset, -0.875, 0.875) / 1.75 + 0.5) * 254.0)) + 1;
+    return (min(rank, u32(15)) << 28) | (o << 20) | (x << 10) | y;
+}
+
+pub spmd fn voxel_normal(s: varying u32) -> varying f32x3
+{
+    let x = f32((s >> 10) & 1023) * (2.0 / 1022.0) - 1.0;
+    let y = f32(s & 1023) * (2.0 / 1022.0) - 1.0;
+    return unfold_normal(f32x2(x, y));
+}
+
+pub spmd fn voxel_offset(s: varying u32) -> varying f32
+{
+    return (f32((s >> 20) & 255) - 128.0) * (1.75 / 254.0);
+}
+
+// A voxel's color: emission in the high half (E5 R4 G4 B3, so the brightest wins a max),
+// base color in the low one (R5 G6 B5 of its square root).
+pub spmd fn pack_voxel_color(base: varying f32x3, emission: varying f32x3) -> varying u32
+{
+    let c = sqrt(clamp(base, f32x3(0.0), f32x3(1.0)));
+    let low = (u32(round(c.x * 31.0)) << 11)
+        | (u32(round(c.y * 63.0)) << 5)
+        | u32(round(c.z * 31.0));
+    let peak = max(emission.x, max(emission.y, emission.z));
+    // the power of two above the peak: 2^(e - 15)
+    let up = bitcast(i32, bitcast(u32, max(peak, 0.0)) >> 23) - 126 + 15;
+    let e = bitcast(u32, clamp(up, 0, 31));
+    let scale = bitcast(f32, (e + 127 - 15) << 23);
+    let m = clamp(max(emission, f32x3(0.0)) / scale, f32x3(0.0), f32x3(1.0));
+    let high = (e << 11)
+        | (u32(round(m.x * 15.0)) << 7)
+        | (u32(round(m.y * 15.0)) << 3)
+        | u32(round(m.z * 7.0));
+    return low | select(e > 0, high << 16, u32(0));
+}
+
+pub spmd fn voxel_base(c: varying u32) -> varying f32x3
+{
+    let r = f32((c >> 11) & 31) / 31.0;
+    let g = f32((c >> 5) & 63) / 63.0;
+    let b = f32(c & 31) / 31.0;
+    return f32x3(r * r, g * g, b * b);
+}
+
+pub spmd fn voxel_emission(c: varying u32) -> varying f32x3
+{
+    let h = c >> 16;
+    let scale = bitcast(f32, ((h >> 11) + 127 - 15) << 23);
+    let m = f32x3(f32((h >> 7) & 15) / 15.0, f32((h >> 3) & 15) / 15.0, f32(h & 7) / 7.0);
+    return select(h == 0, f32x3(0.0), m * scale);
+}
+
+// An entry of VoxelWork.clusters: 64 triangles of an object's LOD, for a level.
+//   x: row (20), level (3), lod (2); y: the cluster of the LOD
+pub spmd fn pack_voxel_cluster(
+    row: varying u32,
+    level: varying u32,
+    lod: varying u32,
+    cluster: varying u32,
+) -> varying u32x2
+{
+    return u32x2(row | (level << 20) | (lod << 23), cluster);
+}
+
+test "the voxel layout"
+{
+    static_assert(size_of(VoxelLevel) == 16, "VoxelLevel");
+    static_assert(size_of(VoxelTrack) == 32, "VoxelTrack");
+    expect(voxel_level_words(VOXEL_BRICKS, false) == 4096 * 1106);
+    expect(voxel_level_words(VOXEL_MOVING_BRICKS, true) == 512 * 1042);
+}

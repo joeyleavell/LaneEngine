@@ -1,0 +1,481 @@
+// Triangles into voxels, in compute. A triangle is looked at along the axis it faces most,
+// as a rasterizer would; every column of voxels its outline touches gets one voxel, where the
+// triangle is at the column's middle. So a surface is one voxel thick, a ray cannot pass
+// between its voxels, and a triangle smaller than a voxel still fills one.
+//
+// A voxel keeps the largest value of each word (atomic max): the result does not depend on
+// the order triangles come in, which would flicker in the grids filled every frame.
+
+import eng.render.data;
+
+pub struct Triangle
+{
+    // in voxels of the level, from its window's corner; u and v across, w along `axis`
+    a: f32x3,
+    b: f32x3,
+    c: f32x3,
+    normal: f32x3,   // unit, in the world's axes, out of the surface
+    axis: u32,       // the world axis that is w: 0 x, 1 y, 2 z
+    plane: f32x3,    // w at (u, v): plane.x + plane.y * u + plane.z * v
+    back: f32,       // toward the inside, along w
+    turn: f32,       // 1 or -1: a, b, c counterclockwise in (u, v) or not
+    area: f32,       // twice the outline's
+    lo: i32x3,       // its columns (x, y), clipped to the box to fill; z: unused
+    hi: i32x3,       // inclusive
+    lod: f32,        // of a texture one texel wide: add log2 of its size
+    rank: u32,
+    uv_a: f32x2,
+    uv_b: f32x2,
+    uv_c: f32x2,
+    material: u32,
+    ok: bool,
+}
+
+spmd fn turned(p: varying f32x3, axis: varying u32) -> varying f32x3
+{
+    return select(axis == 0, p.yzx, select(axis == 1, p.zxy, p));
+}
+
+spmd fn cross2(a: varying f32x2, b: varying f32x2) -> varying f32
+{
+    let p = a.y * b.x;
+    return a.x * b.y - p;
+}
+
+// Triangle `index` of a cluster, in the level's voxels; `lo` and `hi` bound what is filled.
+spmd fn load_triangle(
+    entry: varying u32x2,
+    index: varying u32,
+    corner: varying f32x3,        // the window's, in the world
+    size: varying f32,
+    lo: varying f32x3,
+    hi: varying f32x3,
+    objects: uniform []const data.Object,
+    meshes: uniform []const data.Mesh,
+    positions: uniform []const u32x2,
+    attrs: uniform []const data.VertexAttr,
+    indices: uniform []const u16,
+    words: uniform []const u32,   // the material table
+) -> varying Triangle
+{
+    var t = Triangle{ .. };
+    let o = gather(objects, entry.x & 0xFFFFF);
+    let m = gather(meshes, u32(o.refs.mesh));
+    let range = lod_range(m, (entry.x >> 23) & 3);
+    let k = entry.y * data.VOXEL_CLUSTER + index;
+    if (k * 3 + 2 >= range.index_count) { return t; }
+    let first = u32(m.info.vertex_offset);
+    let at = range.first_index + k * 3;
+    let i0 = first + u32(gather(indices, at));
+    let i1 = first + u32(gather(indices, at + 1));
+    let i2 = first + u32(gather(indices, at + 2));
+    let q = data.unpack_quat(o.rotation);
+    let grow = o.pos_scale.w / size;
+    // the object's place first, so far from the world's origin nothing is lost
+    let from = (o.pos_scale.xyz - corner) / size;
+    let a = data.rotate(q, data.decode_position(gather(positions, i0), m.bounds)) * grow + from;
+    let b = data.rotate(q, data.decode_position(gather(positions, i1), m.bounds)) * grow + from;
+    let c = data.rotate(q, data.decode_position(gather(positions, i2), m.bounds)) * grow + from;
+    let least = min(a, min(b, c));
+    let most = max(a, max(b, c));
+    if (least.x >= hi.x || least.y >= hi.y || least.z >= hi.z) { return t; }
+    if (most.x < lo.x || most.y < lo.y || most.z < lo.z) { return t; }
+    let n = cross(b - a, c - a);
+    let size2 = length(n);
+    if (!(size2 > 1.0e-9)) { return t; }
+    let va = gather(attrs, i0);
+    let vb = gather(attrs, i1);
+    let vc = gather(attrs, i2);
+    // out of the surface is where the vertices' normals point, however it is wound
+    let shade = data.rotate(
+        q,
+        data.unpack_normal(va.normal)
+            + data.unpack_normal(vb.normal)
+            + data.unpack_normal(vc.normal),
+    );
+    t.normal = n * (select(dot(n, shade) < 0.0, -1.0, 1.0) / size2);
+    let f = abs(t.normal);
+    t.axis = select(f.x > f.y && f.x > f.z, u32(0), select(f.y > f.z, u32(1), u32(2)));
+    t.a = turned(a, t.axis);
+    t.b = turned(b, t.axis);
+    t.c = turned(c, t.axis);
+    let tn = turned(t.normal, t.axis);
+    let d = dot(tn, t.a);
+    t.plane = f32x3(d / tn.z, -tn.x / tn.z, -tn.y / tn.z);
+    t.back = select(tn.z > 0.0, -1.0, 1.0);
+    t.area = cross2(t.b.xy - t.a.xy, t.c.xy - t.a.xy);
+    t.turn = select(t.area < 0.0, -1.0, 1.0);
+    let l3 = turned(least, t.axis);
+    let m3 = turned(most, t.axis);
+    let bl = turned(lo, t.axis);
+    let bh = turned(hi, t.axis);
+    // (less a hair, as in `column`)
+    t.lo = i32x3(i32(floor(max(l3.x + HAIR, bl.x))), i32(floor(max(l3.y + HAIR, bl.y))), 0);
+    t.hi = i32x3(
+        i32(floor(min(max(m3.x - HAIR, l3.x + HAIR), bh.x - 1.0))),
+        i32(floor(min(max(m3.y - HAIR, l3.y + HAIR), bh.y - 1.0))),
+        0,
+    );
+    t.uv_a = data.unpack_half2(va.uv);
+    t.uv_b = data.unpack_half2(vb.uv);
+    t.uv_c = data.unpack_half2(vc.uv);
+    t.material = u32(o.refs.material);
+    // UV per voxel, as a level of detail; and how large the triangle is, in powers of two
+    let across = abs(cross2(t.uv_b - t.uv_a, t.uv_c - t.uv_a)) / size2;
+    t.lod = 0.5 * log2_of(max(across, 1.0e-12));
+    t.rank = u32(clamp(log2_of(size2) + 7.0, 0.0, 15.0));
+    t.ok = t.lo.x <= t.hi.x && t.lo.y <= t.hi.y;
+    return t;
+}
+
+// log2, close enough for a level of detail and the same everywhere (no transcendentals).
+spmd fn log2_of(x: varying f32) -> varying f32
+{
+    let b = bitcast(u32, x);
+    let e = f32(bitcast(i32, b >> 23) - 127);
+    let m = bitcast(f32, (b & 0x7FFFFF) | 0x3F800000);
+    return e + (m - 1.0);
+}
+
+const HAIR: f32 = 1.0e-3;
+const REACH: f32 = 0.5 - HAIR;   // half a column, less a hair
+
+struct Column
+{
+    hit: bool,
+    w: f32,
+    at: f32x3,   // the weights of a, b and c at its middle
+}
+
+// The triangle in column (x, y).
+spmd fn column(t: varying Triangle, x: varying i32, y: varying i32) -> varying Column
+{
+    let p = f32x2(f32(x) + 0.5, f32(y) + 0.5);
+    let ab = (t.b.xy - t.a.xy) * t.turn;
+    let bc = (t.c.xy - t.b.xy) * t.turn;
+    let ca = (t.a.xy - t.c.xy) * t.turn;
+    let ec = cross2(ab, p - t.a.xy);
+    let ea = cross2(bc, p - t.b.xy);
+    let eb = cross2(ca, p - t.c.xy);
+    // The outline reaches into the column's square, not only over its middle. An edge that
+    // runs along the square's side does not: rounding would fill it in one window and not the next.
+    let hit = ec + REACH * (abs(ab.x) + abs(ab.y)) >= 0.0
+        && ea + REACH * (abs(bc.x) + abs(bc.y)) >= 0.0
+        && eb + REACH * (abs(ca.x) + abs(ca.y)) >= 0.0;
+    var weights = max(f32x3(ea, eb, ec), f32x3(0.0));
+    let sum = weights.x + weights.y + weights.z;
+    weights = select(sum > 0.0, weights / max(sum, 1.0e-20), f32x3(1.0 / 3.0));
+    let least = min(t.a.z, min(t.b.z, t.c.z));
+    let most = max(t.a.z, max(t.b.z, t.c.z));
+    return {
+        hit = hit,
+        w = clamp(t.plane.x + t.plane.y * p.x + t.plane.z * p.y, least, most),
+        at = weights,
+    };
+}
+
+struct Look
+{
+    base: f32x3,
+    alpha: f32,
+    emission: f32x3,
+    cutoff: f32,
+}
+
+// The material at a place: its maps at a level where a texel is about a voxel.
+spmd fn look_of(
+    m: varying data.Material,
+    uv: varying f32x2,
+    lod: varying f32,
+    sizes: uniform []const u32,
+) -> varying Look
+{
+    let smp = bitcast(sampler, u32(m.params.sampler));
+    let map = u32(m.base_color_map);
+    let custom = data.surface_slot_of(m) != 0;   // a library's: its row has no Standard maps
+    let base_at = select(custom, uv, data.mapped_uv(m.surface.base_uv, uv));
+    let level = max(lod + f32(gather(sizes, map & 4095)), 0.0);
+    let c = data.unpack_rgba8(m.base_color)
+        * sample_lod(bitcast(tex2d<f32x4>, map), smp, base_at, level);
+    var out = Look{
+        base = c.xyz,
+        alpha = c.w,
+        emission = f32x3(0.0),
+        // a level this coarse averages leaves with the gaps between them: half counts
+        cutoff = f32(u32(m.params.alpha_cutoff)) * (0.5 / 255.0),
+    };
+    let glows = !custom && (m.surface.emissive & 0x7FFFFFF) != 0;
+    if (any(glows))
+    {
+        let em = u32(m.surface.emissive_map);
+        let e_level = max(lod + f32(gather(sizes, em & 4095)), 0.0);
+        let e = data.unpack_rgb9e5(m.surface.emissive)
+            * m.surface.intensity
+            * sample_lod(
+                bitcast(tex2d<f32x4>, em),
+                smp,
+                data.mapped_uv(m.surface.emissive_uv, uv),
+                e_level,
+            ).xyz;
+        out.emission = select(glows, e, f32x3(0.0));
+    }
+    return out;
+}
+
+// One column of a triangle into the grids.
+spmd fn put(
+    grid: uniform []u32,
+    bricks: uniform u32,
+    stride: uniform u32,
+    level: varying u32,
+    origin: varying i32x3,
+    lo: varying f32x3,
+    hi: varying f32x3,
+    job: uniform bool,   // only into bricks a job fills
+    t: varying Triangle,
+    x: varying i32,
+    y: varying i32,
+    on: varying bool,
+    materials: uniform []const data.Material,
+    sizes: uniform []const u32,
+)
+{
+    let c = column(t, x, y);
+    // On a voxel's border the voxel behind the surface is it: a floor at height 0 is below 0.
+    let w = i32(floor(c.w + t.back * 0.01));
+    // back to the world's axes
+    let v = select(
+        t.axis == 0,
+        i32x3(w, x, y),
+        select(t.axis == 1, i32x3(y, w, x), i32x3(x, y, w)),
+    );
+    let f = f32x3(f32(v.x), f32(v.y), f32(v.z)) + 0.5;
+    var here = on
+        && c.hit
+        && f.x > lo.x
+        && f.y > lo.y
+        && f.z > lo.z
+        && f.x < hi.x
+        && f.y < hi.y
+        && f.z < hi.z;
+    let b = origin + i32x3(v.x >> 3, v.y >> 3, v.z >> 3);
+    let slot = slot_of(b, bricks);
+    let count = bricks * bricks * bricks;
+    let base = level * stride;
+    var state: u32 = 0;
+    if (here)
+    {
+        state = gather(grid, base + slot);
+        if (job && (state & data.VOXEL_JOB) == 0) { here = false; }
+    }
+    if (!any(here)) { return; }
+    let uv = t.uv_a * c.at.x + t.uv_b * c.at.y + t.uv_c * c.at.z;
+    let m = gather(materials, t.material);
+    let look = look_of(m, uv, t.lod, sizes);
+    if (look.alpha < look.cutoff) { here = false; }
+    if (here)
+    {
+        // The plane's distance from the voxel's center: along w, turned onto the normal.
+        let p = f32x2(f32(x) + 0.5, f32(y) + 0.5);
+        let along = t.plane.x + t.plane.y * p.x + t.plane.z * p.y - (f32(w) + 0.5);
+        let tn = select(t.axis == 0, t.normal.x, select(t.axis == 1, t.normal.y, t.normal.z));
+        let u = u32x3(bitcast(u32, v.x), bitcast(u32, v.y), bitcast(u32, v.z));
+        let voxel = slot * 512 + voxel_in_brick(u);
+        atomic_or(
+            &grid[base + count * data.VOXEL_BITS_AT + slot * 16 + bit_word(u)],
+            u32(1) << bit_shift(u),
+        );
+        atomic_max(
+            &grid[base + count * data.VOXEL_SURFACE_AT + voxel],
+            data.pack_voxel_surface(t.normal, along * tn, t.rank),
+        );
+        atomic_max(
+            &grid[base + count * data.VOXEL_COLOR_AT + voxel],
+            data.pack_voxel_color(look.base, look.emission),
+        );
+        let block = u32(1) << block_of(u);
+        if ((state & block) == 0) { atomic_or(&grid[base + slot], block); }
+    }
+}
+
+// Columns a lane walks itself; a triangle with more goes to `tiles`.
+const SMALL: i32 = 36;
+
+// A workgroup per cluster, a lane per triangle.
+pub kernel fill_triangles(
+    frame: *const data.VoxelFrame,
+    work: *data.VoxelWork,
+    grid: []u32,
+    objects: *const data.Object,
+    meshes: *const data.Mesh,
+    positions: *const u32x2,
+    attrs: *const data.VertexAttr,
+    indices: *const u16,
+    materials: *const data.Material,
+    sizes: *const u32,   // log2 of each texture's side, by its index
+    moving: u32,
+) grid(1) group(64)
+{
+    let entry = work.clusters[group_id.x];
+    let l = (entry.x >> 20) & 7;
+    let f = fill_box(frame, work, moving != 0, l);
+    let t = load_triangle(
+        entry,
+        local_id.x,
+        window_lo(f.level),
+        f.level.size,
+        f.lo,
+        f.hi,
+        slice(objects, data.MAX_OBJECTS),
+        slice(meshes, data.MESH_ROWS),
+        slice(positions, data.MAX_VERTICES + data.MAX_SKINNED_VERTICES),
+        slice(attrs, data.MAX_VERTICES + data.MAX_SKINNED_VERTICES),
+        slice(indices, data.MAX_INDICES),
+        slice(ptr_cast(u32, materials), data.MAX_MATERIALS * data.MATERIAL_WORDS),
+    );
+    let wide = t.hi.x - t.lo.x + 1;
+    let columns = select(t.ok, wide * (t.hi.y - t.lo.y + 1), 0);
+    var own = columns;
+    if (any(columns > SMALL))
+    {
+        // tiles of 16 x 16 columns, aligned to the window
+        let x0 = t.lo.x >> 4;
+        let y0 = t.lo.y >> 4;
+        let nx = (t.hi.x >> 4) - x0 + 1;
+        let ny = (t.hi.y >> 4) - y0 + 1;
+        if (columns > SMALL)
+        {
+            let n = bitcast(u32, nx * ny);
+            let at = atomic_add(&work.tile_count, n);
+            if (at + n <= data.MAX_VOXEL_TILES)
+            {
+                own = 0;
+                atomic_max(&work.tile_args[0], at + n);
+                var k: u32 = 0;
+                while (k < n)
+                {
+                    let tx = bitcast(u32, x0) + k % bitcast(u32, nx);
+                    let ty = bitcast(u32, y0) + k / bitcast(u32, nx);
+                    let e = group_id.x | (local_id.x << 16) | (tx << 22) | (ty << 25);
+                    scatter(work.tiles, at + k, e);
+                    k += 1;
+                }
+            }
+        }
+    }
+    // (with the tiles' list full, a large triangle's lane walks it all: slow, but none is lost)
+    var i: i32 = 0;
+    while (i < own)
+    {
+        put(
+            grid,
+            f.bricks,
+            f.stride,
+            l,
+            f.level.origin,
+            f.lo,
+            f.hi,
+            moving == 0,
+            t,
+            t.lo.x + i % max(wide, 1),
+            t.lo.y + i / max(wide, 1),
+            i < own,
+            slice(materials, data.MAX_MATERIALS),
+            slice(sizes, 4096),
+        );
+        i += 1;
+    }
+}
+
+struct FillBox
+{
+    level: data.VoxelLevel,
+    lo: f32x3,   // what is filled, in voxels from the window's corner
+    hi: f32x3,
+    bricks: u32,
+    stride: u32,
+}
+
+spmd fn fill_box(
+    frame: uniform *const data.VoxelFrame,
+    work: uniform *const data.VoxelWork,
+    moving: uniform bool,
+    l: uniform u32,
+) -> uniform FillBox
+{
+    let bricks = select(moving, data.VOXEL_MOVING_BRICKS, data.VOXEL_BRICKS);
+    var level = frame.still[l];
+    if (moving) { level = frame.moving[l]; }
+    var lo = i32x3(0);
+    var hi = i32x3(bitcast(i32, bricks));
+    if (!moving)
+    {
+        lo = max(work.job.lo - level.origin, lo);
+        hi = min(work.job.hi - level.origin, hi);
+    }
+    return {
+        level = level,
+        lo = f32x3(f32(lo.x), f32(lo.y), f32(lo.z)) * 8.0,
+        hi = f32x3(f32(hi.x), f32(hi.y), f32(hi.z)) * 8.0,
+        bricks = bricks,
+        stride = data.voxel_level_words(bricks, moving),
+    };
+}
+
+// A workgroup per tile of a large triangle, four columns a lane.
+pub kernel fill_tiles(
+    frame: *const data.VoxelFrame,
+    work: *const data.VoxelWork,
+    grid: []u32,
+    objects: *const data.Object,
+    meshes: *const data.Mesh,
+    positions: *const u32x2,
+    attrs: *const data.VertexAttr,
+    indices: *const u16,
+    materials: *const data.Material,
+    sizes: *const u32,
+    moving: u32,
+) grid(1) group(64)
+{
+    let tile = work.tiles[group_id.x];
+    let entry = work.clusters[tile & 0xFFFF];
+    let l = (entry.x >> 20) & 7;
+    let f = fill_box(frame, work, moving != 0, l);
+    let t = load_triangle(
+        entry,
+        (tile >> 16) & 63,
+        window_lo(f.level),
+        f.level.size,
+        f.lo,
+        f.hi,
+        slice(objects, data.MAX_OBJECTS),
+        slice(meshes, data.MESH_ROWS),
+        slice(positions, data.MAX_VERTICES + data.MAX_SKINNED_VERTICES),
+        slice(attrs, data.MAX_VERTICES + data.MAX_SKINNED_VERTICES),
+        slice(indices, data.MAX_INDICES),
+        slice(ptr_cast(u32, materials), data.MAX_MATERIALS * data.MATERIAL_WORDS),
+    );
+    let x0 = bitcast(i32, ((tile >> 22) & 7) * 16 + (local_id.x & 7) * 2);
+    let y0 = bitcast(i32, (tile >> 25) * 16 + (local_id.x >> 3) * 2);
+    for (k in 0..4)
+    {
+        let x = x0 + (k & 1);
+        let y = y0 + (k >> 1);
+        put(
+            grid,
+            f.bricks,
+            f.stride,
+            l,
+            f.level.origin,
+            f.lo,
+            f.hi,
+            moving == 0,
+            t,
+            x,
+            y,
+            t.ok && x >= t.lo.x && x <= t.hi.x && y >= t.lo.y && y <= t.hi.y,
+            slice(materials, data.MAX_MATERIALS),
+            slice(sizes, 4096),
+        );
+    }
+}

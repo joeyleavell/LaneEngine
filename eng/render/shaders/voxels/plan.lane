@@ -1,0 +1,252 @@
+// What the grids at rest need. A job fills every brick one level needs: those the window's
+// move uncovered (slots) and those where something changed (track). While a brick holds
+// nothing, rays use the next coarser level there.
+
+import eng.render.data;
+
+// A lane per brick slot of every level: a slot whose brick left the window is emptied and
+// waits; then each level's bricks to redo are counted, with their box.
+pub kernel slots(
+    frame: *const data.VoxelFrame,
+    work: *data.VoxelWork,
+    words: []u32,
+) grid(1) group(256)
+{
+    let id = global_id.x;
+    let count = data.VOXEL_BRICKS * data.VOXEL_BRICKS * data.VOXEL_BRICKS;
+    let l = group_id.x * 256 / count;
+    if (l >= frame.levels) { return; }
+    let slot = id - l * count;
+    let level = frame.still[l];
+    let base = l * data.voxel_level_words(data.VOXEL_BRICKS, false);
+    let brick = brick_of(slot, level.origin, data.VOXEL_BRICKS);
+    let key = data.voxel_key(brick);
+    let key_at = base + count * data.VOXEL_KEYS_AT + slot;
+    let bit = u32(1) << (slot & 31);
+    let dirty_at = l * 128 + slot / 32;
+    let gone = frame.reset != 0 || gather(words, key_at) != key;
+    var state = gather(words, base + slot);
+    if ((state & data.VOXEL_FRESH) != 0)   // last frame's job
+    {
+        state &= ~data.VOXEL_FRESH;
+        scatter(words, base + slot, state);
+    }
+    if (gone)
+    {
+        state = 0;
+        scatter(words, base + slot, u32(0));
+        scatter(words, key_at, key);
+        atomic_or(&work.dirty[dirty_at], bit);
+    }
+    if (any(gone))
+    {
+        // nothing is near here until it is known
+        for (k in 0..u32(64))
+        {
+            if (gone)
+            {
+                scatter(
+                    words,
+                    base + count * data.VOXEL_DISTANCE_AT + slot * 64 + k,
+                    u32(0xFFFFFFFF),
+                );
+            }
+        }
+    }
+    let dirty = gone || (gather(work.dirty, dirty_at) & bit) != 0;
+    let unready = dirty && (state & (data.VOXEL_READY | data.VOXEL_JOB)) == 0;
+    let n = reduce_add(u32(u1(dirty)));
+    if (n > 0)
+    {
+        let c = brick - level.origin;
+        let far: i32 = 1000;
+        let lo = i32x3(
+            reduce_min(select(dirty, c.x, far)),
+            reduce_min(select(dirty, c.y, far)),
+            reduce_min(select(dirty, c.z, far)),
+        );
+        let hi = i32x3(
+            reduce_max(select(dirty, c.x, -far)),
+            reduce_max(select(dirty, c.y, -far)),
+            reduce_max(select(dirty, c.z, -far)),
+        );
+        let waits = reduce_add(u32(u1(unready)));
+        if (lane_id == 0)
+        {
+            atomic_add(&work.stale[l], n);
+            atomic_add(&work.unready[l], waits);
+            atomic_min(&work.box_lo[l * 3], lo.x);
+            atomic_min(&work.box_lo[l * 3 + 1], lo.y);
+            atomic_min(&work.box_lo[l * 3 + 2], lo.z);
+            atomic_max(&work.box_hi[l * 3], hi.x);
+            atomic_max(&work.box_hi[l * 3 + 1], hi.y);
+            atomic_max(&work.box_hi[l * 3 + 2], hi.z);
+        }
+    }
+}
+
+// One workgroup: goes on with the job, or begins one. First the coarsest level with bricks
+// that hold nothing (the finer ones fall back on it), then the levels in turn.
+pub kernel plan(
+    frame: *const data.VoxelFrame,
+    work: *data.VoxelWork,
+    stats: *data.VoxelStats,
+) grid(1) group(64)
+{
+    let w = slice(work, 1);
+    var job = w[0].job;
+    var waiting: uniform u32 = 0;
+    var empty: uniform u32 = 0;
+    for (l in 0..frame.levels)
+    {
+        waiting += w[0].stale[l];
+        empty += w[0].unready[l];
+    }
+    if (frame.reset != 0) { job = data.VoxelJob{ .. }; }
+    job.start = 0;
+    job.done = 0;
+    job.row = job.next_row;
+    job.cluster = job.next_cluster;
+    var bricks: uniform u32 = 0;
+    if (job.active == 0)
+    {
+        var pick: uniform u32 = 0xFF;
+        for (l in 0..frame.levels)
+        {
+            if (w[0].unready[l] > 0) { pick = l; }
+        }
+        if (pick == 0xFF)
+        {
+            for (k in 0..frame.levels)
+            {
+                let l = (job.last + 1 + k) % frame.levels;
+                if (pick == 0xFF && w[0].stale[l] > 0) { pick = l; }
+            }
+            if (pick != 0xFF) { job.last = pick; }
+        }
+        if (pick != 0xFF)
+        {
+            job.active = 1;
+            job.start = 1;
+            job.level = pick;
+            job.row = 0;
+            job.cluster = 0;
+            job.lo = i32x3(
+                w[0].box_lo[pick * 3],
+                w[0].box_lo[pick * 3 + 1],
+                w[0].box_lo[pick * 3 + 2],
+            )
+                + frame.still[pick].origin;
+            job.hi = i32x3(
+                w[0].box_hi[pick * 3],
+                w[0].box_hi[pick * 3 + 1],
+                w[0].box_hi[pick * 3 + 2],
+            )
+                + frame.still[pick].origin
+                + i32x3(1);
+            bricks = w[0].stale[pick];
+        }
+    }
+    if (lane_id != 0 || subgroup_id != 0) { return; }   // one lane writes what they all found
+    let slots_ = data.VOXEL_BRICKS * data.VOXEL_BRICKS * data.VOXEL_BRICKS;
+    w[0].job = job;
+    w[0].tile_count = 0;
+    w[0].cluster_count = 0;
+    w[0].dropped = 0;
+    w[0].clear_args = [select(job.start != 0, slots_, u32(0)), 1, 1, 0];
+    let blocks = (frame.object_count + ROW_GROUP - 1) / ROW_GROUP;
+    w[0].list_args = [select(job.active != 0, blocks, u32(0)), 1, 1, 0];
+    w[0].scan_args = [job.active, 1, 1, 0];
+    w[0].triangle_args = [0, 1, 1, 0];
+    w[0].tile_args = [0, 1, 1, 0];
+    w[0].finish_args = [0, 1, 1, 0];
+    w[0].distance_args = [0, 1, 1, 0];
+    for (l in 0..u32(8))
+    {
+        w[0].stale[l] = 0;
+        w[0].unready[l] = 0;
+    }
+    for (k in 0..u32(24))
+    {
+        w[0].box_lo[k] = 1000;
+        w[0].box_hi[k] = -1000;
+    }
+    let out = slice(stats, 1);
+    out[0].level = job.level;
+    out[0].active = job.active;
+    if (job.start != 0) { out[0].bricks = bricks; }
+    out[0].clusters = 0;
+    out[0].left = 0;
+    out[0].tiles = 0;
+    out[0].waiting = waiting;
+    out[0].unready = empty;
+}
+
+// A workgroup per brick slot of the job's level, when it begins: its bricks emptied.
+pub kernel clear(work: *data.VoxelWork, words: []u32) grid(1) group(64)
+{
+    let count = data.VOXEL_BRICKS * data.VOXEL_BRICKS * data.VOXEL_BRICKS;
+    let slot = group_id.x;
+    if (slot >= count) { return; }
+    let l = work.job.level;
+    let bit = u32(1) << (slot & 31);
+    // (every lane reads it before the first clears it)
+    let mine = (work.dirty[l * 128 + slot / 32] & bit) != 0;
+    group_barrier();
+    if (!mine) { return; }
+    let base = l * data.voxel_level_words(data.VOXEL_BRICKS, false);
+    if (local_id.x == 0)
+    {
+        atomic_and(&work.dirty[l * 128 + slot / 32], ~bit);
+        words[base + slot] = data.VOXEL_JOB;
+    }
+    empty_brick(words, base, count, slot, local_id.x);
+    let far = base + count * data.VOXEL_DISTANCE_AT + slot * 64;
+    words[far + local_id.x] = 0xFFFFFFFF;
+}
+
+// A brick's voxels, emptied by a workgroup of 64.
+spmd fn empty_brick(
+    words: uniform []u32,
+    base: uniform u32,
+    count: uniform u32,
+    slot: uniform u32,
+    lane: varying u32,
+)
+{
+    if (lane < 16) { scatter(words, base + count * data.VOXEL_BITS_AT + slot * 16 + lane, u32(0)); }
+    for (k in 0..u32(8))
+    {
+        scatter(words, base + count * data.VOXEL_SURFACE_AT + slot * 512 + k * 64 + lane, u32(0));
+        scatter(words, base + count * data.VOXEL_COLOR_AT + slot * 512 + k * 64 + lane, u32(0));
+    }
+}
+
+// The moving grids, at the start of a frame: a workgroup per slot, of all levels.
+pub kernel clear_moving(
+    frame: *const data.VoxelFrame,
+    work: *data.VoxelWork,
+    words: []u32,
+) grid(1) group(64)
+{
+    let bricks = data.VOXEL_MOVING_BRICKS;
+    let count = bricks * bricks * bricks;
+    let l = group_id.x / count;
+    if (group_id.x == 0 && local_id.x == 0)
+    {
+        let w = slice(work, 1);
+        w[0].triangle_args = [0, 1, 1, 0];
+        w[0].tile_args = [0, 1, 1, 0];
+        w[0].tile_count = 0;
+        w[0].cluster_count = 0;
+        w[0].dropped = 0;
+    }
+    if (l >= frame.levels) { return; }
+    let slot = group_id.x % count;
+    let base = l * data.voxel_level_words(bricks, true);
+    let mine = frame.reset != 0 || words[base + slot] != 0;
+    group_barrier();
+    if (!mine) { return; }
+    empty_brick(words, base, count, slot, local_id.x);
+    if (local_id.x == 0) { words[base + slot] = 0; }
+}
