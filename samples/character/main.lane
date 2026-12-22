@@ -1,0 +1,630 @@
+// samples/character: skinned characters, from the file to the screen.
+//
+// A crowd on a ground, each with its own pose: eng.anim samples the clips and crossfades them,
+// eng.render's skinning pass moves the vertices, and every pass after draws them as any mesh.
+//
+//   lane-out\character\character.exe [FILE ...] [--count N] [--validation] [--frames N]
+//   lane-out\character\character.exe --shot FILE [--frames N] [--motion | --normals | ...]
+//        headless, 1920x1080: N frames of 1/60 s, all of them moving, the last into FILE (.ppm)
+//   lane-out\character\character.exe --bench [--still]
+//        headless: CPU and GPU time for 0, 1, 100 and 1,000 characters (medians)
+//
+// The first FILE (.glb, .fbx or .lasset) is the character; the others add their clips to it, by
+// joint name (Mixamo's animations are files of their own). Without one: data/character.glb, or
+// data/crowd.glb for --count above 20. Both are made by tools/assetc/make_character.py.
+
+import std.mem;
+import std.io;
+import std.os;
+import std.str;
+import std.fmt;
+import std.fs;
+import std.cpu;
+import std.gpu;
+import std.time;
+import eng.platform.window;
+import eng.anim;
+import eng.asset;
+import eng.render;
+import eng.render.data;
+import eng.render.debug;
+import eng.render.camera;
+import eng.render.frame;
+import eng.render.shapes;
+import eng.render.profiler;
+import eng.ui;
+
+const SPACING: f32 = 1.6;
+const FADE: f32 = 0.25;
+
+struct Options
+{
+    validation: bool,
+    count: u32,
+    frames: u64,
+    view_mode: debug.ViewMode = .lit,
+    lamps: bool,      // two local lights with shadows
+    still: bool,      // the characters hold their pose
+    hold: u32,        // --shot: the last frames hold it
+    far: f32 = 1.0,   // the camera's distance
+    clip: i32 = -1,   // all play this one
+    no_taa: bool,
+}
+
+struct Files
+{
+    items: [16][]const u8,
+    count: u32,
+}
+
+// One mesh of the character: which skin moves it, and where it stands.
+struct Part
+{
+    mesh: u32,   // the loaded row
+    material: u32,
+    skin: u32,   // in the library
+    pos_scale: f32x4,
+    rotation: u32x2,
+}
+
+struct Crowd
+{
+    lib: anim.Library,
+    model: u32,
+    joints: u32,
+    first_clip: u32,
+    clips: u32,
+    parts: []Part,
+    count: u32,
+    rows: []u32,   // count * parts: skinned mesh rows
+    first_object: u32,
+    plays: []anim.Playback,
+    samples: []anim.Sample,
+    work: []f32,
+    models: []anim.Mat,
+    height: f32,
+    triangles: u32,
+    vertices: u32,
+}
+
+fn fail(what: []const u8, why: []const u8) -> bool
+{
+    io.print(f"character: {what}: {why}\n");
+    return false;
+}
+
+fn load(arena: *mem.Arena, pool: *cpu.Pool, path: []const u8) -> (asset.Asset, bool)
+{
+    if (str.ends_with(path, ".lasset"))
+    {
+        let (a, e, why) = asset.load(arena, path);
+        if (e != asset.Error.ok) { fail(path, why); }
+        return (a, e == asset.Error.ok);
+    }
+    let l = asset.load_or_convert(arena, pool, path);
+    if (!l.ok) { fail(path, l.message); }
+    return (l.asset, l.ok);
+}
+
+fn place(k: *const Crowd, c: u32) -> f32x3
+{
+    var side: u32 = 1;
+    while (side * side < k.count) { side += 1; }
+    let half = f32(side - 1) * 0.5;
+    let rows = (k.count + side - 1) / side;
+    return f32x3(
+        (f32(c % side) - half) * SPACING,
+        0.0,
+        (f32(c / side) - f32(rows - 1) * 0.5) * SPACING,
+    );
+}
+
+fn make_crowd(
+    r: *render.Renderer,
+    arena: *mem.Arena,
+    pool: *cpu.Pool,
+    files: *const Files,
+    count: u32,
+) -> (Crowd, bool)
+{
+    var k = Crowd{ count = count, .. };
+    let (a, ok) = load(arena, pool, files.items[0]);
+    if (!ok) { return (k, false); }
+    k.lib = anim.make(arena, { keys = 1 << 20, tracks = 1 << 16, .. });
+    k.model = anim.add_model(&k.lib, &a.anim);
+    if (k.model == anim.NONE) { return (k, fail(files.items[0], "it has no skeleton")); }
+    for (i in 1..files.count)
+    {
+        let (more, m_ok) = load(arena, pool, files.items[i]);
+        if (!m_ok) { return (k, false); }
+        let matched = anim.add_clips(&k.lib, k.model, &more.anim);
+        io.print(f"{files.items[i]}: {matched} of {len(more.anim.joints)} joints matched\n");
+    }
+    k.joints = k.lib.models[k.model].joints;
+    k.clips = k.lib.clip_count;
+    let (first_mesh, first_material, added) = render.add_asset(r, &a);
+    if (!added) { return (k, false); }
+    k.parts = mem.alloc(arena, Part, len(a.instances));
+    var n: u64 = 0;
+    for (i in 0..len(a.instances))
+    {
+        let inst = a.instances[i];
+        let m = a.meshes[inst.mesh];
+        if (m.skin == 0) { continue; }
+        k.parts[n] = {
+            mesh = first_mesh + inst.mesh,
+            material = first_material + inst.material,
+            skin = k.lib.models[k.model].first_skin + m.skin - 1,
+            pos_scale = inst.pos_scale,
+            rotation = inst.rotation,
+        };
+        n += 1;
+    }
+    k.parts = k.parts[0..n];
+    if (n == 0) { return (k, fail(files.items[0], "no mesh has a skin")); }
+    k.vertices = a.header.vertex_count;
+    k.triangles = a.header.index_count / 3;
+    k.height = a.header.bounds.y + a.header.bounds.w;
+
+    let c = shapes.cube(arena);
+    let (cube, c_ok) = render.add_mesh(r, c.positions, c.attrs, c.indices);
+    let stone = [data.material(f32x4(0.36, 0.37, 0.38, 1.0), 0.8, 0.0)];
+    let (ground_material, g_ok) = render.add_materials(r, stone[..]);
+    if (!c_ok || !g_ok) { return (k, false); }
+
+    let total = u64(count) * n;
+    k.rows = mem.alloc(arena, u32, total);
+    let objects = mem.alloc(arena, data.Object, total + 1);
+    for (i in 0..count)
+    {
+        for (p in 0..n)
+        {
+            let part = k.parts[p];
+            let (row, made) = render.add_skinned(r, part.mesh);
+            if (!made) { return (k, fail("skinned meshes", "out of room")); }
+            k.rows[u64(i) * n + p] = row;
+            var o = data.Object{
+                pos_scale = f32x4(part.pos_scale.xyz + place(&k, i), part.pos_scale.w),
+                rotation = part.rotation,
+                _pad = 0,
+                ..
+            };
+            o.refs.mesh = trunc(u13, row);
+            o.refs.material = trunc(u12, part.material);
+            o.refs.visible = 1;
+            objects[u64(i) * n + p] = o;
+        }
+    }
+    var ground = data.Object{
+        pos_scale = f32x4(0.0, -200.0, 0.0, 200.0),
+        rotation = data.pack_quat(f32x4(0.0, 0.0, 0.0, 1.0)),
+        _pad = 0,
+        ..
+    };
+    ground.refs.mesh = trunc(u13, cube);
+    ground.refs.material = trunc(u12, ground_material);
+    ground.refs.visible = 1;
+    objects[total] = ground;
+    let (first, placed) = render.add_objects(r, objects);
+    if (!placed) { return (k, false); }
+    k.first_object = first;
+
+    k.plays = mem.alloc(arena, anim.Playback, u64(count));
+    k.samples = mem.alloc(arena, anim.Sample, u64(count));
+    k.work = mem.alloc(arena, f32, anim.work_size(k.joints));
+    k.models = mem.alloc(arena, anim.Mat, u64(count) * u64(k.joints));
+    for (i in 0..count) { k.plays[i] = { .. }; }
+    return (k, true);
+}
+
+// One step: each character plays a clip for a while, then fades to the next.
+fn advance(k: *Crowd, step: u64, dt: f32, only: i32)
+{
+    for (i in 0..k.count)
+    {
+        let turn = trunc(u32, (step + u64(i) * 37) / 180);
+        let clip = select(only >= 0, bitcast(u32, only), (turn + i) % max(k.clips, 1));
+        if (k.clips > 0)
+        {
+            let fresh = k.plays[i].clip == anim.NONE;
+            anim.play(&k.plays[i], clip, select(fresh, 0.0, FADE));
+            if (fresh) { k.plays[i].time = f32(i % 17) * 0.11; }
+        }
+        anim.advance(&k.plays[i], &k.lib, dt);
+    }
+}
+
+// Between begin_frame and end_frame: this frame's poses to the renderer.
+fn draw(r: *render.Renderer, k: *Crowd) -> bool
+{
+    anim.pose_models(&k.lib, k.model, k.plays, k.samples, k.work, k.models);
+    let n = trunc(u32, len(k.parts));
+    for (c in 0..k.count)
+    {
+        let models = k.models[u64(c) * u64(k.joints)..u64(c + 1) * u64(k.joints)];
+        var skin = anim.NONE;
+        var first: u32 = 0;
+        var box = anim.Box{ .. };
+        for (p in 0..n)
+        {
+            if (k.parts[p].skin != skin)
+            {
+                skin = k.parts[p].skin;
+                let (at, rows) = render.reserve_palette(r, k.lib.skins[skin].count);
+                if (len(rows) == 0) { return false; }
+                box = anim.palette(&k.lib, skin, models, rows);
+                first = at;
+            }
+            let i = c * n + p;
+            if (!render.skin(r, k.rows[i], first, box.lo, box.hi, k.first_object + i, false))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn view_at(
+    k: *const Crowd,
+    angle: f32,
+    far: f32,
+    r: *const render.Renderer,
+    frame: u64,
+) -> data.View
+{
+    var side: u32 = 1;
+    while (side * side < k.count) { side += 1; }
+    let extent = f32(side - 1) * SPACING * 0.5;
+    let target = f32x3(0.0, k.height * 0.5, 0.0);
+    let d = (k.height * 1.35 + extent * 1.5) * far;
+    let eye = target + f32x3(sin(angle), 0.28 + 0.1 * min(extent, 3.0), cos(angle)) * d;
+    return {
+        view_proj = camera.perspective(0.9, f32(r.width) / f32(r.height), 0.05)
+            * camera.look_at(eye, target, f32x3(0.0, 1.0, 0.0)),
+        camera_pos = f32x4(eye, 1.0),
+        size = u32x2(r.width, r.height),
+        frame = trunc(u32, frame),
+        _pad = 0,
+    };
+}
+
+fn set_lights(r: *render.Renderer, k: *const Crowd, lamps: bool)
+{
+    render.set_sun(
+        r,
+        normalize(f32x3(0.5, 0.8, 0.55)),
+        f32x3(1.0, 0.96, 0.9),
+        select(lamps, 0.15, 2.0),
+    );
+    if (!lamps) { render.set_light_count(r, 0); return; }
+    let h = k.height;
+    let a = data.point_light(f32x3(1.1, 0.9, 0.9) * h, 6.0 * h, f32x3(1.0, 0.6, 0.35), 12.0);
+    let b = data.point_light(f32x3(-1.2, 1.2, 0.5) * h, 6.0 * h, f32x3(0.35, 0.6, 1.0), 12.0);
+    render.set_light(r, 0, data.with_shadows(a, true));
+    render.set_light(r, 1, data.with_shadows(b, true));
+    render.set_light_count(r, 2);
+}
+
+fn headless(arena: *mem.Arena, o: *const Options, readback: bool) -> (render.Renderer, bool)
+{
+    return render.create(
+        arena,
+        {
+            width = 1920,
+            height = 1080,
+            validation = o.validation,
+            lit = true,
+            readback = readback,
+            ..
+        },
+    );
+}
+
+fn write_ppm(arena: *mem.Arena, path: []const u8, bgra: []const u32, w: u32, h: u32) -> bool
+{
+    let pixels = u64(w) * u64(h);
+    var b = str.builder(arena, 32 + pixels * 3);
+    str.append(&b, f"P6\n{w} {h}\n255\n");
+    for (i in 0..pixels)
+    {
+        str.append_byte(&b, trunc(u8, bgra[i] >> 16));
+        str.append_byte(&b, trunc(u8, bgra[i] >> 8));
+        str.append_byte(&b, trunc(u8, bgra[i]));
+    }
+    return fs.write_file(path, str.text(&b)) == fs.Error.ok;
+}
+
+fn shot(arena: *mem.Arena, o: *const Options, files: *const Files, path: []const u8) -> i32
+{
+    let (created, made) = headless(arena, o, true);
+    var r = created;
+    if (!made) { io.print("renderer: startup failed\n"); return 1; }
+    defer render.destroy(&r);
+    var pool = cpu.create_pool(arena, { threads = 0 });
+    let (crowd, ok) = make_crowd(&r, arena, &pool, files, o.count);
+    var k = crowd;
+    if (!ok) { return 1; }
+    let (made_views, views_ok) = debug.create(&r);
+    var views = made_views;
+    if (!views_ok) { return 1; }
+    defer debug.destroy(&views);
+    debug.show(&views, &r, o.view_mode);
+    render.set_quality(&r, { taa = !o.no_taa, .. });
+    let frames = max(o.frames, 4);
+    for (f in 0..frames)
+    {
+        if (!render.begin_frame(&r)) { return 1; }
+        let moves = !o.still && f + u64(o.hold) < frames;
+        advance(&k, f, select(moves, f32(1.0 / 60.0), 0.0), o.clip);
+        set_lights(&r, &k, o.lamps);
+        // (a pose that is held is not sent again: the renderer keeps it)
+        if ((moves || f == 0) && !draw(&r, &k)) { return 1; }
+        if (!render.end_frame(&r, view_at(&k, 0.5, o.far, &r, f))) { return 1; }
+    }
+    render.wait_idle(&r);
+    if (!write_ppm(arena, path, render.lit_pixels(&r), r.width, r.height)) { return 1; }
+    io.print(
+        f"{path}: frame {frames}, {k.count} character(s) of {k.vertices} vertices, {k.triangles} triangles, {k.joints} joints, {k.clips} clips; {r.stats.draws} draws\n",
+    );
+    return 0;
+}
+
+fn sort(v: []f64)
+{
+    for (i in 1..len(v))
+    {
+        let x = v[i];
+        var j = i;
+        while (j > 0 && v[j - 1] > x)
+        {
+            v[j] = v[j - 1];
+            j -= 1;
+        }
+        v[j] = x;
+    }
+}
+
+fn median(v: []f64) -> f64
+{
+    sort(v);
+    return v[len(v) / 2] / 1.0e6;
+}
+
+const BENCH_FRAMES: u64 = 200;
+const WARM: u64 = 60;
+
+fn bench_one(arena: *mem.Arena, o: *const Options, files: *const Files, count: u32) -> bool
+{
+    let (created, made) = headless(arena, o, false);
+    var r = created;
+    if (!made) { return fail("renderer", "startup failed"); }
+    defer render.destroy(&r);
+    var pool = cpu.create_pool(arena, { threads = 0 });
+    // (no characters: one that is never skinned is not drawn, so count 0 has the ground alone)
+    let (crowd, ok) = make_crowd(&r, arena, &pool, files, count);
+    var k = crowd;
+    if (!ok) { return false; }
+    let v = mem.alloc(arena, f64, BENCH_FRAMES * 7);
+    for (f in 0..WARM + BENCH_FRAMES)
+    {
+        if (!render.begin_frame(&r)) { return false; }
+        let moves = !o.still || f < 2;
+        let t0 = time.now_ns();
+        advance(&k, f, select(moves, f32(1.0 / 60.0), 0.0), o.clip);
+        let t1 = time.now_ns();
+        if (moves && !draw(&r, &k)) { return false; }
+        let t2 = time.now_ns();
+        set_lights(&r, &k, o.lamps);
+        if (!render.end_frame(&r, view_at(&k, 0.5, o.far, &r, f))) { return false; }
+        if (f < WARM) { continue; }
+        let i = f - WARM;
+        var shadow: f64 = 0.0;
+        for (p in 0..r.graph.pass_count)
+        {
+            if (r.graph.passes[p] == bitcast(u8, frame.Pass.shadow)) { shadow += r.pass_ns[p]; }
+        }
+        v[i] = f64(t1 - t0);
+        v[BENCH_FRAMES + i] = f64(t2 - t1);
+        v[BENCH_FRAMES * 2 + i] = render.pass_ns(&r, .skin);
+        v[BENCH_FRAMES * 3 + i] = render.pass_ns(&r, .gbuffer);
+        v[BENCH_FRAMES * 4 + i] = shadow;
+        v[BENCH_FRAMES * 5 + i] = r.gpu_ns;
+        v[BENCH_FRAMES * 6 + i] = f64(r.stats.draws);
+    }
+    var m: [7]f64 = undefined;
+    for (c in 0..u64(7)) { m[c] = median(v[c * BENCH_FRAMES..(c + 1) * BENCH_FRAMES]); }
+    io.print(
+        f"| {count} | {u64(count) * u64(k.vertices)} | {m[0]:.3} | {m[1]:.3} | {m[2]:.3} | {m[3]:.3} | {m[4]:.3} | {m[5]:.3} | {u64(m[6] * 1.0e6 + 0.5)} |\n",
+    );
+    return true;
+}
+
+fn run_bench(o: *const Options, files: *const Files) -> i32
+{
+    io.print("1920x1080, ms, medians of 200 frames\n\n");
+    io.print(
+        "| characters | vertices | advance (CPU) | pose + palettes (CPU) | skinning | G-buffer | sun cascades | GPU frame | draws |\n",
+    );
+    io.print("|---|---|---|---|---|---|---|---|---|\n");
+    let counts: [4]u32 = [0, 1, 100, 1000];
+    for (i in 0..4)
+    {
+        var arena = mem.arena_reserve(1 << 33);
+        defer mem.arena_release(&arena);
+        if (!bench_one(&arena, o, files, counts[i])) { return 1; }
+    }
+    return 0;
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(1 << 33);
+    defer mem.arena_release(&arena);
+    let args = os.args(&arena);
+    var o = Options{ count = 1, .. };
+    var files = Files{ .. };
+    var benchmark = false;
+    var shot_path: []const u8 = "";
+    var i: u64 = 0;
+    while (i < len(args))
+    {
+        let a = args[i];
+        i += 1;
+        if (str.equal(a, "--validation")) { o.validation = true; continue; }
+        if (str.equal(a, "--bench")) { benchmark = true; continue; }
+        if (str.equal(a, "--lamps")) { o.lamps = true; continue; }
+        if (str.equal(a, "--still")) { o.still = true; continue; }
+        if (str.equal(a, "--no-taa")) { o.no_taa = true; continue; }
+        if (str.equal(a, "--motion")) { o.view_mode = .motion; continue; }
+        if (str.equal(a, "--normals")) { o.view_mode = .world_normals; continue; }
+        if (str.equal(a, "--base-color")) { o.view_mode = .base_color; continue; }
+        if (!str.starts_with(a, "--"))
+        {
+            if (files.count < 16)
+            {
+                files.items[files.count] = a;
+                files.count += 1;
+            }
+            continue;
+        }
+        if (i == len(args)) { io.print(f"character: {a} needs a value\n"); return 1; }
+        let value = args[i];
+        i += 1;
+        if (str.equal(a, "--shot")) { shot_path = value; continue; }
+        let (n, ok) = str.parse_uint(value);
+        if (!ok) { io.print(f"character: {a}: {value} is not a number\n"); return 1; }
+        if (str.equal(a, "--count")) { o.count = trunc(u32, min(n, 4096)); continue; }
+        if (str.equal(a, "--frames")) { o.frames = n; continue; }
+        if (str.equal(a, "--hold")) { o.hold = trunc(u32, n); continue; }
+        if (str.equal(a, "--clip")) { o.clip = trunc(i32, n); continue; }
+        if (str.equal(a, "--far")) { o.far = f32(n); continue; }
+        io.print(f"character: no such option: {a}\n");
+        return 1;
+    }
+    if (files.count == 0)
+    {
+        files.count = 1;
+        files.items[0] = "samples/character/data/character.glb";
+        if (benchmark || o.count > 20) { files.items[0] = "samples/character/data/crowd.glb"; }
+    }
+    if (benchmark) { return run_bench(&o, &files); }
+    if (len(shot_path) > 0) { return shot(&arena, &o, &files, shot_path); }
+
+    let (opened, has_window) = window.open("Lane engine - character", 1600, 900);
+    var w = opened;
+    if (!has_window) { io.print("no window\n"); return 1; }
+    defer window.close(&w);
+    let (created, made) = render.create(
+        &arena,
+        {
+            width = w.width,
+            height = w.height,
+            validation = o.validation,
+            hinstance = w.instance,
+            hwnd = w.hwnd,
+            ..
+        },
+    );
+    var r = created;
+    if (!made) { io.print("renderer: startup failed\n"); return 1; }
+    defer render.destroy(&r);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let (crowd, ok) = make_crowd(&r, &arena, &pool, &files, o.count);
+    var k = crowd;
+    if (!ok) { return 1; }
+    let (made_views, views_ok) = debug.create(&r);
+    var views = made_views;
+    if (!views_ok) { return 1; }
+    defer debug.destroy(&views);
+    let (font, has_font) = render.load_font(&r, &arena, "C:\\Windows\\Fonts\\segoeui.ttf", 16.0);
+    if (!has_font) { io.print("cannot load Segoe UI\n"); return 1; }
+    var gui = ui.create(&arena, &font);
+    var gpu_profiler = profiler.State{ .. };
+
+    let start = time.now_ns();
+    var prev = start;
+    var frames: u64 = 0;
+    var angle: f32 = 0.5;
+    var orbit = false;
+    var paused = o.still;
+    var speed: f32 = 1.0;
+    var far = o.far;
+    var left_over: f32 = 0.0;
+    var step: u64 = 0;
+    var choice = u32(bitcast(u8, o.view_mode));
+    var line: [96]u8 = undefined;
+    while (window.pump(&w))
+    {
+        if (w.pressed[window.KEY_ESCAPE] && !ui.wants_keyboard(&gui)) { break; }
+        if (o.frames != 0 && frames >= o.frames) { break; }
+        if (w.width == 0 || w.height == 0)
+        {
+            window.sleep_ms(16);
+            continue;
+        }
+        if (w.resized && !render.resize(&r)) { return 1; }
+        let now = time.now_ns();
+        let dt = min(f32(f64(now - prev) / 1.0e9), 0.1);
+        prev = now;
+        if (orbit) { angle += dt * 0.4; }
+        // Steps of 1/60 s; the sample draws the last one.
+        var moved = frames == 0;
+        if (!paused) { left_over += dt; }
+        while (left_over >= 1.0 / 60.0)
+        {
+            advance(&k, step, speed / 60.0, o.clip);
+            step += 1;
+            left_over -= 1.0 / 60.0;
+            moved = true;
+        }
+
+        if (!render.begin_frame(&r)) { return 1; }
+        let t0 = time.now_ns();
+        if (moved && !draw(&r, &k)) { return 1; }
+        let pose_us = f64(time.now_ns() - t0) / 1000.0;
+        set_lights(&r, &k, o.lamps);
+        debug.show(&views, &r, bitcast(debug.ViewMode, trunc(u8, choice)));
+        ui.begin(&gui, render.canvas(&r), ui.input_of(&w, f32(f64(now - start) / 1.0e9)));
+        if (ui.begin_window(&gui, "Characters", 16.0, 16.0, 330.0, 420.0))
+        {
+            ui.label(
+                &gui,
+                fmt.buf(line[..], f"{k.count} of {k.vertices} vertices, {k.joints} joints"),
+            );
+            ui.label(
+                &gui,
+                fmt.buf(line[..], f"Plays: {anim.name_of_clip(&k.lib, k.plays[0].clip)}"),
+            );
+            ui.label(&gui, fmt.buf(line[..], f"Poses and palettes: {pose_us:.1} us"));
+            ui.label(
+                &gui,
+                fmt.buf(line[..], f"Skinning: {render.pass_ns(&r, .skin) / 1.0e6:.3} ms"),
+            );
+            ui.label(&gui, fmt.buf(line[..], f"GPU frame: {r.gpu_ns / 1.0e6:.3} ms"));
+            ui.separator(&gui);
+            ui.checkbox(&gui, "Paused", &paused);
+            ui.checkbox(&gui, "Orbit", &orbit);
+            ui.checkbox(&gui, "Lamps", &o.lamps);
+            ui.slider(&gui, "Speed", &speed, 0.0, 3.0);
+            ui.slider(&gui, "Distance", &far, 0.3, 4.0);
+            ui.radio(&gui, "Lit", &choice, u32(bitcast(u8, debug.ViewMode.lit)));
+            ui.same_line(&gui);
+            ui.radio(&gui, "Normals", &choice, u32(bitcast(u8, debug.ViewMode.world_normals)));
+            ui.same_line(&gui);
+            ui.radio(&gui, "Motion", &choice, u32(bitcast(u8, debug.ViewMode.motion)));
+            if (ui.button_active(&gui, "GPU profiler", gpu_profiler.visible))
+            {
+                gpu_profiler.visible = !gpu_profiler.visible;
+            }
+        }
+        ui.end_window(&gui);
+        profiler.draw(&gpu_profiler, &gui, &r, 356.0, 16.0);
+        ui.end(&gui);
+        if (!render.end_frame(&r, view_at(&k, angle, far, &r, frames))) { return 1; }
+        frames += 1;
+    }
+    render.wait_idle(&r);
+    io.print(f"frames: {frames}\n");
+    return 0;
+}
