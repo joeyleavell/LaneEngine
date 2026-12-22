@@ -20,6 +20,7 @@ An AI agent (Claude) designed and built this game in LaneEngine. What the engine
 7. **4,096 row updates a frame.** Enough here with only near plants moving, but it shapes what can sway.
 8. **Placing a scene is one request at a time.** The mountain takes 198, and a surface material has to be set on each part of a mesh by its own call.
 9. **Text.** Fonts load by Windows path, one size each, ASCII only.
+10. **`anim.play` keeps `looping` as the last clip left it.** After a clip that played once, every later walk froze at its last frame. The game sets it itself now; `play` taking it, or a `play_once` beside it, would close the trap. The bot missed it because `inspect` said nothing about the animation, and still pictures cannot show it. It gives the clip and its time now.
 
 ## What worked well
 

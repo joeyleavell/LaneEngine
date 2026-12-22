@@ -52,6 +52,6 @@ python tools/play.py 0123456 --leaves --raise --shots 90   # a bot walks it: whi
 python tools/editor_pipe.py quit
 ```
 
-`lane test src` runs the rules' 8 tests in about 2 s. `..\..\..\lane-out\player\player.exe Carry.lproject --package OUT` makes a folder that runs by itself.
+`lane test src` runs the rules' 9 tests in about 2 s. `..\..\..\lane-out\player\player.exe Carry.lproject --package OUT` makes a folder that runs by itself.
 
 What the engine made easy and hard is in the [tooling log](TOOLING_LOG.md).
