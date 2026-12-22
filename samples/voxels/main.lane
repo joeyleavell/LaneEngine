@@ -1,0 +1,880 @@
+// samples/voxels: the off-screen scene that rays leaving the screen are to find
+// (eng/render/voxels.lane), looked at and measured.
+//
+//   lane-out\voxels\voxels.exe [SCENE] [--view NAME] [--distances] [--validation] [--frames N]
+//       in a window: WASD, E and Q to move, the right mouse button to look; the panel has the
+//       views, the way rays cross empty space, and what each part costs on the GPU
+//   lane-out\voxels\voxels.exe [SCENE] --shot FILE.ppm [--view NAME] [--distances] [--1440p]
+//       headless: the picture after --frames N (default 48)
+//   lane-out\voxels\voxels.exe [SCENE] --bench [--validation]
+//       headless, 2560x1440: the camera at rest, walking, running and jumping; then both ways
+//       of tracing. In microseconds, and the memory.
+//
+//   SCENE  --scene room      a closed room with walls 10 cm thick and a doorway (default):
+//                            the light-leak test of the lighting to come
+//          --scene shapes    slopes, spheres, and walls from 40 cm to 2 cm thick
+//          --scene movers    --count N boxes and spheres (1000, at most 4096), all moving
+//          --scene crowd     --count N animated characters (50); --character FILE for another
+//          --model FILE      a .glb or .lasset (Sponza.glb), at --scale S
+//   NAME   lit, color, normals, levels, steps, error, rays
+//   --eye X,Y,Z --target X,Y,Z   the camera; --budget N   clusters a frame for the grids at rest
+
+import std.mem;
+import std.io;
+import std.os;
+import std.str;
+import std.fs;
+import std.fmt;
+import std.cpu;
+import std.time;
+import eng.platform.window;
+import eng.anim;
+import eng.asset;
+import eng.render;
+import eng.render.data;
+import eng.render.debug;
+import eng.render.camera;
+import eng.render.frame;
+import eng.render.profiler;
+import eng.render.shapes;
+import eng.ui;
+
+enum Kind : u8 { room, shapes, movers, crowd, model, }
+
+struct Options
+{
+    kind: Kind,
+    view: debug.ViewMode = .voxel_color,
+    method: debug.VoxelMethod = .blocks,
+    count: u32,
+    frames: u64,
+    validation: bool,
+    large: bool,    // 2560x1440 without a window
+    model: []const u8,
+    character: []const u8,
+    scale: f32 = 1.0,
+    budget: u32 = 4096,
+    eye: f32x3,
+    target: f32x3,
+    placed: bool,   // --eye was given
+}
+
+struct Mover
+{
+    row: u32,
+    at: f32x3,
+    phase: f32,
+    o: data.Object,
+}
+
+struct Show
+{
+    r: *render.Renderer,
+    arena: *mem.Arena,
+    eye: f32x3,
+    target: f32x3,
+    movers: []Mover,
+    // the crowd
+    lib: anim.Library,
+    model: u32,
+    parts: u32,
+    rows: []u32,
+    skins: []u32,
+    plays: []anim.Playback,
+    first: u32,
+    // what is added at load time
+    objects: []data.Object,
+    count: u32,
+    cube: u32,
+    sphere: u32,
+    materials: u32,
+}
+
+const WHITE: u32 = 0;
+const RED: u32 = 1;
+const GREEN: u32 = 2;
+const BLUE: u32 = 3;
+const LAMP: u32 = 4;
+const GROUND: u32 = 5;
+
+fn say(what: []const u8) -> bool
+{
+    io.print("voxels: ");
+    io.print(what);
+    io.print("\n");
+    return false;
+}
+
+fn put(s: *Show, mesh: u32, material: u32, at: f32x3, scale: f32, turn: f32x4) -> u32
+{
+    var o = data.Object{ pos_scale = f32x4(at, scale), rotation = data.pack_quat(turn), .. };
+    o.refs.mesh = trunc(u13, mesh);
+    o.refs.material = trunc(u12, s.materials + material);
+    o.refs.visible = 1;
+    s.objects[s.count] = o;
+    s.count += 1;
+    return s.count - 1;
+}
+
+const UPRIGHT: f32x4 = f32x4(0.0, 0.0, 0.0, 1.0);
+
+// A box of any sides: a mesh of its own.
+fn box(s: *Show, material: u32, at: f32x3, half: f32x3, turn: f32x4) -> bool
+{
+    let m = shapes.cube(s.arena);
+    let p = mem.alloc(s.arena, f32x3, len(m.positions));
+    for (i in 0..len(p)) { p[i] = m.positions[i] * half; }
+    let (mesh, ok) = render.add_mesh(s.r, p, m.attrs, m.indices);
+    if (ok) { put(s, mesh, material, at, 1.0, turn); }
+    return ok;
+}
+
+fn about(axis: f32x3, angle: f32) -> f32x4
+{
+    return f32x4(axis * sin(angle * 0.5), cos(angle * 0.5));
+}
+
+// The room of eng/render/shaders/voxel_scenes: 6 x 3 x 6 inside, walls 10 cm thick (half a
+// voxel), a doorway 1 wide and 2 high in its +x wall; a white block in it, and a wall outside
+// that the sun lights. Nothing but the doorway lets light in.
+fn make_room(s: *Show) -> bool
+{
+    let ok = box(s, WHITE, f32x3(0.0, -0.05, 0.0), f32x3(3.1, 0.05, 3.1), UPRIGHT)
+        && box(s, WHITE, f32x3(0.0, 3.05, 0.0), f32x3(3.1, 0.05, 3.1), UPRIGHT)
+        && box(s, RED, f32x3(-3.05, 1.5, 0.0), f32x3(0.05, 1.5, 3.1), UPRIGHT)
+        && box(s, WHITE, f32x3(0.0, 1.5, -3.05), f32x3(3.1, 1.5, 0.05), UPRIGHT)
+        && box(s, GREEN, f32x3(0.0, 1.5, 3.05), f32x3(3.1, 1.5, 0.05), UPRIGHT)
+        && box(s, WHITE, f32x3(3.05, 1.5, -1.8), f32x3(0.05, 1.5, 1.3), UPRIGHT)
+        && box(s, WHITE, f32x3(3.05, 1.5, 1.8), f32x3(0.05, 1.5, 1.3), UPRIGHT)
+        && box(s, WHITE, f32x3(3.05, 2.5, 0.0), f32x3(0.05, 0.5, 0.5), UPRIGHT)
+        && box(s, GROUND, f32x3(0.0, -0.6, 0.0), f32x3(40.0, 0.5, 40.0), UPRIGHT)
+        && box(
+            s,
+            WHITE,
+            f32x3(-1.2, 0.6, -1.2),
+            f32x3(0.6, 0.6, 0.6),
+            about(f32x3(0.0, 1.0, 0.0), 0.5),
+        )
+        && box(s, WHITE, f32x3(8.0, 1.5, 0.0), f32x3(0.2, 2.0, 4.0), UPRIGHT);
+    s.eye = f32x3(-2.6, 1.7, 2.4);
+    s.target = f32x3(1.5, 1.2, -0.6);
+    return ok;
+}
+
+fn make_shapes(s: *Show) -> bool
+{
+    if (!box(s, GROUND, f32x3(0.0, -0.5, 0.0), f32x3(60.0, 0.5, 60.0), UPRIGHT)) { return false; }
+    // slopes from 10 to 70 degrees
+    for (k in 0..u32(4))
+    {
+        let turn = about(f32x3(1.0, 0.0, 0.0), (10.0 + 20.0 * f32(k)) * 3.14159265 / 180.0);
+        if (!box(
+            s,
+            RED + k % 3,
+            f32x3(-7.0 + 2.6 * f32(k), 1.0, -4.0),
+            f32x3(1.0, 0.15, 2.0),
+            turn,
+        ))
+        {
+            return false;
+        }
+    }
+    let sizes: [5]f32 = [0.15, 0.3, 0.6, 1.1, 2.0];
+    var x: f32 = -6.5;
+    for (k in 0..u32(5))
+    {
+        put(s, s.sphere, k % 4, f32x3(x + sizes[k], sizes[k], 1.0), sizes[k], UPRIGHT);
+        x += 2.0 * sizes[k] + 0.7;
+    }
+    // walls, each thinner than the one before
+    let thick: [5]f32 = [0.4, 0.2, 0.1, 0.05, 0.02];
+    for (k in 0..u32(5))
+    {
+        if (!box(
+            s,
+            k % 4,
+            f32x3(4.6 + 0.9 * f32(k), 1.0, -4.0 + 0.013 * f32(k)),
+            f32x3(thick[k] * 0.5, 1.0, 1.6),
+            UPRIGHT,
+        ))
+        {
+            return false;
+        }
+    }
+    put(s, s.cube, LAMP, f32x3(2.0, 3.2, -6.5), 0.5, about(normalize(f32x3(1.0, 1.0, 0.0)), 0.8));
+    s.eye = f32x3(-1.0, 3.6, 9.5);
+    s.target = f32x3(0.2, 0.7, -2.0);
+    return true;
+}
+
+fn make_movers(s: *Show, n: u32) -> bool
+{
+    if (!box(s, GROUND, f32x3(0.0, -0.5, 0.0), f32x3(120.0, 0.5, 120.0), UPRIGHT)) { return false; }
+    s.movers = mem.alloc(s.arena, Mover, u64(n));
+    var side: u32 = 1;
+    while (side * side < n) { side += 1; }
+    for (k in 0..n)
+    {
+        let at = f32x3(
+            (f32(k % side) - f32(side) * 0.5) * 1.8,
+            1.2,
+            (f32(k / side) - f32(side) * 0.5) * 1.8,
+        );
+        let mesh = select(k % 3 == 0, s.sphere, s.cube);
+        let row = put(s, mesh, k % 5, at, 0.3 + 0.1 * f32(k % 4), UPRIGHT);
+        s.movers[k] = { row = row, at = at, phase = f32(k) * 0.77, o = s.objects[row] };
+    }
+    s.eye = f32x3(0.0, 9.0, 22.0);
+    s.target = f32x3(0.0, 0.0, 0.0);
+    return true;
+}
+
+fn load(s: *Show, path: []const u8) -> (asset.Asset, bool)
+{
+    if (str.ends_with(path, ".lasset"))
+    {
+        let (a, e, why) = asset.load(s.arena, path);
+        if (e != asset.Error.ok) { say(why); }
+        return (a, e == asset.Error.ok);
+    }
+    var pool = cpu.create_pool(s.arena, { threads = 0 });
+    let l = asset.load_or_convert(s.arena, &pool, path);
+    if (!l.ok) { say(l.message); }
+    return (l.asset, l.ok);
+}
+
+// Characters in a square, each a little into its own clip.
+fn make_crowd(s: *Show, path: []const u8, n: u32) -> bool
+{
+    if (!box(s, GROUND, f32x3(0.0, -0.5, 0.0), f32x3(120.0, 0.5, 120.0), UPRIGHT)) { return false; }
+    let (a, ok) = load(s, path);
+    if (!ok) { return false; }
+    s.lib = anim.make(s.arena, { keys = 1 << 20, tracks = 1 << 16, .. });
+    s.model = anim.add_model(&s.lib, &a.anim);
+    if (s.model == anim.NONE) { return say("the character has no skeleton"); }
+    let (first_mesh, first_material, added) = render.add_asset(s.r, &a);
+    if (!added) { return false; }
+    var side: u32 = 1;
+    while (side * side < n) { side += 1; }
+    s.rows = mem.alloc(s.arena, u32, u64(n) * len(a.instances));
+    s.skins = mem.alloc(s.arena, u32, len(a.instances));
+    s.first = s.count;
+    for (c in 0..n)
+    {
+        s.parts = 0;
+        for (i in 0..len(a.instances))
+        {
+            let inst = a.instances[i];
+            let m = a.meshes[inst.mesh];
+            if (m.skin == 0) { continue; }
+            let (row, made) = render.add_skinned(s.r, first_mesh + inst.mesh);
+            if (!made) { return say("out of skinned meshes"); }
+            let at = f32x3(
+                (f32(c % side) - f32(side - 1) * 0.5) * 1.6,
+                0.0,
+                (f32(c / side) - f32(side - 1) * 0.5) * 1.6,
+            );
+            let k = put(s, row, 0, inst.pos_scale.xyz + at, inst.pos_scale.w, UPRIGHT);
+            s.objects[k].rotation = inst.rotation;
+            s.objects[k].refs.material = trunc(u12, first_material + inst.material);
+            s.rows[k - s.first] = row;
+            s.skins[s.parts] = s.lib.models[s.model].first_skin + m.skin - 1;
+            s.parts += 1;
+        }
+    }
+    s.plays = mem.alloc(s.arena, anim.Playback, u64(n));
+    for (c in 0..n)
+    {
+        s.plays[c] = { .. };
+        if (s.lib.clip_count > 0)
+        {
+            anim.play(&s.plays[c], anim.clip_of(&s.lib, c % s.lib.clip_count), 0.0);
+            s.plays[c].time = f32(c % 17) * 0.11;
+        }
+    }
+    io.print(
+        f"{n} characters of {a.header.index_count / 3} triangles, {a.header.vertex_count} vertices, {s.parts} meshes\n",
+    );
+    s.eye = f32x3(0.0, 3.2, 1.6 * f32(side) * 0.5 + 4.0);
+    s.target = f32x3(0.0, 0.8, 0.0);
+    return s.parts > 0;
+}
+
+fn make(s: *Show, o: *const Options) -> bool
+{
+    let r = s.r;
+    s.objects = mem.alloc(s.arena, data.Object, 65536);
+    let c = shapes.cube(s.arena);
+    let b = shapes.sphere(s.arena, 24, 48);
+    let (cube, ok1) = render.add_mesh(r, c.positions, c.attrs, c.indices);
+    let (sphere, ok2) = render.add_mesh(r, b.positions, b.attrs, b.indices);
+    s.cube = cube;
+    s.sphere = sphere;
+    var lamp = data.material(f32x4(0.8, 0.8, 0.8, 1.0), 0.6, 0.0);
+    lamp.surface.emissive = data.pack_rgb9e5(f32x3(6000.0, 3000.0, 900.0));
+    let mats = [
+        data.material(f32x4(0.8, 0.8, 0.78, 1.0), 0.8, 0.0),
+        data.material(f32x4(0.75, 0.12, 0.08, 1.0), 0.8, 0.0),
+        data.material(f32x4(0.12, 0.55, 0.14, 1.0), 0.8, 0.0),
+        data.material(f32x4(0.1, 0.22, 0.7, 1.0), 0.8, 0.0),
+        lamp,
+        data.material(f32x4(0.32, 0.33, 0.35, 1.0), 0.9, 0.0),
+    ];
+    let (first, ok3) = render.add_materials(r, mats[..]);
+    s.materials = first;
+    if (!ok1 || !ok2 || !ok3) { return false; }
+    var made = false;
+    switch (o.kind)
+    {
+        case .room: { made = make_room(s); }
+        case .shapes: { made = make_shapes(s); }
+        case .movers: { made = make_movers(s, select(o.count == 0, u32(1000), o.count)); }
+        case .crowd:
+        {
+            made = make_crowd(s, o.character, select(o.count == 0, u32(50), o.count));
+        }
+        case .model:
+        {
+            let (a, loaded) = load(s, o.model);
+            if (!loaded) { return false; }
+            let (mesh, material, added) = render.add_asset(r, &a);
+            if (!added) { return false; }
+            let place = f32x4(0.0, 0.0, 0.0, o.scale);
+            let (_, placed) = render.add_instances(r, s.arena, &a, mesh, material, place);
+            io.print(f"{a.header.index_count / 3} triangles, {a.header.instance_count} objects\n");
+            let bounds = a.header.bounds * o.scale;
+            s.target = bounds.xyz;
+            s.eye = bounds.xyz + f32x3(0.0, 0.0, bounds.w * 1.2);
+            made = placed;
+        }
+    }
+    if (o.placed) { s.eye = o.eye; s.target = o.target; }
+    render.set_sun(r, normalize(f32x3(0.75, 0.55, 0.3)), f32x3(1.0, 0.96, 0.9), 2.0);
+    if (!made) { return false; }
+    if (s.count == 0) { return true; }
+    // (the movers' rows are what they were put at: nothing was added before them)
+    let (_, placed) = render.add_objects(r, s.objects[0..u64(s.count)]);
+    return placed;
+}
+
+// Between begin_frame and end_frame: what moves, at `t` seconds.
+fn animate(s: *Show, t: f32, dt: f32) -> bool
+{
+    for (k in 0..len(s.movers))
+    {
+        let m = &s.movers[k];
+        let a = t * 1.3 + m.phase;
+        m.o.pos_scale = f32x4(
+            m.at + f32x3(cos(a) * 0.7, sin(a * 1.7) * 0.4, sin(a) * 0.7),
+            m.o.pos_scale.w,
+        );
+        m.o.rotation = data.pack_quat(about(normalize(f32x3(0.3, 1.0, 0.2)), a));
+        if (!render.set_object(s.r, m.row, m.o)) { return false; }
+    }
+    if (len(s.plays) == 0) { return true; }
+    if (!render.use_library(s.r, &s.lib)) { return false; }
+    for (c in 0..trunc(u32, len(s.plays)))
+    {
+        anim.advance(&s.plays[c], dt);
+        var skin = anim.NONE;
+        var pose: u32 = 0;
+        for (p in 0..s.parts)
+        {
+            if (s.skins[p] != skin)
+            {
+                skin = s.skins[p];
+                let (id, ok) = render.pose(s.r, &s.lib, s.model, skin, &s.plays[c]);
+                if (!ok) { return false; }
+                pose = id;
+            }
+            let i = c * s.parts + p;
+            if (!render.skin(s.r, s.rows[i], pose, s.first + i, false)) { return false; }
+        }
+    }
+    return true;
+}
+
+fn view_of(r: *const render.Renderer, eye: f32x3, target: f32x3, frame: u64) -> data.View
+{
+    return {
+        view_proj = camera.perspective(1.05, f32(r.width) / f32(r.height), 0.05)
+            * camera.look_at(eye, target, f32x3(0.0, 1.0, 0.0)),
+        camera_pos = f32x4(eye, 1.0),
+        size = u32x2(r.width, r.height),
+        frame = trunc(u32, frame),
+        _pad = 0,
+    };
+}
+
+fn write_ppm(arena: *mem.Arena, path: []const u8, bgra: []const u32, w: u32, h: u32) -> bool
+{
+    let pixels = u64(w) * u64(h);
+    var b = str.builder(arena, 32 + pixels * 3);
+    str.append(&b, f"P6\n{w} {h}\n255\n");
+    for (i in 0..pixels)
+    {
+        str.append_byte(&b, trunc(u8, bgra[i] >> 16));
+        str.append_byte(&b, trunc(u8, bgra[i] >> 8));
+        str.append_byte(&b, trunc(u8, bgra[i]));
+    }
+    return fs.write_file(path, str.text(&b)) == fs.Error.ok;
+}
+
+fn headless(arena: *mem.Arena, o: *const Options, readback: bool) -> (render.Renderer, bool)
+{
+    return render.create(
+        arena,
+        {
+            width = select(o.large, u32(2560), u32(1920)),
+            height = select(o.large, u32(1440), u32(1080)),
+            validation = o.validation,
+            lit = true,
+            readback = readback,
+            ..
+        },
+    );
+}
+
+fn shot(arena: *mem.Arena, o: *const Options, path: []const u8) -> i32
+{
+    let (made, ok) = headless(arena, o, true);
+    var r = made;
+    if (!ok) { return 1; }
+    defer render.destroy(&r);
+    var s = Show{ r = &r, arena = arena, .. };
+    if (!make(&s, o)) { return 1; }
+    let (made_views, views_ok) = debug.create(&r);
+    var views = made_views;
+    if (!views_ok) { return 1; }
+    defer debug.destroy(&views);
+    views.method = o.method;
+    render.set_voxel_scene(&r, { budget = o.budget, .. });
+    let frames = select(o.frames == 0, u64(48), o.frames);
+    for (k in 0..frames)
+    {
+        if (!render.begin_frame(&r)) { return 1; }
+        if (!animate(&s, f32(k) / 60.0, 1.0 / 60.0)) { return 1; }
+        debug.show(&views, &r, o.view);
+        if (!render.end_frame(&r, view_of(&r, s.eye, s.target, k))) { return 1; }
+    }
+    render.wait_idle(&r);
+    if (!write_ppm(arena, path, render.lit_pixels(&r), r.width, r.height)) { return 1; }
+    io.print(f"{path}: view {f64(render.pass_ns(&r, .view)) / 1.0e3:.0} us\n");
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// The measurements
+
+const PARTS: u32 = 5;
+
+struct Row
+{
+    // plan, at rest, distances, moving, trace, and the first three together
+    us: [6]f64,      // medians of the frames in which the grids at rest did nothing,
+    busy: [6]f64,    // and of those in which they filled bricks;
+    high: [6]f64,    // these, their 90th percentile (higher ones are other programs' doing)
+    share: f64,      // of the frames, those busy
+    clusters: u32,   // the most in a frame
+}
+
+fn sorted(v: []f64)
+{
+    for (i in 1..len(v))
+    {
+        let x = v[i];
+        var k = i;
+        while (k > 0 && v[k - 1] > x) { v[k] = v[k - 1]; k -= 1; }
+        v[k] = x;
+    }
+}
+
+enum Walk : u8 { rest, walking, running, jumping, }
+
+fn camera_at(s: *const Show, w: Walk, k: u32) -> f32x3
+{
+    let ahead = normalize(s.target - s.eye) * f32x3(1.0, 0.0, 1.0);
+    switch (w)
+    {
+        case .rest: { return s.eye; }
+        // there and back, so that the scene stays around it
+        case .walking: { return s.eye + ahead * (1.5 / 60.0 * f32(k)); }
+        case .running: { return s.eye + ahead * (10.0 / 60.0 * f32(k)); }
+        case .jumping: { return s.eye + ahead * select((k / 40) % 2 == 0, 0.0, 60.0); }
+    }
+}
+
+const FRAMES: u32 = 240;
+
+fn measure(
+    s: *Show,
+    views: *debug.Views,
+    clock: *u64,
+    w: Walk,
+    view: debug.ViewMode,
+    method: debug.VoxelMethod,
+) -> (Row, bool)
+{
+    let r = s.r;
+    var row = Row{ .. };
+    let idle = mem.alloc(s.arena, f64, u64((PARTS + 1) * FRAMES));
+    let busy = mem.alloc(s.arena, f64, u64((PARTS + 1) * FRAMES));
+    let warm: u32 = 60;   // frames to settle
+    var n: u32 = 0;
+    var b: u32 = 0;
+    for (k in 0..FRAMES + warm)
+    {
+        if (!render.begin_frame(r)) { return (row, false); }
+        if (k >= warm && r.timings_ready)
+        {
+            var one: [6]f64 = [
+                render.pass_ns(r, .voxel_plan) / 1.0e3,
+                render.pass_ns(r, .voxel_still) / 1.0e3,
+                render.pass_ns(r, .voxel_distance) / 1.0e3,
+                render.pass_ns(r, .voxel_moving) / 1.0e3,
+                render.pass_ns(r, .view) / 1.0e3,
+                0.0,
+            ];
+            one[5] = one[0] + one[1] + one[2];
+            let st = render.voxel_stats(r);
+            row.clusters = max(row.clusters, st.clusters);
+            let to = select(st.active != 0, busy, idle);
+            let at = select(st.active != 0, b, n);
+            for (p in 0..PARTS + 1) { to[p * FRAMES + at] = one[p]; }
+            if (st.active != 0) { b += 1; } else { n += 1; }
+        }
+        slice(clock, 1)[0] += 1;
+        let at = slice(clock, 1)[0];
+        if (!animate(s, f32(at) / 60.0, 1.0 / 60.0)) { return (row, false); }
+        views.method = method;
+        debug.show(views, r, view);
+        let eye = camera_at(s, w, select(k >= warm, k - warm, u32(0)));
+        let ahead = s.target - s.eye;
+        if (!render.end_frame(r, view_of(r, eye, eye + ahead, at))) { return (row, false); }
+    }
+    for (p in 0..PARTS + 1)
+    {
+        let a = idle[p * FRAMES..p * FRAMES + n];
+        let c = busy[p * FRAMES..p * FRAMES + b];
+        sorted(a);
+        sorted(c);
+        if (n > 0) { row.us[p] = a[n / 2]; }
+        if (b > 0) { row.busy[p] = c[b / 2]; row.high[p] = c[b * 9 / 10]; }
+    }
+    row.share = f64(b) / f64(max(n + b, u32(1)));
+    return (row, true);
+}
+
+fn run_bench(arena: *mem.Arena, o: *const Options) -> i32
+{
+    var large = slice(o, 1)[0];
+    large.large = true;
+    let (made, ok) = headless(arena, &large, false);
+    var r = made;
+    if (!ok) { return 1; }
+    defer render.destroy(&r);
+    var s = Show{ r = &r, arena = arena, .. };
+    if (!make(&s, o)) { return 1; }
+    let (made_views, views_ok) = debug.create(&r);
+    var views = made_views;
+    if (!views_ok) { return 1; }
+    defer debug.destroy(&views);
+    render.set_voxel_scene(&r, { budget = o.budget, .. });
+    var clock: u64 = 0;
+    let names: [4][]const u8 = ["At rest", "Walking, 1.5 m/s", "Running, 10 m/s", "Jumping 60 m"];
+    io.print("GPU, us. Frames that fill bricks at rest: median / 90th percentile\n");
+    io.print(
+        "| camera | such frames | what changed | grids at rest | distances | the three | most clusters | moving grids, every frame |\n",
+    );
+    io.print("|---|---|---|---|---|---|---|---|\n");
+    for (k in 0..u32(4))
+    {
+        let (m, good) = measure(
+            &s,
+            &views,
+            &clock,
+            bitcast(Walk, trunc(u8, k)),
+            .voxel_color,
+            .distances,
+        );
+        if (!good) { return 1; }
+        io.print(
+            f"| {names[k]} | {m.share * 100.0:.0}% | {m.busy[0]:.0} / {m.high[0]:.0} | {m.busy[1]:.0} / {m.high[1]:.0} | {m.busy[2]:.0} / {m.high[2]:.0} | {m.busy[5]:.0} / {m.high[5]:.0} | {m.clusters} | {m.us[3]:.0} |\n",
+        );
+        if (k == 0)
+        {
+            io.print(
+                f"| - with nothing to fill | | {m.us[0]:.0} | {m.us[1]:.0} | {m.us[2]:.0} | {m.us[5]:.0} | | |\n",
+            );
+        }
+    }
+    let st = render.voxel_stats(&r);
+    io.print(
+        f"\nmoving: {st.moving} clusters, {st.moving_tiles} tiles; dropped {st.dropped}; {f64(render.voxel_bytes(&r)) / 1048576.0:.1} MiB\n",
+    );
+    io.print("\nTracing 2560x1440, a ray a pixel, us\n");
+    io.print("| rays | plain voxels | distances |\n|---|---|---|\n");
+    let views_of: [2]debug.ViewMode = [.voxel_color, .voxel_rays];
+    let rays: [2][]const u8 = ["camera", "random, from surfaces"];
+    for (k in 0..u32(2))
+    {
+        let (a, ok1) = measure(&s, &views, &clock, .rest, views_of[k], .blocks);
+        let (b, ok2) = measure(&s, &views, &clock, .rest, views_of[k], .distances);
+        if (!ok1 || !ok2) { return 1; }
+        io.print(f"| {rays[k]} | {a.us[4]:.0} | {b.us[4]:.0} |\n");
+    }
+    render.wait_idle(&r);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+
+fn parse_point(text: []const u8) -> f32x3
+{
+    var p = f32x3(0.0);
+    var start: u64 = 0;
+    for (k in u32(0)..3)
+    {
+        var end = start;
+        while (end < len(text) && text[end] != ',') { end += 1; }
+        let (x, ok) = str.parse_float(text[start..end]);
+        if (ok) { p[k] = f32(x); }
+        start = min(end + 1, len(text));
+    }
+    return p;
+}
+
+struct Named
+{
+    name: []const u8,
+    label: []const u8,
+    mode: debug.ViewMode,
+}
+
+const VIEWS: [7]Named = [
+    { name = "lit", label = "Lit", mode = .lit },
+    { name = "color", label = "Color", mode = .voxel_color },
+    { name = "normals", label = "Normals", mode = .voxel_normals },
+    { name = "levels", label = "Grid level", mode = .voxel_levels },
+    { name = "steps", label = "Steps", mode = .voxel_steps },
+    { name = "error", label = "Error", mode = .voxel_error },
+    { name = "rays", label = "Bounce rays", mode = .voxel_rays },
+];
+
+fn parse(args: []const []const u8, o: *Options, shot_path: *[]const u8, benchmark: *bool) -> bool
+{
+    var i: u64 = 0;
+    while (i < len(args))
+    {
+        let a = args[i];
+        i += 1;
+        if (str.equal(a, "--validation")) { o.validation = true; continue; }
+        if (str.equal(a, "--distances")) { o.method = .distances; continue; }
+        if (str.equal(a, "--1440p")) { o.large = true; continue; }
+        if (str.equal(a, "--bench")) { slice(benchmark, 1)[0] = true; continue; }
+        if (i == len(args)) { return say("an option needs a value, or there is no such option"); }
+        let value = args[i];
+        i += 1;
+        if (str.equal(a, "--shot")) { slice(shot_path, 1)[0] = value; continue; }
+        if (str.equal(a, "--character")) { o.character = value; continue; }
+        if (str.equal(a, "--model")) { o.model = value; o.kind = .model; continue; }
+        if (str.equal(a, "--eye")) { o.eye = parse_point(value); o.placed = true; continue; }
+        if (str.equal(a, "--target")) { o.target = parse_point(value); continue; }
+        if (str.equal(a, "--view"))
+        {
+            var found = false;
+            for (k in 0..len(VIEWS))
+            {
+                if (str.equal(value, VIEWS[k].name)) { o.view = VIEWS[k].mode; found = true; }
+            }
+            if (!found) { return say("--view lit|color|normals|levels|steps|error|rays"); }
+            continue;
+        }
+        if (str.equal(a, "--scene"))
+        {
+            if (str.equal(value, "room"))
+            {
+                o.kind = .room;
+            }
+            else if (str.equal(value, "shapes"))
+            {
+                o.kind = .shapes;
+            }
+            else if (str.equal(value, "movers"))
+            {
+                o.kind = .movers;
+            }
+            else if (str.equal(value, "crowd"))
+            {
+                o.kind = .crowd;
+            }
+            else
+            {
+                return say("--scene room|shapes|movers|crowd");
+            }
+            continue;
+        }
+        let (x, ok) = str.parse_float(value);
+        if (!ok) { return say("a number is missing, or there is no such option"); }
+        if (str.equal(a, "--scale"))
+        {
+            o.scale = f32(x);
+        }
+        else if (str.equal(a, "--count"))
+        {
+            o.count = min(u32(x), data.MAX_UPDATES);
+        }
+        else if (str.equal(a, "--frames"))
+        {
+            o.frames = u64(x);
+        }
+        else if (str.equal(a, "--budget"))
+        {
+            o.budget = u32(x);
+        }
+        else
+        {
+            return say("no such option");
+        }
+    }
+    return true;
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(1 << 33);
+    defer mem.arena_release(&arena);
+    var o = Options{ kind = .room, character = "samples/character/data/character.glb", .. };
+    var shot_path: []const u8 = "";
+    var benchmark = false;
+    if (!parse(os.args(&arena), &o, &shot_path, &benchmark)) { return 2; }
+    if (benchmark) { return run_bench(&arena, &o); }
+    if (len(shot_path) > 0) { return shot(&arena, &o, shot_path); }
+
+    let (opened, has_window) = window.open("Lane engine - voxels", 1600, 900);
+    var w = opened;
+    if (!has_window) { io.print("no window\n"); return 1; }
+    defer window.close(&w);
+    let (created, made) = render.create(
+        &arena,
+        {
+            width = w.width,
+            height = w.height,
+            validation = o.validation,
+            hinstance = w.instance,
+            hwnd = w.hwnd,
+            lit = true,
+            ..
+        },
+    );
+    var r = created;
+    if (!made) { io.print("renderer: startup failed\n"); return 1; }
+    defer render.destroy(&r);
+    var s = Show{ r = &r, arena = &arena, .. };
+    if (!make(&s, &o)) { return 1; }
+    let (made_views, views_ok) = debug.create(&r);
+    var views = made_views;
+    if (!views_ok) { return 1; }
+    defer debug.destroy(&views);
+    let (font, has_font) = render.load_font(&r, &arena, "C:\\Windows\\Fonts\\segoeui.ttf", 16.0);
+    if (!has_font) { io.print("cannot load Segoe UI\n"); return 1; }
+    var gui = ui.create(&arena, &font);
+    var gpu_profiler = profiler.State{ .. };
+    let start = time.now_ns();
+    var prev = start;
+    var frames: u64 = 0;
+    var t: f32 = 0.0;
+    var paused = false;
+    var by_distance = o.method == .distances;
+    var choice = u32(bitcast(u8, o.view));
+    var ahead = normalize(s.target - s.eye);
+    var eye = s.eye;
+    var line: [128]u8 = undefined;
+    while (window.pump(&w))
+    {
+        if (w.pressed[window.KEY_ESCAPE] && !ui.wants_keyboard(&gui)) { break; }
+        if (o.frames != 0 && frames >= o.frames) { break; }
+        if (w.width == 0 || w.height == 0) { window.sleep_ms(16); continue; }
+        if (w.resized && !render.resize(&r)) { return 1; }
+        let now = time.now_ns();
+        let dt = min(f32(f64(now - prev) / 1.0e9), 0.1);
+        prev = now;
+        let look = w.buttons[window.MOUSE_RIGHT];
+        if (look != w.mouse_locked) { window.lock_mouse(&w, look); }
+        var right = normalize(cross(ahead, f32x3(0.0, 1.0, 0.0)));
+        if (look)
+        {
+            let up = cross(right, ahead);
+            let to = ahead + right * (f32(w.motion.x) * 0.003) - up * (f32(w.motion.y) * 0.003);
+            if (abs(normalize(to).y) < 0.99) { ahead = normalize(to); }
+            right = normalize(cross(ahead, f32x3(0.0, 1.0, 0.0)));
+        }
+        let go = dt * select(w.down[window.KEY_SHIFT], 20.0, 4.0);
+        if (w.down['W']) { eye += ahead * go; }
+        if (w.down['S']) { eye -= ahead * go; }
+        if (w.down['D']) { eye += right * go; }
+        if (w.down['A']) { eye -= right * go; }
+        if (w.down['E']) { eye.y += go; }
+        if (w.down['Q']) { eye.y -= go; }
+        if (!render.begin_frame(&r)) { return 1; }
+        let step = select(paused, 0.0, dt);
+        t += step;
+        if (!animate(&s, t, step)) { return 1; }
+        views.method = select(by_distance, debug.VoxelMethod.distances, debug.VoxelMethod.blocks);
+        render.set_voxel_scene(&r, { budget = o.budget, .. });
+        debug.show(&views, &r, bitcast(debug.ViewMode, trunc(u8, choice)));
+        ui.begin(&gui, render.canvas(&r), ui.input_of(&w, f32(f64(now - start) / 1.0e9)));
+        if (ui.begin_window(&gui, "Off-screen scene", 16.0, 16.0, 330.0, 470.0))
+        {
+            for (k in 0..len(VIEWS))
+            {
+                ui.radio(&gui, VIEWS[k].label, &choice, u32(bitcast(u8, VIEWS[k].mode)));
+            }
+            ui.checkbox(&gui, "Trace the distances", &by_distance);
+            ui.checkbox(&gui, "Paused", &paused);
+            ui.separator(&gui);
+            let st = render.voxel_stats(&r);
+            let us: f64 = 1.0e-3;
+            ui.label(
+                &gui,
+                fmt.buf(line[..], f"What changed: {render.pass_ns(&r, .voxel_plan) * us:.0} us"),
+            );
+            ui.label(
+                &gui,
+                fmt.buf(
+                    line[..],
+                    f"At rest: {render.pass_ns(&r, .voxel_still) * us:.0} us, {st.clusters} clusters",
+                ),
+            );
+            ui.label(
+                &gui,
+                fmt.buf(line[..], f"Distances: {render.pass_ns(&r, .voxel_distance) * us:.0} us"),
+            );
+            ui.label(
+                &gui,
+                fmt.buf(
+                    line[..],
+                    f"Moving: {render.pass_ns(&r, .voxel_moving) * us:.0} us, {st.moving} clusters",
+                ),
+            );
+            ui.label(&gui, fmt.buf(line[..], f"Tracing: {render.pass_ns(&r, .view) * us:.0} us"));
+            ui.label(&gui, fmt.buf(line[..], f"Bricks waiting: {st.waiting}"));
+            ui.label(
+                &gui,
+                fmt.buf(line[..], f"Memory: {f64(render.voxel_bytes(&r)) / 1048576.0:.1} MiB"),
+            );
+            if (ui.button_active(&gui, "GPU profiler", gpu_profiler.visible))
+            {
+                gpu_profiler.visible = !gpu_profiler.visible;
+            }
+        }
+        ui.end_window(&gui);
+        profiler.draw(&gpu_profiler, &gui, &r, 356.0, 16.0);
+        ui.end(&gui);
+        if (!render.end_frame(&r, view_of(&r, eye, eye + ahead, frames))) { return 1; }
+        frames += 1;
+    }
+    render.wait_idle(&r);
+    io.print(f"frames: {frames}\n");
+    return 0;
+}
