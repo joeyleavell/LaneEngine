@@ -1,0 +1,272 @@
+// --stress: every character in its own pose, and with a skeleton of its own.
+//
+// 1. eng.anim alone, into plain memory. "Shared": the characters are copies of one model, which
+//    are sampled a SIMD lane each. "Own": each has a skeleton, skins and clips of its own in the
+//    library, so each is sampled by itself and reads keys nobody else does.
+// 2. The renderer, as --bench but to its limits (4,096 skinned meshes, 2,097,152 vertices).
+// 3. eng.scene: an entity with an animator each, as games have them.
+
+import eng.scene;
+
+const STRESS_FRAMES: u64 = 120;
+const STRESS_WARM: u64 = 20;
+
+fn percentile(sorted: []const f64, p: u64) -> f64
+{
+    return sorted[len(sorted) * p / 100] / 1.0e6;
+}
+
+// A time of its own for each character: the golden ratio spreads them evenly.
+fn own_time(i: u32, duration: f32) -> f32
+{
+    let x = f64(i) * 0.6180339887498949;
+    return f32(x - floor(x)) * duration;
+}
+
+// Room for `n` copies of a file's animation.
+fn library_of(arena: *mem.Arena, s: *const anim.Source, n: u32) -> anim.Library
+{
+    let m = n + 1;
+    return anim.make(
+        arena,
+        {
+            models = m,
+            joints = m * trunc(u32, len(s.joints)),
+            skins = m * trunc(u32, len(s.skins)),
+            skin_joints = m * trunc(u32, len(s.skin_joints)),
+            clips = m * trunc(u32, len(s.clips)),
+            tracks = m * trunc(u32, len(s.tracks)),
+            keys = m * trunc(u32, max(len(s.rotations), len(s.vectors)) + 1),
+            name_bytes = m * trunc(u32, len(s.names)),
+        },
+    );
+}
+
+fn stress_anim(a: *const asset.Asset, count: u32, own: bool) -> bool
+{
+    var arena = mem.arena_reserve(1 << 34);
+    defer mem.arena_release(&arena);
+    let models = select(own, count, u32(1));
+    var l = library_of(&arena, &a.anim, models);
+    for (_ in 0..models)
+    {
+        if (anim.add_model(&l, &a.anim) == anim.NONE) { return fail("library", "out of room"); }
+    }
+    let kind = l.models[0];
+    let joints = u64(kind.joints);
+    let skin_joints = u64(l.skins[0].count);
+    let plays = mem.alloc(&arena, anim.Playback, u64(count));
+    let samples = mem.alloc(&arena, anim.Sample, u64(count));
+    let work = mem.alloc(&arena, f32, anim.work_size(kind.joints));
+    // (as the scene does: a batch at a time, so the poses stay in the cache)
+    let poses = mem.alloc(&arena, anim.Mat, 32 * joints);
+    let rows = mem.alloc(&arena, f32x4, u64(count) * skin_joints * 3);
+    for (i in 0..count)
+    {
+        let own_clips = l.models[select(own, i, u32(0))];
+        let c = own_clips.first_clip + i % max(own_clips.clips, 1);
+        plays[i] = { .. };
+        anim.play(&plays[i], anim.clip_of(&l, c), 0.0);
+        plays[i].time = own_time(i, plays[i].duration);
+    }
+    let pose_ns = mem.alloc(&arena, f64, STRESS_FRAMES);
+    let palette_ns = mem.alloc(&arena, f64, STRESS_FRAMES);
+    let all_ns = mem.alloc(&arena, f64, STRESS_FRAMES);
+    var sum: f32 = 0.0;
+    for (f in 0..STRESS_WARM + STRESS_FRAMES)
+    {
+        var posing: u64 = 0;
+        var writing: u64 = 0;
+        let t0 = time.now_ns();
+        for (i in 0..count) { anim.advance(&plays[i], 1.0 / 60.0); }
+        let step = select(own, u32(1), u32(32));
+        var i: u32 = 0;
+        while (i < count)
+        {
+            let n = min(step, count - i);
+            let m = select(own, i, u32(0));
+            let t1 = time.now_ns();
+            anim.pose_models(&l, m, plays[i..i + n], samples[i..i + n], work, poses);
+            let t2 = time.now_ns();
+            for (c in i..i + n)
+            {
+                let at = u64(c) * skin_joints * 3;
+                let from = u64(c - i) * joints;
+                let box = anim.palette(
+                    &l,
+                    l.models[m].first_skin,
+                    poses[from..from + joints],
+                    rows[at..at + skin_joints * 3],
+                );
+                sum += box.hi.y;
+            }
+            let t3 = time.now_ns();
+            posing += t2 - t1;
+            writing += t3 - t2;
+            i += n;
+        }
+        let t4 = time.now_ns();
+        if (f < STRESS_WARM) { continue; }
+        pose_ns[f - STRESS_WARM] = f64(posing);
+        palette_ns[f - STRESS_WARM] = f64(writing);
+        all_ns[f - STRESS_WARM] = f64(t4 - t0);
+    }
+    sort(pose_ns);
+    sort(palette_ns);
+    sort(all_ns);
+    let whole = percentile(all_ns, 50);
+    let name: []const u8 = select(own, "own", "shared");
+    io.print(
+        f"| {count} | {name} | {u64(count) * joints} | {percentile(pose_ns, 50):.3} | {percentile(palette_ns, 50):.3} | {whole:.3} | {percentile(all_ns, 95):.3} | {whole * 1000.0 / f64(count):.2} |\n",
+    );
+    return sum == sum;   // (keeps the boxes)
+}
+
+// `count` characters as entities. `own`: each of an asset of its own. `clip`: they play this
+// file's clip (matched to their joints by name) instead of the model's.
+fn stress_scene(
+    o: *const Options,
+    a: *const asset.Asset,
+    clip: *const asset.Asset,
+    count: u32,
+    own: bool,
+    from_file: bool,
+) -> bool
+{
+    var arena = mem.arena_reserve(1 << 34);
+    defer mem.arena_release(&arena);
+    let (created, made) = headless(&arena, o, false);
+    var r = created;
+    if (!made) { return fail("renderer", "startup failed"); }
+    defer render.destroy(&r);
+    let assets = select(own, count, u32(1));
+    var w = scene.create(&arena, { max_assets = assets + 8, .. });
+    if (!scene.bind_render(&w, &r, &arena)) { return fail("scene", "no render rows"); }
+    var file: u32 = 0;
+    if (from_file)
+    {
+        file = scene.add_clip_file(&w, "clip.fbx");
+        if (!scene.load_animation(&w, file, clip)) { return fail("clip file", "no clip"); }
+    }
+    var id: u32 = 0;
+    for (i in 0..count)
+    {
+        if (i < assets)
+        {
+            var path: [32]u8 = undefined;
+            let (made_id, ok) = scene.mount_asset(&w, &r, fmt.buf(path[..], f"rig_{i}.glb"), a);
+            if (!ok) { return fail("scene", "out of room for models"); }
+            id = made_id;
+        }
+        let k = Crowd{ count = count, .. };
+        let (e, ok) = scene.spawn_asset_instances(
+            &w,
+            a,
+            id,
+            "Hero",
+            { position = place(&k, i), rotation = f32x4(0.0, 0.0, 0.0, 1.0), scale = 1.0 },
+        );
+        if (!ok) { return fail("scene", "out of room for entities"); }
+        if (from_file)
+        {
+            var an = scene.default_animator();
+            an.files[0] = file;
+            an.file_count = 1;
+            scene.set_clip_name(&an, "clip");
+            scene.set_animator(&w, e, an);
+        }
+    }
+    let ns = mem.alloc(&arena, f64, STRESS_FRAMES * 2);
+    var posed: u32 = 0;
+    var first: f64 = 0.0;
+    let cam = Crowd{ count = count, height = a.header.bounds.y + a.header.bounds.w, .. };
+    for (f in 0..STRESS_WARM + STRESS_FRAMES)
+    {
+        if (!render.begin_frame(&r)) { return false; }
+        let t0 = time.now_ns();
+        scene.advance_animators(&w, 1.0 / 60.0);
+        if (f == 1)
+        {
+            for (i in 0..w.rigs.actor_count)
+            {
+                let slot = w.rigs.order[i].slot;
+                let p = &w.rigs.playing[slot];
+                p.time = own_time(i, p.duration);
+            }
+        }
+        let t1 = time.now_ns();
+        let stats = scene.sync_render(&w, &r);
+        let t2 = time.now_ns();
+        if (!render.end_frame(&r, view_at(&cam, 0.5, o.far, &r, f))) { return false; }
+        if (f == 0) { first = f64(t2 - t0) / 1.0e6; }
+        if (f < STRESS_WARM) { continue; }
+        posed = stats.animators.meshes;
+        ns[f - STRESS_WARM] = f64(t1 - t0);
+        ns[STRESS_FRAMES + f - STRESS_WARM] = f64(t2 - t0);
+    }
+    let step = ns[0..STRESS_FRAMES];
+    let all = ns[STRESS_FRAMES..];
+    sort(step);
+    sort(all);
+    let rigs: []const u8 = select(own, "own", "shared");
+    let clips: []const u8 = select(from_file, "a clip file's", "the model's");
+    let whole = percentile(all, 50);
+    io.print(
+        f"| {count} | {rigs} | {clips} | {posed} | {percentile(step, 50):.3} | {whole:.3} | {percentile(all, 95):.3} | {whole * 1000.0 / f64(count):.2} | {first:.1} |\n",
+    );
+    return true;
+}
+
+fn run_stress(o: *const Options, files: *const Files, clip_path: []const u8) -> i32
+{
+    var arena = mem.arena_reserve(1 << 33);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let (a, ok) = load(&arena, &pool, files.items[0]);
+    let (clip, clip_ok) = load(&arena, &pool, clip_path);
+    if (!ok || !clip_ok || len(a.anim.joints) == 0 || len(a.anim.skins) == 0) { return 1; }
+    io.print(
+        f"{files.items[0]}: {a.header.vertex_count} vertices, {len(a.meshes)} meshes, {len(a.anim.joints)} joints; ms, one thread, medians of {STRESS_FRAMES} frames\n\n",
+    );
+    io.print("| characters | skeletons | joints | poses | palettes | all | all, 95% | us each |\n");
+    io.print("|---|---|---|---|---|---|---|---|\n");
+    let counts: [4]u32 = [100, 1000, 4000, 16000];
+    for (i in 0..4)
+    {
+        if (!stress_anim(&a, counts[i], false)) { return 1; }
+        if (counts[i] <= 4000 && !stress_anim(&a, counts[i], true)) { return 1; }
+    }
+
+    // What the renderer has room for.
+    let meshes = max(trunc(u32, len(a.instances)), 1);
+    let room = min(
+        data.MAX_SKINNED_MESHES / meshes,
+        data.MAX_SKINNED_VERTICES / max(a.header.vertex_count, 1),
+    );
+    let top = room - room / 50;   // (ranges are rounded up)
+    io.print(
+        "\n| characters | vertices | advance (CPU) | pose + palettes (CPU) | skinning | G-buffer | sun cascades | GPU frame | draws |\n",
+    );
+    io.print("|---|---|---|---|---|---|---|---|---|\n");
+    for (i in 0..3)
+    {
+        var each = mem.arena_reserve(1 << 33);
+        defer mem.arena_release(&each);
+        if (!bench_one(&each, o, files, max(top >> (2 - i), 1))) { return 1; }
+    }
+
+    io.print(
+        "\n| entities | skeletons | clip | meshes skinned | advance | advance + sync | the same, 95% | us each | first frame |\n",
+    );
+    io.print("|---|---|---|---|---|---|---|---|---|\n");
+    for (i in 0..3)
+    {
+        let n = max(top >> (2 - i), 1);
+        if (!stress_scene(o, &a, &clip, n, false, false)) { return 1; }
+        // (a model each: the renderer keeps their vertices apart too)
+        let own = min(n, min(data.MAX_VERTICES / a.header.vertex_count, 4000 / meshes));
+        if (!stress_scene(o, &a, &clip, own, true, false)) { return 1; }
+        if (!stress_scene(o, &a, &clip, own, true, true)) { return 1; }
+    }
+    return 0;
+}
