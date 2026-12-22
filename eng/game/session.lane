@@ -1,0 +1,264 @@
+// A session: a game being played, whoever hosts it (the editor, a player's window, a
+// headless run). Hosts step sessions, never games.
+//
+// A game with a Net is played by two instances: the server steps, and the client gets its
+// state through packets, here in memory. Everything happens inside one `step`: the input
+// becomes a command, the server steps, its state is written and read. So a frame shows the
+// step its input went into, and a field the game forgot to send is missing at once, in solo
+// play. A game without one is a single instance that both steps and shows.
+import std.fmt;
+import std.mem;
+import std.str;
+import eng.net;
+import eng.scene;
+
+// Keep it where it is after `begin`: its seats point into it.
+pub struct Session
+{
+    client: *Game,   // what the host shows: pose, draw, hud, view, sounds
+    server: *Game,   // what steps: digest, ticks, seed, summary. The same game
+    // when it is not networked
+    ticks: u32,         // steps since begin
+    seats: [16]Seat,
+    commands: [16][24]u8,
+    sent: bool,         // the client has had a state
+    state_bytes: u32,   // the last state's largest packet, and the most so far
+    most_bytes: u32,
+    record: [464]u8,    // the last step's input, as record_of gives it
+    error: [200]u8,     // the text of the last error
+}
+
+// A seat in a recording: here and late, the tick it was shown, its command.
+const SEAT_RECORD: u32 = 5;
+
+// The two instances of a loaded game: `server` is `client` when it is not networked. Bind
+// sounds and particles to the client only; a server shows nothing.
+pub fn session(client: *Game, server: *Game) -> Session
+{
+    return { client = client, server = server, .. };
+}
+
+// Play starts: both instances read the scene and reset, and the client gets the first
+// state. "" or why not.
+pub fn begin(s: *Session, w: *const scene.World) -> []const u8
+{
+    let wrong = check_game(s.client);
+    if (len(wrong) > 0) { return wrong; }
+    s.ticks = 0;
+    s.sent = false;
+    s.state_bytes = 0;
+    s.most_bytes = 0;
+    let c = s.client;
+    let why = c.configure(c.state, w);
+    if (len(why) > 0 || !networked(c)) { return why; }
+    let g = s.server;
+    let server_why = g.configure(g.state, w);
+    if (len(server_why) > 0) { return server_why; }
+    for (i in 0..MAX_SEATS)
+    {
+        for (k in 0..MAX_COMMAND) { s.commands[i][k] = 0; }
+        s.seats[i] = { command = s.commands[i][0..g.net.command_bytes], name = "", .. };
+    }
+    s.seats[0].name = "Player";
+    return pass_state(s);
+}
+
+// After a step reload (replace_step, close_step on the client): the server steps with it.
+pub fn take_steps(s: *Session)
+{
+    if (networked(s.client)) { s.server.net.step = s.client.net.step; }
+}
+
+// Authored data changed during Play: both instances take the new tuning. "" or why not (a
+// server that refuses keeps the client's as it was too: both read the same scene).
+pub fn retune(s: *Session, w: *const scene.World) -> []const u8
+{
+    if (networked(s.server))
+    {
+        let why = s.server.retune(s.server.state, w);
+        if (len(why) > 0) { return why; }
+    }
+    return s.client.retune(s.client.state, w);
+}
+
+// One fixed step of the player at this machine. "" or why Play cannot go on.
+pub fn step(s: *Session, input: Input) -> []const u8
+{
+    let c = s.client;
+    if (!networked(c))
+    {
+        s.ticks += 1;
+        c.step(c.state, input);
+        return "";
+    }
+    let n = c.net.command_bytes;
+    for (k in 0..n) { s.commands[0][k] = 0; }
+    var w = net.writer(s.commands[0][0..n]);
+    c.net.command(c.state, input, &w);
+    if (w.fault == .full)
+    {
+        return fmt.buf(
+            s.error[..],
+            f"The game's command is {net.used(&w)} bytes, more than its net.command_bytes, {n}",
+        );
+    }
+    if (!net.ok(&w)) { return "The game's command has a number outside its range"; }
+    s.seats[0].here = true;
+    s.seats[0].late = false;
+    s.seats[0].shown = f32(s.ticks);
+    return step_seats(s);
+}
+
+// The server's step with the seats as they are, and its state to the client.
+fn step_seats(s: *Session) -> []const u8
+{
+    let g = s.server;
+    s.ticks += 1;
+    g.net.step(g.state, s.seats[0..g.net.seats]);
+    return pass_state(s);
+}
+
+// The server's state through a send's packets to the client, checking that what it reads is
+// what was written.
+fn pass_state(s: *Session) -> []const u8
+{
+    let g = s.server;
+    let c = s.client;
+    let me: u32 = 0;
+    var most: u32 = 0;
+    let before = select(s.sent, u64(0), g.digest(g.state));
+    for (part in 0..g.net.packets)
+    {
+        var body: [1160]u8 = undefined;
+        var at: u64 = 0;
+        if (part == 0 && g.net.own != null)
+        {
+            var w = net.writer(body[..]);
+            w.seat = me;
+            w.tick = s.ticks;
+            g.net.own(g.state, me, &w);
+            at = net.used(&w);
+            if (at > u64(MAX_OWN))
+            {
+                return fmt.buf(
+                    s.error[..],
+                    f"The game's own state (net.own) is {at} bytes; it can be {MAX_OWN}",
+                );
+            }
+            if (!net.ok(&w)) { return "net.own wrote a number outside its range"; }
+            var r = net.reader(body[0..at]);
+            r.seat = me;
+            r.tick = s.ticks;
+            r.first = !s.sent;
+            c.net.own(c.state, me, &r);
+            if (!net.ok(&r) || r.bit != w.bit)
+            {
+                return "net.own read other fields than it wrote: they may depend only on what the packet says";
+            }
+        }
+        var w = net.writer(body[at..]);
+        w.part = part;
+        w.tick = s.ticks;
+        w.seat = select(g.net.per_seat, me, net.EVERYONE);
+        g.net.state(g.state, &w);
+        let size = at + net.used(&w);
+        most = max(most, trunc(u32, size));
+        if (w.fault == .full)
+        {
+            s.state_bytes = most;
+            s.most_bytes = max(s.most_bytes, most);
+            return fmt.buf(
+                s.error[..],
+                f"The game's state is {size} bytes, more than a packet holds ({PACKET_BODY}): send less, take turns, or use more net.packets",
+            );
+        }
+        if (!net.ok(&w))
+        {
+            return "net.state wrote a number outside its range (a list longer than its maximum?)";
+        }
+        var r = net.reader(body[at..size]);
+        r.part = part;
+        r.tick = s.ticks;
+        r.seat = w.seat;
+        r.first = !s.sent;
+        c.net.state(c.state, &r);
+        if (!net.ok(&r) || r.bit != w.bit)
+        {
+            return "net.state read other fields than it wrote: they may depend only on what the packet says";
+        }
+    }
+    if (!s.sent && g.digest(g.state) != before)
+    {
+        return "net.state or net.own changed the server while writing it";
+    }
+    s.sent = true;
+    s.state_bytes = most;
+    s.most_bytes = max(s.most_bytes, most);
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// Replays: what the server was given each step. A game that is not networked records its
+// Input (encode_input), as ever; a networked one records `record_seats` seats.
+
+pub fn record_seats(s: *const Session) -> u32
+{
+    return select(networked(s.server), u32(1), u32(0));
+}
+
+pub fn record_size(s: *const Session) -> u32
+{
+    if (!networked(s.server)) { return INPUT_SIZE; }
+    return record_seats(s) * (SEAT_RECORD + s.server.net.command_bytes);
+}
+
+// The step just taken, for replay.record. `input` is what it was given.
+pub fn record_of(s: *Session, input: Input) -> []const u8
+{
+    if (!networked(s.server))
+    {
+        var b: [24]u8 = undefined;
+        encode_input(input, &b);
+        for (i in 0..u32(24)) { s.record[i] = b[i]; }
+        return s.record[0..u64(INPUT_SIZE)];
+    }
+    let n = s.server.net.command_bytes;
+    for (i in 0..record_seats(s))
+    {
+        let at = i * (SEAT_RECORD + n);
+        let seat = &s.seats[i];
+        s.record[at] = select(seat.here, u8(1), u8(0)) | select(seat.late, u8(2), u8(0));
+        let shown = bitcast(u32, seat.shown);
+        for (k in 0..u32(4)) { s.record[at + 1 + k] = trunc(u8, shown >> (k * 8)); }
+        for (k in 0..n) { s.record[at + SEAT_RECORD + k] = s.commands[i][k]; }
+    }
+    return s.record[0..u64(record_size(s))];
+}
+
+// One step again from its record. "" or why it cannot go on.
+pub fn step_record(s: *Session, record: []const u8) -> []const u8
+{
+    if (!networked(s.server)) { return step(s, decode_input(record)); }
+    if (len(record) != u64(record_size(s))) { return "The recording is another game's"; }
+    let n = s.server.net.command_bytes;
+    for (i in 0..record_seats(s))
+    {
+        let at = i * (SEAT_RECORD + n);
+        let seat = &s.seats[i];
+        seat.here = (record[at] & 1) != 0;
+        seat.late = (record[at] & 2) != 0;
+        var shown: u32 = 0;
+        for (k in 0..u32(4)) { shown |= u32(record[at + 1 + k]) << (k * 8); }
+        seat.shown = bitcast(f32, shown);
+        for (k in 0..n) { s.commands[i][k] = record[at + SEAT_RECORD + k]; }
+    }
+    return step_seats(s);
+}
+
+pub fn digest(s: *const Session) -> u64 { return s.server.digest(s.server.state); }
+
+pub fn ticks(s: *const Session) -> u32 { return s.server.ticks(s.server.state); }
+
+pub fn seed(s: *const Session) -> u32 { return s.server.seed(s.server.state); }
+
+pub fn summary(s: *const Session, b: *str.Builder) { s.server.summary(s.server.state, b); }

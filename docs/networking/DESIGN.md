@@ -1,12 +1,14 @@
 # Networking: design
 
-Status: **proposal, waiting for review** (2026-12-22). No engine or game code is written yet.
+Status: **approved** (2026-12-22), with the recommended answer to all seven decisions, plus several packets a send ([below](#more-than-one-packet)). **Milestone 1 is done**; [Milestones](#milestones) says what changed on the way.
 
 The server runs the game. At a fixed rate it writes the state once and sends every player a copy in one UDP packet. Players send their commands at a fixed rate. Playing solo is the same server and client in one process, joined by memory instead of a socket.
 
-## Decisions I need from you
+## Decisions
 
-| # | Question | My recommendation |
+All answered as recommended.
+
+| # | Question | Answer |
 |---|---|---|
 | 1 | What is multiplayer Breach? | **Co-op against the drones, up to 8 players**, no friendly fire. A dead player comes back after 5 s; when everyone is down, the run restarts. Other players are drawn as a simple figure with a rifle, since Breach has no character model. |
 | 2 | Who owns a player's aim? | **The client.** It sends where it looks (absolute angles), not mouse movement, so the view turns instantly and a lost packet cannot leave the aim off. |
@@ -32,14 +34,15 @@ A networked game gives its host a `Net`. The host then makes the game **more tha
 // eng/game/net.lane
 pub struct Net
 {
-    seats: u32,                                      // most players, at most 16
-    command_bytes: u32,                              // a command's exact size, at most 24
+    seats: u32 = 0,                                  // most players, at most 16
+    command_bytes: u32 = 0,                          // a command's exact size, at most 24
 
-    command: fn (*void, Input, *net.Stream),         // client, each step: keys and mouse into a command
-    step: fn (*void, []const Seat),                  // server, each step: every seat's command
-    state: fn (*void, *net.Stream),                  // server writes, client reads: the shared state
+    command: fn (*void, Input, *net.Stream) = null,  // client, each step: keys and mouse into a command
+    step: fn (*void, []const Seat) = null,           // server, each step: every seat's command
+    state: fn (*void, *net.Stream) = null,           // server writes, client reads: the shared state
 
     send_every: u32 = 2,                             // steps between sends (2: 60 a second)
+    packets: u32 = 1,                                // packets a send, at most 4; Stream.part says which
     per_seat: bool = false,                          // write `state` once per player; Stream.seat says whose
     own: fn (*void, u32, *net.Stream) = null,        // both: what only this seat's player needs
     predict: fn (*void, u32, *const Seat) = null,    // client: one step of its own player, ahead of the server
@@ -56,7 +59,7 @@ pub struct Seat
 }
 ```
 
-`Game` gains `net: *const Net = null`, and `Frame` gains `seat`, the player this client is. A game gives either `Game.step` (as today) or `net`; hosts refuse both or neither. There are no join and leave callbacks: a game compares `seat.here` with its own state.
+`Game` gains `net: *Net = null`, and `Frame` gains `seat`, the player this client is. A game gives either `Game.step` (as today) or `net`; hosts refuse both or neither. There are no join and leave callbacks: a game compares `seat.here` with its own state.
 
 In use (this pattern compiles and passes a test in my scratch folder):
 
@@ -78,6 +81,8 @@ fn state(p: *void, s: *net.Stream)
 ```
 
 **Why reading works like stepping.** A client's `state` first keeps what it had as "previous", then overwrites it, exactly as Breach's step does today. `Frame.alpha` then means "between the last two states". The blending code in Breach, Stroll and Seam Ripper keeps its shape.
+
+`Stream` also tells `state` the server's tick, and on reading whether this is the client's `first` state. Then there is nothing to blend from, and what the counters count happened before it came.
 
 **The host's side** is one `Session`, used by the editor and the player in place of their two copies of the step loop. It holds a server, no server (joined elsewhere) or a server with local clients, plus remote players. Solo, hosting for friends and a dedicated server are the same code with different counts.
 
@@ -125,7 +130,16 @@ Kind, number and tag are the 24 bytes to reserve. They are there from milestone 
 - **Player body:** the last 8 commands. At 8 bytes each (Breach) the whole packet is 104 bytes. Each command is sent in 4 packets, so it is lost only if 4 in a row are.
 - **Missing commands:** the server repeats the last one and marks it `late`. When the missing ones arrive, it uses them in order, one a step. Nobody can move faster by sending more.
 - **Ping** comes from "newest packet" and "how long ago"; **loss** from gaps in packet numbers.
-- **A state that does not fit** is the game's to split: players in every packet, the rest in turns. An editor readout shows the current and largest size.
+- **A state that does not fit** is the game's to split ([below](#more-than-one-packet)). `game_state` shows the current and largest size.
+
+### More than one packet
+
+The game decides what goes in which packet, because only it knows what matters every time. The engine gives it slots and enforces the limit.
+
+- **Splitting:** with `packets` at 2, `state` is called twice a send, with `Stream.part` 0 and 1. Each packet must make sense when the other is lost. They are never slices of one state: at 2% loss, a state cut into 3 slices would be lost 6% of the time.
+- **Taking turns:** the game writes a different group each send, picked by `Stream.tick`. It costs no bandwidth, but a thing sent every fourth time arrives 15 times a second and needs about 67 ms of blending. It suits scores and slow or distant things.
+- **The ceiling** is players × rate × packets × 1,200 bytes: 16 players at 60 a second are 9.4 Mbps with one packet and 18.9 with two. So take turns first, and split when things need the full rate.
+- There is no automatic priority system. If games end up writing the same turn-taking, it becomes a helper then.
 
 ### Bandwidth
 
@@ -193,7 +207,7 @@ Average delay added on top of a frame, in ms:
 | `eng/net` (new) | Stream, packets, connections, the memory pipe, the fake network, the UDP socket, encryption. Knows nothing about games |
 | `eng/game` | `Net`, `Seat`, `Session`. `GAME_API` goes up |
 | Step reload | Replaces `Game.step`, or `Net.step` and `Net.predict` together. `STEP_API` goes up. `state` and `command` stay with the loaded game, as `pose` does now |
-| Replays | The **server** is recorded: who was in each seat, their command and the digest, per step. That needs a second file version, since a record is now up to 16 commands. Today's files still play |
+| Replays | The **server** is recorded: who was in each seat, their command and the digest, per step. The file format stays: a record is 5 bytes and a command per seat. Today's files still play |
 | Editor and player | Both use `Session`. Command-line options below |
 
 **Breach** is the real work:
@@ -263,11 +277,13 @@ Anyone with the link can join. Before internet play I would want someone other t
 
 | | What | Done when |
 |---|---|---|
-| 1 | `Net`, `Seat`, `net.Stream`, `Session`; both hosts use it | Every sample's digests and old replays match today's |
+| 1, **done** | `Net`, `Seat`, `net.Stream`, `Session`; both hosts use it | Every sample's digests and old replays match today's |
 | 2 | Breach split into server and client, solo through memory packets | It plays as now: the feel and smoothness scripts give the same numbers, and no added delay |
 | 3 | UDP on this PC, fake network, `--server`, several clients in the editor | Two players finish a wave at 80 ms and 5% loss; fuzz tests pass; 16 scripted players stay under the bandwidth ceiling |
 | 4 | Prediction | Moving and shooting feel immediate at 80 ms, with no visible snapping |
 | 5 | Encryption, join links, play beyond this PC | Noise's published test vectors pass; replayed, altered and spoofed packets are refused |
+
+**Milestone 1 as built** ([eng/net](../../eng/net/README.md), [eng/game](../../eng/game/README.md#more-than-one-player)): all eight samples gave the same digests for 3,000 steps with and without input, and recordings made before it replay. The parts for later milestones are `send_every` and `predict`, which nothing reads yet.
 
 Milestone 3 will feel laggy to move in, though not to aim, until milestone 4. That is expected.
 

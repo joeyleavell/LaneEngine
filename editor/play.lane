@@ -25,7 +25,9 @@ pub struct GameHost
     plugin: *game.Plugin,
     standby: *game.Plugin,    // preflight the next project without moving its arena
     pending_id: u32,
-    game: game.Game,
+    game: game.Game,          // what Play shows (the session's client)
+    session: game.Session,    // Play itself: every step goes through it
+    stopped: []const u8,      // why the last step said Play cannot go on; "" while it can
     reload: bool,
     row_base: u32,
     arena: *mem.Arena,        // where games keep their state
@@ -76,6 +78,7 @@ fn release_game(ed: *Editor)
     h.attempted = 0;
     h.last.ticks = 0;
     h.rec.ticks = 0;
+    h.stopped = "";
     ed.build.loaded = 0;
 }
 
@@ -278,6 +281,7 @@ fn adopt_game(ed: *Editor, id: u32, candidate: *const game.Game)
     s.loaded = id;
     h.attempted = id;
     h.contract = select(h.reload, h.plugin.contract, u64(0));
+    h.session = game.session(&h.game, game.server_of(h.plugin, &h.game));
     h.active = true;
     ed.clear_failed = false;
     let name = h.game.name;
@@ -321,13 +325,26 @@ fn select_game(
     return "";
 }
 
-// The recordings' buffers (about 4.5 MB each), made on the first Play.
+// The recordings' buffers (about 9 MB each), made on the first Play.
 fn recording_buffers(h: *GameHost)
 {
     if (h.rec.capacity > 0) { return; }
     h.files = mem.arena_reserve(u64(80) << 20);
-    h.rec = replay.create(&h.files, 0, game.INPUT_SIZE, RECORD_TICKS);
-    h.last = replay.create(&h.files, 0, game.INPUT_SIZE, RECORD_TICKS);
+    h.rec = replay.create(&h.files, 0, RECORD_BYTES, RECORD_TICKS);
+    h.last = replay.create(&h.files, 0, RECORD_BYTES, RECORD_TICKS);
+}
+
+// The most a step's input takes: an Input, or a networked game's one seat.
+const RECORD_BYTES: u32 = 32;
+
+// The buffers hold records of the open game's size.
+fn size_records(h: *GameHost)
+{
+    recording_buffers(h);
+    let size = game.record_size(&h.session);
+    if (h.last.input_size != size) { h.last.ticks = 0; }
+    h.rec.input_size = size;
+    h.last.input_size = size;
 }
 
 fn game_active(ed: *const Editor) -> bool { return ed.playing && ed.host.active; }
@@ -387,6 +404,7 @@ fn refresh_step(ed: *Editor)
         io.print("\n");
         return;
     }
+    game.take_steps(&h.session);
     s.loaded = id;
     if (before != h.module.identity && h.rec.ticks > 0) { h.replayable = false; }
     io.print(f"Loaded gameplay step from build {id}\n");
@@ -412,24 +430,30 @@ fn start_game(ed: *Editor)
     ed.camera_cut = true;
     game_camera(ed);
     g.pose(g.state, &ed.world);
-    recording_buffers(h);
+    size_records(h);
     if (h.build == 0) { h.build = replay.build_id(); }
     h.rec.ticks = 0;
-    h.rec.seed = g.seed(g.state);
-    h.rec.scene = g.digest(g.state);   // the state Play starts from: scene and components
+    h.rec.seed = game.seed(&h.session);
+    h.rec.scene = game.digest(&h.session);   // the state Play starts from: scene and components
     h.rec.build = h.build ^ h.module.identity;
 }
 
-// One tick, recorded while there is room.
-fn host_step(ed: *Editor, input: game.Input)
+// One tick, recorded while there is room. False when Play cannot go on (h.stopped says why:
+// a networked game's packets); the caller ends with stop_broken_play.
+fn host_step(ed: *Editor, input: game.Input) -> bool
 {
     let h = ed.host;
-    let g = h.game;
-    g.step(g.state, input);
+    return stepped(ed, game.step(&h.session, input), input);
+}
+
+fn stepped(ed: *Editor, why: []const u8, input: game.Input) -> bool
+{
+    let h = ed.host;
+    h.stopped = why;
+    if (len(why) > 0) { return false; }
     scene.advance_animators(&ed.world, gameplay.DT);   // those the game does not drive
-    var bytes: [24]u8 = undefined;
-    game.encode_input(input, &bytes);
-    replay.record(&h.rec, bytes[..], g.digest(g.state));
+    replay.record(&h.rec, game.record_of(&h.session, input), game.digest(&h.session));
+    return true;
 }
 
 // At a step boundary: authored edits made during Play (they push history)
@@ -439,8 +463,7 @@ fn take_tuning(ed: *Editor)
     let h = ed.host;
     if (ed.history.serial == h.tuned_serial) { return; }
     h.tuned_serial = ed.history.serial;
-    let g = h.game;
-    let why = g.retune(g.state, &ed.world);
+    let why = game.retune(&h.session, &ed.world);
     if (len(why) > 0)
     {
         set_status(ed, why);
@@ -487,6 +510,7 @@ fn replay_last_play(ed: *Editor)
 {
     var fault = guard.Fault{ .. };
     if (!guard.run(ed.guard, replay_call, ed, &fault)) { game_fault(ed, "Replay", &fault); }
+    stop_broken_play(ed);
 }
 
 fn replay_call(p: *void) { replay_now(ptr_cast(Editor, p)); }
@@ -495,7 +519,7 @@ fn replay_now(ed: *Editor)
 {
     let h = ed.host;
     if (!h.active || ed.playing) { return; }
-    recording_buffers(h);
+    size_records(h);
     if (h.last.ticks == 0)
     {
         var buf: [520]u8 = undefined;
@@ -524,15 +548,18 @@ fn replay_now(ed: *Editor)
     defer if (ed.particles != null) { ed.particles.muted = false; }
     for (t in 0..r.ticks)
     {
-        host_step(ed, game.decode_input(replay.input_at(r, t)));
-        if (!replay.check(r, t, g.digest(g.state)))
+        let record = replay.input_at(r, t);
+        // an Input's record is what it was; a networked game's seats are the session's
+        let input = select(game.networked(&h.game), game.Input{ .. }, game.decode_input(record));
+        if (!stepped(ed, game.step_record(&h.session, record), input)) { return; }
+        if (!replay.check(r, t, game.digest(&h.session)))
         {
             diverged = t + 1;
             break;
         }
     }
     ed.paused = true;
-    ed.play_time = f32(g.ticks(g.state)) * gameplay.DT;
+    ed.play_time = f32(game.ticks(&h.session)) * gameplay.DT;
     g.pose(g.state, &ed.world);
     let why = select(
         r.scene != h.rec.scene,
@@ -571,7 +598,10 @@ fn game_frame(ed: *Editor, now: u64, move: f32x2, buttons: u32, held: u32, look:
         if (!h.single_step) { return; }
         h.single_step = false;
         ed.particle_ticks += 1;
-        host_step(ed, { move = move, buttons = h.pressed, held = held, look = h.look });
+        if (!host_step(ed, { move = move, buttons = h.pressed, held = held, look = h.look }))
+        {
+            return;
+        }
         h.pressed = 0;
         h.look = f32x2(0.0);
     }
@@ -580,12 +610,15 @@ fn game_frame(ed: *Editor, now: u64, move: f32x2, buttons: u32, held: u32, look:
         app.advance(&h.clock, now);
         while (app.take(&h.clock))
         {
-            host_step(ed, { move = move, buttons = h.pressed, held = held, look = h.look });
+            if (!host_step(ed, { move = move, buttons = h.pressed, held = held, look = h.look }))
+            {
+                return;
+            }
             h.pressed = 0;
             h.look = f32x2(0.0);
         }
     }
-    ed.play_time = f32(g.ticks(g.state)) * gameplay.DT;
+    ed.play_time = f32(game.ticks(&h.session)) * gameplay.DT;
     // Between the last two steps, with the look not stepped yet; then the scene and the
     // camera from the same moment (the camera was read before the steps, a frame behind
     // what pose wrote: a first-person view model jumped against the view on frames that

@@ -7,7 +7,7 @@ The contract between a host and a game. A `Game` is a value: the game's own stat
 | `register(state, world)` | Before loading the project's scenes: put the game's components in the world's schema (the host clears the schema first, so switching projects switches components) |
 | `configure(state, world)` | Play: read the authored world and reset; "" or why not (shown in the status bar) |
 | `retune(state, world)` | At a step boundary in Play, when authored data changed: take new tuning without resetting; "" or why not, and then the game is unchanged |
-| `step(state, Input)` | Each fixed step. `Input` is movement axes in screen space (`move`, WASD), the buttons pressed since the last step (`buttons`) and those held down during it (`held`): `RESTART` on R, `USE` on E, `USE_BACK` on Q, `JUMP` on Space, `PRIMARY` and `SECONDARY` on the mouse buttons; and `look`, the mouse's movement since the last step in pixels (mouse look). Games map them |
+| `step(state, Input)` | Each fixed step (a networked game gives [`net.step`](#more-than-one-player) instead). `Input` is movement axes in screen space (`move`, WASD), the buttons pressed since the last step (`buttons`) and those held down during it (`held`): `RESTART` on R, `USE` on E, `USE_BACK` on Q, `JUMP` on Space, `PRIMARY` and `SECONDARY` on the mouse buttons; and `look`, the mouse's movement since the last step in pixels (mouse look). Games map them |
 | `seed`, `ticks`, `digest`, `summary` | Replays (seed and per-tick digests), the Play clock, end-of-run reports |
 | `reserve(state, arena, renderer)` | Once per renderer: render rows of its own, if it draws any |
 | `pose(state, world)` | After the steps of a frame: write the game's state into authored entities |
@@ -33,6 +33,53 @@ fn inspect(p: *const void, v: *game.Values)
 [Step reload](reload.lane) can replace the single fixed-step callback in an opted-in editor. See [the launch instructions and contract](../../docs/gameplay.md#native-fixed-step-reload). The module must retain no jobs, callbacks or pointers into DLL data across steps. Keep the game's layout and the API version current when adding fields or systems.
 
 ([src/arena.lane](../../samples/games/arena/src/arena.lane)) adapts Arena; ([Spin](../../samples/games/spin/README.md)) is a minimal second game that keeps the host honest (its own component, posing scene entities, no render rows of its own).
+
+## More than one player
+
+A networked game gives its host a [`Net`](net.lane) (`Game.net`, allocated in `make`) instead of `step`. The host then makes the game twice or more from the same `make`: one instance is the server, which only steps, and each other is a client, which only reads the state and shows it. Why it is so, and what comes next: [the design](../../docs/networking/DESIGN.md).
+
+| `Net` | Which instance, when |
+|---|---|
+| `seats`, `command_bytes` | The most players (up to 16), and the size of every command (up to 24 bytes) |
+| `command(state, Input, stream)` | Client, each step: the keys and the mouse into a command. Send where the player looks, not how the mouse moved |
+| `step(state, seats)` | Server, each step: every seat's command. Players come and go by `Seat.here` |
+| `state(state, stream)` | The server writes with it, clients read with it: what every player sees, as values, not changes ([eng.net](../net/README.md)) |
+| `own(state, seat, stream)`, `predict` | Optional: what only one player needs, for stepping itself ahead of the server |
+| `packets`, `per_seat`, `send_every` | Several packets a send; a state of its own for each player; steps between sends |
+
+~~~lane
+fn command_fields(c: *Command, s: *net.Stream)   // one function, both directions
+{
+    net.vec2(s, &c.move, -1.0, 1.0, 8);
+    net.angle(s, &c.yaw, 16);
+    net.bits(s, &c.pressed, 6);
+}
+
+fn net_step(p: *void, seats: []const game.Seat)
+{
+    for (i in 0..len(seats))
+    {
+        let m = &me(p).men[i];
+        m.here = seats[i].here;
+        if (!m.here) { continue; }
+        var c = Command{ .. };
+        var s = game.read_command(&seats[i]);
+        command_fields(&c, &s);
+        if (seats[i].late) { c.pressed = 0; }    // the last command again: no new presses
+        ...
+    }
+}
+~~~
+
+- Its DLL's entry is `game.entry_net(out, make, destroy, step_layout(), net_step, null)`, with its `predict` last when it has one.
+- `state` on a client first keeps what it had as its last state, as a step does; `Frame.alpha` then falls between the two. `Stream.first` says there was nothing before.
+- `digest`, `ticks`, `seed` and `summary` are asked of the server; `pose`, `draw`, `hud`, `view`, `inspect` and sounds are the client's.
+- Alone, everything goes through the same packets in memory within one step, so there is no added delay, and a field that was not sent is missing at once.
+- Mistakes stop Play with what is wrong: a state larger than its packets, a list longer than its maximum, reading other fields than were written. `game_state` shows the state's size as `packet`.
+
+**Hosts** step a [`Session`](session.lane), never a game: `session(client, server)` (`server_of` gives a loaded game's server), `begin` for Play, then `step` a tick; `digest`, `ticks`, `record_of` and `step_record` for replays. Games of one player run through it as they are.
+
+Today a session is one player on this PC. Others joining is the design's milestone 3.
 
 ## Sound
 

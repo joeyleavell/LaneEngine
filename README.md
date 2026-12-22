@@ -32,6 +32,13 @@ every character once a frame for all passes, with motion vectors. Scenes hold th
 ([eng.game](eng/game/README.md#animation)). [Stroll](samples/games/stroll/README.md) walks one;
 [samples/character](samples/character/README.md) measures crowds.
 
+## Multiplayer
+
+In progress: a game splits into a server and clients that share one contract
+([eng.game](eng/game/README.md#more-than-one-player)) and describe their packets once for both
+directions ([eng.net](eng/net/README.md)). Playing alone goes through the same packets in memory;
+joining from another PC comes next ([the design](docs/networking/DESIGN.md)).
+
 ## Gameplay and Arena
 
 [Running gameplay handoff](docs/gameplay.md) | [Sample games: Arena and Spin](samples/games/README.md)
