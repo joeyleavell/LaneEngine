@@ -175,7 +175,9 @@ empty("Styles", (0, -5, 0))
 styles = [("Drone style", "drone", None, 0), ("Eye style", "drone_eye", None, 1),
           ("Eye hot style", "drone_eye", "eye_hot", 2), ("Bolt style", "bolt", None, 3),
           ("Spark style", "spark", None, 4), ("Tracer style", "tracer", None, 5),
-          ("Decal style", "bullet_hole", None, 6), ("Trim style", "drone_trim", None, 7)]
+          ("Decal style", "bullet_hole", None, 6), ("Trim style", "drone_trim", None, 7),
+          ("Mate style", "mate", None, 8), ("Mate arms style", "mate_arms", None, 9),
+          ("Mate trim style", "mate_trim", None, 10)]
 for name, mesh, mat, kind in styles:
     model(name, mesh, (0, 0, 0), parent="Styles", material=mat)
     cmd("set_component", entity=name, component="style", fields={"kind": kind})

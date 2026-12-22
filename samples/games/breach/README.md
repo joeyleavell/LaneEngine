@@ -109,15 +109,39 @@ Before, the frames that held no step stood still, and the editor drew the camera
 
 **The mouse.** `breach.exe` takes the mouse as soon as its window is in front, with no click: the pointer is hidden, confined and held at the window's middle, and look comes from raw mouse input (WM_INPUT: no pointer acceleration, no screen edge). Escape gives it back, and so does Alt+Tab; coming back to the window, or a click after Escape, takes it again, and that click does not fire. In the editor's Play a click in the viewport takes it, since the editor's panels are still in use. Whenever a host doesn't have the mouse it draws "Click to play" over the view (eng.game's `draw_mouse_prompt`, in the hosts, so every first-person game gets it), and the view does not turn until it has the mouse.
 
+## Several players
+
+![A teammate](docs/teammate.jpg)
+
+*A teammate firing, in a test with scripted players: joining from another window or PC comes with milestone 3 of [the design](../../../docs/networking/DESIGN.md). Until then a Play has one player.*
+
+Up to 8 play against the drones together, in one run with one score.
+
+- **Down:** a player whose health is gone is back at the start after 5 seconds, as long as someone stands. With everyone down the run is over, and anyone's R or trigger starts it again. Alone, that is the game as it always was.
+- **Drones** each go after one player, the nearest when they come in, and look again after every shot or when their player goes down.
+- **No friendly fire.** Shots and players pass through each other.
+
+The game is an [eng.game networked game](../../../eng/game/README.md#more-than-one-player): it is made once as a server that only steps, and once for each player, who sees only what packets bring. Alone, both are in one process with the packets in memory, within the step.
+
+| | |
+|---|---|
+| A command, each step | 8 bytes: move, where the player looks (not how the mouse moved), buttons. The client turns its view at once; the server adds the recoil that stays (`Man.kept`) |
+| The player's own part | 158 bytes: their body and rifle exactly as the server has them |
+| The state | Alone at most 248 bytes, own part included. The fullest yard there can be (8 players, 32 drones, 32 bolts, 24 shots) is 1,143 of 1,160, so it always fits one packet |
+| Events | Shots carry a running number and go out for 100 ms, so a lost packet loses none. Clicks, steps, landings and hurts are counts |
+| Made by each client | Sparks, tracers, bullet holes, flashes, markers, sounds. A bolt that is gone with a wall in its way burst there |
+
 ## How it is made
 
 | Part | Where | Engine |
 |---|---|---|
 | The rifle | [src/gun.lane](src/gun.lane) | Plain numbers a fixed step advances: `step_gun` (fire, reload, ADS, recoil springs, bloom), `spread`, `kick_of`, `scatter_dir`. Its tuning is three components (Gun, Recoil, Spread), live-tunable in Play. |
-| Rules | [src/rules.lane](src/rules.lane) | The components, `read` from the scene (colliders into an `eng.collision` level with `authoring.add_scene`), the fixed step `advance`: the player on `move_character`, mouse look, hitscan (`collision.raycast` against the level, a ray-sphere SIMD pass against the drones), waves, health, the viewmodel's pose, cues for sounds. |
+| Rules | [src/rules.lane](src/rules.lane) | The components, `read` from the scene (colliders into an `eng.collision` level with `authoring.add_scene`), and the server's fixed step `advance` for every player: `step_man` (one body on `move_character` and its rifle), hitscan (`collision.raycast` against the level, a ray-sphere SIMD pass against the drones), waves, who the drones are after, health, going down and coming back. |
+| Packets | [src/packets.lane](src/packets.lane) | One function for each packet, writing and reading (`eng.net`): `command_fields`, `own_fields`, `state_fields`. |
+| What a player sees | [src/view.lane](src/view.lane) | `control` turns the keys and the mouse into a command and the view at once. `after_state` compares a new state with the last and makes what follows: flashes, tracers, sparks, holes, markers, sound cues. `present_*` put the camera, the rifle and the others where the frame falls between the last two states. |
 | Drones, bolts, sparks | [src/swarm.lane](src/swarm.lane) | Rows of three `eng.table` tables. SPMD passes steer the drones (keep range and height, circle, keep apart), move them with a `collision.nearest_batch` sphere sweep and slide, fly bolts (a capsule test against the player, a batch sweep against the level) and sparks (gravity, floor bounce), and write the render rows. |
-| Presentation | [src/breach.lane](src/breach.lane) | `pose`: the viewmodel in front of the eye, the magazine in a reload, the flash and its light. `draw`: rows for drones (body, trim, an eye that glows hot while charging), bolts, sparks, tracers (a 4 m streak running at 320 m/s from the muzzle) and bullet holes. `hud`: crosshair from the spread's cone, red dot, hit and kill markers, health, ammo, wave, the damage edge. `inspect`: what tools see, including `look_to_drone`, the mouse pixels that would put the aim on the nearest drone. Sounds via `game.Audio`. |
-| Art | [assets/recipes](assets/recipes) | `eng.procgen` built meshes (the yard's floor, walls, pillars, barriers, crates, a container, lamps; the rifle, magazine, muzzle flash; the drone, its trim and eye; bolt, spark, tracer, bullet hole) and a `concrete` texture recipe. |
+| Presentation | [src/breach.lane](src/breach.lane) | What hosts call. `pose`: the viewmodel in front of the eye, the magazine in a reload, the flash and its light. `draw`: rows for drones (body, trim, an eye that glows hot while charging), bolts, sparks, tracers (a 4 m streak running at 320 m/s from the muzzle) bullet holes and the other players (a body, arms and rifle that follow their aim, and strips that glow blue). `hud`: crosshair from the spread's cone, red dot, hit and kill markers, health, ammo, wave, the damage edge. `inspect`: what tools see, including `look_to_drone`, the mouse pixels that would put the aim on the nearest drone. Sounds via `game.Audio`. |
+| Art | [assets/recipes](assets/recipes) | `eng.procgen` built meshes (the yard's floor, walls, pillars, barriers, crates, a container, lamps; the rifle, magazine, muzzle flash; the drone, its trim and eye; a teammate; bolt, spark, tracer, bullet hole) and a `concrete` texture recipe. |
 | Sound | [assets/recipes/sfx.lane](assets/recipes/sfx.lane) (measured by `tools/sound_check.py`: about 93 voices in 2 s of firing, loudest peak 0.96) | `eng.synth` recipes. A shot is three played together: `shot_punch` (crack, blast and a falling thump), `shot_mech` (the action's clicks and steel rings) and `shot_tail` (the yard's slap and two echoes, stereo). Also the dry fire, magazine out and in, the bolt, a dry hit tick unlike anything else, a kill chime, impacts, the drones' zap, hurt, footsteps, landing, the wave alarm and death. |
 | Level | [scenes/breach.lscene](scenes/breach.lscene) | Made through the editor's tool commands: [tools/yard.py](tools/yard.py) prints them, [tools/editor_pipe.py](tools/editor_pipe.py) runs them on an editor of its own (`--pipe breach`). |
 
@@ -127,17 +151,19 @@ Conventions the scene follows:
 - One entity has the **Player** component (where the player starts and faces). **Gun**, **Recoil** and **Spread** sit on entities of their own (under it): an entity holds at most 12 numbers of components.
 - **Spawn** entities are where drones come in; **Waves** tunes them.
 - The **Viewmodel** entity is posed by the game; its children are found by name: `Magazine`, `Flash`, `Muzzle light` (its intensity is the flash's peak), `Lens` (the sight's centre).
-- **Style** entities (kind 0 drone, 1 eye, 2 eye charging, 3 bolt, 4 spark, 5 tracer, 6 bullet hole, 7 drone trim) are templates the game draws its rows with. They sit out of sight under the floor: a hidden entity gets no GPU mesh.
+- **Style** entities (kind 0 drone, 1 eye, 2 eye charging, 3 bolt, 4 spark, 5 tracer, 6 bullet hole, 7 drone trim, 8 a teammate, 9 their arms and rifle, 10 what glows on them) are templates the game draws its rows with. They sit out of sight under the floor: a hidden entity gets no GPU mesh.
 
 ## Tests
 
-`lane test src` in this folder: 16 tests at lane counts 4, 8, 16 and 64, about 50 s.
+`lane test src` in this folder: 23 tests at lane counts 4, 8, 16 and 64, about two minutes; `--lanes 8` runs one of them. Every Play in them goes through real packets.
 
 - The rifle: ADS eases in over 120 ms and narrows FOV, sensitivity and speed; the rate is exact and recoil climbs then recovers to its kept part; the first shot is tight, sustained fire and movement bloom it, aiming tightens it; a reload is faster with a round chambered, the magazine goes in part way and nothing fires meanwhile.
 - The camera's frame and `atan2` agree.
 - A yard built in code: a perfect aim clears a wave and the next is bigger; bolts hurt, health comes back after a while, death ends the run and R restarts it; the same inputs give the same digests.
 - The ways up, on the balcony's shapes built in code: up the stairs and back down without leaving the ground a single step; up the ramp and down without bouncing off it; a 0.8 m block stops a walk and a jump climbs it, block by block to the balcony; a drop off the edge lands with a cue and a dip that settles, and no damage; drones come over and under a player on the balcony.
 - Smoothness: frames of a 165 Hz display over 120 Hz steps give even camera travel and turn and hold the rifle still in view (and the old way fails both); in the steps themselves, standing does not move the feet, sliding along a wall never bounces off it, and a corner holds the player still.
+- Several players: a second comes in beside the first, is seen and heard shooting, scores for the team and leaves; no friendly fire; one down comes back after 5 s, both down ends the run and either starts it again; a drone keeps its player until they go down.
+- Packets: every shot shows once with six of seven states lost; the fullest yard fits one packet and arrives; 400 packets of random bytes leave everything in range.
 - The shipped scene: it configures with every template found, the start is clear, a perfect aim clears two waves, and the posed viewmodel sits in front of the eye.
 
 ## Tools

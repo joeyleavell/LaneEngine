@@ -1,0 +1,264 @@
+// What Breach sends between its server and its players: one function for each packet, used
+// for writing and reading both (eng/net/README.md). Everything is a value, never a change,
+// so a lost packet costs nothing once the next one comes. A full yard (8 players, 32 drones,
+// 32 bolts, 24 shots) fits in one packet; tests.lane checks it.
+import eng.game;
+import eng.gameplay;
+import eng.net;
+
+pub const COMMAND_BYTES: u32 = 8;
+
+// How far the yard may reach (m, each way). Players see others only inside it.
+const REACH: f32 = 64.0;
+
+// The bits of `which` that are set in v.
+fn buttons(s: *net.Stream, v: u32, which: []const u32) -> u32
+{
+    var out: u32 = 0;
+    for (k in 0..len(which))
+    {
+        var on = (v & which[k]) != 0;
+        net.flag(s, &on);
+        if (on) { out |= which[k]; }
+    }
+    return out;
+}
+
+pub fn command_fields(c: *Command, s: *net.Stream)
+{
+    net.vec2(s, &c.move, -1.0, 1.0, 8);
+    net.angle(s, &c.yaw, 20);   // 6 millionths of a radian
+    net.angle(s, &c.pitch, 20);
+    let presses: [5]u32 = [game.RESTART, game.USE, game.USE_BACK, game.JUMP, game.PRIMARY];
+    let holds: [2]u32 = [game.PRIMARY, game.SECONDARY];
+    c.pressed = buttons(s, c.pressed, presses[..]);
+    c.held = buttons(s, c.held, holds[..]);
+}
+
+fn standing(s: *net.Stream, m: *Man)
+{
+    var up = m.phase == .playing;
+    net.flag(s, &up);
+    if (s.reading) { m.phase = select(up, Phase.playing, Phase.dead); }
+}
+
+// Counts of moments: a client looks at what they went up by, so the low bits do.
+fn counts(s: *net.Stream, m: *Man)
+{
+    for (k in 0..MOMENTS)
+    {
+        var low = m.count[k] & 15;
+        net.bits(s, &low, 4);
+        if (s.reading) { m.count[k] = low; }
+    }
+}
+
+// A player's own body and rifle, exactly as the server has them: what they see through, and
+// what step_man goes on from.
+pub fn own_fields(m: *Man, s: *net.Stream)
+{
+    net.flag(s, &m.here);
+    if (!m.here) { return; }
+    standing(s, m);
+    net.bits(s, &m.down_tick, 32);
+    net.bits(s, &m.lives, 16);
+    net.exact3(s, &m.feet);
+    net.exact3(s, &m.vel);
+    net.flag(s, &m.grounded);
+    net.exact2(s, &m.kept);
+    net.exact(s, &m.dip);
+    net.exact(s, &m.dip_v);
+    net.exact(s, &m.bob);
+    net.exact(s, &m.bob_amount);
+    net.flag(s, &m.torch_on);
+    net.exact(s, &m.health);
+    net.vec(s, &m.hurt_from, -REACH, REACH, 12);
+    net.int(s, &m.kills, 0, 65535);
+    net.int(s, &m.hits, 0, 1048575);
+    counts(s, m);
+    let g = &m.gun;
+    net.int(s, &g.rounds, 0, 127);
+    net.exact(s, &g.cooldown);
+    net.exact(s, &g.reload_left);
+    net.exact(s, &g.reload_length);
+    net.int(s, &g.reload_rounds, 0, 127);
+    net.flag(s, &g.swapped);
+    net.exact(s, &g.ads_t);
+    net.exact(s, &g.since_shot);
+    net.int(s, &g.burst, 0, 255);
+    net.exact(s, &g.bloom);
+    net.exact2(s, &g.kick_target);
+    net.exact2(s, &g.kick);
+    net.exact2(s, &g.kick_v);
+    net.exact3(s, &g.gun);
+    net.exact3(s, &g.gun_v);
+    net.exact(s, &g.trauma);
+    net.int(s, &g.shots, 0, 1048575);
+    net.bits(s, &g.rng.state, 32);
+}
+
+// A player as the others see them.
+fn man_fields(m: *Man, s: *net.Stream)
+{
+    net.flag(s, &m.here);
+    if (!m.here) { return; }
+    standing(s, m);
+    net.vec(s, &m.feet, -REACH, REACH, 17);   // 1 mm
+    var yaw = aim_yaw(m);
+    var pitch = aim_pitch(m);
+    net.angle(s, &yaw, 12);
+    net.real(s, &pitch, -1.6, 1.6, 10);
+    if (s.reading)
+    {
+        m.yaw = yaw;
+        m.pitch = pitch;
+        m.kept = f32x2(0.0);
+        m.gun.kick = f32x2(0.0);
+    }
+    net.real(s, &m.health, 0.0, 500.0, 9);
+    counts(s, m);
+}
+
+// What everyone sees. `me` (a client's own seat) already has better from own_fields.
+pub fn state_fields(v: *View, s: *net.Stream)
+{
+    let a = v.s;
+    net.flag(s, &a.over);
+    net.bits(s, &a.run_tick, 32);
+    net.int(s, &a.wave, 0, 1023);
+    net.int(s, &a.to_spawn, 0, 1023);
+    net.int(s, &a.score, 0, 16777215);
+    net.real(s, &a.pause, 0.0, 16.0, 9);
+    for (i in 0..MEN)
+    {
+        if (s.reading && i == v.me)
+        {
+            var spare = Man{ .. };
+            man_fields(&spare, s);
+            continue;
+        }
+        man_fields(&a.men[i], s);
+    }
+    drones(v, s);
+    bolts(v, s);
+    shots(a, s);
+}
+
+fn drones(v: *View, s: *net.Stream)
+{
+    let w = &v.s.swarm;
+    let full = max(drone_hp(v.s), 1.0);
+    var n = w.drones.count;
+    var was: [32]Seen = undefined;
+    let before = n;
+    if (s.reading)
+    {
+        for (k in 0..n)
+        {
+            was[k] = {
+                id = w.d.id[k],
+                at = position(&w.drones, k),
+                hp = w.d.hp[k],
+                flash = w.d.flash[k],
+                ..
+            };
+        }
+        clear_drones(w);
+    }
+    net.int(s, &n, 0, MAX_DRONES);
+    for (k in 0..n)
+    {
+        var d = Drone{ .. };
+        var at = f32x3(0.0);
+        if (!s.reading)
+        {
+            d = { id = w.d.id[k] & 255, hp = w.d.hp[k] / full, charge = w.d.charge[k], .. };
+            at = position(&w.drones, k);
+        }
+        net.int(s, &d.id, 0, 255);
+        net.vec(s, &at, -REACH, REACH, 16);   // 2 mm
+        net.real(s, &d.hp, 0.0, 1.0, 7);
+        net.real(s, &d.charge, 0.0, 1.0, 6);
+        if (!s.reading) { continue; }
+        d.hp *= full;
+        // How it moves and when it was hit follow from what it was the last time.
+        var vel = f32x3(0.0);
+        let dt = f32(v.span) * gameplay.DT;
+        for (j in 0..before)
+        {
+            if (was[j].id != d.id) { continue; }
+            vel = (at - was[j].at) / dt;
+            d.flash = select(d.hp < was[j].hp - 1.0, 0.06, max(0.0, was[j].flash - dt));
+        }
+        spawn_drone(w, at, vel, d);
+    }
+}
+
+fn bolts(v: *View, s: *net.Stream)
+{
+    let w = &v.s.swarm;
+    var n = w.bolts.count;
+    if (s.reading)
+    {
+        v.bolts_were = n;
+        for (k in 0..n)
+        {
+            v.bolt_was[k] = {
+                id = w.bolt_id[k],
+                at = position(&w.bolts, k),
+                vel = velocity(&w.bolts, k),
+                ..
+            };
+        }
+        clear_bolts(w);
+    }
+    net.int(s, &n, 0, MAX_BOLTS);
+    for (k in 0..n)
+    {
+        var id: u32 = 0;
+        var at = f32x3(0.0);
+        var vel = f32x3(0.0);
+        if (!s.reading)
+        {
+            id = w.bolt_id[k] & 255;
+            at = position(&w.bolts, k);
+            vel = velocity(&w.bolts, k);
+        }
+        net.int(s, &id, 0, 255);
+        net.vec(s, &at, -REACH, REACH, 15);
+        net.vec(s, &vel, -REACH, REACH, 10);
+        if (s.reading) { spawn_bolt(w, at, vel, 0.0, id); }
+    }
+}
+
+// The shots of the last tenth of a second, the newest last. Each goes out several times;
+// a client shows those past the number it has shown (View.shots_seen).
+fn shots(a: *State, s: *net.Stream)
+{
+    var n: u32 = 0;
+    if (!s.reading)
+    {
+        while (n < min(a.shot_count, MAX_SHOTS)
+            && a.ticks - a.shots[(a.shot_count - 1 - n) % MAX_SHOTS].tick < SHOT_TICKS)
+        {
+            n += 1;
+        }
+    }
+    net.bits(s, &a.shot_count, 32);
+    net.int(s, &n, 0, MAX_SHOTS);
+    if (s.reading) { n = min(n, a.shot_count); }
+    for (k in 0..n)
+    {
+        let q = &a.shots[(a.shot_count - n + k) % MAX_SHOTS];
+        net.int(s, &q.seat, 0, MEN - 1);
+        var what = u32(bitcast(u8, q.what));
+        net.int(s, &what, 0, 3);
+        if (s.reading)
+        {
+            q.what = bitcast(Struck, trunc(u8, what));
+            q.normal = f32x3(0.0, 1.0, 0.0);
+        }
+        net.vec(s, &q.end, -160.0, 160.0, 17);   // 2.4 mm; a miss ends 150 m away
+        if (q.what == .wall) { net.vec(s, &q.normal, -1.0, 1.0, 8); }
+    }
+}

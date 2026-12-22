@@ -1,6 +1,6 @@
 # Networking: design
 
-Status: **approved** (2026-12-22), with the recommended answer to all seven decisions, plus several packets a send ([below](#more-than-one-packet)). **Milestone 1 is done**; [Milestones](#milestones) says what changed on the way.
+Status: **approved** (2026-12-22), with the recommended answer to all seven decisions, plus several packets a send ([below](#more-than-one-packet)). **Milestones 1 and 2 are done**; [Milestones](#milestones) says what changed on the way.
 
 The server runs the game. At a fixed rate it writes the state once and sends every player a copy in one UDP packet. Players send their commands at a fixed rate. Playing solo is the same server and client in one process, joined by memory instead of a socket.
 
@@ -278,12 +278,19 @@ Anyone with the link can join. Before internet play I would want someone other t
 | | What | Done when |
 |---|---|---|
 | 1, **done** | `Net`, `Seat`, `net.Stream`, `Session`; both hosts use it | Every sample's digests and old replays match today's |
-| 2 | Breach split into server and client, solo through memory packets | It plays as now: the feel and smoothness scripts give the same numbers, and no added delay |
+| 2, **done** | Breach split into server and client, solo through memory packets | It plays as now: the feel and smoothness scripts give the same numbers, and no added delay |
 | 3 | UDP on this PC, fake network, `--server`, several clients in the editor | Two players finish a wave at 80 ms and 5% loss; fuzz tests pass; 16 scripted players stay under the bandwidth ceiling |
 | 4 | Prediction | Moving and shooting feel immediate at 80 ms, with no visible snapping |
 | 5 | Encryption, join links, play beyond this PC | Noise's published test vectors pass; replayed, altered and spoofed packets are refused |
 
 **Milestone 1 as built** ([eng/net](../../eng/net/README.md), [eng/game](../../eng/game/README.md#more-than-one-player)): all eight samples gave the same digests for 3,000 steps with and without input, and recordings made before it replay. The parts for later milestones are `send_every` and `predict`, which nothing reads yet.
+
+**Milestone 2 as built** ([Breach](../../samples/games/breach/README.md#several-players)):
+
+- **It plays as before.** The feel script prints the same text, digit for digit. In the simulated 165 Hz test the camera and rifle move as evenly as before (0.23% and 1.2 mm). Standing still for 400 s under 8 drones takes 997 hits in both.
+- **Size:** at most 248 bytes alone. The fullest possible yard is 1,143 of 1,160 bytes, so 8 players never need a second packet. For that, bolts are capped at 32 (16 was the most ever seen).
+- **Kept recoil** is the server's, sent apart from the player's own aim. Otherwise the two would both be turning one number, and a late packet would throw the aim off.
+- **Old Breach recordings do not play any more**, since its step changed. Other games' do.
 
 Milestone 3 will feel laggy to move in, though not to aim, until milestone 4. That is expected.
 
