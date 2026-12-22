@@ -1,11 +1,12 @@
-// Skinned meshes on the CPU: which mesh rows and vertices each instance owns,
-// and the frame's jobs for the skinning pass (shaders/skinning; README.md: Skinned meshes).
+// Skinned meshes on the CPU: which mesh rows and vertices each instance owns, the clips the GPU
+// has, and the frame's poses and jobs for the skinning passes (shaders/skinning; README.md: Skinned
+// meshes).
 
 import std.mem;
 import std.io;
 import std.gpu;
+import eng.anim;
 import eng.render.data;
-import eng.render.shaders.picking;
 
 // A loaded mesh row that has weights.
 struct SkinSource
@@ -20,10 +21,7 @@ struct SkinnedMesh
 {
     source: u32,
     vertex: u32,
-    lo: f32x3,       // its last pose's box
-    hi: f32x3,
-    bounds: f32x4,   // the cube its vertices are in now
-    frame: u64,      // the last it was skinned in, + 1; 0: never
+    frame: u64,   // the last it was skinned in, + 1; 0: never
     live: bool,
 }
 
@@ -48,11 +46,14 @@ struct Skinning
     // the frame's
     jobs: u32,
     groups: u32,
-    rows: u32,      // of palettes
-    moved: []u32,   // ids skinned this frame, and the frame before
+    poses: u32,
+    rows: u32,             // the poses' matrices
+    pose_palette: []u32,   // a pose's first palette row
+    moved: []u32,          // ids skinned this frame, and the frame before
     moved_count: u32,
     before: []u32,
     before_count: u32,
+    clips: ClipTables,
 }
 
 fn create_skinning(r: *Renderer, arena: *mem.Arena)
@@ -65,6 +66,7 @@ fn create_skinning(r: *Renderer, arena: *mem.Arena)
     k.space = mem.alloc(arena, Range, n + 2);
     k.moved = mem.alloc(arena, u32, n);
     k.before = mem.alloc(arena, u32, n);
+    k.pose_palette = mem.alloc(arena, u32, u64(data.MAX_POSES));
     clear_skinning(r);
 }
 
@@ -81,7 +83,7 @@ fn clear_skinning(r: *Renderer)
     k.any = false;
     k.jobs = 0;
     k.groups = 0;
-    k.rows = 0;
+    k.poses = 0;
     k.moved_count = 0;
     k.before_count = 0;
 }
@@ -163,78 +165,201 @@ pub fn remove_skinned(r: *Renderer, row: u32)
     k.spaces += 1;
 }
 
-// Room for a palette of `joints` in the frame's upload memory: 3 rows each, to write in place, in
-// order (write-combined: never read it). Meshes that share a skin and a pose share a palette.
-// Empty when the frame has no room left.
-pub fn reserve_palette(r: *Renderer, joints: u32) -> (u32, []f32x4)
+// The animation library's data on the GPU (shaders/skinning/pose.lane): what the library has, in
+// host-written memory. It only grows, so a frame in flight never reads what is being written.
+struct ClipTables
 {
-    let k = &r.skinning;
-    let n = joints * 3;
-    if (k.rows + n > data.MAX_PALETTE_ROWS) { return (0, r.up.skins.palettes[0..0]); }
-    let first = k.rows;
-    k.rows += n;
-    return (first, r.up.skins.palettes[first..first + n]);
+    buffer: gpu.Buffer,
+    joints: gpu.Buffer,
+    tracks: gpu.Buffer,
+    rotations: gpu.Buffer,
+    vectors: gpu.Buffer,
+    skin_joints: gpu.Buffer,
+    // of the library that is in it
+    library: *anim.Joint,
+    version: u32,
+    joint_count: u32,
+    track_count: u32,
+    rotation_count: u32,
+    vector_count: u32,
+    skin_joint_count: u32,
 }
 
-// Moves a skinned mesh this frame: `palette` from reserve_palette (its joints as the mesh's skin
-// numbers them), `lo` and `hi` a box around the pose in the mesh's space, `object` the row that
-// draws it. `cut`: it did not come from its last pose (a teleport): no motion vectors from it.
-// Between begin_frame and end_frame, once per mesh; a mesh it is not called for stays as it is.
-pub fn skin(
+fn table_room(count: u32) -> u64 { return max(u64(count) + u64(count) / 2, 256); }
+
+// Copies rows [from, to) of a library's table, when the range has room for them.
+fn copy_rows(r: *Renderer, dst: gpu.Buffer, src: *const void, row: u64, from: u32, to: u32)
+{
+    if (to <= from) { return; }
+    let at = u64(from) * row;
+    let out = gpu.values(r.dev, gpu.range(dst, at, u64(to - from) * row), u32);
+    let from_rows = slice(ptr_cast(u32, src), u64(to) * row / 4)[at / 4..];
+    for (i in 0..len(out)) { out[i] = from_rows[i]; }
+}
+
+// Brings library `l` to the GPU: what it got since the last call, which is nothing most frames.
+// Call it before the end_frame of a frame that calls pose(). A renderer has one library at a time;
+// another one, or one that outgrew its room, is written anew after the frames in flight.
+pub fn use_library(r: *Renderer, l: *const anim.Library) -> bool
+{
+    let c = &r.skinning.clips;
+    let same = c.library == l.joints.ptr && c.version == l.version;
+    if (same
+        && c.joint_count == l.joint_count
+        && c.track_count == l.track_count
+        && c.rotation_count == l.rotation_count
+        && c.vector_count == l.vector_count
+        && c.skin_joint_count == l.skin_joint_count)
+    {
+        return true;
+    }
+    let fits = u64(l.joint_count) * size_of(anim.Joint) <= c.joints.size
+        && u64(l.track_count) * size_of(anim.Track) <= c.tracks.size
+        && u64(l.rotation_count) * size_of(u32x2) <= c.rotations.size
+        && u64(l.vector_count) * size_of(f32x3) <= c.vectors.size
+        && u64(l.skin_joint_count) * size_of(anim.SkinJoint) <= c.skin_joints.size;
+    if (!same || !fits)
+    {
+        if (!wait(r, r.submitted)) { return false; }
+        c.joint_count = 0;
+        c.track_count = 0;
+        c.rotation_count = 0;
+        c.vector_count = 0;
+        c.skin_joint_count = 0;
+    }
+    if (!fits)
+    {
+        let sizes: [5]u64 = [
+            table_room(l.joint_count) * size_of(anim.Joint),
+            table_room(l.track_count) * size_of(anim.Track),
+            table_room(l.rotation_count) * size_of(u32x2),
+            table_room(l.vector_count) * size_of(f32x3),
+            table_room(l.skin_joint_count) * size_of(anim.SkinJoint),
+        ];
+        var size: u64 = 0;
+        for (i in 0..5) { size += align_up(sizes[i], 256); }
+        let (buffer, e) = gpu.create_buffer(
+            r.dev,
+            { size = size, usage = { storage = 1, .. }, memory = .upload, name = "animation", .. },
+        );
+        if (!ok(r.dev, e, "animation")) { return false; }
+        if (c.buffer.size > 0) { gpu.destroy_buffer(r.dev, c.buffer); }
+        c.buffer = buffer;
+        var parts: [5]gpu.Buffer = undefined;
+        var at: u64 = 0;
+        for (i in 0..5)
+        {
+            parts[i] = gpu.range(buffer, at, sizes[i]);
+            at += align_up(sizes[i], 256);
+        }
+        c.joints = parts[0];
+        c.tracks = parts[1];
+        c.rotations = parts[2];
+        c.vectors = parts[3];
+        c.skin_joints = parts[4];
+    }
+    copy_rows(r, c.joints, l.joints.ptr, size_of(anim.Joint), c.joint_count, l.joint_count);
+    copy_rows(r, c.tracks, l.tracks.ptr, size_of(anim.Track), c.track_count, l.track_count);
+    copy_rows(r, c.rotations, l.rotations.ptr, size_of(u32x2), c.rotation_count, l.rotation_count);
+    copy_rows(r, c.vectors, l.vectors.ptr, size_of(f32x3), c.vector_count, l.vector_count);
+    copy_rows(
+        r,
+        c.skin_joints,
+        l.skin_joints.ptr,
+        size_of(anim.SkinJoint),
+        c.skin_joint_count,
+        l.skin_joint_count,
+    );
+    c.library = l.joints.ptr;
+    c.version = l.version;
+    c.joint_count = l.joint_count;
+    c.track_count = l.track_count;
+    c.rotation_count = l.rotation_count;
+    c.vector_count = l.vector_count;
+    c.skin_joint_count = l.skin_joint_count;
+    return true;
+}
+
+// A character's skeleton this frame, for skin(): where `play` is in its clips, on `model` and
+// `skin_row` of the library use_library gets. The GPU samples it. Meshes that share a skin share a
+// pose. Between begin_frame and end_frame; false: the frame has no room left.
+pub fn pose(
     r: *Renderer,
-    row: u32,
-    palette: u32,
-    lo: f32x3,
-    hi: f32x3,
-    object: u32,
-    cut: bool,
-) -> bool
+    l: *const anim.Library,
+    model: u32,
+    skin_row: u32,
+    play: *const anim.Playback,
+) -> (u32, bool)
+{
+    let k = &r.skinning;
+    let m = &l.models[model];
+    let rows = m.joints * 3;
+    let sk = &l.skins[skin_row];
+    if (k.poses >= data.MAX_POSES || k.rows + rows + sk.count * 3 > data.MAX_MATRIX_ROWS)
+    {
+        return (0, false);
+    }
+    let s = anim.sample_of(l, model, play);
+    let id = k.poses;
+    r.up.skins.poses[id] = {
+        to_mesh = sk.to_mesh,
+        track = s.track,
+        key0 = s.key0,
+        key1 = s.key1,
+        between = s.between,
+        from_track = s.from_track,
+        from_key0 = s.from_key0,
+        from_key1 = s.from_key1,
+        from_between = s.from_between,
+        weight = s.weight,
+        first_joint = m.first_joint,
+        joints = m.joints,
+        first_skin_joint = sk.first,
+        skin_joints = sk.count,
+        model_row = k.rows,
+        palette_row = k.rows + rows,
+        ..
+    };
+    k.pose_palette[id] = k.rows + rows;
+    k.poses += 1;
+    k.rows += rows + sk.count * 3;
+    return (id, true);
+}
+
+// Moves a skinned mesh this frame, by `pose_id` from pose(); `object`: the row that draws it.
+// `cut`: it did not come from its last pose (a teleport): no motion vectors from it. Between
+// begin_frame and end_frame, once per mesh; a mesh it is not called for stays as it is.
+pub fn skin(r: *Renderer, row: u32, pose_id: u32, object: u32, cut: bool) -> bool
 {
     let k = &r.skinning;
     let id = row - data.FIRST_SKINNED_MESH;
     if (row < data.FIRST_SKINNED_MESH || id >= k.used || !k.meshes[id].live) { return false; }
+    if (pose_id >= k.poses) { return false; }
     let m = &k.meshes[id];
     let s = k.sources[m.source];
-    let fresh = cut || m.frame == 0;
-    // Both poses in one cube, and a little more: vertices are at the box's edge, and rounded.
-    let a = select(fresh, lo, min(lo, m.lo));
-    let b = select(fresh, hi, max(hi, m.hi));
-    let half = (b - a) * 0.5;
-    let bounds = f32x4((a + b) * 0.5, max(length(half) * 1.001, 1.0e-6));
     if (!add_job(
         r,
         {
             source_bounds = s.bounds,
-            old_bounds = m.bounds,
-            bounds = bounds,
             source_mesh = m.source,
             mesh = row,
             source_vertex = s.vertex,
             vertex = m.vertex,
             count = s.count,
             weights = s.weights,
-            palette = palette,
+            palette = k.pose_palette[pose_id],
+            pose = pose_id,
             object = object,
-            flags = select(fresh, data.SKIN_CUT, u32(0)),
+            flags = select(cut || m.frame == 0, data.SKIN_CUT, u32(0)),
             ..
         },
     ))
     {
         return false;
     }
-    m.lo = lo;
-    m.hi = hi;
-    m.bounds = bounds;
     m.frame = r.frame + 1;
     k.moved[k.moved_count] = id;
     k.moved_count += 1;
-    if (r.editor)
-    {
-        gpu.values(r.dev, r.mesh_boxes, picking.Box)[row] = {
-            lo = f32x4(lo, 0.0),
-            hi = f32x4(hi, 0.0),
-        };
-    }
     return true;
 }
 
@@ -260,6 +385,7 @@ fn begin_skinning(r: *Renderer)
     let k = &r.skinning;
     k.jobs = 0;
     k.groups = 0;
+    k.poses = 0;
     k.rows = 0;
 }
 
@@ -276,8 +402,6 @@ fn end_skinning(r: *Renderer)
         let _ = add_job(
             r,
             {
-                old_bounds = m.bounds,
-                bounds = m.bounds,
                 mesh = data.FIRST_SKINNED_MESH + k.before[i],
                 vertex = m.vertex,
                 count = s.count,
@@ -288,6 +412,7 @@ fn end_skinning(r: *Renderer)
     }
     r.up.skins.job_count = k.jobs;
     r.up.skins.group_count = k.groups;
+    r.up.skins.pose_count = k.poses;
     let t = k.before;
     k.before = k.moved;
     k.before_count = k.moved_count;

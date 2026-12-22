@@ -25,9 +25,9 @@ has an FPS's effects, two songs and a walk among emitters.
 ## Characters
 
 Skinned characters from glTF and binary FBX, as Mixamo exports them (a character with its skin, and
-an animation a file without): [eng.anim](eng/anim/README.md) samples and crossfades clips on the
-CPU, one [compute pass](eng/render/README.md#skinned-meshes) skins every character once a frame for
-all passes, with motion vectors. Scenes hold them as
+an animation a file without): [eng.anim](eng/anim/README.md) holds clips and what each character
+plays, and [compute passes](eng/render/README.md#skinned-meshes) animate every skeleton and skin
+every character once a frame for all passes, with motion vectors. Scenes hold them as
 [animators](eng/scene/README.md#animators), the editor previews them, and games drive them
 ([eng.game](eng/game/README.md#animation)). [Stroll](samples/games/stroll/README.md) walks one;
 [samples/character](samples/character/README.md) measures crowds.

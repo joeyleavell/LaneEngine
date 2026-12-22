@@ -9,6 +9,7 @@ lane-out\character\character.exe Hero.fbx Walk.fbx Run.fbx        a Mixamo chara
 lane-out\character\character.exe --count 1000                     a crowd
 lane-out\character\character.exe --shot out.ppm --frames 60       60 moving frames, the last one saved
 lane-out\character\character.exe --bench [--still]                0, 1, 100 and 1,000 characters
+lane-out\character\character.exe --stress                         thousands, with a skeleton each
 ```
 
 The results are in [eng.render's README](../../eng/render/README.md#skinned-meshes).

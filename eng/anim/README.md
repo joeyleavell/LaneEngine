@@ -1,8 +1,10 @@
 # eng.anim
 
-Skeletal animation on the CPU: skeletons, clips, crossfades, and the joint palettes the
-renderer's [skinning pass](../render/README.md#skinned-meshes) reads. Plain functions on plain
-data. No GPU, no scene, no allocation while running.
+Skeletal animation: skeletons, clips, what a character plays and its crossfades. The renderer
+animates the characters it draws [on the GPU](../render/README.md#skinned-meshes), from this
+module's tables and a `Sample` a character. The sampler here gives the same poses on the CPU, for
+code that needs a joint's place and for the tests that hold the GPU to it. Plain functions on
+plain data. No GPU, no scene, no allocation while running.
 
 ```lane
 var lib = anim.make(&arena, { .. });                         // tables for everything loaded
@@ -14,8 +16,10 @@ anim.play(&p, anim.clip_of(&lib, anim.find_clip(&lib, model, "Walk")), 0.0);
 anim.advance(&p, dt);                                  // once per fixed step
 anim.play(&p, run, 0.25);                                    // crossfade over a quarter of a second
 ...
-anim.pose_models(&lib, model, plays, samples, work, joints);  // joint transforms, in the model's space
-let box = anim.palette(&lib, skin, joints, rows);            // 3x4 matrices for the GPU, and where the mesh is
+render.pose(&r, &lib, model, skin, &p);                      // drawn: the GPU does the rest
+
+anim.pose_models(&lib, model, plays, samples, work, joints);  // or here: joint transforms, in the model's space
+let box = anim.palette(&lib, skin, joints, rows);            // 3x4 matrices to skin with, and where the mesh is
 ```
 
 | File | |
@@ -24,7 +28,7 @@ let box = anim.palette(&lib, skin, joints, rows);            // 3x4 matrices for
 | `math.lane` | 3x4 matrices, packed quaternions |
 | `library.lane` | `Library`: everything loaded, in shared tables; names |
 | `playback.lane` | `Playback`: what a character plays |
-| `pose.lane` | `pose_models`, `palette` |
+| `pose.lane` | `sample_of`; `pose_models`, `palette` (the CPU's) |
 
 ## Data
 
@@ -73,9 +77,10 @@ fade fades from the one that was coming in.
 
 ## Many characters
 
-`pose_models` samples characters that share a rig a gang at a time: a lane per character, the
+The GPU takes a character a lane, whatever its rig. On the CPU `pose_models` samples characters that share a rig a gang at a time: a lane per character, the
 joints in order. Every lane does the same work whatever its clip or time, so there is nothing to
-branch on. One character gives the same bits as many (tested).
+branch on. One character gives the same bits as many (tested), but costs what
+a gang does: a crowd of different rigs is several times slower than one of copies.
 
 ## Bounds
 

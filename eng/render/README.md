@@ -246,7 +246,14 @@ At a million objects the LOD split is about 44,600 / 300 / 2,200 / 266,500 draws
 
 ### Skinned meshes
 
-A character is skinned **once per frame, in one compute pass**, into vertex ranges of its own.
+A character is animated and skinned **on the GPU, once per frame**, in three compute passes. The
+CPU sends a clip, a time and a blend a character; its joints and vertices never leave the GPU:
+
+1. `pose`: an invocation a character samples its clips, walks its skeleton and writes its skin's
+   matrices and the box they reach.
+2. `skin_bounds`: each skinned mesh's cube and mesh row, from that box.
+3. `skin`: the vertices, into vertex ranges of the character's own.
+
 Every later pass draws those as it draws any mesh. The alternative, skinning in each vertex
 stage, would repeat the work in the G-buffer, four sun cascades, every local shadow view and
 picking, and twice more for the previous frame's position. It would also need a skinned variant
@@ -259,17 +266,26 @@ vertex, per character.
 |---|---|---|
 | `positions` | `2 x MAX_SKINNED_VERTICES` after the static vertices | this frame's positions, then last frame's: the previous position of vertex v is at `v + MAX_SKINNED_VERTICES` |
 | `attrs` | `MAX_SKINNED_VERTICES` | the normal skinned, the UV copied |
-| `meshes` | rows from `FIRST_SKINNED_MESH` | the source mesh's LODs and index ranges, its own vertex offset, and bounds the pass rewrites each frame |
+| `meshes` | rows from `FIRST_SKINNED_MESH` | the source mesh's LODs and index ranges, its own vertex offset, and bounds the passes rewrite each frame |
 | `skin_weights` | 8 B per vertex of a skinned source mesh | four joints (u8) and four weights (unorm8, summing to 255) |
-| upload slot | palettes, jobs, groups | 48 B per joint (a 3x4 matrix), 96 B per job, 4 B per 64 vertices |
+| `skin_matrices` | `MAX_MATRIX_ROWS` | 3x4 matrices, of each posed skeleton and its skin: the frame's only |
+| `skin_states` | `MAX_SKINNED_MESHES` | each instance's last box and its two cubes |
+| animation tables | what the `anim.Library` has | joints, tracks, keys and skin joints as they are, in host-written memory; made when first used, and appended to with no wait |
+| upload slot | poses, jobs, groups | 112 B per character, 64 B per mesh, 4 B per 64 vertices |
 
 Because the instance has its own mesh row, culling, LOD choice, indirect draws, shadows, the
 selection outline and picking work on it unchanged. `MAX_SKINNED_VERTICES` is 2,097,152 (48 MB):
 100 characters of 20,000 vertices, or 1,000 of 2,000.
 
-**The pass** (`shaders/skinning/skin.lane`) runs after the object updates and before culling. A
+**Skeletons** (`shaders/skinning/pose.lane`). A lane a character, which need share
+nothing: rigs can all differ. A lane takes its joints in order, so the pass is as long as
+the longest skeleton for up to about a GPU's width of characters. The sums are `eng.anim`'s
+(`pose_models`, `palette`), and the tests compare the two. The CPU does not know where a joint is;
+code that needs one samples that character with `eng.anim`.
+
+**Vertices** (`shaders/skinning/skin.lane`), after the object updates and before culling. A
 workgroup takes 64 vertices of one job. For each it moves the current position to the previous
-range, writes the new one, and the first also writes the mesh row's bounds.
+range and writes the new one.
 
 **Motion vectors.** The G-buffer's vertex stage takes the previous position from the previous
 range, and the previous object transform as for any object, so both a walk cycle and the
@@ -280,7 +296,7 @@ then costs nothing.
 **Bounds.** Both ranges are quantized in one cube, the union of this pose's bounds and the last
 one's. It is what culling and the local shadows' staleness test see.
 
-**With no skinned mesh** in a frame the pass is not in the graph. The G-buffer's vertex shader still
+**With no skinned mesh** in a frame the passes are not in the graph. The G-buffer's vertex shader still
 has the code for a skinned vertex's previous position, whatever shape it is written in (a branch, a
 flag, selects). That costs 3.5% of the G-buffer when vertices are all there is to it: a million
 objects at LOD 0, 41.6 to 43.0 ms. With LODs on the same scene does not lose (5.58, now 5.47 ms),
@@ -290,20 +306,35 @@ per material would remove it.
 **Measured** with `samples/character --bench` (RX 7900 XTX, 1920x1080, medians of 200 frames; the
 crowd figure: 1,970 vertices, 23 joints; all in view, each at its own time in its clip; ms):
 
-| Characters | Vertices | Skinning | G-buffer | Sun cascades | GPU frame | CPU: poses and palettes, one thread |
+| Characters | Vertices | CPU: poses | Skeletons | Vertices skinned | G-buffer | Sun cascades |
 |---:|---:|---:|---:|---:|---:|---:|
-| 0 | 0 | 0 | 0.064 | 0.040 | 1.009 | 0 |
-| 1 | 1,970 | 0.005 | 0.065 | 0.044 | 1.029 | 0.011 |
-| 100 | 197,000 | 0.014 | 0.115 | 0.217 | 1.409 | 0.356 |
-| 1,000 | 1,970,000 | 0.092 | 0.279 | 1.071 | 2.463 | 3.517 |
+| 1 | 1,970 | 0.001 | 0.029 | 0.003 | 0.071 | 0.047 |
+| 100 | 197,000 | 0.020 | 0.039 | 0.010 | 0.123 | 0.233 |
+| 1,000 | 1,970,000 | 0.359 | 0.039 | 0.070 | 0.315 | 1.953 |
 
-Characters that hold their pose skin nothing (0.001 ms) and take no CPU time. The CPU's part is
-what limits a crowd: a third of it sampling, the rest palettes and bounds.
+When the CPU sampled and wrote the matrices, its part was 0.331 ms at 100 and 3.290 at 1,000.
+Characters that hold their pose skin nothing and take no CPU time.
+
+`--stress` gives each its own skeleton and clips, as [scene entities](../scene/README.md#animators)
+(552 vertices in 4 meshes, 23 joints; ms a frame, CPU all of `advance_animators` and `sync_render`,
+the better of two runs):
+
+| 1,000 characters | CPU, sampled there | CPU now | Skeletons (GPU) |
+|---|---:|---:|---:|
+| copies of one | 3.46 | 0.35 | 0.034 |
+| a skeleton and clips each | 9.52 | 0.37 | 0.215 |
+| a skeleton each, a clip from one file | 9.13 | 0.34 | 0.166 |
+
+A skeleton each costs the GPU more only because its joints and keys are read from more places.
+Mixamo's Remy (21,459 vertices in 7 meshes, 66 joints): 96 take 0.09 ms of CPU, 0.10 for skeletons and
+0.07 for 2,060,064 vertices. That is `MAX_SKINNED_VERTICES`; characters of several meshes can meet
+`MAX_SKINNED_MESHES` (4,096) first.
 
 ```lane
 let (id, ok) = render.add_skinned(&r, mesh);                 // load time or in a frame: a mesh row to draw with
-let (first, rows) = render.reserve_palette(&r, joints);      // each frame it moves: 3 x f32x4 per joint, write in place
-render.skin(&r, id, first, box.lo, box.hi, object_row, cut);
+render.use_library(&r, &lib);                                // each frame: what the clips' library got since
+let (pose, room) = render.pose(&r, &lib, model, skin, &play);  // each frame it moves: what it plays
+render.skin(&r, id, pose, object_row, cut);                  // each mesh of that skin
 render.remove_skinned(&r, id);
 ```
 

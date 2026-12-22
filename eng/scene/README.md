@@ -204,8 +204,8 @@ scene.set_animator(&w, character, a);
   `anim.Playback` of its own and gives it to `set_playback` in `pose`
   ([eng.game](../game/README.md#animation)); from then on the component leaves the entity alone,
   until `restart_animators` (Play, Stop).
-- **Drawing.** `sync_render` samples the animators that changed and can be seen, 32 to a batch, and
-  gives the renderer their palettes ([skinned meshes](../render/README.md#skinned-meshes)). A
+- **Drawing.** `sync_render` tells the renderer what the animators that changed and can be seen
+  play; the GPU animates them ([skinned meshes](../render/README.md#skinned-meshes)). A
   paused or hidden character costs nothing. Each skinned entity has its own skinned vertices, and
   the meshes drawn for it are the file's own with an animator taken off (the bind pose).
 - **Loading.** `mount_asset` takes a file's skeleton and clips along. `load_animation` takes only
