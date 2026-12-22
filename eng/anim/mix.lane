@@ -1,0 +1,288 @@
+// What a character plays when it is more than a clip and a fade: layers of clips by weight.
+//
+//     var m = anim.Mix{ .. };
+//     anim.add_layer(&m, { .. });                                // the whole body
+//     anim.add_space(&m, &moves, clips, phase, at);              // walk, run, strafe (space.lane)
+//     anim.add_layer(&m, { mask = upper, weight = k, .. });      // over it: the arms, by as much
+//     anim.add_part(&m, reload, time, 1.0);
+//     anim.add_layer(&m, { base = aim_ahead, .. });              // added to it: from that clip's
+//     anim.add_part(&m, aim_up, 0.0, up);                        // first frame to this one
+//
+// The clips of a layer are averaged, by their weights over the layer's sum. The layer then goes
+// over what the ones before it made, or is added to it, by its weight times the mask's for the
+// joint. A Mix is worked out anew when it is wanted, from the little a game keeps (a phase, a
+// time); it holds no pointers.
+//
+// To be sampled it becomes Rows: the library's tracks and keys, 32 bytes a clip, which the GPU and
+// the sampler here read alike (mixed_pose is both's).
+
+pub const MAX_PARTS: u32 = 48;
+pub const MAX_MIX_LAYERS: u32 = 8;
+
+// A clip in a layer. `clip` is numbered as the caller's clips are (scene.find_clip's, or a
+// library's own).
+pub struct Part
+{
+    clip: u32,
+    time: f32,   // seconds into it
+    weight: f32,
+}
+
+pub struct Layer
+{
+    weight: f32 = 1.0,
+    mask: u32 = NONE,   // which joints, and by how much (add_mask, scene.find_mask); NONE: all
+    // a clip: the layer is added, as what its clips change from that one's start
+    base: u32 = NONE,
+    first: u32 = 0,   // its parts: add_layer's and add_part's
+    count: u32 = 0,
+}
+
+pub struct Mix
+{
+    parts: [48]Part,
+    layers: [8]Layer,
+    part_count: u32,
+    layer_count: u32,
+}
+
+// Starts a layer: the parts added next are its. False: there are MAX_MIX_LAYERS.
+pub fn add_layer(m: *Mix, k: Layer) -> bool
+{
+    if (m.layer_count == MAX_MIX_LAYERS) { return false; }
+    m.layers[m.layer_count] = k;
+    m.layers[m.layer_count].first = m.part_count;
+    m.layers[m.layer_count].count = 0;
+    m.layer_count += 1;
+    return true;
+}
+
+// Clip `clip`, `time` seconds into it, in the layer started last. One of no weight is left out.
+// False: no layer, or there are MAX_PARTS.
+pub fn add_part(m: *Mix, clip: u32, time: f32, weight: f32) -> bool
+{
+    if (!(weight > 0.0)) { return true; }
+    if (m.layer_count == 0 || m.part_count == MAX_PARTS) { return false; }
+    m.parts[m.part_count] = { clip = clip, time = time, weight = weight };
+    m.part_count += 1;
+    m.layers[m.layer_count - 1].count += 1;
+    return true;
+}
+
+// What `p` plays, a crossfade as it stands, with `weight` in the layer started last.
+pub fn add_playback(m: *Mix, p: *const Playback, by: f32) -> bool
+{
+    let w = weight(p);
+    let a = add_part(m, p.from, p.from_time, (1.0 - w) * by);
+    return add_part(m, p.clip, p.time, w * by) && a;
+}
+
+pub fn same_mix(a: *const Mix, b: *const Mix) -> bool
+{
+    if (a.part_count != b.part_count || a.layer_count != b.layer_count) { return false; }
+    for (i in 0..a.layer_count)
+    {
+        let x = a.layers[i];
+        let y = b.layers[i];
+        if (x.weight != y.weight || x.mask != y.mask || x.base != y.base || x.count != y.count)
+        {
+            return false;
+        }
+    }
+    for (i in 0..a.part_count)
+    {
+        let x = a.parts[i];
+        let y = b.parts[i];
+        if (x.clip != y.clip || x.time != y.time || x.weight != y.weight) { return false; }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Rows
+
+pub const ROW_LAST: u32 = 1;   // of its layer: what follows is over what this one makes
+pub const ROW_ADD: u32 = 2;    // its layer is added
+
+// 32 bytes. A clip of a layer, where it is read.
+pub struct Row
+{
+    track: u32,    // the clip's first; NONE: the rest pose
+    key0: u32,
+    key1: u32,
+    between: f32,
+    weight: f32,   // a layer's add up to 1
+    over: f32,     // the layer's, on all its rows
+    mask: u32,     // its first joint's weight, in `vectors`; NONE: 1 for all
+    flags: u32,
+}
+
+// Where a character's rows are, in a word: the first, and how many (0: it plays a Sample).
+pub fn pack_rows(first: u32, count: u32) -> u32 { return first << 6 | count; }
+
+// Clip c of the library, for model `model`, `time` seconds in. The caller sets its layer.
+pub fn row_of(l: *const Library, model: u32, c: u32, time: f32) -> Row
+{
+    let (track, k0, k1, between) = locate(l, model, c, time);
+    return { track = track, key0 = k0, key1 = k1, between = between, mask = NONE, .. };
+}
+
+// The rows of mix `m` for model `model`, whose clips and masks are numbered as the library's are.
+// Returns how many, of MAX_PARTS at most.
+pub fn rows_of(l: *Library, model: u32, m: *const Mix, out: []Row) -> u32
+{
+    var n: u32 = 0;
+    for (i in 0..m.layer_count)
+    {
+        let k = &m.layers[i];
+        let first = n;
+        var mask = NONE;
+        if (k.mask != NONE)
+        {
+            // (of another model, a file that was loaded again: a layer for no joint)
+            if (k.mask >= l.mask_count || l.masks[k.mask].model != model) { continue; }
+            mask = l.masks[k.mask].first;
+        }
+        for (p in k.first..k.first + k.count)
+        {
+            var c = m.parts[p].clip;
+            if (k.base != NONE)
+            {
+                c = additive(l, c, k.base);
+                if (c == NONE) { continue; }
+            }
+            out[n] = row_of(l, model, c, m.parts[p].time);
+            out[n].weight = m.parts[p].weight;
+            n += 1;
+        }
+        n = close_layer(out, first, n, k.weight, mask, k.base != NONE);
+    }
+    return n;
+}
+
+// Rows [first, end) become a layer: their weights add up to 1. Returns where the next one starts:
+// `end`, or `first` when nothing of it would show.
+pub fn close_layer(rows: []Row, first: u32, end: u32, over: f32, mask: u32, add: bool) -> u32
+{
+    var sum: f32 = 0.0;
+    for (i in first..end) { sum += rows[i].weight; }
+    if (!(sum > 0.0) || !(over > 0.0)) { return first; }
+    let k = 1.0 / sum;
+    // What an added layer lacks of 1 is no change at all: its clips count as they are.
+    let whole = select(add, min(sum, 1.0) * over, over);
+    for (i in first..end)
+    {
+        rows[i].weight = rows[i].weight * k;
+        rows[i].over = whole;
+        rows[i].mask = mask;
+        rows[i].flags = select(add, ROW_ADD, u32(0));
+    }
+    rows[end - 1].flags |= ROW_LAST;
+    return end;
+}
+
+pub fn same_rows(a: []const Row, b: []const Row) -> bool
+{
+    if (len(a) != len(b)) { return false; }
+    let x = slice(ptr_cast(u32, a.ptr), len(a) * 8);
+    let y = slice(ptr_cast(u32, b.ptr), len(b) * 8);
+    for (i in 0..len(x))
+    {
+        if (x[i] != y[i]) { return false; }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Sampling
+
+spmd fn vector_at(
+    vectors: uniform []const f32x3,
+    first: varying u32,
+    count: varying u32,
+    r: varying Row,
+    rest: varying f32x3,
+) -> varying f32x3
+{
+    var out = rest;
+    if (count > 0)
+    {
+        let a = gather(vectors, key_at(first, count, r.key0));
+        let b = gather(vectors, key_at(first, count, r.key1));
+        out = a + (b - a) * r.between;
+    }
+    return out;
+}
+
+// a, then b in what a turned.
+pub spmd fn times(a: varying f32x4, b: varying f32x4) -> varying f32x4
+{
+    return f32x4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+// Joint j's transform in its parent's space, as the rows `at` (pack_rows) make it.
+pub spmd fn mixed_pose(
+    joint: varying Joint,
+    j: varying u32,
+    tracks: uniform []const Track,
+    rotations: uniform []const u32x2,
+    vectors: uniform []const f32x3,
+    rows: uniform []const Row,
+    at: varying u32,
+) -> varying Local
+{
+    var out: varying Local = { q = joint.rotation, t = joint.translation, s = joint.scale };
+    // the layer so far
+    var q: varying f32x4 = f32x4(0.0);
+    var t: varying f32x3 = f32x3(0.0);
+    var s: varying f32x3 = f32x3(0.0);
+    let first = at >> 6;
+    for (i in 0..at & 63)
+    {
+        let r = gather(rows, first + i);
+        var cq = joint.rotation;
+        var ct = joint.translation;
+        var cs = joint.scale;
+        if (r.track != NONE)
+        {
+            let tr = gather(tracks, r.track + j);
+            if (tr.rotation_count > 0)
+            {
+                let a = unpack4(gather(rotations, key_at(tr.rotation, tr.rotation_count, r.key0)));
+                let b = unpack4(gather(rotations, key_at(tr.rotation, tr.rotation_count, r.key1)));
+                cq = unit(a + (b - a) * r.between);
+            }
+            ct = vector_at(vectors, tr.translation, tr.translation_count, r, ct);
+            cs = vector_at(vectors, tr.scale, tr.scale_count, r, cs);
+        }
+        q += select(dot(q, cq) < 0.0, -cq, cq) * r.weight;
+        t += ct * r.weight;
+        s += cs * r.weight;
+        if ((r.flags & ROW_LAST) != 0)
+        {
+            var k = r.over;
+            if (r.mask != NONE) { k *= gather(vectors, r.mask + j).x; }
+            if ((r.flags & ROW_ADD) != 0)
+            {
+                let none = f32x4(0.0, 0.0, 0.0, 1.0);
+                let turn = unit(q);
+                let near = select(turn.w < 0.0, -turn, turn);
+                out.q = times(out.q, unit(none + (near - none) * k));
+                out.t += t * k;
+                out.s *= 1.0 + (s - 1.0) * k;
+            }
+            else
+            {
+                let turn = unit(q);
+                let near = select(dot(out.q, turn) < 0.0, -turn, turn);
+                out.q = unit(out.q + (near - out.q) * k);
+                out.t += (t - out.t) * k;
+                out.s += (s - out.s) * k;
+            }
+            q = f32x4(0.0);
+            t = f32x3(0.0);
+            s = f32x3(0.0);
+        }
+    }
+    return out;
+}

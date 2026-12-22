@@ -28,6 +28,9 @@ let box = anim.palette(&lib, skin, joints, rows);            // 3x4 matrices to 
 | `math.lane` | 3x4 matrices, packed quaternions |
 | `library.lane` | `Library`: everything loaded, in shared tables; names |
 | `playback.lane` | `Playback`: what a character plays |
+| `mix.lane` | `Mix`: layers of clips by weight; its `Row`s, and `mixed_pose`, the GPU's and the CPU's |
+| `space.lane` | `Space`: clips on a line or a plane, and the weights at a point between them |
+| `additive.lane` | clips to add (`additive`), and masks |
 | `pose.lane` | `sample_of`; `pose_models`, `palette` (the CPU's) |
 | `joint.lane` | `joint_job`, `pose_joints`: single joints on the CPU, a lane each, sampling only the joints above them |
 
@@ -76,6 +79,54 @@ A crossfade blends local transforms, not matrices: translation and scale linearl
 nlerp along the shorter arc. Both clips keep playing during it. Starting a third clip during a
 fade fades from the one that was coming in.
 
+## Mixes
+
+A `Playback` is one clip and a fade. A character that plays more shows a `Mix`: layers, each an
+average of clips by weight.
+
+```lane
+var m = anim.Mix{ .. };
+anim.add_layer(&m, { .. });                                 // the body
+anim.add_space(&m, &moves, clips, &w, phase, 1.0);          // idle, walk, run (below)
+anim.add_layer(&m, { mask = arms, weight = k, .. });        // over it, only the arms
+anim.add_part(&m, reload.id, seconds, 1.0);
+anim.add_layer(&m, { base = aim_ahead.id, .. });            // added to both
+anim.add_part(&m, aim_up.id, 0.0, up);
+scene.set_mix(w, e, &m);                                    // or rows_of and pose_samples, here
+```
+
+- **A layer** goes over the ones before it, by its `weight` times its mask's for the joint. A
+  layer's parts count by their share of its sum. Up to 8 layers and 48 parts.
+- **An added layer** (`base`: a clip) adds what its clips change from the first frame of `base`: aiming
+  up from aiming ahead, a hit, leaning. Its parts are not scaled up: two that add up to 0.3 add
+  0.3 of the change. The change is worked out once a pair of clips (`additive`) and kept in the
+  library as a clip, so blending it costs no more than any other. It is in each joint's own space: an
+  aim added to a leaning spine leans too.
+- **A mask** is a weight a joint (`add_mask`: joints with all below them; `scene.find_mask` by name).
+- **A mix is not state.** It is made anew to show a character, from the few numbers a game keeps
+  (a phase, a time, a weight), which is what is saved, replayed and sent.
+
+**How it is sampled.** A mix becomes a 32-byte `Row` a clip, flat: a crossfade of two blends is one
+layer with the products of the weights, not a tree. `mixed_pose` walks them for a joint, and the pose
+kernel and the sampler here call the same function. A character with a `Playback` has no rows and
+takes the path it always did. Costs: [samples/character](../render/README.md#skinned-meshes).
+
+## Blend spaces
+
+```lane
+let (moves, ok) = anim.make_space(points[..]);     // up to 16: a clip, and its place
+let w = anim.weights_at(&moves, f32x2(speed, 0.0));                    // each step
+phase = anim.next_phase(phase, dt, anim.duration_at(&moves, clips, &w), true);
+```
+
+- **One dimension or two**: places on a line (speed), or on a plane (speed ahead and to the side). A
+  plane is cut into Delaunay triangles when it is made, so at most three clips show, whatever the
+  number of points, and the weights never jump. Outside, the nearest place on the edge counts.
+- **In step.** One phase, 0 to 1, for all of it: each clip is at that fraction of itself, and the
+  whole lasts what the weights make of the clips' durations. Walks and runs must put the same foot
+  down at the same fraction. A `still` point (idle) does not count in that time, or a slow walk would
+  be slower than its feet.
+
 ## Root motion
 
 A clip that ends somewhere else than it starts moves the hips away from the character, and back
@@ -113,5 +164,5 @@ tight box by about a limb's thickness.
 
 ## Not here
 
-IK, blend trees, additive layers, morph targets, ragdolls and retargeting between skeletons of
+IK, morph targets, ragdolls and retargeting between skeletons of
 different proportions.

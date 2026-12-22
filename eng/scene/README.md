@@ -234,6 +234,9 @@ scene.set_animator(&w, character, a);
   `anim.Playback` of its own and gives it to `set_playback` in `pose`
   ([eng.game](../game/README.md#animation)); from then on the component leaves the entity alone,
   until `restart_animators` (Play, Stop).
+  One that blends clips gives `set_mix` an [`anim.Mix`](../anim/README.md#mixes) the same way, its
+  clips by `find_clip`'s numbers and its masks from `find_mask(w, e, bones)`; what is on its bones
+  follows.
 - **Root motion.** With `root_motion` on, a clip that goes somewhere (a walk not made "in place", a
   turn) is shown in place, and `advance_animators` moves the entity by what was taken out, so its
   feet land where the clip has them and a loop goes on from where it got to

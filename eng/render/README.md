@@ -285,7 +285,7 @@ vertex, per character.
 | `skin_matrices` | `MAX_MATRIX_ROWS` | 3x4 matrices, of each posed skeleton and its skin: the frame's only |
 | `skin_states` | `MAX_SKINNED_MESHES` | each instance's last box and its two cubes |
 | animation tables | what the `anim.Library` has | joints, tracks, keys and skin joints as they are, in host-written memory; made when first used, and appended to with no wait |
-| upload slot | poses, jobs, groups, attached | 112 B per character, 64 B per mesh, 4 B per 64 vertices, 64 B per object on a bone |
+| upload slot | poses, jobs, groups, attached | 112 B per character (and 32 B a clip of one that plays a [mix](../anim/README.md#mixes)), 64 B per mesh, 4 B per 64 vertices, 64 B per object on a bone |
 
 Because the instance has its own mesh row, culling, LOD choice, indirect draws, shadows, the
 selection outline and picking work on it unchanged. `MAX_SKINNED_VERTICES` is 2,097,152 (48 MB):
@@ -353,10 +353,26 @@ Mixamo's Remy (21,459 vertices in 7 meshes, 66 joints): 96 take 0.09 ms of CPU, 
 0.07 for 2,060,064 vertices. That is `MAX_SKINNED_VERTICES`; characters of several meshes can meet
 `MAX_SKINNED_MESHES` (4,096) first.
 
+**Mixes** (`samples/character --mixes`: characters as scene entities, 23 joints, 4 meshes each; ms
+a frame, CPU all of building the mix, `set_mix` and `sync_render`). A character that plays one clip
+or a crossfade has no rows, and its skeleton costs what it did before there were mixes (0.037 ms
+for 1,000 with `--bench`, both; its CPU part went from 0.197 to 0.211):
+
+| Each plays | CPU | Skeletons (GPU) |
+|---|---:|---:|
+| 1,000 copies of one: one clip | 0.36 | 0.031 |
+| a mix of 1 | 0.53 | 0.038 |
+| a blend of 2 | 0.58 | 0.048 |
+| a blend of 3 | 0.63 | 0.055 |
+| a blend of 3, an arm of its own, a clip added | 0.79 | 0.081 |
+| 532 with a skeleton each: one clip | 0.22 | 0.120 |
+| those, with the mix of 5 | 0.44 | 0.380 |
+
 ```lane
 let (id, ok) = render.add_skinned(&r, mesh);                 // load time or in a frame: a mesh row to draw with
 render.use_library(&r, &lib);                                // each frame: what the clips' library got since
 let (pose, room) = render.pose(&r, &lib, model, skin, &play);  // each frame it moves: what it plays
+let (mixed, _) = render.pose_mix(&r, &lib, model, skin, rows);  // or the rows of a mix
 render.skin(&r, id, pose, object_row, cut);                  // each mesh of that skin
 render.remove_skinned(&r, id);
 ```
