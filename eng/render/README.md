@@ -181,6 +181,7 @@ sun_shadow      graphics   PCSS only, RG8 visibility and width
 shadow_blur     compute    PCSS only, both bilateral filter axes -> R8 visibility
 compose         graphics   G-buffer, shadow atlas or PCSS mask, lights, clusters, AO, environment -> linear HDR
 stochastic_resolve graphics   Quality.stochastic: the sampled lights' history -> added into HDR
+gather_light    compute    Lighting.voxel_gi: the screen probes -> each pixel's diffuse light, before compose
 gi_trace        compute    one diffuse ray per 3x3 pixels, plus receiver normal and depth
 gi_temporal     compute    bilateral filter and temporally accumulate incoming radiance and coverage
 gi_composite    compute    joint bilateral upsample and replace the covered part of diffuse IBL
@@ -700,11 +701,12 @@ with AO and SSR and excluded from the sample's SSGI total.
 ### Off-screen scene (voxels)
 
 The geometry around the camera as voxels, for rays that leave the screen or pass behind
-something. It is built, traced, lit, and its light is gathered at the screen, but **the lit frame
-does not use it yet**: that is the next step. It is off by default, and then has no passes and no
-memory.
+something. It is built, traced, lit, and its light is gathered at the screen; with
+`Lighting.voxel_gi` that light is in the frame (see "In the frame"). It is off by default, and then
+has no passes and no memory.
 
 ```
+r.lighting.voxel_gi = true;                      // all of it, in the lit frame
 render.set_voxel_scene(&r, { on = true, .. });   // build it (a view of it does so by itself)
 render.set_voxel_scene(&r, { on = true, light = true, .. });   // and light it
 render.set_voxel_scene(&r, { on = true, gather = true, .. });  // and gather that light on screen
@@ -818,8 +820,13 @@ nothing depends on shadow maps or on what the camera sees.
 
 - *Direct*: the sun, and two of the lamps in reach, picked by how much they give. New each time,
   with no history, so a lamp that goes out is gone at the voxel's next turn.
-- *Sky*: a ray in a random direction, averaged over about 16 turns (1 s). It is kept apart from
-  the direct light. Light from other voxels, for more bounces, is to be added here.
+- *Around*: a ray in a random direction, averaged over about 16 turns (1 s), kept apart from the
+  direct light. It brings the sky's light, or that of the voxel it hits, which has its own light
+  from around: so light bounces without end, a bounce further each turn. A change in the light
+  takes about 1 s a bounce to settle.
+- A ray that begins inside a wall at rest brings nothing (`Hit.buried`): in corners it would see
+  the next wall's outer side, and bounces would spread that. A brick not lit yet
+  (`VOXEL_UNLIT`) gives none.
 - Bricks at rest take turns, a quarter of them a frame (`light_every`); one just filled is lit
   at once, with 8 sky rays. What moves is lit every frame, with one.
 - Lamps count from the voxel's surface; no nearer than half a voxel, or a voxel beside a lamp
@@ -870,7 +877,7 @@ comes to it from all around, off the screen too. `screen_probes.probe_light` rea
 - *Smooth*: with the 8 probes beside it, then over up to 12 frames, only among probes on the same
   surface. A change in the light takes about that long to show in full.
 - *Pixel*: the four probes about it that lie on its surface. Where none does, on a thin thing or
-  at an edge, the nearest ones have to do; `Probe Fit` shows where (black).
+  at an edge, the twelve around those are asked, and if none of them does, the nearest have to do; `Probe Fit` shows where (black).
 
 Against the brute-force view (16 rays a pixel, the mean of 40 frames), means of 4 x 4 pixels:
 
@@ -881,7 +888,7 @@ Against the brute-force view (16 rays a pixel, the mean of 40 frames), means of 
 | Sponza | -0.2% | 11% | 52% |
 
 What is wrong is what is small: contact shadows, folds of cloth, the inside of corners. A probe
-every 16 pixels cannot have it; SSGI, which works at that scale, is to add it. From one frame to
+every 16 pixels cannot have it; SSGI, which works at that scale, adds what is near. From one frame to
 the next, at rest, a pixel in Sponza changes by 1.1% (median), and one in ten by more than 11%, in
 the darkest parts. In the walled-up room the probes stay black.
 
@@ -901,6 +908,32 @@ over it**, before SSGI. The probes take 24 MiB.
 The cost is in the rays, and most of that in the few that go far along the ground. Spreading them
 by the cosine sends fewer there, and adding them up in a pass of its own frees the lanes whose
 rays are done: together 2.0 to 1.0 ms with 50 characters.
+
+#### In the frame
+
+`Lighting.voxel_gi` (saved as `environment.voxel_gi`, off by default; `Quality.allow_voxel_gi`, on
+from High, must allow it) lights the frame with the probes. In the editor: Render Settings, Voxel
+Global Illumination. In the sample: `samples/voxels --view lit --gi --ssgi`.
+
+- *Diffuse*: `gather_light` writes each pixel's light from the probes, and `compose` takes it
+  instead of the environment's, times AO.
+- *Reflections of the environment* are dimmed by how much less light comes to the pixel than an
+  open sky would give, or walls indoors would shine with the sky behind them.
+- *SSGI* becomes a correction (`gi_trace_probes`): a hit brings how much what it sees differs from
+  what the probes say comes from there, more or less, and a miss nothing. Only hits within 4 to 8
+  voxels count. Further ones made the picture depend on what is on screen, and grainy while the
+  camera moved.
+
+It uses no light from what is not in the voxels. Glass, particles and fog still take the
+environment's light.
+
+| Every frame, 2560 x 1440, us | Lighting voxels | Probes: rays, averages, pixels | SSGI alone | SSGI with it |
+|---|---|---|---|---|
+| Room | 112 | 485 + 23 + 218 | 560 | 610 |
+| Sponza | 129 | 551 + 25 + 263 | 630 | 675 |
+| 50 characters of 8,700 triangles | 267 | 887 + 18 + 168 | 400 | 445 |
+
+Filling the voxels comes on top. This is the first version that looks right, not a fast one.
 
 ### Stochastic screen-space reflections
 

@@ -1,6 +1,8 @@
 import eng.render.data;
 import eng.render.shaders.common;
 import eng.render.shaders.deferred;
+import eng.render.shaders.screen_probes;
+import eng.render.shaders.voxels;
 
 // Cosine sampling cancels both Lambert's 1/pi and the receiver cosine.
 spmd fn cosine_ray(n: varying f32x3, u: varying f32, v: varying f32) -> varying f32x3
@@ -21,29 +23,37 @@ spmd fn diffuse_pixel(b: varying u32x2, size: uniform u32x2, control: uniform u3
     return min(b * 3 + u32x2(phase % 3, phase / 3), size - 1);
 }
 
-// RGB carries incident radiance times coverage. Misses retain probe light.
-// Use the current lighting before GI, SSR and fog to avoid recursive feedback.
-pub kernel gi_trace(
-    l: *const data.LightingHeader,
-    h: *const data.FrameHeader,
-    depth: tex2d<f32>,
-    normal: tex2d<f32x2>,
-    hiz: tex2d<f32>,
-    scene: tex2d<f32x4>,
-    stbn: tex2d<f32>,
-    control: u32,
-    raw: rwtex2d<f32x4>,
-    surface: rwtex2d<f32x4>,
-) grid(2) group(64, 1)
+struct Bounce
 {
-    let b = u32x2(group_id.x, group_id.y) * 8 + u32x2(local_id.x & 7, local_id.x >> 3);
-    if (b.x * 3 >= l.size.x || b.y * 3 >= l.size.y) { return; }
+    light: f32x4,   // what the ray brought, times how sure it is of the hit, which is w
+    p: u32x2,       // from this pixel
+    d: f32,
+    n: f32x3,
+    to: f32x3,
+    at: u32x2,      // the pixel it hit, when w is not 0
+}
+
+// Use the current lighting before GI, SSR and fog to avoid recursive feedback.
+spmd fn bounce_ray(
+    l: uniform *const data.LightingHeader,
+    h: uniform *const data.FrameHeader,
+    depth: uniform tex2d<f32>,
+    normal: uniform tex2d<f32x2>,
+    hiz: uniform tex2d<f32>,
+    scene: uniform tex2d<f32x4>,
+    stbn: uniform tex2d<f32>,
+    control: uniform u32,
+    b: varying u32x2,
+) -> varying Bounce
+{
     let p = diffuse_pixel(b, l.size, control);
     let d = load(depth, p);
+    let n = data.unfold_normal(load(normal, p));
     var result = f32x4(0.0);
+    var to = n;
+    var at = p;
     if (d > 0.0)
     {
-        let n = data.unfold_normal(load(normal, p));
         // STBN repeats every 32 frames. History is longer, so each 32-frame
         // cycle shifts the volume and rotates its values: without this a
         // still view converges to the same fixed grain.
@@ -64,6 +74,7 @@ pub kernel gi_trace(
         let phase = (b.x & 3) + ((b.y & 3) << 2);
         let stratum = (phase * 5 + control * 7 + cycle * 3) & 15;
         let dir = cosine_ray(n, (f32(stratum & 3) + u) * 0.25, (f32(stratum >> 2) + v) * 0.25);
+        to = dir;
         let delta = ray_delta(l, h, p, d, dir);
         let hit = march(
             l,
@@ -79,16 +90,77 @@ pub kernel gi_trace(
         if (hit.z > 0.0)
         {
             let hp = pixel_at(hit.xy, l.size);
+            at = hp;
             let rgb = load(scene, hp).xyz;
             // Bound isolated specular peaks without changing their hue.
             let peak = max(rgb.x, max(rgb.y, rgb.z));
             result = f32x4(rgb * (16.0 / max(16.0, peak)), 1.0) * hit.z;
         }
     }
-    write_color(raw, b, result);
+    return { light = result, p = p, d = d, n = n, to = to, at = at };
+}
+
+// RGB carries incident radiance times coverage. Misses retain probe light.
+pub kernel gi_trace(
+    l: *const data.LightingHeader,
+    h: *const data.FrameHeader,
+    depth: tex2d<f32>,
+    normal: tex2d<f32x2>,
+    hiz: tex2d<f32>,
+    scene: tex2d<f32x4>,
+    stbn: tex2d<f32>,
+    control: u32,
+    raw: rwtex2d<f32x4>,
+    surface: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let b = u32x2(group_id.x, group_id.y) * 8 + u32x2(local_id.x & 7, local_id.x >> 3);
+    if (b.x * 3 >= l.size.x || b.y * 3 >= l.size.y) { return; }
+    let r = bounce_ray(l, h, depth, normal, hiz, scene, stbn, control, b);
+    write_color(raw, b, r.light);
     // Keep the 25 filter taps local to the reduced grid. Store decoded
     // normals so each tap needs just one geometry load and one dot.
-    write_color(surface, b, f32x4(data.unfold_normal(load(normal, p)), gi_z(l, d)));
+    write_color(surface, b, f32x4(r.n, gi_z(l, r.d)));
+}
+
+// How far a hit may be, in voxels, to be worth more than the probes: all of it, and none.
+const FINE: f32 = 4.0;
+const COARSE: f32 = 8.0;
+
+// Beside the screen probes (LightingHeader.contact.y), which have the light from everywhere but
+// coarsely: a hit brings how much what it sees differs from what they say comes from there, more
+// or less, and a miss nothing. Only what is near counts, too small for the voxels: they have the
+// rest as well, with many more rays, and have it still when it leaves the screen.
+pub kernel gi_trace_probes(
+    l: *const data.LightingHeader,
+    h: *const data.FrameHeader,
+    depth: tex2d<f32>,
+    normal: tex2d<f32x2>,
+    hiz: tex2d<f32>,
+    scene: tex2d<f32x4>,
+    stbn: tex2d<f32>,
+    control: u32,
+    raw: rwtex2d<f32x4>,
+    surface: rwtex2d<f32x4>,
+    frame: *const data.VoxelFrame,
+    probes: []const f32x4,
+) grid(2) group(64, 1)
+{
+    let b = u32x2(group_id.x, group_id.y) * 8 + u32x2(local_id.x & 7, local_id.x >> 3);
+    if (b.x * 3 >= l.size.x || b.y * 3 >= l.size.y) { return; }
+    let r = bounce_ray(l, h, depth, normal, hiz, scene, stbn, control, b);
+    var light = r.light;
+    if (light.w > 0.0)
+    {
+        let here = screen_probes.place_of(l, r.p, r.d);
+        let there = screen_probes.place_of(l, r.at, load(depth, r.at));
+        let far = length(there - here) / voxels.size_at(frame, here);
+        light *= clamp((COARSE - far) / (COARSE - FINE), 0.0, 1.0);
+        let said = screen_probes.probe_radiance(l, probes, frame.frame, r.p, r.d, r.n, r.to);
+        light -= f32x4(said * (l.exposure.x * light.w), 0.0);
+    }
+    write_color(raw, b, light);
+    write_color(surface, b, f32x4(r.n, gi_z(l, r.d)));
 }
 
 // The pixel a cell of the history stands for. Staggered, so that any three
@@ -310,7 +382,8 @@ pub kernel gi_temporal(
                 // 16-frame mean against its usual spread (3 to 5 deviations).
                 let now = value.x + value.y + value.z;
                 let before = prior.x + prior.y + prior.z;
-                let off = clamp((now - before) / (before + 0.05), -4.0, 4.0) * seen;
+                // (beside the probes both can be below zero)
+                let off = clamp((now - before) / (abs(before) + 0.05), -4.0, 4.0) * seen;
                 let last = load(old_drift, min(u32x2(u32(old.x), u32(old.y)), extent - 1));
                 trend = f32x2(last.x + (off - last.x) / 16.0, last.y + (off * off - last.y) / 64.0);
                 let mean = trend.x * trend.x;
@@ -379,10 +452,18 @@ pub kernel gi_composite(
         let base = load(albedo, p).xyz * (1.0 - data.metallic(mat));
         var visibility = data.baked_visibility(mat);
         if (l.ao.x > 0.0) { visibility *= load(ao_history, p).x; }
-        let probe = deferred.probe(env, smp, n, 5.0) * data.unpack_rgb9e5(l.ambient) * l.post.z;
-        rgb += base
-            * (indirect.xyz
-                - probe * deferred.diffuse_visibility(base, visibility, l.ao_shape) * indirect.w);
+        let open = deferred.diffuse_visibility(base, visibility, l.ao_shape);
+        if (l.contact.y != 0)
+        {
+            // what the rays make of the probes' light, which compose has added: no less than none
+            let light = load(bitcast(tex2d<f32x4>, l.contact.y), p).xyz * open;
+            rgb += base * max(indirect.xyz, -light);
+        }
+        else
+        {
+            let probe = deferred.probe(env, smp, n, 5.0) * data.unpack_rgb9e5(l.ambient) * l.post.z;
+            rgb += base * (indirect.xyz - probe * open * indirect.w);
+        }
     }
     write_color(dst, p, f32x4(clamp(rgb, f32x3(0.0), f32x3(64512.0)), 1.0));
 }

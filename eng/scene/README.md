@@ -299,7 +299,7 @@ written with `std.str.Builder`:
     "sky_mode": "atmosphere", "air_rayleigh": 1.0, "air_mie": 1.0, "air_ozone": 1.0,
     "air_anisotropy": 0.8, "air_distance": 1.0, "sea_level": 0.0, "sun_size": 0.53,
     "ground_color": [0.584, 0.584, 0.584], "sun_through_air": true,
-    "ssgi": false, "ssr": false,
+    "ssgi": false, "voxel_gi": false, "ssr": false,
     "fog_density": 0.022, "fog_height": 0, "fog_falloff": 0.1, "fog_distance": 64,
     "fog_albedo": [0.917647, 0.917647, 0.917647], "fog_anisotropy": 0.35,
     "shadows": true, "shadow_distance": 120, "split_lambda": 0.75, "shadow_back": 200,
