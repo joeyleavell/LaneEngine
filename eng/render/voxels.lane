@@ -1,0 +1,559 @@
+// The off-screen scene (shaders/voxels): the scene as voxels around the camera, for rays that
+// leave the screen. Nothing reads it yet but the debug view (eng.render.debug), which turns it
+// on while one of its voxel modes is shown; a tool that measures it calls set_voxel_scene.
+// Off, which it is by default, it has no passes in the frame and no memory.
+
+import std.gpu;
+import eng.render.data;
+import eng.render.frame;
+import eng.render.shaders.voxels;
+
+pub struct VoxelSettings
+{
+    on: bool = false,
+    distances: bool = true,   // the grids at rest keep distances (voxels.DISTANCES)
+    // clusters of 64 triangles the grids at rest take in a frame, at most
+    budget: u32 = 4096,
+}
+
+struct VoxelScene
+{
+    asked: VoxelSettings,
+    kept: VoxelSettings,       // what the buffers are for
+    made: bool,
+    failed: bool,
+    reset: bool,               // everything is new
+    rows: u32,                 // object rows the tables have room for
+    before: u32,               // rows live last frame
+    window: data.VoxelFrame,   // the last frame's
+    grids: gpu.Buffer,         // at rest, then moving (still_grid, moving_grid)
+    tables: gpu.Buffer,        // VoxelWork at rest and moving, the tracks, the counts
+    upload: gpu.Buffer,        // per frame slot, a VoxelUpload
+    read: gpu.Buffer,          // and a data.VoxelStats, written by the GPU
+    sizes_of: [data.FRAMES]u32,
+    sizes_version: u32,        // changes when textures come or go
+    stats: data.VoxelStats,    // the last finished frame's
+    pipelines: [15]gpu.Pipeline,
+}
+
+struct VoxelUpload
+{
+    frame: data.VoxelFrame,
+    sizes: [4096]u32,   // log2 of each texture's side, by its index in shaders
+}
+
+enum VoxelPass : u8
+{
+    hash_materials,
+    track,
+    slots,
+    plan,
+    clear,
+    count,
+    scan,
+    emit,
+    fill_triangles,
+    fill_tiles,
+    finish,
+    distances,
+    clear_moving,
+    emit_moving,
+}
+
+const STILL_WORDS: u32 = data.voxel_level_words(data.VOXEL_BRICKS, false) * data.VOXEL_LEVELS;
+const MOVING_WORDS: u32 = data.voxel_level_words(data.VOXEL_MOVING_BRICKS, true)
+    * data.VOXEL_LEVELS;
+
+// Between frames. Its memory comes with the next end_frame that needs it and goes with the
+// first that does not.
+pub fn set_voxel_scene(r: *Renderer, s: VoxelSettings) { r.voxels.asked = s; }
+
+// What the grids did in the last finished frame.
+pub fn voxel_stats(r: *const Renderer) -> data.VoxelStats { return r.voxels.stats; }
+
+// The GPU memory it holds now, in bytes.
+pub fn voxel_bytes(r: *const Renderer) -> u64
+{
+    let v = r.voxels;
+    if (!v.made) { return 0; }
+    return v.grids.size + v.tables.size + v.upload.size + v.read.size;
+}
+
+// The scene is another one: every voxel is filled again.
+fn reset_voxels(r: *Renderer)
+{
+    r.voxels.reset = true;
+    r.voxels.sizes_version += 1;
+}
+
+fn make_voxel_pipeline(r: *Renderer, p: VoxelPass, code: []const u32, info: gpu.KernelInfo) -> bool
+{
+    let (pipeline, e) = gpu.create_compute_pipeline(r.dev, { code = code, info = info, .. });
+    if (!ok(r.dev, e, "voxels")) { return false; }
+    r.voxels.pipelines[bitcast(u8, p)] = pipeline;
+    return true;
+}
+
+fn make_voxel_pipelines(r: *Renderer) -> bool
+{
+    if (r.voxels.pipelines[0].handle != 0) { return true; }
+    return make_voxel_pipeline(r, .track, gpu.spirv(voxels.track), gpu.kernel_info(voxels.track))
+        && make_voxel_pipeline(r, .slots, gpu.spirv(voxels.slots), gpu.kernel_info(voxels.slots))
+        && make_voxel_pipeline(r, .plan, gpu.spirv(voxels.plan), gpu.kernel_info(voxels.plan))
+        && make_voxel_pipeline(r, .clear, gpu.spirv(voxels.clear), gpu.kernel_info(voxels.clear))
+        && make_voxel_pipeline(r, .count, gpu.spirv(voxels.count), gpu.kernel_info(voxels.count))
+        && make_voxel_pipeline(r, .scan, gpu.spirv(voxels.scan), gpu.kernel_info(voxels.scan))
+        && make_voxel_pipeline(r, .emit, gpu.spirv(voxels.emit), gpu.kernel_info(voxels.emit))
+        && make_voxel_pipeline(
+            r,
+            .fill_triangles,
+            gpu.spirv(voxels.fill_triangles),
+            gpu.kernel_info(voxels.fill_triangles),
+        )
+        && make_voxel_pipeline(
+            r,
+            .fill_tiles,
+            gpu.spirv(voxels.fill_tiles),
+            gpu.kernel_info(voxels.fill_tiles),
+        )
+        && make_voxel_pipeline(r, .finish, gpu.spirv(voxels.finish), gpu.kernel_info(voxels.finish))
+        && make_voxel_pipeline(
+            r,
+            .distances,
+            gpu.spirv(voxels.distances),
+            gpu.kernel_info(voxels.distances),
+        )
+        && make_voxel_pipeline(
+            r,
+            .clear_moving,
+            gpu.spirv(voxels.clear_moving),
+            gpu.kernel_info(voxels.clear_moving),
+        )
+        && make_voxel_pipeline(
+            r,
+            .emit_moving,
+            gpu.spirv(voxels.emit_moving),
+            gpu.kernel_info(voxels.emit_moving),
+        )
+        // (last: the first entry says all are made)
+        && make_voxel_pipeline(
+            r,
+            .hash_materials,
+            gpu.spirv(voxels.hash_materials),
+            gpu.kernel_info(voxels.hash_materials),
+        );
+}
+
+fn release_voxels(r: *Renderer)
+{
+    let v = r.voxels;
+    if (!v.made) { return; }
+    if (!wait(r, r.submitted)) { return; }
+    gpu.destroy_buffer(r.dev, v.grids);
+    gpu.destroy_buffer(r.dev, v.tables);
+    gpu.destroy_buffer(r.dev, v.upload);
+    gpu.destroy_buffer(r.dev, v.read);
+    v.made = false;
+    v.stats = { .. };
+}
+
+// What the frame needs of them, made or given back. False: no voxels in this frame.
+fn ensure_voxels(r: *Renderer) -> bool
+{
+    let v = r.voxels;
+    var s = v.asked;
+    if (r.view_pass != null && r.view_pass.voxels) { s.on = true; s.distances = true; }
+    if (!s.on || !r.has_scene || v.failed)
+    {
+        release_voxels(r);
+        return false;
+    }
+    if (v.made && r.object_count > v.rows) { release_voxels(r); }
+    if (s.distances != v.kept.distances) { v.reset = true; }
+    v.kept = s;
+    if (v.made) { return true; }
+    v.failed = true;
+    if (!make_voxel_pipelines(r)) { return false; }
+    v.rows = max(trunc(u32, align_up(u64(r.object_count), 65536)), u32(65536));
+    let (grids, e1) = gpu.create_buffer(
+        r.dev,
+        {
+            size = u64(STILL_WORDS + MOVING_WORDS) * 4,
+            usage = { storage = 1, .. },
+            name = "voxels",
+            ..
+        },
+    );
+    if (!ok(r.dev, e1, "voxels")) { return false; }
+    let (tables, e2) = gpu.create_buffer(
+        r.dev,
+        {
+            size = voxel_counts_at(v) + u64(v.rows + v.rows / voxels.ROW_GROUP) * 4,
+            usage = { storage = 1, indirect = 1, copy_dst = 1, .. },
+            name = "voxel tables",
+            ..
+        },
+    );
+    if (!ok(r.dev, e2, "voxel tables")) { gpu.destroy_buffer(r.dev, grids); return false; }
+    let (upload, e3) = gpu.create_buffer(
+        r.dev,
+        {
+            size = u64(data.FRAMES) * size_of(VoxelUpload),
+            usage = { storage = 1, .. },
+            memory = .upload,
+            name = "voxel upload",
+            ..
+        },
+    );
+    if (!ok(r.dev, e3, "voxel upload"))
+    {
+        gpu.destroy_buffer(r.dev, grids);
+        gpu.destroy_buffer(r.dev, tables);
+        return false;
+    }
+    let (read, e4) = gpu.create_buffer(
+        r.dev,
+        {
+            size = u64(data.FRAMES) * size_of(data.VoxelStats),
+            usage = { storage = 1, .. },
+            memory = .readback,
+            name = "voxel stats",
+            ..
+        },
+    );
+    if (!ok(r.dev, e4, "voxel stats"))
+    {
+        gpu.destroy_buffer(r.dev, grids);
+        gpu.destroy_buffer(r.dev, tables);
+        gpu.destroy_buffer(r.dev, upload);
+        return false;
+    }
+    v.grids = grids;
+    v.tables = tables;
+    v.upload = upload;
+    v.read = read;
+    for (k in 0..data.FRAMES)
+    {
+        v.sizes_of[k] = 0;
+        gpu.values(r.dev, read, data.VoxelStats)[k] = { .. };
+    }
+    v.sizes_version += 1;
+    v.made = true;
+    v.failed = false;
+    v.reset = true;
+    v.before = 0;
+    return true;
+}
+
+fn voxel_upload(r: *Renderer, s: u32) -> *VoxelUpload
+{
+    return ptr_cast(VoxelUpload, gpu.bytes(r.dev, voxel_upload_range(r, s)).ptr);
+}
+
+fn voxel_upload_range(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    return gpu.range(r.voxels.upload, u64(s) * size_of(VoxelUpload), size_of(VoxelUpload));
+}
+
+fn voxel_frame_range(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    return gpu.range(voxel_upload_range(r, s), 0, size_of(data.VoxelFrame));
+}
+
+fn voxel_tracks_at() -> u64 { return 2 * align_up(size_of(data.VoxelWork), 256); }
+
+fn voxel_counts_at(v: *const VoxelScene) -> u64
+{
+    return voxel_tracks_at() + u64(v.rows) * size_of(data.VoxelTrack);
+}
+
+fn voxel_grid(r: *Renderer, moving: bool) -> gpu.Buffer
+{
+    let still = u64(STILL_WORDS) * 4;
+    if (moving) { return gpu.range(r.voxels.grids, still, u64(MOVING_WORDS) * 4); }
+    return gpu.range(r.voxels.grids, 0, still);
+}
+
+// The frame's settings, written as it is recorded.
+fn write_voxels(r: *Renderer, s: u32, eye: f32x3)
+{
+    let v = r.voxels;
+    let up = voxel_upload(r, s);
+    v.stats = gpu.values(r.dev, v.read, data.VoxelStats)[s];   // the slot's last frame's
+    let f = &v.window;
+    f.levels = data.VOXEL_LEVELS;
+    voxels.place_windows(f, eye, v.reset);
+    f.object_count = r.object_count;
+    f.row_count = min(max(r.object_count, v.before), v.rows);
+    f.budget = min(v.kept.budget, data.MAX_VOXEL_CLUSTERS);
+    f.reset = u32(u1(v.reset));
+    f.distances = u32(u1(v.kept.distances));
+    f.frame = trunc(u32, r.frame);
+    up.frame = v.window;
+    v.before = r.object_count;
+    v.reset = false;
+    if (v.sizes_of[s] != v.sizes_version)
+    {
+        v.sizes_of[s] = v.sizes_version;
+        for (k in 0..4096) { up.sizes[k] = 10; }   // textures others made (an asset database)
+        note_size(r, up, r.white);
+        note_size(r, up, r.flat_normal);
+        for (k in 0..r.texture_count) { note_size(r, up, { handle = r.texture_images[k] }); }
+    }
+}
+
+fn note_size(r: *Renderer, up: *VoxelUpload, image: gpu.Image)
+{
+    let size = gpu.image_size(r.dev, image);
+    var log: u32 = 0;
+    while ((max(size.x, size.y) >> (log + 1)) != 0) { log += 1; }
+    up.sizes[gpu.texture(image) & 4095] = log;
+}
+
+// Everything one dispatch wrote, for the next: as data and as its arguments.
+fn voxel_barrier(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    gpu.barrier(
+        r.dev,
+        cmd,
+        [
+            {
+                src_stages = { compute_shader = 1, .. },
+                src_access = { storage_write = 1, .. },
+                dst_stages = { compute_shader = 1, draw_indirect = 1, .. },
+                dst_access = { storage_read = 1, storage_write = 1, indirect_read = 1, .. },
+            },
+        ],
+        [],
+    );
+}
+
+fn voxel_bind(r: *Renderer, cmd: gpu.CommandBuffer, p: VoxelPass)
+{
+    gpu.bind_pipeline(r.dev, cmd, r.voxels.pipelines[bitcast(u8, p)]);
+}
+
+struct VoxelTables
+{
+    frame: gpu.Buffer,
+    stats: gpu.Buffer,
+    sizes: gpu.Buffer,
+    work: gpu.Buffer,
+    moving_work: gpu.Buffer,
+    tracks: gpu.Buffer,
+    counts: gpu.Buffer,
+    still: gpu.Buffer,
+    moving: gpu.Buffer,
+}
+
+fn voxel_tables(r: *Renderer, s: u32) -> VoxelTables
+{
+    let v = r.voxels;
+    let up = voxel_upload_range(r, s);
+    let work = align_up(size_of(data.VoxelWork), 256);
+    return {
+        frame = voxel_frame_range(r, s),
+        stats = gpu.range(v.read, u64(s) * size_of(data.VoxelStats), size_of(data.VoxelStats)),
+        sizes = gpu.range(up, offset_of(VoxelUpload, sizes), 4096 * 4),
+        work = gpu.range(v.tables, 0, size_of(data.VoxelWork)),
+        moving_work = gpu.range(v.tables, work, size_of(data.VoxelWork)),
+        tracks = gpu.range(v.tables, voxel_tracks_at(), u64(v.rows) * size_of(data.VoxelTrack)),
+        counts = gpu.range(
+            v.tables,
+            voxel_counts_at(v),
+            u64(v.rows + v.rows / voxels.ROW_GROUP) * 4,
+        ),
+        still = voxel_grid(r, false),
+        moving = voxel_grid(r, true),
+    };
+}
+
+fn voxel_args(work: gpu.Buffer, at: u64) -> gpu.Buffer { return gpu.range(work, at, 12); }
+
+// What changed, the bricks that need it, and the triangles that touch them.
+fn record_voxel_plan(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
+{
+    let v = r.voxels;
+    let dev = r.dev;
+    let t = r.tables;
+    let b = voxel_tables(r, s);
+    let f = v.window;
+    let objects = gpu.range(t.objects, 0, u64(v.rows) * size_of(data.Object));
+    if (f.reset != 0)
+    {
+        gpu.fill_buffer(dev, cmd, v.tables, 0);
+        gpu.barrier(
+            dev,
+            cmd,
+            [
+                {
+                    src_stages = { all_commands = 1, .. },
+                    src_access = { memory_write = 1, .. },
+                    dst_stages = { compute_shader = 1, .. },
+                    dst_access = { storage_read = 1, storage_write = 1, .. },
+                },
+            ],
+            [],
+        );
+    }
+    voxel_bind(r, cmd, .hash_materials);
+    var p1 = gpu.push_constants(voxels.hash_materials, t.materials, b.work);
+    gpu.push(dev, cmd, p1[..]);
+    gpu.dispatch(dev, cmd, data.MAX_MATERIALS / 64, 1, 1);
+    voxel_barrier(r, cmd);
+    voxel_bind(r, cmd, .track);
+    var p2 = gpu.push_constants(
+        voxels.track,
+        b.frame,
+        b.work,
+        objects,
+        t.meshes,
+        t.materials,
+        b.tracks,
+    );
+    gpu.push(dev, cmd, p2[..]);
+    gpu.dispatch(dev, cmd, (f.row_count + voxels.ROW_GROUP - 1) / voxels.ROW_GROUP, 1, 1);
+    voxel_barrier(r, cmd);
+    voxel_bind(r, cmd, .slots);
+    var p3 = gpu.push_constants(voxels.slots, b.frame, b.work, b.still);
+    gpu.push(dev, cmd, p3[..]);
+    let bricks = data.VOXEL_BRICKS * data.VOXEL_BRICKS * data.VOXEL_BRICKS;
+    gpu.dispatch(dev, cmd, f.levels * bricks / 256, 1, 1);
+    voxel_barrier(r, cmd);
+    voxel_bind(r, cmd, .plan);
+    var p4 = gpu.push_constants(voxels.plan, b.frame, b.work, b.stats);
+    gpu.push(dev, cmd, p4[..]);
+    gpu.dispatch(dev, cmd, 1, 1, 1);
+    voxel_barrier(r, cmd);
+    voxel_bind(r, cmd, .clear);
+    var p5 = gpu.push_constants(voxels.clear, b.work, b.still);
+    gpu.push(dev, cmd, p5[..]);
+    gpu.dispatch_indirect(dev, cmd, voxel_args(b.work, offset_of(data.VoxelWork, clear_args)));
+    let lists = voxel_args(b.work, offset_of(data.VoxelWork, list_args));
+    voxel_bind(r, cmd, .count);
+    var p6 = gpu.push_constants(
+        voxels.count,
+        b.frame,
+        b.work,
+        objects,
+        t.meshes,
+        b.tracks,
+        b.counts,
+        v.rows,
+    );
+    gpu.push(dev, cmd, p6[..]);
+    gpu.dispatch_indirect(dev, cmd, lists);
+    voxel_barrier(r, cmd);
+    voxel_bind(r, cmd, .scan);
+    var p7 = gpu.push_constants(voxels.scan, b.frame, b.work, b.stats, b.counts, v.rows);
+    gpu.push(dev, cmd, p7[..]);
+    gpu.dispatch_indirect(dev, cmd, voxel_args(b.work, offset_of(data.VoxelWork, scan_args)));
+    voxel_barrier(r, cmd);
+    voxel_bind(r, cmd, .emit);
+    var p8 = gpu.push_constants(
+        voxels.emit,
+        b.frame,
+        b.work,
+        objects,
+        t.meshes,
+        b.tracks,
+        b.counts,
+        v.rows,
+    );
+    gpu.push(dev, cmd, p8[..]);
+    gpu.dispatch_indirect(dev, cmd, lists);
+    voxel_barrier(r, cmd);
+}
+
+fn record_voxel_fill(
+    r: *Renderer,
+    cmd: gpu.CommandBuffer,
+    b: *const VoxelTables,
+    work: gpu.Buffer,
+    grid: gpu.Buffer,
+    moving: u32,
+)
+{
+    let t = r.tables;
+    voxel_bind(r, cmd, .fill_triangles);
+    var push = gpu.push_constants(
+        voxels.fill_triangles,
+        b.frame,
+        work,
+        grid,
+        t.objects,
+        t.meshes,
+        t.positions,
+        t.attrs,
+        t.indices,
+        t.materials,
+        b.sizes,
+        moving,
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch_indirect(r.dev, cmd, voxel_args(work, offset_of(data.VoxelWork, triangle_args)));
+    voxel_barrier(r, cmd);
+    voxel_bind(r, cmd, .fill_tiles);
+    var tiles = gpu.push_constants(
+        voxels.fill_tiles,
+        b.frame,
+        work,
+        grid,
+        t.objects,
+        t.meshes,
+        t.positions,
+        t.attrs,
+        t.indices,
+        t.materials,
+        b.sizes,
+        moving,
+    );
+    gpu.push(r.dev, cmd, tiles[..]);
+    gpu.dispatch_indirect(r.dev, cmd, voxel_args(work, offset_of(data.VoxelWork, tile_args)));
+    voxel_barrier(r, cmd);
+}
+
+fn record_voxel_still(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
+{
+    let b = voxel_tables(r, s);
+    record_voxel_fill(r, cmd, &b, b.work, b.still, 0);
+    voxel_bind(r, cmd, .finish);
+    var push = gpu.push_constants(voxels.finish, b.work, b.still);
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch_indirect(r.dev, cmd, voxel_args(b.work, offset_of(data.VoxelWork, finish_args)));
+    voxel_barrier(r, cmd);
+}
+
+fn record_voxel_distance(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
+{
+    let b = voxel_tables(r, s);
+    voxel_bind(r, cmd, .distances);
+    var push = gpu.push_constants(voxels.distances, b.frame, b.work, b.still);
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch_indirect(r.dev, cmd, voxel_args(b.work, offset_of(data.VoxelWork, distance_args)));
+}
+
+fn record_voxel_moving(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
+{
+    let b = voxel_tables(r, s);
+    let t = r.tables;
+    let bricks = data.VOXEL_MOVING_BRICKS * data.VOXEL_MOVING_BRICKS * data.VOXEL_MOVING_BRICKS;
+    voxel_bind(r, cmd, .clear_moving);
+    var push = gpu.push_constants(voxels.clear_moving, b.frame, b.moving_work, b.moving);
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, r.voxels.window.levels * bricks, 1, 1);
+    voxel_barrier(r, cmd);
+    voxel_bind(r, cmd, .emit_moving);
+    var list = gpu.push_constants(
+        voxels.emit_moving,
+        b.frame,
+        b.moving_work,
+        gpu.range(t.objects, 0, u64(r.voxels.rows) * size_of(data.Object)),
+        t.meshes,
+        b.tracks,
+    );
+    gpu.push(r.dev, cmd, list[..]);
+    gpu.dispatch(r.dev, cmd, (r.object_count + voxels.ROW_GROUP - 1) / voxels.ROW_GROUP, 1, 1);
+    voxel_barrier(r, cmd);
+    record_voxel_fill(r, cmd, &b, b.moving_work, b.moving, 1);
+}

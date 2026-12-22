@@ -9,6 +9,7 @@ import std.gpu;
 import std.io;
 import eng.render;
 import eng.render.debug.shaders;
+import eng.render.shaders.voxels;
 
 pub enum ViewMode : u8
 {
@@ -25,15 +26,34 @@ pub enum ViewMode : u8
     sampled,         // Quality.stochastic: this frame's 4 sampled local lights, unexposed
     accumulated,     // their accumulation over frames, as added to the lit frame
     history,         // the accumulation's age (heat, white at 16 frames) over the lit frame
+    // The off-screen scene (render/voxels.lane), as rays find it. It is kept while one of
+    // these is shown.
+    voxel_color,    // what the camera's rays hit: base color, plus emission
+    voxel_normals,
+    voxel_levels,   // the grid that was hit: red, orange, green, blue, violet; pale: moving
+    voxel_steps,    // heat, white at 64
+    voxel_error,    // how far the hit is from the pixel's surface: white at 3 voxels
+    voxel_rays,     // a random ray from each pixel's surface, as bounce light would trace
 }
+
+pub fn is_voxels(mode: ViewMode) -> bool
+{
+    return bitcast(u8, mode) >= bitcast(u8, ViewMode.voxel_color);
+}
+
+// How the voxel modes' rays cross empty space: brick by brick, or by the distance field.
+pub enum VoxelMethod : u8 { blocks, distances, }
 
 // The view modes' pipelines: the tools' own, made and destroyed apart from the renderer's.
 pub struct Views
 {
     dev: *gpu.Device,
     pipeline: gpu.Pipeline,
+    voxels: [2]gpu.Pipeline,   // by VoxelMethod; made when first shown
+    voxels_failed: bool,
+    method: VoxelMethod,
     mode: ViewMode,
-    pass: render.ViewPass,   // what the renderer records while a mode is shown
+    pass: render.ViewPass,     // what the renderer records while a mode is shown
 }
 
 pub fn create(r: *render.Renderer) -> (Views, bool)
@@ -41,8 +61,11 @@ pub fn create(r: *render.Renderer) -> (Views, bool)
     var v = Views{
         dev = r.dev,
         pipeline = { .. },
+        voxels_failed = false,
+        method = .blocks,
         mode = .lit,
-        pass = { record = record, user = null, motion = false },
+        pass = { record = record, user = null, motion = false, voxels = false },
+        ..
     };
     let out: [1]gpu.ColorTarget = [{ format = .rgba8_unorm, .. }];
     let (p, e) = gpu.create_graphics_pipeline(
@@ -77,6 +100,55 @@ pub fn destroy(v: *Views)
 {
     if (v.pipeline.handle != 0) { gpu.destroy_pipeline(v.dev, v.pipeline); }
     v.pipeline = { .. };
+    for (k in 0..2)
+    {
+        if (v.voxels[k].handle != 0) { gpu.destroy_pipeline(v.dev, v.voxels[k]); }
+        v.voxels[k] = { .. };
+    }
+}
+
+fn make_voxel_views(v: *Views) -> bool
+{
+    if (v.voxels[1].handle != 0) { return true; }
+    if (v.voxels_failed) { return false; }
+    let stages: [2]gpu.StageCode = [
+        {
+            code = gpu.spirv(shaders.voxel_blocks_fs),
+            entry = gpu.stage_info(shaders.voxel_blocks_fs).name,
+        },
+        {
+            code = gpu.spirv(shaders.voxel_distances_fs),
+            entry = gpu.stage_info(shaders.voxel_distances_fs).name,
+        },
+    ];
+    let out: [1]gpu.ColorTarget = [{ format = .rgba8_unorm, .. }];
+    for (k in 0..2)
+    {
+        let (p, e) = gpu.create_graphics_pipeline(
+            v.dev,
+            {
+                vs = {
+                    code = gpu.spirv(shaders.voxel_vs),
+                    entry = gpu.stage_info(shaders.voxel_vs).name,
+                },
+                fs = stages[k],
+                colors = out[..],
+                cull = .none,
+                name = "voxel view",
+                ..
+            },
+        );
+        if (e != gpu.Error.ok)
+        {
+            io.print("render.debug: voxel view pipeline: ");
+            io.print(gpu.describe(e));
+            io.print("\n");
+            v.voxels_failed = true;
+            return false;
+        }
+        v.voxels[k] = p;
+    }
+    return true;
 }
 
 // Shows `mode` from the next end_frame on (.lit: the runtime frame). `v` must outlive the
@@ -84,22 +156,50 @@ pub fn destroy(v: *Views)
 pub fn show(v: *Views, r: *render.Renderer, mode: ViewMode)
 {
     v.mode = mode;
-    if (mode == .lit)
+    if (mode == .lit || (is_voxels(mode) && !make_voxel_views(v)))
     {
         render.set_view_pass(r, null);
         return;
     }
-    v.pass = { record = record, user = v, motion = mode == .motion };
+    v.pass = { record = record, user = v, motion = mode == .motion, voxels = is_voxels(mode) };
     render.set_view_pass(r, &v.pass);
 }
 
 fn record(user: *void, dev: *gpu.Device, cmd: gpu.CommandBuffer, i: *const render.ViewInputs)
 {
     let v = ptr_cast(Views, user);
-    let colors: [1]gpu.Attachment = [{ image = i.target, load = .dont_care, .. }];
+    let colors: [1]gpu.Attachment = [
+        {
+            image = i.target,
+            load = select(i.has_voxels || !is_voxels(v.mode), gpu.Load.dont_care, gpu.Load.clear),
+            ..
+        },
+    ];
     gpu.begin_rendering(dev, cmd, { width = i.size.x, height = i.size.y, colors = colors[..], .. });
     gpu.set_viewport(dev, cmd, { width = f32(i.size.x), height = f32(i.size.y), .. });
     gpu.set_scissor(dev, cmd, 0, 0, i.size.x, i.size.y);
+    if (is_voxels(v.mode))
+    {
+        // (without them, out of memory say, the view is black)
+        if (i.has_voxels)
+        {
+            gpu.bind_pipeline(dev, cmd, v.voxels[bitcast(u8, v.method)]);
+            var rays = gpu.push_constants(
+                shaders.voxel_vs,
+                i.lighting,
+                i.voxel_frame,
+                i.voxels,
+                i.voxels_moving,
+                bitcast(tex2d<f32>, gpu.texture(i.depth)),
+                bitcast(tex2d<f32x2>, gpu.texture(i.normal)),
+                u32(bitcast(u8, v.mode)),
+            );
+            gpu.push(dev, cmd, rays[..]);
+            gpu.draw(dev, cmd, 3, 1, 0, 0);
+        }
+        gpu.end_rendering(dev, cmd);
+        return;
+    }
     gpu.bind_pipeline(dev, cmd, v.pipeline);
     var push = gpu.push_constants(
         shaders.view_vs,
@@ -137,4 +237,12 @@ test "view mode numbers match the shader's"
     expect(u32(bitcast(u8, ViewMode.sampled)) == shaders.SAMPLED);
     expect(u32(bitcast(u8, ViewMode.accumulated)) == shaders.ACCUMULATED);
     expect(u32(bitcast(u8, ViewMode.history)) == shaders.HISTORY);
+    expect(u32(bitcast(u8, ViewMode.voxel_color)) == shaders.VOXEL_COLOR);
+    expect(u32(bitcast(u8, ViewMode.voxel_normals)) == shaders.VOXEL_NORMALS);
+    expect(u32(bitcast(u8, ViewMode.voxel_levels)) == shaders.VOXEL_LEVELS);
+    expect(u32(bitcast(u8, ViewMode.voxel_steps)) == shaders.VOXEL_STEPS);
+    expect(u32(bitcast(u8, ViewMode.voxel_error)) == shaders.VOXEL_ERROR);
+    expect(u32(bitcast(u8, ViewMode.voxel_rays)) == shaders.VOXEL_RAYS);
+    expect(u32(bitcast(u8, VoxelMethod.blocks)) == voxels.BLOCKS);
+    expect(u32(bitcast(u8, VoxelMethod.distances)) == voxels.DISTANCES);
 }
