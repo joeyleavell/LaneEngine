@@ -282,6 +282,9 @@ duplicate or delete is one undo step.
   Autoplay; Preview plays the scene's animators while editing and Time scrubs the selected one) and
   loading the clip files animators name. An animation file dropped on the viewport joins the
   selected character's clips. `commands_animator.lane`: `set_component "animator"` for tools.
+- `bones.lane`: the Inspector's Attachment section: Character puts the selected entity under a
+  character, where it is; Bone puts it on one of its bones (the first time, at the bone itself).
+  Tools: `set_parent` with `bone`.
 - `sounds.lane`: Play's sound (eng.game's `SoundHost` on the asset previews' mixer: the
   game's sounds and the scene's emitters, the listener at the camera, everything stopped
   with Stop, replays muted) and the Inspector's Sound section (the sound from the
