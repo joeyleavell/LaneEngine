@@ -333,6 +333,7 @@ the better of two runs):
 | copies of one | 3.46 | 0.35 | 0.034 |
 | a skeleton and clips each | 9.52 | 0.37 | 0.215 |
 | a skeleton each, a clip from one file | 9.13 | 0.34 | 0.166 |
+| the same, each with an entity [on a bone](../scene/README.md#bones) | | 1.08 | 0.168 |
 
 A skeleton each costs the GPU more only because its joints and keys are read from more places.
 Mixamo's Remy (21,459 vertices in 7 meshes, 66 joints): 96 take 0.09 ms of CPU, 0.10 for skeletons and

@@ -217,6 +217,30 @@ scene.set_animator(&w, character, a);
   true }`; `files` are records of kind `file` in `assets`, so packages ship them converted.
   Scenes without animators load as before (still version 1).
 
+## Bones
+
+```lane
+scene.set_parent(&w, sword, character);                  // the character, or anything under it
+scene.set_bone(&w, sword, scene.make_bone("RightHand")); // now it follows the hand
+let (hand, ok) = scene.bone_transform(&w, character, "RightHand");   // or only ask where it is
+```
+
+- **An entity on a bone** (`bone.lane`) follows that joint of the nearest animator above it, and so
+  does what is under it: meshes, lights, anything. Its local transform is where it sits on the
+  bone, and nothing but its owner writes it. `frame_of` is what that transform is relative to.
+- **Names** ignore namespaces (`mixamorig:RightHand` is `RightHand`). A name the character does not
+  have is kept, and the entity follows its parent. `bone_count` and `bone_label` list a
+  character's; `character_above` says whose bones an entity can take.
+- **Scale** is the parent's, whatever units the skeleton is in; a clip that scales the bone scales
+  what is on it by as much.
+- **When.** `update_transforms` and `sync_render` place them, from what the character plays then. A
+  collider or a query sees the place of the last `update_transforms`.
+- **Cost.** The GPU animates the characters; the CPU samples only the joints something is on and
+  those above them, when the pose changed: about 0.75 us an attached entity (23 joints, a rig
+  each, 1,000 of them; `samples/character --stress`). Characters with nothing on them cost nothing.
+- **Files:** `"bone": "RightHand"` on the entity. Where something sits is its own, like its position,
+  so prefabs do not pass it on; snapshots, undo and duplicates carry it.
+
 ## `.lscene` format
 
 Human-readable JSON (`SCENE_VERSION = 1`) parsed with `eng.asset.json` and

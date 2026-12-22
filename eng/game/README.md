@@ -102,6 +102,9 @@ scene.set_playback(w, s.hero, anim.earlier(s.body, (1.0 - s.alpha) * gameplay.DT
 over, `anim.weight` how far a fade is. [Stroll](../../samples/games/stroll/README.md) is this and
 little else.
 
+What a character holds is an entity [on one of its bones](../scene/README.md#bones), with no code;
+`scene.bone_transform(w, s.hero, "RightHand")` in `pose` says where a hand is.
+
 ## A game's DLL
 
 A game is a project whose `project.lane` builds `build.dll("game", "src")`. Its root module exports one function, filled in by `entry`:
