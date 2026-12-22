@@ -1,6 +1,9 @@
 """The dynamics benchmark's tables, from both engines' results.
 
-python compare_dynamics.py lane.json jolt.json lane_check.txt jolt_check.txt table.md
+python compare_dynamics.py lane.json[,more] jolt.json[,more] lane_check.txt jolt_check.txt table.md
+
+Of several runs of an engine (another thread count, another time) each number
+is its best run's.
 
 The check files are what `collision_bench check dynamics.bin poses.bin` prints
 for each engine's final poses: one measure for both.
@@ -23,15 +26,25 @@ def checks(path):
     return out
 
 
+def best(runs):
+    for r in runs:
+        for s in r["scenarios"]:
+            s["many"]["threads"] = r["threads"]
+    out = runs[0]
+    for i, s in enumerate(out["scenarios"]):
+        for k in ("one", "many"):
+            s[k] = min((r["scenarios"][i][k] for r in runs), key=lambda x: ms(x["ns"], 0.5))
+    return out
+
+
 def main():
-    lane, jolt = (json.load(open(p)) for p in sys.argv[1:3])
+    lane, jolt = (best([json.load(open(p)) for p in a.split(",")]) for a in sys.argv[1:3])
     quality = [checks(p) for p in sys.argv[3:5]]
     by_name = {s["name"]: s for s in jolt["scenarios"]}
-    t = lane["threads"], jolt["threads"]
     o = [
-        f"Milliseconds a step: median (95th percentile). {t[0]} and {t[1]} threads.",
+        "Milliseconds a step: median (95th percentile), and how many threads.",
         "",
-        f"| scenario | bodies | eng.physics, 1 thread | Jolt, 1 thread | Jolt / ours | eng.physics, {t[0]} threads | Jolt, {t[1]} threads | Jolt / ours |",
+        f"| scenario | bodies | eng.physics, 1 thread | Jolt, 1 thread | Jolt / ours | eng.physics, threads | Jolt, threads | Jolt / ours |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for s in lane["scenarios"]:
@@ -39,7 +52,8 @@ def main():
         row = f"| {s['name']} | {s['n']} "
         for k in ("one", "many"):
             a, b = ms(s[k]["ns"], 0.5), ms(j[k]["ns"], 0.5)
-            row += f"| {a:.2f} ({ms(s[k]['ns'], 0.95):.2f}) | {b:.2f} ({ms(j[k]['ns'], 0.95):.2f}) | {b / a:.2f}x "
+            ta, tb = (f", {x[k]['threads']}" if k == "many" else "" for x in (s, j))
+            row += f"| {a:.2f} ({ms(s[k]['ns'], 0.95):.2f}){ta} | {b:.2f} ({ms(j[k]['ns'], 0.95):.2f}){tb} | {b / a:.2f}x "
         o.append(row + "|")
     o += [
         "",

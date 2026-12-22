@@ -16,3 +16,19 @@ Each scenario runs on one thread, then on every core (Lane: std.cpu's pool; Jolt
 JobSystemThreadPool), work handed out in chunks of 32 queries or characters, after 2
 warm-up frames (1 at 100k). `run.ps1` runs everything. The results and what they mean are in
 [eng/collision/README.md](../../../eng/collision/README.md#against-jolt-physics).
+
+## Dynamics
+
+The same for rigid bodies: [eng.physics](../../../eng/physics/README.md) against Jolt's
+simulation step. `run_dynamics.ps1` does all of it.
+
+- `collision_bench export-dynamics Sponza.glb dynamics.bin` writes the scenarios
+  ([lane/dynamics_scenarios.lane](lane/dynamics_scenarios.lane)): piles of mixed shapes, stacks,
+  a brick wall, a pyramid, bodies dropped into Sponza's triangles, and 20,000 bodies of which
+  most sleep.
+- `collision_bench dynamics` ([lane/dynamics.lane](lane/dynamics.lane)) and `jolt_dynamics`
+  ([jolt/dynamics.cpp](jolt/dynamics.cpp)) step them on one thread, then on `--threads`.
+  `--only NAME` runs one.
+- `collision_bench check` puts either engine's final poses into one world and measures depth,
+  how far bodies went, and which fell through: one checker for both.
+- `compare_dynamics.py` writes the tables.

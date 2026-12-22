@@ -8,8 +8,11 @@
 //
 // Layers: a collider's layer bit (1 << layer), plus collision.TRIGGER for
 // triggers (which then block nothing under collision.BLOCKING).
+//
+// level_of does all of it, with the models a host reads for it.
 
 import std.bits;
+import std.mem;
 import std.str;
 import eng.asset;
 import eng.scene;
@@ -26,60 +29,57 @@ pub fn layers_of(c: scene.Collider) -> u32
 // level ran out of room.
 pub fn add_scene(l: *collision.Level, w: *const scene.World) -> u32
 {
+    return add_colliders(l, w, true);
+}
+
+// `bodies`: also those with a rigid body, which a physics world moves or holds.
+fn add_colliders(l: *collision.Level, w: *const scene.World, bodies: bool) -> u32
+{
     var meshes: u32 = 0;
     var it = bits.iter_and(&w.has_collider, &w.world_visible);
     while (bits.next(&it))
     {
         let e = scene.entity_at(w, it.index);
-        let p = scene.place_collider(w, e);
+        if (!bodies && scene.has_body_of(w, e)) { continue; }
+        var p = scene.place_collider(w, e);
         let layers = layers_of(w.colliders[it.index]);
+        if (p.shape == .mesh && !builtin_shape(w, e, &p))
+        {
+            if (scene.has_mesh_of(w, e)) { meshes += 1; }
+            continue;
+        }
         var k: u32 = 0;
         switch (p.shape)
         {
             case .box: { k = collision.add_box(l, p.center, p.half, p.rotation, it.index, layers); }
             case .sphere: { k = collision.add_sphere(l, p.center, p.radius, it.index, layers); }
             case .capsule: { k = collision.add_capsule(l, p.a, p.b, p.radius, it.index, layers); }
-            case .mesh:
-            {
-                let (b, model) = add_builtin(l, w, e, it.index, layers);
-                k = b;
-                if (model) { meshes += 1; }
-            }
+            case .mesh: {}
         }
         if (k == collision.NONE) { return collision.NONE; }
     }
     return meshes;
 }
 
-// A mesh collider on a built-in mesh (no model file) is its exact shape: the
-// cube a box, the sphere a sphere, from the mesh's bounds. Others are counted
-// for add_mesh.
-// Returns the primitive (NONE: no room), and whether it is a model's mesh instead.
-fn add_builtin(
-    l: *collision.Level,
-    w: *const scene.World,
-    e: scene.Entity,
-    owner: u32,
-    layers: u32,
-) -> (u32, bool)
+// The shape of a mesh collider on a built-in mesh (no model file), from the
+// mesh's bounds: the cube is a box and the sphere a sphere. False: it is a
+// model's mesh, or there is none.
+pub fn builtin_shape(w: *const scene.World, e: scene.Entity, p: *scene.PlacedCollider) -> bool
 {
-    if (!scene.has_mesh_of(w, e)) { return (0, false); }
+    if (!scene.has_mesh_of(w, e)) { return false; }
     let rec = w.meshes[w.mesh[e.index]];
-    if (rec.asset >= w.asset_count || w.assets[rec.asset].kind != .builtin)
-    {
-        return (0, true);
-    }
+    if (rec.asset >= w.asset_count || w.assets[rec.asset].kind != .builtin) { return false; }
     let t = scene.world_transform(w, e);
-    let centre = t.position + scene.quat_rotate(t.rotation, rec.bounds.xyz * t.scale);
     let r = rec.bounds.w * t.scale;
+    p.center = t.position + scene.quat_rotate(t.rotation, rec.bounds.xyz * t.scale);
+    p.shape = .sphere;
+    p.radius = r;
     if (str.equal(scene.asset_path(w, rec.asset), "cube"))
     {
-        return (
-            collision.add_box(l, centre, f32x3(r * 0.57735027), t.rotation, owner, layers),
-            false,
-        );
+        p.shape = .box;
+        p.half = f32x3(r * 0.57735027);
     }
-    return (collision.add_sphere(l, centre, r, owner, layers), false);
+    return true;
 }
 
 // A position from the asset's 21-bit quantized coordinates (data.decode_position).
@@ -129,4 +129,97 @@ pub fn add_mesh(
         i += 3;
     }
     return added;
+}
+
+// ---------------------------------------------------------------------------
+// The whole of it
+
+// Where a host reads models (their data, on the CPU) from. load null: none.
+pub struct Models
+{
+    host: *void = null,
+    load: fn (*void, *mem.Arena, []const u8) -> (asset.Asset, bool) = null,
+}
+
+const MAX_MODELS: u32 = 64;   // files with mesh colliders in one scene
+
+// A model file the scene's mesh colliders use.
+struct Model
+{
+    id: u32,   // the scene's asset
+    ok: bool,
+    asset: asset.Asset,
+}
+
+// Does e add a model's triangles to a level? `bodies` as in add_colliders; a
+// fixed body's mesh is always the level's, since bodies have no such shape.
+fn is_model(w: *const scene.World, e: scene.Entity, bodies: bool) -> bool
+{
+    if (scene.collider_of(w, e).shape != .mesh || !scene.has_mesh_of(w, e)) { return false; }
+    let ai = w.meshes[w.mesh[e.index]].asset;
+    if (ai >= w.asset_count || w.assets[ai].kind == .builtin) { return false; }
+    return bodies || !scene.has_body_of(w, e) || scene.body_of(w, e).kind == .fixed;
+}
+
+// The scene's visible colliders as a built level in `arena`, models' meshes
+// included, and how many of those were left out because their model could not
+// be read. `bodies` false: without the entities a physics world has as bodies.
+pub fn level_of(
+    arena: *mem.Arena,
+    w: *const scene.World,
+    models: *const Models,
+    bodies: bool,
+) -> (collision.Level, u32)
+{
+    // Models are large, and needed only until their triangles are copied.
+    var temp = mem.arena_reserve(u64(8) << 30);
+    defer mem.arena_release(&temp);
+    let files = mem.alloc(&temp, Model, u64(MAX_MODELS));
+    var count: u32 = 0;
+    var triangles: u64 = 0;
+    var skipped: u32 = 0;
+    var it = bits.iter_and(&w.has_collider, &w.world_visible);
+    while (bits.next(&it))
+    {
+        let e = scene.entity_at(w, it.index);
+        if (!is_model(w, e, bodies)) { continue; }
+        let rec = w.meshes[w.mesh[e.index]];
+        var k = model_at(files, count, rec.asset);
+        if (k == count && count < MAX_MODELS && models != null && models.load != null)
+        {
+            let (a, ok) = models.load(models.host, &temp, scene.asset_path(w, rec.asset));
+            files[k] = { id = rec.asset, ok = ok, asset = a };
+            count += 1;
+        }
+        if (k < count && files[k].ok && u64(rec.asset_mesh) < len(files[k].asset.meshes))
+        {
+            triangles += u64(files[k].asset.meshes[rec.asset_mesh].lods[0].index_count / 3);
+        }
+        else
+        {
+            skipped += 1;
+        }
+    }
+    let cap = trunc(u32, min(u64(scene.collider_count(w)) + triangles + 1, u64(4) << 20));
+    var level = collision.make(arena, cap);
+    add_colliders(&level, w, bodies);
+    var it2 = bits.iter_and(&w.has_collider, &w.world_visible);
+    while (bits.next(&it2))
+    {
+        let e = scene.entity_at(w, it2.index);
+        if (!is_model(w, e, bodies)) { continue; }
+        let k = model_at(files, count, w.meshes[w.mesh[e.index]].asset);
+        if (k < count && files[k].ok) { add_mesh(&level, w, e, &files[k].asset); }
+    }
+    collision.build(&level);
+    return (level, skipped);
+}
+
+fn model_at(files: []const Model, n: u32, id: u32) -> u32
+{
+    for (k in 0..n)
+    {
+        if (files[k].id == id) { return k; }
+    }
+    return n;
 }

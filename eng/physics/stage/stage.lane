@@ -1,0 +1,324 @@
+// eng.physics.stage: a scene's rigid bodies (eng.scene, body.lane) in a
+// physics world, and back.
+//
+//     stage.build(&s, &scene_world, { models = models, .. });   // at configure
+//     stage.step(&s, gameplay.DT);                              // each step
+//     stage.pose(&s, &scene_world, alpha);                      // each frame
+//
+// build makes everything anew in memory of the stage's own, so it can be
+// called again and again (Play, Stop, Play). Visible entities with a collider
+// and no body are the level; with a body they are bodies. The owner of both
+// is the entity's slot (scene.entity_at). A trigger is a sensor.
+//
+// pose writes what moved back into the scene, between the last two steps, so
+// that it looks smooth at any frame rate. The steps never read it.
+
+import std.bits;
+import std.cpu;
+import std.mem;
+import eng.scene;
+import eng.world;
+import eng.collision;
+import eng.collision.authoring;
+import eng.physics;
+
+pub struct Options
+{
+    gravity: f32 = 9.81,        // m/s2, down
+    substeps: u32 = 2,          // solver steps a step: 2 at 120 Hz, 4 at 60 Hz
+    more: u32 = 64,             // room for bodies the game adds itself
+    models: authoring.Models,   // for mesh colliders on models
+    pool: *cpu.Pool = null,     // threads to step with (physics.make_pool); null: one
+    threads: u32 = 1,
+}
+
+struct Place
+{
+    position: f32x3,
+    rotation: f32x4,
+}
+
+// An entity a body moves.
+struct Mover
+{
+    entity: scene.Entity,
+    body: physics.Body,
+    depth: u32,      // of its parents
+    offset: f32x3,   // from the entity to its collider's centre, in its own axes
+    before: Place,   // the body's, a step ago
+    rests: bool,     // asleep, and the scene has its place
+}
+
+// Keep it where it is after `build`: the world points into it.
+pub struct Stage
+{
+    arena: mem.Arena,
+    held: bool,
+    world: physics.World,
+    level: collision.Level,
+    bodies: []physics.Body,   // by entity slot
+    movers: []Mover,          // parents before children
+    count: u32,
+    skipped: u32,             // bodies and mesh colliders left out: see `problem`
+}
+
+// Gives the stage's memory back.
+pub fn free(s: *Stage)
+{
+    if (s.held) { mem.arena_release(&s.arena); }
+    s.held = false;
+    s.count = 0;
+}
+
+fn depth_of(w: *const scene.World, e: scene.Entity) -> u32
+{
+    var n: u32 = 0;
+    var p = scene.parent_of(w, e);
+    while (scene.is_valid(p))
+    {
+        n += 1;
+        p = scene.parent_of(w, p);
+    }
+    return n;
+}
+
+// The world and its bodies from the scene as it is now (its world transforms
+// as of the last update).
+pub fn build(s: *Stage, w: *const scene.World, o: Options)
+{
+    free(s);
+    s.arena = mem.arena_reserve(u64(8) << 30);
+    s.held = true;
+    let (level, skipped) = authoring.level_of(&s.arena, w, &o.models, false);
+    s.level = level;
+    s.skipped = skipped;
+    var room = o.more + 8;
+    for (p in 0..s.level.count)
+    {
+        if (s.level.kind[p] != collision.TRIANGLE) { room += 1; }
+    }
+    room += scene.collider_count(w);
+    s.world = physics.make(
+        &s.arena,
+        { bodies = room, gravity = f32x3(0.0, -o.gravity, 0.0), substeps = o.substeps, .. },
+    );
+    if (o.pool != null) { physics.use_pool(&s.world, o.pool, o.threads); }
+    physics.bind_level(&s.world, &s.arena, &s.level);
+    s.bodies = mem.alloc(&s.arena, physics.Body, u64(w.cap));
+    for (i in 0..w.cap) { s.bodies[i] = physics.NO_BODY; }
+    s.movers = mem.alloc(&s.arena, Mover, u64(scene.collider_count(w)) + 1);
+    s.count = 0;
+    var it = bits.iter_and(&w.has_collider, &w.world_visible);
+    while (bits.next(&it)) { add_entity(s, w, scene.entity_at(w, it.index)); }
+    // Bodies without a shape.
+    var all = bits.iter_and(&w.has_body, &w.world_visible);
+    while (bits.next(&all))
+    {
+        if (!bits.get(&w.has_collider, all.index)) { s.skipped += 1; }
+    }
+    sort_movers(s);
+}
+
+fn add_entity(s: *Stage, w: *const scene.World, e: scene.Entity)
+{
+    let c = scene.collider_of(w, e);
+    let has = scene.has_body_of(w, e);
+    if (!has && !c.trigger) { return; }   // the level's
+    let b = scene.body_of(w, e);
+    var p = scene.place_collider(w, e);
+    if (p.shape == .mesh && !authoring.builtin_shape(w, e, &p))
+    {
+        // A fixed one is in the level; a moving one cannot be.
+        if (has && b.kind != .fixed) { s.skipped += 1; }
+        return;
+    }
+    let t = scene.world_transform(w, e);
+    var shape = physics.sphere(p.radius);
+    if (p.shape == .box) { shape = physics.box(p.half); }
+    if (p.shape == .capsule)
+    {
+        shape = physics.capsule(length(p.b - p.a) * 0.5, p.radius);
+    }
+    var motion = physics.Motion.fixed;
+    if (has && b.kind == .dynamic) { motion = .dynamic; }
+    if (has && b.kind == .kinematic) { motion = .kinematic; }
+    let id = physics.add_body(
+        &s.world,
+        {
+            motion = motion,
+            shape = shape,
+            position = p.center,
+            rotation = p.rotation,
+            mass = b.mass,
+            density = b.density,
+            friction = b.friction,
+            restitution = b.restitution,
+            gravity = b.gravity,
+            linear_damping = b.linear_damping,
+            angular_damping = b.angular_damping,
+            layers = select(c.trigger, collision.TRIGGER, authoring.layers_of(c)),
+            sensor = c.trigger,
+            asleep = b.asleep,
+            owner = e.index,
+            ..
+        },
+    );
+    if (physics.same(id, physics.NO_BODY)) { s.skipped += 1; return; }
+    s.bodies[e.index] = id;
+    if (motion == .fixed) { return; }
+    s.movers[s.count] = {
+        entity = e,
+        body = id,
+        depth = depth_of(w, e),
+        offset = unturn(t.rotation, p.center - t.position),
+        before = { position = p.center, rotation = physics.rotation_of(&s.world, id) },
+        rests = b.asleep,
+    };
+    s.count += 1;
+}
+
+fn unturn(q: f32x4, v: f32x3) -> f32x3 { return scene.quat_rotate(f32x4(-q.xyz, q.w), v); }
+
+// By depth, and by slot within one: a counting pass a depth.
+fn sort_movers(s: *Stage)
+{
+    var deepest: u32 = 0;
+    for (i in 0..s.count) { deepest = max(deepest, s.movers[i].depth); }
+    if (deepest == 0) { return; }
+    let out = mem.alloc(&s.arena, Mover, u64(s.count));
+    var n: u32 = 0;
+    for (d in 0..deepest + 1)
+    {
+        for (i in 0..s.count)
+        {
+            if (s.movers[i].depth == d)
+            {
+                out[n] = s.movers[i];
+                n += 1;
+            }
+        }
+    }
+    s.movers = out;
+}
+
+// What was left out, for a person; "" when nothing was.
+pub fn problem(s: *const Stage) -> []const u8
+{
+    if (s.skipped == 0) { return ""; }
+    return "Some bodies are left out: a body needs a collider, and a model's mesh cannot move";
+}
+
+// One fixed step. Forces, impulses and move_to come before it, events after.
+pub fn step(s: *Stage, dt: f32)
+{
+    for (i in 0..s.count)
+    {
+        let m = &s.movers[i];
+        m.before = place_of(s, m.body);
+    }
+    physics.step(&s.world, dt);
+}
+
+fn place_of(s: *const Stage, b: physics.Body) -> Place
+{
+    return {
+        position = physics.position_of(&s.world, b),
+        rotation = physics.rotation_of(&s.world, b),
+    };
+}
+
+// The entity's body, NO_BODY when it has none.
+pub fn body_of(s: *const Stage, e: scene.Entity) -> physics.Body
+{
+    if (!s.held || u64(e.index) >= len(s.bodies)) { return physics.NO_BODY; }
+    return s.bodies[e.index];
+}
+
+fn mover_of(s: *const Stage, e: scene.Entity) -> u32
+{
+    let b = body_of(s, e);
+    if (physics.same(b, physics.NO_BODY)) { return s.count; }
+    for (i in 0..s.count)
+    {
+        if (physics.same(s.movers[i].body, b)) { return i; }
+    }
+    return s.count;
+}
+
+// A kinematic entity goes to a place in the world in the next step, pushing
+// what is in the way.
+pub fn move_entity(s: *Stage, e: scene.Entity, position: f32x3, rotation: f32x4, dt: f32)
+{
+    let i = mover_of(s, e);
+    if (i == s.count) { return; }
+    let m = &s.movers[i];
+    let at = position + scene.quat_rotate(rotation, m.offset);
+    physics.move_to(&s.world, m.body, at, rotation, dt);
+}
+
+// Puts an entity's body somewhere at once, with this velocity and no spin.
+pub fn place_entity(s: *Stage, e: scene.Entity, position: f32x3, rotation: f32x4, velocity: f32x3)
+{
+    let i = mover_of(s, e);
+    if (i == s.count) { return; }
+    let m = &s.movers[i];
+    let at = position + scene.quat_rotate(rotation, m.offset);
+    physics.place(&s.world, m.body, at, rotation);
+    physics.set_velocity(&s.world, m.body, velocity);
+    physics.set_spin(&s.world, m.body, f32x3(0.0));
+    m.before = place_of(s, m.body);
+    m.rests = false;
+}
+
+// Where an entity a body moves is in the world, after the last step.
+pub fn entity_place(s: *const Stage, e: scene.Entity) -> (f32x3, f32x4)
+{
+    let i = mover_of(s, e);
+    if (i == s.count) { return (f32x3(0.0), f32x4(0.0, 0.0, 0.0, 1.0)); }
+    let p = place_of(s, s.movers[i].body);
+    return (p.position - scene.quat_rotate(p.rotation, s.movers[i].offset), p.rotation);
+}
+
+// Writes the bodies' places into the scene: `alpha` between the last two
+// steps (1: the last). Sleeping ones cost nothing.
+pub fn pose(s: *Stage, w: *scene.World, alpha: f32)
+{
+    var depth: u32 = 0;
+    for (i in 0..s.count)
+    {
+        let m = &s.movers[i];
+        let awake = physics.is_awake(&s.world, m.body);
+        if (m.rests && !awake) { continue; }
+        if (!scene.is_alive(w, m.entity) || !physics.valid(&s.world, m.body)) { continue; }
+        if (m.depth > depth)
+        {
+            depth = m.depth;
+            scene.update_transforms(w);   // the parents' new places
+        }
+        let now = place_of(s, m.body);
+        // Fell asleep in the last step: once more at every alpha, until it arrives.
+        m.rests = !awake && (alpha >= 1.0 || same_place(m.before, now));
+        var from = m.before.rotation;
+        if (dot(from, now.rotation) < 0.0) { from = -from; }
+        let q = scene.quat_normalize(from + (now.rotation - from) * alpha);
+        let at = m.before.position + (now.position - m.before.position) * alpha;
+        var t = scene.get_transform(w, m.entity);
+        let scale = t.scale;
+        t.position = at - scene.quat_rotate(q, m.offset);
+        t.rotation = q;
+        let parent = scene.parent_of(w, m.entity);
+        if (scene.is_valid(parent)) { t = world.relative(scene.world_transform(w, parent), t); }
+        t.scale = scale;
+        scene.set_transform(w, m.entity, t);
+    }
+}
+
+fn same_place(a: Place, b: Place) -> bool
+{
+    let d = a.position - b.position;
+    let r = a.rotation - b.rotation;
+    return dot(d, d) == 0.0 && dot(r, r) == 0.0;
+}
+
+// The state's fingerprint, for replays.
+pub fn digest(s: *const Stage) -> u64 { return physics.digest(&s.world); }
