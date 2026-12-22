@@ -107,9 +107,9 @@ def says(reply, *parts):
 
 # The copy's game fails on purpose: a button for each way.
 FAILURES = [
-    ("    error: []const u8,\n}", "    error: []const u8,\n    trap: u32,\n    sounds: *const game.Audio,\n    lost: audio.Sound,\n    big: audio.Sound,\n}"),
+    ("    error: []const u8,\n}", "    error: []const u8,\n    trap: u32,\n    frames: u32,\n    sounds: *const game.Audio,\n    lost: audio.Sound,\n    big: audio.Sound,\n}"),
     ("import eng.render;\n", "import eng.audio;\nimport eng.render;\nimport eng.render.data;\n"),
-    ("        reserve = reserve,\n", "        reserve = reserve,\n        bind_audio = bind_audio,\n"),
+    ("        reserve = reserve,\n", "        reserve = reserve,\n        bind_audio = bind_audio,\n        frame = frame,\n"),
     ("pub fn state_of(", """fn bind_audio(p: *void, a: *const game.Audio)
 {
     let s = me(p);
@@ -118,10 +118,12 @@ FAILURES = [
     s.big = game.find_sound(a, "assets/big.wav");
 }
 
+fn frame(p: *void, f: game.Frame) { me(p).frames += u32(u1(f.seconds > 0.0)); }
+
 fn past(s: *const Spin, k: u32) -> f32 { return s.angle[k + 64]; }
 
 pub fn state_of("""),
-    ("    let s = ptr_cast(Spin, p);\n    game.put_int(v,", "    let s = ptr_cast(Spin, p);\n    if (s.trap == 2) { game.put_number(v, \"past\", past(s, 3)); }\n    game.put_int(v,"),
+    ("    let s = ptr_cast(Spin, p);\n    game.put_int(v,", "    let s = ptr_cast(Spin, p);\n    if (s.trap == 2) { game.put_number(v, \"past\", past(s, 3)); }\n    game.put_int(v, \"frames\", i64(s.frames));\n    game.put_int(v,"),
     ("    reset(s);\n    return \"\";", "    s.trap = 0;\n    expect(s.spinner[0].bob != 4.5);\n    reset(s);\n    return \"\";"),
     ("    s.boost = clamp(", """    if ((i.held & game.USE) != 0) { s.boost = past(s, 7); }
     if ((i.held & game.USE_BACK) != 0) { expect(s.ticks < 30); }
@@ -147,6 +149,7 @@ pub fn state_of("""),
 def play_errors(e):
     r = e.call("play_step", ticks=5)
     check("a good step answers", r["ok"] and r["result"]["tick"] == 5, r)
+    check("each step is a frame to the game", r["ok"] and r["result"]["values"].get("frames") == 5, r)
     t0 = time.time()
     r = e.call("play_step", ticks=5, input={"hold": ["use"]})
     check("play_step: an index out of range is answered with its text and place",
