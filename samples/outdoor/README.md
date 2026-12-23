@@ -25,8 +25,9 @@ Change them there, in the editor's Render Settings > Terrain, or with the editor
 ## Measuring
 
     outdoor.exe --bench                 a 40 s flight at walking height, up and back, at 1440p
-    outdoor.exe --shot out.ppm --view 1 one picture; views 0 to 9
+    outdoor.exe --shot out.ppm --view 1 one picture; views 0 to 12 (10 to 12: the lake, the brook, its fall)
     outdoor.exe --prove --size 640x360  is the depth the same with occlusion culling as without
+    outdoor.exe --ask-water             nanoseconds to ask for the water at a place
 
 | Option | |
 |---|---|

@@ -244,6 +244,9 @@ scene then stands on it: new entities and dropped assets land on the ground, and
   the ground materials they grow on; each model with its share, sizes and leaf colors. The brush's
   **Grow plants** and **Thin plants** paint how many stand where, **Put a plant** sets single ones with a
   click, **Take plants** takes those away.
+- **Rivers and still water** lists both. **Add River**, then click its points on the ground going downstream
+  (the brush **River points**); **Add Still Water**, then click its outline (**Shore points**). Each has its
+  depth, banks and the material of its bed. The land is dug when a river has two points, or an outline three.
 - **Import** stretches a 16-bit gray PNG or a square `.r16`/`.raw` over the terrain.
 
 `Ctrl+S` saves the terrain with the scene, only the tiles that changed. Tools do the same with
