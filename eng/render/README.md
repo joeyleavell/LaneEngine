@@ -32,6 +32,8 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one Lane m
 | `shaders/voxels` | The off-screen scene: finding what changed, filling the grids, the distances, and `trace.lane`, the rays through them; its tests that need whole scenes are in `shaders/voxel_scenes` | yes, tested; the scenes on the CPU |
 | `reflect_tests` | Ray-traced reflections against the same things seen directly | yes, on the GPU |
 | `ray_scene`, `shaders/rays` | The scene for ray queries, only while something asks for it: acceleration structures of the loaded and skinned meshes and of the object table, and what a shader needs to trace them and read a hit's surface ([README](ray_scene/README.md)). Its tests are in `ray_tests` | yes, tested on the GPU |
+| `path.lane`, `shaders/path` | The path tracer: the light that would really be there, to measure the real-time effects by ([README](shaders/path/README.md)). Nothing of it is made until it is asked for | yes, against known answers (`path_tests`) |
+| `compare` | How far the frame is from that, as numbers and pictures; tools only ([README](compare/README.md)) | yes |
 | `shaders/screen_probes` | The off-screen scene's light, gathered at a probe per 16 x 16 pixels | yes, tested |
 | `shaders/ao` | Ground-truth ambient occlusion in `gtao.lane`, its prefiltered depth levels in `depth.lane` and history accumulation in `temporal.lane` | yes, projection tested |
 | `shaders/aa` | Spatial and temporal anti-aliasing in `fxaa.lane`, `smaa.lane` and `taa.lane` | yes |

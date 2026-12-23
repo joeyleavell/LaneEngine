@@ -1,0 +1,158 @@
+// The comparison itself, on a GPU with ray queries: where the real-time frame is right it must say
+// so, and where something is left out, how and by how much.
+
+import std.io;
+import std.mem;
+import eng.render;
+import eng.render.camera;
+import eng.render.data;
+import eng.render.shapes;
+
+fn frame(r: *render.Renderer) -> bool
+{
+    if (!render.begin_frame(r)) { return false; }
+    return end(r);
+}
+
+fn end(r: *render.Renderer) -> bool
+{
+    let eye = f32x3(0.0, 6.0, 7.0);
+    return render.end_frame(
+        r,
+        {
+            view_proj = camera.perspective(0.9, f32(r.width) / f32(r.height), 0.1)
+                * camera.look_at(eye, f32x3(0.0), f32x3(0.0, 1.0, 0.0)),
+            camera_pos = f32x4(eye, 1.0),
+            size = u32x2(r.width, r.height),
+            frame = 0,
+            _pad = 0,
+        },
+    );
+}
+
+fn object(at: f32x4, mesh: u32) -> data.Object
+{
+    var o = data.Object{
+        pos_scale = at,
+        rotation = data.pack_quat(f32x4(0.0, 0.0, 0.0, 1.0)),
+        _pad = 0,
+        ..
+    };
+    o.refs.mesh = trunc(u13, mesh);
+    o.refs.visible = 1;
+    return o;
+}
+
+fn run(c: *Comparison, r: *render.Renderer) -> bool
+{
+    start(c, r, { settle = 40, frames = 16, samples = 192, bounces = 4 });
+    for (i in 0..600)
+    {
+        update(c, r);
+        if (c.phase == .done || c.phase == .failed) { break; }
+        if (!frame(r)) { return false; }
+    }
+    if (c.phase != .done)
+    {
+        io.print(
+            f"stopped in phase {bitcast(u8, c.phase)}, {c.count} frames, {c.had} samples: {render.path_problem(r)}\n",
+        );
+    }
+    return c.phase == .done && c.report.ready;
+}
+
+fn tell(name: []const u8, r: *const Report)
+{
+    io.print(f"{name}: {r.matched * 100.0:.1}% compared, noise {r.noise * 100.0:.2}%\n");
+    for (k in 0..PARTS)
+    {
+        let s = &r.scores[k];
+        io.print(
+            f"  {k}: light {s.light:.4}, bias {s.bias * 100.0:.2}%, error {s.error * 100.0:.2}%, FLIP {s.flip:.4}\n",
+        );
+    }
+}
+
+test "what is right scores right, and what is left out shows as too bright or too dark"
+{
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    let even = mem.alloc(&arena, f32x3, 16);
+    for (i in 0..len(even)) { even[i] = f32x3(1.0); }
+    let (made, ok) = render.create(
+        &arena,
+        {
+            width = 192,
+            height = 128,
+            lit = true,
+            timestamps = false,
+            environment = { side = 4, pixels = even },
+            ..
+        },
+    );
+    expect(ok);
+    var r = made;
+    defer render.destroy(&r);
+    if (!render.has_ray_queries(&r)) { io.print("no ray queries on this GPU\n"); return; }
+    let cube = shapes.cube(&arena);
+    let (mesh, m1) = render.add_mesh(&r, cube.positions, cube.attrs, cube.indices);
+    let look = [data.material(f32x4(0.5, 0.5, 0.5, 1.0), 0.9, 0.0)];
+    let (_, m2) = render.add_materials(&r, look[..]);
+    expect(m1 && m2);
+
+    var l = render.Lighting{
+        environment_intensity = 0.0,
+        ambient_intensity = 1.0,
+        shadow_softness = 0.0,
+        ev100 = 1.0,
+        clouds = undefined,
+        ..
+    };
+    var q = render.quality_preset(.high);
+    q.ao = false;
+    render.set_quality(&r, q);
+    expect(render.begin_frame(&r));
+    let (_, a1) = render.add_object(&r, object(f32x4(0.0, -10.0, 0.0, 10.0), mesh));
+    let (box, a2) = render.add_object(&r, object(f32x4(0.0, 1.0, 0.0, 1.0), mesh));
+    // (its shadow would be a shadow map's: this is about the light)
+    var lamp = data.point_light(f32x3(2.0, 4.0, 3.0), 30.0, f32x3(1.0, 0.8, 0.6), 60.0);
+    lamp.info.shadows = 0;
+    expect(a1 && a2 && render.set_light(&r, 0, lamp));
+    render.set_light_count(&r, 1);
+    render.set_sun(&r, f32x3(0.0, 1.0, 0.0), f32x3(1.0), 0.0);
+    render.set_lighting(&r, l);
+    expect(end(&r));
+
+    var c = create(&r);
+    defer destroy(&c);
+    expect(run(&c, &r));
+    tell("a lamp without a shadow", &c.report);
+    // the same light, shaded by the frame's own passes and by the path tracer
+    let direct = c.report.scores[1];
+    expect(c.report.matched > 0.6 && direct.light > 0.1);
+    expect(abs(direct.bias) < 0.004 && direct.error < 0.01);
+
+    // A sky, and nothing that knows that the box stands before it: too bright around the box.
+    render.set_light_count(&r, 0);
+    l.environment_intensity = 1.0;
+    render.set_lighting(&r, l);
+    expect(run(&c, &r));
+    tell("a sky without occlusion", &c.report);
+    let around = c.report.scores[2];
+    expect(around.bias > 0.01 && around.error >= around.bias && c.report.scores[4].bias > 0.02);
+    expect(abs(c.report.scores[1].light) < 1.0e-3);
+    let place = around.worst;
+    expect(place.x > 48 && place.x < 144 && around.worst_bias > 0.0);
+
+    // Without the box there is nothing in the way, and both agree.
+    expect(render.begin_frame(&r));
+    var gone = object(f32x4(0.0, 1.0, 0.0, 1.0), mesh);
+    gone.refs.visible = 0;
+    expect(render.set_object(&r, box, gone) && end(&r));
+    expect(run(&c, &r));
+    tell("a floor under a sky", &c.report);
+    expect(abs(c.report.scores[2].bias) < 0.02 && c.report.scores[2].flip < 0.02);
+    expect(abs(c.report.scores[4].bias) < 0.001);
+    stop(&c, &r);
+    expect(bytes(&c) == 0 && frame(&r) && !r.graph_cfg.view && !r.graph_cfg.path);
+}

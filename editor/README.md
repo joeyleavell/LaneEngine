@@ -176,6 +176,8 @@ and the gizmo work. The status bar shows scene messages, frame timings and entit
 
 **View & Stats** also switches what the renderer leaves out (Frustum, LOD, Occlusion, For the sun), for this session, and counts draws, what is hidden and, with Triangles, triangles. **Freeze culling** (there and in the view mode menu) keeps the draw lists as they are while you fly on; the **Culling and LODs** view mode tints surfaces by LOD and boxes what is not drawn, by the reason.
 
+**Path Traced** in the view mode menu shows the picture that light would really make, on GPUs with ray queries: a path per pixel and frame, added up until something moves. The button counts the samples; the menu sets the bounces and where to stop (0: never). **Error of Real Time** compares the lit frame with it: side by side, too bright (red) or too dark (blue), or how visible the difference is, for all light or one part of it, with numbers ([eng.render.compare](../eng/render/compare/README.md)).
+
 Click **GPU profiler** in View & Stats or launch with `--gpu-profiler`. Scroll the window for the full frame in execution order. Passes are grouped by technique: culling, shadows, light culling, GTAO, deferred shading, SSGI, SSR, fog, transparency and so on, each with its total. Each row shows microseconds and the fraction of GPU frame time. **Freeze frame** holds a single completed frame while rendering continues. The UI overlay has its own timestamp after tone mapping. Present and host barrier rows measure GPU synchronization only. They exclude display latency and CPU work.
 
 ### Rendering

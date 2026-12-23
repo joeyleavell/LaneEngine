@@ -1,0 +1,164 @@
+// eng.render.compare.shaders: the real-time frame measured by the path tracer's
+// (eng.render.compare).
+//
+// live.lane   the lit frame, taken apart as the path tracer keeps its parts
+// flip.lane   how different two pictures look (FLIP)
+// sums.lane   both, summed over tiles
+// show.lane   the pictures of it
+
+import eng.render.data;
+import eng.render.shaders.common;
+import eng.render.shaders.deferred;
+import eng.render.shaders.path;
+import eng.render.shaders.ssr;
+
+const PI: f32 = 3.14159265;
+
+pub spmd fn brightness(c: varying f32x3) -> varying f32
+{
+    return dot(c, f32x3(0.2126, 0.7152, 0.0722));
+}
+
+// A pixel's values as path.PART_.. has them, in nits, joined to the mean of `count` frames before.
+// What comes from all around is made again from what the lighting passes read (as compose,
+// ssr.gi_composite and ssr.composite have it); the direct light is what is left of the frame.
+pub kernel take_live(
+    lighting: *const data.LightingHeader,
+    live: *f32x4,
+    hdr: tex2d<f32x4>,
+    albedo: tex2d<f32x4>,
+    normal: tex2d<f32x2>,
+    material: tex2d<f32x4>,
+    depth: tex2d<f32>,
+    ao: tex2d<f32x2>,
+    sky: tex2d<f32x4>,
+    smp: sampler,
+    probe_light: tex2d<f32x4>,   // with has_probes
+    probe_shine: tex2d<f32x4>,
+    gi_history: tex2d<f32x4>,    // with has_ssgi
+    gi_geometry: tex2d<f32x4>,
+    ssr_history: tex2d<f32x4>,   // with has_ssr
+    has_probes: u32,
+    has_ssgi: u32,
+    has_ssr: u32,
+    has_ao: u32,
+    count: u32,
+) grid(2) group(64, 1)
+{
+    let l = lighting;
+    let p = u32x2(global_id.x, global_id.y);
+    if (p.x >= l.size.x || p.y >= l.size.y) { return; }
+    let by = 1.0 / l.exposure.x;
+    let all = load(hdr, p).xyz;
+    let d = load(depth, p);
+    let mat = load(material, p);
+    var direct = f32x3(0.0);
+    var even = f32x3(0.0);
+    var glossy = f32x3(0.0);
+    var open: varying f32 = 1.0;
+    var far: varying f32 = 0.0;
+    var kind: varying f32 = path.KIND_NOTHING;
+    if (d > 0.0)
+    {
+        far = l.camera.w / d;
+        kind = select(mat.x >= 0.5, path.KIND_UNLIT, path.KIND_SURFACE);
+    }
+    if (d > 0.0 && mat.x < 0.5)
+    {
+        let a = load(albedo, p);
+        let n = data.unfold_normal(load(normal, p));
+        let metal = data.metallic(mat);
+        let base = a.xyz * (1.0 - metal);
+        let around = data.unpack_rgb9e5(l.ambient) * l.post.z;
+        if (has_ao == 1) { open = load(ao, p).x; }
+        let visibility = data.baked_visibility(mat) * open;
+        let cover = deferred.diffuse_visibility(base, visibility, l.ao_shape);
+        var held = f32x4(0.0);
+        var still = deferred.probe(sky, smp, n, 5.0) * around;
+        if (has_probes == 1) { held = load(probe_light, p); still = held.xyz; }
+        still *= cover;
+        if (has_ssgi == 1)
+        {
+            let g = ssr.gi_at(l, p, d, n, gi_history, gi_geometry);
+            still += select(has_probes == 1, max(g.xyz, -still), g.xyz - still * g.w);
+        }
+        even = max(still, f32x3(0.0)) * base;
+
+        let v = -normalize(common.ray(l, f32x2(f32(p.x), f32(p.y)) + 0.5));
+        let rough = max(a.w, 0.04);
+        let to = n * (2.0 * dot(n, v)) - v;
+        var env = deferred.probe(sky, smp, to, rough * 4.0) * around;
+        if (has_probes == 1)
+        {
+            env = deferred.reflected(sky, smp, load(probe_shine, p), held.w, to, rough, around);
+        }
+        let factor = deferred.specular_factor(
+            max(dot(n, v), 0.0),
+            a.xyz,
+            rough,
+            metal,
+            visibility,
+            l.ao_shape,
+        );
+        glossy = env * factor;
+        if (has_ssr == 1)
+        {
+            let extent = (l.size + 1) / 2;
+            let at = (f32x2(f32(p.x), f32(p.y)) + 1.0) * 0.5;
+            let found = sample_lod(ssr_history, smp, at / f32x2(f32(extent.x), f32(extent.y)), 0.0);
+            glossy += (found.xyz - env * found.w)
+                * min(factor, f32x3(1.0))
+                * clamp((0.6 - rough) * 10.0, 0.0, 1.0);
+        }
+        glossy = max(glossy, f32x3(0.0));
+        direct = all - even - glossy - mat.yzw * mat.yzw * 65536.0;
+    }
+    let row = (p.y * l.size.x + p.x) * path.PART_COUNT;
+    let y = brightness(all) * by;
+    join(live, l.size, count, row + path.PART_ALL, f32x4(all * by, y * y));
+    join(live, l.size, count, row + path.PART_DIRECT, f32x4(direct * by, open));
+    join(live, l.size, count, row + path.PART_DIFFUSE, f32x4(even * by, far));
+    join(live, l.size, count, row + path.PART_SPECULAR, f32x4(glossy * by, kind));
+}
+
+spmd fn join(
+    live: uniform *f32x4,
+    size: uniform u32x2,
+    count: uniform u32,
+    at: varying u32,
+    now: varying f32x4,
+)
+{
+    let sums = slice(live, size.x * size.y * path.PART_COUNT);
+    var old = f32x4(0.0);
+    if (count > 0) { old = gather(sums, at); }
+    scatter(sums, at, old + (now - old) / f32(count + 1));
+}
+
+// Whether the two pictures show the same thing at a pixel, so that its light can be compared: a
+// lit surface at the same distance.
+pub const MATCH: u32 = 0;
+pub const SKY: u32 = 1;    // no surface
+pub const EDGE: u32 = 2;   // not the same surface: a silhouette, or another level of detail
+// unlit, or with a shader of its own, which the path tracer does not run
+pub const OTHER: u32 = 3;
+
+pub spmd fn matching(
+    live: uniform []const f32x4,
+    truth: uniform []const f32x4,
+    row: varying u32,
+) -> varying u32
+{
+    let a = gather(live, row + path.PART_SPECULAR).w;
+    let b = gather(truth, row + path.PART_SPECULAR).w;
+    let za = gather(live, row + path.PART_DIFFUSE).w;
+    let zb = gather(truth, row + path.PART_DIFFUSE).w;
+    let nothing = a < 0.5 && b < 0.5;
+    let lit = a > 0.5 && a < 1.5 && b > 0.5 && b < 1.5;
+    let near = abs(za - zb) <= 0.02 * max(za, zb);
+    return select(
+        nothing,
+        SKY,
+        select(lit && near, MATCH, select(lit || a < 0.5 || b < 0.5, EDGE, OTHER)),
+    );
+}

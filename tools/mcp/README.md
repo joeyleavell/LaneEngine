@@ -79,6 +79,10 @@ in step.
   `list_assets`, `get_environment`, `get_quality`, `get_log`, `asset_status`.
 - **Culling:** `culling` reads and sets frustum, LOD and occlusion culling, freezes them, and
   shows the "Culling and LODs" view.
+- **Ground truth:** `path_trace` shows the picture that light would really make, traced ray by ray
+  (`samples` waits until each pixel has that many), and `compare_to_truth` says how far the real-time
+  frame is from it, for each part of the light, and can add its numbers to a table
+  ([eng.render.compare](../../eng/render/compare/README.md)).
 - **Seeing:** `set_camera`, `focus`, `screenshot` (the viewport's scene, without the
   editor's overlays, scaled to `max_width`; in Play with the game's HUD unless `hud:
   false`, and the reply carries `state`, as `game_state`). A screenshot waits until the

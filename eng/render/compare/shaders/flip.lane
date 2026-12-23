@@ -1,0 +1,194 @@
+import eng.render.data;
+import eng.render.shaders.path;
+import eng.render.shaders.post;
+
+// FLIP (Andersson et al. 2020, "FLIP: A Difference Evaluator for Alternating Images"): how much
+// someone who flips between two pictures sees them change, 0 to 1. Colors are blurred as the eye
+// blurs them at PER_DEGREE pixels a degree, and compared where they look evenly apart; edges and
+// dots that are in one picture only count for more.
+
+const PER_DEGREE: f32 = 67.0;    // a 0.7 m wide 4K screen from 0.7 m
+const REACH: i32 = 10;           // of the widest blur, pixels: 3 sigma of blue against yellow
+const EDGE_SIGMA: f32 = 2.747;   // 0.5 * 0.082 degrees
+const EDGE_REACH: i32 = 9;       // 3 sigma; and 10 of the widest blur, blue against yellow
+
+// Linear color (Rec. 709, D65) as brightness and two pairs of opposites.
+spmd fn opponent(c: varying f32x3) -> varying f32x3
+{
+    let x = dot(c, f32x3(0.4124564, 0.3575761, 0.1804375)) / 0.95047;
+    let y = dot(c, f32x3(0.2126729, 0.7151522, 0.0721750));
+    let z = dot(c, f32x3(0.0193339, 0.1191920, 0.9503041)) / 1.08883;
+    return f32x3(116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z));
+}
+
+spmd fn curve(t: varying f32) -> varying f32
+{
+    return select(t > 0.008856, pow(max(t, 1.0e-9), 1.0 / 3.0), 7.787 * t + 16.0 / 116.0);
+}
+
+// From opponent colors to CIELAB, its hues weaker in the dark (Hunt).
+spmd fn seen_color(c: varying f32x3) -> varying f32x3
+{
+    let y = (c.x + 16.0) / 116.0;
+    let x = (y + c.y / 500.0) * 0.95047;
+    let z = (y - c.z / 200.0) * 1.08883;
+    // (only colors that a screen has)
+    let r = clamp(dot(f32x3(x, y, z), f32x3(3.2404542, -1.5371385, -0.4985314)), 0.0, 1.0);
+    let g = clamp(dot(f32x3(x, y, z), f32x3(-0.9692660, 1.8760108, 0.0415560)), 0.0, 1.0);
+    let b = clamp(dot(f32x3(x, y, z), f32x3(0.0556434, -0.2040259, 1.0572252)), 0.0, 1.0);
+    return lab(f32x3(r, g, b));
+}
+
+spmd fn lab(c: varying f32x3) -> varying f32x3
+{
+    let x = curve(dot(c, f32x3(0.4124564, 0.3575761, 0.1804375)) / 0.95047);
+    let y = curve(dot(c, f32x3(0.2126729, 0.7151522, 0.0721750)));
+    let z = curve(dot(c, f32x3(0.0193339, 0.1191920, 0.9503041)) / 1.08883);
+    let l = 116.0 * y - 16.0;
+    return f32x3(l, 500.0 * (x - y) * 0.01 * l, 200.0 * (y - z) * 0.01 * l);
+}
+
+spmd fn apart(a: varying f32x3, b: varying f32x3) -> varying f32
+{
+    let d = a - b;
+    return pow(abs(d.x) + sqrt(d.y * d.y + d.z * d.z), 0.7);
+}
+
+// The two blurred colors and how unlike their edges and dots are, as one number.
+spmd fn difference(a: varying f32x3, b: varying f32x3, features: varying f32) -> varying f32
+{
+    let most = apart(lab(f32x3(0.0, 1.0, 0.0)), lab(f32x3(0.0, 0.0, 1.0)));
+    let d = apart(seen_color(a), seen_color(b));
+    let knee = 0.4 * most;
+    let c = select(d < knee, 0.95 / knee * d, 0.95 + (d - knee) / (most - knee) * 0.05);
+    let f = sqrt(clamp(features * 0.70710678, 0.0, 1.0));
+    return pow(clamp(c, 0.0, 1.0), 1.0 - f);
+}
+
+// Part `part` of both pictures as the screen would show it by itself. Where they do not show the
+// same thing the real-time one stands in for both, so that it is no difference.
+pub kernel shown_colors(
+    lighting: *const data.LightingHeader,
+    live: *const f32x4,
+    truth: *const f32x4,
+    colors: *f32x4,   // two a pixel
+    part: u32,
+) grid(2) group(64, 1)
+{
+    let l = lighting;
+    let p = u32x2(global_id.x, global_id.y);
+    if (p.x >= l.size.x || p.y >= l.size.y) { return; }
+    let n = l.size.x * l.size.y;
+    let i = p.y * l.size.x + p.x;
+    let row = i * path.PART_COUNT;
+    let a = slice(live, n * path.PART_COUNT);
+    let b = slice(truth, n * path.PART_COUNT);
+    let mine = post.on_screen(l, max(gather(a, row + part).xyz, f32x3(0.0)) * l.exposure.x);
+    var right = post.on_screen(l, max(gather(b, row + part).xyz, f32x3(0.0)) * l.exposure.x);
+    if (matching(a, b, row) != MATCH) { right = mine; }
+    let out = slice(colors, n * 2);
+    scatter(out, i * 2, f32x4(opponent(mine), 0.0));
+    scatter(out, i * 2 + 1, f32x4(opponent(right), 0.0));
+}
+
+pub kernel flip(
+    size: u32x2,
+    colors: *const f32x4,
+    errors: *f32,   // PARTS a pixel, of which this is
+    part: u32,
+) grid(2) group(64, 1)
+{
+    let p = i32x2(bitcast(i32, global_id.x), bitcast(i32, global_id.y));
+    if (global_id.x >= size.x || global_id.y >= size.y) { return; }
+    let from = slice(colors, size.x * size.y * 2);
+    let last = i32x2(bitcast(i32, size.x) - 1, bitcast(i32, size.y) - 1);
+    var a = f32x3(0.0);
+    var b = f32x3(0.0);
+    var weights = f32x3(0.0);
+    // across and down: edges, then dots
+    var ea = f32x4(0.0);
+    var eb = f32x4(0.0);
+    // the sums of the halves of their kernels, which each come to 1
+    var slope: f32 = 0.0;
+    var hill: f32 = 0.0;
+    var dip: f32 = 0.0;
+    for (y in i32(-9)..10)
+    {
+        for (x in i32(-9)..10)
+        {
+            let g = exp(f32(x * x + y * y) / (-2.0 * EDGE_SIGMA * EDGE_SIGMA));
+            let c = (f32(x * x) / (EDGE_SIGMA * EDGE_SIGMA) - 1.0) * g;
+            slope += max(f32(x) * g, 0.0);
+            hill += max(c, 0.0);
+            dip += max(-c, 0.0);
+        }
+    }
+    for (y in i32(-10)..11)
+    {
+        for (x in i32(-10)..11)
+        {
+            let q = min(max(p + i32x2(x, y), i32x2(0)), last);
+            let i = bitcast(u32, q.y) * size.x + bitcast(u32, q.x);
+            let ca = gather(from, i * 2).xyz;
+            let cb = gather(from, i * 2 + 1).xyz;
+            let away = f32(x * x + y * y) / (PER_DEGREE * PER_DEGREE);
+            let w = f32x3(
+                gauss(away, 1.0, 0.0047),
+                gauss(away, 1.0, 0.0053),
+                gauss(away, 34.1, 0.04) + gauss(away, 13.5, 0.025),
+            );
+            a += ca * w;
+            b += cb * w;
+            weights += w;
+            if (max(max(x, -x), max(y, -y)) <= EDGE_REACH)
+            {
+                let g = exp(f32(x * x + y * y) / (-2.0 * EDGE_SIGMA * EDGE_SIGMA));
+                let s2 = EDGE_SIGMA * EDGE_SIGMA;
+                var cx = (f32(x * x) / s2 - 1.0) * g;
+                var cy = (f32(y * y) / s2 - 1.0) * g;
+                if (cx > 0.0) { cx /= hill; } else { cx /= dip; }
+                if (cy > 0.0) { cy /= hill; } else { cy /= dip; }
+                let k = f32x4(f32(x) * g / slope, f32(y) * g / slope, cx, cy);
+                ea += k * ((ca.x + 16.0) / 116.0);
+                eb += k * ((cb.x + 16.0) / 116.0);
+            }
+        }
+    }
+    let edges = abs(length(ea.xy) - length(eb.xy));
+    let dots = abs(length(ea.zw) - length(eb.zw));
+    let e = difference(a / weights, b / weights, max(edges, dots));
+    let n = size.x * size.y * path.PART_COUNT;
+    scatter(
+        slice(errors, n),
+        (bitcast(u32, p.y) * size.x + bitcast(u32, p.x)) * path.PART_COUNT + part,
+        e,
+    );
+}
+
+fn gauss(d2: f32, a: f32, b: f32) -> f32
+{
+    return a * sqrt(PI / b) * exp(-PI * PI * d2 / b);
+}
+
+spmd fn difference_of(a: uniform f32x3, b: uniform f32x3, features: uniform f32) -> uniform f32
+{
+    let x: varying f32x3 = opponent(a);
+    let y: varying f32x3 = opponent(b);
+    let f: varying f32 = features;
+    return reduce_max(difference(x, y, f));
+}
+
+test "flat colors differ as FLIP's authors have it"
+{
+    let white = f32x3(1.0);
+    let black = f32x3(0.0);
+    expect(difference_of(white, white, 0.0) < 1.0e-3);
+    // 100 apart in lightness, of the 203 between green and blue: past the knee
+    let most = difference_of(black, white, 0.0);
+    expect(most > 0.96 && most < 0.975);
+    // green against blue is as far apart as colors get
+    expect(difference_of(f32x3(0.0, 1.0, 0.0), f32x3(0.0, 0.0, 1.0), 0.0) > 0.995);
+    // an edge that is in one picture only makes a difference count for more
+    let some = difference_of(f32x3(0.2), f32x3(0.3), 0.0);
+    expect(some > 0.1 && some < 0.5 && difference_of(f32x3(0.2), f32x3(0.3), 0.5) > some);
+}

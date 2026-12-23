@@ -1,0 +1,617 @@
+// eng.render.compare: how far the real-time frame is from the light that would really be there
+// (README.md in this directory).
+//
+// The real-time frame is averaged over some frames once its effects have settled, and taken apart
+// into direct light, light from around, reflections and how open surfaces are
+// (shaders/live.lane). Then the path tracer (eng.render's path.lane) makes the same picture with
+// the same parts, until it has the samples asked for. Both are compared, as light (Report's bias
+// and error) and as they look (FLIP), and shown.
+//
+// It is a view pass of the renderer (render.set_view_pass), so a game that does not import it has
+// no trace of it.
+
+import std.gpu;
+import std.io;
+import std.str;
+import eng.render;
+import eng.render.compare.shaders;
+import eng.render.data;
+import eng.render.shaders.path;
+
+pub enum Picture : u8
+{
+    real_time,
+    truth,
+    split,    // the real-time frame left of a line (Comparison.line), the truth right of it
+    signed,   // too bright in red, too dark in blue
+    seen,     // where someone would see a difference (FLIP), black where not
+}
+
+pub enum Part : u8
+{
+    all,
+    direct,     // the sun and the lights, with their shadows
+    diffuse,    // light from around, sent on evenly
+    specular,   // and mirrored
+    open,       // how much of what is around surfaces see (ambient occlusion)
+}
+
+pub const PARTS: u32 = shaders.VALUES;
+
+pub struct Options
+{
+    settle: u32 = 200,     // frames for the real-time effects to settle
+    frames: u32 = 64,      // of them, averaged
+    samples: u32 = 1024,   // of the truth
+    bounces: u32 = 8,
+}
+
+pub enum Phase : u8 { off, settling, live, truth, measuring, reading, done, failed, }
+
+// Of one part, over the pixels that show the same surface in both.
+pub struct Score
+{
+    light: f64,   // the truth's mean, nits (Part.open: 0 to 1)
+    bias: f64,    // the real-time mean less the truth's, over the truth's: under 0 too dark
+    error: f64,   // the mean of how far apart they are, over the truth's mean
+    flip: f64,    // the mean of FLIP, 0 to 1 (Part.open: none)
+    // where most of the error is: the middle of 64 x 64 pixels, and their own bias
+    worst: u32x2,
+    worst_bias: f64,
+}
+
+pub struct Report
+{
+    ready: bool,
+    size: u32x2,
+    samples: u32,
+    scores: [5]Score,   // by Part
+    // of all pixels
+    matched: f64,
+    sky: f64,
+    edges: f64,   // another surface, or the same one at another level of detail
+    other: f64,   // unlit, or drawn by a shader of their own
+    // The error (as Score.error of Part.all) that the truth's own noise can make: less than this
+    // means nothing.
+    noise: f64,
+}
+
+pub struct Comparison
+{
+    dev: *gpu.Device = null,
+    kernels: [4]gpu.Pipeline,
+    view: gpu.Pipeline,
+    made: bool,
+    live: gpu.Buffer,     // PART_COUNT f32x4 a pixel, as the path tracer's sums
+    errors: gpu.Buffer,   // PART_COUNT f32 a pixel
+    colors: gpu.Buffer,   // two f32x4 a pixel, for FLIP
+    tiles: gpu.Buffer,
+    read: gpu.Buffer,
+    size: u32x2,          // of what the buffers are for
+    pass: render.ViewPass,
+    // What to show. Change it at any time.
+    picture: Picture = .split,
+    part: Part = .all,
+    line: f32 = 0.5,
+    phase: Phase = .off,
+    options: Options,
+    count: u32,   // frames, or steps, of the phase
+    had: u32,     // samples of the truth in the last frame
+    report: Report,
+}
+
+const TAKE: u32 = 0;
+const COLORS: u32 = 1;
+const FLIP: u32 = 2;
+const SUMS: u32 = 3;
+
+pub fn create(r: *render.Renderer) -> Comparison { return { dev = r.dev, .. }; }
+
+pub fn destroy(c: *Comparison)
+{
+    free_buffers(c);
+    if (c.made)
+    {
+        for (k in 0..len(c.kernels)) { gpu.destroy_pipeline(c.dev, c.kernels[k]); }
+        gpu.destroy_pipeline(c.dev, c.view);
+    }
+    c.made = false;
+}
+
+fn free_buffers(c: *Comparison)
+{
+    let all = [&c.live, &c.errors, &c.colors, &c.tiles, &c.read];
+    for (k in 0..len(all))
+    {
+        let b = all[k];
+        if (b.handle != 0) { gpu.destroy_buffer(c.dev, slice(b, 1)[0]); }
+        slice(b, 1)[0] = { .. };
+    }
+    c.size = u32x2(0);
+}
+
+// GPU memory it holds, beside the path tracer's.
+pub fn bytes(c: *const Comparison) -> u64
+{
+    return c.live.size + c.errors.size + c.colors.size + c.tiles.size + c.read.size;
+}
+
+pub fn active(c: *const Comparison) -> bool { return c.phase != .off; }
+
+// Begins one of the frame as it is now, or begins again. Then call update before each frame.
+pub fn start(c: *Comparison, r: *render.Renderer, options: Options)
+{
+    c.options = options;
+    c.options.frames = max(options.frames, 1);
+    c.options.samples = max(options.samples, 1);
+    c.options.bounces = max(options.bounces, 1);   // (the first measures Part.open)
+    c.report = { ready = false, .. };
+    if (!c.made && !make(c)) { c.phase = .failed; return; }
+    again(c, r);
+}
+
+fn again(c: *Comparison, r: *render.Renderer)
+{
+    c.phase = .settling;
+    c.count = 0;
+    c.had = 0;
+    c.report.ready = false;
+    render.set_path_tracing(r, { on = false, .. });
+}
+
+// Back to the lit frame.
+pub fn stop(c: *Comparison, r: *render.Renderer)
+{
+    if (c.phase == .off) { return; }
+    c.phase = .off;
+    render.set_view_pass(r, null);
+    render.set_path_tracing(r, { on = false, .. });
+    if (render.wait_idle(r)) { free_buffers(c); }
+}
+
+// How far it is, 0 to 1.
+pub fn progress(c: *const Comparison) -> f32
+{
+    let o = &c.options;
+    let whole = f32(o.settle + o.frames + o.samples);
+    switch (c.phase)
+    {
+        case .settling: { return f32(c.count) / whole; }
+        case .live: { return f32(o.settle + c.count) / whole; }
+        case .truth: { return f32(o.settle + o.frames + min(c.had, o.samples)) / whole; }
+        case .off, .failed: { return 0.0; }
+        case .measuring, .reading, .done: { return 1.0; }
+    }
+}
+
+// Before each frame (render.end_frame) while it is active. What changes in the scene once the
+// real-time frame is taken makes it begin again.
+pub fn update(c: *Comparison, r: *render.Renderer)
+{
+    if (c.phase == .off || c.phase == .failed) { return; }
+    let size = u32x2(r.width, r.height);
+    if (size.x != c.size.x || size.y != c.size.y)
+    {
+        if (!render.wait_idle(r) || !make_buffers(c, size))
+        {
+            c.phase = .failed;
+        }
+        else
+        {
+            again(c, r);
+        }
+    }
+    if (c.phase == .failed || len(render.path_problem(r)) > 0)
+    {
+        c.phase = .failed;
+        render.set_view_pass(r, null);
+        render.set_path_tracing(r, { on = false, .. });
+        return;
+    }
+    let o = &c.options;
+    if (c.phase == .settling && c.count >= o.settle) { c.phase = .live; c.count = 0; }
+    if (c.phase == .live && c.count >= o.frames) { c.phase = .truth; c.count = 0; }
+    if (c.phase == .truth)
+    {
+        render.set_path_tracing(
+            r,
+            {
+                on = true,
+                samples = o.samples,
+                bounces = o.bounces,
+                middle = true,
+                parts = true,
+                spread = 0.0,
+            },
+        );
+    }
+    if (u32(bitcast(u8, c.phase)) >= u32(bitcast(u8, Phase.truth)))
+    {
+        let have = render.path_samples(r);
+        if (have < c.had)
+        {
+            again(c, r);
+        }
+        else
+        {
+            c.had = have;
+            if (c.phase == .truth && have >= o.samples) { c.phase = .measuring; c.count = 0; }
+        }
+    }
+    if (c.phase == .measuring && c.count >= path.PART_COUNT) { c.phase = .reading; }
+    if (c.phase == .reading && render.wait_idle(r)) { read_report(c); c.phase = .done; }
+    c.pass = {
+        record = record,
+        user = c,
+        motion = false,
+        voxels = false,
+        voxel_light = false,
+        gather = false,
+        gi = true,
+    };
+    render.set_view_pass(r, &c.pass);
+}
+
+fn failed(e: gpu.Error, what: []const u8) -> bool
+{
+    if (e == gpu.Error.ok) { return false; }
+    io.print(f"render.compare: {what}: {gpu.describe(e)}\n");
+    return true;
+}
+
+fn make(c: *Comparison) -> bool
+{
+    let codes = [
+        gpu.spirv(shaders.take_live),
+        gpu.spirv(shaders.shown_colors),
+        gpu.spirv(shaders.flip),
+        gpu.spirv(shaders.sum_tiles),
+    ];
+    let infos = [
+        gpu.kernel_info(shaders.take_live),
+        gpu.kernel_info(shaders.shown_colors),
+        gpu.kernel_info(shaders.flip),
+        gpu.kernel_info(shaders.sum_tiles),
+    ];
+    var done: u32 = 0;
+    for (k in 0..len(c.kernels))
+    {
+        let (p, e) = gpu.create_compute_pipeline(c.dev, { code = codes[k], info = infos[k], .. });
+        if (failed(e, "kernel")) { break; }
+        c.kernels[k] = p;
+        done += 1;
+    }
+    if (done == len(c.kernels))
+    {
+        let out: [1]gpu.ColorTarget = [{ format = .rgba8_unorm, .. }];
+        let (p, e) = gpu.create_graphics_pipeline(
+            c.dev,
+            {
+                vs = {
+                    code = gpu.spirv(shaders.show_vs),
+                    entry = gpu.stage_info(shaders.show_vs).name,
+                },
+                fs = {
+                    code = gpu.spirv(shaders.show_fs),
+                    entry = gpu.stage_info(shaders.show_fs).name,
+                },
+                colors = out[..],
+                cull = .none,
+                name = "comparison view",
+                ..
+            },
+        );
+        if (!failed(e, "view")) { c.view = p; c.made = true; return true; }
+    }
+    for (k in 0..done) { gpu.destroy_pipeline(c.dev, c.kernels[k]); }
+    return false;
+}
+
+fn tiles_of(size: u32x2) -> u32x2 { return (size + (shaders.TILE - 1)) / shaders.TILE; }
+
+fn make_buffers(c: *Comparison, size: u32x2) -> bool
+{
+    free_buffers(c);
+    let n = u64(size.x) * u64(size.y);
+    let t = tiles_of(size);
+    let rows = u64(t.x) * u64(t.y) * size_of(shaders.Tile);
+    let on_gpu = gpu.BufferUsage{ storage = 1, copy_src = 1, .. };
+    let (a, e1) = gpu.create_buffer(
+        c.dev,
+        { size = n * u64(path.PART_COUNT) * 16, usage = on_gpu, name = "compare: real time", .. },
+    );
+    c.live = a;
+    let (b, e2) = gpu.create_buffer(
+        c.dev,
+        { size = n * u64(path.PART_COUNT) * 4, usage = on_gpu, name = "compare: errors", .. },
+    );
+    c.errors = b;
+    let (d, e3) = gpu.create_buffer(
+        c.dev,
+        { size = n * 32, usage = on_gpu, name = "compare: colors", .. },
+    );
+    c.colors = d;
+    let (g, e4) = gpu.create_buffer(
+        c.dev,
+        { size = rows, usage = on_gpu, name = "compare: tiles", .. },
+    );
+    c.tiles = g;
+    let (h, e5) = gpu.create_buffer(
+        c.dev,
+        {
+            size = rows,
+            usage = { copy_dst = 1, .. },
+            memory = .readback,
+            name = "compare: read",
+            ..
+        },
+    );
+    c.read = h;
+    let errors = [e1, e2, e3, e4, e5];
+    for (k in 0..len(errors))
+    {
+        if (failed(errors[k], "memory")) { free_buffers(c); return false; }
+    }
+    c.size = size;
+    return true;
+}
+
+fn ready(dev: *gpu.Device, cmd: gpu.CommandBuffer)
+{
+    let all = gpu.Stages{ all_commands = 1, .. };
+    let what: [1]gpu.MemoryBarrier = [
+        {
+            src_stages = all,
+            src_access = { memory_write = 1, .. },
+            dst_stages = all,
+            dst_access = { memory_read = 1, memory_write = 1, .. },
+        },
+    ];
+    gpu.barrier(dev, cmd, what[..], []);
+}
+
+fn record(user: *void, dev: *gpu.Device, cmd: gpu.CommandBuffer, i: *const render.ViewInputs)
+{
+    let c = ptr_cast(Comparison, user);
+    let truth = render.path_sums(i.renderer);
+    let has_truth = truth.size == c.live.size && c.had > 0;
+    let across = (i.size.x + 63) / 64;
+    ready(dev, cmd);
+    if (c.phase == .settling || c.phase == .live)
+    {
+        // (while it settles only the last frame is kept, to show)
+        gpu.bind_pipeline(dev, cmd, c.kernels[TAKE]);
+        var push = gpu.push_constants(
+            shaders.take_live,
+            i.lighting,
+            c.live,
+            bitcast(tex2d<f32x4>, gpu.texture(i.hdr)),
+            bitcast(tex2d<f32x4>, gpu.texture(i.albedo)),
+            bitcast(tex2d<f32x2>, gpu.texture(i.normal)),
+            bitcast(tex2d<f32x4>, gpu.texture(i.material)),
+            bitcast(tex2d<f32>, gpu.texture(i.depth)),
+            bitcast(tex2d<f32x2>, gpu.texture(i.ao)),
+            bitcast(tex2d<f32x4>, gpu.texture(i.sky)),
+            bitcast(sampler, i.smooth),
+            bitcast(tex2d<f32x4>, gpu.texture(i.probe_light)),
+            bitcast(tex2d<f32x4>, gpu.texture(i.probe_shine)),
+            bitcast(tex2d<f32x4>, gpu.texture(i.gi_history)),
+            bitcast(tex2d<f32x4>, gpu.texture(i.gi_geometry)),
+            bitcast(tex2d<f32x4>, gpu.texture(i.ssr_history)),
+            u32(u1(i.has_probe_light)),
+            u32(u1(i.has_ssgi)),
+            u32(u1(i.has_ssr)),
+            u32(u1(i.has_ao)),
+            select(c.phase == .live, c.count, u32(0)),
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch(dev, cmd, across, i.size.y, 1);
+        ready(dev, cmd);
+        c.count += 1;
+    }
+    else if (c.phase == .measuring && has_truth && c.count < path.PART_COUNT)
+    {
+        // a part a frame, so that no frame takes long
+        gpu.bind_pipeline(dev, cmd, c.kernels[COLORS]);
+        var colors = gpu.push_constants(
+            shaders.shown_colors,
+            i.lighting,
+            c.live,
+            truth,
+            c.colors,
+            c.count,
+        );
+        gpu.push(dev, cmd, colors[..]);
+        gpu.dispatch(dev, cmd, across, i.size.y, 1);
+        ready(dev, cmd);
+        gpu.bind_pipeline(dev, cmd, c.kernels[FLIP]);
+        var flip = gpu.push_constants(shaders.flip, i.size, c.colors, c.errors, c.count);
+        gpu.push(dev, cmd, flip[..]);
+        gpu.dispatch(dev, cmd, across, i.size.y, 1);
+        ready(dev, cmd);
+        c.count += 1;
+        if (c.count == path.PART_COUNT)
+        {
+            gpu.bind_pipeline(dev, cmd, c.kernels[SUMS]);
+            var sums = gpu.push_constants(
+                shaders.sum_tiles,
+                i.size,
+                c.live,
+                truth,
+                c.errors,
+                c.tiles,
+                c.had,
+            );
+            gpu.push(dev, cmd, sums[..]);
+            let t = tiles_of(i.size);
+            gpu.dispatch(dev, cmd, (t.x + 63) / 64, t.y, 1);
+            ready(dev, cmd);
+            gpu.copy_buffer(dev, cmd, c.tiles, c.read);
+            ready(dev, cmd);
+        }
+    }
+    let colors: [1]gpu.Attachment = [{ image = i.target, load = .dont_care, .. }];
+    gpu.begin_rendering(dev, cmd, { width = i.size.x, height = i.size.y, colors = colors[..], .. });
+    gpu.set_viewport(dev, cmd, { width = f32(i.size.x), height = f32(i.size.y), .. });
+    gpu.set_scissor(dev, cmd, 0, 0, i.size.x, i.size.y);
+    gpu.bind_pipeline(dev, cmd, c.view);
+    let done = c.phase == .reading || c.phase == .done;
+    var picture = c.picture;
+    // (until there is something to see)
+    if (picture == .seen && !done) { picture = .signed; }
+    var push = gpu.push_constants(
+        shaders.show_vs,
+        i.lighting,
+        c.live,
+        select(has_truth, truth, c.live),
+        c.errors,
+        u32(bitcast(u8, picture)),
+        u32(bitcast(u8, c.part)),
+        c.line,
+        u32(u1(has_truth)),
+        u32(u1(done)),
+    );
+    gpu.push(dev, cmd, push[..]);
+    gpu.draw(dev, cmd, 3, 1, 0, 0);
+    gpu.end_rendering(dev, cmd);
+}
+
+const BLOCK: u32 = 64 / shaders.TILE;   // tiles on a side of what Score.worst names
+
+fn read_report(c: *Comparison)
+{
+    let tiles = gpu.values(c.dev, c.read, shaders.Tile);
+    c.report = summary(tiles, c.size, c.options.samples);
+}
+
+fn wide(v: f32x4) -> f64x4 { return f64x4(f64(v.x), f64(v.y), f64(v.z), f64(v.w)); }
+
+fn summary(tiles: []const shaders.Tile, size: u32x2, samples: u32) -> Report
+{
+    let t = tiles_of(size);
+    var out = Report{ ready = true, size = size, samples = samples, .. };
+    var sums: [PARTS]f64x4 = undefined;
+    var most: [PARTS]f64 = undefined;
+    for (k in 0..PARTS) { sums[k] = f64x4(0.0); most[k] = 0.0; }
+    var kinds = f64x4(0.0);
+    var doubt: f64 = 0.0;
+    var by: u32 = 0;
+    while (by < t.y)
+    {
+        var bx: u32 = 0;
+        while (bx < t.x)
+        {
+            var block: [PARTS]f64x4 = undefined;
+            for (k in 0..PARTS) { block[k] = f64x4(0.0); }
+            for (y in by..min(by + BLOCK, t.y))
+            {
+                for (x in bx..min(bx + BLOCK, t.x))
+                {
+                    let row = &tiles[y * t.x + x];
+                    for (k in 0..PARTS) { block[k] += wide(row.parts[k]); }
+                    kinds += wide(row.kinds);
+                    doubt += f64(row.doubt.x);
+                }
+            }
+            for (k in 0..PARTS)
+            {
+                sums[k] += block[k];
+                if (block[k].z > most[k])
+                {
+                    most[k] = block[k].z;
+                    out.scores[k].worst = min((u32x2(bx, by) + BLOCK / 2) * shaders.TILE, size - 1);
+                    out.scores[k].worst_bias = block[k].y / max(block[k].x, 1.0e-12);
+                }
+            }
+            bx += BLOCK;
+        }
+        by += BLOCK;
+    }
+    let n = max(kinds.x, 1.0);
+    for (k in 0..PARTS)
+    {
+        let s = sums[k];
+        out.scores[k].light = s.x / n;
+        out.scores[k].bias = s.y / max(s.x, 1.0e-12);
+        out.scores[k].error = s.z / max(s.x, 1.0e-12);
+        out.scores[k].flip = s.w / n;
+    }
+    let whole = max(kinds.x + kinds.y + kinds.z + kinds.w, 1.0);
+    out.matched = kinds.x / whole;
+    out.sky = kinds.y / whole;
+    out.edges = kinds.z / whole;
+    out.other = kinds.w / whole;
+    // (the mean of how far a bell curve strays: 0.8 of its width)
+    out.noise = 0.798 * doubt / max(sums[0].x, 1.0e-12);
+    return out;
+}
+
+pub fn part_label(p: Part) -> []const u8
+{
+    switch (p)
+    {
+        case .all: { return "All light"; }
+        case .direct: { return "Direct light and shadows"; }
+        case .diffuse: { return "Diffuse bounce light"; }
+        case .specular: { return "Reflections"; }
+        case .open: { return "Ambient occlusion"; }
+    }
+}
+
+pub fn picture_label(p: Picture) -> []const u8
+{
+    switch (p)
+    {
+        case .real_time: { return "Real time"; }
+        case .truth: { return "Path traced"; }
+        case .split: { return "Side by side"; }
+        case .signed: { return "Too bright, too dark"; }
+        case .seen: { return "Visible difference"; }
+    }
+}
+
+// The first lines of a table of reports in Markdown, and the lines of one: a line a part.
+pub fn table_head(out: *str.Builder)
+{
+    str.append(
+        out,
+        "| View | Part | True light (nits) | Too bright (+) or dark (-) | Error | FLIP | Worst at (px) |\n| --- | --- | ---: | ---: | ---: | ---: | --- |\n",
+    );
+}
+
+pub fn table_rows(out: *str.Builder, name: []const u8, r: *const Report)
+{
+    for (k in 0..PARTS)
+    {
+        let s = &r.scores[k];
+        let part = bitcast(Part, trunc(u8, k));
+        str.append(out, "| ");
+        str.append(out, name);
+        str.append(out, " | ");
+        str.append(out, part_label(part));
+        str.append(out, f" | {s.light:.4} | {s.bias * 100.0:.1}% | {s.error * 100.0:.1}% | ");
+        if (part == .open) { str.append(out, "-"); } else { str.append(out, f"{s.flip:.3}"); }
+        str.append(out, f" | {s.worst.x}, {s.worst.y} ({s.worst_bias * 100.0:.0}%) |\n");
+    }
+}
+
+test "a report: means, the worst place and what does not count"
+{
+    let size = u32x2(200, 100);
+    let t = tiles_of(size);
+    expect(t.x == 25 && t.y == 13);
+    var tiles: [25 * 13]shaders.Tile = undefined;
+    for (i in 0..len(tiles))
+    {
+        tiles[i] = { kinds = f32x4(48.0, 16.0, 0.0, 0.0), doubt = f32x4(4.8, 0.0, 0.0, 0.0), .. };
+        for (k in 0..PARTS) { tiles[i].parts[k] = f32x4(96.0, -9.6, 19.2, 24.0); }
+    }
+    // much too bright near the right end
+    tiles[10 * 25 + 20].parts[2] = f32x4(96.0, 960.0, 960.0, 48.0);
+    let r = summary(tiles[..], size, 16);
+    expect(r.ready && abs(r.matched - 0.75) < 1.0e-6 && abs(r.sky - 0.25) < 1.0e-6);
+    expect(abs(r.scores[0].light - 2.0) < 1.0e-6 && abs(r.scores[0].bias + 0.1) < 1.0e-6);
+    expect(abs(r.scores[0].error - 0.2) < 1.0e-6 && abs(r.scores[0].flip - 0.5) < 1.0e-6);
+    expect(abs(r.noise - 0.05 * 0.798) < 1.0e-6);
+    expect(r.scores[2].worst.x == 160 && r.scores[2].worst.y == 96 && r.scores[2].worst_bias > 0.0);
+}
