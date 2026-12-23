@@ -209,6 +209,10 @@ scene.set_body(&w, e, b);                   // clamped; clear_body takes it off
   its own. `mass` 0 takes the mass from `density` and the collider's size.
 - **What cannot move:** a model's mesh collider (it can be `fixed`; its hull moves) and a body without a
   collider. The Inspector's Rigid body section says which.
+- **Dry hulls** (`dry_hull.lane`): where a ship keeps the water out. A box in the entity's space, `center` and `half` (to the
+  middle of its planks), `bow` and `stern` (0 to 1: how much narrower it is at +z and -z), in the file as
+  `"dry_hull": { "center": [0, 0, 0], "half": [1.4, 0.6, 4], "bow": 0.9, "stern": 0.25 }`. It goes with the entity; `sync_render` hands
+  those that show to the renderer ([eng.water](../water/README.md#ships)). `fitted_dry_hull` starts one from a box collider or the mesh.
 - **Water.** In a terrain's lakes and rivers bodies [float or sink](../physics/README.md#water) by
   their density: 1000 kg/m3, the default, is water's own, so it hangs in it. Wood is about 600.
 - **The scene only stores it.** [eng.physics.stage](../physics/README.md#scenes-and-games) makes

@@ -595,6 +595,10 @@ Their clock is `render.set_water_time(&r, seconds)`, each frame: the time of the
 (`game.water_seconds`), so that a ship's waterline fits. The player and the editor's Play do it; under 0, or never called,
 they go by the ripples' own clock.
 
+**Ships.** `render.set_hulls(&r, hulls)`, each frame: up to 64 [hulls](../water/README.md#ships) inside which no water is
+drawn; the 16 nearest of those in view on the water count. A scene's come from its entities' dry hulls by themselves. While one is in
+view all still water goes through `waves_fs`, which can leave a pixel out, and rivers through `river_dry_fs`; else nothing changes.
+
 **Its looks** are the scene's, per water: `color`, `clear` (meters one sees into it), `ripple`, `foam`. Quality has only
 how many places the march tries (`water_steps`); under 16 a river carries two layers of ripples, at 0 one.
 
@@ -604,16 +608,22 @@ the median of 120 frames, and the worst.
 | | Low | Medium | High | Ultra | Budget (Low, Medium, High) |
 |---|---|---|---|---|---|
 | The lake, 46% of the picture | 0.25, 0.30 | 0.37, 0.58 | 0.44, 0.52 | 0.59, 0.65 | 0.30, 0.50, 0.80 |
+| with a swell of 0.3 m | 0.31, 0.34 | 0.44, 0.50 | 0.52, 0.60 | 0.67, 0.93 | 0.30, 0.50, 0.80 |
 | The brook, with its lower fall | 0.11, 0.36 | 0.14, 0.18 | 0.14, 0.54 | 0.16, 0.20 | 0.40 |
 | The high fall and the brook | 0.09, 0.18 | 0.10, 0.30 | 0.10, 0.16 | 0.11, 0.16 | |
 | A river 240 m wide in the lake's place | 0.33, 0.52 | 0.48, 0.54 | 0.60, 0.62 | 0.81, 1.24 | as the lake's |
 | 6 m from the high fall, in its mist | 0.22, 0.69 | 0.28, 0.31 | 0.32, 0.36 | 0.38, 0.54 | with its spray 0.70 at High |
 | and its spray | 0.14, 0.78 | 0.14, 0.16 | 0.24, 0.29 | 0.24, 0.62 | |
 
+A swell adds 0.07 to 0.08 ms where water is 46% of the picture, and 0.12 at 70%, over the 0.05 set aside for it. More than half
+of that is that its shader writes the depth, for which the GPU gives up rejecting hidden pixels early; Lane has no way
+yet to say that the depth only ever gets farther. A ship in view adds 0.11 at 70% where the water is level, none where it has a swell;
+eight cost 0.03 more than one. The map of the swell is 0.26 MB at most.
+
 The spray is [eng.particles](../particles/README.md)' passes. They run wherever a land with a fall is drawn, the fall in
 view or not: 0.05 ms at High and Ultra, 0.10 at Medium and Low, where sprites are drawn at half size.
 
-Over budget: a river that fills half the picture at Low, by 0.03. The worst frames are single ones, and
+Over budget at Low: a river that fills half the picture, by 0.03, and the lake with a swell, by 0.01. The worst frames are single ones, and
 some hold a wait for other programs on the same GPU.
 Water that is in the picture's sides but behind a hill costs the copy, 0.05; none in view, 0.007 or less.
 CPU, on a quiet PC, with the passes' barriers: 0.02 to 0.04 ms a frame, and the particle passes of a land with a
@@ -621,8 +631,8 @@ fall 0.02 to 0.04 more, so 0.04 to 0.07 together, over the budget of 0.02. (0.00
 other programs ran.) GPU memory at 1440p: 23.9 MB, of 24, and 0.1 MB more for each km of river. In a scene
 that has no other particles, falls add the pool that all effects of a scene share: 19 MB.
 
-**What it does not do yet.** Waves do not break, have no foam on their crests and do not reach the shore. Water stands
-inside an open boat. A fall's sheet follows the rock and
+**What it does not do yet.** Waves do not break, have no foam on their crests and do not reach the shore. A ship leaves no
+wake. Things inside a dry hull still float where physics asks the water. A fall's sheet follows the rock and
 does not arc free of it, and its mist does not drift in the scene's wind. From below it is drawn as from above,
 with no fog of water around the camera. A mirrored thing that is not in the picture is missing, most
 seen at the picture's sides. While the camera moves, mirrored trees are a little grainy in rippled water. Path-traced pictures, voxel GI and ray-traced reflections have no water, and

@@ -46,6 +46,13 @@ side at most, says how much is left, made with the water. **Land sculpted later 
 is built again (the editor does that with any change to the water). Two bays that share an edge at one level are level along
 it.
 
+## Ships
+
+A lake's surface goes through a ship that floats in it. `eng.water.hull` says where it does not: a box in the ship's
+space, narrower toward the bow (+z) and the stern, `hull.place`d where the ship is. [The renderer](../render/README.md#water)
+draws no water inside, and `hull.is_inside` asks the same on the CPU. In a scene it is an entity's
+[dry hull](../scene/README.md). `at_many` does not know ships: inside one it answers with the lake.
+
 ## Rivers into still water
 
 A river that ends in still water slows down before it and comes to its level. Inside that water it digs if its
@@ -96,6 +103,7 @@ sample, `--ask-water`; other work ran on the machine at the time):
 | Dry land | 14 |
 | All in the lake | 33 |
 | Lake, brook and land mixed | 48 |
+| All in the lake, with a swell | 68 |
 | All in the brook | 100 |
 
 ## Modules
@@ -109,6 +117,7 @@ sample, `--ask-water`; other work ran on the machine at the time):
 | `falls.lane` | Where the falls are, and the churned water under them |
 | `spray/` | Their mist and drops (`eng.water.spray`) |
 | `waves/` | The four waves (`eng.water.waves`), one code for this and the shader |
+| `hull/` | The inside of a ship, where no water is drawn (`eng.water.hull`) |
 | `calm.lane` | How much of a swell is left where |
 | `lay.lane` | Digging beds and banks into a field, and painting them |
 

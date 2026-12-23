@@ -95,7 +95,7 @@ in step.
 - **Editing the scene:** `create_entity` (empty, cube, sphere, a project model, a light),
   `delete_entities`, `set_transform`, `rename_entity`, `set_parent`, `set_visible`, `set_casts_shadows`,
   `set_material`, `set_light`, `remove_light`, `set_component`, `remove_component`
-  (gameplay components and the built-in `collider`, `body`, `sound`, `particles` and `animator`),
+  (gameplay components and the built-in `collider`, `body`, `sound`, `particles`, `dry_hull` and `animator`),
   `set_environment` (the scene's render settings), `set_quality` (a preset or single
   settings, for this run only: no undo step, and the user's saved choice stays), `batch`, `undo`, `redo`, `select`,
   `save_scene`, `open_scene`. `set_component` refuses a value outside its field's range;
@@ -112,7 +112,8 @@ in step.
   "on", "kinds": [{"model", "tints"}]}]}`. A stream is too:
   `set_terrain {"rivers": [{"name": "brook", "bed": 4, "points": [[x, z, width], ...]}]}` lies on the ground and
   digs its bed; with `[x, y, z, width]` you give the surface's height. `still` holds bays and ponds;
-  `color`, `clear`, `ripple` and `foam` say how water looks, and `swell` gives still water long waves that lift boats. `get_terrain`
+  `color`, `clear`, `ripple` and `foam` say how water looks, and `swell` gives still water long waves that lift boats
+  (`set_component` with `dry_hull` keeps the water out of a boat). `get_terrain`
   with `points` tells the water's surface, depth and flow there. See
   [eng.terrain](../../eng/terrain/README.md).
 - **Collision:** `raycast` (a ray, or a sphere with `radius`, through the scene's
