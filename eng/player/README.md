@@ -48,6 +48,7 @@ breach.exe --join LINK [--name Ann] [--net good|poor|terrible]
 | `<path>.lmat` | each material file the scenes name, as it is, with its textures in `cooked\` |
 | `<path>.lterrain`, its `.tiles\` | each terrain the scenes name, with its sculpted and painted tiles; its materials like the scenes' own |
 | `<path>.lanim` | every state machine of the project, checked first |
+| `<path>.hair.glb` | every hairstyle, as it is |
 | `<path>.lcine` | every [cutscene](../cine/README.md) of the project |
 | `<folder>\...` | every file of the folders the project's `editor.ship` names (`"ship": "story maps"`): what the game reads itself with `game.read_project_file` |
 | `materials\materials.dll` | the project's material library, when it builds one |

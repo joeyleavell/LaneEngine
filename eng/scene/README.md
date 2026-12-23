@@ -253,6 +253,22 @@ scene.set_joint(&w, hinge, j);              // clamped; clear_joint takes it off
 - **Files.** `"joint": { "kind": "hinge", "to": "Frame", "low": -100, "high": 100 }`. Prefab
   overrides, snapshots, undo and duplicates treat it as they do a body.
 
+## Hair
+
+Strands of hair, grown and moved on the GPU ([eng.hair](../hair/README.md)): `scene.set_hair(&w, e, h)`, or Add Hair in
+the Inspector. `h.style` is an asset record of kind `.hair` (`scene.add_hair_asset(&w, "assets/hair/hero.hair.glb")`), `h.lock` how wide its
+locks are and `h.look` its colors and shape (start from `scene.default_hair()` and `scene.color_hair`).
+
+- **Where.** The entity is where the style's file has its origin. For a character put it on the head's bone;
+  `scene.fit_to_bone(&w, hero, "Head")` is the local transform that has a style made around the character where it was made.
+- **What it keeps out of.** The head, and of a character its chest and arms, as its skeleton has them; for a head
+  without one, the capsule and sphere colliders on its parent and beside it.
+- **Its stand-in.** A mesh on the same entity is drawn where strands are not: Quality has hair off, the style
+  does not read, or 16 heads of hair are nearer.
+- **Files.** `"hair": { "style": 7, "root": [...], "tip": [...], "curl": 6 }`: only what differs from a new one, lengths in the units the
+  Inspector shows. Prefab overrides, snapshots, undo and duplicates have it as a whole.
+- `eng.hair.stage` reads the styles and draws them, in the editor and in games.
+
 ## Ragdolls
 
 A character that can fall as rigid bodies: `scene.set_ragdoll(&w, e, scene.Ragdoll{ .. })` on the entity

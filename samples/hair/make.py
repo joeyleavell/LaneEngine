@@ -2,7 +2,7 @@
 
     blender -b --factory-startup -P samples/hair/make.py
 
-It writes data/head.glb and data/bust.glb, and for each style data/NAME.glb: a mesh that is the
+It writes data/head.glb and data/bust.glb, and for each style data/NAME.hair.glb: a mesh that is the
 scalp and loose edges that are the guides, which is all that eng.hair reads. A style made by hand is
 exported the same way (eng/hair/README.md).
 
@@ -369,7 +369,7 @@ def main():
     for name, make in (("long", long_hair), ("short", short_hair), ("tail", tail_hair)):
         scalp = scalp_of(head, "Scalp " + name)
         guides = make(at_head, at_bust, scalp)
-        save(name, [scalp, lines("Guides " + name, guides)])
+        save(name + ".hair", [scalp, lines("Guides " + name, guides)])
         print(name, len(scalp.data.polygons), "faces,", len(guides), "guides")
 
 

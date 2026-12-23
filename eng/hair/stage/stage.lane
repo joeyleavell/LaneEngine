@@ -1,0 +1,388 @@
+// eng.hair.stage: the hair of a scene (eng.scene's Hair), on the renderer.
+//
+//     stage.follow(&s, project_dir, w, r);   // between frames, each frame: styles as the scene names them
+//     stage.show(&s, w, r, eye);             // within a frame, after scene.sync_render
+//
+// A style's file is read once, for each width of locks it is used with. What a character's hair
+// keeps out of besides its head are the chest and the arms its skeleton has (eng.ragdoll's idea of
+// a person); for a head without one, the capsules and spheres (colliders) beside it.
+//
+// Hair that is not drawn as strands shows the mesh of its entity instead, if there is one.
+
+import std.bits;
+import std.fs;
+import std.mem;
+import std.str;
+import eng.anim;
+import eng.hair;
+import eng.project;
+import eng.ragdoll;
+import eng.render;
+import eng.render.shaders.hair as shaders;
+import eng.scene;
+import eng.world;
+
+pub const STRANDS: u32 = 50000;   // grown on a head at most; Quality has a share of them drawn
+const MAX_STYLES: u32 = render.MAX_HAIR_STYLES;
+const MAX_WORN: u32 = 256;        // heads of hair that are looked at in a frame
+
+struct Loaded
+{
+    arena: mem.Arena,
+    path: [512]u8,
+    path_len: u32,   // 0: free
+    lock: f32,
+    style: hair.Style,
+    ok: bool,
+    stale: bool,     // its file changed
+    wanted: bool,
+    row: u32,        // its number on the renderer
+    problem: [160]u8,
+    problem_len: u32,
+}
+
+// A character whose shape is known.
+struct Wearer
+{
+    entity: scene.Entity,
+    model: u32,
+    scale: f32,
+    good: bool,
+    parts: [4]ragdoll.Part,
+
+    count: u32,
+}
+
+pub struct Stage
+{
+    loaded: [32]Loaded,
+    wearers: [16]Wearer,
+    next_wearer: u32,
+    hidden: [256]scene.Entity,   // whose meshes strands stand for
+    hidden_count: u32,
+    shown: u32,                  // heads of hair in the last frame
+    strands: u32,                // on a head at most
+}
+
+pub fn make(arena: *mem.Arena) -> *Stage
+{
+    let s = &mem.alloc(arena, Stage, 1)[0];
+    for (i in 0..MAX_STYLES)
+    {
+        s.loaded[i].path_len = 0;
+        s.loaded[i].ok = false;
+        s.loaded[i].problem_len = 0;
+    }
+    for (i in 0..len(s.wearers)) { s.wearers[i] = { model = scene.NONE, .. }; }
+    s.next_wearer = 0;
+    s.hidden_count = 0;
+    s.shown = 0;
+    s.strands = STRANDS;
+    return s;
+}
+
+fn path_of(l: *const Loaded) -> []const u8 { return l.path[0..u64(l.path_len)]; }
+
+fn find(s: *const Stage, path: []const u8, lock: f32) -> u32
+{
+    for (i in 0..MAX_STYLES)
+    {
+        let l = &s.loaded[i];
+        if (l.path_len > 0 && l.lock == lock && str.equal(path_of(l), path)) { return i; }
+    }
+    return MAX_STYLES;
+}
+
+// Why the style at `path` is not drawn, or "".
+pub fn problem(s: *const Stage, path: []const u8) -> []const u8
+{
+    for (i in 0..MAX_STYLES)
+    {
+        let l = &s.loaded[i];
+        if (l.path_len > 0 && !l.ok && str.equal(path_of(l), path))
+        {
+            return l.problem[0..u64(l.problem_len)];
+        }
+    }
+    return "";
+}
+
+// The file at `path` (as scenes name it) has changed.
+pub fn changed(s: *Stage, path: []const u8)
+{
+    for (i in 0..MAX_STYLES)
+    {
+        let l = &s.loaded[i];
+        if (l.path_len > 0 && str.equal(path_of(l), path)) { l.stale = true; }
+    }
+}
+
+fn let_go(l: *Loaded)
+{
+    if (l.path_len == 0) { return; }
+    mem.arena_release(&l.arena);
+    l.path_len = 0;
+    l.ok = false;
+}
+
+pub fn drop(s: *Stage, r: *render.Renderer)
+{
+    for (i in 0..MAX_STYLES) { let_go(&s.loaded[i]); }
+    render.set_hair_styles(r, []);
+    s.hidden_count = 0;
+    for (i in 0..len(s.wearers)) { s.wearers[i].model = scene.NONE; }
+}
+
+fn read(l: *Loaded, dir: []const u8, strands: u32)
+{
+    var scratch = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&scratch);
+    l.stale = false;
+    l.ok = false;
+    var full: [1040]u8 = undefined;
+    let n = project.absolute_in(dir, path_of(l), full[..]);
+    let (bytes, e) = fs.read_file(&scratch, full[0..n]);
+    var why = fs.describe(e);
+    if (e == .ok)
+    {
+        l.arena.used = 0;
+        let (style, wrong) = hair.read_glb(&l.arena, &scratch, bytes, strands, l.lock);
+        why = wrong;
+        if (len(wrong) == 0) { l.style = style; l.ok = true; }
+    }
+    l.problem_len = trunc(u32, min(len(why), len(l.problem)));
+    for (i in 0..l.problem_len) { l.problem[i] = why[i]; }
+}
+
+// Between frames: what is new is read and sent, which waits for the GPU. True when anything was.
+pub fn follow(s: *Stage, dir: []const u8, w: *const scene.World, r: *render.Renderer) -> bool
+{
+    var new = false;
+    for (i in 0..MAX_STYLES) { s.loaded[i].wanted = false; }
+    for (pass in 0..u32(2))
+    {
+        var it = bits.iter(&w.has_hair);
+        while (bits.next(&it))
+        {
+            let e = scene.entity_at(w, it.index);
+            let path = scene.hair_path(w, e);
+            if (len(path) == 0 || len(path) > len(s.loaded[0].path)) { continue; }
+            let lock = scene.hair_of(w, e).lock;
+            var i = find(s, path, lock);
+            // (first those that are there, so that what nobody wants any more makes room)
+            if (i < MAX_STYLES) { s.loaded[i].wanted = true; continue; }
+            if (pass == 0) { continue; }
+            for (k in 0..MAX_STYLES)
+            {
+                if (s.loaded[k].path_len == 0 || !s.loaded[k].wanted) { i = k; break; }
+            }
+            if (i == MAX_STYLES) { continue; }
+            let l = &s.loaded[i];
+            let_go(l);
+            l.arena = mem.arena_reserve(64 << 20);
+            for (k in 0..len(path)) { l.path[k] = path[k]; }
+            l.path_len = trunc(u32, len(path));
+            l.lock = lock;
+            l.wanted = true;
+            l.stale = true;
+        }
+    }
+    for (i in 0..MAX_STYLES)
+    {
+        let l = &s.loaded[i];
+        if (l.path_len > 0 && l.stale) { read(l, dir, s.strands); new = true; }
+    }
+    if (!new) { return false; }
+    var list: [32]hair.Style = undefined;
+    var n: u32 = 0;
+    for (i in 0..MAX_STYLES)
+    {
+        let l = &s.loaded[i];
+        if (l.path_len == 0 || !l.ok) { continue; }
+        list[n] = l.style;
+        l.row = n;
+        n += 1;
+    }
+    if (!render.set_hair_styles(r, list[0..n]))
+    {
+        for (i in 0..MAX_STYLES) { s.loaded[i].ok = false; }
+    }
+    return true;
+}
+
+fn wearer_of(s: *Stage, w: *const scene.World, e: scene.Entity) -> *Wearer
+{
+    let (k, ok) = scene.skeleton_of(w, e);
+    let scale = scene.world_transform(w, e).scale;
+    for (i in 0..len(s.wearers))
+    {
+        let q = &s.wearers[i];
+        if (scene.same(q.entity, e) && q.model == k.model && q.scale == scale) { return q; }
+    }
+    let q = &s.wearers[s.next_wearer];
+    s.next_wearer = (s.next_wearer + 1) % trunc(u32, len(s.wearers));
+    q.entity = e;
+    q.model = k.model;
+    q.scale = scale;
+    q.count = 0;
+    q.good = false;
+    if (!ok) { return q; }
+    let o = ragdoll.Options{ scale = anim.largest_scale(k.place) * scale, .. };
+    let (f, made) = ragdoll.make_form(k.lib, k.model, k.skin, &o);
+    if (!made) { return q; }
+    q.good = true;
+    for (i in 0..f.count)
+    {
+        let role = f.parts[i].role;
+        if ((role != .chest && role != .belly && role != .arm) || q.count == 4) { continue; }
+        q.parts[q.count] = f.parts[i];
+        q.count += 1;
+    }
+    return q;
+}
+
+// A body part as a capsule along its longest side, a little within the clothes.
+fn capsule_of(p: *const ragdoll.Part, t: scene.Transform) -> shaders.Capsule
+{
+    let q = scene.quat_mul(t.rotation, p.turn);
+    let mid = t.position + scene.quat_rotate(t.rotation, p.offset);
+    let s = &p.shape;
+    if (s.radius > 0.0)
+    {
+        let up = scene.quat_rotate(q, f32x3(0.0, s.half.y, 0.0));
+        return { a = f32x4(mid - up, s.radius * 0.95), b = f32x4(mid + up, 0.0) };
+    }
+    var along = f32x3(1.0, 0.0, 0.0);
+    var long = s.half.x;
+    var wide = f32x2(s.half.y, s.half.z);
+    if (s.half.y > long) { along = f32x3(0.0, 1.0, 0.0); long = s.half.y; wide = s.half.xz; }
+    if (s.half.z > long) { along = f32x3(0.0, 0.0, 1.0); long = s.half.z; wide = s.half.xy; }
+    let radius = (wide.x + wide.y) * 0.5 * 0.95;
+    let way = scene.quat_rotate(q, along) * max(long - radius, 0.0);
+    return { a = f32x4(mid - way, radius), b = f32x4(mid + way, 0.0) };
+}
+
+fn add_bodies(s: *Stage, w: *scene.World, e: scene.Entity, p: *render.HairPiece)
+{
+    let who = scene.character_above(w, e);
+    if (scene.is_valid(who))
+    {
+        let q = wearer_of(s, w, who);
+        for (i in 0..q.count)
+        {
+            let (t, ok) = scene.bone_transform(w, who, scene.bone_label(w, who, q.parts[i].joint));
+            if (!ok) { continue; }
+            p.bodies[p.body_count] = capsule_of(&q.parts[i], t);
+            p.body_count += 1;
+        }
+        if (q.good) { return; }
+    }
+    // The colliders of its parent and of those beside it.
+    let up = scene.parent_of(w, e);
+    if (!scene.is_valid(up)) { return; }
+    var at = up;
+    while (scene.is_valid(at) && p.body_count < shaders.MAX_BODIES)
+    {
+        if (scene.has_collider_of(w, at) && !scene.same(at, e))
+        {
+            let c = scene.collider_of(w, at);
+            if (c.shape == .capsule || c.shape == .sphere)
+            {
+                let k = scene.place_collider(w, at);
+                let sphere = c.shape == .sphere;
+                p.bodies[p.body_count] = {
+                    a = f32x4(select(sphere, k.center, k.a), k.radius),
+                    b = f32x4(select(sphere, k.center, k.b), 0.0),
+                };
+                p.body_count += 1;
+            }
+        }
+        at = select(scene.same(at, up), scene.first_child_of(w, up), scene.next_sibling_of(w, at));
+    }
+}
+
+struct Worn
+{
+    entity: scene.Entity,
+    row: u32,
+    far: f32,
+}
+
+// Puts the scene's hair in the frame that is being made, seen from `eye`.
+pub fn show(s: *Stage, w: *scene.World, r: *render.Renderer, eye: f32x3)
+{
+    s.shown = 0;
+    if (scene.hair_count(w) == 0 && s.hidden_count == 0) { return; }
+    // The nearest are strands.
+    var worn: [16]Worn = undefined;
+    var n: u32 = 0;
+    var looked: u32 = 0;
+    if (r.quality.allow_hair)
+    {
+        var it = bits.iter_and(&w.has_hair, &w.world_visible);
+        while (bits.next(&it) && looked < MAX_WORN)
+        {
+            looked += 1;
+            let e = scene.entity_at(w, it.index);
+            let i = find(s, scene.hair_path(w, e), scene.hair_of(w, e).lock);
+            if (i == MAX_STYLES || !s.loaded[i].ok) { continue; }
+            let far = length(scene.world_transform(w, e).position - eye);
+            var k = n;
+            if (n == len(worn))
+            {
+                if (far >= worn[n - 1].far) { continue; }
+                k = n - 1;
+            }
+            else
+            {
+                n += 1;
+            }
+            while (k > 0 && worn[k - 1].far > far) { worn[k] = worn[k - 1]; k -= 1; }
+            worn[k] = { entity = e, row = i, far = far };
+        }
+    }
+    for (i in 0..n)
+    {
+        let e = worn[i].entity;
+        let l = &s.loaded[worn[i].row];
+        let h = scene.hair_of(w, e);
+        let t = scene.world_transform(w, e);
+        let mid = (l.style.lo + l.style.hi) * 0.5;
+        let reach = length(l.style.hi - l.style.lo) * 0.5 + l.style.longest * 0.3 + 0.03;
+        var p = render.HairPiece{
+            id = bitcast(u32, e),
+            style = l.row,
+            look = h.look,
+            at = f32x4(t.position, t.scale),
+            turn = t.rotation,
+            around = f32x4(
+                t.position + scene.quat_rotate(t.rotation, mid * t.scale),
+                reach * t.scale,
+            ),
+            ..
+        };
+        add_bodies(s, w, e, &p);
+        render.put_hair(r, p);
+    }
+    s.shown = n;
+    // Its mesh stands in for it, or not.
+    for (i in 0..s.hidden_count)
+    {
+        let e = s.hidden[i];
+        var still = false;
+        for (k in 0..n) { still = still || scene.same(worn[k].entity, e); }
+        if (!still && scene.is_alive(w, e) && scene.has_mesh_of(w, e))
+        {
+            world.set_visible(&w.core, e, bits.get(&w.world_visible, e.index));
+        }
+    }
+    s.hidden_count = 0;
+    for (i in 0..n)
+    {
+        let e = worn[i].entity;
+        if (!scene.has_mesh_of(w, e)) { continue; }
+        if (scene.object_of(w, e).refs.visible != 0) { world.set_visible(&w.core, e, false); }
+        s.hidden[s.hidden_count] = e;
+        s.hidden_count += 1;
+    }
+}

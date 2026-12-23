@@ -4,9 +4,12 @@ Hair as strands. A style is a **scalp** (a mesh) and a few hundred **guides** (l
 grows the strands between the guides anew every frame, so a head of hair is a few hundred kilobytes and
 moves, curls and is lit strand by strand. [eng.render](../render/README.md#hair) draws it.
 
+In a scene it is a component, Hair ([eng.scene](../scene/README.md#hair)): add it to an entity, or drop a style from
+the Content panel with a character selected. `samples/hair/Hair.lproject` has a scene with three. By hand:
+
 ```
 let (style, why) = hair.read_glb(&arena, &scratch, bytes, 50000, 0.01);   // why: "" when it is good
-render.set_hair_styles(&r, styles[..]);                                   // between frames
+render.set_hair_styles(&r, styles[..]);                                   // before the frame's put_hair
 render.put_hair(&r, { id = 1, style = 0, look = look, object = head_row, around = ball, .. });   // each frame
 ```
 
@@ -23,7 +26,12 @@ meters. Quality decides how many are drawn.
 3. Turn the curves into a mesh (Object > Convert > Mesh): lines without faces. Curves with a bevel would become
    tubes: set it to 0 first.
 4. Select the scalp and the guides, File > Export > glTF 2.0, format glTF Binary, with Selected Objects on and
-   Data > Mesh > Loose Edges on.
+   Data > Mesh > Loose Edges on. Name it `NAME.hair.glb` and put it in the project: that ending makes it a
+   hairstyle (a plain `.glb` is a model). The Content panel shows its guides, or what is wrong with it.
+
+For a character, model the scalp and the guides around it as it stands in its own file (its bind pose), and leave them
+there: dropped on it, the style goes on the bone named Head just where it was made. Export again and the editor
+takes the new one at once.
 
 The file's triangles are the scalp and its lines the guides; names do not matter. `samples/hair/make.py` makes
 three styles this way by script.
