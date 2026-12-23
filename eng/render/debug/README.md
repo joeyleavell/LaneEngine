@@ -49,8 +49,9 @@ module, with its pipeline, from `shaders/views.lane`.
 | `.gi_age` | heat map of the frames each pixel's diffuse light has averaged (white at 64): the probes' light, or SSGI's where that is alone |
 | `.reflections` | reflections as they are added to the frame |
 | `.reflection_source` | green: found on the screen; red: the screen probes' light; blue: the sky |
+| `.culling` | surfaces by the LOD they are drawn with (gray 0, green 1, yellow 2, orange 3), and the boxes of what is not drawn, seen through everything: red, hidden by others; blue, over no pixel; gray, out of view (seen with `Culling.freeze`); magenta, drawn after all by the second pass |
 
-The last five and the probe places show the lit frame's own light: under them SSGI, SSR and the
+The five bounce light modes and the probe places show the lit frame's own light: under them SSGI, SSR and the
 probes run on as the scene's settings have them (`ViewPass.gi`; the other modes leave them out).
 Without TAA the frame is not jittered, so what jitter alone does to their history is not seen.
 `Views.keep` holds the probes as they were when it was set, each on the pixel it had, to fly about

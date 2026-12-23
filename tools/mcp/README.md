@@ -77,6 +77,8 @@ in step.
 
 - **Reading:** `status`, `list_entities`, `get_entity`, `list_component_types`,
   `list_assets`, `get_environment`, `get_quality`, `get_log`, `asset_status`.
+- **Culling:** `culling` reads and sets frustum, LOD and occlusion culling, freezes them, and
+  shows the "Culling and LODs" view.
 - **Seeing:** `set_camera`, `focus`, `screenshot` (the viewport's scene, without the
   editor's overlays, scaled to `max_width`; in Play with the game's HUD unless `hud:
   false`, and the reply carries `state`, as `game_state`). A screenshot waits until the

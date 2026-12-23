@@ -26,6 +26,7 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one Lane m
 | `shaders/culling` | Which objects are drawn, at which LOD, as a compact draw list: `cull.lane`, `scan.lane` (`scan_blocks`), `build_draws.lane` (compute); shared constants and the overview in `common.lane` | yes, tested on the interpreter, AVX2 and the GPU |
 | `shaders/common` | Fullscreen triangle and stage types, view transforms, reprojection and sRGB conversion | yes |
 | `shaders/deferred` | `gbuffer.lane` writes material attributes. `shade.lane` reads them and evaluates `brdf.lane` in the frame graph's `compose` pass | yes, light falloff tested |
+| `shaders/occlusion` | What others hide, in two passes, for the view and the cascades: `first.lane`, `plan.lane`, `far.lane` (the farthest-depth pyramid), `retest.lane`; the overview in `common.lane` | yes, tested on the interpreter, AVX2 and the GPU |
 | `shaders/clustered` | `light_cull.lane` compacts visible lights and `clusters.lane` assigns them to clusters. `common.lane` maps pixels and depths to clusters | yes, tested |
 | `shaders/ssr` | Shared Hi-Z tracing, stochastic reflections, diffuse GI and HDR filtering | yes, coordinates tested |
 | `shaders/voxels` | The off-screen scene: finding what changed, filling the grids, the distances, and `trace.lane`, the rays through them; its tests that need whole scenes are in `shaders/voxel_scenes` | yes, tested; the scenes on the CPU |
@@ -171,8 +172,10 @@ particle_step   compute    a system is set: births and movement, one dispatch a 
 particle_cull   compute    pages x the view -> keys and slots of the living sprites
 particle_sort   compute    radix sort, far to near, and the draw's arguments
 gbuffer         graphics   albedo, normal, material, depth ← one indirect multi-draw, `count` draws
+occlusion x5    compute    plan, mid-frame farthest depths, retest and the second draw list (Occlusion culling)
+gbuffer (late)  graphics   what the first pass left out by mistake
 depth_range     compute    per 64² tile, the nearest and farthest covered depth → stats (the split range)
-ao_depth        compute    depth → weighted linear AO depths and nearest reverse Z for SSR and SSGI in separate R32F images
+ao_depth        compute    depth → weighted linear AO depths and nearest reverse Z for SSR and SSGI in separate R32F images, and the farthest for the next frame's occlusion culling
 contact_shadow  compute    `Lighting.contact_shadows`: depth marched toward the sun -> R8 visibility
 shadow × 4      graphics   the shadow atlas, one quarter per cascade ← the cascade's draws, positions only
 local_shadow    graphics   the local atlas, scheduled tiles in one indirect multi-draw, positions only
@@ -238,7 +241,110 @@ The frame decides what to draw in three compute passes, over the object table's 
 
 The compaction is a prefix sum rather than an atomic counter, so the draw list comes out in object order in every bucket, every frame. Workgroups past the live rows return at once, and the scan stops before them.
 
-`render.set_culling(&r, render.Culling{ frustum, lod, lod_error_px })` changes it between frames (a header field, no graph change). `r.stats` is the `DrawStats` of the last finished frame of this slot (two frames late), and `r.pass_ns` / `render.pass_ns(&r, frame.Pass.cull)` / `r.gpu_ns` its GPU time per pass, from timestamps written after every pass (`Desc.timestamps`, on by default). The editor and lights sample both expose the GPU profiler. It reads individual timestamps in graph order, including the overlay that continues the tone mapping rendering scope. Pass times include the barriers before each pass. The present and host rows cover GPU barriers only.
+`render.set_culling(&r, render.Culling{ frustum, lod, lod_error_px, .. })` changes it between frames (occlusion adds and removes passes; the rest are header fields). `r.stats` is the `DrawStats` of the last finished frame of this slot (two frames late), and `r.pass_ns` / `render.pass_ns(&r, frame.Pass.cull)` / `r.gpu_ns` its GPU time per pass, from timestamps written after every pass (`Desc.timestamps`, on by default). The editor and lights sample both expose the GPU profiler. It reads individual timestamps in graph order, including the overlay that continues the tone mapping rendering scope. Pass times include the barriers before each pass. The present and host rows cover GPU barriers only.
+
+### Occlusion culling
+
+What others hide is not drawn, in the view and in the sun's cascades (`shaders/occlusion`,
+`render/occlusion.lane`). Two passes, so nothing is ever late: what the first pass leaves out by
+mistake the second draws in the same frame, and the picture is the one without culling.
+
+```
+cull (first)      every object: out of view, over no pixel's centre, or behind the last frame's
+                  farthest depths (a guess). The rest is the first draw list.
+gbuffer           the first list
+occlusion plan    how much the passes below have to do: nothing at all if the guess dropped nothing
+occlusion depth   the farthest-depth pyramid of what is drawn so far
+occlusion retest  what the guess dropped, against that: the second draw list (late scan, late build)
+gbuffer (late)    the second list, over the first
+depth levels      with the AO and SSR pyramids: the finished frame's farthest depths, the next guess
+```
+
+**One dispatch, three pyramids.** The guess needs the farthest depths of the finished frame. The
+depth levels pass (`shaders/ao/depth.lane`) already reads every depth for GTAO's weighted mean and
+SSR's nearest, so it writes these as a third output, for +0.008 ms at 1440p. The second pass needs
+a pyramid of the first pass's depth, in mid-frame. That one cannot be shared: its depths are not
+the frame's yet, and AO and SSR want the finished ones. It is a dispatch of its own
+(`far_depth`, 32 x 32 pixels a group like the shared one) that writes only this pyramid and is
+dispatched indirectly, so a frame whose guess dropped nothing skips it. The whole mid-frame part
+(plan, pyramid, retest, lists) costs 0.038 ms at 1440p. Without AO, SSR and SSGI there is no
+shared pass, and `far_depth` runs again at the end. The pyramid lives in a buffer, not in mips:
+level 0 has a texel per 4 x 4 pixels, and sizes that are not powers of two keep every pixel.
+
+**Why it cannot drop what shows.** Only the retest decides. It takes the object's box (turned with
+it, a little larger than its vertices), the pixels it could cover out to a tenth of a pixel more,
+and drops it where its nearest point is behind the farthest depth of all of them: at most 4 x 4
+texels of the level that spans it. A box that crosses the near plane is always drawn. What is
+smaller than a pixel is dropped only where it covers no pixel's centre. Moving, skinned and
+alpha-tested objects go through the same test: a mask's holes are in the depth buffer, so they hide
+nothing. A camera cut, a resize or a new scene makes a bad guess, not a wrong picture: the second
+pass then draws more.
+
+**The sun.** The cascades use the same kernels, as views of their own: what is behind others from
+the sun changes no texel of the map. A cascade folds its depth once a frame, between its passes,
+and that pyramid is the next frame's guess too. A cascade where little is hidden
+(`SHADOW_WORTH`, 256 objects) is only asked again every 16th frame.
+
+**When it runs.** From 256 objects in view on (`OCCLUSION_LEAST`; for the sun, in the far cascade).
+Below, the passes are not in the frame at all.
+
+**Glass** is culled by the same tests, with everything else, and its draws come from both lists. It
+hides nothing. **Local lights' shadow maps** are not occlusion culled: their tiles are cached, and
+only what moves draws them again.
+
+**Seeing it.** `Culling.occlusion`, `.shadow_occlusion`, `.lod` and `.freeze` (the draw lists stay
+as they are while the camera flies on), `.count_triangles`; `r.occlusion_stats` beside `r.stats`;
+"Occlusion", "Shadow occlusion" and the late passes in the profiler; the "Culling and LODs" view
+(`eng.render.debug`); the editor's View & Stats panel; the `culling` command for tools.
+
+**Proved, not assumed.** `samples/city --prove` draws 252 frames without it, with it, and without it
+again: five times walking speed, 37 degrees a frame, a jump every frame, flights through walls, a
+nose on a railing, houses that vanish and come back. The depth buffer's bits and the shadow maps'
+bits are the same in all 252. The lit frames are the same but for a few pixels in a few frames, and
+such pixels also differ between two runs without culling. They are surfaces with the same depth to
+the last bit, where the GPU keeps whichever comes first.
+
+**Results.** `samples/city --bench`: 16,144 entities, 2560x1440, High, AMD Radeon RX 7900 XTX. GPU
+times in ms, averaged over 840 frames of the camera's path:
+
+| | neither | LODs | occlusion | both |
+|---|---|---|---|---|
+| **GPU frame (ms)** | 7.506 | 6.959 | 6.457 | 6.233 |
+| G-buffer | 1.428 | 1.170 | 0.758 | 0.757 |
+| Culling: frustum, LOD, draw lists | 0.016 | 0.016 | 0.019 | 0.019 |
+| Occlusion: plan, middle pyramid, retest, second lists | 0.000 | 0.000 | 0.038 | 0.038 |
+| Depth levels (AO, SSR and occlusion pyramids) | 0.032 | 0.032 | 0.040 | 0.040 |
+| Sun shadows | 4.829 | 4.580 | 4.380 | 4.193 |
+| AO, lighting, sky, glass | 0.679 | 0.666 | 0.641 | 0.642 |
+| The rest (anti-aliasing, bloom, output) | 0.609 | 0.609 | 0.601 | 0.605 |
+| Draws | 5,359 | 5,359 | 1,349 | 1,349 |
+| of them by the second pass | 0 | 0 | 115 | 115 |
+| Triangles (M) | 8.786 | 4.996 | 2.445 | 1.732 |
+| CPU (ms) | 0.367 | 0.366 | 0.412 | 0.414 |
+| Sun shadows: culling | 0.035 | 0.035 | 0.038 | 0.038 |
+| Sun shadows: the cascades' maps | 4.449 | 4.192 | 3.923 | 3.731 |
+| Sun shadows: filtering | 0.366 | 0.368 | 0.373 | 0.374 |
+| Sun shadows: draws | 21,993 | 21,994 | 14,918 | 14,919 |
+| Sun shadows: occlusion (plan, pyramids, retest, second lists) | 0.000 | 0.000 | 0.065 | 0.065 |
+
+Held views, GPU frame in ms, and what is drawn:
+
+| View | neither | LODs | occlusion | both | faster | draws | triangles (M) |
+|---|---|---|---|---|---|---|---|
+| street | 8.12 | 7.37 | 6.65 | 6.38 | 1.27x | 8,623 to 910 | 15.50 to 1.25 |
+| crossing | 7.33 | 6.76 | 6.35 | 6.10 | 1.20x | 4,747 to 956 | 8.91 to 1.22 |
+| room | 7.12 | 6.56 | 5.84 | 5.68 | 1.25x | 4,956 to 304 | 9.03 to 0.35 |
+| plaza | 7.78 | 7.17 | 6.78 | 6.50 | 1.20x | 5,906 to 1,629 | 11.06 to 2.36 |
+| over the roofs | 11.08 | 10.46 | 9.69 | 9.13 | 1.21x | 14,587 to 6,090 | 20.56 to 6.46 |
+| meadow (open) | 5.92 | 5.39 | 5.84 | 5.39 | 1.10x | 642 to 585 | 2.98 to 0.50 |
+
+Everything occlusion culling adds comes to 0.12 ms here: 0.05 for the view and 0.07 for the sun.
+
+What is left is not the number of draws. With both on the view has about 1,350, and 17 ns each is
+0.02 ms. The shadow maps are the largest part, and their cost is vertices: bevelled pieces with
+split normals and UVs (paving, walls, floors) keep all their triangles at every LOD, because the
+simplifier only reuses the vertices a mesh has ([eng.asset](../asset/README.md)). Instanced draws
+would save the command processor's part of some 15,000 shadow draws, at most about 0.25 ms.
 
 ### Measured
 

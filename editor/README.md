@@ -174,6 +174,8 @@ and the gizmo work. The status bar shows scene messages, frame timings and entit
 
 ### GPU profiler
 
+**View & Stats** also switches what the renderer leaves out (Frustum, LOD, Occlusion, For the sun), for this session, and counts draws, what is hidden and, with Triangles, triangles. **Freeze culling** (there and in the view mode menu) keeps the draw lists as they are while you fly on; the **Culling and LODs** view mode tints surfaces by LOD and boxes what is not drawn, by the reason.
+
 Click **GPU profiler** in View & Stats or launch with `--gpu-profiler`. Scroll the window for the full frame in execution order. Passes are grouped by technique: culling, shadows, light culling, GTAO, deferred shading, SSGI, SSR, fog, transparency and so on, each with its total. Each row shows microseconds and the fraction of GPU frame time. **Freeze frame** holds a single completed frame while rendering continues. The UI overlay has its own timestamp after tone mapping. Present and host barrier rows measure GPU synchronization only. They exclude display latency and CPU work.
 
 ### Rendering

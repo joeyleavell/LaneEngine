@@ -79,6 +79,9 @@ with a slow reference ([Clouds](eng/render/README.md#clouds)).
 
 ## Showcase: Sponza at night
 
+[samples/city](samples/city/README.md) is a town of 16,000 objects that shows, measures and proves LODs and
+[occlusion culling](eng/render/README.md#occlusion-culling).
+
 `samples/voxels` shows and measures the off-screen scene for global illumination to come
 ([eng.render](eng/render/README.md#off-screen-scene-voxels)).
 
