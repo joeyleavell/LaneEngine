@@ -3,7 +3,7 @@
 A valley of 4 x 4 km: hills, a level meadow, cliffs, mountains at its edge and a path through it,
 under the atmosphere and clouds, with grass that bends in the wind and under whoever walks through,
 and 360,000 trees and bushes: autumn woods, conifers up the mountains, dead trunks between them. A brook
-falls into a lake (the lake is drawn, the brook not yet).
+falls over two ledges into a lake.
 It shows and measures [eng.terrain](../../eng/terrain/README.md), the
 [grass](../../eng/render/README.md#grass), the [trees](../../eng/render/README.md#trees-and-plants) and the [water](../../eng/render/README.md#water).
 

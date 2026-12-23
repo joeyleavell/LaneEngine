@@ -557,8 +557,7 @@ screen only where voxels bring them. Only the sun shines through leaves. Far cro
 ### Water
 
 `render.set_water(&r, &water, &desc)` draws a land's [water](../water/README.md); null takes it away with
-its passes and memory. Code: `water.lane`, `shaders/water/`. The scene's terrain does this itself. Drawn so
-far: bays, lakes and ponds. Rivers and falls are dug and answer questions, but nothing draws them yet.
+its passes and memory. Code: `water.lane`, `shaders/water/`. The scene's terrain does this itself.
 
 **The surface** is the outline's triangles at the water's level, made once. The depth test takes away what land and
 trees hide before anything is shaded, and the land draws the shoreline. It is drawn after the light and
@@ -578,24 +577,32 @@ water, the straight one is taken: what stands in the water is never smeared into
 sky's light, as reflections elsewhere fall back. What it finds is taken from a picture as soft as the
 ripples spread a pixel; calm water mirrors sharply. The sun and lamps glint on it, in their shadows.
 
+**Rivers** are ribbons, two triangles a stretch, drawn by the same shading (`river_fs`). A corner knows how the water
+flows there, how steep it is and how far the bank is. The flow carries ripples of its own, up to
+three layers, each in two sets that take turns so that none is stretched for long (Max and Becker 1996).
+The faster and steeper, the rougher; then foam, which on a fall becomes streaks. Where a river digs, its ribbon
+goes a meter into the banks, which hide its edge. Where it ends in still water it takes on that water's
+looks, at its sides first, so that the join does not show, up to a mouth of 260 m.
+
 **Its looks** are the scene's, per water: `color`, `clear` (meters one sees into it), `ripple`, `foam`. Quality has only
-how many places the march tries.
+how many places the march tries (`water_steps`); under 16 a river carries two layers of ripples, at 0 one.
 
-**Measured.** `outdoor.exe --bench`, the lake over 46% of the picture, the camera moving at 1.5 m/s, 1440p, RX 7900 XTX,
-ms of all three passes, medians of 120 frames:
+**Measured.** `outdoor.exe --bench`, the camera moving at 1.5 m/s, 1440p, RX 7900 XTX, ms of all three passes:
+the median of 120 frames, and the worst.
 
-| | Low | Medium | High | Ultra |
-|---|---|---|---|---|
-| The lake | 0.24 * | 0.37 | 0.44 | 0.59 |
-| Budget, over half the picture | 0.30 | 0.50 | 0.80 | |
+| | Low | Medium | High | Ultra | Budget (Low, Medium, High) |
+|---|---|---|---|---|---|
+| The lake, 46% of the picture | 0.25, 0.30 | 0.37, 0.58 | 0.44, 0.52 | 0.59, 0.65 | 0.30, 0.50, 0.80 |
+| The brook, with its lower fall | 0.11, 0.36 | 0.14, 0.18 | 0.14, 0.54 | 0.16, 0.20 | 0.40 |
+| The high fall and the brook | 0.09, 0.18 | 0.10, 0.30 | 0.10, 0.16 | 0.11, 0.16 | |
+| A river 240 m wide in the lake's place | 0.33, 0.52 | 0.48, 0.54 | 0.60, 0.62 | 0.81, 1.24 | as the lake's |
 
-Other programs were drawing on the same GPU, so no worst frame is given: they were 1.3 to 4.7 ms, and
-as long in passes that have nothing to do with water. * At Low they also disturbed the median (0.48 to 0.75
-in five runs): 0.24 is the water pass, 0.19 to 0.21 in seven single frames, and the copy in an undisturbed one.
+Over budget: a river that fills half the picture at Low, by 0.03. The worst frames are single ones, and
+some hold a wait for other programs on the same GPU.
 Water that is in the picture's sides but behind a hill costs the copy, 0.05; none in view, 0.007 or less.
-CPU: 0.009 ms a frame. GPU memory at 1440p: 23.8 MB, of 24.
+CPU: 0.009 ms a frame. GPU memory at 1440p: 23.9 MB, of 24, and 0.1 MB more for each km of river.
 
-**What it does not do yet.** No waves: the surface is flat, only its light ripples. From below it is drawn as from
+**What it does not do yet.** No waves: the surface is flat, only its light ripples, and a fall has no spray and no foam where it lands. From below it is drawn as from
 above, with no fog of water around the camera. A mirrored thing that is not in the picture is missing, most
 seen at the picture's sides. While the camera moves, mirrored trees are a little grainy in rippled water. Path-traced pictures, voxel GI and ray-traced reflections have no water, and
 nothing under it is lit in moving patterns.
