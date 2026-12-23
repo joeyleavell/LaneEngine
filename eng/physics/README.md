@@ -122,10 +122,11 @@ Where the bodies were left (one checker for both; ours / Jolt):
 - **Not equal terms:** Jolt's cross-platform determinism is off (its default, and faster); ours
   is always on. Jolt was compiled by MSVC, as its Windows builds usually are; Clang may do better.
 - **Where Jolt is better:** a pyramid of 2,870 boxes creeps 2 mm on average here and under 1 mm
-  there. In piles the farthest body rolls farther here. `sponza_drop_3k`, a 140 m column of
-  bodies falling into Sponza, keeps about four times the energy after it lands, so three times as
-  many bodies end up outside the building (291 to 95). Neither contact push-out nor warm starting
-  explains it; the cause is not known.
+  there. In piles the farthest body rolls farther here.
+- **`sponza_drop_3k` is not settled by either.** A 140 m column falls into Sponza at up to 50 m/s,
+  0.8 m a step, and part of it spills out of the building; the energy at the end is of bodies
+  still falling outside. With 1, 2, 4 and 8 steps a frame (`--fine N` on both) 291, 400, 467 and
+  549 spill here, and 95, 461, 618 and 631 with Jolt: a coarse step loses some, more so in Jolt.
 - **Where Jolt is worse:** resting depth in piles is 19 to 26 mm there and under 2 mm here, partly
   by Jolt's choice of a 20 mm slop.
 - A development build (plain `lane build`) takes about 3 to 4 times as long as `--release`,

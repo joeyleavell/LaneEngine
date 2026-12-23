@@ -1,7 +1,9 @@
 // The dynamics benchmark's Jolt harness: the shared scenarios (written by the
 // Lane harness, see ../README.md) stepped by PhysicsSystem::Update.
 //
-//   jolt_dynamics dynamics.bin results.json poses.bin [--threads N] [--only NAME]
+//   jolt_dynamics dynamics.bin results.json poses.bin [--threads N] [--only NAME] [--fine N]
+//
+// --fine N: N collision steps a frame, to see what a finer step changes (not for timing).
 //
 // Jolt runs with its defaults (10 velocity and 2 position iterations, convex
 // radius 0.05, body pair cache, manifold reduction, warm starting, discrete
@@ -60,6 +62,7 @@ public:
     bool ShouldCollide(ObjectLayer a, ObjectLayer b) const override { return a == Layers::MOVING || b == Layers::MOVING; }
 };
 
+static int g_fine = 1;   // collision steps a frame (--fine)
 static BPLayerInterface g_bp_layers;
 static ObjVsBP g_obj_vs_bp;
 static ObjPair g_obj_pair;
@@ -134,7 +137,7 @@ static Run run(const ScenarioD &s, const Shape *sponza, JobSystem &js)
     for (uint32_t f = 0; f < s.frames; f++)
     {
         uint64_t a = now_ns();
-        EPhysicsUpdateError e = sys.Update(s.dt, 1, &temp, &js);
+        EPhysicsUpdateError e = sys.Update(s.dt, g_fine, &temp, &js);
         uint64_t b = now_ns();
         if (e != EPhysicsUpdateError::None) std::printf("  %s: update error %u in frame %u\n", s.name.c_str(), (unsigned)e, f);
         r.ns.push_back(b - a);
@@ -191,6 +194,7 @@ int main(int argc, char **argv)
     for (int k = 4; k + 1 < argc; k++)
     {
         if (!std::strcmp(argv[k], "--threads")) { uint32_t t = (uint32_t)std::atoi(argv[k + 1]); if (t) threads = t; }
+        if (!std::strcmp(argv[k], "--fine")) g_fine = std::max(std::atoi(argv[k + 1]), 1);
         if (!std::strcmp(argv[k], "--only")) only = argv[k + 1];
     }
     std::vector<F3> tris;
