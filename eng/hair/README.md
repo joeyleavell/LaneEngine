@@ -40,10 +40,19 @@ three styles this way by script.
 | `clump`, `clump_from` | 0: strands lie evenly, 1: each lock ends in a point; where along it that begins |
 | `curl`, `curls`, `curl_uneven` | a curl's radius in meters, turns to a meter, how much locks differ |
 | `frizz`, `frizz_size`, `stray` | how far strands wander, over what length, and the share that keep to no lock |
+| `braid`, `braid_wide`, `tuft` | see below, meters |
+| `hairline` | over how far hair thins toward the scalp's edge, meters; 0: not at all |
 | `roughness`, `shift`, `shine` | how wide the highlights are, how far apart, how strong the white one is |
 | `through` | light from behind |
 | `uneven_color`, `gray` | how much strands differ in lightness; the share that has no color |
 | `stiffness`, `damping`, `wind`, `gravity` | how it moves |
+
+## Tails and braids
+
+Guides that end within 3 cm of each other are a tail. With `braid` more than 0 that much of it, from its end, is braided
+from three parts about the guide in the middle, and moves with it: draw the guides together through the tie and on, all
+of them about one line. `braid_wide` is its width and `tuft` what hangs loose below its tie. Loose hair and several
+braids can be in one style.
 
 ## Why guides and not a hair mesh
 
