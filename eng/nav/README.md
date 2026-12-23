@@ -163,13 +163,13 @@ A step of a crowd of 1,000, paths and all, on average over a run (a town of room
 
 | | One thread | 24 threads |
 |---|---|---|
-| Each its own way | 1.4 ms | 0.34-0.52 ms |
-| All to one place | 1.2 ms | 0.29-0.47 ms |
-| The same without shared fields | 1.2-1.4 ms | |
-| Packed in Sponza, 7 a m2, nearly all held up | 2.8 ms | 0.8-1.0 ms |
+| Each its own way | 1.4-1.7 ms | 0.34-0.52 ms |
+| All to one place | 1.2-1.3 ms | 0.29-0.56 ms |
+| The same without shared fields | 1.2-1.7 ms | |
+| Packed in Sponza, 7 a m2, nearly all held up | 2.8-3.7 ms | 0.38-1.0 ms |
 
-Single steps take up to 5 ms on one thread, and up to 15 on all when other programs want the cores too.
-Shared fields win little here: paths are asked for a few at a time either way. Without agents a stage's
+Single steps take up to 5 ms on one thread, and up to 22 on all when other programs want the cores too.
+Shared fields save up to a quarter here: paths are asked for a few at a time either way. Without agents a stage's
 step returns at once.
 
 A tile takes 1.7 ms on average; Sponza's heaviest, with 20,000 triangles of plants and curtains in 4.4 m,
