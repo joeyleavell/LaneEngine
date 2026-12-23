@@ -69,13 +69,15 @@ patches and ground material, and which models, how many of each, how large and i
 
 ```json
 {"name": "wood", "spacing": 5.5, "amount": 0.8, "slope": [0, 0.5], "on": [2],
- "kinds": [{"model": "assets/plants/oak.glb", "bark": "assets/materials/bark.lmat", "share": 3,
+ "kinds": [{"model": "assets/plants/oak.glb", "bark": "assets/materials/bark.lmat", "leaves": "oak", "share": 3,
             "size": [0.75, 1.35], "tints": [[0.42, 0.29, 0.055], [0.31, 0.085, 0.025]]}]}
 ```
 
 `on` names layers by number. A set that grows on one layer only follows it: paint forest floor, and the
 wood grows there; paint a path, and it makes way. `tints` are the colors a tree's leaves lie
-between, another for each tree. `solid` (default true): its trunk stands in the way.
+between, another for each tree. `leaves` is their shape: `oval` (when it is left out), `oak`, `maple`, `birch`, `needles`,
+`daisy`, `poppy` or `spike`; conifers want `needles`. A set's `drifts` (0 to 1) keeps its kinds to patches of their own,
+as flowers grow. `solid` (default true): its trunk stands in the way.
 
 Where a brush set how many there are, the set's map holds for that tile in place of its rule:
 `valley.tiles/x_z.NAME.density`. Single ones by hand are lines in `valley.placed`: `wood/oak 12.5 -7.25 90 1.2`

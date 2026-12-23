@@ -514,20 +514,26 @@ sun does. Voxel GI, ray tracing and reflections beyond the screen have no blades
 away with its passes and memory. Code: `plants.lane`, `shaders/plants/`. The scene's terrain does this itself.
 What a model is made into and where plants stand: [eng.plants](../plants/README.md).
 
-**Near, all of it is solid triangles; far, a picture.** Leaves cost what grass costs and hidden ones are rejected
-early. Where a leaf is a few pixels long, a tree is a picture of itself, taken from the same leaves.
+**Close by, leaves are modeled; behind that, twigs are cut-out pictures; far, the whole tree is one.** All three come from
+the same outlines (`shaders/plants/leaf.lane`), so nothing changes shape between them.
 
 **Distance.** Two numbers decide: how long a middling leaf is on the screen, and how tall the plant is.
 
 | | It is drawn as |
 |---|---|
-| a leaf over 20 pixels | every leaf, each four leaflets |
-| 5 to 20 | the outer leaves, a sheet each, over a dark hull in the crown's middle |
+| a twig over 100 pixels | twigs of seven modeled leaves, with folds and veins (needles: as the next) |
+| 9 to 100 | every twig, a cut-out picture |
+| 5 to 9 | the outer twigs, over a small dark hull in the crown's middle |
 | 3 to 5 | a third of them |
-| the plant under 110 pixels tall (55 for one under 5 m), or a leaf under 3.2 | a picture |
+| the plant under 110 pixels tall (55 for one under 5 m, 27 under 1.2), or a leaf under 3.2 | a picture |
 
-**The pictures** (`impostors.lane`, `shaders/plants/far.lane`): each shape seen from 7 x 7 ways over the upper half of
-a sphere, 128 texels a tile (64 for what is under 5 m), made on the GPU from the plant's own wood and leaves when kinds
+**Leaf shapes** (`leaf_masks.lane`). A picture of a twig is 256 x 256 texels: coverage, where on its leaf a place is
+(for veins), and a hue, so that leaves of one twig differ in color. One is made for each shape in use, when kinds are set.
+Pictures are drawn twice, first depth alone with the cut, then color where the depth is equal: no pixel is
+shaded for a leaf that another hides.
+
+**The pictures of plants** (`impostors.lane`, `shaders/plants/far.lane`): each shape seen from 7 x 7 ways over the upper half of
+a sphere, 128 texels a tile (64 for what is under 5 m, 32 under 1.2), made on the GPU from the plant's own wood and leaves when kinds
 are set. They hold normals, how open a place is to the sky, coverage, depth and what is leaf: no color and no light, so
 kinds of one shape share them and the sun, the clouds and the tints light them as they do leaves. All of it is stored
 times coverage, so the mips are right down to a tree of 4 pixels.
@@ -550,7 +556,8 @@ plant in them, against the depth pyramid of this same frame too, and write one l
 camera and one for each sun cascade. 21 indirect calls show them, whatever grows. The CPU sends a
 constant buffer.
 
-**Shadows** come from hulls and wood, and leaves close by. In a shadow map a crown is a little smaller than the
+**Shadows** come from hulls and wood, and leaves close by: three solid leaves for a twig, one farther off, and no
+cut-out picture, which would cost a shader for each pixel of each cascade. In a shadow map a crown is a little smaller than the
 one the camera sees, or it would lie in its own shadow.
 
 **Light.** Leaves and hulls are marked as leaves in the G-buffer: the sun shines through them, and ambient
@@ -558,22 +565,24 @@ occlusion found on the screen darkens them by 60% at most, since a leaf in front
 
 **Wind** leans the whole tree, swings its branches and flutters its leaves, in shadows and in motion vectors too.
 
-**Measured.** `outdoor.exe --bench`, 361,387 plants on 4 x 4 km, 1440p, RX 7900 XTX, ms: medians. Other programs drew
-at the time, so worst frames are not known. Budget at High: 1.00 to draw, 0.50 for shadows.
+**Measured.** `outdoor.exe --bench`, 774,316 plants on 4 x 4 km (361,000 trees and bushes, the rest clumps of flowers), 1440p,
+RX 7900 XTX, ms: medians. Other programs drew at the time, so worst frames are not known. Budget to draw them:
+0.50 at Low, 0.70 at Medium, 1.00 at High; for their shadows 0.50 at High.
 
 | Drawn into the G-buffer | Low | Medium | High | Ultra |
 |---|---|---|---|---|
-| The flight | | | 0.45 | |
-| Forest edge, trees to the horizon | 0.62 | 0.71 | 0.77 | 0.98 |
-| Conifers on a slope | 0.44 | 0.51 | 0.60 | 0.92 |
-| In the wood | 0.40 | 0.52 | 0.63 | 0.85 |
-| From above, as over a table | 0.37 | 0.38 | 0.41 | 0.52 |
+| Forest edge, trees to the horizon | 0.60 | 0.70 | 0.88 | 1.24 |
+| Conifers on a slope | 0.50 | 0.55 | 0.86 | 1.21 |
+| In the wood | 0.41 | 0.45 | 0.83 | 1.16 |
+| Leaves close by | | | 0.63 | |
+| From above, as over a table | | | 0.43 | |
+| A meadow of flowers | | | 0.26 | |
 
-Choosing them takes 0.02 to 0.08 more, and the sun's cascades, at High, 0.02 to 0.35 (Ultra: up to 0.93). Pictures alone, from
-high over 260,000 trees: 0.24 to 0.47. At Low they cost more than the hulls they replaced (0.30 at the forest edge).
+Low misses its budget. Choosing plants takes 0.03 to 0.08 more, and the sun's cascades, 0.03 to 0.09 at Low, 0.07 to 0.20 at Medium, 0.05 to 0.35 at High (Ultra: up to 0.62).
+Flowers take about 0.12 of a meadow's frame, shadows included. Leaves with shapes cost 0.1 to 0.2 more than plain ones did.
 On the CPU trees cannot be told from noise; ground, grass and trees together take about 0.14 ms a frame,
-over the 0.10 they were to stay under. GPU memory: 57 MB, of which the
-pictures and the map of crowns are most.
+over the 0.10 they were to stay under. GPU memory: 79 MB, of which the pictures and the map of crowns are most;
+the pictures of twigs are 0.35 MB a shape.
 
 **What it does not do yet.** Ray tracing and local lights' shadow maps have no trees; reflections beyond the
 screen only where voxels bring them. Only the sun shines through leaves. From

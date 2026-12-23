@@ -2,7 +2,8 @@
 
 A valley of 4 x 4 km: hills, a level meadow, cliffs, mountains at its edge and a path through it,
 under the atmosphere and clouds, with grass that bends in the wind and under whoever walks through,
-and 360,000 trees and bushes: autumn woods, conifers up the mountains, dead trunks between them. A brook
+and 360,000 trees and bushes: autumn woods of oak, maple and birch, conifers up the mountains, dead trunks between them, and on
+the meadows drifts of daisies, poppies, asters and lupins. A brook
 falls over two ledges into a lake.
 It shows and measures [eng.terrain](../../eng/terrain/README.md), the
 [grass](../../eng/render/README.md#grass), the [trees](../../eng/render/README.md#trees-and-plants) and the [water](../../eng/render/README.md#water).
@@ -26,7 +27,7 @@ Change them there, in the editor's Render Settings > Terrain, or with the editor
 ## Measuring
 
     outdoor.exe --bench                 a 40 s flight at walking height, up and back, at 1440p
-    outdoor.exe --shot out.ppm --view 1 one picture; views 0 to 14 (10 to 14: the lake, the brook, its fall, in the spray, the lake's middle)
+    outdoor.exe --shot out.ppm --view 1 one picture; views 0 to 19 (10 to 14: the lake, the brook, its fall, in the spray, the lake's middle; 15 and 16: leaves close by, a crown; 17 and 18: flowers; 19: leaves against a low sun, with `--sun low`)
     outdoor.exe --prove --size 640x360  is the depth the same with occlusion culling as without
     outdoor.exe --mist-shots FILE       mist in seven views: FILE0.ppm to FILE6.ppm
     outdoor.exe --mist-bench            what it costs in each, by the frame with it and without

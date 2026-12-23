@@ -22,8 +22,7 @@ the GPU culls first. 361,665 plants with their clusters take 9.4 MB.
 ## What a model becomes
 
 A model needs no preparation and no special materials. A mesh made of many small separate pieces, of
-four triangles or fewer each, is taken for leaves; all else is wood. From them come three things that are
-drawn as solid triangles:
+four triangles or fewer each, is taken for leaves; all else is wood. From them come three things:
 
 - **Wood**: the model's own trunk and branches, with the importer's LODs.
 - **Leaves**: 16 bytes each (place, two directions, size, how open it is to the sky). Those on the
@@ -32,9 +31,14 @@ drawn as solid triangles:
 - **A hull**: a closed surface around the crown, made by measuring how far its leaves reach at each
   height and side. Three shapes, 9 x 10, 5 x 6 and 2 x 5 rings and sides.
 
-No leaf has a cut-out texture. Far plants are drawn as pictures that the renderer takes of these leaves
-and this wood by itself ([how](../render/README.md#trees-and-plants)). A
-model whose leaves are cards with pictures of twigs shows as cards without the picture: use leaves that
+What a leaf looks like is not in the model but in its kind, `leaf_shape`: `oval`, `oak`, `maple`, `birch`, `needles`,
+and for flowers `daisy`, `poppy`, `spike` (`LEAF_NAMES`). The model says where a leaf is, which way and how large; the renderer
+puts a twig of seven such leaves there, modeled close by and a cut-out picture of the same twig farther off, and takes
+pictures of whole plants by itself ([how](../render/README.md#trees-and-plants)). So two kinds may share a model and differ in leaves.
+
+**Flowers** are plants like others: stems and blades are the wood, each head is a leaf, and petals make a cup.
+
+A model whose leaves are cards with pictures of twigs shows as cards without the picture: use leaves that
 are geometry, as the [sample's recipes](../../samples/outdoor/assets/recipes/plants.lane) make them.
 
 A crown with more than 8,192 leaves is thinned to that. The trunk's radius and height, for collision, are
@@ -51,6 +55,9 @@ nothing about them is saved.
 A tile's `map` (128 x 128 bytes: a cell is 2 x 2 samples) takes the rule's place where somebody painted.
 `Single` ones stand where they are put. `near` finds the plants around a point: for picking fruit, felling,
 or not placing a hut inside an oak.
+
+**Drifts.** With `drifts` over 0 the kinds of a set keep to patches of their own, some 12 places across with wavering edges,
+as flowers do in a meadow; at 0 they are mixed place by place.
 
 Only tiles that changed are grown again. All of a 4 x 4 km land, 256 tiles, takes 0.5 to 1.5 s when it
 opens; one tile takes a few milliseconds.
