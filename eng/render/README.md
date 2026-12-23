@@ -1688,7 +1688,8 @@ render.set_lighting(r, l);
 - **Accumulation** (`cloud_resolve`): reprojected by the clouds' distance, the camera and the wind,
   held within what is there now. After a cut or a change of weather it starts over.
 - **Haze and fog.** The air in front of a cloud is taken from the sky's own light, so it is counted
-  once; the froxel fog lies over it all. Land that reaches the clouds goes into them.
+  once; the froxel fog lies over it all. Land that reaches the clouds goes into them. Seen from
+  among or above the clouds, they lie over the land and the sea too.
 - **Shadows** (`shaders/cloud_shadow`, `sun_left`): one 512 x 512 map of what the clouds leave of
   the sun, read by surfaces, glass, particles, voxels, the distance haze and the froxel fog, which
   gives shafts through the gaps.
