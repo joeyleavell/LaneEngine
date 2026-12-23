@@ -113,7 +113,8 @@ in step.
   says `meshes_skipped` when a model could not be loaded); triggers count only with
   `triggers: true`. Colliders themselves are set with `set_component` and
   `remove_component` on the built-in component `"collider"`: fields `shape` (box,
-  sphere, capsule, mesh), `center` and `half` ([x, y, z]), `radius`, `height`, `trigger`
+  sphere, capsule, mesh, or hull: the model without its hollows, set on its root, which can be a
+  moving body), `center` and `half` ([x, y, z]), `radius`, `height`, `trigger`
   and `layer` (0-30); a new one fits the entity's mesh. `get_entity` shows an entity's
   collider and `list_component_types` lists it.
 - **Navigation:** `find_path` answers whether someone who walks can get `from` one place `to`

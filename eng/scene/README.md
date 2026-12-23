@@ -147,7 +147,7 @@ defaults to zero. A subtractive shape removes density and ignores its color.
 ## Colliders
 
 ```lane
-var c = scene.default_collider(.capsule);   // .box, .sphere, .capsule, .mesh
+var c = scene.default_collider(.capsule);   // .box, .sphere, .capsule, .mesh, .hull
 c.radius = 0.4;
 scene.set_collider(&w, e, c);               // clamped; clear_collider takes it off
 let p = scene.place_collider(&w, e);        // where it is in the world (centre, half, a..b, radius)
@@ -157,7 +157,9 @@ let p = scene.place_collider(&w, e);        // where it is in the world (centre,
   layer }` by slot (`has_collider`, `colliders`), one per entity, like a light. `center` is in
   the entity's space; the entity's world transform places it and its uniform scale scales it.
   A capsule stands along local Y, `height` between its sphere centres. `.mesh` uses the
-  entity's own mesh as static triangles. A trigger reports what enters and leaves and blocks
+  entity's own mesh as static triangles. `.hull` is the convex hull of its mesh and of those
+  under it that have no collider or body of their own, so it goes on the root of a model put in
+  a scene; it can move. A trigger reports what enters and leaves and blocks
   nothing; `layer` (0..30) is the bit queries mask by.
 - **Why built in, not reflected.** Reflected components hold up to 12 numbers per entity,
   with no enums, vectors or bools, and only the game that registers them knows them. A
@@ -205,7 +207,7 @@ scene.set_body(&w, e, b);                   // clamped; clear_body takes it off
 - **Kinds.** `dynamic` is moved by gravity, pushes and what it touches; `kinematic` by the game,
   pushing what is in its way; `fixed` stands still, like the level, with a friction and bounce of
   its own. `mass` 0 takes the mass from `density` and the collider's size.
-- **What cannot move:** a model's mesh collider (it can be `fixed`) and a body without a
+- **What cannot move:** a model's mesh collider (it can be `fixed`; its hull moves) and a body without a
   collider. The Inspector's Rigid body section says which.
 - **The scene only stores it.** [eng.physics.stage](../physics/README.md#scenes-and-games) makes
   the bodies when Play starts and writes their places back; Stop restores the scene.

@@ -1,6 +1,6 @@
 # eng.physics
 
-Rigid bodies: spheres, capsules and boxes that fall, stack, slide, roll, sleep and bounce, on
+Rigid bodies: spheres, capsules, boxes and convex hulls that fall, stack, slide, roll, sleep and bounce, on
 top of an [eng.collision](../collision/README.md) level. One fixed step, no allocation after
 `make`, and the same bits at every lane count and thread count.
 
@@ -20,7 +20,7 @@ A game with a scene does not start here but at [the scene's bodies](#scenes-and-
 | | |
 |---|---|
 | Kinds (`Motion`) | `dynamic`; `kinematic`: goes where `move_to` or its velocity takes it and pushes; `fixed` |
-| Shapes | `sphere(r)`, `capsule(half, r)` along Y, `box(half)`. The level adds triangles |
+| Shapes | `sphere(r)`, `capsule(half, r)` along Y, `box(half)`, `hull(w, k)`: see [Hulls](#hulls). The level adds triangles |
 | Mass | from `density` and the shape, or `mass` in kg |
 | Material | `friction` (a pair uses the geometric mean), `restitution` (the larger) |
 | Moving them | `push`, `push_centre`, `twist` (impulses); `add_force`, `add_torque` (one step long); `set_velocity`, `set_spin`, `place`, `move_to`, `wake` |
@@ -57,6 +57,26 @@ threads and the models that mesh colliders need.
 A project without a game needs none of it: its bodies move in Play and in the player by
 themselves ([eng/game/bodies.lane](../game/bodies.lane)).
 [Tumble](../../samples/games/tumble/README.md) is a game with all of it.
+
+## Hulls
+
+```lane
+var h: collision.Hull = undefined;
+let ok = collision.make_hull(points, &h);           // false: they are flat, or too few
+let k = physics.add_hull(&w, &h);                   // once a form, for any number of bodies
+let rock = physics.add_body(&w, {
+    shape = physics.hull(&w, k), position = at, .. });  // where its centre of mass goes
+```
+
+- **A body's place is its hull's centre of mass**, along its principal axes: `h.centre` and
+  `h.turn` say where that is among the points. The stage does this for entities.
+- At most 32 corners, 64 faces and 96 edges; of a model with more, what sticks out most.
+  `Desc.hulls` is how many forms there is room for.
+- In a scene, a collider's shape `hull` is made of its entity's meshes and those under it; copies
+  of a model at one size share a form. Without a body it is the level's, as triangles.
+- `save` does not hold the forms: `restore` needs a world with the same ones added.
+- [hulls.lane](hulls.lane): a pair is one at a time, with the lanes along its faces, edges and
+  points. Pairs far apart are put aside 8 at a time by the axis that parted them before.
 
 ## Joints
 
@@ -169,8 +189,9 @@ Where the bodies were left (one checker for both; ours / Jolt):
 - At most 1024 level triangles touched by one body and 4 surfaces at once; more are dropped,
   the shallowest first. `stats.dropped` counts pairs lost to full tables (`Desc.contacts`,
   `Desc.triangles`).
-- No convex hulls, compound bodies or moving meshes yet. One shape a body, its centre of
-  mass in the middle.
+- No compound bodies or moving meshes. One shape a body: a hull fills the hollows of its
+  model. Its centre of mass is that of its shape, as if solid throughout.
+- Queries (`cast`, `overlap`) test hulls one by one, not in lanes.
 - No rolling friction: a ball on a flat floor is stopped only by its damping.
 
 ## What comes next fits here
@@ -178,9 +199,6 @@ Where the bodies were left (one checker for both; ours / Jolt):
 **Ragdolls and vehicles.** Ragdolls are capsules, point joints with limits and hinges (the benchmark
 has 300 of them); what is missing is making one from a character's skeleton and handing the pose
 over. Vehicles are casts and `add_force`, or joints with motors.
-
-**Convex hulls.** `ShapeKind` and the lists a kind (`KINDS`) are where one goes in, with kernels
-of its own against each other kind.
 
 **Networking.** The server steps the world and is right; a client steps only what it touches
 ([the design](../../docs/networking/DESIGN.md)).
@@ -200,5 +218,5 @@ of its own against each other kind.
 
 `lane test eng/physics`: falling, stacks, rolling and friction angles, bounce, fast bodies,
 inner edges, sleeping and waking, events, sensors and layers, queries, characters, joints (chains, doors,
-limits, motors, heavy loads), and the same
+limits, motors, heavy loads), hulls, and the same
 bits at every lane count, after `restore`, and whatever a crowded body does to the others.

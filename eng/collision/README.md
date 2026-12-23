@@ -160,6 +160,10 @@ velocity and grounded in its own rows and gravity in its own step.
 bodies near the character this step. [eng.physics](../physics/README.md)'s `walk` gathers them,
 and rides and pushes them too.
 
+`make_hull` ([hull.lane](hull.lane)) makes the convex hull of points, with its faces, edges, mass
+properties and principal axes, for [eng.physics](../physics/README.md#hulls). In a level a hull is
+its triangles: `add_hull_faces`.
+
 ## From a scene (`authoring/`)
 
 `eng.collision.authoring` turns an eng.scene's colliders into level primitives:
@@ -167,7 +171,7 @@ and rides and pushes them too.
 where its world transform puts it (owner: the entity's slot; layers: the collider's
 layer bit, or `TRIGGER` for triggers), takes the world's terrain as the level's ground, and returns how many mesh colliders there are;
 `add_mesh(level, world, entity, asset)` adds one entity's mesh, its full-detail LOD, as
-triangles from the loaded model. Then `build`. The editor's `raycast` and `overlap`
+triangles from the loaded model. Then `build`. `level_of` does it all, hulls included. The editor's `raycast` and `overlap`
 tool commands do this per call ([tools/mcp](../../tools/mcp/README.md)). Colliders are
 a built-in scene component, not a reflected one; [eng/scene](../scene/README.md#colliders)
 says why.
