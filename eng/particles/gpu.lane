@@ -35,6 +35,12 @@ pub struct Gpu
     slot_bytes: u64,
     layers_version: u32,
 
+    room: u32,                  // pages the pool's buffers hold: more when more are in use (grow)
+    calls: u64,                 // of record_step
+    old: [MAX_OLD]gpu.Buffer,   // outgrown ones that a frame before may still read
+    old_call: [MAX_OLD]u64,
+    old_count: u32,
+
     apply_pages: gpu.Pipeline,
     step: gpu.Pipeline,
     cull: gpu.Pipeline,
@@ -45,6 +51,9 @@ pub struct Gpu
     scatter: gpu.Pipeline,
     custom: gpu.Pipeline,   // a library's step, or none
 }
+
+// Buffers of all growths a pool can have, from one page to the most.
+const MAX_OLD: u32 = 7 * 16;
 
 fn align(n: u64) -> u64 { return (n + 255) & ~u64(255); }
 
@@ -90,25 +99,132 @@ fn compute(g: *Gpu, code: []const u32, info: gpu.KernelInfo, name: []const u8) -
     return p;
 }
 
-// The buffers for `s`'s pool and the pipelines. False (gpu.message(dev) says why) when one
-// cannot be made; destroy_gpu then frees what was.
-pub fn create_gpu(dev: *gpu.Device, s: *const System, frames: u32) -> (Gpu, bool)
+// The buffers whose size is the pool's, for g.room pages.
+fn pool_buffers(g: *Gpu)
 {
-    var g = Gpu{ dev = dev, frames = frames, ok = true, .. };
-    let n = u64(s.desc.particles);
-    g.motion = device_buffer(&g, n * size_of(data.Motion), "particle motion");
-    g.looks = device_buffer(&g, n * size_of(data.Look), "particle looks");
-    g.pages = device_buffer(&g, len(s.pages) * size_of(data.Page), "particle pages");
+    let n = u64(g.room) * u64(data.PAGE);
+    g.motion = device_buffer(g, n * size_of(data.Motion), "particle motion");
+    g.looks = device_buffer(g, n * size_of(data.Look), "particle looks");
+    g.pages = device_buffer(g, u64(g.room) * size_of(data.Page), "particle pages");
     for (k in 0..2)
     {
-        g.keys[k] = device_buffer(&g, n * 4, "particle keys");
-        g.slots[k] = device_buffer(&g, n * 4, "particle slots");
+        g.keys[k] = device_buffer(g, n * 4, "particle keys");
+        g.slots[k] = device_buffer(g, n * 4, "particle slots");
     }
-    g.counts = device_buffer(
-        &g,
-        u64((s.desc.particles + data.BLOCK - 1) / data.BLOCK) * 4,
-        "particle counts",
+    g.counts = device_buffer(g, (n + u64(data.BLOCK) - 1) / u64(data.BLOCK) * 4, "particle counts");
+}
+
+// Makes room for the pages in use, twice what there was or more, and copies what lives. The old
+// buffers go when no frame can read them any more. False: no memory; the pool then stays as it was.
+fn grow(g: *Gpu, s: *const System, cmd: gpu.CommandBuffer) -> bool
+{
+    let before: [7]gpu.Buffer = [
+        g.motion,
+        g.looks,
+        g.pages,
+        g.keys[0],
+        g.keys[1],
+        g.slots[0],
+        g.slots[1],
+    ];
+    let counts = g.counts;
+    let had = g.room;
+    if (g.old_count + 8 > MAX_OLD) { return false; }
+    g.room = min(max(had * 2, s.page_high), trunc(u32, len(s.pages)));
+    pool_buffers(g);
+    if (!g.ok)
+    {
+        let made: [8]gpu.Buffer = [
+            g.motion,
+            g.looks,
+            g.pages,
+            g.keys[0],
+            g.keys[1],
+            g.slots[0],
+            g.slots[1],
+            g.counts,
+        ];
+        for (k in 0..8) { if (made[k].handle != 0) { gpu.destroy_buffer(g.dev, made[k]); } }
+        g.motion = before[0];
+        g.looks = before[1];
+        g.pages = before[2];
+        for (k in 0..2) { g.keys[k] = before[3 + k]; g.slots[k] = before[5 + k]; }
+        g.counts = counts;
+        g.room = had;
+        g.ok = true;
+        return false;
+    }
+    gpu.barrier(
+        g.dev,
+        cmd,
+        [
+            {
+                src_stages = { compute_shader = 1, copy = 1, .. },
+                src_access = { storage_write = 1, copy_write = 1, .. },
+                dst_stages = { copy = 1, .. },
+                dst_access = { copy_read = 1, .. },
+            },
+        ],
+        [],
     );
+    let to: [3]gpu.Buffer = [g.motion, g.looks, g.pages];
+    for (k in 0..3)
+    {
+        gpu.copy_buffer(g.dev, cmd, before[k], gpu.range(to[k], 0, before[k].size));
+    }
+    let rest = g.pages.size - before[2].size;
+    if (rest > 0) { gpu.fill_buffer(g.dev, cmd, gpu.range(g.pages, before[2].size, rest), 0); }
+    copy_done(g, cmd);
+    for (k in 0..8)
+    {
+        g.old[g.old_count] = select(k < 7, before[k % 7], counts);
+        g.old_call[g.old_count] = g.calls;
+        g.old_count += 1;
+    }
+    return true;
+}
+
+// Where the pool could not grow, the pages it has no room for are neither moved nor drawn.
+fn pages_there(g: *const Gpu, s: *const System) -> u32 { return min(s.page_high, g.room); }
+
+fn leave_out(g: *const Gpu, t: *TickData)
+{
+    var kept: u32 = 0;
+    for (k in 0..t.header[0].updates)
+    {
+        let u = t.updates[k];
+        if (u.page < g.room) { t.updates[kept] = u; kept += 1; }
+    }
+    t.header[0].updates = kept;
+}
+
+// Frees the outgrown buffers that every frame in flight is done with.
+fn drop_old(g: *Gpu)
+{
+    var kept: u32 = 0;
+    for (k in 0..g.old_count)
+    {
+        if (g.calls >= g.old_call[k] + u64(g.frames))
+        {
+            gpu.destroy_buffer(g.dev, g.old[k]);
+            continue;
+        }
+        g.old[kept] = g.old[k];
+        g.old_call[kept] = g.old_call[k];
+        kept += 1;
+    }
+    g.old_count = kept;
+}
+
+// The buffers for `s`'s pool and the pipelines. They hold `slots` particles at first (0: all of
+// the pool) and grow with what is alive. False (gpu.message(dev) says why) when one cannot be made;
+// destroy_gpu then frees what was.
+pub fn create_gpu(dev: *gpu.Device, s: *const System, frames: u32, slots: u32) -> (Gpu, bool)
+{
+    var g = Gpu{ dev = dev, frames = frames, ok = true, .. };
+    g.room = trunc(u32, len(s.pages));
+    if (slots > 0) { g.room = min(g.room, (slots + data.PAGE - 1) / data.PAGE); }
+    pool_buffers(&g);
     g.table = device_buffer(&g, u64(data.DIGITS * data.SORT_BLOCKS) * 4, "particle digits");
     g.totals = device_buffer(&g, u64(data.DIGITS) * 4, "particle digit totals");
     g.args = device_buffer(&g, size_of(data.Args), "particle arguments");
@@ -186,6 +302,7 @@ pub fn destroy_gpu(g: *Gpu)
         { .. },
     ];
     for (k in 0..15) { if (buffers[k].handle != 0) { gpu.destroy_buffer(g.dev, buffers[k]); } }
+    for (k in 0..g.old_count) { gpu.destroy_buffer(g.dev, g.old[k]); }
     let pipelines: [9]gpu.Pipeline = [
         g.apply_pages,
         g.step,
@@ -348,6 +465,23 @@ fn wait_readers(g: *Gpu, cmd: gpu.CommandBuffer)
     );
 }
 
+fn copy_done(g: *Gpu, cmd: gpu.CommandBuffer)
+{
+    gpu.barrier(
+        g.dev,
+        cmd,
+        [
+            {
+                src_stages = { copy = 1, .. },
+                src_access = { copy_write = 1, .. },
+                dst_stages = { compute_shader = 1, .. },
+                dst_access = { storage_read = 1, storage_write = 1, .. },
+            },
+        ],
+        [],
+    );
+}
+
 // The ticks: changed settings, pages and births, then a step over the pages in use, each.
 // `screen`: the last frame's depth, readable by compute, or { .. } where there is none.
 pub fn record_step(
@@ -364,6 +498,8 @@ pub fn record_step(
     let o = offsets_of(s);
     let layers_at = o.tick * u64(MAX_TICKS) + align(size_of(data.View));
     var copied = false;
+    g.calls += 1;
+    drop_old(g);
     // (a copy waits for the frame before's draws itself: a graph only knows of compute)
     if (g.layers_version != s.layers_version || s.clear) { wait_readers(g, cmd); }
     if (g.layers_version != s.layers_version)
@@ -381,22 +517,7 @@ pub fn record_step(
         s.clear = false;
         copied = true;
     }
-    if (copied)
-    {
-        gpu.barrier(
-            dev,
-            cmd,
-            [
-                {
-                    src_stages = { copy = 1, .. },
-                    src_access = { copy_write = 1, .. },
-                    dst_stages = { compute_shader = 1, .. },
-                    dst_access = { storage_read = 1, storage_write = 1, .. },
-                },
-            ],
-            [],
-        );
-    }
+    if (copied) { copy_done(g, cmd); }
     for (t in 0..min(ticks, MAX_TICKS))
     {
         let base = o.tick * u64(t);
@@ -410,6 +531,7 @@ pub fn record_step(
         };
         tick(s, &out);
         out.header[0].screen = screen;
+        if (s.page_high > g.room && !grow(g, s, cmd)) { leave_out(g, &out); }
         let changed = out.header[0].updates;
         if (changed > 0)
         {
@@ -419,7 +541,7 @@ pub fn record_step(
             gpu.dispatch(dev, cmd, (changed + 63) / 64, 1, 1);
             wait_compute(g, cmd);
         }
-        if (s.page_high > 0)
+        if (pages_there(g, s) > 0)
         {
             gpu.bind_pipeline(dev, cmd, select(g.custom.handle != 0, g.custom, g.step));
             var push = gpu.push_constants(
@@ -432,7 +554,7 @@ pub fn record_step(
                 g.looks,
             );
             gpu.push(dev, cmd, push[..]);
-            gpu.dispatch(dev, cmd, s.page_high, 1, 1);
+            gpu.dispatch(dev, cmd, pages_there(g, s), 1, 1);
             wait_compute(g, cmd);
         }
     }
@@ -445,7 +567,7 @@ pub fn record_cull(g: *Gpu, s: *System, cmd: gpu.CommandBuffer, slot: u32, view:
     let dev = g.dev;
     let up = gpu.range(g.upload, g.slot_bytes * u64(slot % g.frames), g.slot_bytes);
     let v = gpu.range(up, offsets_of(s).tick * u64(MAX_TICKS), size_of(data.View));
-    let slots = s.page_high * data.PAGE;
+    let slots = pages_there(g, s) * data.PAGE;
     gpu.values(dev, v, data.View)[0] = view;
     gpu.values(dev, v, data.View)[0].slots = slots;
     gpu.values(dev, v, data.View)[0].ahead = ahead(s);

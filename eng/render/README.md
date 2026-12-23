@@ -629,7 +629,7 @@ Water that is in the picture's sides but behind a hill costs the copy, 0.05; non
 CPU, on a quiet PC, with the passes' barriers: 0.02 to 0.04 ms a frame, and the particle passes of a land with a
 fall 0.02 to 0.04 more, so 0.04 to 0.07 together, over the budget of 0.02. (0.009, said here before, was timed while
 other programs ran.) GPU memory at 1440p: 23.9 MB, of 24, and 0.1 MB more for each km of river. In a scene
-that has no other particles, falls add the pool that all effects of a scene share: 19 MB.
+that has no other particles, two falls add 2.5 MB, the pool that all effects of a scene share.
 
 **What it does not do yet.** Waves do not break, have no foam on their crests and do not reach the shore. A ship leaves no
 wake. Things inside a dry hull still float where physics asks the water. A fall's sheet follows the rock and

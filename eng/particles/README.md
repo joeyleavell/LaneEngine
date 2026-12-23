@@ -51,6 +51,9 @@ gpu.draw_indirect(dev, cmd, particles.draw_args(&g), 1, 16);   // six vertices a
 - **Visual only.** Nothing here may feed the game: GPUs may differ in the last bits.
 - **Pause** by not calling `begin_frame`: `record` with 0 ticks still culls and sorts for the camera.
 
+- **The GPU's buffers grow with what is alive.** `create_gpu` makes room for `slots` particles, and `record_step` twice
+  that when births need it, with a copy in the same commands: no wait, and the same picture as a full pool from the
+  start. The renderer begins with 4096 (2.5 MB with its tables and uploads; Ultra's whole pool is 19). It does not shrink.
 - **A budget below the pool** (`set_budget`, quality's `particle_budget`) stops births at that many
   slots; what lives already lives on.
 
