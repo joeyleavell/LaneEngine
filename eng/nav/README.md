@@ -40,7 +40,8 @@ alone, so tiles are made on any thread and in any order, and `build_from` takes 
 nothing changed from an older mesh.
 
 1. `source.lane`: a `Source` hands over the triangles in a box, a batch at a time. A
-   `collision.Level` is one; anything else with triangles (terrain) needs one function.
+   `collision.Level` is one; [eng.terrain](../terrain/README.md)'s heights (`land_source`) are
+   another; anything else with triangles needs one function.
 2. `voxel.lane`: the triangles, eight at a time, into the height spans of each cell, sorted and
    joined into solid columns: their tops with enough room above are floors.
 3. `field.lane`: which floors join (a step), how far each is from a wall or a ledge, the kind of
@@ -154,14 +155,30 @@ cells: 60 tiles, 362 polygons), Ryzen 9 5900X, release build:
 | 1,000 nearest points | 0.17 ms | |
 | 1,000 rays along the ground | 0.5 ms | |
 
+A step of a crowd of 1,000, paths and all, on average over a run (a town of rooms and doors,
+160 x 120 m, 5,498 polygons):
+
+| | One thread | 24 threads |
+|---|---|---|
+| Each its own way | 1.4 ms | 0.34-0.52 ms |
+| All to one place | 1.2 ms | 0.29-0.47 ms |
+| The same without shared fields | 1.2-1.4 ms | |
+| Packed in Sponza, 7 a m2, nearly all held up | 2.8 ms | 0.8-1.0 ms |
+
+Single steps take up to 5 ms on one thread, and up to 15 on all when other programs want the cores too.
+Shared fields win little here: paths are asked for a few at a time either way. Without agents a stage's
+step returns at once.
+
 A tile takes 1.7 ms on average; Sponza's heaviest, with 20,000 triangles of plants and curtains in 4.4 m,
 takes 6 to 7. Larger tiles build the whole faster and one of them slower, and paths over them are
 shorter lists: `Settings.tile`.
 
 ## What it does not do
 
-- Agents do not push bodies, and do not come to rest in a tidy disc: a hundred at one place stand up to 9 m from it.
+- Agents do not push bodies, and do not come to rest in a tidy disc: a hundred at one place stand up to 10 m from it.
 - Through a door 1.2 m wide go about 2 a second, one behind the other.
+- Of a terrain, only what is within 128 m (`Settings.land`) of what stands or walks in the scene, and at
+  most 1,024 m a side, is in the mesh. The larger, the coarser its cells, up to an agent's radius.
 - One mesh is for one size of agent. Two that differ much (a person and a truck) need two.
 - Polygons follow whole cells: along a wall that is not on an axis the mesh is up to 5 cm further
   from it than needed, and gaps within a cell or two of the agent's width may be closed.
