@@ -344,6 +344,9 @@ duplicate or delete is one undo step.
   `.lfx` files, Size, Tint, Seed, Autoplay). + Add > Particles, or an effect dropped on the
   viewport, makes an entity with one. `commands_effects.lane`: `set_component "particles"`,
   `write_effect`, `list_effects` and `preview_effect` for tools.
+- `cutscenes.lane`: Window > Cutscene: a `.lcine` in the viewport, scrubbed or played, through its
+  camera or its rails from outside, read again when it changes ([eng.cine](../eng/cine/README.md#in-the-editor));
+  `preview_cutscene` for tools.
 - `titlebar.lane`: the title bar (menus, project and scene name, caption buttons) and what it tells the window for hit-testing (`window.set_title_bar`).
 - `toolbar.lane`: the tool row (Save, Play/Pause/Stop, + Add, settings), the Add menu, the viewport's floating tool bar and play mode's frame, the W/E/R/Space keys, recent scenes.
 - `panel_hierarchy.lane`: `draw_toolbar` (title bar, tool row, viewport bar), the File/Edit/Window menus, the hierarchy tree and the scene context menu shared with the viewport.

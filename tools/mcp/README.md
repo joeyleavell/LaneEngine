@@ -89,6 +89,9 @@ in step.
   material library, model conversions and the scene's render rows are done, so it never
   shows a half-loaded scene. After `wait` seconds (default 120) it takes the picture anyway
   and `warning` names what is missing.
+- **Cutscenes:** `preview_cutscene` holds the viewport at any second of a `.lcine` without playing the
+  game, for a `screenshot` of the shot, and returns the camera, the shots, the cues and the names the
+  scene has no entity for ([eng.cine](../../eng/cine/README.md#in-the-editor)).
 - **Editing the scene:** `create_entity` (empty, cube, sphere, a project model, a light),
   `delete_entities`, `set_transform`, `rename_entity`, `set_parent`, `set_visible`, `set_casts_shadows`,
   `set_material`, `set_light`, `remove_light`, `set_component`, `remove_component`

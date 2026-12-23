@@ -38,4 +38,8 @@ A `.lcine` is JSON; [file.lane](file.lane) starts with every member. A shot has 
 
 The tests measure these: speed within 0.6 % of even at 60, 75, 144 and 165 frames a second, no kink at the points, and no jump at either end of a blend.
 
-Not here yet: showing and scrubbing a cutscene in the editor.
+## In the editor
+
+Window > Cutscene puts a bar at the foot of the viewport: pick a `.lcine` of the project, drag the time, play it, or let go of the camera (the camera button) and see every shot's rail and what the camera sees from outside. The file is read again when it changes, so a shot is tuned while it stands still; a mistake in it is told with its place and the last good version stays. A name is taken for an entity (`Maud`) or its bone (`Maud/Head`); names the scene lacks are listed. Only the camera is shown: words, music and light moods are the game's.
+
+Tools do the same with `preview_cutscene` and then `screenshot`.
