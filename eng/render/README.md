@@ -514,25 +514,40 @@ sun does. Voxel GI, ray tracing and reflections beyond the screen have no blades
 away with its passes and memory. Code: `plants.lane`, `shaders/plants/`. The scene's terrain does this itself.
 What a model is made into and where plants stand: [eng.plants](../plants/README.md).
 
-**All of it is solid triangles.** No alpha test, no dithered fade, no pictures of trees. Leaves cost what
-grass costs, hidden ones are rejected early, and a wood looks right from above as well as from inside.
+**Near, all of it is solid triangles; far, a picture.** Leaves cost what grass costs and hidden ones are rejected
+early. Where a leaf is a few pixels long, a tree is a picture of itself, taken from the same leaves.
 
-**Distance.** One number decides: how long a middling leaf is on the screen, in pixels.
+**Distance.** Two numbers decide: how long a middling leaf is on the screen, and how tall the plant is.
 
-| A leaf is | It is drawn as |
+| | It is drawn as |
 |---|---|
-| over 20 pixels | every leaf, each four leaflets |
-| 8 to 20 | the outer leaves, a sheet each, over a hull in the crown's middle |
-| 4 to 8 | a third of them; the hull is larger |
-| 1.8 to 4 | a ninth |
-| less | the hull alone, in one of three shapes |
+| a leaf over 20 pixels | every leaf, each four leaflets |
+| 5 to 20 | the outer leaves, a sheet each, over a dark hull in the crown's middle |
+| 3 to 5 | a third of them |
+| the plant under 110 pixels tall (55 for one under 5 m), or a leaf under 3.2 | a picture |
 
-Leaves go at their own moment, by shrinking, while those that stay grow and the hull swells to meet them,
-so there is no moment at which a tree changes. The hull is painted with leaves and lit by the same normals.
+**The pictures** (`impostors.lane`, `shaders/plants/far.lane`): each shape seen from 7 x 7 ways over the upper half of
+a sphere, 128 texels a tile (64 for what is under 5 m), made on the GPU from the plant's own wood and leaves when kinds
+are set. They hold normals, how open a place is to the sky, coverage, depth and what is leaf: no color and no light, so
+kinds of one shape share them and the sun, the clouds and the tints light them as they do leaves. All of it is stored
+times coverage, so the mips are right down to a tree of 4 pixels.
+
+A pixel takes one of the three ways nearest to the view, by a chance that lies on the plant: a blend of three makes
+smooth lumps of crowns, and a chance on the screen boils (at rest 2.3 levels of 255 from frame to frame, against 0.35 now
+and 0.34 for the leaves themselves). A picture comes in before its leaves go, from where the crown is thickest. Against
+the same trees drawn with leaves for as long as can be, they cover within 5% as much. Near the change they are within 6% as bright;
+farther off maples are up to 21% brighter, and pines in a low sun up to 28% darker.
+
+`Quality.plant_picture_mb` is the room for them (Low 32 MB, else 64): the lowest plants get coarser ones first, and at 0,
+or where they do not fit, there are none and far plants are leaves and then hulls. Colors change without making them anew.
+
+**The shade under woods** (`canopy.lane`, `shaders/canopy`): the sun's shadow maps end at `Lighting.shadow_distance`. Beyond,
+a map from above of how much the crowns cover, and how high, darkens the ground under them, the crowns' feet, and what
+lies behind a wood as the sun stands. One texture, 1024 texels at most, made when plants are set; two reads of it a pixel.
 
 **Made on the GPU, each frame.** Compute passes test clusters of 64 plants against each view, then each
 plant in them, against the depth pyramid of this same frame too, and write one list of parts for the
-camera and one for each sun cascade. 20 indirect calls show them, whatever grows. The CPU sends a
+camera and one for each sun cascade. 21 indirect calls show them, whatever grows. The CPU sends a
 constant buffer.
 
 **Shadows** come from hulls and wood, and leaves close by. In a shadow map a crown is a little smaller than the
@@ -543,24 +558,26 @@ occlusion found on the screen darkens them by 60% at most, since a leaf in front
 
 **Wind** leans the whole tree, swings its branches and flutters its leaves, in shadows and in motion vectors too.
 
-**Measured.** `outdoor.exe --bench`, 361,665 plants on 4 x 4 km, 1440p, RX 7900 XTX with nothing else drawing,
-ms: median (worst of 1200 frames on the flight, of 120 standing). Budget at High: 1.00 to draw, 0.50 for shadows.
+**Measured.** `outdoor.exe --bench`, 361,387 plants on 4 x 4 km, 1440p, RX 7900 XTX, ms: medians. Other programs drew
+at the time, so worst frames are not known. Budget at High: 1.00 to draw, 0.50 for shadows.
 
 | Drawn into the G-buffer | Low | Medium | High | Ultra |
 |---|---|---|---|---|
-| The flight | 0.20 (0.43) | 0.31 | 0.38 (0.87) | 0.64 |
-| Forest edge, trees to the horizon | 0.30 (0.31) | 0.44 (0.46) | 0.58 (0.63) | 0.99 (1.01) |
-| Conifers on a slope | 0.35 (0.36) | 0.46 (0.51) | 0.60 (0.63) | 1.03 (1.06) |
-| In the wood | 0.42 (0.43) | 0.55 (0.57) | 0.67 (0.70) | 0.86 (0.89) |
-| From above, as over a table | 0.15 (0.16) | 0.22 (0.23) | 0.32 (0.33) | 0.58 (0.59) |
+| The flight | | | 0.45 | |
+| Forest edge, trees to the horizon | 0.62 | 0.71 | 0.77 | 0.98 |
+| Conifers on a slope | 0.44 | 0.51 | 0.60 | 0.92 |
+| In the wood | 0.40 | 0.52 | 0.63 | 0.85 |
+| From above, as over a table | 0.37 | 0.38 | 0.41 | 0.52 |
 
-Choosing them takes 0.02 to 0.07 more (worst 0.25), and the sun's cascades, at High, 0.03 to 0.23 (worst 0.45).
-At Medium and Ultra every pass was disturbed on the flight, so its worst frames there are not given.
+Choosing them takes 0.02 to 0.08 more, and the sun's cascades, at High, 0.02 to 0.35 (Ultra: up to 0.93). Pictures alone, from
+high over 260,000 trees: 0.24 to 0.47. At Low they cost more than the hulls they replaced (0.30 at the forest edge).
 On the CPU trees cannot be told from noise; ground, grass and trees together take about 0.14 ms a frame,
-over the 0.10 they were to stay under. GPU memory: 14.7 MB.
+over the 0.10 they were to stay under. GPU memory: 57 MB, of which the
+pictures and the map of crowns are most.
 
 **What it does not do yet.** Ray tracing and local lights' shadow maps have no trees; reflections beyond the
-screen only where voxels bring them. Only the sun shines through leaves. Far crowns are smooth lumps when a lens looks closely.
+screen only where voxels bring them. Only the sun shines through leaves. From
+straight below, a far tree shows its side. Turning around a far tree, its leaves trade places between two ways.
 
 ### Hair
 

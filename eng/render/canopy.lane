@@ -1,0 +1,185 @@
+// The map of how the crowns of the plants cover the land (shaders/canopy), from where they stand:
+// made anew with each set_plants. Without tall plants there is none.
+
+import std.gpu;
+import std.mem;
+import eng.plants.data as plant_data;
+
+const CANOPY_SIDE: u32 = 1024;   // texels, at most
+const CANOPY_TEXEL: f32 = 3.0;   // meters, at least
+const CANOPY_TALL: f32 = 3.0;    // lower plants shade nothing
+
+struct Canopy
+{
+    image: gpu.Image,
+    side: u32,      // of the image; 0: none
+    smp: u32,
+    used: bool,
+    place: f32x4,   // xy + world * z is where in it
+}
+
+fn drop_canopy(r: *Renderer)
+{
+    let c = &r.plants.canopy;
+    if (c.side > 0) { gpu.destroy_image(r.dev, c.image); }
+    c.side = 0;
+    c.used = false;
+}
+
+// How much each texel's ground is covered, one plant on another; times that, how high their tops
+// are and how tall they stand. `lo`: the map's corner.
+fn cover_land(
+    sums: []f32x4,
+    side: u32,
+    lo: f32x2,
+    texel: f32,
+    all: []const plant_data.Plant,
+    kinds: []const plant_data.Kind,
+)
+{
+    for (i in 0..len(all))
+    {
+        let p = &all[i];
+        let k = &kinds[min(p.look & 31, plant_data.MAX_KINDS - 1)];
+        let size = plant_data.size_of_plant(p);
+        let tall = k.tall * size;
+        if (tall < CANOPY_TALL) { continue; }
+        // Its shade, spread like a tent as wide as its crown.
+        let reach = k.reach * size * 0.85;
+        let area = 3.14159 * reach * reach * select(k.leaf_count > 0, 1.0 - k.gap, 0.15);
+        let radius = max(reach / texel, 1.0);
+        let at = (p.at.xz - lo) / texel - 0.5;
+        let x0 = max(i32(ceil(at.x - radius)), 0);
+        let y0 = max(i32(ceil(at.y - radius)), 0);
+        let x1 = min(i32(floor(at.x + radius)), bitcast(i32, side) - 1);
+        let y1 = min(i32(floor(at.y + radius)), bitcast(i32, side) - 1);
+        // (such a tent holds radius squared)
+        let much = area / (texel * texel * radius * radius);
+        for (y in y0..y1 + 1)
+        {
+            for (x in x0..x1 + 1)
+            {
+                let w = (1.0 - abs(f32(x) - at.x) / radius)
+                    * (1.0 - abs(f32(y) - at.y) / radius)
+                    * much;
+                let j = u64(bitcast(u32, y)) * u64(side) + u64(bitcast(u32, x));
+                sums[j] = sums[j] + f32x4(1.0, p.at.y + tall, tall, 0.0) * w;
+            }
+        }
+    }
+}
+
+// Between frames, none in flight.
+fn make_canopy(r: *Renderer, all: []const plant_data.Plant) -> bool
+{
+    let g = r.plants;
+    let c = &g.canopy;
+    c.used = false;
+    var lo = f32x2(1.0e9);
+    var hi = f32x2(-1.0e9);
+    for (i in 0..len(all))
+    {
+        let p = &all[i];
+        let k = &g.far_kinds[min(p.look & 31, plant_data.MAX_KINDS - 1)];
+        if (k.tall * plant_data.size_of_plant(p) < CANOPY_TALL) { continue; }
+        lo = min(lo, p.at.xz);
+        hi = max(hi, p.at.xz);
+    }
+    if (lo.x > hi.x) { drop_canopy(r); return true; }
+    lo = lo - f32x2(40.0);
+    hi = hi + f32x2(40.0);
+    let wide = max(hi.x - lo.x, hi.y - lo.y);
+    var side: u32 = 64;
+    while (side < CANOPY_SIDE && f32(side) * CANOPY_TEXEL < wide) { side *= 2; }
+    let texel = max(wide / f32(side), CANOPY_TEXEL);
+    let n = u64(side) * u64(side);
+    var scratch = mem.arena_reserve(n * 32 + (u64(1) << 16));
+    defer mem.arena_release(&scratch);
+    let sums = mem.alloc(&scratch, f32x4, n);
+    for (i in 0..n) { sums[i] = f32x4(0.0); }
+    cover_land(sums, side, lo, texel, all, g.far_kinds[..]);
+    let bytes = mem.alloc(&scratch, u8, n * 8);
+    let words = slice(ptr_cast(u32, &bytes[0]), n * 2);
+    for (i in 0..n)
+    {
+        let s = sums[i];
+        // (the heights times the cover, or a texel without trees would pull them down)
+        let cover = 1.0 - exp(-s.x);
+        let high = s.yz * (cover / max(s.x, 1.0e-6));
+        words[i * 2] = data.pack_half2(f32x2(cover, high.x));
+        words[i * 2 + 1] = data.pack_half2(f32x2(high.y, 0.0));
+    }
+    if (c.side != side)
+    {
+        drop_canopy(r);
+        let (image, e) = gpu.create_image(
+            r.dev,
+            {
+                format = .rgba16_float,
+                usage = { sampled = 1, copy_dst = 1, .. },
+                width = side,
+                height = side,
+                mips = 1,
+                name = "canopy",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "canopy")) { return false; }
+        c.image = image;
+        c.side = side;
+    }
+    if (c.smp == 0)
+    {
+        let (smp, e) = gpu.create_sampler(r.dev, { wrap_u = .clamp, wrap_v = .clamp, .. });
+        if (!ok(r.dev, e, "canopy")) { return false; }
+        c.smp = gpu.sampler_index(smp);
+    }
+    if (!begin_load(r)) { return false; }
+    to_copy_dst(r, c.image);
+    var l = Loader{ ok = true, .. };
+    upload_level(r, &l, c.image, .rgba16_float, 0, side, side, bytes);
+    to_read(r, c.image);
+    if (!l.ok || !end_load(r)) { return false; }
+    let across = 1.0 / (f32(side) * texel);
+    c.place = f32x4(-lo.x * across, -lo.y * across, across, 0.0);
+    c.used = true;
+    return true;
+}
+
+fn canopy_map(r: *const Renderer) -> u32x4
+{
+    let c = &r.plants.canopy;
+    if (!c.used || !r.graph_cfg.plants) { return u32x4(0); }
+    return u32x4(gpu.texture(c.image), c.smp, 0, 0);
+}
+
+test "the map of crowns holds each crown's area, and how high it is"
+{
+    var arena = mem.arena_reserve(u64(4) << 20);
+    defer mem.arena_release(&arena);
+    let sums = mem.alloc(&arena, f32x4, 32 * 32);
+    for (i in 0..len(sums)) { sums[i] = f32x4(0.0); }
+    let kinds = mem.alloc(&arena, plant_data.Kind, 1);
+    kinds[0].tall = 10.0;
+    kinds[0].reach = 4.0;
+    kinds[0].leaf_count = 100;
+    kinds[0].gap = 0.25;
+    let look = plant_data.Look{ size = 128, .. };   // as large as its model
+    let all: [1]plant_data.Plant = [{ at = f32x3(48.0, 100.0, 48.0), look = bitcast(u32, look) }];
+    cover_land(sums, 32, f32x2(0.0), 3.0, all[..], kinds);
+    let size = plant_data.size_of_plant(&all[0]);
+    var area: f32 = 0.0;
+    for (i in 0..len(sums))
+    {
+        area += sums[i].x * 9.0;
+        if (sums[i].x > 1.0e-3)
+        {
+            expect(abs(sums[i].y / sums[i].x - 100.0 - 10.0 * size) < 0.01);
+            expect(abs(sums[i].z / sums[i].x - 10.0 * size) < 0.01);
+        }
+    }
+    let reach = 4.0 * size * 0.85;
+    let whole = 3.14159 * reach * reach * 0.75;
+    expect(abs(area / whole - 1.0) < 0.25);
+    expect(sums[0].x == 0.0);
+}

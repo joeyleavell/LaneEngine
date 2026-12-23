@@ -32,7 +32,8 @@ drawn as solid triangles:
 - **A hull**: a closed surface around the crown, made by measuring how far its leaves reach at each
   height and side. Three shapes, 9 x 10, 5 x 6 and 2 x 5 rings and sides.
 
-No leaf has a cut-out texture, so nothing is alpha-tested and nothing is drawn as a picture of a tree. A
+No leaf has a cut-out texture. Far plants are drawn as pictures that the renderer takes of these leaves
+and this wood by itself ([how](../render/README.md#trees-and-plants)). A
 model whose leaves are cards with pictures of twigs shows as cards without the picture: use leaves that
 are geometry, as the [sample's recipes](../../samples/outdoor/assets/recipes/plants.lane) make them.
 

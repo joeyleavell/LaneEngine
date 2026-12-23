@@ -1,0 +1,528 @@
+// The pictures that far plants are drawn from (shaders/plants/far.lane): made on the GPU from a
+// kind's own wood and leaves, when the kinds are set. Kinds of one shape share theirs, whatever
+// their colors: the pictures hold none.
+
+import std.gpu;
+import eng.plants;
+import eng.plants.data as plant_data;
+import eng.render.shaders.plants as plant_shaders;
+
+const PICTURES_SIDE: u32 = 2048;   // of what they are drawn into, several times as fine
+
+struct Far
+{
+    tile: [plant_data.MAX_KINDS]u32,     // texels along a tile, by kind; 0: none
+    of: [plant_data.MAX_KINDS]u32,       // the first kind of the same shape
+    key: [plant_data.MAX_KINDS]u64,      // what tells its shape from another
+    count: u32,                          // kinds
+    room: u32,                           // Quality.plant_picture_mb that they were made for
+    a: [plant_data.MAX_KINDS]gpu.Image,
+    b: [plant_data.MAX_KINDS]gpu.Image,
+    there: [plant_data.MAX_KINDS]bool,   // a kind has images of its own
+    bytes: u64,
+    pipelines: bool,
+    draws: [2]gpu.Pipeline,              // wood, leaves
+    kernels: [3]gpu.Pipeline,            // take, shrink, pack
+    smp: u32,
+}
+
+fn far_mips(tile: u32) -> u32
+{
+    var n: u32 = 1;
+    while ((tile >> n) >= plant_shaders.LEAST) { n += 1; }
+    return n;
+}
+
+fn far_texels(tile: u32) -> u64
+{
+    var n: u64 = 0;
+    for (m in 0..far_mips(tile))
+    {
+        let side = u64((tile >> m) * plant_shaders.GRID);
+        n += side * side;
+    }
+    return n;
+}
+
+fn drop_far(r: *Renderer)
+{
+    let x = &r.plants.far;
+    for (k in 0..plant_data.MAX_KINDS)
+    {
+        if (x.there[k])
+        {
+            gpu.destroy_image(r.dev, x.a[k]);
+            gpu.destroy_image(r.dev, x.b[k]);
+        }
+        x.there[k] = false;
+        x.tile[k] = 0;
+    }
+    x.bytes = 0;
+}
+
+fn shape_key(s: *const plants.Shape) -> u64
+{
+    var h: u64 = 0xCBF29CE484222325 ^ len(s.leaves) ^ (len(s.wood) << 32);
+    for (part in 0..u32(2))
+    {
+        let bytes = select(
+            part == 0,
+            array_bytes(plant_data.Leaf, s.leaves),
+            array_bytes(plant_data.WoodVertex, s.wood),
+        );
+        if (len(bytes) == 0) { continue; }
+        let words = slice(ptr_cast(u32, &bytes[0]), len(bytes) / 4);
+        for (i in 0..len(words)) { h = (h ^ u64(words[i])) * 0x100000001B3; }
+    }
+    return h;
+}
+
+// Takes note of the kinds' shapes. Whether the pictures there are still show them: colors alone
+// change nothing in them.
+fn same_far(r: *const Renderer, kinds: []const PlantKind) -> bool
+{
+    let x = &r.plants.far;
+    let n = trunc(u32, len(kinds));
+    var same = x.count == n && x.room == r.quality.plant_picture_mb;
+    for (k in 0..n)
+    {
+        var first = k;
+        for (j in 0..k) { if (kinds[j].shape == kinds[k].shape) { first = x.of[j]; break; } }
+        var own = x.key[first];
+        if (first == k) { own = shape_key(kinds[k].shape); }
+        same = same && x.of[k] == first && x.key[k] == own;
+        x.of[k] = first;
+        x.key[k] = own;
+    }
+    x.count = n;
+    return same;
+}
+
+// How fine each kind's are, all together within the room there is; their images, still empty.
+// False: there are none, and far plants are drawn by their leaves and hulls.
+fn make_far(r: *Renderer) -> bool
+{
+    let x = &r.plants.far;
+    let rows = &r.plants.far_kinds;
+    drop_far(r);
+    x.room = r.quality.plant_picture_mb;
+    if (x.room == 0) { return false; }
+    if (!make_far_pipelines(r)) { return false; }
+    let n = x.count;
+    for (k in 0..n) { x.tile[k] = select(rows[k].tall > 5.0, u32(128), u32(64)); }
+    // (too many: the lowest are drawn coarser, then all)
+    for (_ in 0..plant_data.MAX_KINDS)
+    {
+        x.bytes = 0;
+        var least: u32 = n;
+        for (k in 0..n)
+        {
+            if (x.of[k] != k) { continue; }
+            x.bytes += far_texels(x.tile[k]) * 6;
+            if (x.tile[k] > 64 && (least == n || rows[k].tall < rows[least].tall))
+            {
+                least = k;
+            }
+        }
+        if (x.bytes <= u64(x.room) << 20 || least == n) { break; }
+        x.tile[least] = 64;
+    }
+    if (x.bytes > u64(x.room) << 20) { drop_far(r); return false; }
+    for (k in 0..n)
+    {
+        if (x.of[k] != k) { x.tile[k] = x.tile[x.of[k]]; continue; }
+        for (i in 0..u32(2))
+        {
+            let side = x.tile[k] * plant_shaders.GRID;
+            let (image, e) = gpu.create_image(
+                r.dev,
+                {
+                    format = select(i == 0, gpu.Format.rgba8_unorm, gpu.Format.rg8_unorm),
+                    usage = { sampled = 1, copy_dst = 1, .. },
+                    width = side,
+                    height = side,
+                    mips = far_mips(x.tile[k]),
+                    name = "far plants",
+                    ..
+                },
+            );
+            if (!ok(r.dev, e, "far plants"))
+            {
+                if (i == 1) { gpu.destroy_image(r.dev, x.a[k]); }
+                drop_far(r);
+                return false;
+            }
+            if (i == 0) { x.a[k] = image; } else { x.b[k] = image; }
+        }
+        x.there[k] = true;
+    }
+    return true;
+}
+
+// What a kind's row says of them.
+fn far_row(r: *const Renderer, i: u64, k: *plant_data.Kind)
+{
+    let x = &r.plants.far;
+    k.far_tile = x.tile[i];
+    k.far_a = 0;
+    k.far_b = 0;
+    if (k.far_tile == 0) { return; }
+    let from = x.of[i];
+    k.far_a = gpu.texture(x.a[from]);
+    k.far_b = gpu.texture(x.b[from]);
+}
+
+fn make_far_pipelines(r: *Renderer) -> bool
+{
+    let x = &r.plants.far;
+    if (x.pipelines) { return true; }
+    gpu.check_pipeline(plant_shaders.far_wood_vs, plant_shaders.far_bake_fs);
+    gpu.check_pipeline(plant_shaders.far_leaves_vs, plant_shaders.far_bake_fs);
+    let vs: [2]gpu.StageCode = [
+        {
+            code = gpu.spirv(plant_shaders.far_wood_vs),
+            entry = gpu.stage_info(plant_shaders.far_wood_vs).name,
+        },
+        {
+            code = gpu.spirv(plant_shaders.far_leaves_vs),
+            entry = gpu.stage_info(plant_shaders.far_leaves_vs).name,
+        },
+    ];
+    let targets: [2]gpu.ColorTarget = [{ format = .rgba8_unorm, .. }, { format = .rg8_unorm, .. }];
+    for (i in 0..u64(2))
+    {
+        let (p, e) = gpu.create_graphics_pipeline(
+            r.dev,
+            {
+                vs = vs[i],
+                fs = {
+                    code = gpu.spirv(plant_shaders.far_bake_fs),
+                    entry = gpu.stage_info(plant_shaders.far_bake_fs).name,
+                },
+                colors = targets[..],
+                cull = .none,
+                depth_format = DEPTH_FORMAT,
+                depth_test = true,
+                depth_write = true,
+                depth_compare = .greater,
+                name = "far plants made",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "far plants")) { return false; }
+        x.draws[i] = p;
+    }
+    let (a, a1) = plant_kernel(
+        r,
+        gpu.spirv(plant_shaders.far_take),
+        gpu.kernel_info(plant_shaders.far_take),
+    );
+    let (b, b1) = plant_kernel(
+        r,
+        gpu.spirv(plant_shaders.far_shrink),
+        gpu.kernel_info(plant_shaders.far_shrink),
+    );
+    let (c, c1) = plant_kernel(
+        r,
+        gpu.spirv(plant_shaders.far_pack),
+        gpu.kernel_info(plant_shaders.far_pack),
+    );
+    if (!a1 || !b1 || !c1) { return false; }
+    x.kernels = [a, b, c];
+    let (smp, e2) = gpu.create_sampler(r.dev, { wrap_u = .clamp, wrap_v = .clamp, .. });
+    if (!ok(r.dev, e2, "far plants")) { return false; }
+    x.smp = gpu.sampler_index(smp);
+    x.pipelines = true;
+    return true;
+}
+
+// Makes them anew for another quality.
+fn remake_far(r: *Renderer) -> bool
+{
+    let g = r.plants;
+    if (!wait(r, r.submitted)) { return false; }
+    make_far(r);
+    let n = u64(g.far.count);
+    if (n == 0) { return true; }
+    for (i in 0..n) { far_row(r, i, &g.far_kinds[i]); }
+    var load = Loader{ at = 0, ok = begin_load(r) };
+    load_copy(r, &load, g.kind_rows, bytes_of(&g.far_kinds[0], n * size_of(plant_data.Kind)));
+    return load.ok && end_load(r) && draw_far(r);
+}
+
+// Draws them. The kinds' rows, wood and leaves are on the GPU; no frame is in flight.
+fn draw_far(r: *Renderer) -> bool
+{
+    let g = r.plants;
+    let x = &g.far;
+    let kinds = g.far_kinds[0..u64(x.count)];
+    var most: u64 = 0;
+    for (k in 0..len(kinds)) { most = max(most, far_texels(x.tile[k])); }
+    if (most == 0) { return true; }
+    // What it takes is let go again right after.
+    var images: [3]gpu.Image = undefined;
+    var buffers: [4]gpu.Buffer = undefined;
+    var have: u64 = 0;
+    var held: u64 = 0;
+    var good = true;
+    for (i in 0..u64(3))
+    {
+        let format = select(
+            i == 0,
+            gpu.Format.rgba8_unorm,
+            select(i == 1, gpu.Format.rg8_unorm, DEPTH_FORMAT),
+        );
+        let (image, e) = gpu.create_image(
+            r.dev,
+            {
+                format = format,
+                usage = {
+                    sampled = u1(i < 2),
+                    color_target = u1(i < 2),
+                    depth_target = u1(i == 2),
+                    ..
+                },
+                width = PICTURES_SIDE,
+                height = PICTURES_SIDE,
+                name = "far plants being made",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "far plants")) { good = false; break; }
+        images[i] = image;
+        have += 1;
+    }
+    let sizes: [4]u64 = [
+        most * size_of(plant_shaders.Texel),
+        most * 4,
+        most * 2 + 4,
+        size_of(plant_shaders.Frame),
+    ];
+    for (i in 0..u64(4))
+    {
+        if (!good) { break; }
+        let (b, e) = gpu.create_buffer(
+            r.dev,
+            {
+                size = sizes[i],
+                usage = { storage = 1, copy_src = 1, .. },
+                memory = select(i == 3, gpu.Memory.upload, gpu.Memory.device),
+                name = "far plants being made",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "far plants")) { good = false; break; }
+        buffers[i] = b;
+        held += 1;
+    }
+    if (good)
+    {
+        // (no wind, and no time)
+        gpu.values(r.dev, buffers[3], plant_shaders.Frame)[0] = {
+            eye = f32x3(0.0, 1.0e4, 0.0),
+            pixel = 1.0,
+            wind = f32x2(1.0, 0.0),
+            kinds = trunc(u32, len(kinds)),
+            detail = 1.0,
+            distance = 1.0e6,
+            ..
+        };
+        for (k in 0..trunc(u32, len(kinds)))
+        {
+            if (x.tile[k] == 0 || !x.there[k]) { continue; }
+            good = good && draw_far_kind(r, k, images, buffers);
+        }
+    }
+    for (i in 0..have) { gpu.destroy_image(r.dev, images[i]); }
+    for (i in 0..held) { gpu.destroy_buffer(r.dev, buffers[i]); }
+    return good;
+}
+
+fn far_targets_to(r: *Renderer, images: [3]gpu.Image, read: bool)
+{
+    var b: [3]gpu.ImageBarrier = undefined;
+    for (i in 0..u64(3))
+    {
+        let depth = i == 2;
+        let drawn = select(
+            depth,
+            gpu.Stages{ early_tests = 1, late_tests = 1, .. },
+            gpu.Stages{ color_output = 1, .. },
+        );
+        let writes = select(
+            depth,
+            gpu.Access{ depth_read = 1, depth_write = 1, .. },
+            gpu.Access{ color_write = 1, .. },
+        );
+        b[i] = {
+            image = images[i],
+            src_stages = select(read || depth, drawn, gpu.Stages{ compute_shader = 1, .. }),
+            src_access = select(read || depth, writes, gpu.Access{ .. }),
+            dst_stages = select(read, gpu.Stages{ compute_shader = 1, .. }, drawn),
+            dst_access = select(read, gpu.Access{ sampled_read = 1, .. }, writes),
+            old_layout = select(read, gpu.Layout.target, gpu.Layout.discard),
+            new_layout = select(read, gpu.Layout.read, gpu.Layout.target),
+            ..
+        };
+    }
+    gpu.barrier(r.dev, r.load_cmd, [], b[0..select(read, u64(2), 3)]);
+}
+
+fn draw_far_kind(r: *Renderer, k: u32, images: [3]gpu.Image, buffers: [4]gpu.Buffer) -> bool
+{
+    let g = r.plants;
+    let x = &g.far;
+    let dev = r.dev;
+    let row = &g.far_kinds[k];
+    let tile = x.tile[k];
+    let side = tile * plant_shaders.GRID;
+    let fine = tile * plant_shaders.FINER;
+    let across = PICTURES_SIDE / fine;   // tiles drawn at once, along a side
+    if (!begin_load(r)) { return false; }
+    let cmd = r.load_cmd;
+    let compute = gpu.Stages{ compute_shader = 1, .. };
+    let any = gpu.Access{ storage_read = 1, storage_write = 1, .. };
+    let sync: [1]gpu.MemoryBarrier = [
+        {
+            src_stages = compute,
+            src_access = any,
+            dst_stages = { compute_shader = 1, copy = 1, .. },
+            dst_access = { storage_read = 1, storage_write = 1, copy_read = 1, .. },
+        },
+    ];
+    var y0: u32 = 0;
+    while (y0 < plant_shaders.GRID)
+    {
+        var x0: u32 = 0;
+        while (x0 < plant_shaders.GRID)
+        {
+            let w = min(across, plant_shaders.GRID - x0);
+            let h = min(across, plant_shaders.GRID - y0);
+            far_targets_to(r, images, false);
+            gpu.begin_rendering(
+                dev,
+                cmd,
+                {
+                    width = PICTURES_SIDE,
+                    height = PICTURES_SIDE,
+                    colors = [{ image = images[0], .. }, { image = images[1], .. }],
+                    depth = { image = images[2], store = .dont_care, .. },
+                    ..
+                },
+            );
+            gpu.bind_index_buffer(dev, cmd, g.indices, .uint32);
+            for (part in 0..u64(2))
+            {
+                let count = select(part == 0, row.wood[0].count, row.leaf_count * 24);
+                if (count == 0 || (part == 0 && row.wood_levels == 0)) { continue; }
+                gpu.bind_pipeline(dev, cmd, x.draws[part]);
+                for (i in 0..w * h)
+                {
+                    let cx = i % w;
+                    let cy = i / w;
+                    gpu.set_viewport(
+                        dev,
+                        cmd,
+                        {
+                            x = f32(cx * fine),
+                            y = f32(cy * fine),
+                            width = f32(fine),
+                            height = f32(fine),
+                            ..
+                        },
+                    );
+                    gpu.set_scissor(
+                        dev,
+                        cmd,
+                        bitcast(i32, cx * fine),
+                        bitcast(i32, cy * fine),
+                        fine,
+                        fine,
+                    );
+                    var push = gpu.push_constants(
+                        plant_shaders.far_wood_vs,
+                        buffers[3],
+                        g.kind_rows,
+                        g.leaves,
+                        g.wood,
+                        k,
+                        u32x2(x0 + cx, y0 + cy),
+                    );
+                    gpu.push(dev, cmd, push[..]);
+                    gpu.draw_indexed(
+                        dev,
+                        cmd,
+                        count,
+                        1,
+                        select(part == 0, row.wood[0].first, g.leaf_indices),
+                        0,
+                        0,
+                    );
+                }
+            }
+            gpu.end_rendering(dev, cmd);
+            far_targets_to(r, images, true);
+            gpu.bind_pipeline(dev, cmd, x.kernels[0]);
+            var take = gpu.push_constants(
+                plant_shaders.far_take,
+                bitcast(tex2d<f32x4>, gpu.texture(images[0])),
+                bitcast(tex2d<f32x4>, gpu.texture(images[1])),
+                buffers[0],
+                u32x2(x0, y0) * tile,
+                u32x2(w, h) * tile,
+                side,
+            );
+            gpu.push(dev, cmd, take[..]);
+            gpu.dispatch(dev, cmd, (w * tile + 31) / 32, (h * tile + 3) / 4, 1);
+            x0 += across;
+        }
+        y0 += across;
+    }
+    gpu.barrier(dev, cmd, sync[..], []);
+    gpu.bind_pipeline(dev, cmd, x.kernels[1]);
+    var from: u32 = 0;
+    for (m in 1..far_mips(tile))
+    {
+        let s = side >> (m - 1);
+        let to = from + s * s;
+        var less = gpu.push_constants(plant_shaders.far_shrink, buffers[0], from, to, s);
+        gpu.push(dev, cmd, less[..]);
+        gpu.dispatch(dev, cmd, (s / 2 + 31) / 32, (s / 2 + 3) / 4, 1);
+        gpu.barrier(dev, cmd, sync[..], []);
+        from = to;
+    }
+    let texels = trunc(u32, far_texels(tile));
+    gpu.bind_pipeline(dev, cmd, x.kernels[2]);
+    var pack = gpu.push_constants(
+        plant_shaders.far_pack,
+        buffers[0],
+        buffers[1],
+        buffers[2],
+        texels,
+    );
+    gpu.push(dev, cmd, pack[..]);
+    gpu.dispatch(dev, cmd, (texels / 2 + 63) / 64, 1, 1);
+    gpu.barrier(dev, cmd, sync[..], []);
+    let into: [2]gpu.Image = [x.a[k], x.b[k]];
+    for (i in 0..u64(2))
+    {
+        to_copy_dst(r, into[i]);
+        let size = select(i == 0, u64(4), 2);
+        var at: u64 = 0;
+        for (m in 0..far_mips(tile))
+        {
+            let s = side >> m;
+            let n = u64(s) * u64(s) * size;
+            gpu.copy_buffer_to_image(
+                dev,
+                cmd,
+                gpu.range(buffers[1 + i], at, n),
+                into[i],
+                { mip = m, width = s, height = s, .. },
+            );
+            at += n;
+        }
+        to_read(r, into[i]);
+    }
+    return end_load(r);
+}
