@@ -5,7 +5,7 @@ A crowd at home in a level nobody prepared for it. Eighty people go from place t
 WASD walks, the left mouse button runs, Space jumps, E locks or unlocks the door nearest to you (people on their way find another), Q calls everyone to you and lets them go again, R restarts. Click for mouse look.
 
 - `scenes/throng.lscene`: 80 people. Count and "Share who hurry" are on Someone, in the Inspector.
-- `scenes/thousand.lscene`: the same level with a thousand.
+- `scenes/thousand.lscene`: the same level with a thousand: more than its three doors can take, so a third of them queue.
 
 **What the game does** ([src/throng.lane](src/throng.lane)): `send` picks who goes where next, `step_doors` slides a door up for whoever comes, `animate` gives each state machine the speed ahead and aside and whether its feet are on the ground. Paths, avoiding, jumps and drops are the engine's.
 

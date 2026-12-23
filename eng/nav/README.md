@@ -113,6 +113,9 @@ crowd.step(&c, dt, pool);
 - **Round each other:** everyone sees the ten nearest who come close within 1.4 s and takes the
   velocity nearest to the one it wants that hits none of them (half-planes, as in ORCA); of two who meet
   each does a part, less the more `priority` it has. Where there is no such velocity it slows down.
+- **Doors:** who comes the other way is passed on the right. When one of two has been held up for a moment
+  they squeeze by, shoulder first, so two crowds that meet in a door go on. Who goes to the same place
+  queues instead.
 - **Places:** up to 24 who go to one place, or after somebody (`Row.near` metres from them), get a
   spot each round it. More than that stop beside those who stand there already.
 - **Order:** each reads how the others stood when the step began and writes only itself, so the
@@ -176,7 +179,9 @@ shorter lists: `Settings.tile`.
 ## What it does not do
 
 - Agents do not push bodies, and do not come to rest in a tidy disc: a hundred at one place stand up to 10 m from it.
-- Through a door 1.2 m wide go about 2 a second, one behind the other.
+- Through a door 1.2 m wide go about 2 a second, one behind the other. Two crowds of 60 against each
+  other get about 0.8 a second through it and 1.6 through 1.8 m, up to 0.4 m into each other. More
+  people than the doors can take still queue.
 - Of a terrain, only what is within 128 m (`Settings.land`) of what stands or walks in the scene, and at
   most 1,024 m a side, is in the mesh. The larger, the coarser its cells, up to an agent's radius.
 - One mesh is for one size of agent. Two that differ much (a person and a truck) need two.
