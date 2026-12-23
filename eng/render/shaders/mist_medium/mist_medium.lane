@@ -1,0 +1,181 @@
+// What mist is, for all that is drawn in it: the march over the distance (shaders/mist), the
+// froxels near the camera (shaders/fog), glass and sprites. A module of its own, since the march
+// imports some of those.
+//
+// Mist is a layer over a smooth floor. The map holds the floor, in the hollows and never far
+// over them, and the height under which the land keeps the sun from it. Over the floor it is
+// whole up to near its top and then thins out, by a curve whose integral is known: a stretch of a
+// ray, however long, takes its mist from one read of the map and one of the pattern, and a thin
+// layer never falls between two samples.
+
+import eng.render.data;
+import eng.render.shaders.cloud_shadow;
+
+// The mist's column at a place.
+pub struct Column
+{
+    floor: f32,   // world y
+    top: f32,     // meters over it
+    sigma: f32,   // extinction where whole
+    shade: f32,   // world y under which the sun does not get
+    soft: f32,    // 1 / the meters that takes
+}
+
+// How much of a column is over a point `u` (0 its floor, 1 its top), in units of its height.
+pub spmd fn over(u: varying f32, softness: varying f32) -> varying f32
+{
+    let v = clamp((1.0 - u) / softness, 0.0, 1.0);
+    return softness * v * v * v * (1.0 - 0.5 * v) + max(1.0 - softness - u, 0.0);
+}
+
+spmd fn thickness(u: varying f32, softness: varying f32) -> varying f32
+{
+    let v = clamp((1.0 - u) / softness, 0.0, 1.0);
+    return v * v * (3.0 - 2.0 * v);
+}
+
+// The mean thickness from one height to another.
+pub spmd fn between(a: varying f32, b: varying f32, softness: varying f32) -> varying f32
+{
+    let d = abs(b - a);
+    let exact = abs(over(a, softness) - over(b, softness)) / max(d, 1.0e-6);
+    return select(d < 0.01, thickness((a + b) * 0.5, softness), exact);
+}
+
+pub spmd fn column(m: uniform *const data.Mist, at: varying f32x2) -> varying Column
+{
+    let map = sample_lod(
+        bitcast(tex2d<f32x4>, m.maps.x),
+        bitcast(sampler, m.maps.y),
+        (at - m.place.xy) * m.place.zw,
+        0.0,
+    );
+    let two = sample_lod(
+        bitcast(tex2d<f32x2>, m.maps.z),
+        bitcast(sampler, m.maps.w),
+        at * m.ground.w + m.drift.xy,
+        0.0,
+    );
+    let n = two.x + (two.y - two.x) * m.drift.z;
+    let wave = (n - 0.5) * m.ground.z;
+    let hold = clamp(1.0 + wave * 2.4, 0.0, 1.6);
+    return {
+        floor = m.ground.y + (map.x + m.shape.w - m.ground.y) * m.ground.x,
+        top = max(m.shape.y * (1.0 + wave * 1.4), 0.5),
+        sigma = m.shape.x * map.y * hold,
+        shade = map.z + m.shape.w,
+        soft = map.w,
+    };
+}
+
+// The sun's light in the mist at height u of a column whose sun is `sun`, as a share of the
+// sun's illuminance: straight, a few times scattered, and as light finds its way through thick
+// mist. `cosine`: between the eye's ray and the sun.
+pub spmd fn sun_share(
+    m: uniform *const data.Mist,
+    c: varying Column,
+    u: varying f32,
+    cosine: varying f32,
+) -> varying f32
+{
+    let deep = c.sigma * c.top * over(u, m.shape.z) * m.drift.w;
+    // (thick mist sends much of the light back up, thin mist lets it through)
+    let body = c.sigma * c.top * m.drift.w;
+    return hg(0.72, cosine) * exp(-deep)
+        + 0.6 * hg(0.3, cosine) * exp(-0.45 * deep)
+        + (0.05 + 0.13 * body / (body + 1.2)) / (1.0 + 0.35 * deep);
+}
+
+pub spmd fn hg(g: varying f32, cosine: varying f32) -> varying f32
+{
+    let q = max(1.0 + g * g - 2.0 * g * cosine, 1.0e-4);
+    return 0.07957747 * (1.0 - g * g) / (q * sqrt(q));
+}
+
+// What the land leaves of the sun at world height y.
+pub spmd fn sun_over(c: varying Column, y: varying f32) -> varying f32
+{
+    let t = clamp((y - c.shade) * c.soft + 0.5, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// How much of the sky's light is left at height u.
+pub spmd fn sky_share(m: uniform *const data.Mist, c: varying Column, u: varying f32) -> varying f32
+{
+    return m.color.w * (0.45 + 0.55 / (1.0 + 0.5 * c.sigma * c.top * over(u, m.shape.z)));
+}
+
+// How much of the mist at a view depth is the froxels': the march has the rest.
+pub spmd fn near_share(m: uniform *const data.Mist, z: varying f32) -> varying f32
+{
+    let t = clamp((z - m.seam.x) * m.seam.y, 0.0, 1.0);
+    return 1.0 - t * t * (3.0 - 2.0 * t);
+}
+
+pub spmd fn horizon_share(m: uniform *const data.Mist, z: varying f32) -> varying f32
+{
+    let t = clamp(z / m.seam.w * 1.25 - 0.25, 0.0, 1.0);
+    return (1.0 - t) * (1.0 - t);
+}
+
+// The mist at one point, for a froxel.
+pub struct Here
+{
+    extinction: f32,
+    sun: f32,   // shares of the sun's and of the sky's light that it scatters
+    sky: f32,
+}
+
+pub spmd fn here(
+    l: uniform *const data.LightingHeader,
+    world: varying f32x3,
+    z: varying f32,
+    cosine: varying f32,
+) -> varying Here
+{
+    let m = &l.mist;
+    let c = column(m, world.xz);
+    let u = (world.y - c.floor) / c.top;
+    let sigma = c.sigma * thickness(u, m.shape.z) * near_share(m, z);
+    return {
+        extinction = sigma,
+        sun = sun_share(m, c, u, cosine) * sun_over(c, world.y),
+        sky = sky_share(m, c, u),
+    };
+}
+
+// How much of what a texel of the far mist holds is in front of view depth z. `far`: where its
+// mist begins and ends.
+pub spmd fn part(far: varying f32x4, z: varying f32) -> varying f32
+{
+    return clamp((z - far.y) / max(far.z - far.y, 1.0), 0.0, 1.0);
+}
+
+pub spmd fn cut(seen: varying f32x4, share: varying f32) -> varying f32x4
+{
+    let left = exp(log(max(seen.w, 1.0e-4)) * share);
+    let gone = max(1.0 - seen.w, 1.0e-4);
+    return f32x4(seen.xyz * clamp((1.0 - left) / gone, 0.0, 1.0), left);
+}
+
+// The far mist between the camera and something at view depth z: its light, and what it leaves
+// of the light behind it. From this frame's image, so for what is drawn after that.
+pub spmd fn before(
+    l: uniform *const data.LightingHeader,
+    smp: uniform sampler,
+    pixel: varying f32x2,
+    z: varying f32,
+) -> varying f32x4
+{
+    if (l.mist.image.x == 0) { return f32x4(0.0, 0.0, 0.0, 1.0); }
+    // (the last texels may reach past the picture)
+    let n = f32(l.mist.image.w);
+    let size = f32x2(ceil(f32(l.size.x) / n), ceil(f32(l.size.y) / n));
+    let at = (pixel - l.jitter.xy) / n;
+    let far = load(
+        bitcast(tex2d<f32x4>, l.mist.image.y),
+        u32x2(u32(clamp(at.x, 0.0, size.x - 1.0)), u32(clamp(at.y, 0.0, size.y - 1.0))),
+    );
+    let seen = sample_lod(bitcast(tex2d<f32x4>, l.mist.image.x), smp, at / size, 0.0);
+    return cut(seen, part(far, z));
+}

@@ -32,6 +32,7 @@ import eng.render.shaders.ao;
 import eng.render.shaders.fog;
 import eng.render.shaders.sky;
 import eng.render.shaders.clouds;
+import eng.render.shaders.mist;
 import eng.render.shaders.aa;
 import eng.render.shaders.post;
 import eng.render.shaders.shadows;
@@ -446,12 +447,27 @@ pub struct Lighting
     camera_motion: f32 = 1.0,          // this much of it (0 to 1)
     // The atmosphere's clouds, where Quality.allow_clouds (clouds.lane; cloud_layer, cloud_sky)
     clouds: [data.CLOUD_LAYERS]CloudLayer,
-    fog_density: f32 = 0.0,             // extinction per world unit at fog_height, zero disables
+    fog_density: f32 = 0.0,         // extinction per world unit at fog_height, zero disables
     fog_height: f32 = 0.0,
     fog_falloff: f32 = 0.1,
     fog_distance: f32 = 64.0,
     fog_anisotropy: f32 = 0.35,
-    fog_albedo: u32 = 0xFFEAEAEA,       // sRGB
+    fog_albedo: u32 = 0xFFEAEAEA,   // sRGB
+    // Mist that lies in the land's hollows and on its lakes, from the camera to the horizon
+    // (mist.lane), where Quality.allow_mist. All of these can change from frame to frame.
+    mist: bool = false,
+    mist_amount: f32 = 2.0,     // how thick it is: 0 none; at 1 one sees about 500 m into it
+    mist_level: f32 = 35.0,     // meters it reaches over the low ground, or over mist_base
+    mist_softness: f32 = 0.6,   // of its top: 0 a sharp edge, 1 it thins out all the way up
+    // 1: it lies in each hollow, high or low. 0: one level sea of it, over mist_base; without a
+    // terrain it always is
+    mist_pooling: f32 = 1.0,
+    mist_base: f32 = 0.0,               // world Y
+    mist_grade: f32 = 0.08,             // the steepest ground it rests on (meters up a meter)
+    mist_patches: f32 = 0.5,            // how much it gathers and thins from place to place
+    mist_patch_size: f32 = 1400.0,      // meters after which that repeats
+    mist_drift: f32 = 1.0,              // how fast that moves, as a share of `wind`
+    mist_color: u32 = 0xFFF6F3F0,       // sRGB: the light it scatters
     bloom: f32 = 0.055,                 // fraction of the blurred image
     tone_map: ToneMap = .aces,
     environment_intensity: f32 = 1.0,   // the environment's luminance, in nits (its texels at 1)
@@ -745,12 +761,8 @@ pub struct Renderer
     fog_valid: bool,
     fog_made: u32x3,                 // the froxel grid the fog targets were made for (fog_grid)
     fog_distance: f32,
-    fog_inject: gpu.Pipeline,
-    // A material library's injection (set_volume_stage): bound in frames with a
-    // volume material in view; 0: none, and such volumes are left out.
-    fog_custom: gpu.Pipeline,
-    fog_custom_used: bool,   // this frame binds it
-    volume_cases: [16]u32,   // per volume slot, the stage's case (0: not in the library)
+    fog_pipes: FogPipelines,
+    volume_cases: [16]u32,           // per volume slot, the stage's case (0: not in the library)
     // Pipelines replaced while frames in flight may still use them: destroyed once
     // their frame is done (begin_frame).
     retired: [8]gpu.Pipeline,
@@ -758,8 +770,7 @@ pub struct Renderer
     retired_count: u32,
     sky: SkyState,
     clouds: CloudState,
-    fog_integrate: gpu.Pipeline,
-    fog_apply: gpu.Pipeline,
+    mist: *Mists,   // (mist.lane; out of line as surf is)
     // Post-process materials (post_materials.lane): a pipeline per library stage, the
     // frame's chain, the copy pipelines and whether the alternate targets exist.
     post_stages: [MAX_POST_STAGES]gpu.Pipeline,
@@ -1416,7 +1427,7 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                 atlas = target(r, .local_atlas);
             }
             let grid = fog_grid(r);
-            let inject = select(r.fog_custom_used, r.fog_custom, r.fog_inject);
+            let inject = select(r.fog_pipes.custom_used, r.fog_pipes.custom, r.fog_pipes.inject);
             begin_screen(r, cmd, inject, target(r, .fog_history), fog_atlas(grid));
             var push = gpu.push_constants(
                 fog.inject_vs,
@@ -1449,7 +1460,7 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
         case .fog_integrate:
         {
             let size = fog_grid(r);
-            gpu.bind_pipeline(dev, cmd, r.fog_integrate);
+            gpu.bind_pipeline(dev, cmd, r.fog_pipes.integrate);
             var push = gpu.push_constants(
                 fog.integrate,
                 lights_header,
@@ -1482,6 +1493,9 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
         case .cloud_light: { record_cloud_light(r, cmd, up); }
         case .cloud_march: { record_cloud_march(r, cmd, up); }
         case .cloud_resolve: { record_cloud_resolve(r, cmd, up); }
+        case .mist_map: { record_mist_map(r, cmd, up, s); }
+        case .mist_march: { record_mist_march(r, cmd, up); }
+        case .mist_apply: { record_mist_apply(r, cmd, up); }
         case .sky_apply: { record_sky_apply(r, cmd, up); }
         case .fog_apply: { record_fog(r, cmd, lights_header); }
         case .particle_step: { record_particle_step(r, cmd); }
@@ -2343,6 +2357,7 @@ fn update_graph(r: *Renderer)
         && voxels_on
         && bounces(r)
         && (r.voxels.reset || r.voxels.warm < WARM);
+    let misty = lit && ensure_mist(r);
     let ssr_on = lit && l.ssr && bounces(r) && !r.ssr_failed && (r.ssr_ready || make_ssr(r));
     let rays_on = ensure_rays(r);
     let real_time = frame.Config{
@@ -2399,12 +2414,13 @@ fn update_graph(r: *Renderer)
             && !r.sky.failed
             && (r.sky.ready || make_sky(r)),
         clouds = lit && !r.sky.failed && ensure_clouds(r),
+        mist = misty,
         terrain = has_terrain(r),
         grass = lit && ensure_grass(r),
         plants = lit && ensure_plants(r),
         water = lit && ensure_water(r),
         fog = lit
-            && (l.fog_density > 0.0 || r.fog_count > 0)
+            && (l.fog_density > 0.0 || r.fog_count > 0 || (misty && l.mist_near))
             && r.view_pass == null
             && !r.fog_failed
             && (r.fog_ready || make_fog(r)),
@@ -2452,10 +2468,13 @@ fn update_graph(r: *Renderer)
     but.grass = cfg.grass;
     but.plants = cfg.plants;
     but.water = cfg.water;
+    but.mist = cfg.mist;
+    but.fog = cfg.fog;
     let keep = r.graph_gen != 0 && frame.same(cfg, but);
     // (beside the probes SSGI gathers something else: ssgi.lane)
     if (cfg.voxel_gi != r.graph_cfg.voxel_gi) { r.gi_valid = false; }
     if (cfg.ray_reflections != r.graph_cfg.ray_reflections) { r.ssr_valid = false; }
+    if (cfg.fog != r.graph_cfg.fog) { r.fog_valid = false; }
     slice(r.graph, 1)[0] = frame.build(cfg);
     r.graph_cfg = cfg;
     r.tables.cluster_lights = gpu.range(
@@ -2480,6 +2499,7 @@ fn update_graph(r: *Renderer)
     r.sky.valid = false;
     r.dof.valid = false;
     r.clouds.valid = false;
+    r.mist.valid = false;
     r.split_range = { .. };
 }
 
@@ -2975,6 +2995,7 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     stood[0] = { .. };
     r.plants = &stood[0];
     r.water = &mem.alloc(arena, Waters, 1)[0];
+    r.mist = &mem.alloc(arena, Mists, 1)[0];
     plants_all_changed(r.plants);
     r.voxels = &mem.alloc(arena, VoxelScene, 1)[0];
     slice(r.voxels, 1)[0] = VoxelScene{ asked = { .. }, kept = { .. }, .. };
@@ -4506,6 +4527,7 @@ pub fn camera_cut(r: *Renderer)
     r.dof.valid = false;
     r.blur.valid = false;
     r.clouds.valid = false;
+    r.mist.valid = false;
 }
 
 // How the frame is lit from the next end_frame on.
@@ -4691,22 +4713,33 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
         clamp(l.fog_history, 0.0, 0.98),
         0.0,
     );
-    // Volume materials need the library's injection: without one they are left out.
+    // Volume materials need the library's injection: without one they are left out. Those seen
+    // from afar come first: the mist's march takes them from there.
     var volumes: u32 = 0;
-    r.fog_custom_used = false;
-    for (i in 0..r.fog_count)
+    r.fog_pipes.custom_used = false;
+    let far_count = select(r.graph_cfg.mist, r.mist.volumes, u32(0));
+    for (round in 0..2)
     {
-        let slot = r.fog_volumes[i].material.x;
-        var case_: u32 = 0;
-        if (slot != 0)
+        var far_seen: u32 = 0;
+        for (i in 0..r.fog_count)
         {
-            if (slot < 16 && r.fog_custom.handle != 0) { case_ = r.volume_cases[slot]; }
-            if (case_ == 0) { continue; }
-            r.fog_custom_used = true;
+            let v = &r.fog_volumes[i];
+            let slot = v.material.x;
+            let far = is_far(v) && far_seen < far_count;
+            if (far) { far_seen += 1; }
+            if (far != (round == 0)) { continue; }
+            var case_: u32 = 0;
+            if (slot != 0)
+            {
+                if (slot < 16 && r.fog_pipes.custom.handle != 0) { case_ = r.volume_cases[slot]; }
+                if (case_ == 0) { continue; }
+                r.fog_pipes.custom_used = true;
+            }
+            up.fog_volumes[volumes] = slice(v, 1)[0];
+            up.fog_volumes[volumes].material.y = case_;
+            up.fog_volumes[volumes].material.z = u32(u1(far));
+            volumes += 1;
         }
-        up.fog_volumes[volumes] = r.fog_volumes[i];
-        up.fog_volumes[volumes].material.y = case_;
-        volumes += 1;
     }
     let seconds = material_seconds(r);
     let lens = step_lens(r, view);
@@ -4790,7 +4823,9 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
         clouds = u32x4(0),
         cloud_base = f32x4(0.0),
         cloud_slope = f32x4(0.0),
+        mist = { .. },
     };
+    if (r.graph_cfg.mist) { up.lighting.mist = step_mist(r, seconds); }
     if (r.graph_cfg.clouds)
     {
         up.clouds = step_clouds(r, &up.lighting, view.camera_pos.xyz, seconds);

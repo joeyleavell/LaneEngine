@@ -1,0 +1,307 @@
+// eng.render.shaders.mist: mist from where the froxels end to the horizon.
+//
+//   low         the land under each texel of the map: how low and how high it gets, water on it
+//   settle      the floor that mist lies on, from the low ground up at a gentle grade
+//   smooth      the same, without corners
+//   finish      the map: the floor, what was painted, and the sun behind the land
+//   pattern     how mist gathers and thins, in a tile
+//   march       a ray a texel, its light and what it leaves, kept over frames (march.lane)
+//   mist_vs/fs  over the picture (draw.lane)
+
+import std.gpu;
+import eng.render.data;
+import eng.render.shaders.clouds;
+import eng.terrain.data as land;
+
+pub const SIDE: u32 = data.MIST_MAP;
+pub const PATTERN: u32 = 256;
+const TAPS: u32 = 6;   // of the land a side to a texel
+
+pub struct Pool
+{
+    lo: f32x2,
+    hi: f32x2,
+    level: f32,
+    first: u32,   // of its outline, `count` points
+    count: u32,
+    _pad: u32,
+}
+
+pub const MAX_POOLS: u32 = 16;
+pub const MAX_OUTLINE: u32 = 2048;
+
+// What the map is made from.
+pub struct Make
+{
+    grid: land.Grid,
+    texel: f32x2,     // meters
+    samples: f32x2,   // of the land to a texel
+    grade: f32,       // meters up per meter that the floor may climb
+    plain: u32,       // 1: no land; the map is level
+    pools: u32,
+    painted: u32,     // 1: something is painted on it
+    sun: f32x4,   // toward it; w: 1 over how far its way over the land is looked at (0: no shade)
+    level: f32,       // how high the mist is over the floor
+    lakes: [MAX_POOLS]Pool,
+    outline: [MAX_OUTLINE]f32x2,
+}
+
+spmd fn at_texel(p: varying i32x2) -> varying u32
+{
+    let last = bitcast(i32, SIDE) - 1;
+    return bitcast(u32, clamp(p.y, 0, last)) * SIDE + bitcast(u32, clamp(p.x, 0, last));
+}
+
+// Whether p is in an outline: how often a line from it crosses the edges.
+spmd fn in_outline(m: uniform *const Make, k: uniform u32, p: varying f32x2) -> varying bool
+{
+    let q = &m.lakes[k];
+    var odd = false;
+    var last = m.outline[q.first + q.count - 1];
+    for (i in 0..q.count)
+    {
+        let a = m.outline[q.first + i];
+        let crosses = (a.y > p.y) != (last.y > p.y);
+        let x = a.x + (last.x - a.x) * (p.y - a.y) / (last.y - a.y + 1.0e-9);
+        odd = odd != (crosses && p.x < x);
+        last = a;
+    }
+    return odd;
+}
+
+// xy: the low and the high of a texel's land.
+pub kernel low(
+    m: *const Make,
+    slots: []const u32,
+    heights: []const u16,
+    out: []f32x2,
+) grid(2) group(64, 1)
+{
+    let p = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    let from = f32x2(f32(p.x), f32(p.y)) * m.samples;
+    let step = m.samples / f32(TAPS);
+    var least = 1.0e9;
+    var most = 0.0;
+    var sum = 0.0;
+    for (k in u32(0)..TAPS * TAPS)
+    {
+        let at = from + (f32x2(f32(k % TAPS), f32(k / TAPS)) + 0.5) * step;
+        let h = land.height(&m.grid, slots, heights, i32(at.x), i32(at.y));
+        least = min(least, h);
+        most = max(most, h);
+        sum += h;
+    }
+    // (between the lowest and the mean: one ditch does not drain a field)
+    var floor_ = (least + sum / f32(TAPS * TAPS)) * 0.5;
+    let world = m.grid.origin.xz + (f32x2(f32(p.x), f32(p.y)) + 0.5) * m.texel;
+    for (k in u32(0)..m.pools)
+    {
+        let q = &m.lakes[k];
+        let near = world.x > q.lo.x && world.y > q.lo.y && world.x < q.hi.x && world.y < q.hi.y;
+        if (any(near))
+        {
+            let over = q.level - m.grid.origin.y;
+            if (near && in_outline(m, k, world)) { floor_ = max(floor_, over); }
+        }
+    }
+    scatter(out, p.y * SIDE + p.x, f32x2(floor_, max(most, floor_)));
+}
+
+// Each texel's floor is the lowest that can be reached from it climbing no more than the grade:
+// min over all places q of low(q) + grade * |p - q|. By strides that halve, as jump flooding.
+pub kernel settle(
+    m: *const Make,
+    from: []const f32x2,
+    out: []f32x2,
+    stride: u32,
+) grid(2) group(64, 1)
+{
+    let p = i32x2(
+        bitcast(i32, group_id.x * 8 + (local_id.x & 7)),
+        bitcast(i32, group_id.y * 8 + (local_id.x >> 3)),
+    );
+    let own = gather(from, at_texel(p));
+    var best = own.x;
+    let far = bitcast(i32, stride);
+    for (k in 0..9)
+    {
+        let o = i32x2(k % 3 - 1, k / 3 - 1) * far;
+        let away = length(f32x2(f32(o.x), f32(o.y)) * m.texel);
+        // (a stride past the edge would count for more than the step it is)
+        best = min(best, gather(from, at_texel(p + o)).x + away * m.grade);
+    }
+    scatter(out, at_texel(p), f32x2(best, own.y));
+}
+
+pub kernel smooth(from: []const f32x2, out: []f32x2, step: i32x2) grid(2) group(64, 1)
+{
+    let p = i32x2(
+        bitcast(i32, group_id.x * 8 + (local_id.x & 7)),
+        bitcast(i32, group_id.y * 8 + (local_id.x >> 3)),
+    );
+    let own = gather(from, at_texel(p));
+    var sum = 0.0;
+    var all = 0.0;
+    for (k in -4..5)
+    {
+        let w = exp(f32(k * k) * -0.14);
+        sum += gather(from, at_texel(p + step * k)).x * w;
+        all += w;
+    }
+    scatter(out, at_texel(p), f32x2(sum / all, own.y));
+}
+
+spmd fn high_at(from: uniform []const f32x2, at: varying f32x2) -> varying f32
+{
+    let low = f32x2(floor(at.x), floor(at.y));
+    let t = at - low;
+    let p = i32x2(i32(low.x), i32(low.y));
+    let a = gather(from, at_texel(p)).y;
+    let b = gather(from, at_texel(p + i32x2(1, 0))).y;
+    let c = gather(from, at_texel(p + i32x2(0, 1))).y;
+    let d = gather(from, at_texel(p + i32x2(1, 1))).y;
+    let top = a + (b - a) * t.x;
+    return top + (c + (d - c) * t.x - top) * t.y;
+}
+
+// Past the map's edge there is one level sea of mist, as high as the floor is along the edge on
+// the average; the map gets there over its last EDGE texels. (Repeating its edge as it is would
+// draw streaks to the horizon.)
+const EDGE: u32 = 20;
+
+pub kernel edge(floors: []const f32x2, out: []f32x2) grid(1) group(64)
+{
+    group_shared var part: [16]f32;   // per gang
+    var sum = 0.0;
+    for (k in u32(0)..SIDE / 64)
+    {
+        let i = k * 64 + local_id.x;
+        sum += gather(floors, i).x
+            + gather(floors, (SIDE - 1) * SIDE + i).x
+            + gather(floors, i * SIDE).x
+            + gather(floors, i * SIDE + SIDE - 1).x;
+    }
+    let a = reduce_add(sum);
+    if (lane_id == 0) { part[subgroup_id] = a; }
+    group_barrier();
+    if (local_id.x == 0)
+    {
+        var all = 0.0;
+        for (k in 0..64 / lane_count) { all += part[k]; }
+        scatter(out, local_id.x + 1, f32x2(all / f32(SIDE * 4), 0.0));
+    }
+}
+
+const SHADE_STEPS: u32 = 40;
+pub const NO_SHADE: f32 = -30000.0;
+
+// The map. x: the floor; y: how much mist there is (1: as the scene has it); z: the height under
+// which the land hides the sun; w: 1 / the meters over which it does.
+pub kernel finish(
+    m: *const Make,
+    lows: []const f32x2,    // as `low` left them
+    floors: []const f32x2,
+    range: []const f32x2,   // 1: `edge`
+    paint: []const u32,     // a byte a texel, 128: nothing painted
+    dst: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let p = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    var v = f32x4(0.0, 1.0, NO_SHADE, 1.0);
+    if (m.plain == 0)
+    {
+        let i = p.y * SIDE + p.x;
+        let side = min(min(p.x, p.y), min(SIDE - 1 - p.x, SIDE - 1 - p.y));
+        let inner = clamp(f32(side) / f32(EDGE), 0.0, 1.0);
+        let outer = 1.0 - inner * inner * (3.0 - 2.0 * inner);
+        v.x = gather(floors, i).x;
+        v.x += (range[1].x - v.x) * outer;
+        if (m.painted == 1)
+        {
+            // less than was there down to none; or a floor that comes up to the ground itself
+            let b = f32((gather(paint, i >> 2) >> ((i & 3) * 8)) & 255);
+            let more = clamp((b - 128.0) / 127.0, 0.0, 1.0);
+            v.x += (max(gather(lows, i).x, v.x) - v.x) * more;
+            v.y = min(b / 128.0, 1.0);
+            v.y += (1.0 - v.y) * outer;
+        }
+        if (m.sun.w > 0.0)
+        {
+            // along the way to the sun, in steps that grow
+            let flat = max(length(m.sun.xz), 1.0e-3);
+            let climb = m.sun.y / flat;
+            let dir = m.sun.xz / flat;
+            let start = max(m.texel.x, m.texel.y) * 1.5;
+            let grow = exp(log(max(1.0 / (m.sun.w * start), 1.5)) / f32(SHADE_STEPS - 1));
+            var t = start;
+            var high = NO_SHADE;
+            var from = start;
+            for (k in u32(0)..SHADE_STEPS)
+            {
+                let at = f32x2(f32(p.x), f32(p.y)) + dir * t / m.texel;
+                let inside = at.x > -1.0 && at.y > -1.0 && at.x < f32(SIDE) && at.y < f32(SIDE);
+                let h = select(inside, high_at(lows, at) - climb * t, NO_SHADE);
+                from = select(h > high, t, from);
+                high = max(high, h);
+                t *= grow;
+            }
+            v.z = select(side == 0, NO_SHADE, high);
+            // the sun is half a degree wide, and the map is coarse
+            v.w = 1.0 / (4.0 + from * 0.02 + start * climb * 0.5);
+        }
+    }
+    store(dst, p, v);
+}
+
+// The lowest and the highest floor there is mist on that one can see: over the land.
+pub kernel range(
+    m: *const Make,
+    lows: []const f32x2,
+    map: tex2d<f32x4>,
+    out: []f32x2,
+) grid(1) group(64)
+{
+    group_shared var least: [16]f32;   // per gang
+    group_shared var most: [16]f32;
+    var lo = 1.0e9;
+    var hi = -1.0e9;
+    for (k in u32(0)..SIDE * SIDE / 64)
+    {
+        let i = k * 64 + local_id.x;
+        let h = load(map, u32x2(i % SIDE, i / SIDE)).x;
+        let seen = m.plain == 1 || h + m.level * 1.8 > gather(lows, i).x;
+        lo = select(seen, min(lo, h), lo);
+        hi = select(seen, max(hi, h), hi);
+    }
+    let a = reduce_min(lo);
+    let b = reduce_max(hi);
+    if (lane_id == 0) { least[subgroup_id] = a; most[subgroup_id] = b; }
+    group_barrier();
+    if (local_id.x == 0)
+    {
+        for (k in 0..64 / lane_count) { lo = min(lo, least[k]); hi = max(hi, most[k]); }
+        scatter(out, local_id.x, f32x2(lo, hi));
+    }
+}
+
+// Two patterns that repeat: which of them shows changes slowly.
+pub kernel pattern(dst: rwtex2d<f32x2>) grid(2) group(64, 1)
+{
+    let p = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    let at = f32x3((f32x2(f32(p.x), f32(p.y)) + 0.5) / f32(PATTERN), 0.37);
+    store(dst, p, f32x2(gathered(at, 11), gathered(at, 47)));
+}
+
+spmd fn gathered(p: varying f32x3, seed: uniform u32) -> varying f32
+{
+    var sum = 0.5;
+    var part = 0.62;
+    var n: i32 = 4;
+    for (k in u32(0)..5)
+    {
+        sum += clouds.perlin(p, n, seed + k) * part;
+        part *= 0.55;
+        n *= 2;
+    }
+    return clamp(sum, 0.0, 1.0);
+}

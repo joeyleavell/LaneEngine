@@ -1,0 +1,617 @@
+// Mist that lies in valleys and on lakes, from the camera to the horizon (Lighting.mist; the
+// shaders and how they work: shaders/mist, shaders/mist_medium).
+//
+// A map over the terrain says how high the floor is that mist lies on, and where the land keeps
+// the sun from it. It is made on the GPU when the land, the sun or what is painted changes. The
+// settings that say how much mist there is are read by the shaders each frame, so a scene, a
+// game or a cutscene can move them freely: nothing is made again.
+//
+// Everything here is made when a scene first has mist and quality allows it. Without it there
+// are no passes, no images and no buffers.
+
+import std.gpu;
+import eng.render.data;
+import eng.render.frame;
+import eng.render.shaders.mist;
+import eng.terrain;
+import eng.terrain.data as land;
+import eng.water;
+
+const MIST_KERNELS: u32 = 8;
+const MIST_BUFFERS: u32 = 3;
+const MIST_TEXELS: u64 = u64(data.MIST_MAP) * u64(data.MIST_MAP);
+// A frame slot's upload: how the map is made, then what is painted on it.
+const MIST_PAINT_AT: u64 = 20480;
+const MIST_SLOT: u64 = MIST_PAINT_AT + MIST_TEXELS;
+const MIST_END: f32 = 45000.0;        // view depth: it thins out up to there
+const MIST_EXTINCTION: f32 = 0.006;   // 1/m, at an amount of 1: one sees 500 m into it
+
+struct Mists
+{
+    ready: bool,
+    failed: bool,
+    on: bool,             // this frame
+    // low, settle, smooth, finish, range, pattern, march, edge
+    kernels: [MIST_KERNELS]gpu.Pipeline,
+    draw: gpu.Pipeline,
+    repeat: gpu.Sampler,
+    map: gpu.Image,
+    pattern: gpu.Image,
+    low: gpu.Buffer,      // MIST_TEXELS f32x2
+    floors: [2]gpu.Buffer,
+    range: gpu.Buffer,    // the lowest and the highest floor; what it is past the map
+    upload: gpu.Buffer,   // MIST_SLOT per frame slot
+    baked: bool,          // the pattern
+    // what the map was made of
+    made: bool,
+    field: *terrain.Field,
+    grade: f32,
+    sun: f32x3,
+    level: f32,
+    land_changed: bool,
+    paint_changed: bool,
+    painted: bool,
+    paint: [data.MIST_MAP * data.MIST_MAP]u8,
+    // still waters, for the floor lies on them
+    pools: [mist.MAX_POOLS]mist.Pool,
+    pool_count: u32,
+    outline: [mist.MAX_OUTLINE]f32x2,
+    // the picture's
+    over: u32x2,
+    scale: u32,
+    size: u32x2,
+    seen: [2]gpu.Image,
+    far: [2]gpu.Image,
+    valid: bool,
+    clock: f32,
+    stepped: bool,
+    drift: f32x2,
+    near: bool,   // the froxels have a part of it
+    volumes: u32,
+}
+
+pub const MIST_PAINT_SIDE: u32 = data.MIST_MAP;
+pub const MIST_UNPAINTED: u8 = 128;
+
+// What is painted on the mist, a byte a texel of MIST_PAINT_SIDE squared over the terrain, rows of
+// x: 128 is as it lies by itself, down to 0 less until there is none, up to 255 it climbs up to the
+// ground there however steep that is. Empty: nothing is painted. Between frames; copied.
+pub fn set_mist_paint(r: *Renderer, paint: []const u8)
+{
+    let x = r.mist;
+    let some = len(paint) == MIST_TEXELS;
+    if (!some && !x.painted) { return; }
+    x.painted = some;
+    x.paint_changed = true;
+    if (some) { for (i in 0..MIST_TEXELS) { x.paint[i] = paint[i]; } }
+}
+
+// Mist lies on water, not on the bed under it (set_water).
+fn note_mist_water(r: *Renderer, w: *const water.Water)
+{
+    let x = r.mist;
+    x.pool_count = 0;
+    x.land_changed = true;
+    if (w == null) { return; }
+    var n: u32 = 0;
+    for (k in 0..len(w.pools))
+    {
+        let q = &w.pools[k];
+        if (x.pool_count == mist.MAX_POOLS || n + q.count > mist.MAX_OUTLINE) { break; }
+        if (q.count < 3) { continue; }
+        for (i in 0..q.count) { x.outline[n + i] = w.outline[q.first + i]; }
+        x.pools[x.pool_count] = {
+            lo = q.lo,
+            hi = q.hi,
+            level = q.level,
+            first = n,
+            count = q.count,
+            ..
+        };
+        x.pool_count += 1;
+        n += q.count;
+    }
+}
+
+fn mist_wanted(l: *const FrameLighting, volumes: u32) -> bool
+{
+    return l.mist && l.allow_mist && ((l.mist_amount > 0.0 && l.mist_level > 0.0) || volumes > 0);
+}
+
+// (one that carves, or has a material, is the froxels' alone)
+fn is_far(v: *const data.FogVolume) -> bool
+{
+    return v.material.z == 1 && v.material.x == 0 && v.center.w > 0.0;
+}
+
+// The boxes and spheres of the frame that are seen from afar.
+fn far_volumes(r: *const Renderer) -> u32
+{
+    var n: u32 = 0;
+    for (i in 0..r.fog_count)
+    {
+        if (is_far(&r.fog_volumes[i])) { n += 1; }
+    }
+    return min(n, data.MIST_VOLUMES);
+}
+
+fn mist_image(r: *Renderer, size: u32x2, format: gpu.Format, name: []const u8) -> (gpu.Image, bool)
+{
+    let (image, e) = gpu.create_image(
+        r.dev,
+        {
+            format = format,
+            usage = { sampled = 1, storage = 1, .. },
+            width = size.x,
+            height = size.y,
+            name = name,
+            ..
+        },
+    );
+    return (image, ok(r.dev, e, name));
+}
+
+fn make_mist(r: *Renderer) -> bool
+{
+    let x = r.mist;
+    x.failed = true;
+    let codes: [MIST_KERNELS][]const u32 = [
+        gpu.spirv(mist.low),
+        gpu.spirv(mist.settle),
+        gpu.spirv(mist.smooth),
+        gpu.spirv(mist.finish),
+        gpu.spirv(mist.range),
+        gpu.spirv(mist.pattern),
+        gpu.spirv(mist.march),
+        gpu.spirv(mist.edge),
+    ];
+    let infos: [MIST_KERNELS]gpu.KernelInfo = [
+        gpu.kernel_info(mist.low),
+        gpu.kernel_info(mist.settle),
+        gpu.kernel_info(mist.smooth),
+        gpu.kernel_info(mist.finish),
+        gpu.kernel_info(mist.range),
+        gpu.kernel_info(mist.pattern),
+        gpu.kernel_info(mist.march),
+        gpu.kernel_info(mist.edge),
+    ];
+    for (k in 0..MIST_KERNELS)
+    {
+        let (p, e) = gpu.create_compute_pipeline(r.dev, { code = codes[k], info = infos[k], .. });
+        if (!ok(r.dev, e, "mist")) { return false; }
+        x.kernels[k] = p;
+    }
+    gpu.check_pipeline(mist.mist_vs, mist.mist_fs);
+    let colors: [1]gpu.ColorTarget = [
+        { format = r.hdr_format, blend = true, src_color = .one, dst_color = .src_alpha, .. },
+    ];
+    let (draw, g) = gpu.create_graphics_pipeline(
+        r.dev,
+        {
+            vs = { code = gpu.spirv(mist.mist_vs), entry = gpu.stage_info(mist.mist_vs).name },
+            fs = { code = gpu.spirv(mist.mist_fs), entry = gpu.stage_info(mist.mist_fs).name },
+            colors = colors[..],
+            cull = .none,
+            name = "mist",
+            ..
+        },
+    );
+    if (!ok(r.dev, g, "mist")) { return false; }
+    x.draw = draw;
+    let (smp, s) = gpu.create_sampler(r.dev, { .. });
+    if (!ok(r.dev, s, "mist sampler")) { return false; }
+    x.repeat = smp;
+    let side = u32x2(data.MIST_MAP, data.MIST_MAP);
+    let (map, a) = mist_image(r, side, .rgba16_float, "mist map");
+    let (pattern, b) = mist_image(r, u32x2(mist.PATTERN, mist.PATTERN), .rg8_unorm, "mist pattern");
+    if (!a || !b) { return false; }
+    x.map = map;
+    x.pattern = pattern;
+    var made: [MIST_BUFFERS]gpu.Buffer = undefined;
+    for (k in 0..MIST_BUFFERS)
+    {
+        let (buffer, e) = gpu.create_buffer(
+            r.dev,
+            { size = MIST_TEXELS * 8, usage = { storage = 1, .. }, name = "mist floor", .. },
+        );
+        if (!ok(r.dev, e, "mist floor")) { return false; }
+        made[k] = buffer;
+    }
+    x.low = made[0];
+    x.floors[0] = made[1];
+    x.floors[1] = made[2];
+    let (range, c) = gpu.create_buffer(
+        r.dev,
+        { size = 16, usage = { storage = 1, .. }, name = "mist range", .. },
+    );
+    if (!ok(r.dev, c, "mist range")) { return false; }
+    x.range = range;
+    let (upload, d) = gpu.create_buffer(
+        r.dev,
+        {
+            size = MIST_SLOT * u64(data.FRAMES),
+            usage = { storage = 1, .. },
+            memory = .upload,
+            name = "mist upload",
+            ..
+        },
+    );
+    if (!ok(r.dev, d, "mist upload")) { return false; }
+    x.upload = upload;
+    x.made = false;
+    x.baked = false;
+    x.ready = true;
+    x.failed = false;
+    return true;
+}
+
+fn release_mist_images(r: *Renderer)
+{
+    let x = r.mist;
+    if (x.over.x == 0) { return; }
+    wait(r, r.submitted);
+    for (k in 0..2)
+    {
+        gpu.destroy_image(r.dev, x.seen[k]);
+        gpu.destroy_image(r.dev, x.far[k]);
+    }
+    x.over = u32x2(0, 0);
+    x.valid = false;
+}
+
+// Takes back all that mist has on the GPU: its checkbox went off, or quality's.
+fn release_mist(r: *Renderer)
+{
+    let x = r.mist;
+    if (!x.ready) { return; }
+    release_mist_images(r);
+    wait(r, r.submitted);
+    for (k in 0..MIST_KERNELS) { gpu.destroy_pipeline(r.dev, x.kernels[k]); }
+    gpu.destroy_pipeline(r.dev, x.draw);
+    gpu.destroy_sampler(r.dev, x.repeat);
+    gpu.destroy_image(r.dev, x.map);
+    gpu.destroy_image(r.dev, x.pattern);
+    gpu.destroy_buffer(r.dev, x.low);
+    gpu.destroy_buffer(r.dev, x.floors[0]);
+    gpu.destroy_buffer(r.dev, x.floors[1]);
+    gpu.destroy_buffer(r.dev, x.range);
+    gpu.destroy_buffer(r.dev, x.upload);
+    x.ready = false;
+    x.made = false;
+}
+
+// The GPU memory of the mist now, in bytes.
+pub fn mist_bytes(r: *const Renderer) -> u64
+{
+    let x = r.mist;
+    if (!x.ready) { return 0; }
+    var n = MIST_TEXELS * (8 * u64(MIST_BUFFERS) + 8) + u64(mist.PATTERN) * u64(mist.PATTERN) * 2;
+    n += x.upload.size + x.range.size;
+    if (x.over.x > 0) { n += u64(x.size.x) * u64(x.size.y) * 32; }
+    return n;
+}
+
+// Whether this frame has mist; what it needs made.
+fn ensure_mist(r: *Renderer) -> bool
+{
+    let x = r.mist;
+    let l = &r.lighting;
+    x.volumes = far_volumes(r);
+    x.on = false;
+    if (!l.mist || !l.allow_mist)
+    {
+        release_mist(r);
+        x.stepped = false;
+        return false;
+    }
+    if (!mist_wanted(l, x.volumes) || r.view_pass != null || x.failed)
+    {
+        x.valid = false;
+        return false;
+    }
+    if (!x.ready && !make_mist(r)) { return false; }
+    if (x.over.x != r.width || x.over.y != r.height || x.scale != l.mist_scale)
+    {
+        release_mist_images(r);
+        let n = l.mist_scale;
+        x.size = u32x2((r.width + n - 1) / n, (r.height + n - 1) / n);
+        for (k in 0..2)
+        {
+            let (seen, a) = mist_image(r, x.size, .rgba16_float, "mist");
+            let (far, b) = mist_image(r, x.size, .rgba16_float, "mist's distance");
+            if (!a || !b) { x.failed = true; return false; }
+            x.seen[k] = seen;
+            x.far[k] = far;
+        }
+        x.over = u32x2(r.width, r.height);
+        x.scale = n;
+        x.valid = false;
+    }
+    x.on = true;
+    return true;
+}
+
+// This frame's mist, for LightingHeader.
+fn step_mist(r: *Renderer, seconds: f32) -> data.Mist
+{
+    let x = r.mist;
+    let l = &r.lighting;
+    // The wind takes the pattern along; its speed can change without a jump. (Without a frame
+    // before it, from the clock: the same moment gives the same mist.)
+    let a = l.wind_from * 0.01745329252;
+    let blow = f32x2(-sin(a), cos(a)) * (l.wind * l.mist_drift);
+    let dt = select(x.stepped, clamp(seconds - x.clock, -1.0, 1.0), seconds);
+    let size = clamp(l.mist_patch_size, 50.0, 20000.0);
+    var to = select(x.stepped, x.drift, f32x2(0.0)) - blow * (dt / size);
+    to = f32x2(part(to.x), part(to.y));
+    x.drift = to;
+    x.clock = seconds;
+    x.stepped = true;
+    let f = r.terrain.field;
+    let has_land = has_terrain(r);
+    var corner = f32x3(0.0, l.mist_base, 0.0);
+    var inv = f32x2(0.0);
+    if (has_land)
+    {
+        corner = f.grid.origin;
+        inv = f32x2(1.0) / (f32x2(f32(f.grid.samples.x), f32(f.grid.samples.y)) * f.grid.spacing);
+    }
+    x.near = r.graph_cfg.fog;
+    let end = max(l.fog_distance, 1.0);
+    let k = trunc(u32, r.frame & 1);
+    return {
+        maps = u32x4(
+            gpu.texture(x.map),
+            r.linear_clamp,
+            gpu.texture(x.pattern),
+            gpu.sampler_index(x.repeat),
+        ),
+        image = u32x4(gpu.texture(x.seen[k]), gpu.texture(x.far[k]), x.volumes, x.scale),
+        place = f32x4(corner.x, corner.z, inv.x, inv.y),
+        shape = f32x4(
+            clamp(l.mist_amount, 0.0, 100.0) * MIST_EXTINCTION,
+            max(l.mist_level, 0.0),
+            clamp(l.mist_softness, 0.02, 1.0),
+            corner.y,
+        ),
+        ground = f32x4(
+            select(has_land, clamp(l.mist_pooling, 0.0, 1.0), 0.0),
+            l.mist_base,
+            clamp(l.mist_patches, 0.0, 1.0),
+            1.0 / size,
+        ),
+        drift = f32x4(
+            to.x,
+            to.y,
+            0.5 - 0.5 * cos(seconds * (0.02 * clamp(l.mist_drift, 0.0, 4.0))),
+            1.0 / max(r.sun_toward.y, 0.12),
+        ),
+        color = f32x4(srgb_to_linear(l.mist_color), 1.0),
+        seam = f32x4(
+            select(x.near, end * 0.55, 0.0),
+            select(x.near, 1.0 / (end * 0.45), 1.0e6),
+            select(x.near, end * 0.55, 0.0),
+            MIST_END,
+        ),
+    };
+}
+
+fn mist_slot(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    return gpu.range(r.mist.upload, u64(s) * MIST_SLOT, MIST_SLOT);
+}
+
+fn mist_header(up: gpu.Buffer) -> gpu.Buffer
+{
+    return gpu.range(up, offset_of(data.FrameUpload, lighting), size_of(data.LightingHeader));
+}
+
+// Pass mist_map: the map again, as far as something it is made of changed.
+fn record_mist_map(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer, s: u32)
+{
+    static_assert(size_of(mist.Make) <= MIST_PAINT_AT, "the frame's slot");
+    let x = r.mist;
+    let t = r.terrain;
+    let l = &r.lighting;
+    let has_land = has_terrain(r);
+    let groups = data.MIST_MAP / 8;
+    if (!x.baked)
+    {
+        sky_barrier(r, cmd, x.pattern, .discard, .general);
+        gpu.bind_pipeline(r.dev, cmd, x.kernels[5]);
+        var push = gpu.push_constants(
+            mist.pattern,
+            bitcast(rwtex2d<f32x2>, gpu.texture(x.pattern)),
+        );
+        gpu.push(r.dev, cmd, push[..]);
+        gpu.dispatch(r.dev, cmd, mist.PATTERN / 8, mist.PATTERN / 8, 1);
+        sky_barrier(r, cmd, x.pattern, .general, .read);
+        x.baked = true;
+    }
+    var field: *terrain.Field = null;
+    if (has_land) { field = t.field; }
+    let grade = clamp(l.mist_grade, 0.0, 2.0);
+    let floors = !x.made
+        || field != x.field
+        || (has_land && (x.land_changed || t.copy_count > 0 || grade != x.grade));
+    let turned = dot(x.sun, r.sun_toward) < 0.999995;
+    let again = floors || (has_land && (turned || x.paint_changed));
+    let shifted = again || l.mist_level != x.level;
+    if (!shifted) { return; }
+    let slot = mist_slot(r, s);
+    let make = gpu.range(slot, 0, size_of(mist.Make));
+    let m = &gpu.values(r.dev, make, mist.Make)[0];
+    m.plain = select(has_land, u32(0), u32(1));
+    m.painted = u32(u1(x.painted && has_land));
+    m.pools = 0;
+    m.sun = f32x4(r.sun_toward, 0.0);
+    m.level = l.mist_level;
+    if (has_land)
+    {
+        let g = &field.grid;
+        m.grid = slice(g, 1)[0];
+        m.samples = f32x2(f32(g.samples.x), f32(g.samples.y)) / f32(data.MIST_MAP);
+        m.texel = m.samples * g.spacing;
+        m.grade = grade;
+        m.pools = x.pool_count;
+        m.sun.w = 1.0 / (f32(data.MIST_MAP) * max(m.texel.x, m.texel.y));
+        for (k in 0..x.pool_count) { m.lakes[k] = x.pools[k]; }
+        for (i in 0..mist.MAX_OUTLINE) { m.outline[i] = x.outline[i]; }
+    }
+    if (again && x.painted)
+    {
+        let to = gpu.bytes(r.dev, gpu.range(slot, MIST_PAINT_AT, MIST_TEXELS));
+        for (i in 0..MIST_TEXELS) { to[i] = x.paint[i]; }
+    }
+    // (the last frame may still read what this one writes)
+    sky_memory(r, cmd);
+    if (floors && has_land)
+    {
+        gpu.bind_pipeline(r.dev, cmd, x.kernels[0]);
+        var a = gpu.push_constants(mist.low, make, t.t.slots, t.t.heights, x.low);
+        gpu.push(r.dev, cmd, a[..]);
+        gpu.dispatch(r.dev, cmd, groups, groups, 1);
+        sky_memory(r, cmd);
+        var from = x.low;
+        var to: u32 = 0;
+        gpu.bind_pipeline(r.dev, cmd, x.kernels[1]);
+        var stride = data.MIST_MAP / 2;
+        while (stride > 0)
+        {
+            var b = gpu.push_constants(mist.settle, make, from, x.floors[to], stride);
+            gpu.push(r.dev, cmd, b[..]);
+            gpu.dispatch(r.dev, cmd, groups, groups, 1);
+            sky_memory(r, cmd);
+            from = x.floors[to];
+            to = 1 - to;
+            stride /= 2;
+        }
+        // (8 strides: the last wrote floors[1])
+        gpu.bind_pipeline(r.dev, cmd, x.kernels[2]);
+        for (k in 0..2)
+        {
+            let way = select(k == 0, i32x2(1, 0), i32x2(0, 1));
+            var c = gpu.push_constants(mist.smooth, from, x.floors[to], way);
+            gpu.push(r.dev, cmd, c[..]);
+            gpu.dispatch(r.dev, cmd, groups, groups, 1);
+            sky_memory(r, cmd);
+            from = x.floors[to];
+            to = 1 - to;
+        }
+        gpu.bind_pipeline(r.dev, cmd, x.kernels[7]);
+        var f = gpu.push_constants(mist.edge, x.floors[1], x.range);
+        gpu.push(r.dev, cmd, f[..]);
+        gpu.dispatch(r.dev, cmd, 1, 1, 1);
+        sky_memory(r, cmd);
+    }
+    if (again)
+    {
+        sky_barrier(r, cmd, x.map, .discard, .general);
+        gpu.bind_pipeline(r.dev, cmd, x.kernels[3]);
+        var d = gpu.push_constants(
+            mist.finish,
+            make,
+            x.low,
+            x.floors[1],
+            x.range,
+            gpu.range(slot, MIST_PAINT_AT, MIST_TEXELS),
+            bitcast(rwtex2d<f32x4>, gpu.texture(x.map)),
+        );
+        gpu.push(r.dev, cmd, d[..]);
+        gpu.dispatch(r.dev, cmd, groups, groups, 1);
+        sky_barrier(r, cmd, x.map, .general, .read);
+    }
+    gpu.bind_pipeline(r.dev, cmd, x.kernels[4]);
+    var e = gpu.push_constants(
+        mist.range,
+        make,
+        x.low,
+        bitcast(tex2d<f32x4>, gpu.texture(x.map)),
+        x.range,
+    );
+    gpu.push(r.dev, cmd, e[..]);
+    gpu.dispatch(r.dev, cmd, 1, 1, 1);
+    sky_memory(r, cmd);
+    x.made = true;
+    x.field = field;
+    x.grade = grade;
+    x.level = l.mist_level;
+    if (again) { x.sun = r.sun_toward; x.paint_changed = false; }
+    if (floors) { x.land_changed = false; }
+}
+
+// Pass mist_march.
+fn record_mist_march(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer)
+{
+    let x = r.mist;
+    let l = &r.lighting;
+    let k = trunc(u32, r.frame & 1);
+    if (!x.valid)
+    {
+        sky_barrier(r, cmd, x.seen[1 - k], .discard, .read);
+        sky_barrier(r, cmd, x.far[1 - k], .discard, .read);
+    }
+    sky_barrier(r, cmd, x.seen[k], .discard, .general);
+    sky_barrier(r, cmd, x.far[k], .discard, .general);
+    var job = mist.Job{
+        size = x.size,
+        steps = l.mist_steps,
+        history = select(x.valid, f32(12.0), f32(0.0)),
+        frame = trunc(u32, r.frame),
+        depth = gpu.texture(target(r, .depth)),
+        stbn = gpu.texture(r.stbn),
+        last = gpu.texture(x.seen[1 - k]),
+        last_far = gpu.texture(x.far[1 - k]),
+        out = gpu.texture(x.seen[k]),
+        out_far = gpu.texture(x.far[k]),
+        ..
+    };
+    if (r.graph_cfg.clouds)
+    {
+        job.clouds = gpu.texture(r.clouds.kept[k]);
+        job.clouds_far = gpu.texture(r.clouds.age[k]);
+        job.clouds_scale = r.clouds.scale;
+    }
+    gpu.bind_pipeline(r.dev, cmd, x.kernels[6]);
+    var push = gpu.push_constants(
+        mist.march,
+        mist_header(up),
+        gpu.range(
+            up,
+            offset_of(data.FrameUpload, fog_volumes),
+            u64(data.MIST_VOLUMES) * size_of(data.FogVolume),
+        ),
+        x.range,
+        bitcast(sampler, r.linear_clamp),
+        job,
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, (x.size.x + 7) / 8, (x.size.y + 7) / 8, 1);
+    sky_barrier(r, cmd, x.seen[k], .general, .read);
+    sky_barrier(r, cmd, x.far[k], .general, .read);
+    x.valid = true;
+}
+
+// Pass mist_apply.
+fn record_mist_apply(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer)
+{
+    let x = r.mist;
+    let colors: [1]gpu.Attachment = [{ image = target(r, .hdr), load = .load, .. }];
+    gpu.begin_rendering(
+        r.dev,
+        cmd,
+        { width = r.width, height = r.height, colors = colors[..], .. },
+    );
+    gpu.set_viewport(r.dev, cmd, { width = f32(r.width), height = f32(r.height), .. });
+    gpu.set_scissor(r.dev, cmd, 0, 0, r.width, r.height);
+    gpu.bind_pipeline(r.dev, cmd, x.draw);
+    var push = gpu.push_constants(
+        mist.mist_vs,
+        mist_header(up),
+        bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+        x.size,
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.draw(r.dev, cmd, 3, 1, 0, 0);
+    gpu.end_rendering(r.dev, cmd);
+}
