@@ -31,5 +31,7 @@ Change them there, in the editor's Render Settings > Terrain, or with the editor
 | `--sun` | `noon`, `low` or `overcast` |
 | `--far near\|far\|both` | Materials only, far map only, or both (the default) |
 | `--range M`, `--far-from S` | Meters of full detail; samples a pixel from which the far map is taken |
+| `--none` | Without the terrain: what the rest of the frame costs |
+| `--edit` | A brush at work in every frame of the bench |
 | `--bake` | Bake the materials again |
 | `--validation`, `--size WxH`, `--frames N` | |

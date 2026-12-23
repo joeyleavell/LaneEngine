@@ -46,6 +46,7 @@ breach.exe --join LINK [--name Ann] [--net good|poor|terrible]
 | `<Name>.lproject`, every `.lscene` | the project, at the same relative paths |
 | `cooked\<path>.lasset` | each file asset and texture the scenes name, converted; sources are not shipped |
 | `<path>.lmat` | each material file the scenes name, as it is, with its textures in `cooked\` |
+| `<path>.lterrain`, its `.tiles\` | each terrain the scenes name, with its sculpted and painted tiles; its materials like the scenes' own |
 | `<path>.lanim` | every state machine of the project, checked first |
 | `materials\materials.dll` | the project's material library, when it builds one |
 

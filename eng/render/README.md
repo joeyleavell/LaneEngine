@@ -388,7 +388,8 @@ a vertex reads its height. A compute pass walks the quadtree from the coarsest l
 patch into four while the camera is nearer than its level's range, dropping what the frustum or the
 occlusion pyramid hides (the two passes of the occlusion culling, so the ground hides objects and
 objects hide the ground). Within a level the odd vertices slide onto the parent's as the patch
-nears the end of its range, which is why there are no cracks and nothing pops. The nearest level is
+nears the end of its range, which is why there are no cracks and nothing pops. Coarser levels
+average the heights around a vertex: taken one by one, a distant cliff turns to teeth. The nearest level is
 the terrain's own triangles, the ones physics uses.
 Mesh shaders or tessellation would bring finer triangles than the data has, which the materials'
 normal maps already show; a clipmap of rings is as cheap but has no good way to leave out what is
@@ -804,7 +805,7 @@ make targets again and wait for the GPU once, so it is not meant for every frame
 | Global illumination, if the scene wants it | off | off | on | on |
 | Reflections, if the scene wants them | off | on | on | on, traces run to the end |
 | Contact shadows, if the scene wants them | off | 28 pixels | 60 | 124 |
-| Terrain: full detail within, far map from | 96 m, 0.2 samples a pixel | 128 m, 0.28 | 160 m, 0.35 | 256 m, 0.6 |
+| Terrain: full detail within, far map from | 160 samples, 0.2 samples a pixel | 256, 0.28 | 512, 0.35 | 768, 0.6 |
 | Stochastic lights | off | off | off | off |
 | Depth of field, if the scene wants it: taps | 12 | 20 | 36 | 64 |
 | Particles: alive at most, size | 32,768, half | 65,536, half | 131,072, full | 262,144, full |
