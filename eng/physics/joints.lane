@@ -1,0 +1,508 @@
+// eng.physics: joints: two bodies, or a body and the world, held together.
+//
+//   point      a point of one stays on a point of the other; how far it may
+//              swing and twist can be limited (a ragdoll's shoulder)
+//   hinge      and they turn about one axis only, within limits, with a motor
+//   distance   two points stay between two distances (a rod, a rope)
+//
+// A joint is a row of the table with a handle. It takes a colour as contacts
+// do, from the same set of colours, and is solved in blocks of 8 of its kind
+// ahead of its colour's contacts (joint_solve.lane has the solving). Blocks
+// are laid out anew only when a joint was made, freed, woken or put to rest.
+
+import eng.collision;
+
+// A joint: a slot and a generation, as Body.
+pub packed struct Joint : u32 { slot: u20, gen: u12 }
+
+pub const NO_JOINT: Joint = Joint{ slot = 0xFFFFF, gen = 0 };
+
+pub enum JointKind : u8 { point, hinge, distance }
+
+pub const HALF_TURN: f32 = 3.14159265;
+
+// Made with point, hinge, rod or rope, then changed as wanted. Places and axes
+// are the world's, where the bodies are when the joint is added: that is where
+// its angles are 0.
+pub struct JointDesc
+{
+    kind: JointKind = .point,
+    a: Body,
+    b: Body,       // NO_BODY: held to the world
+    at: f32x3,     // the point both share; distance: a's
+    at_b: f32x3,   // distance: b's
+    axle: f32x3,   // hinge: a turns about it; point: twist is about it
+    // Hinge, point: how far a may turn (twist) in b about the axle, in radians,
+    // counter-clockwise looking against it. Distance: metres.
+    low: f32 = -HALF_TURN,
+    high: f32 = HALF_TURN,
+    swing: f32 = HALF_TURN,   // point: how far a's axle may lean from b's, in radians
+    // Hinge: the motor turns a in b at `speed` (rad/s) with at most `torque`
+    // (N m). A speed of 0 is a brake. No torque: no motor.
+    speed: f32 = 0.0,
+    torque: f32 = 0.0,
+    collide: bool = false,   // whether the two touch each other as bodies
+}
+
+pub fn point(a: Body, b: Body, at: f32x3) -> JointDesc
+{
+    return { kind = .point, a = a, b = b, at = at, at_b = at, axle = f32x3(0.0, 1.0, 0.0), .. };
+}
+
+pub fn hinge(a: Body, b: Body, at: f32x3, axle: f32x3) -> JointDesc
+{
+    return { kind = .hinge, a = a, b = b, at = at, at_b = at, axle = axle, .. };
+}
+
+// The two points keep the distance they have.
+pub fn rod(a: Body, b: Body, at_a: f32x3, at_b: f32x3) -> JointDesc
+{
+    let d = at_b - at_a;
+    let l = sqrt(dot(d, d));
+    return { kind = .distance, a = a, b = b, at = at_a, at_b = at_b, low = l, high = l, .. };
+}
+
+// The two points get no farther apart than `length`.
+pub fn rope(a: Body, b: Body, at_a: f32x3, at_b: f32x3, length: f32) -> JointDesc
+{
+    return { kind = .distance, a = a, b = b, at = at_a, at_b = at_b, low = 0.0, high = length, .. };
+}
+
+const JOINT_KINDS: u32 = 3;
+const POINT: u32 = 0;
+const HINGE: u32 = 1;
+const DISTANCE: u32 = 2;
+
+// Joint flags. The low two bits are its kind.
+const J_KIND: u32 = 3;
+const J_LIVE: u32 = 4;
+const J_FLIP: u32 = 8;     // stored a is the caller's b: stored a always moves
+const J_WORLD: u32 = 16;   // held to the world: stored b is no body
+const J_COLLIDE: u32 = 32;
+
+// A joint's rows:
+//   0   anchor in a's frame, half the limits' range; in b's, their middle
+//   1   the joint's frame in a's, turned to the limits' middle; in b's. X is the axle
+//   2   swing limit, motor speed, most torque, _; least and most distance, _, _
+//   3   last step's impulses: joint_solve.lane
+const JOINT_ROWS: u32 = 4;
+
+// ---------------------------------------------------------------------------
+// Angles, the same bits on every machine
+
+// The rotation b, then a.
+fn quat_mul(a: f32x4, b: f32x4) -> f32x4
+{
+    let v = a.xyz * b.w + b.xyz * a.w + cross(a.xyz, b.xyz);
+    return f32x4(v, a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+// A turn about X by `angle`, within a turn and a half either way.
+fn about_x(angle: f32) -> f32x4
+{
+    // An eighth of it as series, doubled three times into the half.
+    let x = angle * 0.125;
+    let q = x * x;
+    var s = x * 0.5 * (1.0 - q / 24.0 * (1.0 - q / 80.0));
+    var c = 1.0 - q / 8.0 * (1.0 - q / 48.0 * (1.0 - q / 120.0));
+    for (k in 0..u32(3))
+    {
+        let s2 = 2.0 * s * c;
+        c = 1.0 - 2.0 * s * s;
+        s = s2;
+    }
+    return f32x4(s, 0.0, 0.0, c);
+}
+
+// A frame whose X is `v`.
+fn frame_on(v: f32x3) -> f32x4
+{
+    let l2 = dot(v, v);
+    if (!(l2 > 1.0e-12)) { return f32x4(0.0, 0.0, 0.0, 1.0); }
+    let x = v / sqrt(l2);
+    // Half way between X and v; for its opposite, half a turn about Y.
+    if (x.x < -0.9999) { return f32x4(0.0, 1.0, 0.0, 0.0); }
+    return unit_quat(f32x4(0.0, -x.z, x.y, 1.0 + x.x));
+}
+
+// ---------------------------------------------------------------------------
+// The table
+
+// Adds a joint: NO_JOINT when there is no room, a body is gone, or neither
+// moves by forces. Bodies that sleep go on sleeping, unless there is a motor or
+// the other is awake.
+pub fn add_joint(w: *World, d: JointDesc) -> Joint
+{
+    let world = bitcast(u32, d.b) == bitcast(u32, NO_BODY);
+    if (!valid(w, d.a) || (!world && !valid(w, d.b))) { return NO_JOINT; }
+    var a = u32(d.a.slot);
+    var b = select(world, w.cap, u32(d.b.slot));
+    if (a == b) { return NO_JOINT; }
+    var at = d.at;
+    var at_b = select(d.kind == .distance, d.at_b, d.at);
+    var f = J_LIVE | u32(bitcast(u8, d.kind));
+    if (world) { f |= J_WORLD; }
+    if (d.collide) { f |= J_COLLIDE; }
+    if ((w.flags[a] & DYNAMIC) == 0)
+    {
+        if (world || (w.flags[b] & DYNAMIC) == 0) { return NO_JOINT; }
+        f |= J_FLIP;
+        let c = a;
+        a = b;
+        b = c;
+        let p = at;
+        at = at_b;
+        at_b = p;
+    }
+    var j: u32 = 0;
+    if (w.joint_free_count > 0)
+    {
+        w.joint_free_count -= 1;
+        j = w.joint_free[w.joint_free_count];
+    }
+    else
+    {
+        if (w.joint_high >= w.joint_cap) { return NO_JOINT; }
+        j = w.joint_high;
+        w.joint_high += 1;
+    }
+    w.jflags[j] = f;
+    w.ja[j] = a;
+    w.jb[j] = b;
+    w.jcolor[j] = NO_COLOR;
+    let r = w.jrow[j * JOINT_ROWS..];
+    for (k in 0..JOINT_ROWS) { r[k] = Row{ v = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }; }
+    let on = frame_on(d.axle);
+    let qa = quat_of(w, a);
+    let qb = quat_of(w, b);
+    put3(&r[0], 0, unturn(qa, at - get3(&w.pose[a], 0)));
+    put3(&r[0], 4, unturn(qb, at_b - get3(&w.pose[b], 0)));
+    put4(&r[1], 0, unit_quat(quat_mul(f32x4(-qa.xyz, qa.w), on)));
+    put4(&r[1], 4, unit_quat(quat_mul(f32x4(-qb.xyz, qb.w), on)));
+    r[2].v[0] = clamp(d.swing, 0.0, HALF_TURN);
+    limit(w, j, d.low, d.high);
+    motor(w, j, d.speed, d.torque);
+    link_joint(w, a, j * 2);
+    if (!world) { link_joint(w, b, j * 2 + 1); }
+    if (!world && !d.collide) { part_pair(w, a, b); }
+    // What sleeps goes on: nothing pulls yet, but for a motor. Two islands
+    // that sleep become one.
+    let both = !world && (w.flags[b] & DYNAMIC) != 0;
+    let rests = w.awake_at[a] == NONE && (!both || w.awake_at[b] == NONE) && d.torque <= 0.0;
+    if (rests)
+    {
+        if (both) { join_rings(w, a, b); }
+    }
+    else
+    {
+        wake_slot(w, a);
+        if (!world) { wake_slot(w, b); }
+        color_joint(w, j);
+    }
+    return Joint{ slot = trunc(u20, j), gen = trunc(u12, w.jgen[j]) };
+}
+
+pub fn joint_valid(w: *const World, j: Joint) -> bool
+{
+    let i = u32(j.slot);
+    return i < w.joint_high && (w.jflags[i] & J_LIVE) != 0 && w.jgen[i] == u32(j.gen);
+}
+
+// Removes a joint, as removing either of its bodies does. Both wake.
+pub fn remove_joint(w: *World, j: Joint) -> bool
+{
+    if (!joint_valid(w, j)) { return false; }
+    free_joint(w, u32(j.slot));
+    return true;
+}
+
+fn free_joint(w: *World, j: u32)
+{
+    let a = w.ja[j];
+    let b = w.jb[j];
+    let world = (w.jflags[j] & J_WORLD) != 0;
+    // Awake first: the ring of a sleeping island holds them both.
+    wake_slot(w, a);
+    if (!world) { wake_slot(w, b); }
+    uncolor_joint(w, j);
+    unlink_joint(w, a, j * 2);
+    if (!world)
+    {
+        unlink_joint(w, b, j * 2 + 1);
+        // They may touch from now on.
+        note_moved(w, a);
+        note_moved(w, b);
+    }
+    w.jflags[j] = 0;
+    w.jgen[j] = select(w.jgen[j] >= 0xFFE, u32(1), w.jgen[j] + 1);
+    w.joint_free[w.joint_free_count] = j;
+    w.joint_free_count += 1;
+}
+
+// Hinge, point: how far a may turn in b, in radians. Distance: how near and
+// how far, in metres.
+pub fn set_limits(w: *World, j: Joint, low: f32, high: f32)
+{
+    if (!joint_valid(w, j)) { return; }
+    wake_slot(w, w.ja[u32(j.slot)]);
+    limit(w, u32(j.slot), low, high);
+}
+
+// Hinge: turns a in b at `speed` rad/s with at most `torque` N m.
+pub fn set_motor(w: *World, j: Joint, speed: f32, torque: f32)
+{
+    if (!joint_valid(w, j)) { return; }
+    let r = &w.jrow[u32(j.slot) * JOINT_ROWS + 2];
+    let was = r.v[1];
+    let had = r.v[2];
+    motor(w, u32(j.slot), speed, torque);
+    // The same again wakes no one.
+    if (r.v[1] != was || r.v[2] != had) { wake_slot(w, w.ja[u32(j.slot)]); }
+}
+
+// The stored joint has the caller's a in b, or b in a: the other way round.
+fn sense(w: *const World, j: u32) -> f32
+{
+    return select((w.jflags[j] & J_FLIP) != 0, 1.0, -1.0);
+}
+
+fn limit(w: *World, j: u32, low: f32, high: f32)
+{
+    let r = w.jrow[j * JOINT_ROWS..];
+    if ((w.jflags[j] & J_KIND) == DISTANCE)
+    {
+        r[2].v[4] = max(low, 0.0);
+        r[2].v[5] = max(high, r[2].v[4]);
+        return;
+    }
+    let lo = clamp(low, -HALF_TURN, HALF_TURN);
+    let hi = clamp(high, lo, HALF_TURN);
+    let half = (hi - lo) * 0.5;
+    let middle_of = (hi + lo) * 0.5 * sense(w, j);
+    // The frame turns to the new middle, so that the solver's limits are
+    // the same both ways.
+    let q = get4(&r[1], 0);
+    put4(&r[1], 0, unit_quat(quat_mul(q, about_x(middle_of - r[0].v[7]))));
+    r[0].v[3] = half;
+    r[0].v[7] = middle_of;
+}
+
+fn motor(w: *World, j: u32, speed: f32, torque: f32)
+{
+    let r = &w.jrow[j * JOINT_ROWS + 2];
+    r.v[1] = speed * sense(w, j);
+    r.v[2] = max(torque, 0.0);
+}
+
+// How far a has turned in b about the axle since the joint was made, in
+// radians (hinge, point), or how far the two points are apart (distance).
+pub fn joint_position(w: *const World, j: Joint) -> f32
+{
+    if (!joint_valid(w, j)) { return 0.0; }
+    let i = u32(j.slot);
+    let r = w.jrow[i * JOINT_ROWS..];
+    let a = w.ja[i];
+    let b = w.jb[i];
+    let qa = quat_of(w, a);
+    let qb = quat_of(w, b);
+    if ((w.jflags[i] & J_KIND) == DISTANCE)
+    {
+        let pa = get3(&w.pose[a], 0) + turn(qa, get3(&r[0], 0));
+        let pb = get3(&w.pose[b], 0) + turn(qb, get3(&r[0], 4));
+        return sqrt(dot(pb - pa, pb - pa));
+    }
+    let fa = quat_mul(qa, get4(&r[1], 0));
+    let fb = quat_mul(qb, get4(&r[1], 4));
+    let x = fa.w * fb.x - fa.x * fb.w - fa.y * fb.z + fa.z * fb.y;
+    let c = dot(fa, fb);
+    var t = 2.0 * angle_of(abs(x), abs(c));
+    if ((x < 0.0) != (c < 0.0)) { t = -t; }
+    t += r[0].v[7];
+    if (t > HALF_TURN) { t -= 2.0 * HALF_TURN; }
+    if (t < -HALF_TURN) { t += 2.0 * HALF_TURN; }
+    return t * sense(w, i);
+}
+
+// What the joint held with in the last step: newtons (kg m/s2) at its point or
+// along its rod. For joints that break: remove it when this is too much.
+pub fn joint_force(w: *const World, j: Joint) -> f32
+{
+    if (!joint_valid(w, j) || !(w.h > 0.0)) { return 0.0; }
+    let i = u32(j.slot);
+    let r = &w.jrow[i * JOINT_ROWS + 3];
+    if ((w.jflags[i] & J_KIND) == DISTANCE) { return abs(r.v[1] - r.v[0]) / w.h; }
+    let p = get3(r, 0);
+    return sqrt(dot(p, p)) / w.h;
+}
+
+// ---------------------------------------------------------------------------
+// Where joints hang
+
+fn quat_of(w: *const World, i: u32) -> f32x4 { return get4(&w.pose[i], 4); }
+
+fn get4(r: *const Row, at: u32) -> f32x4
+{
+    return f32x4(r.v[at], r.v[at + 1], r.v[at + 2], r.v[at + 3]);
+}
+
+fn put4(r: *Row, at: u32, q: f32x4)
+{
+    put3(r, at, q.xyz);
+    r.v[at + 3] = q.w;
+}
+
+// Edges: joint * 2 + side, a list a body.
+fn link_joint(w: *World, body: u32, edge: u32)
+{
+    let head = w.jedges[body];
+    w.jnext[edge] = head;
+    w.jprev[edge] = NONE;
+    if (head != NONE) { w.jprev[head] = edge; }
+    w.jedges[body] = edge;
+}
+
+fn unlink_joint(w: *World, body: u32, edge: u32)
+{
+    let p = w.jprev[edge];
+    let n = w.jnext[edge];
+    if (p == NONE) { w.jedges[body] = n; } else { w.jnext[p] = n; }
+    if (n != NONE) { w.jprev[n] = p; }
+}
+
+// Whether a joint keeps the two from touching.
+fn joined(w: *const World, a: u32, b: u32) -> bool
+{
+    if (w.jedges[a] == NONE || w.jedges[b] == NONE) { return false; }
+    var e = w.jedges[a];
+    while (e != NONE)
+    {
+        let j = e >> 1;
+        let other = select((e & 1) == 0, w.jb[j], w.ja[j]);
+        if (other == b && (w.jflags[j] & J_COLLIDE) == 0) { return true; }
+        e = w.jnext[e];
+    }
+    return false;
+}
+
+// Ends the contact two bodies have, if they have one.
+fn part_pair(w: *World, a: u32, b: u32)
+{
+    if (!has_pair(w, pair_key(a, b))) { return; }
+    var e = w.edges[a];
+    while (e != NONE)
+    {
+        let c = e >> 1;
+        if (w.ca[c] == b || w.cb[c] == b)
+        {
+            destroy_contact(w, c);
+            return;
+        }
+        e = w.next[e];
+    }
+}
+
+// Two sleeping bodies' rings made one, if they are not.
+fn join_rings(w: *World, a: u32, b: u32)
+{
+    var k = w.isle[a];
+    while (k != a)
+    {
+        if (k == b) { return; }
+        k = w.isle[k];
+    }
+    let next = w.isle[a];
+    w.isle[a] = w.isle[b];
+    w.isle[b] = next;
+}
+
+// Gives a joint whose moving bodies are awake its colour.
+fn color_joint(w: *World, j: u32)
+{
+    if (w.jcolor[j] != NO_COLOR) { return; }
+    let a = w.ja[j];
+    let b = w.jb[j];
+    let two = (w.flags[b] & DYNAMIC) != 0;
+    if (w.awake_at[a] == NONE || (two && w.awake_at[b] == NONE)) { return; }
+    var used = w.colors[a];
+    if (two) { used |= w.colors[b]; }
+    let color = min(ctz(~used), OVERFLOW);
+    if (color < OVERFLOW)
+    {
+        let bit = u64(1) << color;
+        w.colors[a] |= bit;
+        if (two) { w.colors[b] |= bit; }
+    }
+    w.jcolor[j] = color;
+    w.joints_dirty = true;
+}
+
+fn uncolor_joint(w: *World, j: u32)
+{
+    let color = w.jcolor[j];
+    if (color == NO_COLOR) { return; }
+    w.jcolor[j] = NO_COLOR;
+    w.joints_dirty = true;
+    if (color == OVERFLOW) { return; }
+    let bit = u64(1) << color;
+    w.colors[w.ja[j]] &= ~bit;
+    if ((w.flags[w.jb[j]] & DYNAMIC) != 0) { w.colors[w.jb[j]] &= ~bit; }
+}
+
+// ---------------------------------------------------------------------------
+// Blocks
+
+// Awake joints as blocks, by colour, then those of two moving bodies first,
+// then by kind; within that by slot, so that a restored world has the same.
+fn lay_joints(w: *World)
+{
+    if (!w.joints_dirty) { return; }
+    w.joints_dirty = false;
+    var starts: [289]u32 = undefined;
+    for (k in 0..u32(289)) { starts[k] = 0; }
+    for (j in 0..w.joint_high)
+    {
+        if (w.jcolor[j] != NO_COLOR) { starts[bucket_of(w, j) + 1] += 1; }
+    }
+    for (k in 0..u32(288)) { starts[k + 1] += starts[k]; }
+    var at: [288]u32 = undefined;
+    for (k in 0..u32(288)) { at[k] = starts[k]; }
+    for (j in 0..w.joint_high)
+    {
+        if (w.jcolor[j] == NO_COLOR) { continue; }
+        let k = bucket_of(w, j);
+        w.jorder[at[k]] = j;
+        at[k] += 1;
+    }
+    var n: u32 = 0;
+    let room = trunc(u32, len(w.jblocks));
+    var held: u32 = 0;
+    for (k in 0..u32(288))
+    {
+        if (k % 6 == 0) { w.jcolor_first[k / 6] = n; }
+        let most = select(k >= OVERFLOW * 6, u32(1), W);
+        for (from in starts[k]..starts[k + 1] step most)
+        {
+            if (n >= room) { break; }
+            let b = &w.jblocks[n];
+            let count = min(starts[k + 1] - from, most);
+            for (i in 0..W)
+            {
+                b.joint.v[i] = select(i < count, w.jorder[min(from + i, w.joint_cap)], w.joint_cap);
+            }
+            b.kind = k % 3;
+            b.two = select(k % 6 < 3, u32(1), u32(0));
+            held += count;
+            n += 1;
+        }
+    }
+    w.jcolor_first[COLORS] = n;
+    w.joint_blocks = n;
+    w.stats.joints = held;
+    w.stats.joints_lost = starts[288] - held;
+}
+
+fn bucket_of(w: *const World, j: u32) -> u32
+{
+    let two = (w.flags[w.jb[j]] & DYNAMIC) != 0;
+    return w.jcolor[j] * 6 + select(two, u32(0), u32(3)) + (w.jflags[j] & J_KIND);
+}

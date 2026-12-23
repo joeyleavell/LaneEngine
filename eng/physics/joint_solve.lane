@@ -1,0 +1,655 @@
+// eng.physics: the solver's joints, 8 of a kind a block.
+//
+// As contacts (solve.lane): each substep a pass that also takes out the error,
+// then one that leaves no speed from that. A joint turns with its bodies, so
+// its arms and masses are found anew in every pass, from how far the bodies
+// have come since the step began. A joint is all but rigid: a chain must not
+// stretch with what hangs on it. Limits push only one way.
+//
+// Impulses (row 3): point, hinge: 0..2 at the point, in the world's axes, on
+// b; 3 swing, or 3 and 4 a hinge's two axes across; 5 and 6 the twist's lower
+// and upper limit; 7 the motor. Distance: 0 the least, 1 the most.
+
+struct JointBlock
+{
+    a: Idx,            // solver rows
+    b: Idx,
+    joint: Idx,
+    kind: u32,
+    two: u32,          // b moves by forces too
+    twists: u32,       // some has twist limits
+    swings: u32,
+    motors: u32,
+    pad: [3]u32,
+    ma: [8]f32,
+    mb: [8]f32,
+    ia: [6][8]f32,
+    ib: [6][8]f32,
+    ra: [3][8]f32,     // at the step's start: from each centre to the anchor
+    rb: [3][8]f32,
+    gap: [3][8]f32,    // from a's centre to b's
+    fa: [4][8]f32,     // the joint's frames
+    fb: [4][8]f32,
+    half: [8]f32,
+    swing: [8]f32,
+    speed: [8]f32,
+    torque: [8]f32,    // times a substep
+    low: [8]f32,
+    high: [8]f32,
+    got: [8][8]f32,    // impulses
+    gave: [9][8]f32,   // what they gave this substep: along, about a, about b
+}
+
+const JOINT_CHUNK: u32 = 4;     // blocks
+const JOINT_RATE: f32 = 0.25;   // the part of the error a substep takes out
+const JOINT_GIVE: f32 = 0.05;   // and what it lets go of an impulse for it: this settles chains
+const STEADY: f32 = 1.0;
+const NO_LIMIT: f32 = 3.1415;   // a range of half a turn each way is none
+
+fn joints_prepare_chunk(w: *World, chunk: u32)
+{
+    let last = min((chunk + 1) * JOINT_CHUNK, w.joint_blocks);
+    for (b in chunk * JOINT_CHUNK..last) { prepare_joints(w, &w.jblocks[b]); }
+}
+
+spmd fn joint_row_of(w: uniform *const World, body: varying u32) -> varying u32
+{
+    // The world is no body, but the filler's slot; it does not move.
+    let at = gather(w.awake_at, body);
+    return select(at == NONE || body == w.cap, w.cap + 1, at);
+}
+
+spmd fn quat_mul8(a: varying f32x4, b: varying f32x4) -> varying f32x4
+{
+    let v = a.xyz * b.w + b.xyz * a.w + cross(a.xyz, b.xyz);
+    return f32x4(v, a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+spmd fn turn8(q: varying f32x4, v: varying f32x3) -> varying f32x3
+{
+    let t = cross(q.xyz, v) * 2.0;
+    return v + t * q.w + cross(q.xyz, t);
+}
+
+// The turn a small rotation vector is (under a quarter of a turn).
+spmd fn turned_by(r: varying f32x3) -> varying f32x4
+{
+    let x2 = dot(r, r) * 0.25;
+    let sn = 0.5 * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0)));
+    let cs = 1.0 - x2 * (0.5 - x2 * (1.0 / 24.0 - x2 * (1.0 / 720.0)));
+    return f32x4(r * sn, cs);
+}
+
+spmd fn x_axis(q: varying f32x4) -> varying f32x3
+{
+    return f32x3(
+        1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+        2.0 * (q.x * q.y + q.w * q.z),
+        2.0 * (q.x * q.z - q.w * q.y),
+    );
+}
+
+spmd fn y_axis(q: varying f32x4) -> varying f32x3
+{
+    return f32x3(
+        2.0 * (q.x * q.y - q.w * q.z),
+        1.0 - 2.0 * (q.x * q.x + q.z * q.z),
+        2.0 * (q.y * q.z + q.w * q.x),
+    );
+}
+
+// The angle, 0 to a half turn, of sine s (not negative) and cosine c.
+spmd fn angle8(s: varying f32, c: varying f32) -> varying f32
+{
+    // Halved three times, then a series: angle_of's, and one more for c < 0.
+    var x = s / max(c + sqrt(c * c + s * s), 1.0e-7);
+    x = x / (1.0 + sqrt(1.0 + x * x));
+    x = x / (1.0 + sqrt(1.0 + x * x));
+    let q = x * x;
+    return 8.0 * x * (1.0 - q * (1.0 / 3.0 - q * (0.2 - q * (1.0 / 7.0 - q / 9.0))));
+}
+
+// How far b's frame is turned in a's about the axle, a half turn at most.
+spmd fn twist_of(fa: varying f32x4, fb: varying f32x4) -> varying f32
+{
+    let x = fa.w * fb.x - fa.x * fb.w - fa.y * fb.z + fa.z * fb.y;
+    let c = dot(fa, fb);
+    let t = 2.0 * angle8(abs(x), abs(c));
+    return select((x < 0.0) != (c < 0.0), -t, t);
+}
+
+// What an angular speed about it is a speed of twist.
+spmd fn twist_axis(ua: varying f32x3, ub: varying f32x3) -> varying f32x3
+{
+    return (ua + ub) * (1.0 / max(1.0 + dot(ua, ub), 0.05));
+}
+
+// The inverse of an inertia with `s` more about every axis, from its inverse.
+spmd fn steadied(m: varying Sym, s: varying f32) -> varying Sym
+{
+    // (1 + s m) inverse, times m: both are symmetric, and so is this.
+    let a = 1.0 + s * m.xx;
+    let b = 1.0 + s * m.yy;
+    let c = 1.0 + s * m.zz;
+    let d = s * m.xy;
+    let e = s * m.xz;
+    let f = s * m.yz;
+    let xx = b * c - f * f;
+    let xy = e * f - d * c;
+    let xz = d * f - e * b;
+    let yy = a * c - e * e;
+    let yz = d * e - a * f;
+    let zz = a * b - d * d;
+    let inv = 1.0 / (a * xx + d * xy + e * xz);
+    return {
+        xx = (xx * m.xx + xy * m.xy + xz * m.xz) * inv,
+        yy = (xy * m.xy + yy * m.yy + yz * m.yz) * inv,
+        zz = (xz * m.xz + yz * m.yz + zz * m.zz) * inv,
+        xy = (xx * m.xy + xy * m.yy + xz * m.yz) * inv,
+        xz = (xx * m.xz + xy * m.yz + xz * m.zz) * inv,
+        yz = (xy * m.xz + yy * m.yz + yz * m.zz) * inv,
+    };
+}
+
+spmd fn prepare_joints(w: uniform *World, b: uniform *JointBlock)
+{
+    foreach (k in 0..W)
+    {
+        let j = b.joint.v[k];
+        b.a.v[k] = joint_row_of(w, gather(w.ja, j));
+        b.b.v[k] = joint_row_of(w, gather(w.jb, j));
+        if (j == w.joint_cap)
+        {
+            b.a.v[k] = w.cap;
+            b.b.v[k] = w.cap;
+        }
+    }
+    var sa: uniform Idx = undefined;
+    var sb: uniform Idx = undefined;
+    for (k in 0..W)
+    {
+        sa.v[k] = w.ja[b.joint.v[k]];
+        sb.v[k] = w.jb[b.joint.v[k]];
+    }
+    var twists: uniform bool = false;
+    var swings: uniform bool = false;
+    var motors: uniform bool = false;
+    foreach (k in 0..W)
+    {
+        let r0 = load8(w.jrow, &b.joint, JOINT_ROWS, 0, k);
+        let r1 = load8(w.jrow, &b.joint, JOINT_ROWS, 1, k);
+        let r2 = load8(w.jrow, &b.joint, JOINT_ROWS, 2, k);
+        let r3 = load8(w.jrow, &b.joint, JOINT_ROWS, 3, k);
+        let pa = load8(w.pose, &sa, 1, 0, k);
+        let pb = load8(w.pose, &sb, 1, 0, k);
+        let ja = load8(w.inertia, &b.a, 1, 0, k);
+        let jb = load8(w.inertia, &b.b, 1, 0, k);
+        let qa = f32x4(pa.e, pa.f, pa.g, pa.h);
+        let qb = f32x4(pb.e, pb.f, pb.g, pb.h);
+        let ra = turn8(qa, f32x3(r0.a, r0.b, r0.c));
+        let rb = turn8(qb, f32x3(r0.e, r0.f, r0.g));
+        let fa = quat_mul8(qa, f32x4(r1.a, r1.b, r1.c, r1.d));
+        let fb = quat_mul8(qb, f32x4(r1.e, r1.f, r1.g, r1.h));
+        // What the joint pulled with swings the body about its centre, faster
+        // the lighter it is: too fast for a substep to follow, it would blow up.
+        // Its inertia counts for more, as much as keeps that slow enough.
+        let pull = f32x3(r3.a, r3.b, r3.c);
+        let tight = STEADY * w.h * sqrt(dot(pull, pull));
+        let ia = steadied(sym_of(ja), tight * sqrt(dot(ra, ra)));
+        let ib = steadied(sym_of(jb), tight * sqrt(dot(rb, rb)));
+        b.ma[k] = ja.g;
+        b.mb[k] = jb.g;
+        b.ia[0][k] = ia.xx;
+        b.ia[1][k] = ia.yy;
+        b.ia[2][k] = ia.zz;
+        b.ia[3][k] = ia.xy;
+        b.ia[4][k] = ia.xz;
+        b.ia[5][k] = ia.yz;
+        b.ib[0][k] = ib.xx;
+        b.ib[1][k] = ib.yy;
+        b.ib[2][k] = ib.zz;
+        b.ib[3][k] = ib.xy;
+        b.ib[4][k] = ib.xz;
+        b.ib[5][k] = ib.yz;
+        b.ra[0][k] = ra.x;
+        b.ra[1][k] = ra.y;
+        b.ra[2][k] = ra.z;
+        b.rb[0][k] = rb.x;
+        b.rb[1][k] = rb.y;
+        b.rb[2][k] = rb.z;
+        b.gap[0][k] = pb.a - pa.a;
+        b.gap[1][k] = pb.b - pa.b;
+        b.gap[2][k] = pb.c - pa.c;
+        b.fa[0][k] = fa.x;
+        b.fa[1][k] = fa.y;
+        b.fa[2][k] = fa.z;
+        b.fa[3][k] = fa.w;
+        b.fb[0][k] = fb.x;
+        b.fb[1][k] = fb.y;
+        b.fb[2][k] = fb.z;
+        b.fb[3][k] = fb.w;
+        let on = b.joint.v[k] != w.joint_cap;
+        b.half[k] = r0.d;
+        b.swing[k] = r2.a;
+        b.speed[k] = r2.b;
+        b.torque[k] = r2.c * w.h;
+        b.low[k] = r2.e;
+        b.high[k] = r2.f;
+        twists = twists || any(on && r0.d < NO_LIMIT);
+        swings = swings || any(on && r2.a < NO_LIMIT);
+        motors = motors || any(on && r2.c > 0.0);
+        b.got[0][k] = r3.a;
+        b.got[1][k] = r3.b;
+        b.got[2][k] = r3.c;
+        b.got[3][k] = r3.d;
+        b.got[4][k] = r3.e;
+        b.got[5][k] = r3.f;
+        b.got[6][k] = r3.g;
+        b.got[7][k] = r3.h;
+        for (i in 0..u32(9)) { b.gave[i][k] = 0.0; }
+    }
+    b.twists = select(twists && b.kind != DISTANCE, u32(1), u32(0));
+    b.swings = select(swings && b.kind == POINT, u32(1), u32(0));
+    b.motors = select(motors && b.kind == HINGE, u32(1), u32(0));
+}
+
+fn solve_joint_chunk(w: *World, color: u32, chunk: u32, pass: u32)
+{
+    let first = w.jcolor_first[color] + chunk * JOINT_CHUNK;
+    let last = min(first + JOINT_CHUNK, w.jcolor_first[color + 1]);
+    for (i in first..last)
+    {
+        let b = &w.jblocks[i];
+        switch (b.kind)
+        {
+            case POINT: { solve_joints(POINT, w, b, pass); }
+            case HINGE: { solve_joints(HINGE, w, b, pass); }
+            default: { solve_joints(DISTANCE, w, b, pass); }
+        }
+    }
+}
+
+// A joint's point: the levers to it, and the impulse that stops a speed there.
+struct Hold
+{
+    ia: Sym,
+    ib: Sym,
+    ra: f32x3,
+    rb: f32x3,
+    x: f32x3,
+    y: f32x3,
+    z: f32x3,
+}
+
+// What a unit of torque between the two does while the point holds: the
+// impulse there, and the change of either's spin.
+struct Lever
+{
+    f: f32x3,
+    a: f32x3,
+    b: f32x3,
+}
+
+spmd fn held(h: varying Hold, v: varying f32x3) -> varying f32x3
+{
+    return f32x3(dot(h.x, v), dot(h.y, v), dot(h.z, v));
+}
+
+spmd fn lever_of(h: varying Hold, u: varying f32x3) -> varying Lever
+{
+    let f = held(h, cross(mul(h.ib, u), h.rb) + cross(mul(h.ia, u), h.ra));
+    return { f = f, a = -mul(h.ia, u + cross(h.ra, f)), b = mul(h.ib, u + cross(h.rb, f)) };
+}
+
+// The new impulse of a row that only pushes, and only when its gap is used
+// up: `v` is how fast the gap grows.
+spmd fn one_way(
+    old: varying f32,
+    mass8: varying f32,
+    v: varying f32,
+    gap: varying f32,
+    ih: uniform f32,
+    rate: uniform f32,
+    give: uniform f32,
+) -> varying f32
+{
+    let apart = gap > 0.0;
+    let k = select(apart, 0.0, give);
+    let bias = gap * select(apart, ih, rate);
+    return max(old - mass8 * (v + bias) * (1.0 - k) - old * k, 0.0);
+}
+
+// One pass over a block. WARM and SOLVE start from the impulses found last:
+// a substep begins with what they did then already in the velocities
+// (velocities_of), but the joint has turned since, so what they do now is put
+// in its place. Without that a pendulum gains speed. Then the point, and each
+// row in turn that turns the two about it.
+spmd fn solve_joints(
+    comptime kind: u32,
+    w: uniform *World,
+    b: uniform *JointBlock,
+    pass: uniform u32,
+)
+{
+    let ih = 1.0 / w.h;
+    let rate = select(pass == SOLVE, JOINT_RATE * ih, 0.0);
+    let give = select(pass == SOLVE, JOINT_GIVE, 0.0);
+    foreach (k in 0..W)
+    {
+        let va8 = load8(w.vel, &b.a, 1, 0, k);
+        let vb8 = load8(w.vel, &b.b, 1, 0, k);
+        let da = load8(w.delta, &b.a, 1, 0, k);
+        let db = load8(w.delta, &b.b, 1, 0, k);
+        var va = f32x3(va8.a, va8.b, va8.c);
+        var wa = f32x3(va8.e, va8.f, va8.g);
+        var vb = f32x3(vb8.a, vb8.b, vb8.c);
+        var wb = f32x3(vb8.e, vb8.f, vb8.g);
+        let ma = b.ma[k];
+        let mb = b.mb[k];
+        let ia = Sym{
+            xx = b.ia[0][k],
+            yy = b.ia[1][k],
+            zz = b.ia[2][k],
+            xy = b.ia[3][k],
+            xz = b.ia[4][k],
+            yz = b.ia[5][k],
+        };
+        let ib = Sym{
+            xx = b.ib[0][k],
+            yy = b.ib[1][k],
+            zz = b.ib[2][k],
+            xy = b.ib[3][k],
+            xz = b.ib[4][k],
+            yz = b.ib[5][k],
+        };
+        let ta = turned_by(f32x3(da.e, da.f, da.g));
+        let tb = turned_by(f32x3(db.e, db.f, db.g));
+        let ra = turn8(ta, f32x3(b.ra[0][k], b.ra[1][k], b.ra[2][k]));
+        let rb = turn8(tb, f32x3(b.rb[0][k], b.rb[1][k], b.rb[2][k]));
+        let apart = f32x3(b.gap[0][k], b.gap[1][k], b.gap[2][k])
+            + (f32x3(db.a, db.b, db.c) - f32x3(da.a, da.b, da.c))
+            + rb
+            - ra;
+        // The rows' directions, where the joint is now.
+        let far = sqrt(dot(apart, apart));
+        let n = unit_or(apart, f32x3(0.0, 1.0, 0.0));
+        var ua = f32x3(0.0);
+        var ub = f32x3(0.0);
+        var up = f32x3(0.0);
+        var uq = f32x3(0.0);
+        var twist_on = f32x3(0.0);
+        var twist_now: varying f32 = 0.0;
+        var lean: varying f32 = 0.0;
+        // All its impulses: along the point's, and about the frame's axes.
+        var f = f32x3(b.got[0][k], b.got[1][k], b.got[2][k]);
+        var t = f32x3(0.0);
+        comptime if (kind == DISTANCE)
+        {
+            f = n * (b.got[0][k] - b.got[1][k]);
+        }
+        else
+        {
+            let fa = quat_mul8(ta, f32x4(b.fa[0][k], b.fa[1][k], b.fa[2][k], b.fa[3][k]));
+            let fb = quat_mul8(tb, f32x4(b.fb[0][k], b.fb[1][k], b.fb[2][k], b.fb[3][k]));
+            ua = x_axis(fa);
+            ub = x_axis(fb);
+            up = y_axis(fa);
+            uq = cross(ua, up);
+            if (b.twists != 0)
+            {
+                twist_on = twist_axis(ua, ub);
+                twist_now = twist_of(fa, fb);
+                t += twist_on * (b.got[5][k] - b.got[6][k]);
+            }
+            comptime if (kind == HINGE)
+            {
+                t += ua * b.got[7][k] + up * b.got[3][k] + uq * b.got[4][k];
+            }
+            else
+            {
+                if (b.swings != 0)
+                {
+                    // Straight, or folded right over: any axis across will do.
+                    let c = cross(ua, ub);
+                    let s = sqrt(dot(c, c));
+                    lean = angle8(s, dot(ua, ub));
+                    up = select(s > 1.0e-6, c * (1.0 / max(s, 1.0e-6)), up);
+                    t -= up * b.got[3][k];
+                }
+            }
+        }
+        if (pass != RELAX)
+        {
+            let la = cross(ra, f) + t;
+            let lb = cross(rb, f) + t;
+            let p = f - f32x3(b.gave[0][k], b.gave[1][k], b.gave[2][k]);
+            va -= p * ma;
+            vb += p * mb;
+            wa -= mul(ia, la - f32x3(b.gave[3][k], b.gave[4][k], b.gave[5][k]));
+            wb += mul(ib, lb - f32x3(b.gave[6][k], b.gave[7][k], b.gave[8][k]));
+            b.gave[0][k] = f.x;
+            b.gave[1][k] = f.y;
+            b.gave[2][k] = f.z;
+            b.gave[3][k] = la.x;
+            b.gave[4][k] = la.y;
+            b.gave[5][k] = la.z;
+            b.gave[6][k] = lb.x;
+            b.gave[7][k] = lb.y;
+            b.gave[8][k] = lb.z;
+        }
+        if (pass != WARM)
+        {
+            f = f32x3(0.0);
+            t = f32x3(0.0);
+            comptime if (kind == DISTANCE)
+            {
+                let la = cross(ra, n);
+                let lb = cross(rb, n);
+                let km = ma + mb + dot(la, mul(ia, la)) + dot(lb, mul(ib, lb));
+                let em = select(km > 0.0, 1.0 / max(km, 1.0e-20), 0.0);
+                var vn = dot(n, vb - va) + dot(lb, wb) - dot(la, wa);
+                let c0 = far - b.low[k];
+                let c1 = b.high[k] - far;
+                let g0 = b.got[0][k];
+                let g1 = b.got[1][k];
+                let h0 = one_way(g0, em, vn, c0, ih, rate, give);
+                vn += (h0 - g0) * km;
+                let h1 = one_way(g1, em, -vn, c1, ih, rate, give);
+                b.got[0][k] = h0;
+                b.got[1][k] = h1;
+                f = n * ((h0 - g0) - (h1 - g1));
+            }
+            else
+            {
+                // The point. How it answers an impulse, column by column.
+                let x = f32x3(1.0, 0.0, 0.0);
+                let y = f32x3(0.0, 1.0, 0.0);
+                let z = f32x3(0.0, 0.0, 1.0);
+                let kx = answer(ia, ra, x) + answer(ib, rb, x) + x * (ma + mb);
+                let ky = answer(ia, ra, y) + answer(ib, rb, y) + y * (ma + mb);
+                let kz = answer(ia, ra, z) + answer(ib, rb, z) + z * (ma + mb);
+                let c = cross(ky, kz);
+                let det = dot(kx, c);
+                let inv = select(det > 0.0, -1.0 / max(det, 1.0e-30), 0.0);
+                let hold = Hold{
+                    ia = ia,
+                    ib = ib,
+                    ra = ra,
+                    rb = rb,
+                    x = c * inv,
+                    y = cross(kz, kx) * inv,
+                    z = cross(kx, ky) * inv,
+                };
+                let e = apart * rate + (vb + cross(wb, rb)) - (va + cross(wa, ra));
+                f = held(hold, e) * (1.0 - give);
+                f -= f32x3(b.got[0][k], b.got[1][k], b.got[2][k]) * give;
+                wa -= mul(ia, cross(ra, f));
+                wb += mul(ib, cross(rb, f));
+                // The turns. The point is held through each: solved apart, a door
+                // at its limit would go on for its mass at the hinge.
+                comptime if (kind == HINGE)
+                {
+                    // The axles' error, across a's.
+                    let p = lever_of(hold, up);
+                    let q = lever_of(hold, uq);
+                    let g = cross(ua, ub) * rate + (wb - wa);
+                    let e1 = dot(g, up);
+                    let e2 = dot(g, uq);
+                    let k11 = dot(up, p.b - p.a);
+                    let k12 = dot(uq, p.b - p.a);
+                    let k22 = dot(uq, q.b - q.a);
+                    let d2 = k11 * k22 - k12 * k12;
+                    let i2 = select(d2 > 0.0, -1.0 / max(d2, 1.0e-30), 0.0) * (1.0 - give);
+                    let h1 = (k22 * e1 - k12 * e2) * i2 - b.got[3][k] * give;
+                    let h2 = (k11 * e2 - k12 * e1) * i2 - b.got[4][k] * give;
+                    b.got[3][k] += h1;
+                    b.got[4][k] += h2;
+                    wa += p.a * h1 + q.a * h2;
+                    wb += p.b * h1 + q.b * h2;
+                    f += p.f * h1 + q.f * h2;
+                    t += up * h1 + uq * h2;
+                    if (b.motors != 0)
+                    {
+                        let m = lever_of(hold, ua);
+                        let km = dot(ua, m.b - m.a);
+                        let g7 = b.got[7][k];
+                        let top = b.torque[k];
+                        let off = (dot(ua, wb - wa) - b.speed[k]) / max(km, 1.0e-20);
+                        let now = clamp(g7 - off, -top, top);
+                        b.got[7][k] = now;
+                        wa += m.a * (now - g7);
+                        wb += m.b * (now - g7);
+                        f += m.f * (now - g7);
+                        t += ua * (now - g7);
+                    }
+                }
+                if (b.twists != 0)
+                {
+                    let m = lever_of(hold, twist_on);
+                    let km = dot(twist_on, m.b - m.a);
+                    let on = b.half[k] < NO_LIMIT;
+                    let em = select(on && km > 0.0, 1.0 / max(km, 1.0e-20), 0.0);
+                    var vn = dot(twist_on, wb - wa);
+                    let c0 = b.half[k] + twist_now;
+                    let c1 = b.half[k] - twist_now;
+                    let g0 = b.got[5][k];
+                    let g1 = b.got[6][k];
+                    let h0 = one_way(g0, em, vn, c0, ih, rate, give);
+                    vn += (h0 - g0) * km;
+                    let h1 = one_way(g1, em, -vn, c1, ih, rate, give);
+                    b.got[5][k] = h0;
+                    b.got[6][k] = h1;
+                    let d = (h0 - g0) - (h1 - g1);
+                    wa += m.a * d;
+                    wb += m.b * d;
+                    f += m.f * d;
+                    t += twist_on * d;
+                }
+                comptime if (kind == POINT)
+                {
+                    if (b.swings != 0)
+                    {
+                        let m = lever_of(hold, up);
+                        let km = dot(up, m.b - m.a);
+                        let g3 = b.got[3][k];
+                        let gap = b.swing[k] - lean;
+                        let on = b.swing[k] < NO_LIMIT;
+                        let em = select(on && km > 0.0, 1.0 / max(km, 1.0e-20), 0.0);
+                        let now = one_way(g3, em, dot(up, wa - wb), gap, ih, rate, give);
+                        b.got[3][k] = now;
+                        let d = g3 - now;
+                        wa += m.a * d;
+                        wb += m.b * d;
+                        f += m.f * d;
+                        t += up * d;
+                    }
+                }
+                b.got[0][k] += f.x;
+                b.got[1][k] += f.y;
+                b.got[2][k] += f.z;
+            }
+            let la = cross(ra, f);
+            let lb = cross(rb, f);
+            va -= f * ma;
+            vb += f * mb;
+            comptime if (kind == DISTANCE)
+            {
+                wa -= mul(ia, la);
+                wb += mul(ib, lb);
+            }
+            b.gave[0][k] += f.x;
+            b.gave[1][k] += f.y;
+            b.gave[2][k] += f.z;
+            b.gave[3][k] += la.x + t.x;
+            b.gave[4][k] += la.y + t.y;
+            b.gave[5][k] += la.z + t.z;
+            b.gave[6][k] += lb.x + t.x;
+            b.gave[7][k] += lb.y + t.y;
+            b.gave[8][k] += lb.z + t.z;
+        }
+        store8(
+            w.vel,
+            &b.a,
+            1,
+            0,
+            k,
+            { a = va.x, b = va.y, c = va.z, d = va8.d, e = wa.x, f = wa.y, g = wa.z, h = va8.h },
+        );
+        if (b.two != 0)
+        {
+            store8(
+                w.vel,
+                &b.b,
+                1,
+                0,
+                k,
+                {
+                    a = vb.x,
+                    b = vb.y,
+                    c = vb.z,
+                    d = vb8.d,
+                    e = wb.x,
+                    f = wb.y,
+                    g = wb.z,
+                    h = vb8.h,
+                },
+            );
+        }
+    }
+}
+
+// How the point at r of a body moves for an impulse d there, by turning.
+spmd fn answer(i: varying Sym, r: varying f32x3, d: varying f32x3) -> varying f32x3
+{
+    return cross(mul(i, cross(r, d)), r);
+}
+
+fn joints_store_chunk(w: *World, chunk: u32)
+{
+    let last = min((chunk + 1) * JOINT_CHUNK, w.joint_blocks);
+    for (b in chunk * JOINT_CHUNK..last) { store_joints(w, &w.jblocks[b]); }
+}
+
+spmd fn store_joints(w: uniform *World, b: uniform *JointBlock)
+{
+    foreach (k in 0..W)
+    {
+        store8(
+            w.jrow,
+            &b.joint,
+            JOINT_ROWS,
+            3,
+            k,
+            {
+                a = b.got[0][k],
+                b = b.got[1][k],
+                c = b.got[2][k],
+                d = b.got[3][k],
+                e = b.got[4][k],
+                f = b.got[5][k],
+                g = b.got[6][k],
+                h = b.got[7][k],
+            },
+        );
+    }
+}
