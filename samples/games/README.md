@@ -8,6 +8,7 @@ Games bundled with LaneEngine. Each folder is a Lane project of its own, outside
 | [spin](spin/README.md) | The smallest game behind eng.game: one component, posing scene entities |
 | [stroll](stroll/README.md) | An animated character to walk about: a Mixamo-style FBX character and clips, crossfades from game code, animators that play by themselves |
 | [parade](parade/README.md) | A character steered by a state machine in a text file: walking, running, jumping, stairs and ramps, aiming over the legs; and a crowd of a thousand with one each |
+| [throng](throng/README.md) | A crowd at home in a level: people who find their way through doors, up stairs and ramps, over gaps and off ledges, round each other, carts, crates and the player (eng.nav), each with a state machine |
 | [tumble](tumble/README.md) | Rigid bodies: stacks, a wall and a pile to knock over, a character that pushes crates and rides a lift, balls to throw |
 | [breach](breach/README.md) | Breach: an AI-built first-person shooter. A rifle with layered recoil, ADS and a red dot, drones and bolts as eng.table rows in SIMD passes and eng.collision batch sweeps, eng.synth sounds, mouse look, built for up to 8 players (a server and clients through packets), and agent play scripts that measure its feel |
 | [prism](prism/README.md) | Prism Relay: an AI-built light puzzle on eng.collision raycasts, eng.procgen art and custom surface, volume and post materials |
