@@ -68,6 +68,11 @@ loud as the others'.
 give parts a `stem`, choose with `e.stems` (a bit each) and pass the full piece's `e.gain` as
 `fixed_gain`, so the stems add up to it.
 
+Since nobody listens while it renders: after `perform`, `e.parts[k].rough` says for how long and
+where a bowed part did not speak (choked or split into its octave). `e.even` (0.25) is how much
+quiet stretches come up and loud ones down over several seconds; `e.warmth` and `e.air` tilt the
+whole. `e.parts[k].shift` moves what is written next by semitones.
+
 The bytes depend only on the text and the seed, not on the number of threads. Unlike the rest
 of `eng.synth` they are not promised to be the same on every build of the compiler.
 
