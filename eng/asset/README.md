@@ -50,7 +50,7 @@ Little-endian. A header, a section table right after it, then sections, each at 
 | 44 | u32 | mesh_count | |
 | 48 | u32 | material_count | |
 | 52 | u32 | instance_count | |
-| 56 | u32 | flags | 0 |
+| 56 | u32 | triangles | of the full meshes (`index_count` has their LODs' too) |
 | 60 | u32 | texture_count | records in the textures section; 0: the file has no textures section |
 | 64 | f32 × 4 | bounds | every instance's bounds in the asset's space: center xyz, half-diagonal (a viewer frames the camera with it) |
 
@@ -100,7 +100,7 @@ The first three are the renderer's vertex and index streams byte for byte (`eng.
 | 12 | u32 | vertex_count | 1..65536 |
 | 16 | f32 × 4 | bounds | object space: the AABB's center and half-diagonal. The renderer's culling sphere, and the cube positions are quantized in |
 | 32 | u32 | material | the primitive's material, in the materials section |
-| 36 | u32 | lod_count | 1..4 (the converter writes 1) |
+| 36 | u32 | lod_count | 1..4 (as many as simplification made, and the full mesh) |
 | 40 | u32 | skin | the skin that moves it + 1, 0: static |
 | 44 | u32 | first_weight | skinned: vertex 0's in the weights section |
 | 48 | `data.Lod` × 4 | lods | each 12 bytes: first_index (u32, in the index section), index_count (u32), error (f32: object-space geometric error; 0 for LOD 0). Entries past lod_count are zero |
@@ -193,7 +193,10 @@ A `.glb` (one JSON chunk, one BIN chunk; buffers with a `uri` are refused). It r
 - **Bounds** come from `POSITION`'s `min`/`max` (which glTF requires), else from the positions; a piece of a split primitive keeps the primitive's.
 - **Normals.** Missing normals are computed: every triangle's area-weighted normal added to its corners (smooth across shared vertices; a non-indexed primitive gets flat faces). Missing UVs are 0.
 - **Instances.** One per mesh piece per node with a mesh, walking the default scene's hierarchy (else every root node) and multiplying world matrices (`matrix`, or translation · rotation · scale). A world matrix becomes position, rotation and a uniform scale: **the largest axis's scale, so non-uniform scale is approximated**, and a mirroring matrix loses its mirror. A file with no nodes gets one instance per mesh at the origin.
-- **LODs**: one per mesh (the full mesh, error 0). Simplification comes later; the table has room for four.
+- **LODs** (`eng.asset.simplify`): up to three below the full mesh, each at most a quarter of the last one's triangles, or as few as its shape allows (one that saves less than 30% is not kept; meshes under 32 triangles have none). They are index lists over the mesh's own vertices, right after its indices, so they add at most about a third to the indices and no vertices.
+  - It collapses edges, cheapest first by quadric error (position, plus normal, UV and bones). A collapse never opens a hole, folds a sheet, turns a triangle over or removes the last of a separate piece. A border only slides along itself. UV seams and hard edges hold: a vertex only becomes one on its own side of the seam. Points where meshes of one object meet (material borders, a split primitive's pieces) do not move at all, so no gap opens between two that show different LODs.
+  - A LOD's error is measured, not estimated: every vertex of the full mesh against the surface left. It is the farthest one's distance, or, if more, what 19 of 20 are off by with the slide of their texture and the turn of their normal counted a third (`SLIDE`), and a vertex that follows other bones. The culling pass shows a LOD where that is under the view's error in pixels (`Settings.lod_error_px`).
+  - One mesh is one workgroup, so an asset with one huge mesh uses one thread for it. `assetc --lods` lists every mesh's. Boxes and other shapes with nothing to spare keep only the full mesh.
 
 ### Textures
 

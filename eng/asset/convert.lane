@@ -4,8 +4,9 @@
 //   plan     every primitive becomes one or more meshes of at most
 //            data.MAX_MESH_VERTICES vertices; the file's size is known
 //   encode   two kernels on every core write the vertex and index sections
-//            straight into the file: positions quantized, normals folded,
+//            into the streams: positions quantized, normals folded,
 //            UVs as half floats, indices as u16
+//   lods     each mesh's coarser levels of detail, by edge collapse (eng.asset.simplify)
 //   finish   mesh records, materials, instances (from the node hierarchy),
 //            the header and the section table
 //   textures the images materials use: decoded, mip-mapped and compressed to
@@ -22,6 +23,7 @@ import eng.render.data;
 import eng.anim;
 import eng.asset.fbx;
 import eng.asset.gltf;
+import eng.asset.simplify;
 
 pub struct Stats
 {
@@ -31,11 +33,14 @@ pub struct Stats
     parse_ns: u64,                 // glb chunks, JSON, glTF tables
     plan_ns: u64,                  // streams, pieces, splitting, computed normals
     encode_ns: u64,                // the vertex and index kernels
+    lod_ns: u64,                   // the meshes' LODs
     finish_ns: u64,                // records, instances, header
     hash_ns: u64,                  // the source hash, for the cache
     total_ns: u64,
     vertices: u32,
     indices: u32,
+    triangles: u32,                // of the full meshes, and of each LOD (a mesh without: its last)
+    lod_triangles: [3]u32,
     meshes: u32,
     materials: u32,
     instances: u32,
@@ -637,6 +642,11 @@ spmd fn copy_u32(dst: uniform []u32, src: uniform []const u32)
 }
 
 // 0, 1, 2, ...: a non-indexed primitive's corners.
+spmd fn copy_u16(dst: uniform []u16, src: uniform []const u16)
+{
+    foreach (i in 0..trunc(u32, len(src))) { dst[i] = src[i]; }
+}
+
 spmd fn sequence(dst: uniform []u32)
 {
     foreach (i in 0..trunc(u32, len(dst))) { dst[i] = i; }
@@ -909,6 +919,135 @@ fn bounds_of_stream(bin: []const u8, s: gltf.Stream) -> f32x4
     return data.bounds_of(lo, hi);
 }
 
+// Every mesh's LODs, before the file has a place for them.
+struct Lods
+{
+    jobs: []simplify.Job,   // a mesh each
+    out: []u16,
+    first: []u32,   // where each mesh's indices start in the file: the full mesh's, its LODs'
+    indices: u32,           // the file's, in all (every mesh's start even)
+}
+
+fn make_lods(
+    arena: *mem.Arena,
+    pool: *cpu.Pool,
+    g: *const gltf.Gltf,
+    plan: *const Plan,
+    rig: *const Rig,
+    positions: []const u32x2,
+    attrs: []const data.VertexAttr,
+    indices: []const u32,
+    simplified: bool,
+) -> Lods
+{
+    let n = u64(plan.piece_count);
+    var l = Lods{ jobs = mem.alloc(arena, simplify.Job, n), first = mem.alloc(arena, u32, n), .. };
+    var room: u32 = 0;
+    for (k in 0..n)
+    {
+        let pc = &plan.pieces[k];
+        l.jobs[k] = {
+            bounds = pc.bounds,
+            vertex = pc.out_vertex,
+            vertex_count = pc.vertex_count,
+            index = pc.out_index,
+            index_count = pc.index_count,
+            weight = simplify.NONE,
+            out = select(simplified, room, u32(0)),
+            ..
+        };
+        if (skin_of_piece(g, rig, pc.prim) != gltf.NONE) { l.jobs[k].weight = rig.first_weight[k]; }
+        room += simplify.room(pc.index_count);
+    }
+    if (simplified)
+    {
+        l.out = mem.alloc(arena, u16, u64(room));
+        // Where the meshes of one object meet (its materials' borders, or a split one's), each
+        // keeps its points: they are simplified apart, and would open a gap.
+        let locked = mem.alloc(arena, u8, u64(plan.vertices));
+        for (i in 0..len(locked)) { locked[i] = 0; }
+        for (m in 0..len(g.meshes))
+        {
+            let gm = &g.meshes[m];
+            if (gm.primitive_count == 0) { continue; }
+            let last = &plan.prims[gm.first_primitive + gm.primitive_count - 1];
+            let from = plan.prims[gm.first_primitive].first_piece;
+            let to = last.first_piece + last.piece_count;
+            if (to > from + 1 && to <= plan.piece_count)
+            {
+                lock_shared(arena, g.bin, plan, from, to, locked);
+            }
+        }
+        simplify.make_lods(
+            pool,
+            l.jobs,
+            positions,
+            attrs,
+            slice(ptr_cast(u16, indices.ptr), u64(plan.indices)),
+            rig.weights,
+            locked,
+            l.out,
+        );
+    }
+    for (k in 0..n)
+    {
+        l.first[k] = l.indices;
+        let count = plan.pieces[k].index_count + l.jobs[k].made;
+        l.indices += count + (count & 1);
+    }
+    return l;
+}
+
+// Marks the vertices of meshes from..to whose position another of them has too.
+fn lock_shared(
+    arena: *mem.Arena,
+    bin: []const u8,
+    plan: *const Plan,
+    from: u32,
+    to: u32,
+    locked: []u8,
+)
+{
+    var n: u32 = 0;
+    for (k in from..to) { n += plan.pieces[k].vertex_count; }
+    var size: u32 = 16;
+    while (size < n * 2) { size *= 2; }
+    let table = mem.alloc(arena, u32x2, u64(size));   // a vertex of the file + 1, its mesh
+    for (i in 0..size) { table[i] = u32x2(0); }
+    let base = plan.pieces[from].out_vertex;
+    let at = mem.alloc(arena, f32x3, u64(n));
+    for (k in from..to)
+    {
+        let pc = &plan.pieces[k];
+        for (i in 0..pc.vertex_count)
+        {
+            var v = pc.first + i;
+            if (pc.remapped != 0) { v = plan.remap[v]; }
+            let p = position_at(bin, plan.prims[pc.prim].pos, v) + 0.0;   // (-0 is 0)
+            let mine = pc.out_vertex + i;
+            at[mine - base] = p;
+            var h = (bitcast(u32, p.x) * 0x9E3779B1)
+                ^ (bitcast(u32, p.y) * 0x85EBCA77)
+                ^ (bitcast(u32, p.z) * 0xC2B2AE3D);
+            h = (h ^ (h >> 15)) & (size - 1);
+            while (table[h].x != 0
+                && dot(at[table[h].x - 1 - base] - p, at[table[h].x - 1 - base] - p) != 0.0)
+            {
+                h = (h + 1) & (size - 1);
+            }
+            if (table[h].x == 0)
+            {
+                table[h] = u32x2(mine + 1, k);
+            }
+            else if (table[h].y != k)
+            {
+                locked[mine] = 1;
+                locked[table[h].x - 1] = 1;
+            }
+        }
+    }
+}
+
 fn failed(stats: Stats, m: []const u8) -> Result
 {
     return { ok = false, message = m, stats = stats, .. };
@@ -1027,6 +1166,17 @@ pub fn source_glb(arena: *mem.Arena, source: []const u8) -> fbx.Result
 // Converts a .glb's or a binary .fbx's bytes to a .lasset's. The file is allocated from `arena`
 // (16-byte aligned); so is scratch memory, which is not given back.
 pub fn convert(arena: *mem.Arena, pool: *cpu.Pool, source: []const u8) -> Result
+{
+    return convert_with(arena, pool, source, true);
+}
+
+// The same; not `simplified`, every mesh is only itself.
+pub fn convert_with(
+    arena: *mem.Arena,
+    pool: *cpu.Pool,
+    source: []const u8,
+    simplified: bool,
+) -> Result
 {
     let t0 = time.now_ns();
     var st = Stats{ glb_bytes = len(source), .. };
@@ -1382,43 +1532,12 @@ pub fn convert(arena: *mem.Arena, pool: *cpu.Pool, source: []const u8) -> Result
     // (A node reached twice through the hierarchy counts once here; the walk
     // below stops at the count, so a malformed graph cannot overrun.)
 
-    // Textures: which ones the materials use, and their sizes (decoded later, into the file).
-    var tex = plan_textures(arena, &g);
     let rig = plan_rig(arena, &g, &plan);
     if (len(rig.message) > 0) { return failed(st, rig.message); }
-    var lay = layout(
-        plan.vertices,
-        plan.indices,
-        plan.piece_count,
-        materials,
-        instances,
-        tex.count,
-        tex.block_bytes,
-    );
-    add_rig_sections(&lay, &rig);
-    if (lay.size > 0xFFFFFFFF) { return failed(st, "the converted file is over 4 GB"); }
-    let file = mem.alloc(arena, u8, lay.size);
-    // Each section's padding is zero (the kernels write the rest).
-    for (k in 0..lay.section_count)
-    {
-        let sec = lay.sections[k];
-        if (sec.size >= 16)
-        {
-            zero_words(slice(ptr_cast(u32, file[sec.offset + sec.size - 16..].ptr), 4));
-        }
-    }
-    let s_pos = lay.sections[0];
-    let s_attr = lay.sections[1];
-    let s_idx = lay.sections[2];
-    let s_mesh = lay.sections[3];
-    let s_mat = lay.sections[4];
-    let s_inst = lay.sections[5];
-    let out_pos = slice(ptr_cast(u32x2, file[s_pos.offset..].ptr), u64(plan.vertices));
-    let out_attr = slice(ptr_cast(data.VertexAttr, file[s_attr.offset..].ptr), u64(plan.vertices));
-    let out_idx = slice(ptr_cast(u16, file[s_idx.offset..].ptr), u64(plan.indices));
-    let out_mesh = slice(ptr_cast(Mesh, file[s_mesh.offset..].ptr), u64(plan.piece_count));
-    let out_mat = slice(ptr_cast(data.Material, file[s_mat.offset..].ptr), u64(materials));
-    let out_inst = slice(ptr_cast(Instance, file[s_inst.offset..].ptr), u64(instances));
+    // The streams are made first and copied into the file, whose size waits for the LODs.
+    let made_pos = mem.alloc(arena, u32x2, u64(plan.vertices));
+    let made_attr = mem.alloc(arena, data.VertexAttr, u64(plan.vertices));
+    let made_idx = mem.alloc(arena, u32, u64(plan.indices + 1) / 2);
 
     // The jobs.
     let vjobs = mem.alloc(arena, VertexJob, u64(plan.piece_count));
@@ -1495,8 +1614,8 @@ pub fn convert(arena: *mem.Arena, pool: *cpu.Pool, source: []const u8) -> Result
             bin,
             plan.computed,
             plan.remap,
-            slice(ptr_cast(u32, out_pos.ptr), len(out_pos) * 2),
-            slice(ptr_cast(u32, out_attr.ptr), len(out_attr) * 2),
+            slice(ptr_cast(u32, made_pos.ptr), len(made_pos) * 2),
+            slice(ptr_cast(u32, made_attr.ptr), len(made_attr) * 2),
         );
     }
     if (nib > 0)
@@ -1511,24 +1630,75 @@ pub fn convert(arena: *mem.Arena, pool: *cpu.Pool, source: []const u8) -> Result
             shorts,
             bin,
             plan.split,
-            slice(ptr_cast(u32, file[s_idx.offset..].ptr), u64(s_idx.size / 4)),
+            made_idx,
         );
     }
+    let t_lods = time.now_ns();
+    st.encode_ns = t_lods - t2;
+    let lods = make_lods(arena, pool, &g, &plan, &rig, made_pos, made_attr, made_idx, simplified);
     let t3 = time.now_ns();
-    st.encode_ns = t3 - t2;
+    st.lod_ns = t3 - t_lods;
 
-    // Records.
+    // Textures: which ones the materials use, and their sizes (decoded later, into the file).
+    var tex = plan_textures(arena, &g);
+    var lay = layout(
+        plan.vertices,
+        lods.indices,
+        plan.piece_count,
+        materials,
+        instances,
+        tex.count,
+        tex.block_bytes,
+    );
+    add_rig_sections(&lay, &rig);
+    if (lay.size > 0xFFFFFFFF) { return failed(st, "the converted file is over 4 GB"); }
+    let file = mem.alloc(arena, u8, lay.size);
+    // Each section's padding is zero (the rest is written).
+    for (k in 0..lay.section_count)
+    {
+        let sec = lay.sections[k];
+        if (sec.size >= 16)
+        {
+            zero_words(slice(ptr_cast(u32, file[sec.offset + sec.size - 16..].ptr), 4));
+        }
+    }
+    let s_pos = lay.sections[0];
+    let s_attr = lay.sections[1];
+    let s_idx = lay.sections[2];
+    let s_mesh = lay.sections[3];
+    let s_mat = lay.sections[4];
+    let s_inst = lay.sections[5];
+    let out_pos = slice(ptr_cast(u32x2, file[s_pos.offset..].ptr), u64(plan.vertices));
+    let out_attr = slice(ptr_cast(data.VertexAttr, file[s_attr.offset..].ptr), u64(plan.vertices));
+    let out_idx = slice(ptr_cast(u16, file[s_idx.offset..].ptr), u64(lods.indices));
+    let out_mesh = slice(ptr_cast(Mesh, file[s_mesh.offset..].ptr), u64(plan.piece_count));
+    let out_mat = slice(ptr_cast(data.Material, file[s_mat.offset..].ptr), u64(materials));
+    let out_inst = slice(ptr_cast(Instance, file[s_inst.offset..].ptr), u64(instances));
+
+    copy_u32(
+        slice(ptr_cast(u32, out_pos.ptr), len(out_pos) * 2),
+        slice(ptr_cast(u32, made_pos.ptr), len(made_pos) * 2),
+    );
+    copy_u32(
+        slice(ptr_cast(u32, out_attr.ptr), len(out_attr) * 2),
+        slice(ptr_cast(u32, made_attr.ptr), len(made_attr) * 2),
+    );
+
+    // Records, and each mesh's indices: the full mesh's, then its LODs'.
+    let half_words = slice(ptr_cast(u16, made_idx.ptr), u64(plan.indices));
     for (k in 0..plan.piece_count)
     {
         let pc = &plan.pieces[k];
+        let made = &lods.jobs[k];
+        let at = lods.first[k];
         var m = Mesh{
-            first_index = pc.out_index,
-            index_count = pc.index_count,
+            first_index = at,
+            index_count = pc.index_count + made.made,
             vertex_offset = pc.out_vertex,
             vertex_count = pc.vertex_count,
             bounds = pc.bounds,
             material = pc.material,
-            lod_count = 1,
+            lod_count = 1 + made.lod_count,
             ..
         };
         let skin = skin_of_piece(&g, &rig, pc.prim);
@@ -1537,7 +1707,28 @@ pub fn convert(arena: *mem.Arena, pool: *cpu.Pool, source: []const u8) -> Result
             m.skin = skin + 1;
             m.first_weight = rig.first_weight[k];
         }
-        m.lods[0] = { first_index = pc.out_index, index_count = pc.index_count, error = 0.0 };
+        m.lods[0] = { first_index = at, index_count = pc.index_count, error = 0.0 };
+        copy_u16(
+            out_idx[at..at + pc.index_count],
+            half_words[pc.out_index..pc.out_index + pc.index_count],
+        );
+        copy_u16(
+            out_idx[at + pc.index_count..at + m.index_count],
+            lods.out[made.out..made.out + made.made],
+        );
+        if ((m.index_count & 1) != 0) { out_idx[at + m.index_count] = 0; }   // the pad
+        var last = pc.index_count;
+        st.triangles += last / 3;
+        for (l in 0..u32(3))
+        {
+            if (l < made.lod_count)
+            {
+                m.lods[l + 1] = made.lods[l];
+                m.lods[l + 1].first_index += at + pc.index_count;
+                last = made.lods[l].index_count;
+            }
+            st.lod_triangles[l] += last / 3;
+        }
         out_mesh[k] = m;
     }
     for (i in 0..nmat)
@@ -1680,11 +1871,11 @@ pub fn convert(arena: *mem.Arena, pool: *cpu.Pool, source: []const u8) -> Result
         source_size = u32x2(trunc(u32, len(source)), trunc(u32, len(source) >> 32)),
         file_size = trunc(u32, lay.size),
         vertex_count = plan.vertices,
-        index_count = plan.indices,
+        index_count = lods.indices,
         mesh_count = plan.piece_count,
         material_count = materials,
         instance_count = placed,
-        flags = 0,
+        triangles = st.triangles,
         texture_count = tex.count,
         bounds = select(placed > 0, data.bounds_of(lo, hi), f32x4(0.0, 0.0, 0.0, 1.0)),
     };
@@ -1708,7 +1899,7 @@ pub fn convert(arena: *mem.Arena, pool: *cpu.Pool, source: []const u8) -> Result
     st.total_ns = t5 - t0;
     st.file_bytes = lay.size;
     st.vertices = plan.vertices;
-    st.indices = plan.indices;
+    st.indices = lods.indices;
     st.meshes = plan.piece_count;
     st.materials = materials;
     st.instances = placed;

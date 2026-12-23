@@ -1,0 +1,313 @@
+// lane test eng/asset/simplify
+
+import std.mem;
+import std.cpu;
+import std.io;
+import eng.render.data;
+
+struct Shape
+{
+    positions: []f32x3,
+    normals: []f32x3,
+    uvs: []f32x2,
+    indices: []u16,
+    weights: []u32x2,
+    bounds: f32x4,
+}
+
+struct Made
+{
+    job: Job,
+    out: []u16,
+    points: []u32x2,
+}
+
+fn make(arena: *mem.Arena, s: *const Shape, locked: []const u8) -> Made
+{
+    var pool = cpu.create_pool(arena, { threads = 1 });
+    let n = len(s.positions);
+    let points = mem.alloc(arena, u32x2, n);
+    let attrs = mem.alloc(arena, data.VertexAttr, n);
+    for (i in 0..n)
+    {
+        points[i] = data.pack_position(s.positions[i], s.bounds);
+        attrs[i] = { normal = data.pack_normal(s.normals[i]), uv = data.pack_half2(s.uvs[i]) };
+    }
+    let count = trunc(u32, len(s.indices));
+    let out = mem.alloc(arena, u16, u64(room(count)));
+    let jobs = mem.alloc(arena, Job, 1);
+    jobs[0] = {
+        bounds = s.bounds,
+        vertex_count = trunc(u32, n),
+        index_count = count,
+        weight = select(len(s.weights) > 0, u32(0), NONE),
+        ..
+    };
+    make_lods(&pool, jobs, points, attrs, s.indices, s.weights, locked, out);
+    return { job = jobs[0], out = out, points = points };
+}
+
+fn quad(ids: []u16, at: u64, a: u32, b: u32, c: u32, d: u32)
+{
+    let v: [6]u32 = [a, b, c, a, c, d];
+    for (k in 0..u64(6)) { ids[at + k] = trunc(u16, v[k]); }
+}
+
+// n x n quads on y = 0, facing up; UVs over it once.
+fn grid(arena: *mem.Arena, n: u32) -> Shape
+{
+    let side = u64(n) + 1;
+    var s = Shape{
+        positions = mem.alloc(arena, f32x3, side * side),
+        normals = mem.alloc(arena, f32x3, side * side),
+        uvs = mem.alloc(arena, f32x2, side * side),
+        indices = mem.alloc(arena, u16, u64(n) * u64(n) * 6),
+        bounds = f32x4(0.0, 0.0, 0.0, 1.5),
+        ..
+    };
+    for (i in 0..side * side)
+    {
+        let u = f32x2(f32(i % side), f32(i / side)) / f32(n);
+        s.positions[i] = f32x3(u.x * 2.0 - 1.0, 0.0, u.y * 2.0 - 1.0);
+        s.normals[i] = f32x3(0.0, 1.0, 0.0);
+        s.uvs[i] = u;
+    }
+    for (i in 0..n * n)
+    {
+        let v = i / n * (n + 1) + i % n;
+        quad(s.indices, u64(i) * 6, v, v + n + 1, v + n + 2, v + 1);
+    }
+    return s;
+}
+
+// A closed ball of `rings` x `around` quads: its seam's and its poles' points are doubled.
+fn ball(arena: *mem.Arena, rings: u32, around: u32) -> Shape
+{
+    let n = u64(rings + 1) * u64(around + 1);
+    var s = Shape{
+        positions = mem.alloc(arena, f32x3, n),
+        normals = mem.alloc(arena, f32x3, n),
+        uvs = mem.alloc(arena, f32x2, n),
+        indices = mem.alloc(arena, u16, u64(rings) * u64(around) * 6),
+        bounds = f32x4(0.0, 0.0, 0.0, 1.0),
+        ..
+    };
+    for (i in 0..n)
+    {
+        let r = i / u64(around + 1);
+        let a = i % u64(around + 1);
+        let down = f32(r) / f32(rings) * 3.14159265;
+        let turn = f32(a % u64(around)) / f32(around) * 6.2831853;
+        var ring = sin(down);
+        if (r == 0 || r == u64(rings)) { ring = 0.0; }
+        let p = f32x3(cos(turn) * ring, cos(down), sin(turn) * ring);
+        s.positions[i] = p;
+        s.normals[i] = p;
+        s.uvs[i] = f32x2(f32(a) / f32(around), f32(r) / f32(rings));
+    }
+    for (i in 0..rings * around)
+    {
+        let v = i / around * (around + 1) + i % around;
+        quad(s.indices, u64(i) * 6, v, v + 1, v + around + 2, v + around + 1);
+    }
+    return s;
+}
+
+fn at(s: *const Shape, i: u16) -> f32x3 { return s.positions[i]; }
+
+fn same_point(a: f32x3, b: f32x3) -> bool { return length(a - b) < 1.0e-5; }
+
+// How many of the triangles' edges have no triangle on their other side (by position).
+fn open_edges(s: *const Shape, ids: []const u16) -> u32
+{
+    var open: u32 = 0;
+    let n = len(ids);
+    for (i in 0..n)
+    {
+        let a = at(s, ids[i]);
+        let b = at(s, ids[select(i % 3 == 2, i - 2, i + 1)]);
+        if (same_point(a, b)) { continue; }
+        var other = false;
+        for (j in 0..n)
+        {
+            if (same_point(at(s, ids[j]), b)
+                && same_point(at(s, ids[select(j % 3 == 2, j - 2, j + 1)]), a))
+            {
+                other = true;
+                break;
+            }
+        }
+        if (!other) { open += 1; }
+    }
+    return open;
+}
+
+fn distance_to(s: *const Shape, ids: []const u16, p: f32x3) -> f32
+{
+    var best: f32 = 1.0e9;
+    for (t in 0..len(ids) / 3)
+    {
+        let a = at(s, ids[t * 3]);
+        let b = at(s, ids[t * 3 + 1]);
+        let c = at(s, ids[t * 3 + 2]);
+        let u = nearest(p, a, b, c);
+        best = min(best, length(p - (a * u.x + b * u.y + c * u.z)));
+    }
+    return best;
+}
+
+fn lod(m: *const Made, l: u32) -> []const u16
+{
+    let r = m.job.lods[l];
+    return m.out[r.first_index..r.first_index + r.index_count];
+}
+
+test "a flat grid: a quarter each time, no error, its outline whole"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    let s = grid(&arena, 16);
+    let m = make(&arena, &s, []);
+    expect(m.job.lod_count == 3);
+    for (l in 0..u32(3))
+    {
+        let ids = lod(&m, l);
+        expect(len(ids) / 3 <= u64(512) >> ((l + 1) * 2));
+        expect(m.job.lods[l].error < 1.0e-4);
+        // its area is the grid's
+        var area: f32 = 0.0;
+        for (t in 0..len(ids) / 3)
+        {
+            let a = at(&s, ids[t * 3]);
+            let c = cross(at(&s, ids[t * 3 + 1]) - a, at(&s, ids[t * 3 + 2]) - a);
+            expect(c.y > 0.0);
+            area += c.y * 0.5;
+        }
+        expect(abs(area - 4.0) < 1.0e-3);
+    }
+    // Its border held, every point of the border is still there.
+    let locked = mem.alloc(&arena, u8, len(s.positions));
+    for (i in 0..len(locked))
+    {
+        let p = s.positions[i];
+        locked[i] = trunc(u8, u32(u1(abs(p.x) > 0.999 || abs(p.z) > 0.999)));
+    }
+    let held = make(&arena, &s, locked);
+    expect(held.job.lod_count >= 1);
+    let ids = lod(&held, held.job.lod_count - 1);
+    for (i in 0..len(locked))
+    {
+        if (locked[i] == 0) { continue; }
+        var there = false;
+        for (k in 0..len(ids)) { there = there || ids[k] == i; }
+        expect(there);
+    }
+}
+
+test "a ball: closed at every LOD, and each error is what a search over all triangles finds"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    let s = ball(&arena, 16, 24);
+    let m = make(&arena, &s, []);
+    expect(m.job.lod_count == 3);
+    var last: f32 = 0.0;
+    for (l in 0..u32(3))
+    {
+        let ids = lod(&m, l);
+        expect(open_edges(&s, ids) == 0);
+        var far: f32 = 0.0;
+        for (v in 0..len(s.positions)) { far = max(far, distance_to(&s, ids, s.positions[v])); }
+        // never less than the distance; more only by what the texture and the normals add
+        io.print(
+            f"  ball LOD {l + 1}: {len(ids) / 3} triangles, error {m.job.lods[l].error}, distance {far}\n",
+        );
+        expect(m.job.lods[l].error >= far - 1.0e-5);
+        expect(m.job.lods[l].error <= far * 4.0 + 1.0e-3);
+        expect(m.job.lods[l].error >= last);
+        last = m.job.lods[l].error;
+    }
+}
+
+test "a seam and hard edges: no triangle mixes the vertices of two sides"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    // A cube of 8 x 8 quads a face, each face with its own normals and its own part of the UVs.
+    let n: u32 = 8;
+    let per = u64(n + 1) * u64(n + 1);
+    var s = Shape{
+        positions = mem.alloc(&arena, f32x3, per * 6),
+        normals = mem.alloc(&arena, f32x3, per * 6),
+        uvs = mem.alloc(&arena, f32x2, per * 6),
+        indices = mem.alloc(&arena, u16, u64(n) * u64(n) * 36),
+        bounds = f32x4(0.0, 0.0, 0.0, 1.75),
+        ..
+    };
+    for (f in 0..u32(6))
+    {
+        let sign = select(f % 2 == 0, 1.0, -1.0);
+        for (i in 0..per)
+        {
+            let u = f32x2(f32(i % u64(n + 1)), f32(i / u64(n + 1))) / f32(n);
+            let x = u.x * 2.0 - 1.0;
+            let y = (u.y * 2.0 - 1.0) * sign;
+            var p = f32x3(sign, x, y);
+            var normal = f32x3(sign, 0.0, 0.0);
+            if (f / 2 == 1) { p = f32x3(y, sign, x); normal = f32x3(0.0, sign, 0.0); }
+            if (f / 2 == 2) { p = f32x3(x, y, sign); normal = f32x3(0.0, 0.0, sign); }
+            s.positions[u64(f) * per + i] = p;
+            s.normals[u64(f) * per + i] = normal;
+            s.uvs[u64(f) * per + i] = f32x2((u.x + f32(f)) / 6.0, u.y);
+        }
+        for (i in 0..n * n)
+        {
+            let v = f * trunc(u32, per) + i / n * (n + 1) + i % n;
+            quad(s.indices, u64(f * n * n + i) * 6, v, v + 1, v + n + 2, v + n + 1);
+        }
+    }
+    let m = make(&arena, &s, []);
+    expect(m.job.lod_count == 3);
+    for (l in 0..u32(3))
+    {
+        let ids = lod(&m, l);
+        io.print(f"  cube LOD {l + 1}: {len(ids) / 3} triangles, error {m.job.lods[l].error}\n");
+        expect(open_edges(&s, ids) == 0);
+        expect(m.job.lods[l].error < 3.0e-3);   // (its UVs are half floats)
+        for (t in 0..len(ids) / 3)
+        {
+            let face = u64(ids[t * 3]) / per;
+            expect(u64(ids[t * 3 + 1]) / per == face && u64(ids[t * 3 + 2]) / per == face);
+        }
+    }
+    expect(len(lod(&m, 2)) == 36);              // 768 / 64: the cube itself
+}
+
+// Corners of triangles between the two bones.
+fn in_bend(s: *const Shape, ids: []const u16) -> u32
+{
+    var n: u32 = 0;
+    for (k in 0..len(ids)) { n += u32(u1(abs(at(s, ids[k]).y) < 0.25)); }
+    return n;
+}
+
+test "bones: a bend keeps its rings of vertices longer than a stiff tube"
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var s = ball(&arena, 16, 16);
+    let stiff = make(&arena, &s, []);
+    s.weights = mem.alloc(&arena, u32x2, len(s.positions));
+    for (v in 0..len(s.weights))
+    {
+        let t = u32(round(clamp(s.positions[v].y * 2.0 + 0.5, 0.0, 1.0) * 255.0));
+        s.weights[v] = u32x2(1 << 8, (255 - t) | (t << 8));
+    }
+    let bent = make(&arena, &s, []);
+    expect(stiff.job.lod_count == 3 && bent.job.lod_count >= 2);
+    expect(in_bend(&s, lod(&bent, 0)) > in_bend(&s, lod(&stiff, 0)));
+    // the same mesh, the same LODs
+    let again = make(&arena, &s, []);
+    expect(again.job.made == bent.job.made);
+    for (k in 0..bent.job.made) { expect(again.out[k] == bent.out[k]); }
+}

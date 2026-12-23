@@ -1,0 +1,912 @@
+// eng.asset.simplify: a mesh's coarser levels of detail, made by edge collapse.
+//
+//   collapse  Every collapse moves one point onto a neighbour and drops the triangles of the
+//             edge between them, so a LOD is a list of indices into the mesh's own vertices:
+//             no vertex is made or moved. The cheapest go first, by quadric error (Garland and
+//             Heckbert) of the position, and of the normal and UV as fields over the surface
+//             (Hoppe). A pass takes edges that share no point, then the lists are rebuilt.
+//   refuse    What would tear, fold or smear the mesh: points on a border only move along it;
+//             the caller's `locked` points (another mesh continues there) and points where the
+//             surface is not a surface do not move; a point on a UV seam or a hard edge only
+//             moves along it, since each of its vertices must have one to become.
+//   measure   A LOD's error is not the collapse's estimate. For every vertex of the full mesh
+//             it is the distance to the LOD's surface, with how far the texture slides there
+//             (both in object units), the largest of them all.
+//
+// Meshes are independent: a kernel runs one per workgroup, over every core.
+
+import std.mem;
+import std.cpu;
+import eng.render.data;
+
+pub const NONE: u32 = 0xFFFFFFFF;
+
+pub const MIN_TRIANGLES: u32 = 32;   // a mesh with fewer keeps its one LOD
+const STEP: u32 = 4;                 // each LOD aims for a quarter of the one before
+// A LOD is kept when it has at most this part of the triangles of the one before.
+const KEEP: f32 = 0.7;
+// What a unit of normal costs, in radii of the mesh; and of a vertex's weights on its bones.
+const NORMAL_COST: f32 = 0.01;
+const WEIGHT_COST: f32 = 0.1;
+// Of a texture's slide over the surface, beside the same distance off it.
+const UV_COST: f32 = 0.5;
+// A vertex with none to become by its own triangles may take one that differs by at most this
+// (in the same units as NORMAL_COST: about 35 degrees). So faceted meshes simplify too.
+const SLIDE: f32 = 0.33;   // how far a texture's slide counts as an error, next to a shape's
+const LOOSE: f32 = 0.006;
+
+const QP: u32 = 11;     // a position quadric's words: 6 of A, 3 of b, c, and the weight
+const ATTRS: u32 = 5;   // normal, uv
+const QA: u32 = 31;     // a quadric, and a gradient (4) per attribute
+
+// One mesh: where its streams are, where its LODs go, and what was made.
+pub struct Job
+{
+    bounds: f32x4,
+    vertex: u32,   // its first vertex in the streams
+    vertex_count: u32,
+    index: u32,    // its indices
+    index_count: u32,
+    weight: u32,   // its first vertex's skin weights; NONE: not skinned
+    out: u32,      // where its LODs' indices go: room() of them
+    scratch: u32,
+    // written:
+    made: u32,           // indices written at `out`
+    lod_count: u32,      // LODs beside the full mesh
+    lods: [3]data.Lod,   // first_index counts from `out`
+}
+
+// How many indices the LODs of a mesh of `index_count` can take.
+pub fn room(index_count: u32) -> u32 { return index_count + index_count / 2 + index_count / 8 + 8; }
+
+fn scratch_words(vertices: u32, indices: u32) -> u64
+{
+    return u64(vertices) * u64(26 + QP + QA) + u64(indices) * 6 + 64;
+}
+
+struct Work
+{
+    n: u32,
+    pos: []f32x3,   // in the bounds' cube: -1 to 1
+    attr: []f32,    // ATTRS a vertex, each times its cost
+    // vertices that are the same in every way are one: the first of them
+    point: []u32,    // the first vertex at the same position: the "point"
+    next: []u32,     // the point's vertices, a ring
+    joints: []const u32x2,
+    qp: []f32,       // per point
+    qa: []f32,       // per vertex
+    parent: []u32,   // per point: where it went, over every pass
+    remap: []u32,    // per vertex: where it went in this pass
+    kind: []u32,     // per point: FREE, BORDER or FIXED
+    ahead: []u32,    // per border point: the border's next point, and
+    behind: []u32,   // the last
+    first: []u32,    // per point: its triangles in `around`
+    around: []u32,
+    tris: []u32,     // three vertices a triangle, tri_count of them
+    tri_count: u32,
+    mark: []u32,
+    token: u32,      // the last mark used
+    mark2: []u32,
+    goal: []u32,     // per vertex: what it would become (wedges_to), where goal_mark is token
+    goal_mark: []u32,
+    busy: []u32,     // per point: the pass that moved it or moved something onto it
+    from: []u32,     // candidates
+    to: []u32,
+    cost: []f32,
+    order: []u32,
+}
+
+const FREE: u32 = 0;
+const BORDER: u32 = 1;
+const FIXED: u32 = 2;
+
+spmd fn decode(
+    positions: uniform []const u32x2,
+    attrs: uniform []const data.VertexAttr,
+    pos: uniform []f32x3,
+    attr: uniform []f32,
+)
+{
+    foreach (i in 0..trunc(u32, len(positions)))
+    {
+        pos[i] = data.decode_position(positions[i], f32x4(0.0, 0.0, 0.0, 1.0));
+        let n = data.unpack_normal(attrs[i].normal) * NORMAL_COST;
+        let uv = data.unpack_half2(attrs[i].uv);
+        let at = i * ATTRS;
+        scatter(attr, at, n.x);
+        scatter(attr, at + 1, n.y);
+        scatter(attr, at + 2, n.z);
+        scatter(attr, at + 3, uv.x);
+        scatter(attr, at + 4, uv.y);
+    }
+}
+
+fn hash2(a: u32, b: u32) -> u32
+{
+    var h = a * 0x9E3779B1 ^ (b * 0x85EBCA77);
+    h ^= h >> 15;
+    h *= 0xC2B2AE3D;
+    return h ^ (h >> 13);
+}
+
+// Points and vertices that are the same: `same` gets each vertex's first equal.
+fn weld(
+    w: *Work,
+    positions: []const u32x2,
+    attrs: []const data.VertexAttr,
+    same: []u32,
+    table: []u32,
+)
+{
+    var size: u32 = 1;
+    while (u64(size) * 2 <= len(table)) { size *= 2; }
+    for (i in 0..size) { table[i] = NONE; }
+    for (v in 0..w.n)
+    {
+        let p = positions[v];
+        var h = hash2(p.x, p.y) & (size - 1);
+        while (table[h] != NONE && (positions[table[h]].x != p.x || positions[table[h]].y != p.y))
+        {
+            h = (h + 1) & (size - 1);
+        }
+        same[v] = v;
+        w.next[v] = v;
+        if (table[h] == NONE)
+        {
+            table[h] = v;
+            w.point[v] = v;
+            continue;
+        }
+        let first = table[h];
+        w.point[v] = first;
+        var at = first;
+        var found = false;
+        while (!found)
+        {
+            found = attrs[at].normal == attrs[v].normal
+                && attrs[at].uv == attrs[v].uv
+                && (len(w.joints) == 0
+                    || (w.joints[at].x == w.joints[v].x && w.joints[at].y == w.joints[v].y));
+            if (found) { same[v] = at; break; }
+            at = w.next[at];
+            if (at == first) { break; }
+        }
+        if (!found)
+        {
+            w.next[v] = w.next[first];
+            w.next[first] = v;
+        }
+    }
+}
+
+// Adds the squared distance to the plane n.p + d = 0, times `s`.
+fn add_plane(q: []f32, n: f32x3, d: f32, s: f32)
+{
+    let m = n * s;
+    q[0] += m.x * n.x;
+    q[1] += m.y * n.y;
+    q[2] += m.z * n.z;
+    q[3] += m.x * n.y;
+    q[4] += m.x * n.z;
+    q[5] += m.y * n.z;
+    q[6] += m.x * d;
+    q[7] += m.y * d;
+    q[8] += m.z * d;
+    q[9] += s * d * d;
+}
+
+fn eval(q: []const f32, p: f32x3) -> f32
+{
+    let x = q[0] * p.x + 2.0 * (q[3] * p.y + q[4] * p.z + q[6]);
+    let y = q[1] * p.y + 2.0 * (q[5] * p.z + q[7]);
+    let z = q[2] * p.z + 2.0 * q[8];
+    return x * p.x + y * p.y + z * p.z + q[9];
+}
+
+// The full mesh's quadrics: each triangle's plane at its points, its borders' (planes that
+// stand on them), and at its vertices the normal and UV as they run over it.
+fn add_quadrics(w: *Work)
+{
+    for (t in 0..w.tri_count)
+    {
+        let v = w.tris[t * 3..t * 3 + 3];
+        let p0 = w.pos[v[0]];
+        let e1 = w.pos[v[1]] - p0;
+        let e2 = w.pos[v[2]] - p0;
+        let c = cross(e1, e2);
+        let size = length(c);
+        if (size <= 0.0) { continue; }
+        let n = c / size;
+        let s = sqrt(size * 0.5);
+        for (k in 0..u32(3))
+        {
+            let p = w.point[v[k]];
+            let q = w.qp[p * QP..p * QP + QP];
+            add_plane(q, n, -dot(n, p0), s);
+            q[10] += s;
+            // the edge from corner k, where nothing is on its other side
+            let b = w.point[v[(k + 1) % 3]];
+            if (w.ahead[p] == b)
+            {
+                let along = w.pos[b] - w.pos[p];
+                let edge = length(along);
+                let up = cross(along, n) / max(edge, 1.0e-12);
+                let d = -dot(up, w.pos[p]);
+                add_plane(q, up, d, edge * 10.0);
+                add_plane(w.qp[b * QP..b * QP + QP], up, d, edge * 10.0);
+            }
+        }
+        // each attribute's gradient along the triangle
+        let d00 = dot(e1, e1);
+        let d11 = dot(e2, e2);
+        let d01 = dot(e1, e2);
+        let denom = d00 * d11 - d01 * d01;
+        let inv = select(denom > 0.0, 1.0 / denom, 0.0);
+        let g1 = (e1 * d11 - e2 * d01) * inv;
+        let g2 = (e2 * d00 - e1 * d01) * inv;
+        for (a in 0..ATTRS)
+        {
+            let a0 = w.attr[v[0] * ATTRS + a];
+            let g = g1 * (w.attr[v[1] * ATTRS + a] - a0) + g2 * (w.attr[v[2] * ATTRS + a] - a0);
+            let gw = a0 - dot(p0, g);
+            for (k in 0..u32(3))
+            {
+                let q = w.qa[v[k] * QA..v[k] * QA + QA];
+                add_plane(q, g, gw, s);
+                let at = QP + a * 4;
+                q[at] += g.x * s;
+                q[at + 1] += g.y * s;
+                q[at + 2] += g.z * s;
+                q[at + 3] += gw * s;
+            }
+        }
+        for (k in 0..u32(3)) { w.qa[v[k] * QA + 10] += s; }
+    }
+}
+
+// The squared error of vertex v's normal, UV and bones, were it to become vertex u.
+fn become(w: *Work, v: u32, u: u32) -> f32
+{
+    let q = w.qa[v * QA..v * QA + QA];
+    let p = w.pos[u];
+    var e = eval(q, p);
+    for (a in 0..ATTRS)
+    {
+        let x = w.attr[u * ATTRS + a];
+        let at = QP + a * 4;
+        e += x * (x * q[10] - 2.0 * (q[at] * p.x + q[at + 1] * p.y + q[at + 2] * p.z + q[at + 3]));
+    }
+    var out = abs(e) / max(q[10], 1.0e-20);
+    if (len(w.joints) > 0)
+    {
+        let d = bone_distance(w.joints[v], w.joints[u]) * WEIGHT_COST;
+        out += d * d;
+    }
+    return out;
+}
+
+// How much of vertex a's weight is on other bones in b: 0 to 1.
+fn bone_distance(a: u32x2, b: u32x2) -> f32
+{
+    var shared: u32 = 0;
+    for (i in 0..u32(4))
+    {
+        for (j in 0..u32(4))
+        {
+            if (((a.x >> (i * 8)) & 255) == ((b.x >> (j * 8)) & 255))
+            {
+                shared += min((a.y >> (i * 8)) & 255, (b.y >> (j * 8)) & 255);
+            }
+        }
+    }
+    return 1.0 - min(f32(shared) / 255.0, 1.0);
+}
+
+// The triangles around every point, and what kind of point each is.
+fn connect(w: *Work, locked: []const u8, classify: bool)
+{
+    for (v in 0..w.n + 1) { w.first[v] = 0; }
+    for (c in 0..w.tri_count * 3) { w.first[w.point[w.tris[c]] + 1] += 1; }
+    for (v in 0..w.n) { w.first[v + 1] += w.first[v]; }
+    for (c in 0..w.tri_count * 3)
+    {
+        let p = w.point[w.tris[c]];
+        w.around[w.first[p]] = c / 3;
+        w.first[p] += 1;
+    }
+    var at = w.n;
+    while (at > 0)
+    {
+        w.first[at] = w.first[at - 1];
+        at -= 1;
+    }
+    w.first[0] = 0;
+    if (!classify) { return; }
+    for (p in 0..w.n)
+    {
+        w.ahead[p] = NONE;
+        w.behind[p] = NONE;
+        w.kind[p] = FREE;
+        if (w.first[p] == w.first[p + 1]) { continue; }
+        // Around an inside point every neighbour is once the next corner and once the last.
+        w.token += 1;
+        var twice = false;
+        for (k in w.first[p]..w.first[p + 1])
+        {
+            let (a, b, _) = others(w, w.around[k], p);
+            twice = twice || w.mark[a] == w.token || w.mark2[b] == w.token;
+            w.mark[a] = w.token;
+            w.mark2[b] = w.token;
+        }
+        var open: u32 = 0;
+        for (k in w.first[p]..w.first[p + 1])
+        {
+            let (a, b, _) = others(w, w.around[k], p);
+            if (w.mark2[a] != w.token) { w.ahead[p] = a; open += 1; }
+            if (w.mark[b] != w.token) { w.behind[p] = b; open += 1; }
+        }
+        if (open == 2) { w.kind[p] = BORDER; }
+        if (twice || open > 2) { w.kind[p] = FIXED; }
+    }
+    if (len(locked) > 0)
+    {
+        for (v in 0..w.n) { if (locked[v] != 0) { w.kind[w.point[v]] = FIXED; } }
+    }
+}
+
+// Triangle t's points after p, in order, as this pass has moved them; and its corner at p.
+fn others(w: *Work, t: u32, p: u32) -> (u32, u32, u32)
+{
+    let c0 = w.remap[w.tris[t * 3]];
+    let c1 = w.remap[w.tris[t * 3 + 1]];
+    let c2 = w.remap[w.tris[t * 3 + 2]];
+    if (w.point[c0] == p) { return (w.point[c1], w.point[c2], c0); }
+    if (w.point[c1] == p) { return (w.point[c2], w.point[c0], c1); }
+    return (w.point[c0], w.point[c1], c2);
+}
+
+// What each vertex of point a becomes at point b (`goal`), and their squared error: along the
+// triangles between them, else the nearest of b's. False: one has nothing to become.
+fn wedges_to(w: *Work, a: u32, b: u32) -> (f32, bool)
+{
+    w.token += 1;
+    var e: f32 = 0.0;
+    for (k in w.first[a]..w.first[a + 1])
+    {
+        let t = w.around[k];
+        let (x, y, v) = others(w, t, a);
+        if ((x != b && y != b) || x == y) { continue; }
+        let (_, _, u) = others(w, t, b);
+        if (w.goal_mark[v] == w.token && w.goal[v] != u) { return (0.0, false); }
+        if (w.goal_mark[v] == w.token) { continue; }
+        w.goal_mark[v] = w.token;
+        w.goal[v] = u;
+        e += become(w, v, u);
+    }
+    if (w.next[a] == a) { return (e, w.goal_mark[a] == w.token); }
+    for (k in w.first[a]..w.first[a + 1])
+    {
+        let (x, y, v) = others(w, w.around[k], a);
+        if (w.goal_mark[v] == w.token || x == y) { continue; }
+        var best = b;
+        var least = become(w, v, b);
+        var u = w.next[b];
+        while (u != b)
+        {
+            let d = become(w, v, u);
+            if (d < least) { least = d; best = u; }
+            u = w.next[u];
+        }
+        if (least > LOOSE * LOOSE) { return (0.0, false); }
+        w.goal_mark[v] = w.token;
+        w.goal[v] = best;
+        e += least;
+    }
+    return (e, true);
+}
+
+// Whether a may go to b: no hole, no second sheet, no triangle turned over. How many
+// triangles go with it.
+fn allowed(w: *Work, a: u32, b: u32) -> u32
+{
+    w.token += 1;
+    let near = w.token;
+    w.token += 1;
+    let both = w.token;
+    let to = w.pos[b];
+    let was = w.pos[a];
+    var gone: u32 = 0;
+    var left: u32 = 0;
+    for (k in w.first[a]..w.first[a + 1])
+    {
+        let (x, y, _) = others(w, w.around[k], a);
+        if (x == y) { continue; }   // gone already, in this pass
+        w.mark[x] = near;
+        w.mark[y] = near;
+        if (x == b || y == b) { gone += 1; continue; }
+        left += 1;
+        let px = w.pos[x];
+        let e = w.pos[y] - px;
+        let n0 = cross(e, was - px);
+        let n1 = cross(e, to - px);
+        let l = length(n0) * length(n1);
+        let g = to - px;
+        // (nor to a sliver)
+        if (dot(n0, n1) <= 0.3 * l || length(n1) <= 0.001 * max(dot(e, e), dot(g, g)))
+        {
+            return 0;
+        }
+    }
+    let edge = w.ahead[a] == b || w.behind[a] == b;
+    if (gone != select(edge, u32(1), u32(2))) { return 0; }
+    var shared: u32 = 0;
+    for (k in w.first[b]..w.first[b + 1])
+    {
+        let (x, y, _) = others(w, w.around[k], b);
+        if (x == y) { continue; }
+        if (x != a && y != a) { left += 1; }
+        if (w.mark[x] == near) { w.mark[x] = both; shared += 1; }
+        if (w.mark[y] == near) { w.mark[y] = both; shared += 1; }
+    }
+    if (left == 0) { return 0; }   // the last of a piece stays
+    return select(shared == gone, gone, u32(0));
+}
+
+// One pass of collapses toward `target` triangles; how many triangles went.
+fn collapse(w: *Work, target: u32, pass: u32) -> u32
+{
+    var count: u32 = 0;
+    for (t in 0..w.tri_count)
+    {
+        for (k in 0..u32(3))
+        {
+            let a = w.point[w.tris[t * 3 + k]];
+            let b = w.point[w.tris[t * 3 + (k + 1) % 3]];
+            let border = w.ahead[a] == b;
+            if (!border && a > b) { continue; }   // its other triangle has it
+            var best: f32 = 3.0e38;
+            for (way in 0..u32(2))
+            {
+                let x = select(way == 0, a, b);
+                let y = select(way == 0, b, a);
+                if (w.kind[x] == FIXED || (w.kind[x] == BORDER && !border)) { continue; }
+                let (e, ok) = wedges_to(w, x, y);
+                if (!ok) { continue; }
+                let q = w.qp[x * QP..x * QP + QP];
+                let along = w.pos[y] - w.pos[x];
+                // (where it is flat, the short ones first)
+                let cost = e
+                    + abs(eval(q, w.pos[y])) / max(q[10], 1.0e-20)
+                    + dot(along, along) * 1.0e-6;
+                if (cost >= best) { continue; }
+                best = cost;
+                w.from[count] = x;
+                w.to[count] = y;
+                w.cost[count] = cost;
+            }
+            if (best < 3.0e38) { count += 1; }
+        }
+    }
+    if (count == 0) { return 0; }
+    // By cost, to 3 bits of its mantissa.
+    var starts: [2049]u32 = undefined;
+    for (i in 0..2049) { starts[i] = 0; }
+    for (i in 0..count) { starts[(bitcast(u32, w.cost[i]) >> 20) + 1] += 1; }
+    for (i in 0..2048) { starts[i + 1] += starts[i]; }
+    for (i in 0..count)
+    {
+        let key = bitcast(u32, w.cost[i]) >> 20;
+        w.order[starts[key]] = i;
+        starts[key] += 1;
+    }
+    // Neighbours of a collapse wait for the next pass, which then has cheaper ones than this
+    // pass's last: stop well before those.
+    let wanted = w.tri_count - target;
+    var limit: f32 = 3.0e38;
+    if (wanted / 2 < count) { limit = w.cost[w.order[wanted / 2]] * 1.5; }
+    var gone: u32 = 0;
+    for (i in 0..count)
+    {
+        let c = w.order[i];
+        if (gone >= wanted || (w.cost[c] > limit && gone > wanted / 10)) { break; }
+        let a = w.from[c];
+        let b = w.to[c];
+        if (w.busy[a] == pass || w.busy[b] == pass) { continue; }
+        let n = allowed(w, a, b);
+        if (n == 0) { continue; }
+        let (_, ok) = wedges_to(w, a, b);
+        if (!ok) { continue; }
+        let mine = w.token;
+        for (k in w.first[a]..w.first[a + 1])
+        {
+            let v = w.tris[w.around[k] * 3..w.around[k] * 3 + 3];
+            for (j in 0..3)
+            {
+                let x = v[j];
+                if (w.goal_mark[x] != mine || w.remap[x] != x || w.point[x] != a) { continue; }
+                w.remap[x] = w.goal[x];
+                for (m in 0..QA) { w.qa[w.goal[x] * QA + m] += w.qa[x * QA + m]; }
+            }
+        }
+        for (m in 0..QP) { w.qp[b * QP + m] += w.qp[a * QP + m]; }
+        w.parent[a] = b;
+        w.busy[a] = pass;
+        w.busy[b] = pass;
+        gone += n;
+    }
+    // The triangles left.
+    var kept: u32 = 0;
+    for (t in 0..w.tri_count)
+    {
+        let c0 = w.remap[w.tris[t * 3]];
+        let c1 = w.remap[w.tris[t * 3 + 1]];
+        let c2 = w.remap[w.tris[t * 3 + 2]];
+        let p0 = w.point[c0];
+        let p1 = w.point[c1];
+        let p2 = w.point[c2];
+        if (p0 == p1 || p1 == p2 || p2 == p0) { continue; }
+        w.tris[kept * 3] = c0;
+        w.tris[kept * 3 + 1] = c1;
+        w.tris[kept * 3 + 2] = c2;
+        kept += 1;
+    }
+    gone = w.tri_count - kept;
+    w.tri_count = kept;
+    return gone;
+}
+
+// The barycentric coordinates of triangle abc's nearest point to p (Ericson).
+pub fn nearest(p: f32x3, a: f32x3, b: f32x3, c: f32x3) -> f32x3
+{
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0) { return f32x3(1.0, 0.0, 0.0); }
+    let bp = p - b;
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3) { return f32x3(0.0, 1.0, 0.0); }
+    let vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0)
+    {
+        let v = d1 / max(d1 - d3, 1.0e-30);
+        return f32x3(1.0 - v, v, 0.0);
+    }
+    let cp = p - c;
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6) { return f32x3(0.0, 0.0, 1.0); }
+    let vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0)
+    {
+        let v = d2 / max(d2 - d6, 1.0e-30);
+        return f32x3(1.0 - v, 0.0, v);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0)
+    {
+        let v = (d4 - d3) / max((d4 - d3) + (d5 - d6), 1.0e-30);
+        return f32x3(0.0, 1.0 - v, v);
+    }
+    let inv = 1.0 / (va + vb + vc);
+    return f32x3(1.0 - vb * inv - vc * inv, vb * inv, vc * inv);
+}
+
+// The error of the current triangles (connect has been called) at the full mesh's vertices,
+// those with used[v] != 0; in radii of the mesh. The farthest any of them is from the surface,
+// or what 19 of 20 are off by with their texture's slide, normal and bones, if that is more.
+fn measure(w: *Work, used: []const u32) -> f32
+{
+    var worst: f32 = 0.0;
+    var bins: [2048]u32 = undefined;   // by the error's top bits
+    for (i in 0..2048) { bins[i] = 0; }
+    var count: u32 = 0;
+    for (v in 0..w.n)
+    {
+        if (used[v] == 0) { continue; }
+        count += 1;
+        // Where its point went, then downhill from triangle to triangle.
+        var at = w.point[v];
+        while (w.parent[at] != at)
+        {
+            w.parent[at] = w.parent[w.parent[at]];
+            at = w.parent[at];
+        }
+        if (at == w.point[v]) { continue; }
+        let p = w.pos[v];
+        var best: f32 = 3.0e38;
+        var far: f32 = 0.0;
+        for (step in 0..8)
+        {
+            var next = at;
+            for (k in w.first[at]..w.first[at + 1])
+            {
+                let c = w.tris[w.around[k] * 3..w.around[k] * 3 + 3];
+                let a0 = w.pos[c[0]];
+                let a1 = w.pos[c[1]];
+                let a2 = w.pos[c[2]];
+                let u = nearest(p, a0, a1, a2);
+                let d = p - (a0 * u.x + a1 * u.y + a2 * u.z);
+                let apart = dot(d, d);
+                var e = apart;
+                if (e >= best) { continue; }
+                var off: [5]f32 = undefined;
+                for (a in 0..ATTRS)
+                {
+                    off[a] = w.attr[v * ATTRS + a]
+                        - (w.attr[c[0] * ATTRS + a] * u.x
+                            + w.attr[c[1] * ATTRS + a] * u.y
+                            + w.attr[c[2] * ATTRS + a] * u.z);
+                }
+                // Texture and normal are wrong at most as far as the nearest corner, where they
+                // are right. (On another part of the UVs a slide's length means nothing.)
+                let l0 = p - a0;
+                let l1 = p - a1;
+                let l2 = p - a2;
+                let reach = min(dot(l0, l0), min(dot(l1, l1), dot(l2, l2)));
+                e += min((off[3] * off[3] + off[4] * off[4]) * (1.0 / (UV_COST * UV_COST)), reach)
+                    * (SLIDE * SLIDE);
+                e += (off[0] * off[0] + off[1] * off[1] + off[2] * off[2])
+                    * reach
+                    * (0.25 * SLIDE * SLIDE / (NORMAL_COST * NORMAL_COST));
+                if (len(w.joints) > 0)
+                {
+                    let b = (bone_distance(w.joints[v], w.joints[c[0]]) * u.x
+                        + bone_distance(w.joints[v], w.joints[c[1]]) * u.y
+                        + bone_distance(w.joints[v], w.joints[c[2]]) * u.z)
+                        * sqrt(reach);
+                    e += b * b;
+                }
+                if (e < best)
+                {
+                    best = e;
+                    far = apart;
+                    var corner: u32 = 2;
+                    if (u.x >= u.y && u.x >= u.z)
+                    {
+                        corner = 0;
+                    }
+                    else if (u.y >= u.z)
+                    {
+                        corner = 1;
+                    }
+                    next = w.point[c[corner]];
+                }
+            }
+            if (next == at) { break; }
+            at = next;
+        }
+        worst = max(worst, far);
+        bins[bitcast(u32, best) >> 20] += 1;
+    }
+    var over: u32 = 0;
+    var top: u32 = 2048;
+    while (top > 0 && (over + bins[top - 1]) * 20 <= count)
+    {
+        top -= 1;
+        over += bins[top];
+    }
+    if (top > 0) { worst = max(worst, bitcast(f32, top << 20)); }   // (the bin's upper end)
+    return sqrt(worst);
+}
+
+fn simplify(
+    job: *Job,
+    w: *Work,
+    positions: []const u32x2,
+    attrs: []const data.VertexAttr,
+    indices: []const u16,
+    locked: []const u8,
+    used: []u32,
+    out: []u16,
+)
+{
+    job.made = 0;
+    job.lod_count = 0;
+    // qa: not used yet
+    weld(w, positions, attrs, used, slice(ptr_cast(u32, w.qa.ptr), len(w.qa)));
+    w.tri_count = 0;
+    var area: f32 = 0.0;
+    var uv_area: f32 = 0.0;
+    var i: u64 = 0;
+    while (i + 3 <= len(indices))
+    {
+        let a = used[indices[i]];
+        let b = used[indices[i + 1]];
+        let c = used[indices[i + 2]];
+        i += 3;
+        if (w.point[a] == w.point[b] || w.point[b] == w.point[c] || w.point[c] == w.point[a])
+        {
+            continue;
+        }
+        w.tris[w.tri_count * 3] = a;
+        w.tris[w.tri_count * 3 + 1] = b;
+        w.tris[w.tri_count * 3 + 2] = c;
+        w.tri_count += 1;
+        area += length(cross(w.pos[b] - w.pos[a], w.pos[c] - w.pos[a]));
+        let u1x = w.attr[b * ATTRS + 3] - w.attr[a * ATTRS + 3];
+        let u1y = w.attr[b * ATTRS + 4] - w.attr[a * ATTRS + 4];
+        let u2x = w.attr[c * ATTRS + 3] - w.attr[a * ATTRS + 3];
+        let u2y = w.attr[c * ATTRS + 4] - w.attr[a * ATTRS + 4];
+        uv_area += abs(u1x * u2y - u1y * u2x);
+    }
+    let full = w.tri_count;
+    if (full < MIN_TRIANGLES) { return; }
+    // UVs in the texture's size on the mesh, so their error is a distance too.
+    let scale = select(uv_area > area * 1.0e-8, sqrt(area / max(uv_area, 1.0e-30)) * UV_COST, 0.0);
+    for (v in 0..w.n)
+    {
+        w.attr[v * ATTRS + 3] *= scale;
+        w.attr[v * ATTRS + 4] *= scale;
+        w.parent[v] = v;
+        w.remap[v] = v;
+        w.mark[v] = 0;
+        w.mark2[v] = 0;
+        w.goal_mark[v] = 0;
+        w.busy[v] = 0;
+        used[v] = 0;
+    }
+    for (k in 0..full * 3) { used[w.tris[k]] = 1; }
+    for (k in 0..w.n * QP) { w.qp[k] = 0.0; }
+    for (k in 0..w.n * QA) { w.qa[k] = 0.0; }
+    connect(w, locked, true);
+    add_quadrics(w);
+
+    var pass: u32 = 0;
+    var target = full;
+    var last = full;
+    var error: f32 = 0.0;
+    for (l in 0..u32(3))
+    {
+        target /= STEP;
+        if (target < 4) { break; }
+        while (w.tri_count > target)
+        {
+            pass += 1;
+            if (collapse(w, target, pass) == 0) { break; }
+            for (v in 0..w.n) { w.remap[v] = v; }
+            connect(w, locked, true);
+        }
+        if (f32(w.tri_count) > f32(last) * KEEP) { break; }
+        error = max(error, measure(w, used) * job.bounds.w);
+        last = w.tri_count;
+        job.lods[l] = { first_index = job.made, index_count = last * 3, error = error };
+        job.lod_count = l + 1;
+        for (k in 0..last * 3) { out[job.made + k] = trunc(u16, w.tris[k]); }
+        job.made += last * 3;
+        if (last > target) { break; }   // nothing more to take
+    }
+}
+
+struct Room
+{
+    all: []u32,
+    at: u64,
+}
+
+fn words(r: *Room, n: u64) -> []u32
+{
+    r.at += n;
+    return r.all[r.at - n..r.at];
+}
+
+fn floats(r: *Room, n: u64) -> []f32 { return slice(ptr_cast(f32, words(r, n).ptr), n); }
+
+kernel run(
+    jobs: []Job,
+    positions: []const u32x2,
+    attrs: []const data.VertexAttr,
+    indices: []const u16,
+    weights: []const u32x2,
+    locked: []const u8,
+    out: []u16,
+    scratch: []u32,
+    first: u32,
+) grid(1) group(1024)
+{
+    if (subgroup_id != 0) { return; }
+    let job = &jobs[first + group_id.x];
+    let n = u64(job.vertex_count);
+    let ni = u64(job.index_count);
+    let lo = u64(job.vertex);
+    var r = Room{ all = scratch[u64(job.scratch) * 16..], at = 0 };
+    var w = Work{ n = job.vertex_count, .. };
+    w.pos = slice(ptr_cast(f32x3, words(&r, n * 3).ptr), n);
+    w.attr = floats(&r, n * u64(ATTRS));
+    w.point = words(&r, n);
+    w.next = words(&r, n);
+    if (job.weight != NONE) { w.joints = weights[job.weight..job.weight + job.vertex_count]; }
+    w.qp = floats(&r, n * u64(QP));
+    w.qa = floats(&r, n * u64(QA));
+    w.parent = words(&r, n);
+    w.remap = words(&r, n);
+    w.kind = words(&r, n);
+    w.ahead = words(&r, n);
+    w.behind = words(&r, n);
+    w.first = words(&r, n + 1);
+    w.around = words(&r, ni);
+    w.tris = words(&r, ni);
+    w.mark = words(&r, n);
+    w.mark2 = words(&r, n);
+    w.goal = words(&r, n);
+    w.goal_mark = words(&r, n);
+    w.busy = words(&r, n);
+    w.from = words(&r, ni);
+    w.to = words(&r, ni);
+    w.cost = floats(&r, ni);
+    w.order = words(&r, ni);
+    let used = words(&r, n);
+    decode(positions[lo..lo + n], attrs[lo..lo + n], w.pos, w.attr);
+    var fixed = locked[0..0];
+    if (len(locked) > 0) { fixed = locked[lo..lo + n]; }
+    simplify(
+        job,
+        &w,
+        positions[lo..lo + n],
+        attrs[lo..lo + n],
+        indices[u64(job.index)..u64(job.index) + ni],
+        fixed,
+        used,
+        out[u64(job.out)..u64(job.out) + u64(room(job.index_count))],
+    );
+}
+
+const BATCH_WORDS: u64 = 64 << 20;   // of scratch at a time, unless one mesh needs more
+
+// Makes the LODs of every job, over the pool's threads. `locked` holds a byte per vertex, not 0
+// where it must stay (or nothing at all), `weights` the skinned meshes' (joints, weights).
+pub fn make_lods(
+    pool: *cpu.Pool,
+    jobs: []Job,
+    positions: []const u32x2,
+    attrs: []const data.VertexAttr,
+    indices: []const u16,
+    weights: []const u32x2,
+    locked: []const u8,
+    out: []u16,
+)
+{
+    var most: u64 = 0;
+    var total: u64 = 0;
+    for (k in 0..len(jobs))
+    {
+        let size = (scratch_words(jobs[k].vertex_count, jobs[k].index_count) + 15) / 16 * 16;
+        most = max(most, size);
+        total += size;
+    }
+    if (total == 0) { return; }
+    let size = max(most, min(total, BATCH_WORDS));
+    var arena = mem.arena_reserve(size * 4 + 4096);
+    defer mem.arena_release(&arena);
+    let scratch = mem.alloc(&arena, u32, size);
+    var k: u64 = 0;
+    while (k < len(jobs))
+    {
+        let first = k;
+        var used: u64 = 0;
+        while (k < len(jobs))
+        {
+            let need = (scratch_words(jobs[k].vertex_count, jobs[k].index_count) + 15) / 16;
+            if ((used + need) * 16 > size) { break; }
+            jobs[k].scratch = trunc(u32, used);
+            used += need;
+            k += 1;
+        }
+        cpu.dispatch(
+            pool,
+            run,
+            trunc(u32, k - first) * 1024,
+            jobs,
+            positions,
+            attrs,
+            indices,
+            weights,
+            locked,
+            out,
+            scratch,
+            trunc(u32, first),
+        );
+    }
+}
