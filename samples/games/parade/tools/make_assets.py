@@ -6,6 +6,8 @@
 #   assets/figure.glb       the figure of tools/assetc/make_character.py with the clips a character
 #                           needs to be steered: Idle, Walk, Run, Back, Left, Right, Jump, Fall,
 #                           Land, Wave, Aim, Aim up, Aim down, Reload and Strike (which goes 0.9 m ahead)
+#   assets/brute.glb        someone built otherwise: short legs, long thick arms that hang at rest,
+#                           bones with other names and other axes, and no clips. It plays figure.glb's
 #   assets/step.wav, hit.wav   a foot down, and a strike that lands
 #   assets/yard.glb         a checkered floor, steps, a ramp, a platform, curbs, a gun: a mesh each
 #   scenes/parade.lscene    the yard, a player and a few others
@@ -219,6 +221,86 @@ CLIPS = [
     ('Strike', 0.8, strike),
 ]
 
+# ---------------------------------------------------------------- the brute
+
+HANG = 48.0                                        # degrees its arms hang down at rest
+
+
+def brute():
+    """Its joints (name, parent, place) and shapes, as make_character has the figure's."""
+    s, c = math.sin(math.radians(HANG)), math.cos(math.radians(HANG))
+    joints = [
+        ('pelvis', None, (0, 0.72, 0)), ('spine_01', 'pelvis', (0, 0.86, -0.01)), ('spine_02', 'spine_01', (0, 1.06, -0.015)),
+        ('neck_01', 'spine_02', (0, 1.36, 0.02)), ('head', 'neck_01', (0, 1.43, 0.045))]
+    shapes = [
+        ('pelvis', (0.07, 0.70, 0), (-0.07, 0.70, 0), 0.145, 0.145, 2),
+        ('spine_01', (0, 0.80, 0.015), (0, 0.94, 0.02), 0.185, 0.19, 1),
+        ('spine_02', (0.12, 1.18, 0.0), (-0.12, 1.18, 0.0), 0.175, 0.175, 1),
+        ('neck_01', (0, 1.32, 0.015), (0, 1.42, 0.03), 0.080, 0.075, 0),
+        ('head', (0, 1.48, 0.055), (0, 1.55, 0.05), 0.092, 0.095, 0),
+        ('head', (0, 1.485, 0.145), (0, 1.505, 0.15), 0.018, 0.013, 0)]
+    for side, k in (('_l', 1), ('_r', -1)):
+        def out(far): return (0.27 * k + c * far * k, 1.26 - s * far, 0.0)     # along the arm
+        joints += [
+            ('clavicle' + side, 'spine_02', (0.06 * k, 1.28, 0)), ('upperarm' + side, 'clavicle' + side, out(0)),
+            ('lowerarm' + side, 'upperarm' + side, out(0.33)), ('hand' + side, 'lowerarm' + side, out(0.64)),
+            ('thigh' + side, 'pelvis', (0.13 * k, 0.68, 0)), ('calf' + side, 'thigh' + side, (0.14 * k, 0.40, 0.012)),
+            ('foot' + side, 'calf' + side, (0.14 * k, 0.11, -0.01)), ('ball' + side, 'foot' + side, (0.145 * k, 0.035, 0.14))]
+        shapes += [
+            ('clavicle' + side, (0.08 * k, 1.25, 0), (0.24 * k, 1.25, 0), 0.105, 0.095, 1),
+            ('upperarm' + side, out(0.0), out(0.31), 0.088, 0.066, 1), ('lowerarm' + side, out(0.33), out(0.62), 0.072, 0.050, 0),
+            ('hand' + side, out(0.67), out(0.79), 0.054, 0.034, 0),
+            ('thigh' + side, (0.13 * k, 0.67, 0), (0.14 * k, 0.42, 0.012), 0.115, 0.082, 2),
+            ('calf' + side, (0.14 * k, 0.40, 0.012), (0.14 * k, 0.14, -0.01), 0.080, 0.052, 2),
+            ('foot' + side, (0.14 * k, 0.062, -0.03), (0.145 * k, 0.050, 0.12), 0.054, 0.050, 3),
+            ('ball' + side, (0.145 * k, 0.046, 0.13), (0.145 * k, 0.040, 0.18), 0.046, 0.038, 3)]
+    return joints, shapes
+
+
+def bone_axes(joints):
+    """Its bones have x along them, to the next joint."""
+    turn = []
+    for n, p, at in joints:
+        kids = [k for k in joints if k[1] == n]
+        way = mc.sub(kids[-1 if n == 'pelvis' else 0][2], at) if kids else None
+        if way is None:                            # (as the bone before it)
+            way = mc.sub(at, next(k for k in joints if k[0] == p)[2])
+        if n == 'pelvis':
+            way = (0.0, 1.0, 0.0)
+        turn.append(arc((1.0, 0.0, 0.0), way))
+    return turn
+
+
+def write_brute(path):
+    had = {k: getattr(mc, k) for k in ('JOINTS', 'NAMES', 'PARENT', 'PLACE', 'TURN', 'REST', 'SHAPES', 'MATERIALS')}
+    mc.JOINTS, mc.SHAPES = brute()
+    mc.NAMES = [j[0] for j in mc.JOINTS]
+    mc.PARENT = [mc.NAMES.index(j[1]) if j[1] else None for j in mc.JOINTS]
+    mc.PLACE = [j[2] for j in mc.JOINTS]
+    mc.TURN = bone_axes(mc.JOINTS)
+    mc.REST = [mc.local_rest(j) for j in range(len(mc.JOINTS))]
+    mc.MATERIALS = BRUTE_COLORS
+    mc.write_character(path, 0.045, [], '')   # (a thousand fit the renderer: under 2,097 vertices)
+    for k, v in had.items():
+        setattr(mc, k, v)
+
+
+BRUTE_COLORS = [('Brute skin', (0.42, 0.44, 0.30), 0.6), ('Brute shirt', (0.30, 0.17, 0.08), 0.9),
+                ('Brute trousers', (0.10, 0.12, 0.08), 0.9), ('Brute shoes', (0.05, 0.05, 0.05), 0.6)]
+
+
+def gun_in_brutes_hand():
+    """The gun on its hand_r, so that it lies in the hand as it does in the figure's."""
+    joints, _ = brute()
+    names = [j[0] for j in joints]
+    arm = mc.sub(joints[names.index('hand_r')][2], joints[names.index('lowerarm_r')][2])
+    own = bone_axes(joints)[names.index('hand_r')]
+    # From the figure's hand to its (eng/anim/fit.lane): its arm laid as the figure's T-pose has it.
+    fix = qmul(mc.qconj(mc.TURN[mc.NAMES.index('RightHand')]), qmul(arc(arm, (-1.0, 0.0, 0.0)), own))
+    at, turn = gun_in_hand()
+    return mc.qrot(mc.qconj(fix), mc.mul(at, 1.2)), qmul(mc.qconj(fix), turn)
+
+
 # ---------------------------------------------------------------- sounds
 
 
@@ -345,15 +427,21 @@ def write_scene(path, yard_bounds, wide, others):
     none = [0.0, 0.0, 0.0, 1.0]
     assets = [{'kind': 'file', 'path': 'assets/figure.glb', 'bounds': [0.0, 0.9, 0.0, 1.3]},
               {'kind': 'file', 'path': 'assets/yard.glb', 'bounds': [0.0, 0.0, 0.0, 64.0]},
-              {'kind': 'machine', 'path': 'assets/figure.lanim'}]
+              {'kind': 'machine', 'path': 'assets/figure.lanim'},
+              {'kind': 'file', 'path': 'assets/brute.glb', 'bounds': [0.0, 0.8, 0.0, 1.2]}]
     figure = [m for m in mc.MATERIALS]
     materials = [{'name': n, 'base_color': [*c, 1.0], 'roughness': r, 'metallic': 0.0, 'model': 0, 'model_material': i}
                  for i, (n, c, r) in enumerate(figure)]
     materials += [{'name': n, 'base_color': c, 'roughness': 0.9, 'metallic': 0.0, 'model': 1, 'model_material': i}
                   for i, (n, c) in enumerate(YARD_COLORS)]
+    brute_material = len(materials)
+    materials += [{'name': n, 'base_color': [*c, 1.0], 'roughness': r, 'metallic': 0.0, 'model': 3, 'model_material': i}
+                  for i, (n, c, r) in enumerate(BRUTE_COLORS)]
     materials.append({'name': 'Red shirt', 'base_color': [0.55, 0.09, 0.07, 1.0], 'roughness': 0.85, 'metallic': 0.0})
     meshes = [{'asset': 0, 'asset_mesh': i, 'bounds': [0.0, 0.9, 0.0, 1.3]} for i in range(4)]
     meshes += [{'asset': 1, 'asset_mesh': i, 'bounds': b} for i, b in enumerate(yard_bounds)]
+    gun_mesh, brute_mesh = len(meshes) - 1, len(meshes)
+    meshes += [{'asset': 3, 'asset_mesh': i, 'bounds': [0.0, 0.8, 0.0, 1.2]} for i in range(4)]
     ents = []
 
     def add(name, place, parent=-1, turn=none, **more):
@@ -361,12 +449,16 @@ def write_scene(path, yard_bounds, wide, others):
                      'rotation': [round(c, 6) for c in turn], 'scale': 1.0, **more})
         return len(ents) - 1
 
-    def character(name, place, shirt, components):
-        e = add(name, place, components=components, animator={'machine': 2, 'speed': 1.0, 'loop': True, 'autoplay': True})
+    def character(name, place, shirt, components, big=False):
+        more = {'files': [0]} if big else {}
+        e = add(name, place, components=components, animator={'machine': 2, 'speed': 1.0, 'loop': True, 'autoplay': True, **more})
         for i in range(4):
-            add(figure[i][0], (0, 0, 0), e, mesh=i, material=shirt if i == 1 else i)
-        at, turn = gun_in_hand()
-        gun = add('Gun', at, e, turn, bone='RightHand', mesh=len(meshes) - 1, material=4 + 5)
+            if big:
+                add(BRUTE_COLORS[i][0], (0, 0, 0), e, mesh=brute_mesh + i, material=brute_material + i)
+            else:
+                add(figure[i][0], (0, 0, 0), e, mesh=i, material=shirt if i == 1 else i)
+        at, turn = gun_in_brutes_hand() if big else gun_in_hand()
+        gun = add('Gun', at, e, turn, bone='RightHand', mesh=gun_mesh, material=4 + 5)
         add('Grip', GRIP, gun)
 
     half = 45.0 if wide else 12.0
@@ -380,6 +472,7 @@ def write_scene(path, yard_bounds, wide, others):
                 collider={'shape': 'box', 'center': [0.0, 0.0, 0.0], 'half': [round(c, 5) for c in h], 'trigger': False, 'layer': 0})
     character('Player', (0, 0, 43 if wide else 0), len(materials) - 1, {'player': {}})
     character('Crowd', (0, 0, 5) if not wide else (0, 0, 0), 1, {'crowd': {'count': others, 'reach': 40.0 if wide else 5.0}})
+    character('Brutes', (0, 0, 5) if not wide else (0, 0, 0), 1, {'brutes': {'share': 0.33}}, True)
     with open(path, 'w', encoding='utf-8', newline='\n') as f:
         doc = {'version': 1, 'environment': env}
         text = json.dumps(doc, indent=2)[:-2]
@@ -390,6 +483,7 @@ def write_scene(path, yard_bounds, wide, others):
 
 if __name__ == '__main__':
     mc.write_character(os.path.join(GAME, 'assets', 'figure.glb'), 0.038, CLIPS)
+    write_brute(os.path.join(GAME, 'assets', 'brute.glb'))
     sound(os.path.join(GAME, 'assets', 'step.wav'), 0.16, 95.0, 0.12, 0.5)
     sound(os.path.join(GAME, 'assets', 'hit.wav'), 0.3, 70.0, 0.4, 0.9)
     b = write_yard(os.path.join(GAME, 'assets', 'yard.glb'))

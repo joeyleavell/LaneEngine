@@ -5,6 +5,7 @@ A character steered by a [state machine](../../../eng/anim/README.md#state-machi
 WASD walks, the left mouse button runs, the right one aims (it then walks sideways and backwards, and the arms follow the camera up and down, and the left button then strikes), Space jumps, E waves, Q reloads, R restarts. Click for mouse look. The body's and the arms' states are at the bottom left.
 
 - `scenes/parade.lscene`: a yard with stairs, two ramps (18 and 36 degrees) and curbs of 5 to 20 cm, and twelve others.
+  A third of them are brutes: short legs, long arms, no clips of their own.
 - `scenes/crowd.lscene`: a thousand others. The crowd's Count and Reach are in the Inspector.
 
 **To try the file:** open [Parade.lproject](Parade.lproject) in the editor, choose Player, and use the values in the Inspector's Animation section. Or change `figure.lanim` in a text editor: characters take it up when it is saved, and an error is shown with its line.
@@ -17,6 +18,8 @@ WASD walks, the left mouse button runs, the right one aims (it then walks sidewa
 
 **Limbs.** The file's `ik` puts feet on the stairs, ramps and curbs, turns the player's head where the camera looks (the others look at a player near them) and, while aiming, puts the left hand on the gun: the gun is on the RightHand bone, and its child `Grip` is where the hand goes. The aiming clip only brings the hand near. The Crowd's "Limbs within" is how far from the camera this is done.
 
-**Source and licence.** [tools/make_assets.py](tools/make_assets.py) generates the figure, the two sounds, its clips (with [make_character.py](../../../tools/assetc/make_character.py)), the yard and both scenes. Nothing comes from anyone else. They are part of LaneEngine and can go wherever it goes.
+**One file for two builds.** `assets/brute.glb` has a skeleton with other proportions, other names (`thigh_l`, not `LeftUpLeg`), bones that point along x and arms that hang at rest. Its animator names `figure.glb` as its clip file and the same `figure.lanim`, whose clips, masks, events and limbs all work on it: the engine [fits them](../../../eng/anim/README.md#clips-from-other-files). The game does one thing for it: a brute's speeds count by its size (0.68), so that its steps fit its strides. The Brutes' share is in the Inspector.
+
+**Source and licence.** [tools/make_assets.py](tools/make_assets.py) generates the figure, the brute, the two sounds, its clips (with [make_character.py](../../../tools/assetc/make_character.py)), the yard and both scenes. Nothing comes from anyone else. They are part of LaneEngine and can go wherever it goes.
 
 Build here with `lane build`, run `lane test src`, play `lane-out\parade\parade.exe` (`--scene scenes/crowd.lscene`: the crowd).
