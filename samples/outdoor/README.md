@@ -45,6 +45,11 @@ Change them there, in the editor's Render Settings > Terrain, or with the editor
 | `--wind M` | Meters a second, in place of the sample's 4 |
 | `--walkers N` | That many go in rings ahead of the camera, laying the grass down |
 | `--move M` | A shot's camera goes sideways, meters a second |
+| `--ahead M` | The same, forward |
+| `--clip N` | A shot's last N frames, each to a file of its own: `out0000.ppm` and on |
+| `--no-pictures`, `--tree-detail N` | Far trees by their leaves and hulls; how long trees keep detail, in place of the quality's (4: leaves nearly everywhere) |
+| `--project FILE --land PATH` | Another project's land, with the materials its editor has baked |
+| `--eye x,y,z --look x,y,z` | A view of one's own |
 | `--no-plants`, `--no-grass`, `--no-water`, `--no-spray`, `--no-contact`, `--no-ao` | Without one thing |
 | `--swell 0.3`, `--swell-length 12`, `--boats 6` | Waves on the lake, meters high and long, and boats that lie on them |
 | `--bench --view 14` | That view alone |
