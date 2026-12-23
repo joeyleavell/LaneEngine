@@ -94,9 +94,12 @@ scene.apply_environment(&w, &r);   // render.set_sun + render.set_lighting
   environment's.
 - **The environment** (`Environment`): the sun to use when no directional light is visible
   (`sun_toward`, `sun_color`, `sun_intensity`) and a `render.Lighting` (sky, ambient,
-  exposure, volumetric fog, screen-space global illumination and reflections, shadows, cascades, clusters). `apply_environment` pushes it; it is not
+  exposure, the camera's lens, volumetric fog, screen-space global illumination and reflections, shadows, cascades, clusters). `apply_environment` pushes it; it is not
   part of `sync_render`, so a host that frames its own lighting (eng.assetdb's thumbnails) keeps
   it. `clear` (and so every load) resets it to `default_environment()`, the renderer's defaults.
+- **Focus.** `Environment.focus` is an entity the camera keeps in focus: `apply_environment`
+  gives the renderer the middle of its mesh's bounds (or its position). With none, or one that
+  is gone, `lighting.focus_distance` holds. Files save it by the entity's row (`"focus"`).
 - **Limits.** The renderer shadows only the sun: point and spot lights keep and save their
   `shadows` flag but cast no shadow yet.
 - **Snapshots** copy the lights and the environment; a restore writes every restored light again.
@@ -345,6 +348,7 @@ written with `std.str.Builder`:
     "sun_toward": [0.37, 0.74, 0.56], "sun_color": [1.0, 0.97, 0.92], "sun_intensity": 2.7,
     "sky": [0.463, 0.51, 0.584], "ambient": [1, 1, 1], "ambient_intensity": 1.0,
     "exposure_mode": "manual", "ev100": -0.263034, "exposure_compensation": 0.0,
+    "f_stop": 2.8, "shutter": 0.0166667, "iso": 100, "sensor_height": 24, "focus_distance": 10,
     "sky_mode": "atmosphere", "air_rayleigh": 1.0, "air_mie": 1.0, "air_ozone": 1.0,
     "air_anisotropy": 0.8, "air_distance": 1.0, "sea_level": 0.0, "sun_size": 0.53,
     "ground_color": [0.584, 0.584, 0.584], "sun_through_air": true,
