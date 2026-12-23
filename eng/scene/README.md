@@ -362,6 +362,9 @@ scene.set_animator(&w, character, a);
   scene.settle_limbs(w, &work);
   ~~~
 
+  `scene.set_seat(w, e, height, weight)` sits a character that stands down on a chair, a bench or a
+  crate of any height; the game eases `weight` from 0 to 1 and back, and what the clip does above the
+  hips goes on.
   `far` leaves distant characters to their clips: feet cost about 5 us each on the CPU, two ankles
   and four rays. Bones that a game asks for, and things on them, are where the limbs take them.
   Characters that no game drives get theirs from the host (`authoring.stand`), on the scene's colliders
@@ -521,7 +524,7 @@ first, then parented).
 - `collider.lane`: `Collider`, `set_collider`/`clear_collider`/`collider_of`, `place_collider`.
 - `body.lane`: `RigidBody`, `set_body`/`clear_body`/`body_of`.
 - `machine.lane`: `add_machine_asset`, `load_machine`, `find_rig`, `set_machine`, `machine_notes`.
-- `limb.lane`: `settle_limbs`, `set_limb_target`, `clear_limb_target`, `limb_shown`.
+- `limb.lane`: `settle_limbs`, `set_limb_target`, `clear_limb_target`, `set_seat`, `limb_shown`.
 - `emitter.lane`: `Emitter`, `set_emitter`/`clear_emitter`/`emitter_of`, `add_effect_asset`, `effect_path`.
 - `sound.lane`: `SoundEmitter`, `set_sound`/`clear_sound`/`sound_of`, `add_sound_asset`, `sound_path`.
 - `light.lane`: `Light`, `Environment`, `set_light`/`clear_light`/`light_of`, `active_sun`, the light sync, `apply_environment`.

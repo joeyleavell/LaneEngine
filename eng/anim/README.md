@@ -281,6 +281,8 @@ its order, so a hand can hold what a turned chest moved):
 
 - **Feet** stand on what is under them, up to `reach` metres up or down (0.5), the sole along the
   slope while the foot is near the ground. The hips sink so that the lower foot reaches.
+  [`scene.set_seat`](../scene/README.md#animators) sits a standing character down on anything: the hips
+  go to that height and the feet out before them.
 - **A hand** goes to an entity named `to`: one of the character's own first (a grip on the gun that is
   on the other hand's bone), then one in the scene that no other character carries; or where the game
   says. `"turn": true` takes its rotation too.
