@@ -14,5 +14,6 @@ lane build --target editor
 .\lane-out\editor\editor.exe samples\games\breach\Breach.lproject --commands tools\truth\breach.jsonl --exit-after-commands --no-remote
 ```
 
-And the same with `lightlab_gi.jsonl`, `sponza_gi.jsonl` and `breach_gi.jsonl`. Add `--quality low|medium|ultra` to measure another preset, and a `screenshot` command after a
+And the same with `lightlab_gi.jsonl`, `sponza_gi.jsonl` and `breach_gi.jsonl`. `lightlab_rays.jsonl` has ray-traced
+reflections instead of the screen's. Add `--quality low|medium|ultra` to measure another preset, and a `screenshot` command after a
 comparison to keep its picture.
