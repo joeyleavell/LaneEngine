@@ -42,18 +42,19 @@ module, with its pipeline, from `shaders/views.lane`.
 | `.voxel_bounce` | the light 16 random rays from each pixel's surface bring: one bounce and the sky, without the surface's own color (slow: 10 to 30 ms) |
 | `.probe_light` | the same light as the screen probes give it (`shaders/screen_probes`) |
 | `.probe_fit` | how well the probes about a pixel fit its surface: white, well; black, none does |
-| `.probe_places` | each screen probe where it is, a ball that shows the light it holds for every way a surface could face; lines between their tiles, a red dot in a tile without one |
+| `.probe_places` | a ball for each screen probe, with the light it holds for every way a surface could face. A probe moves within its tile each frame; its ball stays in the middle (`Views.keep` shows the places themselves); lines between their tiles, a red dot in a tile without one |
 | `.probe_age` | the same balls, as a heat map of the frames each has averaged (white at 12) |
 | `.gi_light` | the lit frame's diffuse light from around (probes or sky, and SSGI), as on a white surface |
 | `.gi_screen` | what SSGI adds to the probes' or the sky's light (brighter than gray) or takes from it (darker) |
 | `.gi_age` | heat map of the frames each pixel's diffuse light has averaged (white at 64): the probes' light, or SSGI's where that is alone |
 | `.reflections` | reflections as they are added to the frame |
-| `.reflection_source` | green: found on the screen; blue: the sky; red: sky that the probes find walls keep out |
+| `.reflection_source` | green: found on the screen; red: the screen probes' light; blue: the sky |
 
 The last five and the probe places show the lit frame's own light: under them SSGI, SSR and the
 probes run on as the scene's settings have them (`ViewPass.gi`; the other modes leave them out).
 Without TAA the frame is not jittered, so what jitter alone does to their history is not seen.
-`Views.keep` holds the probe places as they were when it was set, to fly about among them.
+`Views.keep` holds the probes as they were when it was set, each on the pixel it had, to fly about
+among them.
 
 The voxel modes build the off-screen scene while one is shown, and free it after.
 `Views.method` picks how they trace: `.blocks` or `.distances`. Their two pipelines are

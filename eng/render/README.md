@@ -945,14 +945,22 @@ Illumination, Diffuse method. In the sample: `samples/voxels --view lit --gi --s
   between two, so such things flickered. It averages up to 64 frames while the light only wobbles.
   When the frames stay on one side of the average the light has changed (`probe_drift`: their
   difference with its sign, against that without), and it averages 16, or 4 where the probes fit
-  well and have long averaged themselves. The images take 40 bytes a pixel, 141 MiB at 2560 x 1440.
+  well and have long averaged themselves. The images take 56 bytes a pixel, 197 MiB at 2560 x 1440.
   When the sun goes out, 95% of the change shows within 10 frames.
 - *Turned on*, or in a new scene, the frame goes on as it was until the voxels are filled and
   have had 24 frames of light (`warm_up`), each brick lit every frame: about half a second. Before
   that rays find the sky where walls are to come, and the picture was blotchy and too bright. SSGI
   stays as it was too, and the other effects keep what they have gathered.
-- *Reflections of the environment* are dimmed by how much less light comes to the pixel than an
-  open sky would give, or walls indoors would shine with the sky behind them.
+- *Reflections* that the screen does not have come from the probes too, on rough surfaces
+  (`probe_shine`, `deferred.reflected`). `gather_light` reads them along the reflection, as broad as
+  the roughness makes it, less the part of the lobe behind the surface. Nine numbers hold nothing
+  sharper than roughness 0.6: a mirror by them is a milky haze. So they come in from roughness 0.25
+  to 0.55, and below that it is the sky, dimmed by how much less light comes to the pixel than an
+  open one would give, or walls indoors would shine with what is behind them. That leaves glossy
+  metal indoors too dark where the screen has nothing for it. The probes know how much of each way
+  is sky (the w of four of their words): there its own reflection makes theirs sharp again.
+  `Reflection Source` shows which is which. It takes 35 us more in `gather_light` and 4 in the
+  averages at 2560 x 1440.
 - *SSGI* becomes a correction (`gi_trace_probes`): a hit brings how much what it sees differs from
   what the probes say comes from there, more or less, and a miss nothing. Only hits within 4 to 8
   voxels count. Further ones made the picture depend on what is on screen, and grainy while the

@@ -25,6 +25,7 @@ const FAR: f32 = 400.0;
 const PI: f32 = 3.14159265;
 pub const MOST: f32 = 12.0;          // frames averaged, of a probe
 const HELD: f32 = 16.0;              // and of a pixel, each as much as its probes fit it;
+const SKY_AT: u32 = 2;               // whose w, and the next three's, hold the sky's share
 const SETTLED: f32 = 4.0;            // where they fit and have averaged for long themselves
 
 // What a cosine over the hemisphere takes of each order, over pi.
@@ -180,7 +181,9 @@ pub kernel gather_trace(
             * data.unpack_rgb9e5(l.ambient)
             * (l.post.z / max(l.exposure.x, 1.0e-20));
     }
-    scatter(rays, group_id.x * RAYS + lane, f32x4(c, 0.0));
+    // (w: the sky's share)
+    let sky_there = select(!h.hit && lane != UP, 1.0, 0.0);
+    scatter(rays, group_id.x * RAYS + lane, f32x4(c, sky_there));
     // (the pixel, for gather_smooth, in the w of the first words of light)
     if (lane == 0) { scatter(out, at, f32x4(place, l.camera.w / d)); }
     if (lane == 1) { scatter(out, at + data.PROBE_NORMAL, f32x4(n, 1.0)); }
@@ -206,21 +209,27 @@ pub kernel gather_sum(
     group_barrier();
     if (lane < 9)
     {
-        var sum = f32x3(0.0);
+        // The light, and in w the sky's share of what is there: that one's orders 0 and 1, which
+        // words SKY_AT and on have room for.
+        var sum = f32x4(0.0);
+        let shares = lane >= SKY_AT && lane < SKY_AT + 4;
+        let share = select(shares, lane - SKY_AT, 0);
         // (over how likely the way was; a ray along the surface stands for no more than twenty)
         for (k in 0..UP)
         {
             let way = ways[k].xyz;
-            sum += brings[k].xyz * (pick(harmonics(way), lane) / max(dot(way, n), 0.05));
+            let y = harmonics(way);
+            let of_all = 1.0 / max(dot(way, n), 0.05);
+            sum += brings[k] * (f32x4(f32x3(pick(y, lane)), pick(y, share)) * of_all);
         }
         sum *= PI / f32(UP);
         // Behind it is its own surface, all of one light: that of its ray, over a hemisphere (the
         // second order's integral over one is 0).
         let behind = pick(harmonics(n), lane)
             * select(lane == 0, 2.0 * PI, select(lane < 4, -PI, 0.0));
-        sum += brings[UP].xyz * behind;
+        sum += f32x4(brings[UP].xyz * behind, 0.0);
         let word = at + data.PROBE_LIGHT + lane;
-        scatter(out, word, f32x4(sum, gather(out, word).w));
+        scatter(out, word, f32x4(sum.xyz, select(shares, sum.w, gather(out, word).w)));
     }
 }
 
@@ -228,7 +237,7 @@ pub kernel gather_sum(
 spmd fn slack(z: varying f32) -> varying f32 { return 0.02 + 0.015 * z; }
 
 // 0..1: whether a probe's light is that of a surface at `place`.
-spmd fn fits(
+pub spmd fn fits(
     place: varying f32x3,
     n: varying f32x3,
     z: varying f32,
@@ -315,24 +324,24 @@ pub kernel gather_smooth(
     for (k in 0..u32(9))
     {
         let word = data.PROBE_LIGHT + k;
-        var now = gather(raw, at + word).xyz;
+        var now = gather(raw, at + word);
         for (i in 0..u32(4))
         {
-            now += gather(raw, beside(tile, i, last, columns) + word).xyz * dot(sides, only(i));
-            now += gather(raw, beside(tile, i + 4, last, columns) + word).xyz
-                * dot(corners, only(i));
+            now += gather(raw, beside(tile, i, last, columns) + word) * dot(sides, only(i));
+            now += gather(raw, beside(tile, i + 4, last, columns) + word) * dot(corners, only(i));
         }
         now /= total;
         if (age > 1.0)
         {
-            var was = f32x3(0.0);
+            var was = f32x4(0.0);
             for (i in 0..u32(4))
             {
-                was += gather(old, about(base, i, last, columns) + word).xyz * dot(olds, only(i));
+                was += gather(old, about(base, i, last, columns) + word) * dot(olds, only(i));
             }
             now = was + (now - was) / age;
         }
-        scatter(out, at + word, f32x4(now, 0.0));
+        // (the first two words' w had the pixel)
+        scatter(out, at + word, f32x4(now.xyz, select(k < SKY_AT, 0.0, now.w)));
     }
 }
 
@@ -372,49 +381,76 @@ spmd fn about(
     return (u32(t.x) + u32(t.y) * columns) * data.PROBE_WORDS;
 }
 
-// What a probe holds, in the way `y` is of; `orders`: what each order counts.
-spmd fn told_by(
-    probes: uniform []const f32x4,
-    at: varying u32,
-    y: varying Harmonics,
-    orders: uniform f32x3,
-) -> varying f32x3
+// What a probe holds, or the mean of some: PROBE_LIGHT's nine words.
+struct Held
 {
-    let one = at + data.PROBE_LIGHT;
-    var e = gather(probes, one).xyz * (y.a.x * orders.x);
-    e += (gather(probes, one + 1).xyz * y.a.y
-        + gather(probes, one + 2).xyz * y.a.z
-        + gather(probes, one + 3).xyz * y.a.w)
-        * orders.y;
-    e += (gather(probes, one + 4).xyz * y.b.x
-        + gather(probes, one + 5).xyz * y.b.y
-        + gather(probes, one + 6).xyz * y.b.z
-        + gather(probes, one + 7).xyz * y.b.w
-        + gather(probes, one + 8).xyz * y.c)
-        * orders.z;
-    return e;
+    words: [9]f32x4,
 }
 
-// The light of the probe whose words begin at `at`, on a white surface that faces n (as
-// probe_light's): for tools that draw them.
-pub spmd fn ball_light(
+spmd fn add_probe(
+    h: varying Held,
     probes: uniform []const f32x4,
     at: varying u32,
-    n: varying f32x3,
-) -> varying f32x3
+    w: varying f32,
+) -> varying Held
 {
-    return max(told_by(probes, at, harmonics(n), cosine()), f32x3(0.0));
+    var sum = h;
+    for (k in 0..u32(9)) { sum.words[k] += gather(probes, at + data.PROBE_LIGHT + k) * w; }
+    return sum;
+}
+
+// Its light in the way `y` is of, an order at a time.
+struct Orders
+{
+    zero: f32x3,
+    one: f32x3,
+    two: f32x3,
+}
+
+spmd fn told_by(h: varying Held, y: varying Harmonics) -> varying Orders
+{
+    return {
+        zero = h.words[0].xyz * y.a.x,
+        one = h.words[1].xyz * y.a.y + h.words[2].xyz * y.a.z + h.words[3].xyz * y.a.w,
+        two = h.words[4].xyz * y.b.x
+            + h.words[5].xyz * y.b.y
+            + h.words[6].xyz * y.b.z
+            + h.words[7].xyz * y.b.w
+            + h.words[8].xyz * y.c,
+    };
+}
+
+// How much of the sky it sees there: orders 0 and 1.
+spmd fn sky_by(h: varying Held, y: varying Harmonics) -> varying f32x2
+{
+    return f32x2(
+        h.words[SKY_AT].w * y.a.x,
+        h.words[SKY_AT + 1].w * y.a.y
+            + h.words[SKY_AT + 2].w * y.a.z
+            + h.words[SKY_AT + 3].w * y.a.w,
+    );
+}
+
+spmd fn all_of(e: varying Orders, orders: uniform f32x3) -> varying f32x3
+{
+    return e.zero * orders.x + e.one * orders.y + e.two * orders.z;
+}
+
+spmd fn none() -> varying Held
+{
+    var h: varying Held = undefined;
+    for (k in 0..u32(9)) { h.words[k] = f32x4(0.0); }
+    return h;
 }
 
 struct Told
 {
-    light: f32x3,   // not exposed
-    fit: f32,       // 0..1: how well the probes fit the pixel
-    age: f32,       // 0..1: how long those that do have averaged
+    held: Held,   // not exposed
+    fit: f32,     // 0..1: how well the probes fit the pixel
+    age: f32,     // 0..1: how long those that do have averaged
 }
 
-// What the probes about a pixel hold, those on a surface like its own above all, in the way `y`
-// is of.
+// What the probes about a pixel hold, those on a surface like its own above all.
 spmd fn of_probes(
     l: uniform *const data.LightingHeader,
     probes: uniform []const f32x4,
@@ -422,8 +458,6 @@ spmd fn of_probes(
     p: varying u32x2,
     d: varying f32,
     n: varying f32x3,
-    y: varying Harmonics,
-    orders: uniform f32x3,
 ) -> varying Told
 {
     let columns = data.probe_tiles(l.size.x);
@@ -433,7 +467,7 @@ spmd fn of_probes(
     let shift = shift_of(frame);
     let g = (f32x2(f32(p.x), f32(p.y)) - f32x2(f32(shift.x), f32(shift.y))) / f32(data.PROBE_TILE);
     let base = floor(g);
-    var sum = f32x3(0.0);
+    var sum = none();
     var total: f32 = 0.0;
     var fit: f32 = 0.0;
     var age: f32 = 0.0;
@@ -449,7 +483,7 @@ spmd fn of_probes(
         let f = fits(place, n, z, probe, faces.xyz);
         age += share * f * faces.w;
         let w = select(probe.w > 0.0, share * f + 1.0e-4 * (share + 0.01), 0.0);
-        sum += told_by(probes, at, y, orders) * w;
+        sum = add_probe(sum, probes, at, w);
         total += w;
         fit += share * f;
     }
@@ -478,18 +512,32 @@ spmd fn of_probes(
                 let w = select(lost, f / (1.0 + dot(off, off)), 0.0);
                 if (any(w > 0.0))
                 {
-                    sum += told_by(probes, at, y, orders) * w;
+                    sum = add_probe(sum, probes, at, w);
                     total += w;
                     found += w;
                 }
             }
         }
     }
+    let over = select(d > 0.0, 1.0 / max(total, 1.0e-9), 0.0);
+    for (k in 0..u32(9)) { sum.words[k] *= over; }
     return {
-        light = select(d > 0.0, sum / max(total, 1.0e-9), f32x3(0.0)),
+        held = sum,
         fit = max(fit, 0.5 * min(found, 1.0)),
         age = age / (max(fit, 1.0e-6) * MOST),
     };
+}
+
+// The light of the probe whose words begin at `at`, on a white surface that faces n (as
+// probe_light's): for tools that draw them.
+pub spmd fn ball_light(
+    probes: uniform []const f32x4,
+    at: varying u32,
+    n: varying f32x3,
+) -> varying f32x3
+{
+    let h = add_probe(none(), probes, at, 1.0);
+    return max(all_of(told_by(h, harmonics(n)), cosine()), f32x3(0.0));
 }
 
 // A pixel's light: what comes to it from all it faces, as the radiance a white surface there
@@ -503,8 +551,9 @@ pub spmd fn probe_light(
     n: varying f32x3,
 ) -> varying f32x4
 {
-    let e = of_probes(l, probes, frame, p, d, n, harmonics(n), cosine());
-    return f32x4(max(e.light, f32x3(0.0)), e.fit);
+    let e = of_probes(l, probes, frame, p, d, n);
+    let light = all_of(told_by(e.held, harmonics(n)), cosine());
+    return f32x4(max(light, f32x3(0.0)), e.fit);
 }
 
 // What the probes think comes to a pixel along one ray, not exposed. Smooth, so below zero
@@ -520,7 +569,47 @@ pub spmd fn probe_radiance(
     to: varying f32x3,
 ) -> varying f32x3
 {
-    return of_probes(l, probes, frame, p, d, n, harmonics(to), f32x3(1.0)).light;
+    let e = of_probes(l, probes, frame, p, d, n);
+    return all_of(told_by(e.held, harmonics(to)), f32x3(1.0));
+}
+
+// What a reflection as rough as `rough` takes of orders 1 and 2: the lobe the environment's
+// levels were made with (GGX seen from straight ahead, times the cosine), integrated; within
+// 0.003 from 0.6 to 1, where it is nearly the cosine's.
+spmd fn lobe(rough: varying f32) -> varying f32x2
+{
+    let t = rough - deferred.BROAD;
+    return f32x2(0.8151 + t * (t * 0.385 - 0.525), 0.5447 + t * (t * 0.931 - 1.109));
+}
+
+// The light a pixel reflects, by probes (not exposed): deferred.reflected makes use of it. As
+// broad as its roughness makes it, and never sharper than deferred.BROAD, below which nine numbers
+// would ring. w: 0..1, how much of the sky is there.
+//
+// The probes hold all around them, their own surface's light too (gather_sum). The part of the
+// lobe that falls on that side is taken out again: a reflection comes from before the surface.
+spmd fn reflection(
+    h: varying Held,
+    across: varying Orders,   // told_by for n
+    n: varying f32x3,
+    toward: varying f32x3,    // the eye
+    rough: varying f32,
+) -> varying f32x4
+{
+    let nv = dot(n, toward);
+    let mirror = n * (2.0 * nv) - toward;
+    // Where most of a rough reflection comes from lies nearer the normal (Lagarde and
+    // de Rousiers 2014).
+    let smooth = 1.0 - rough * rough;
+    let to = normalize(n + (mirror - n) * (smooth * (sqrt(smooth) + rough * rough)));
+    let y = harmonics(to);
+    let e = told_by(h, y);
+    let k = lobe(max(rough, deferred.BROAD));
+    let before = clamp(0.5 + 0.75 * k.x * dot(n, to), 0.5, 1.0);
+    let own = max(across.zero - across.one * cosine().y + across.two * cosine().z, f32x3(0.0));
+    let light = e.zero + e.one * k.x + e.two * k.y - own * (1.0 - before);
+    let sky = sky_by(h, y);
+    return f32x4(max(light, f32x3(0.0)) / before, clamp((sky.x + sky.y * k.x) / before, 0.0, 1.0));
 }
 
 spmd fn write_light(dst: uniform rwtex2d<f32x4>, p: varying u32x2, c: varying f32x4)
@@ -545,8 +634,8 @@ spmd fn held_fits(n: varying f32x3, z: varying f32, held: varying f32x4) -> vary
 }
 
 // Every pixel's light, exposed: the lit frame's diffuse ambient (LightingHeader.contact.y).
-// w: how much light that is beside what an open sky would give there, at most 1. Reflections of
-// the environment, which know nothing of walls, are dimmed by as much.
+// w: how much light that is beside what an open sky would give there, at most 1.
+// `shine`: the light it reflects (reflection), which deferred.reflected takes; averaged with it.
 //
 // A pixel averages its light over the frames. The probes do so too, but a probe's place moves: on
 // a thing a few pixels wide, or round, one frame's is on it and the next frame's is not, in step
@@ -562,13 +651,16 @@ pub kernel gather_light(
     depth: tex2d<f32>,
     normal: tex2d<f32x2>,
     velocity: tex2d<f32x2>,
+    albedo: tex2d<f32x4>,
     sky: tex2d<f32x4>,
     smp: sampler,
     last: tex2d<f32x4>,
+    last_shine: tex2d<f32x4>,
     last_held: tex2d<f32x4>,
     last_drift: tex2d<f32x2>,
     use_old: u32,
     out: rwtex2d<f32x4>,
+    shine: rwtex2d<f32x4>,
     held: rwtex2d<f32x4>,
     drift: rwtex2d<f32x2>,
 ) grid(2) group(64, 1)
@@ -577,6 +669,7 @@ pub kernel gather_light(
     if (p.x >= l.size.x || p.y >= l.size.y) { return; }
     let d = load(depth, p);
     var c = f32x4(0.0);
+    var gleam = f32x4(0.0);
     var keep = f32x4(0.0);
     var trend = f32x2(0.0);
     if (d > 0.0)
@@ -584,8 +677,13 @@ pub kernel gather_light(
         let folded = load(normal, p);
         let n = data.unfold_normal(folded);
         let z = l.camera.w / d;
-        let now = of_probes(l, probes, frame.frame, p, d, n, harmonics(n), cosine());
-        var light = max(now.light, f32x3(0.0)) * l.exposure.x;
+        let now = of_probes(l, probes, frame.frame, p, d, n);
+        let across = told_by(now.held, harmonics(n));
+        var light = max(all_of(across, cosine()), f32x3(0.0)) * l.exposure.x;
+        let toward = -normalize(common.ray(l, f32x2(f32(p.x), f32(p.y)) + 0.5));
+        let rough = max(load(albedo, p).w, 0.04);
+        let bare = reflection(now.held, across, n, toward, rough);
+        gleam = f32x4(min(bare.xyz * l.exposure.x, f32x3(64512.0)), bare.w);
         let trust = max(now.fit, 0.002);
         // (squared: a probe half way there is still a noisy one)
         let steady = min(now.fit * 2.0, 1.0) * now.age * now.age;
@@ -597,6 +695,7 @@ pub kernel gather_light(
             let base = floor(at);
             let part = at - base;
             var was = f32x4(0.0);
+            var shone = f32x4(0.0);
             var known: f32 = 0.0;
             var tended = f32x2(0.0);
             // the four it was between, and where none is of its surface, those around them
@@ -610,6 +709,7 @@ pub kernel gather_light(
                 let h = load(last_held, t);
                 let w = select(on, held_fits(n, z, h) * (near.x * near.y + 0.001), 0.0);
                 was += f32x4(load(last, t).xyz, h.w) * w;
+                shone += load(last_shine, t) * w;
                 tended += load(last_drift, t) * w;
                 known += w;
             }
@@ -624,6 +724,7 @@ pub kernel gather_light(
                     let h = load(last_held, t);
                     let w = select(on && lost, held_fits(n, z, h), 0.0);
                     was += f32x4(load(last, t).xyz, h.w) * w;
+                    shone += load(last_shine, t) * w;
                     tended += load(last_drift, t) * w;
                     known += w;
                 }
@@ -643,6 +744,8 @@ pub kernel gather_light(
                 let most = LONG + (quick - LONG) * changed;
                 seen = max(min(was.w + trust, most), trust);
                 light = old + (light - old) * (trust / seen);
+                let gone = shone / known * f32x4(f32x3(l.exposure.z), 1.0);
+                gleam = gone + (gleam - gone) * (trust / seen);
             }
         }
         let open = deferred.probe(sky, smp, n, 5.0) * data.unpack_rgb9e5(l.ambient) * l.post.z;
@@ -654,6 +757,7 @@ pub kernel gather_light(
         keep = f32x4(folded, z, seen);
     }
     write_light(out, p, c);
+    write_light(shine, p, gleam);
     write_light(held, p, keep);
     write_two(drift, p, trend);
 }
