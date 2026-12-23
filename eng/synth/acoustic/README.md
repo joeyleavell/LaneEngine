@@ -43,7 +43,7 @@ instrument's range fails the piece.
 ## The instruments
 
 `guitar lute harp cittern dulcimer plucked_bass`, `fiddle viola cello bass`, `low_whistle
-wooden_flute`, `frame_drum hand_drum low_drum`, `hand_bell chime`, `boots`. Each is an
+wooden_flute`, `melodeon`, `frame_drum hand_drum low_drum`, `hand_bell chime`, `boots`. Each is an
 `Instrument` whose fields can be changed; `level` makes a mezzo-forte line of each about as
 loud as the others'.
 
@@ -54,6 +54,8 @@ loud as the others'.
   four times the sample rate. Attacks, changes of bow and the brightening of a louder stroke
   come out of the physics. An ear keeps it in tune.
 - **Winds** (`wind.lane`): the tube's modes blown by an unsteady jet, with chiff and breath.
+- **A squeezebox** (`reed.lane`): free reeds that let the wind through in puffs, two to a note and a
+  few cents apart, that grow into their swing and share one pair of bellows. It plays chords.
 - **Skins and bells** (`struck.lane`): a skin's modes woken by where and how hard it is struck,
   the stick's noise, the shell; a bell's split partials.
 - **Bodies** (`body.lane`): wooden resonances written as text, fitted to the average spectrum
