@@ -40,6 +40,9 @@ on others, whatever their proportions and their bones' names.
 [Stroll](samples/games/stroll/README.md) walks one, [Parade](samples/games/parade/README.md) steers one; [Throng](samples/games/throng/README.md) is a crowd that finds its own way;
 [samples/character](samples/character/README.md) measures crowds.
 
+[eng.cine](eng/cine/README.md) is for cutscenes: cameras on splines with focus, roll and handheld shake, cuts and
+blends, and timed cues, from text files.
+
 [Contact shadows](eng/render/README.md#contact-shadows) add what the sun's shadow maps are too
 coarse for; `samples/grass` is a dense field to judge and time them with.
 

@@ -16,9 +16,10 @@ The contract between a host and a game. A `Game` is a value: the game's own stat
 | `draw`, `clear`, `hud`, `view` | Presentation: its own rows, the overlay, the camera the host shows in Play (the host reads `view` after `pose`; `focus` and `f_stop` in it take over the scene's, as for aiming down sights) |
 | `overlay(state, overlay)` | Tools: lines over the picture in Play while the editor's Navigation overlay is on ([eng.nav.draw](../nav/README.md#scenes-and-games)). null (the default): the editor draws the scene's navmesh |
 | `inspect(state, values)` | Tools: named values for the editor's `game_state` (and `play_step`'s replies), so an agent playing the game sees what a player would. null (the default) for none |
+| `command(state, line, answer)` | Tools: a line of text for the game (go to a scene, set a flag), from the editor's `game_command` and the player's `--command`. The answer goes in the builder; false: not understood. null (the default) for none |
 | `definitions`, `sources` | Development: the file that defines its components and the systems that use each (the Inspector's links to FastIDE) |
 
-Replays record `Input` with `encode_input` (24 bytes per step; `decode_input` reads older 12-byte recordings with nothing held and no look), so recordings are the host's, not a game's. Live tuning makes a Play unrepeatable from its recording, so the editor does not keep such a Play for Replay.
+Replays record `Input` with `encode_input` (32 bytes per step; `decode_input` reads older 24-byte and 12-byte recordings with what they lack left zero), so recordings are the host's, not a game's. Live tuning makes a Play unrepeatable from its recording, so the editor does not keep such a Play for Replay.
 
 A game shows tools its state with a few lines (`put_number`, `put_int`, `put_bool`, `put_text`, `put_vec2`, `put_vec3`), each a JSON member of `game_state`'s `values`:
 
@@ -35,6 +36,32 @@ fn inspect(p: *const void, v: *game.Values)
 [Step reload](reload.lane) can replace the single fixed-step callback in an opted-in editor. See [the launch instructions and contract](../../docs/gameplay.md#native-fixed-step-reload). The module must retain no jobs, callbacks or pointers into DLL data across steps. Keep the game's layout and the API version current when adding fields or systems.
 
 ([src/arena.lane](../../samples/games/arena/src/arena.lane)) adapts Arena; ([Spin](../../samples/games/spin/README.md)) is a minimal second game that keeps the host honest (its own component, posing scene entities, no render rows of its own).
+
+## Menus, controllers and cutscenes
+
+`Input` has the buttons of games with menus and lists, on keys and controllers alike ([devices.lane](devices.lane)); hosts read them for every game:
+
+| Button | Keys | Controller |
+|---|---|---|
+| `JUMP`, `USE`, `USE_BACK` | Space, E, Q | A, X, Y |
+| `PRIMARY`, `SECONDARY` | mouse buttons | right and left trigger |
+| `MENU`, `MAP`, `BACK` | Escape, M, Backspace | Start, Back, B |
+| `NEXT`, `PREVIOUS` | Tab, none | shoulders |
+| `UP`, `DOWN`, `LEFT`, `RIGHT` | arrows | D-pad |
+| `RUN` | Shift | left stick pressed |
+| `NUMBER_1 << n` | 1 to 8 | none |
+
+- The left stick is `move`, and says how fast by how far; the right one is `look`. `PAD` is held while a controller was used last: name its buttons in prompts then.
+- `pointer` is where the mouse is over the view, 0 to 1 from its top left, for menus that are clicked. (0, 0) is nowhere: off the view, taken for mouse look, or a controller in use.
+- `View.menu`: Escape is the game's `MENU` instead of the host's. The game then ends with `View.quit` (the player closes, the editor stops Play).
+- `View.roll` and `View.exposure` are for a camera that leans or is brighter than the scene. Count `View.cuts` up when the camera jumps: the host then drops what the renderer kept of the last frames. [eng.cine](../cine/README.md) makes such cameras.
+
+## Files and saves
+
+[files.lane](files.lane), with the `Support` a game got in `bind_support`:
+
+- `read_project_file(support, arena, "story/party.txt")` reads a file of the project. A package has it when the project's `editor.ship` names its folder (`"ship": "story"`).
+- `write_save(support, arena, "slot 1", bytes)` returns "" or why not, and `read_save(support, arena, "slot 1")` reads it back. They are in `%USERPROFILE%\Saved Games\<project>` (or the folder `LANE_SAVES` names, for tests). A save is written beside the old one and swapped in one step, so a crash never leaves half of one.
 
 ## More than one player
 

@@ -5,7 +5,7 @@ Runs a project's game the way the editor's Play does, in a window or headless, a
 - `player.run(make)` is a game's own executable: every new project's `app/main.lane` is `return player.run(game.make);`, with the game compiled in (no DLL, no Lane compiler needed to run it). Edit that file or replace the call to own the loop.
 - `player.run_dll()` is the engine's `player.exe` ([player/main.lane](../../player/main.lane)): the game from the project's working build, built first with the player's compiler when needed ([eng/game/host.lane](../game/host.lane), as in the editor), or from `game\game.dll` beside the executable in a packaged game.
 
-Both take a project (default: the first `.lproject` beside the executable or in a folder above it), `--ticks N [--patrol]` (headless), `--record F`, `--replay F` (exit 3 at the first step that differs), `--scene S`, `--validation`, `--quality low|medium|high|ultra` (default high) and `--frames N`. In a window: WASD moves, R restarts, Escape quits.
+Both take a project (default: the first `.lproject` beside the executable or in a folder above it), `--ticks N [--patrol]` (headless), `--record F`, `--replay F` (exit 3 at the first step that differs), `--scene S`, `--validation`, `--quality low|medium|high|ultra` (default high), `--frames N`, `--size W H` (the window's inside, in pixels), `--unattended` (a run that nobody plays: the window opens behind the others, never takes the focus and hears no controller) and `--command LINE` (a line for the game before it plays, as the editor's `game_command`; any number of them). In a window: WASD moves, R restarts, Escape quits (a game with [a menu of its own](../game/README.md#menus-controllers-and-cutscenes) gets Escape itself). Controllers work.
 
 In a window the player plays sound through the default device: the game's (`game.Audio`) and the scenes' autoplay sound emitters, with the listener at the game camera ([eng.game](../game/README.md#sound)); headless runs and replays are silent. Sound files load from the project's folder (a package has every `.wav` of the project at the same paths).
 
@@ -48,6 +48,8 @@ breach.exe --join LINK [--name Ann] [--net good|poor|terrible]
 | `<path>.lmat` | each material file the scenes name, as it is, with its textures in `cooked\` |
 | `<path>.lterrain`, its `.tiles\` | each terrain the scenes name, with its sculpted and painted tiles; its materials like the scenes' own |
 | `<path>.lanim` | every state machine of the project, checked first |
+| `<path>.lcine` | every [cutscene](../cine/README.md) of the project |
+| `<folder>\...` | every file of the folders the project's `editor.ship` names (`"ship": "story maps"`): what the game reads itself with `game.read_project_file` |
 | `materials\materials.dll` | the project's material library, when it builds one |
 
 `python tools/package/check.py` packages Arena (own executable), Spin without `standalone` (player and DLL), Spin with an imported model, and a project made by File > New Project, runs each package from a folder away from the engine (headless digests equal the player's in the project) and in a window under Vulkan validation.

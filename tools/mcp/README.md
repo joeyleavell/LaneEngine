@@ -234,9 +234,13 @@ An agent plays through three tools, deterministically:
     `move` ([x, y] axes in screen space, x right, y down; overrides w/a/s/d), `look`
     ([dx, dy] mouse pixels each tick). The game gets them as
     [eng.game's Input](../../eng/game/README.md).
+    For games with menus also `menu`, `map`, `next`, `previous`, `arrow_up`, `arrow_down`,
+    `arrow_left`, `arrow_right`, `run`, `cancel` and `1` to `6`, and `pointer` ([x, y] over the
+    view, 0 to 1), which stays through the span.
   - Each step is also a frame to the game (its `frame` hook, 1/120 s, on the step), so its
     animation, camera and sounds go on as they do for a player.
   - The same steps from the same scene give the same state (`digest` says so).
+- `game_command {"line": "go Forge"}` hands the game a line of text: what it offers is its own.
 - `play_run {"seconds": 2}` runs Play on real time, then pauses it again; with `"input": {"hold":
   ["w"], "look": [2, 0]}` it holds those through the run, `look` in mouse pixels each frame. That is
   how an agent sees what a player sees at the display's own frame rate (frames that hold one step or
