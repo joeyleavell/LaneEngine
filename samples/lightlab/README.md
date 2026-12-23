@@ -16,6 +16,15 @@ The model and emissive materials are included. All point lights are neutral.
   moves. Reflections and bounce fade toward environment lighting when the
   source leaves the screen.
 
+## Depth of field
+
+Open `scenes/lens.lscene`: a table with things near and far and small lamps behind. In Render
+Settings, **Camera**, try the f-stop, **Pick focus** on a sphere, **Aperture blades** and the
+**Depth of field** checkbox. Put the camera low and about a meter from the red sphere, which it keeps
+in focus. How finely it samples is in the Quality menu. `samples/lens` measures it against the truth.
+
+## The viewer
+
 Build the shared viewer from the engine root. **R** toggles reflections,
 **G** toggles bounce, **P** pauses the sphere, **1–6** select views,
 **Space** resumes the camera path and **F1** shows pass timings.

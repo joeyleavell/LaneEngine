@@ -32,6 +32,7 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one Lane m
 | `shaders/screen_probes` | The off-screen scene's light, gathered at a probe per 16 x 16 pixels | yes, tested |
 | `shaders/ao` | Ground-truth ambient occlusion in `gtao.lane`, its prefiltered depth levels in `depth.lane` and history accumulation in `temporal.lane` | yes, projection tested |
 | `shaders/aa` | Spatial and temporal anti-aliasing in `fxaa.lane`, `smaa.lane` and `taa.lane` | yes |
+| `shaders/dof` | Depth of field: circles and tiles, the gather, its history and the blend, in `dof.lane` | yes, taps tested |
 | `shaders/post` | `bloom.lane` runs the reduction and reconstruction passes and calls `tonemap.lane` for display through the same pipeline | yes |
 | `shaders/shadows` | Cascade rendering in `depth.lane`, split range in `depth_range.lane` and hard, PCF and PCSS sampling in `sampling.lane` | yes, `depth_range` tested |
 | `shaders/local_shadows` | Point and spot light shadows in one atlas: `select.lane` (tile sizes and packing), `schedule.lane` (cache and budget), `cull.lane` (objects against scheduled tiles), `depth.lane` (one render pass, clip distances per tile) and `sampling.lane` (PCF in compose) | yes, select, faces and cull tested |
@@ -194,6 +195,11 @@ particle_pane   graphics   with glass: its nearest depth as a depth buffer of th
 particles_back  graphics   the sprites behind the nearest pane -> HDR, before the glass (oit_* passes)
 particles_front graphics   the rest -> HDR, after the glass
 particle_blend  graphics   Quality.particle_half, after each of the two: the half-size image over HDR
+dof_setup       compute    `Lighting.depth_of_field`: HDR -> half size with circles of confusion, tiles
+dof_reach       compute    the largest circle in front that reaches each tile
+dof_gather      compute    what is in front of the focus and what is behind, blurred
+dof_settle      compute    both into their history
+dof_blend       graphics   over HDR
 bloom_down x5   graphics   HDR -> half through 1/32 resolution
 bloom_up x4     graphics   tent reconstruction with detail from each finer level
 tonemap         graphics   HDR and bloom -> perceptual sRGB SDR
@@ -652,6 +658,7 @@ make targets again and wait for the GPU once, so it is not meant for every frame
 | Reflections, if the scene wants them | off | on | on | on, traces run to the end |
 | Contact shadows, if the scene wants them | off | 28 pixels | 60 | 124 |
 | Stochastic lights | off | off | off | off |
+| Depth of field, if the scene wants it: taps | 12 | 20 | 36 | 64 |
 | Particles: alive at most, size | 32,768, half | 65,536, half | 131,072, full | 262,144, full |
 
 GPU frame medians of `samples/sponza --bench` on an RX 7900 XTX, the lowest of 4 to 7 runs (another
@@ -1232,6 +1239,82 @@ Shadows off (`Lighting.shadows = false`) drops cascade culling, depth range, sha
 | Cascades (debug view) | Light count per cluster (debug view) |
 |---|---|
 | ![cascades](lights-cascades.png) | ![clusters](lights-clusters.png) |
+
+### Depth of field
+
+`dof.lane` and `shaders/dof`. `Lighting.depth_of_field` turns it on for a scene (default off), and
+the lens above decides the rest: `f_stop`, `sensor_height`, `focus_distance` and the view's field of
+view. `max_blur` (0.04 of the image's height, at most 0.06) is the largest radius, and
+`aperture_blades` (0 round, 3 to 12) the shape of a highlight. `Quality.dof_taps` is what it may cost.
+With the scene or the quality off there is no pass, no image (they go 300 frames after the last use)
+and no shader work; its pipelines are made the first time a scene asks.
+
+**The circle of confusion** is the thin lens's: a radius of `f^2 / (2 N (s - f))` on the sensor at an
+endless distance, for focal length `f`, f-stop `N` and focus `s`, and `1 - s / d` times that at
+distance `d`. With reverse Z (`depth = near / d`) it is linear in the depth buffer's value.
+
+**The passes** follow Jorge Jimenez, [Next Generation Post Processing in Call of Duty: Advanced
+Warfare](https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/)
+(2014): half size, a kernel per tile, and what is in front of the focus apart from what is behind it.
+The noise and the history are not from there.
+
+1. `dof_setup`: the lit image at half size with its circles, two coarser levels in the same image, and
+   each 8 x 8 tile's extremes. Four texels become one with the weight on the nearest, and in front of
+   the focus the texel remembers how many of the four it stands for, so a wire does not grow.
+2. `dof_reach`: per tile, the largest circle in front that reaches it.
+3. `dof_gather`: taps in rings of equal area, turned and moved by spatiotemporal blue noise, reading the
+   level whose texels are about as far apart as they are. The *front* layer is light and coverage:
+   each tap spreads its own circle, so an edge in front bleeds over what is sharp. The *behind*
+   layer takes only what is not in front, so nothing sharp or near bleeds into it; under the front
+   layer it is filled from what is seen around. Fewer rings where circles are small, a plain average
+   where everything around has the same circle, and nothing behind where the front hides it.
+4. `dof_settle`: both layers into their history (up to 16 frames behind, a tenth new in front),
+   moved by the velocity and held within 1.5 standard deviations of the pixel's neighbours.
+5. `dof_blend`: over the full-size image, which stays untouched where it is sharp. The pixel's own
+   depth picks between sharp and blurred.
+
+**Where in the frame**: after glass, particles and fog, before HDR post materials, the meter, bloom and
+tone mapping. Before bloom, because bloom happens in the lens and a blurred lamp should glow as a disc. Before tone
+mapping, because a disc's brightness is a sum of light. After glass and fog, because they would otherwise
+stay sharp over a blurred scene. SMAA T2x comes after, and sees an image that is already steady.
+
+**Against the truth.** `samples/lens --compare` averages 512 views from points across the lens.
+Mean error of 255 at 1080p, standing still, and in brackets with the camera moving:
+
+| View | Low (12 taps) | Medium (20) | High (36) |
+|---|---|---|---|
+| 0: a subject between near posts and far lights | 1.79 (2.37) | 1.58 (2.36) | 1.58 (2.34) |
+| 1: a floor from near to far | 1.16 | 1.14 | 1.03 |
+| 2: thin wires before, in and behind the focus | 2.49 (2.90) | 2.40 (2.85) | 2.18 (2.71) |
+| 3: everything out of focus | 2.57 (3.65) | 2.49 (3.47) | 1.89 (2.98) |
+| 4: lights alone | 1.32 | 1.17 | 1.05 |
+
+Flicker in view 0 with nothing moving: 0.12 of 255 a frame at High,
+0.18 at Low. With SMAA T2x, 0.15 and 0.19 against 0.20 without depth of field.
+
+**Cost**, `samples/lens --bench`, RX 7900 XTX, median of 200 frames, ms:
+
+| | Low | Medium | High | Ultra |
+|---|---|---|---|---|
+| 1440p, worst of three views | 0.27 | 0.33 | 0.43 | 0.60 |
+| 1440p, view 3 (behind the focus, most of the screen) | 0.22 | 0.25 | 0.31 | 0.40 |
+| 1440p, view 0 at f/11, little blur | 0.21 | 0.25 | 0.24 | 0.24 |
+| 4K, view 0 | 0.64 | 0.76 | 0.97 | 1.35 |
+| Budget, 1440p worst case | 0.20 | 0.35 | 0.60 | |
+
+**Low misses its budget** by 0.07 ms. Of its 0.27, 0.18 does not depend on the taps: the half-size image
+(0.085, mostly memory traffic), the tiles (0.017), the history (0.044) and the blend (0.033).
+The images take 55 MB at 1440p and 124 MB at 4K.
+
+**Known artifacts**
+
+- Glass, particles and fog take the blur of the opaque surface behind them: a glass in focus blurs with the
+  background, and sparks before a far wall do too.
+- What a near object hides is not known, only guessed from around it. A lamp behind a blurred wire can be missing or smeared.
+- Highlights have a rim about a pixel wide too soft, from half size.
+- Things out of the picture do not blur into it, so the edge bands of near objects differ.
+- After the focus jumps, small bright lamps are noisy for a few frames. A camera cut starts a new history.
+- A layer is in front relative to the largest circle nearby. Two near things at different distances share a layer.
 
 ### Inline sun shadow benchmark
 

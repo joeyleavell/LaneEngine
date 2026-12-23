@@ -1,0 +1,328 @@
+// Depth of field (shaders/dof): made the first time a scene asks for it, and let go again when
+// it has been off for a while.
+
+import std.gpu;
+import eng.render.data;
+import eng.render.frame;
+import eng.render.shaders.common;
+import eng.render.shaders.dof;
+
+pub struct Dof
+{
+    ready: bool,
+    failed: bool,
+    valid: bool,   // the last frame's layers are of this view
+    used: u64,     // the last frame that had it
+    settings: gpu.Buffer,
+    setup: gpu.Pipeline,
+    reach: gpu.Pipeline,
+    gather: gpu.Pipeline,
+    settle: gpu.Pipeline,
+    blend: gpu.Pipeline,
+    images: bool,
+}
+
+const DOF_SLOT: u64 = 2048;   // Settings, then the taps
+const DOF_TAPS: u64 = 256;
+const DOF_KEPT: u64 = 300;    // frames its images outlive their use
+
+fn make_dof_pipeline(r: *Renderer, code: []const u32, info: gpu.KernelInfo) -> gpu.Pipeline
+{
+    let (pipeline, e) = gpu.create_compute_pipeline(r.dev, { code = code, info = info, .. });
+    if (!ok(r.dev, e, "depth of field")) { r.dof.failed = true; }
+    return pipeline;
+}
+
+fn make_dof(r: *Renderer) -> bool
+{
+    static_assert(size_of(dof.Settings) <= DOF_TAPS, "the taps lie past the settings");
+    static_assert(DOF_TAPS + u64(dof.MAX_TAPS) * 16 <= DOF_SLOT, "a slot holds every tap");
+    let d = &r.dof;
+    d.setup = make_dof_pipeline(r, gpu.spirv(dof.dof_setup), gpu.kernel_info(dof.dof_setup));
+    d.reach = make_dof_pipeline(r, gpu.spirv(dof.dof_reach), gpu.kernel_info(dof.dof_reach));
+    d.gather = make_dof_pipeline(r, gpu.spirv(dof.dof_gather), gpu.kernel_info(dof.dof_gather));
+    d.settle = make_dof_pipeline(r, gpu.spirv(dof.dof_settle), gpu.kernel_info(dof.dof_settle));
+    gpu.check_pipeline(dof.dof_blend_vs, dof.dof_blend_fs);
+    let over: [1]gpu.ColorTarget = [
+        {
+            format = r.hdr_format,
+            blend = true,
+            src_color = .one,
+            dst_color = .one_minus_src_alpha,
+            ..
+        },
+    ];
+    let (blend, e1) = gpu.create_graphics_pipeline(
+        r.dev,
+        {
+            vs = {
+                code = gpu.spirv(dof.dof_blend_vs),
+                entry = gpu.stage_info(dof.dof_blend_vs).name,
+            },
+            fs = {
+                code = gpu.spirv(dof.dof_blend_fs),
+                entry = gpu.stage_info(dof.dof_blend_fs).name,
+            },
+            colors = over[..],
+            cull = .none,
+            name = "depth of field",
+            ..
+        },
+    );
+    let (settings, e2) = gpu.create_buffer(
+        r.dev,
+        {
+            size = u64(data.FRAMES) * DOF_SLOT,
+            usage = { storage = 1, .. },
+            memory = .upload,
+            name = "depth of field",
+            ..
+        },
+    );
+    if (!ok(r.dev, e1, "depth of field") || !ok(r.dev, e2, "depth of field")) { d.failed = true; }
+    d.blend = blend;
+    d.settings = settings;
+    d.ready = !d.failed;
+    return d.ready;
+}
+
+fn dof_tiles(r: *const Renderer) -> u32x2
+{
+    return (u32x2(r.width, r.height) + (2 * dof.TILE - 1)) / (2 * dof.TILE);
+}
+
+fn make_dof_images(r: *Renderer) -> bool
+{
+    let tiles = dof_tiles(r);
+    let first = u32(bitcast(u8, frame.Res.dof_atlas));
+    for (i in first..u32(bitcast(u8, frame.Res.dof_near)) + 1)
+    {
+        var size = (u32x2(r.width, r.height) + 1) / 2;
+        let id = bitcast(frame.Res, trunc(u8, i));
+        if (id == .dof_atlas) { size = dof.atlas_size(tiles); }
+        if (id == .dof_tiles || id == .dof_reach) { size = tiles; }
+        let (image, e) = gpu.create_image(
+            r.dev,
+            {
+                format = .rgba16_float,
+                usage = { sampled = 1, storage = 1, .. },
+                width = size.x,
+                height = size.y,
+                name = "depth of field",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "depth of field"))
+        {
+            for (j in first..i) { gpu.destroy_image(r.dev, r.targets[j]); }
+            r.dof.failed = true;
+            return false;
+        }
+        r.targets[i] = image;
+        r.image_layout[i] = .discard;
+    }
+    r.dof.images = true;
+    r.dof.valid = false;
+    return true;
+}
+
+// Its images, where no frame in flight has them.
+fn release_dof(r: *Renderer)
+{
+    if (!r.dof.images) { return; }
+    let first = u32(bitcast(u8, frame.Res.dof_atlas));
+    for (i in first..u32(bitcast(u8, frame.Res.dof_near)) + 1)
+    {
+        gpu.destroy_image(r.dev, r.targets[i]);
+        r.image_layout[i] = .discard;
+    }
+    r.dof.images = false;
+    r.dof.valid = false;
+}
+
+// Whether this frame has depth of field, with what it takes made. A frame without anything
+// that is drawn to blur has none.
+fn ensure_dof(r: *Renderer) -> bool
+{
+    let d = &r.dof;
+    let on = r.lit
+        && r.has_scene
+        && r.lighting.dof
+        && r.lighting.dof_largest > 0.0
+        && r.view_pass == null
+        && !d.failed;
+    if (on && (d.ready || make_dof(r)) && (d.images || make_dof_images(r)))
+    {
+        d.used = r.frame;
+        return true;
+    }
+    if (d.images && r.frame > d.used + DOF_KEPT) { release_dof(r); }
+    return false;
+}
+
+// The circle of confusion of lens `l` at an endless distance: its radius as a share of the
+// image's height, for a pixel focal length `focal` in image heights. At distance d it is
+// (1 - focus / d) times that.
+pub fn circle_at_infinity(l: Lens, focal: f32) -> f32
+{
+    let f = l.sensor_height * focal;                        // millimeters
+    let focus = max(l.focus_distance * 1000.0, f * 1.05);   // no lens focuses at its focal length
+    return 0.5 * f * f / (l.f_stop * (focus - f)) / l.sensor_height;
+}
+
+fn write_dof(r: *Renderer, view: data.View, lens: Lens, near: f32, exposure: f32)
+{
+    let s = slot(r);
+    let rows = common.view_rows(view.view_proj);
+    var rect = r.viewport;
+    if (rect.z <= rect.x || rect.w <= rect.y)
+    {
+        rect = f32x4(0.0, 0.0, f32(r.width), f32(r.height));
+    }
+    let high = rect.w - rect.y;
+    let endless = circle_at_infinity(lens, rows.fy * 0.5 * f32(r.height) / high) * high * 0.5;
+    let at = dof.layout(r.lighting.dof_taps, r.lighting.aperture_blades);
+    gpu.values(r.dev, dof_settings(r, s), dof.Settings)[0] = {
+        view = rect * 0.5,
+        size = u32x2(r.width, r.height),
+        half_size = (u32x2(r.width, r.height) + 1) / 2,
+        tiles = dof_tiles(r),
+        far = endless,
+        slope = endless * lens.focus_distance / near,
+        largest = min(r.lighting.dof_largest * high * 0.5, 64.0),
+        rings = at.x,
+        spokes = at.y,
+        noise_frame = trunc(u32, r.frame),
+        history = select(r.dof.valid, u32(1), u32(0)),
+        exposure = exposure,
+    };
+    let taps = gpu.values(r.dev, dof_taps(r, s), f32x4);
+    dof.aperture(taps, at, r.lighting.aperture_blades, 0.3);
+}
+
+fn dof_settings(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    return gpu.range(r.dof.settings, u64(s) * DOF_SLOT, DOF_TAPS);
+}
+
+fn dof_taps(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    return gpu.range(r.dof.settings, u64(s) * DOF_SLOT + DOF_TAPS, u64(dof.MAX_TAPS) * 16);
+}
+
+fn dof_texture(r: *Renderer, res: frame.Res) -> tex2d<f32x4>
+{
+    return bitcast(tex2d<f32x4>, gpu.texture(target(r, res)));
+}
+
+fn record_dof(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, step: frame.Pass)
+{
+    let dev = r.dev;
+    let tiles = dof_tiles(r);
+    let settings = dof_settings(r, s);
+    let depth = bitcast(tex2d<f32>, gpu.texture(target(r, .depth)));
+    let velocity = bitcast(tex2d<f32x2>, gpu.texture(target(r, .velocity)));
+    let smp = bitcast(sampler, r.linear_clamp);
+    if (step == .dof_setup)
+    {
+        gpu.bind_pipeline(dev, cmd, r.dof.setup);
+        var push = gpu.push_constants(
+            dof.dof_setup,
+            settings,
+            dof_texture(r, .hdr),
+            depth,
+            velocity,
+            bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .dof_atlas))),
+            bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .dof_tiles))),
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch(dev, cmd, tiles.x, tiles.y, 1);
+    }
+    if (step == .dof_reach)
+    {
+        gpu.bind_pipeline(dev, cmd, r.dof.reach);
+        var push = gpu.push_constants(
+            dof.dof_reach,
+            settings,
+            dof_texture(r, .dof_tiles),
+            bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .dof_reach))),
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch(dev, cmd, (tiles.x + 7) / 8, (tiles.y + 7) / 8, 1);
+    }
+    if (step == .dof_gather)
+    {
+        gpu.bind_pipeline(dev, cmd, r.dof.gather);
+        var push = gpu.push_constants(
+            dof.dof_gather,
+            settings,
+            dof_taps(r, s),
+            dof_texture(r, .dof_atlas),
+            dof_texture(r, .dof_reach),
+            bitcast(tex2d<f32>, gpu.texture(r.stbn)),
+            smp,
+            bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .dof_new_far))),
+            bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .dof_new_near))),
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch(dev, cmd, tiles.x, tiles.y, 1);
+    }
+    if (step == .dof_settle)
+    {
+        gpu.bind_pipeline(dev, cmd, r.dof.settle);
+        var push = gpu.push_constants(
+            dof.dof_settle,
+            settings,
+            dof_texture(r, .dof_reach),
+            velocity,
+            smp,
+            dof_texture(r, .dof_new_far),
+            dof_texture(r, .dof_new_near),
+            dof_texture(r, .dof_old_far),
+            dof_texture(r, .dof_old_near),
+            bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .dof_far))),
+            bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .dof_near))),
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch(dev, cmd, tiles.x, tiles.y, 1);
+    }
+    if (step == .dof_blend)
+    {
+        let colors: [1]gpu.Attachment = [{ image = target(r, .hdr), load = .load, .. }];
+        gpu.begin_rendering(
+            dev,
+            cmd,
+            { width = r.width, height = r.height, colors = colors[..], .. },
+        );
+        gpu.set_viewport(dev, cmd, { width = f32(r.width), height = f32(r.height), .. });
+        gpu.set_scissor(dev, cmd, 0, 0, r.width, r.height);
+        gpu.bind_pipeline(dev, cmd, r.dof.blend);
+        var push = gpu.push_constants(
+            dof.dof_blend_vs,
+            settings,
+            depth,
+            dof_texture(r, .dof_reach),
+            dof_texture(r, .dof_far),
+            dof_texture(r, .dof_near),
+            smp,
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.draw(dev, cmd, 3, 1, 0, 0);
+        gpu.end_rendering(dev, cmd);
+    }
+}
+
+test "the circle of confusion is the thin lens's"
+{
+    // 50 mm at f/2 on a 24 mm high sensor, focused at 5 m: c = f^2 / (N (s - f)) = 0.2525 mm
+    // across at an endless distance, and its radius over the sensor's height
+    let lens = Lens{ f_stop = 2.0, sensor_height = 24.0, focus_distance = 5.0, .. };
+    let c = circle_at_infinity(lens, 50.0 / 24.0);
+    expect(abs(c - 0.5 * 0.252525 / 24.0) < 1.0e-5);
+    // a stop less open is a circle 1.41 times smaller
+    let less = circle_at_infinity(
+        { f_stop = 2.8284271, sensor_height = 24.0, focus_distance = 5.0, .. },
+        50.0 / 24.0,
+    );
+    expect(abs(c / less - 1.4142135) < 1.0e-3);
+}

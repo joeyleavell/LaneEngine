@@ -1,0 +1,707 @@
+// Depth of field (eng.render's dof.lane), after Jimenez, "Next Generation Post Processing in
+// Call of Duty: Advanced Warfare" (2014): what is in front of the focus and what is behind it
+// blurred apart, at half size, in kernels whose size a tile of the screen agrees on; and his
+// step further, frames gathered into one.
+//
+//   dof_setup    (compute) the lit image at half size with each texel's circle of confusion,
+//                two coarser levels, and each 8 x 8 tile's largest circles
+//   dof_reach    (compute, a texel per tile) how far in front of the focus things reach a tile
+//   dof_gather   (compute) the two layers
+//   dof_settle   (compute) those, gathered over frames
+//   dof_blend_fs (graphics) the layers over the lit image
+//
+// A circle of confusion is a radius in half-size pixels: negative in front of the focus. By the
+// thin lens it is linear in the device depth (near / distance): far - slope * depth.
+
+import std.gpu;
+import eng.render.data;
+import eng.render.shaders.common;
+
+pub const TILE: u32 = 8;         // a tile's side, in half-size pixels
+pub const MAX_TAPS: u32 = 100;
+pub const LEAST: f32 = 0.25;     // half-size pixels: a circle smaller than this is sharp
+pub const HISTORY: f32 = 16.0;   // frames a still pixel gathers
+
+// Host-written, per frame; `taps` follows.
+pub struct Settings
+{
+    view: f32x4,     // the view's rectangle in half-size pixels: x0, y0, x1, y1
+    size: u32x2,     // the frame, in pixels
+    half_size: u32x2,
+    tiles: u32x2,
+    far: f32,        // the circle at an endless distance
+    slope: f32,
+    largest: f32,    // the largest circle
+    rings: u32,      // rings of taps across the aperture,
+    spokes: u32,     // the innermost of so many taps, the k-th of 2k + 1 times that
+    noise_frame: u32,
+    history: u32,    // the last frame's layers are there
+    exposure: f32,   // this frame's over the last one's
+}
+
+// How about `count` taps are laid out: rings, and taps in the innermost. An aperture with
+// blades has as many there as blades, so that no tap's way leads across a corner.
+pub fn layout(count: u32, blades: u32) -> u32x2
+{
+    if (blades >= 3)
+    {
+        var rings: u32 = 1;
+        while (blades * (rings + 1) * (rings + 1) <= min(count * 5 / 4, MAX_TAPS)) { rings += 1; }
+        return u32x2(rings, min(blades, MAX_TAPS));
+    }
+    var rings: u32 = 2;
+    if (count >= 27) { rings = 3; }
+    if (count >= 64) { rings = 4; }
+    if (count >= MAX_TAPS) { rings = 5; }
+    return u32x2(rings, clamp(count / (rings * rings), 3, MAX_TAPS / (rings * rings)));
+}
+
+// Taps in equal shares of the aperture: ring k of n holds spokes (2k + 1) of its spokes n^2, so
+// the first rings of a table are those of any smaller one. Each has its place on the unit
+// shape's edge (xy), and how it moves along it with the noise (zw).
+pub fn aperture(taps: []f32x4, at: u32x2, blades: u32, turn: f32)
+{
+    var n: u32 = 0;
+    for (k in 0..at.x)
+    {
+        let count = at.y * (2 * k + 1);
+        for (i in 0..count)
+        {
+            let a = edge_point(f32(i) / f32(count), blades, turn);
+            let b = edge_point(f32(i + 1) / f32(count), blades, turn);
+            taps[n] = f32x4(a.x, a.y, b.x - a.x, b.y - a.y);
+            n += 1;
+        }
+    }
+}
+
+// The point a share t of the way around the aperture's edge: a circle, or a polygon of as
+// much area (so blades change the shape of a highlight and not how bright it is).
+fn edge_point(t: f32, blades: u32, turn: f32) -> f32x2
+{
+    let full = 6.28318531;
+    if (blades < 3) { return f32x2(cos(t * full), sin(t * full)); }
+    let side = floor(t * f32(blades));
+    let along = t * f32(blades) - side;
+    let step = full / f32(blades);
+    let size = sqrt(full * 0.5 / (0.5 * f32(blades) * sin(step)));
+    let a = f32x2(cos(side * step + turn), sin(side * step + turn));
+    let b = f32x2(cos((side + 1.0) * step + turn), sin((side + 1.0) * step + turn));
+    return (a + (b - a) * along) * size;
+}
+
+// The half-size images are padded to whole tiles, and the two coarser levels lie under them.
+pub fn atlas_size(tiles: u32x2) -> u32x2
+{
+    return u32x2(tiles.x * TILE, tiles.y * TILE * 3 / 2);
+}
+
+spmd fn circle(s: uniform *const Settings, depth: varying f32) -> varying f32
+{
+    return clamp(s.far - s.slope * depth, -s.largest, s.largest);
+}
+
+spmd fn part(x: varying f32) -> varying f32 { return x - floor(x); }
+
+// How blurred a circle of confusion looks: 0 sharp to 1, over half a pixel to one and a half.
+spmd fn blurred(c: varying f32) -> varying f32
+{
+    return clamp((c - LEAST) / 0.5, 0.0, 1.0);
+}
+
+// A texel's circle and how many quarters of it hold what is in front of the focus, in one
+// half-precision number: whole up to 2,048, a circle in 512 steps and the quarters under it.
+// Behind the focus all of a texel is what it is, and the number the circle.
+spmd fn pack_circle(c: varying f32, held: varying f32, largest: uniform f32) -> varying f32
+{
+    let steps = floor(-c * (511.0 / largest) + 0.5);
+    return select(c < 0.0, -(steps * 4.0 + clamp(ceil(held * 4.0), 1.0, 4.0)), c);
+}
+
+spmd fn circle_of(v: varying f32, largest: uniform f32) -> varying f32
+{
+    return select(v < 0.0, ceil((v + 1.0) * 0.25) * (largest / 511.0), v);
+}
+
+spmd fn held_of(v: varying f32) -> varying f32
+{
+    // -(4 s + q), q 1 to 4: what is left of 4 s
+    let n = -v - 1.0;
+    return select(v < 0.0, (n - floor(n * 0.25) * 4.0 + 1.0) * 0.25, 1.0);
+}
+
+// Four texels as one: those like the nearest of them.
+spmd fn four(
+    a: varying f32x4,
+    b: varying f32x4,
+    c: varying f32x4,
+    d: varying f32x4,
+    largest: uniform f32,
+) -> varying f32x4
+{
+    let z = f32x4(
+        circle_of(a.w, largest),
+        circle_of(b.w, largest),
+        circle_of(c.w, largest),
+        circle_of(d.w, largest),
+    );
+    let least = min(min(z.x, z.y), min(z.z, z.w));
+    let k = 1.0 / (0.5 + 0.5 * abs(least));
+    let w = clamp(1.0 - (z - least) * k, f32x4(0.0), f32x4(1.0));
+    let total = w.x + w.y + w.z + w.w;
+    let light = (a.xyz * w.x + b.xyz * w.y + c.xyz * w.z + d.xyz * w.w) / total;
+    let held = w * f32x4(held_of(a.w), held_of(b.w), held_of(c.w), held_of(d.w));
+    let share = (held.x + held.y + held.z + held.w) * 0.25;
+    return f32x4(light, pack_circle(dot(z, w) / total, share, largest));
+}
+
+spmd fn texel(
+    s: uniform *const Settings,
+    hdr: uniform tex2d<f32x4>,
+    p: varying u32x2,
+    depth: varying f32,
+) -> varying f32x4
+{
+    return f32x4(load(hdr, p).xyz, pack_circle(circle(s, depth), 1.0, s.largest));
+}
+
+// One workgroup a tile.
+pub kernel dof_setup(
+    s: *const Settings,
+    hdr: tex2d<f32x4>,
+    depth: tex2d<f32>,
+    velocity: tex2d<f32x2>,
+    atlas: rwtex2d<f32x4>,
+    tiles: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    group_shared var r1: [64]f32;
+    group_shared var g1: [64]f32;
+    group_shared var b1: [64]f32;
+    group_shared var c1: [64]f32;
+    group_shared var ends: [48]u32;   // per gang: circles in front, behind, the nearest texel
+
+    let id = local_id.x;
+    let tile = u32x2(group_id.x, group_id.y);
+    let at = u32x2(id & 7, id >> 3);
+    let h = tile * TILE + at;
+    let most = s.size - 1;
+    let p0 = min(h * 2, most);
+    let p3 = min(h * 2 + 1, most);
+    let p1 = u32x2(p3.x, p0.y);
+    let p2 = u32x2(p0.x, p3.y);
+    let d0 = load(depth, p0);
+    let d1 = load(depth, p1);
+    let d2 = load(depth, p2);
+    let d3 = load(depth, p3);
+    let v = four(
+        texel(s, hdr, p0, d0),
+        texel(s, hdr, p1, d1),
+        texel(s, hdr, p2, d2),
+        texel(s, hdr, p3, d3),
+        s.largest,
+    );
+    store(atlas, h, v);
+    scatter(r1, id, v.x);
+    scatter(g1, id, v.y);
+    scatter(b1, id, v.z);
+    scatter(c1, id, v.w);
+
+    // positive floats order as their bits do; the low six name the texel
+    let inside = h.x < s.half_size.x && h.y < s.half_size.y;
+    let own = circle_of(v.w, s.largest);
+    let near = reduce_max(select(inside, bitcast(u32, s.largest - own), 0));
+    let far = reduce_max(select(inside, bitcast(u32, max(own, 0.0)), 0));
+    let closest = max(max(d0, d1), max(d2, d3));
+    let first = reduce_max(select(inside, (bitcast(u32, closest) & ~u32(63)) | id, 0));
+    if (lane_id == 0)
+    {
+        ends[subgroup_id * 3] = near;
+        ends[subgroup_id * 3 + 1] = far;
+        ends[subgroup_id * 3 + 2] = first;
+    }
+    group_barrier();
+
+    if (id < 16)
+    {
+        let q = u32x2(id & 3, id >> 2);
+        let i = q.y * 16 + q.x * 2;
+        let u = four(
+            f32x4(gather(r1, i), gather(g1, i), gather(b1, i), gather(c1, i)),
+            f32x4(gather(r1, i + 1), gather(g1, i + 1), gather(b1, i + 1), gather(c1, i + 1)),
+            f32x4(gather(r1, i + 8), gather(g1, i + 8), gather(b1, i + 8), gather(c1, i + 8)),
+            f32x4(gather(r1, i + 9), gather(g1, i + 9), gather(b1, i + 9), gather(c1, i + 9)),
+            s.largest,
+        );
+        store(atlas, u32x2(0, s.tiles.y * TILE) + tile * 4 + q, u);
+    }
+    if (id < 4)
+    {
+        // the coarsest straight from the first: sixteen texels, four fours
+        let q = u32x2(id & 1, id >> 1);
+        let o = q.y * 32 + q.x * 4;
+        var q0 = f32x4(0.0);
+        var q1 = f32x4(0.0);
+        var q2 = f32x4(0.0);
+        var q3 = f32x4(0.0);
+        comptime for (k in u32(0)..4)
+        {
+            let i = o + (k & 1) * 2 + (k >> 1) * 16;
+            let v4 = four(
+                f32x4(gather(r1, i), gather(g1, i), gather(b1, i), gather(c1, i)),
+                f32x4(gather(r1, i + 1), gather(g1, i + 1), gather(b1, i + 1), gather(c1, i + 1)),
+                f32x4(gather(r1, i + 8), gather(g1, i + 8), gather(b1, i + 8), gather(c1, i + 8)),
+                f32x4(gather(r1, i + 9), gather(g1, i + 9), gather(b1, i + 9), gather(c1, i + 9)),
+                s.largest,
+            );
+            if (k == 0) { q0 = v4; }
+            if (k == 1) { q1 = v4; }
+            if (k == 2) { q2 = v4; }
+            if (k == 3) { q3 = v4; }
+        }
+        let u = four(q0, q1, q2, q3, s.largest);
+        store(atlas, u32x2(s.tiles.x * TILE / 2, s.tiles.y * TILE) + tile * 2 + q, u);
+    }
+    if (id == 0)
+    {
+        var a = ends[0];
+        var b = ends[1];
+        var c = ends[2];
+        for (g in u32(1)..64 / lane_count)
+        {
+            a = max(a, ends[g * 3]);
+            b = max(b, ends[g * 3 + 1]);
+            c = max(c, ends[g * 3 + 2]);
+        }
+        let who = c & 63;
+        let from = min((tile * TILE + u32x2(who & 7, who >> 3)) * 2, most);
+        let moved = load(velocity, from);
+        // x: the largest circle in front, or less than 0: how small the smallest behind is
+        store(tiles, tile, f32x4(bitcast(f32, a) - s.largest, bitcast(f32, b), moved.x, moved.y));
+    }
+}
+
+// Each tile: the largest circle in front of the focus that reaches it (and how what makes it
+// moves), and its own largest behind, less than 0 where all it gathers from has about that one.
+pub kernel dof_reach(
+    s: *const Settings,
+    tiles: tex2d<f32x4>,
+    dst: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let t = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    if (t.x < s.tiles.x && t.y < s.tiles.y)
+    {
+        let own = load(tiles, t);
+        var best = f32x4(max(own.x, 0.0), own.y, own.z, own.w);
+        var closest = own.x;
+        // (a tile more than it needs, so that the radius can be blended between tiles' middles)
+        let r = i32(ceil(s.largest / f32(TILE))) + 1;
+        let last = bitcast(i32x2, s.tiles) - 1;
+        let here = bitcast(i32x2, t);
+        for (y in -r..r + 1)
+        {
+            for (x in -r..r + 1)
+            {
+                let q = here + i32x2(x, y);
+                let there = q.x >= 0 && q.y >= 0 && q.x <= last.x && q.y <= last.y;
+                let o = load(tiles, bitcast(u32x2, clamp(q, i32x2(0, 0), last)));
+                let gap = f32x2(f32(max(abs(x) - 2, 0)), f32(max(abs(y) - 2, 0))) * f32(TILE);
+                let away = dot(gap, gap);
+                if (there && o.x > best.x && away <= o.x * o.x) { best = o; }
+                if (there && away <= own.y * own.y) { closest = max(closest, o.x); }
+            }
+        }
+        let flat = best.x <= LEAST && -closest > own.y * FLAT;
+        store(dst, t, f32x4(best.x, select(flat, -own.y, own.y), best.z, best.w));
+    }
+}
+
+const FLAT: f32 = 0.9;
+
+// Where in the atlas the texels lie that a kernel of radius r reads (xy), and how many of them
+// a half-size pixel is (z): those of the level that are about as far apart as its taps.
+spmd fn level_of(s: uniform *const Settings, r: varying f32, taps: uniform f32) -> varying f32x3
+{
+    let apart = r * r * 3.14159265 / taps;   // half-size pixels a tap stands for
+    let high = f32(s.tiles.y * TILE);
+    return select(
+        apart < 2.5,
+        f32x3(0.0, 0.0, 1.0),
+        select(apart < 10.0, f32x3(0.0, high, 0.5), f32x3(f32(s.tiles.x * TILE / 2), high, 0.25)),
+    );
+}
+
+spmd fn tap(
+    s: uniform *const Settings,
+    atlas: uniform tex2d<f32x4>,
+    p: varying f32x2,
+    level: varying f32x3,
+) -> varying f32x4
+{
+    let q = clamp(p, s.view.xy + 0.5, s.view.zw - 0.5) * level.z + level.xy;
+    return load(atlas, u32x2(u32(q.x), u32(q.y)));
+}
+
+spmd fn old_layer(
+    s: uniform *const Settings,
+    image: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    p: varying f32x2,
+) -> varying f32x4
+{
+    let size = f32x2(f32(s.half_size.x), f32(s.half_size.y));
+    let v = sample_lod(image, smp, p / size, 0.0);
+    return f32x4(v.xyz * s.exposure, v.w);
+}
+
+spmd fn seen_before(s: uniform *const Settings, p: varying f32x2) -> varying bool
+{
+    return s.history != 0 && p.x > s.view.x && p.y > s.view.y && p.x < s.view.z && p.y < s.view.w;
+}
+
+// How much a circle c belongs to the layer in front, where the largest that reaches is r: what
+// is about as near as the nearest thing around. The rest of what is in front of the focus (the
+// floor under a near post) is behind it, and blurred with its own circle.
+spmd fn in_front(c: varying f32, r: varying f32) -> varying f32
+{
+    return clamp(-c * (4.0 / r) - 1.4, 0.0, 1.0);
+}
+
+// The radius of ring k of n, somewhere within the ring.
+spmd fn ring_at(k: uniform u32, n: uniform f32, noise: varying f32) -> varying f32
+{
+    let ring = f32(k);
+    return sqrt(ring * ring + (2.0 * ring + 1.0) * part(noise + ring * 0.754878)) / n;
+}
+
+// This frame's two layers. In front: light, and how much of what is behind it hides. Behind:
+// light, and 1 where there is any. A tap is a texel spread over its circle, and it counts where
+// that reaches this pixel.
+pub kernel dof_gather(
+    s: *const Settings,
+    taps: []const f32x4,
+    atlas: tex2d<f32x4>,
+    reach: tex2d<f32x4>,
+    stbn: tex2d<f32>,
+    smp: sampler,
+    far: rwtex2d<f32x4>,
+    near: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let tile = u32x2(group_id.x, group_id.y);
+    let h = tile * TILE + u32x2(local_id.x & 7, local_id.x >> 3);
+    if (h.x >= s.half_size.x || h.y >= s.half_size.y) { return; }
+    let around = load(reach, tile);
+    var behind = f32x4(0.0);
+    var front = f32x4(0.0);
+    if (around.x > LEAST || abs(around.y) > LEAST)
+    {
+        let p = f32x2(f32(h.x), f32(h.y)) + 0.5;
+        // the number a texel packs its circle in, back to a circle (and a quarter step more)
+        let unpack = -s.largest / (511.0 * 4.0);
+        let raw = load(atlas, h);
+        var own = raw;
+        own.w = raw.w * select(raw.w < 0.0, -unpack, 1.0);
+        // no more rings than pixels across the largest circle here
+        let wide = max(around.x, abs(around.y));
+        let rings = min(s.rings, u32(ceil(wide)));
+        let many = f32(rings);
+        let count = many * many * f32(s.spokes);
+        let row = (s.noise_frame & 31) * 32;
+        let spin = load(stbn, u32x2(h.x & 31, row + (h.y & 31)));
+        let out = load(stbn, u32x2((h.x + 11) & 31, row + ((h.y + 17) & 31)));
+        var guess = own.xyz;
+        var circle_behind = own.w;
+        var nearest = 0.0;   // how much of this pixel's own surface is of the layer in front
+        var steep = 0.0;     // what makes a circle one of what is behind that layer
+        if (around.x > LEAST)
+        {
+            let tiles = f32x2(f32(s.tiles.x), f32(s.tiles.y)) * f32(TILE);
+            // the largest circle in front that reaches here
+            let most = max(sample_lod(reach, smp, p / tiles, 0.0).x, LEAST);
+            nearest = in_front(own.w, most) * blurred(-own.w);
+            steep = 4.0 / most;
+            // from its own surfaces, what is about as near as they are belongs to it too
+            let mine = steep + (4.0 / max(-own.w, LEAST) - steep) * nearest;
+            let level = level_of(s, most, count);
+            var sum = f32x4(0.0);
+            var back = f32x4(0.0);
+            var total = 0.0;
+            for (k in 0..rings)
+            {
+                let turn = part(spin + f32(k) * 0.618034);
+                let away = most * ring_at(k, many, out);
+                let first = s.spokes * k * k;
+                for (i in 0..s.spokes * (2 * k + 1))
+                {
+                    let t = taps[first + i];
+                    var c = tap(s, atlas, p + (t.xy + t.zw * turn) * away, level);
+                    let quarters = c.w * -0.25;
+                    let held = select(c.w < 0.0, 1.0 + quarters - ceil(quarters), 0.0);
+                    c.w = c.w * select(c.w < 0.0, -unpack, 1.0);
+                    // its light spread over its circle, and a tap stands for a share of this one
+                    let share = 1.0 / max(-c.w, 0.5);
+                    let w = clamp(-c.w - away + 0.5, 0.0, 1.0)
+                        * clamp(-c.w * steep - 1.4, 0.0, 1.0)
+                        * held
+                        * share
+                        * share;
+                    sum += f32x4(c.xyz, 1.0) * w;
+                    let b = 1.0 - clamp(-c.w * mine - 1.4, 0.0, 1.0);
+                    back += c * b;
+                    total += b;
+                }
+            }
+            front = sum * (most * most / count);
+            // more than all of it: several things in front of each other
+            front = front * (blurred(most) / max(front.w, 1.0));
+            // Behind the layer's own surfaces lies what is seen around them, with its own circle.
+            if (nearest > 0.0)
+            {
+                let mean = back / max(total, 0.5);
+                guess = select(
+                    total > 0.5,
+                    mean.xyz,
+                    select(front.w > 0.01, front.xyz / max(front.w, 0.01), own.xyz),
+                );
+                circle_behind = own.w + (select(total > 0.5, mean.w, 0.0) - own.w) * nearest;
+            }
+            steep = mine;
+        }
+        if (around.y < 0.0)
+        {
+            // all around is blurred as much as this: what the taps find is the light
+            let level = level_of(s, own.w, count);
+            var sum = f32x3(0.0);
+            for (k in 0..rings)
+            {
+                let turn = part(spin + f32(k) * 0.618034);
+                let away = own.w * ring_at(k, many, out);
+                let first = s.spokes * k * k;
+                for (i in 0..s.spokes * (2 * k + 1))
+                {
+                    let t = taps[first + i];
+                    sum += tap(s, atlas, p + (t.xy + t.zw * turn) * away, level).xyz;
+                }
+            }
+            behind = f32x4(sum / count, 1.0);
+        }
+        else if (abs(own.w) > LEAST)
+        {
+            var color = guess;
+            let radius = abs(circle_behind);
+            // (nothing of it is seen where the layer in front hides it)
+            if (radius > LEAST && front.w < 0.995)
+            {
+                let ahead = circle_behind < 0.0;
+                let positive = select(ahead, -1.0, 1.0);
+                let negative = select(ahead, unpack, 1.0);
+                let hidden = select(ahead, steep, 0.0);
+                let level = level_of(s, radius, count);
+                var sum = f32x4(0.0);
+                for (k in 0..rings)
+                {
+                    let turn = part(spin + f32(k) * 0.618034);
+                    let away = radius * ring_at(k, many, out);
+                    let first = s.spokes * k * k;
+                    for (i in 0..s.spokes * (2 * k + 1))
+                    {
+                        let t = taps[first + i];
+                        let c = tap(s, atlas, p + (t.xy + t.zw * turn) * away, level);
+                        // what is on this side of the focus, not in front of this, and reaches
+                        let r = c.w * select(c.w > 0.0, positive, negative);
+                        let w = clamp(min(r, radius) - away + 0.5, 0.0, 1.0)
+                            * (1.0 - clamp(r * hidden - 1.4, 0.0, 1.0));
+                        sum += f32x4(c.xyz, 1.0) * w;
+                    }
+                }
+                let mean = select(sum.w > 0.01, sum.xyz / max(sum.w, 0.01), own.xyz);
+                // (deep behind something few taps find it: what lies around has to do)
+                color = mean
+                    + (guess - mean) * nearest * (1.0 - clamp(sum.w * 8.0 / count, 0.0, 1.0));
+            }
+            behind = f32x4(color, 1.0);
+        }
+    }
+    store(far, h, behind);
+    store(near, h, front);
+}
+
+const CLIP: f32 = 1.5;
+
+// This frame's layers into what earlier ones gathered. In w of the one behind: over how many
+// frames, a share of HISTORY, its light times that, so that what neighbours blend to counts
+// the ones that know most. A pixel's neighbours took other taps, so how far apart they are is
+// how far off one may be: the history is held within that.
+pub kernel dof_settle(
+    s: *const Settings,
+    reach: tex2d<f32x4>,
+    velocity: tex2d<f32x2>,
+    smp: sampler,
+    new_far: tex2d<f32x4>,
+    new_near: tex2d<f32x4>,
+    old_far: tex2d<f32x4>,
+    old_near: tex2d<f32x4>,
+    far: rwtex2d<f32x4>,
+    near: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let tile = u32x2(group_id.x, group_id.y);
+    let h = tile * TILE + u32x2(local_id.x & 7, local_id.x >> 3);
+    if (h.x >= s.half_size.x || h.y >= s.half_size.y) { return; }
+    let around = load(reach, tile);
+    var behind = f32x4(0.0);
+    var front = f32x4(0.0);
+    let p = f32x2(f32(h.x), f32(h.y)) + 0.5;
+    if (around.x > LEAST || abs(around.y) > LEAST)
+    {
+        let own = load(new_far, h);
+        if (own.w > 0.0)
+        {
+            var sum = f32x3(0.0);
+            var square = f32x3(0.0);
+            var total = 0.0;
+            comptime for (k in u32(0)..9)
+            {
+                let c = load(new_far, beside(s, h, k));
+                let w = c.w * tent(k);
+                sum += c.xyz * w;
+                square += c.xyz * c.xyz * w;
+                total += w;
+            }
+            let mean = sum / total;
+            let error = sqrt(max(square / total - mean * mean, f32x3(0.0))) * CLIP;
+            var color = mean;
+            var frames = 1.0;
+            let was = p + load(velocity, min(h * 2, s.size - 1)) * 0.5;
+            if (seen_before(s, was))
+            {
+                let old = old_layer(s, old_far, smp, was);
+                if (old.w > 0.02)
+                {
+                    let held = clamp(old.xyz / old.w, mean - error, mean + error);
+                    frames = min(old.w * HISTORY + 1.0, HISTORY);
+                    color = held + (own.xyz - held) / frames;
+                }
+            }
+            behind = f32x4(color, 1.0) * (frames / HISTORY);
+        }
+        if (around.x > LEAST)
+        {
+            var mean = f32x4(0.0);
+            var square = f32x4(0.0);
+            comptime for (k in u32(0)..9)
+            {
+                let c = load(new_near, beside(s, h, k));
+                mean += c * tent(k);
+                square += c * c * tent(k);
+            }
+            let error = sqrt(max(square - mean * mean, f32x4(0.0))) * CLIP;
+            front = mean;
+            let was = p + around.zw * 0.5;
+            if (seen_before(s, was))
+            {
+                let held = clamp(old_layer(s, old_near, smp, was), mean - error, mean + error);
+                front = held + (load(new_near, h) - held) * NEW;
+            }
+        }
+    }
+    store(far, h, behind);
+    store(near, h, front);
+}
+
+const NEW: f32 = 0.1;
+
+// Texel k of the 3 x 3 around h, and its share.
+spmd fn beside(s: uniform *const Settings, h: varying u32x2, k: uniform u32) -> varying u32x2
+{
+    let q = max(h + u32x2(k % 3, k / 3), u32x2(1, 1)) - 1;
+    return min(q, s.half_size - 1);
+}
+
+spmd fn tent(k: uniform u32) -> uniform f32
+{
+    return select(k % 3 == 1, 0.5, 0.25) * select(k / 3 == 1, 0.5, 0.25);
+}
+
+pub vertex dof_blend_vs(
+    s: *const Settings,
+    depth: tex2d<f32>,
+    reach: tex2d<f32x4>,
+    far: tex2d<f32x4>,
+    near: tex2d<f32x4>,
+    smp: sampler,
+) -> common.FullscreenVaryings
+{
+    return { clip = common.triangle(vertex_id) };
+}
+
+// Blended with one, one_minus_src_alpha.
+pub fragment dof_blend_fs(
+    s: *const Settings,
+    depth: tex2d<f32>,
+    reach: tex2d<f32x4>,
+    far: tex2d<f32x4>,
+    near: tex2d<f32x4>,
+    smp: sampler,
+    input: common.FullscreenVaryings,
+) -> common.FullscreenTargets
+{
+    let p = u32x2(u32(input.clip.x), u32(input.clip.y));
+    let around = load(reach, p / (2 * TILE));
+    if (max(around.x, abs(around.y)) <= LEAST) { discard; }
+    let uv = input.clip.xy * 0.5 / f32x2(f32(s.half_size.x), f32(s.half_size.y));
+    let front = sample_lod(near, smp, uv, 0.0);
+    let behind = sample_lod(far, smp, uv, 0.0);
+    // the pixel's own depth says whether the sharp image or the blurred one is behind
+    let much = blurred(abs(circle(s, load(depth, p)))) * select(behind.w > 0.001, 1.0, 0.0);
+    let color = behind.xyz * (much / max(behind.w, 0.001));
+    let rest = 1.0 - clamp(front.w, 0.0, 1.0);
+    return { color = f32x4(front.xyz + color * rest, 1.0 - rest * (1.0 - much)) };
+}
+
+test "taps share the aperture evenly, whatever its blades"
+{
+    var taps: [100]f32x4 = undefined;
+    let counts: [5]u32 = [12, 20, 36, 64, 100];
+    for (c in 0..5)
+    {
+        for (blades in u32(0)..13)
+        {
+            let at = layout(counts[c], blades);
+            let n = at.x * at.x * at.y;
+            expect(n >= 3 && n <= MAX_TAPS);
+            aperture(taps[..], at, blades, 0.3);
+            // the middles of a ring's taps lie around the center
+            for (k in 0..at.x)
+            {
+                var sum = f32x2(0.0, 0.0);
+                let ring = at.y * (2 * k + 1);
+                for (i in 0..ring)
+                {
+                    let t = taps[at.y * k * k + i];
+                    sum += t.xy + t.zw * 0.5;
+                }
+                expect(length(sum) < 0.001 * f32(ring));
+            }
+        }
+    }
+    let same = layout(36, 0);
+    expect(same.x == 3 && same.y == 4);
+}
+
+test "an aperture with blades lets in as much light as a round one"
+{
+    for (blades in u32(3)..13)
+    {
+        var area = 0.0;
+        for (i in u32(0)..blades)
+        {
+            let a = edge_point((f32(i) + 0.001) / f32(blades), blades, 0.0);
+            let b = edge_point((f32(i) + 0.999) / f32(blades), blades, 0.0);
+            area += 0.5 * (a.x * b.y - a.y * b.x);
+        }
+        expect(abs(area / 0.998 - 3.14159265) < 0.01);
+    }
+}

@@ -1,0 +1,735 @@
+// samples/lens: a small scene to judge the camera's effects by, against brute force: many
+// views from points across the lens, averaged.
+//
+//   lane-out\lens\lens.exe --compare FILE [--view K] [--quality LEVEL] [--1440p]
+//       headless, 1920x1080. Renders the frame with depth of field and the average of --lens N
+//       (default 512) views, prints how far apart they are and writes FILE.ppm, FILE_true.ppm
+//       and FILE_off.ppm (four times the difference). --move: after a camera move, in motion.
+//   lane-out\lens\lens.exe --shot FILE [--frames N] [--sequence N]
+//       the frame alone; --sequence writes the last N, FILE then being a prefix.
+//   lane-out\lens\lens.exe --flicker [--move]
+//       how much a pixel changes from frame to frame, on average, where the scene stands still.
+//   lane-out\lens\lens.exe --bench [--1440p | --4k]
+//       GPU time of each pass at each quality.
+//
+//   --f-stop N, --focus METERS, --blades N, --largest SHARE, --aa (anti-aliasing on),
+//   --sharp (no effect at all), --validation.
+//   Views: 0 a subject between near posts and far lights, 1 a floor from near to far, 2 thin
+//   wires before, in and behind the focus, 3 all of it out of focus, 4 lights alone.
+
+import std.gpu;
+import std.mem;
+import std.io;
+import std.os;
+import std.str;
+import std.fs;
+import eng.render;
+import eng.render.data;
+import eng.render.camera;
+import eng.render.shapes;
+import eng.render.shaders.common;
+import eng.render.shaders.post;
+
+struct Options
+{
+    validation: bool,
+    qhd: bool,
+    uhd: bool,
+    move: bool,
+    aa: bool,
+    sharp: bool,
+    view: u32,
+    f_stop: f32,
+    focus: f32,
+    blades: u32,
+    largest: f32 = 0.04,
+    lens: u32 = 512,
+    frames: u32 = 48,
+    sequence: u32 = 1,
+    quality: render.QualityLevel = .high,
+}
+
+fn hash(x: u32) -> u32
+{
+    var h = x * 0x9E3779B1;
+    h ^= h >> 15;
+    h *= 0x85EBCA77;
+    h ^= h >> 13;
+    return h;
+}
+
+fn unit(x: u32) -> f32 { return f32(hash(x) & 0xFFFFFF) / 16777216.0; }
+
+fn box(arena: *mem.Arena, half: f32x3) -> shapes.MeshData
+{
+    let m = shapes.cube(arena);
+    for (i in 0..len(m.positions)) { m.positions[i] *= half; }
+    return m;
+}
+
+fn glowing(color: f32x3, nits: f32) -> data.Material
+{
+    var m = data.material(f32x4(0.0, 0.0, 0.0, 1.0), 0.6, 0.0);
+    m.surface.emissive = data.pack_rgb9e5(color);
+    m.surface.intensity = nits;
+    return m;
+}
+
+fn object(mesh: u32, material: u32, at: f32x3, yaw: f32, scale: f32) -> data.Object
+{
+    var o = data.Object{
+        pos_scale = f32x4(at, scale),
+        rotation = data.pack_quat(camera.quat_axis_angle(f32x3(0.0, 1.0, 0.0), yaw)),
+        _pad = 0,
+        ..
+    };
+    o.refs.mesh = trunc(u13, mesh);
+    o.refs.material = trunc(u12, material);
+    o.refs.visible = 1;
+    return o;
+}
+
+const MOST: u64 = 4096;
+
+fn make(arena: *mem.Arena, r: *render.Renderer) -> bool
+{
+    let colors = [
+        data.material(f32x4(0.55, 0.52, 0.47, 1.0), 0.8, 0.0),
+        data.material(f32x4(0.13, 0.14, 0.16, 1.0), 0.6, 0.0),
+        data.material(f32x4(0.65, 0.10, 0.06, 1.0), 0.45, 0.0),
+        data.material(f32x4(0.08, 0.25, 0.55, 1.0), 0.45, 0.0),
+        data.material(f32x4(0.75, 0.70, 0.60, 1.0), 0.35, 1.0),
+        data.material(f32x4(0.20, 0.45, 0.16, 1.0), 0.8, 0.0),
+        glowing(f32x3(1.0, 0.55, 0.2), 60.0),
+        glowing(f32x3(0.35, 0.6, 1.0), 60.0),
+        glowing(f32x3(1.0, 0.25, 0.3), 40.0),
+    ];
+    let (mat, m_ok) = render.add_materials(r, colors[..]);
+    // tile, sphere, post, wire, slab
+    let parts: [5]shapes.MeshData = [
+        box(arena, f32x3(0.249, 0.05, 0.249)),
+        shapes.sphere(arena, 32, 64),
+        box(arena, f32x3(0.05, 1.5, 0.05)),
+        box(arena, f32x3(0.004, 0.6, 0.004)),
+        box(arena, f32x3(0.6, 1.0, 0.1)),
+    ];
+    var mesh: [5]u32 = undefined;
+    for (i in 0..len(parts))
+    {
+        let (id, ok) = render.add_mesh(r, parts[i].positions, parts[i].attrs, parts[i].indices);
+        if (!ok || !m_ok) { return false; }
+        mesh[i] = id;
+    }
+    let rows = mem.alloc(arena, data.Object, MOST);
+    var n: u64 = 0;
+    // the floor, x -10..10, z 4..-46
+    for (z in u32(0)..100)
+    {
+        for (x in u32(0)..32)
+        {
+            rows[n] = object(
+                mesh[0],
+                mat + ((x + z) & 1),
+                f32x3(f32(x) * 0.5 - 7.75, -0.05, 4.0 - f32(z) * 0.5),
+                0.0,
+                1.0,
+            );
+            n += 1;
+        }
+    }
+    // the subject, at the origin
+    let subject = [
+        object(mesh[1], mat + 2, f32x3(0.0, 0.35, 0.0), 0.0, 0.35),
+        object(mesh[1], mat + 4, f32x3(0.55, 0.2, 0.15), 0.0, 0.2),
+        object(mesh[1], mat + 3, f32x3(-0.5, 0.15, 0.2), 0.0, 0.15),
+        object(mesh[2], mat + 1, f32x3(-0.85, 0.0, -0.1), 0.4, 0.6),
+    ];
+    for (i in 0..len(subject)) { rows[n] = subject[i]; n += 1; }
+    // wires in the focus, before it, behind it
+    for (i in u32(0)..12)
+    {
+        let x = f32(i) * 0.13 - 0.7;
+        rows[n] = object(mesh[3], mat + 1, f32x3(x, 0.6, 0.02), 0.0, 1.0);
+        rows[n + 1] = object(mesh[3], mat + 2, f32x3(x * 0.6 + 0.03, 0.75, 1.9), 0.0, 1.0);
+        rows[n + 2] = object(mesh[3], mat + 5, f32x3(x * 2.0, 0.6, -3.0), 0.0, 2.0);
+        n += 3;
+    }
+    // near posts, at the view's edges
+    rows[n] = object(mesh[2], mat + 5, f32x3(-0.62, 0.2, 2.1), 0.3, 1.0);
+    rows[n + 1] = object(mesh[2], mat + 3, f32x3(0.5, 0.2, 2.3), 0.7, 1.0);
+    n += 2;
+    // behind: slabs, posts and lights
+    for (i in u32(0)..40)
+    {
+        let z = -4.0 - 38.0 * unit(i * 7 + 3);
+        let x = (unit(i * 7 + 1) - 0.5) * 14.0;
+        rows[n] = object(
+            mesh[select(i % 3 == 0, u32(4), u32(2))],
+            mat + 1 + hash(i) % 5,
+            f32x3(x, 0.9, z),
+            unit(i) * 3.0,
+            1.0,
+        );
+        n += 1;
+    }
+    for (i in u32(0)..70)
+    {
+        let z = -3.0 - 38.0 * unit(i * 9 + 400);
+        rows[n] = object(
+            mesh[1],
+            mat + 6 + hash(i) % 3,
+            f32x3((unit(i * 9 + 401) - 0.5) * (6.0 - z * 0.3), 0.2 + unit(i * 9 + 402) * 3.0, z),
+            0.0,
+            0.02 + 0.03 * unit(i * 9 + 403),
+        );
+        n += 1;
+    }
+    let (_, ok) = render.add_objects(r, rows[0..n]);
+    return ok;
+}
+
+struct Look
+{
+    eye: f32x3,
+    target: f32x3,
+    focus: f32,
+    f_stop: f32,
+}
+
+fn look_of(o: *const Options) -> Look
+{
+    var l = Look{
+        eye = f32x3(0.1, 0.75, 3.1),
+        target = f32x3(0.0, 0.45, 0.0),
+        focus = 3.05,
+        f_stop = 1.4,
+    };
+    if (o.view == 1)
+    {
+        l.eye = f32x3(0.6, 0.45, 3.6);
+        l.target = f32x3(-0.6, 0.0, 0.0);
+        l.focus = 2.6;
+    }
+    if (o.view == 2)
+    {
+        l.eye = f32x3(0.0, 0.8, 2.6);
+        l.target = f32x3(0.0, 0.7, 0.0);
+        l.focus = 2.6;
+    }
+    if (o.view == 3) { l.focus = 0.6; l.f_stop = 2.8; }
+    if (o.view == 4)
+    {
+        l.eye = f32x3(0.0, 1.9, -2.0);
+        l.target = f32x3(0.0, 1.7, -10.0);
+        l.focus = 2.0;
+        l.f_stop = 2.0;
+    }
+    if (o.focus > 0.0) { l.focus = o.focus; }
+    if (o.f_stop > 0.0) { l.f_stop = o.f_stop; }
+    return l;
+}
+
+const FOV: f32 = 0.62;   // about 37 mm on full frame
+
+// The view of frame f; `lens` is where on the aperture it is seen from, in meters, what is in
+// focus staying where it is.
+fn view_at(r: *render.Renderer, o: *const Options, f: u32, lens: f32x2) -> data.View
+{
+    let l = look_of(o);
+    var eye = l.eye;
+    var target = l.target;
+    if (o.move)
+    {
+        let by = normalize(cross(target - eye, f32x3(0.0, 1.0, 0.0))) * (sin(f32(f) * 0.05) * 0.2);
+        eye += by;
+        target += by * 0.5;
+    }
+    let v = camera.look_at(eye, target, f32x3(0.0, 1.0, 0.0));
+    let p = camera.perspective(FOV, f32(r.width) / f32(r.height), 0.05);
+    // in view space, looking down -z: x' = x - lens (1 - depth / focus)
+    let shear = f32x4x4(
+        f32x4(1.0, 0.0, 0.0, 0.0),
+        f32x4(0.0, 1.0, 0.0, 0.0),
+        f32x4(-lens.x / l.focus, -lens.y / l.focus, 1.0, 0.0),
+        f32x4(-lens.x, -lens.y, 0.0, 1.0),
+    );
+    return {
+        view_proj = p * shear * v,
+        camera_pos = f32x4(eye, 1.0),
+        size = u32x2(r.width, r.height),
+        frame = f,
+        _pad = 0,
+    };
+}
+
+fn light(r: *render.Renderer, o: *const Options, on: bool)
+{
+    let look = look_of(o);
+    render.set_sun(r, f32x3(0.5, 0.55, 0.45), f32x3(1.0, 0.95, 0.88), 2.5);
+    var l = render.Lighting{ .. };
+    l.bloom = 0.0;
+    l.sdsm = false;
+    l.shadow_distance = 50.0;
+    l.f_stop = look.f_stop;
+    l.focus_distance = look.focus;
+    l.depth_of_field = on;
+    l.max_blur = o.largest;
+    l.aperture_blades = o.blades;
+    render.set_lighting(r, l);
+    var q = render.quality_preset(o.quality);
+    let taps = q.dof_taps;
+    // the same frame around the effect at every quality, without what gathers over frames
+    q = render.quality_preset(.high);
+    q.dof_taps = taps;
+    q.ao = false;
+    q.sun_shadow_mode = .pcf;
+    if (!o.aa) { q.aa = .none; }
+    render.set_quality(r, q);
+}
+
+// ---------------------------------------------------------------------------
+// The reference: frames averaged before tone mapping
+
+struct Average
+{
+    r: *render.Renderer,
+    pass: render.ViewPass,
+    add: gpu.Pipeline,
+    sum: gpu.Image,
+    count: u32,
+}
+
+vertex add_vs(src: tex2d<f32x4>, share: f32) -> common.FullscreenVaryings
+{
+    return { clip = common.triangle(vertex_id) };
+}
+
+fragment add_fs(
+    src: tex2d<f32x4>,
+    share: f32,
+    input: common.FullscreenVaryings,
+) -> common.FullscreenTargets
+{
+    let p = u32x2(u32(input.clip.x), u32(input.clip.y));
+    return { color = f32x4(load(src, p).xyz, share) };
+}
+
+fn make_average(a: *Average, r: *render.Renderer) -> bool
+{
+    a.r = r;
+    gpu.check_pipeline(add_vs, add_fs);
+    let colors: [1]gpu.ColorTarget = [
+        {
+            format = .rgba32_float,
+            blend = true,
+            src_color = .src_alpha,
+            dst_color = .one_minus_src_alpha,
+            ..
+        },
+    ];
+    let (add, e1) = gpu.create_graphics_pipeline(
+        r.dev,
+        {
+            vs = { code = gpu.spirv(add_vs), entry = gpu.stage_info(add_vs).name },
+            fs = { code = gpu.spirv(add_fs), entry = gpu.stage_info(add_fs).name },
+            colors = colors[..],
+            cull = .none,
+            name = "average",
+            ..
+        },
+    );
+    let (sum, e2) = gpu.create_image(
+        r.dev,
+        {
+            format = .rgba32_float,
+            usage = { color_target = 1, sampled = 1, .. },
+            width = r.width,
+            height = r.height,
+            name = "average",
+            ..
+        },
+    );
+    a.add = add;
+    a.sum = sum;
+    a.pass = { record = record_average, user = ptr_cast(void, a), .. };
+    return e1 == .ok && e2 == .ok;
+}
+
+fn record_average(
+    user: *void,
+    dev: *gpu.Device,
+    cmd: gpu.CommandBuffer,
+    i: *const render.ViewInputs,
+)
+{
+    let a = ptr_cast(Average, user);
+    let all = gpu.Stages{ all_commands = 1, .. };
+    let any = gpu.Access{ memory_read = 1, memory_write = 1, .. };
+    for (step in 0..2)
+    {
+        let barrier: [1]gpu.ImageBarrier = [
+            {
+                image = a.sum,
+                src_stages = all,
+                src_access = any,
+                dst_stages = all,
+                dst_access = any,
+                old_layout = select(
+                    step == 1,
+                    gpu.Layout.target,
+                    select(a.count == 0, gpu.Layout.discard, gpu.Layout.read),
+                ),
+                new_layout = select(step == 0, gpu.Layout.target, gpu.Layout.read),
+                ..
+            },
+        ];
+        gpu.barrier(dev, cmd, [], barrier[..]);
+        let colors: [1]gpu.Attachment = [
+            {
+                image = select(step == 0, a.sum, i.target),
+                load = select(step == 0 && a.count > 0, gpu.Load.load, gpu.Load.clear),
+                ..
+            },
+        ];
+        gpu.begin_rendering(
+            dev,
+            cmd,
+            { width = i.size.x, height = i.size.y, colors = colors[..], .. },
+        );
+        gpu.set_viewport(dev, cmd, { width = f32(i.size.x), height = f32(i.size.y), .. });
+        gpu.set_scissor(dev, cmd, 0, 0, i.size.x, i.size.y);
+        gpu.bind_pipeline(dev, cmd, select(step == 0, a.add, a.r.tonemap));
+        if (step == 0)
+        {
+            var push = gpu.push_constants(
+                add_vs,
+                bitcast(tex2d<f32x4>, gpu.texture(i.hdr)),
+                1.0 / f32(a.count + 1),
+            );
+            gpu.push(dev, cmd, push[..]);
+        }
+        else
+        {
+            let texel = 1.0 / f32x2(f32(i.size.x), f32(i.size.y));
+            var push = gpu.push_constants(
+                post.post_vs,
+                i.lighting,
+                bitcast(tex2d<f32x4>, gpu.texture(a.sum)),
+                bitcast(tex2d<f32x4>, gpu.texture(a.sum)),
+                bitcast(sampler, a.r.linear_clamp),
+                bitcast(tex2d<f32>, gpu.texture(a.r.stbn)),
+                f32x4(texel.x, texel.y, texel.x, texel.y),
+                3,
+            );
+            gpu.push(dev, cmd, push[..]);
+        }
+        gpu.draw(dev, cmd, 3, 1, 0, 0);
+        gpu.end_rendering(dev, cmd);
+    }
+    a.count += 1;
+}
+
+// Point i of n on an aperture of radius 1: equal areas, turned by the golden angle.
+fn lens_point(i: u32, n: u32) -> f32x2
+{
+    let r = sqrt((f32(i) + 0.5) / f32(n));
+    let a = f32(i) * 2.39996323;
+    return f32x2(cos(a), sin(a)) * r;
+}
+
+fn reference(r: *render.Renderer, a: *Average, o: *const Options, f: u32) -> bool
+{
+    let l = look_of(o);
+    let lens = render.Lens{ sensor_height = 24.0, .. };
+    let radius = render.focal_length(FOV, lens.sensor_height) * 0.001 / l.f_stop * 0.5;
+    a.count = 0;
+    render.set_view_pass(r, &a.pass);
+    for (i in 0..o.lens)
+    {
+        if (!render.begin_frame(r)) { return false; }
+        if (!render.end_frame(r, view_at(r, o, f, lens_point(i, o.lens) * radius)))
+        {
+            return false;
+        }
+    }
+    render.wait_idle(r);
+    render.set_view_pass(r, null);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+
+fn headless(arena: *mem.Arena, o: *const Options, readback: bool) -> (render.Renderer, bool)
+{
+    return render.create(
+        arena,
+        {
+            width = select(o.uhd, u32(3840), select(o.qhd, u32(2560), u32(1920))),
+            height = select(o.uhd, u32(2160), select(o.qhd, u32(1440), u32(1080))),
+            validation = o.validation,
+            lit = true,
+            readback = readback,
+            ..
+        },
+    );
+}
+
+fn write_ppm(arena: *mem.Arena, r: *render.Renderer, pixels: []const u32, path: []const u8) -> bool
+{
+    var b = str.builder(arena, 32 + len(pixels) * 3);
+    str.append(&b, f"P6\n{r.width} {r.height}\n255\n");
+    for (i in 0..len(pixels))
+    {
+        let c = pixels[i];
+        str.append_byte(&b, trunc(u8, c >> 16));
+        str.append_byte(&b, trunc(u8, c >> 8));
+        str.append_byte(&b, trunc(u8, c));
+    }
+    return fs.write_file(path, str.text(&b)) == fs.Error.ok;
+}
+
+fn channel(c: u32, k: u32) -> f32 { return f32((c >> (k * 8)) & 0xFF); }
+
+fn frames_of(r: *render.Renderer, o: *const Options, from: u32, n: u32) -> bool
+{
+    for (f in from..from + n)
+    {
+        if (!render.begin_frame(r)) { return false; }
+        if (!render.end_frame(r, view_at(r, o, f, f32x2(0.0)))) { return false; }
+    }
+    return true;
+}
+
+fn named(arena: *mem.Arena, path: []const u8, end: []const u8) -> []const u8
+{
+    var b = str.builder(arena, len(path) + 32);
+    str.append(&b, path);
+    str.append(&b, end);
+    str.append(&b, ".ppm");
+    return str.text(&b);
+}
+
+fn compare(arena: *mem.Arena, r: *render.Renderer, o: *const Options, path: []const u8) -> i32
+{
+    var a = Average{ .. };
+    if (!make_average(&a, r)) { return 1; }
+    light(r, o, !o.sharp);
+    if (!frames_of(r, o, 0, o.frames)) { return 1; }
+    render.wait_idle(r);
+    let n = u64(r.width) * u64(r.height);
+    let ours = mem.alloc(arena, u32, n);
+    let seen = render.lit_pixels(r);
+    for (i in 0..n) { ours[i] = seen[i]; }
+    light(r, o, false);
+    if (!reference(r, &a, o, o.frames - 1)) { return 1; }
+    let truth = render.lit_pixels(r);
+    let off = mem.alloc(arena, u32, n);
+    var square: f64 = 0.0;
+    var plain: f64 = 0.0;
+    var far: u64 = 0;
+    for (i in 0..n)
+    {
+        var c: u32 = 0;
+        var worst = 0.0;
+        for (k in u32(0)..3)
+        {
+            let d = abs(channel(ours[i], k) - channel(truth[i], k));
+            square += f64(d * d);
+            plain += f64(d);
+            worst = max(worst, d);
+            c |= u32(min(d * 4.0, 255.0)) << (k * 8);
+        }
+        if (worst > 16.0) { far += 1; }
+        off[i] = c;
+    }
+    let mse = square / f64(n * 3);
+    let error = plain / f64(n * 3);
+    let share = f64(far) * 100.0 / f64(n);
+    let rms = sqrt(mse);
+    io.print(
+        f"view {o.view}: mean {error:.2}, rms {rms:.2} of 255; {share:.2}% of pixels off by over 16\n",
+    );
+    if (len(path) > 0)
+    {
+        if (!write_ppm(arena, r, ours, named(arena, path, ""))) { return 1; }
+        if (!write_ppm(arena, r, truth, named(arena, path, "_true"))) { return 1; }
+        if (!write_ppm(arena, r, off[..], named(arena, path, "_off"))) { return 1; }
+    }
+    render.wait_idle(r);
+    gpu.destroy_image(r.dev, a.sum);
+    gpu.destroy_pipeline(r.dev, a.add);
+    return 0;
+}
+
+fn shot(arena: *mem.Arena, r: *render.Renderer, o: *const Options, path: []const u8) -> i32
+{
+    light(r, o, !o.sharp);
+    let first = max(o.frames, o.sequence) - o.sequence;
+    if (!frames_of(r, o, 0, first)) { return 1; }
+    for (i in 0..o.sequence)
+    {
+        if (!frames_of(r, o, first + i, 1)) { return 1; }
+        render.wait_idle(r);
+        var number = str.builder(arena, 16);
+        if (o.sequence > 1) { str.append_uint(&number, u64(i)); }
+        let name = named(arena, path, str.text(&number));
+        if (!write_ppm(arena, r, render.lit_pixels(r), name)) { return 1; }
+    }
+    return 0;
+}
+
+// The mean and the worst tenth of a percent of how much a pixel moves in a frame.
+fn flicker(arena: *mem.Arena, r: *render.Renderer, o: *const Options) -> i32
+{
+    let n = u64(r.width) * u64(r.height);
+    let last = mem.alloc(arena, u32, n);
+    for (on in u32(0)..2)
+    {
+        light(r, o, on == 1);
+        if (!frames_of(r, o, 0, 64)) { return 1; }
+        var total: f64 = 0.0;
+        let counts = mem.alloc(arena, u64, 256);
+        for (i in 0..256) { counts[i] = 0; }
+        for (f in u32(0)..17)
+        {
+            if (!frames_of(r, o, 64 + f, 1)) { return 1; }
+            render.wait_idle(r);
+            let seen = render.lit_pixels(r);
+            for (i in 0..n)
+            {
+                if (f > 0)
+                {
+                    var worst = 0.0;
+                    for (k in u32(0)..3)
+                    {
+                        worst = max(worst, abs(channel(seen[i], k) - channel(last[i], k)));
+                    }
+                    total += f64(worst);
+                    counts[u32(worst)] += 1;
+                }
+                last[i] = seen[i];
+            }
+        }
+        var above: u64 = 0;
+        var tail: u32 = 255;
+        while (tail > 0 && above + counts[tail] < n * 16 / 1000)
+        {
+            above += counts[tail];
+            tail -= 1;
+        }
+        let mean = total / f64(n * 16);
+        io.print(
+            f"{select(on == 1, "depth of field", "without")}: a pixel moves {mean:.3} of 255 a frame; one in a thousand by {tail}\n",
+        );
+    }
+    return 0;
+}
+
+fn median(v: []f64) -> f64
+{
+    for (i in 1..len(v))
+    {
+        let x = v[i];
+        var j = i;
+        while (j > 0 && v[j - 1] > x) { v[j] = v[j - 1]; j -= 1; }
+        v[j] = x;
+    }
+    return v[len(v) / 2];
+}
+
+fn run_bench(arena: *mem.Arena, r: *render.Renderer, asked: *const Options) -> i32
+{
+    var o = slice(asked, 1)[0];
+    const N: u32 = 200;
+    let v = mem.alloc(arena, f64, u64(N) * 7);
+    io.print(
+        f"{r.width}x{r.height}; ms\n| view | quality | half size | tiles | blur | history | blend | all | frame |\n|---|---|---|---|---|---|---|---|---|\n",
+    );
+    let views: [3]u32 = [0, 3, 1];
+    let levels: [4]render.QualityLevel = [.low, .medium, .high, .ultra];
+    for (w in u32(0)..3)
+    {
+        o.view = views[w];
+        for (q in u32(0)..4)
+        {
+            o.quality = levels[q];
+            light(r, &o, true);
+            for (f in 0..N + 40)
+            {
+                if (!frames_of(r, &o, f, 1)) { return 1; }
+                if (f < 40) { continue; }
+                let k = f - 40;
+                v[k] = render.pass_ns(r, .dof_setup);
+                v[N + k] = render.pass_ns(r, .dof_reach);
+                v[2 * N + k] = render.pass_ns(r, .dof_gather);
+                v[3 * N + k] = render.pass_ns(r, .dof_settle);
+                v[4 * N + k] = render.pass_ns(r, .dof_blend);
+                v[5 * N + k] = v[k] + v[N + k] + v[2 * N + k] + v[3 * N + k] + v[4 * N + k];
+                v[6 * N + k] = r.gpu_ns;
+            }
+            var ms: [7]f64 = undefined;
+            for (k in u32(0)..7) { ms[k] = median(v[k * N..(k + 1) * N]) / 1.0e6; }
+            io.print(
+                f"| {o.view} | {render.level_name(o.quality)} | {ms[0]:.3} | {ms[1]:.3} | {ms[2]:.3} | {ms[3]:.3} | {ms[4]:.3} | {ms[5]:.3} | {ms[6]:.3} |\n",
+            );
+        }
+    }
+    render.wait_idle(r);
+    return 0;
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(1 << 32);
+    defer mem.arena_release(&arena);
+    let args = os.args(&arena);
+    var o = Options{ .. };
+    var path: []const u8 = "";
+    var what: u32 = 0;
+    for (i in 0..len(args))
+    {
+        let a = args[i];
+        if (str.equal(a, "--validation")) { o.validation = true; }
+        if (str.equal(a, "--1440p")) { o.qhd = true; }
+        if (str.equal(a, "--4k")) { o.uhd = true; }
+        if (str.equal(a, "--move")) { o.move = true; }
+        if (str.equal(a, "--aa")) { o.aa = true; }
+        if (str.equal(a, "--sharp")) { o.sharp = true; }
+        if (str.equal(a, "--compare")) { what = 1; }
+        if (str.equal(a, "--shot")) { what = 2; }
+        if (str.equal(a, "--flicker")) { what = 3; }
+        if (str.equal(a, "--bench")) { what = 4; }
+        if (i + 1 == len(args)) { continue; }
+        let value = args[i + 1];
+        let (n, whole) = str.parse_uint(value);
+        let (x, number) = str.parse_float(value);
+        if ((str.equal(a, "--shot") || str.equal(a, "--compare"))) { path = value; }
+        if (str.equal(a, "--view") && whole) { o.view = trunc(u32, n); }
+        if (str.equal(a, "--frames") && whole) { o.frames = max(trunc(u32, n), 1); }
+        if (str.equal(a, "--sequence") && whole) { o.sequence = max(trunc(u32, n), 1); }
+        if (str.equal(a, "--lens") && whole) { o.lens = max(trunc(u32, n), 1); }
+        if (str.equal(a, "--blades") && whole) { o.blades = trunc(u32, n); }
+        if (str.equal(a, "--f-stop") && number) { o.f_stop = f32(x); }
+        if (str.equal(a, "--focus") && number) { o.focus = f32(x); }
+        if (str.equal(a, "--largest") && number) { o.largest = f32(x); }
+        if (str.equal(a, "--quality"))
+        {
+            let (level, known) = render.level_named(value);
+            if (known) { o.quality = level; }
+        }
+    }
+    if (what == 0)
+    {
+        io.print("lens: --compare FILE, --shot FILE, --flicker or --bench\n");
+        return 1;
+    }
+    let (made, ok) = headless(&arena, &o, what != 4);
+    var r = made;
+    if (!ok) { return 1; }
+    defer render.destroy(&r);
+    if (!make(&arena, &r)) { return 1; }
+    if (what == 1) { return compare(&arena, &r, &o, path); }
+    if (what == 2) { return shot(&arena, &r, &o, path); }
+    if (what == 3) { return flicker(&arena, &r, &o); }
+    return run_bench(&arena, &r, &o);
+}
