@@ -327,6 +327,20 @@ births when it is reached and says so.
   there: only the GPU knows them.
 - `set_component` with `"particles"` puts an effect on an entity.
 
+## 9b. Flames
+
+A flame from a flipbook is few sprites, each standing where it was born and playing the sheet from a
+frame of its own. What that needed, all per layer:
+
+- **A place that is kept** (`hold`): the row of its emitter gives the particle its place each tick,
+  through the emitter's turns; its velocity is only a direction. Drag pulls it toward the air's
+  movement past it, so what is carried trails, with no other state.
+- **An aim** (`align`, `width`, `pivot`): the picture's up is the velocity in the view, or the
+  particle's rotation, about a point of the picture. One function (`shaders/quad`) places the
+  corners for the vertex stages and the cull.
+- **A color from the effect** (`ramp`): the sheet is heat and cover, and three colors read the heat.
+- **A strength** (`Placement.strength`): births, opacity and size follow one number a game sets.
+
 ## 10. Scope
 
 First version: camera-facing sprites, velocity-stretched sparks, flipbooks, soft intersections,

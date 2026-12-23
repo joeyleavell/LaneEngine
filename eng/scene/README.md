@@ -70,7 +70,7 @@ scene.apply_environment(&w, &r);   // render.set_sun + render.set_lighting
 ```
 
 - **The component** (`light.lane`): `Light{ kind, color (linear), intensity, unit, range, inner, outer,
-  shadows }` by slot (`has_light`, `lights`). `set_light` clamps it (`clamp_light`) and marks it
+  shadows, flicker }` by slot (`has_light`, `lights`). `set_light` clamps it (`clamp_light`) and marks it
   dirty; `clear_light` takes it off; destroying the entity takes it too. The entity's world
   transform places it: point and spot lights sit at its position, spots and directional lights
   shine along its local -Y (down at the identity rotation; `light_direction`,
@@ -104,6 +104,9 @@ scene.apply_environment(&w, &r);   // render.set_sun + render.set_lighting
 - **Focus.** `Environment.focus` is an entity the camera keeps in focus: `apply_environment`
   gives the renderer the middle of its mesh's bounds (or its position). With none, or one that
   is gone, `lighting.focus_distance` holds. Files save it by the entity's row (`"focus"`).
+- **Flicker.** A point or spot light with `flicker` over 0 burns like a fire: `intensity` is the
+  brightest it gets, 0.3 suits a torch, and each light goes its own way (`flicker_at`). It follows
+  `render.scene_seconds`, so it stands still when the game does. Directional lights do not flicker.
 - **Limits.** The renderer shadows only the sun: point and spot lights keep and save their
   `shadows` flag but cast no shadow yet.
 - **Snapshots** copy the lights and the environment; a restore writes every restored light again.
@@ -319,10 +322,11 @@ s.tint = f32x3(0.4, 0.6, 1.0);
 scene.set_emitter(&w, e, s);                                          // clamped; clear_emitter takes it off
 ```
 
-- **The component** (`emitter.lane`): `Emitter{ effect, autoplay, size, seed, tint }` by slot
+- **The component** (`emitter.lane`): `Emitter{ effect, autoplay, size, seed, tint, strength }` by slot
   (`has_emitter`, `emitters`), one per entity. `effect` is an asset record of kind `.effect` (a
   `.lfx`, [eng.particles](../particles/README.md)). `size` multiplies the entity's own scale, and
-  `seed` 0 is another each start.
+  `seed` 0 is another each start. `strength` is how much of the effect there is, live: 0 out, 1 all
+  of it, up to 2 a flare; a file has it only when it is not 1.
 - **Who runs it.** The scene only stores emitters. eng.game's `ParticleHost` runs them, in the
   editor (while editing too) and in the player: `autoplay` ones start with Play and follow their
   entities, a hidden entity's stops, and games start the others with `game.start_particles`.

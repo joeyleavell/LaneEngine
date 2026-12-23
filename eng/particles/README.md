@@ -33,6 +33,7 @@ gpu.draw_indirect(dev, cmd, particles.draw_args(&g), 1, 16);   // six vertices a
 | Tables shared with the GPU | `data/data.lane` |
 | The step, in parts a library's kernel shares | `shaders/sim/sim.lane` |
 | Cull, pack and the radix sort | `shaders/sort/sort.lane` |
+| Where a sprite's corners are, for every stage that draws them | `shaders/quad/quad.lane` |
 
 ## Rules
 
@@ -56,6 +57,29 @@ gpu.draw_indirect(dev, cmd, particles.draw_args(&g), 1, 16);   // six vertices a
   start. The renderer begins with 4096 (2.5 MB with its tables and uploads; Ultra's whole pool is 19). It does not shrink.
 - **A budget below the pool** (`set_budget`, quality's `particle_budget`) stops births at that many
   slots; what lives already lives on.
+
+## Flames, and what else stands on something
+
+A flame from a flipbook is a few sprites that stay where they are, each playing the sheet from a
+frame of its own, fading in and out over one another:
+
+```json
+{ "name": "Flame", "rate": 1.3, "burst": 2, "life": [1.8, 2.8],
+  "hold": true, "speed": 0.7, "gravity": [0, 5, 0], "drag": 6,
+  "size": [0.44, 0.54], "width": 0.5, "pivot": -0.92, "align": "velocity",
+  "texture": "assets/fire_16x4.png", "flipbook": { "frames": 64, "columns": 16, "fps": 30, "random": true } }
+```
+
+- `"width"`: over the height, which is `"size"`: a sheet of 2048 x 1024 with 16 x 4 frames has frames
+  twice as high as wide, so 0.5. `"pivot": -1` puts the picture's lower edge at the particle.
+- `"align": "velocity"`: the picture's up is the particle's velocity as the camera sees it.
+- `"hold": true`: the particle keeps its place on the emitter, through its turns too, and its velocity
+  only aims it. `"gravity"` lifts it, and `"drag"` pulls it to the air's movement past it, so a carried
+  torch leans back and a blade's fire trails its swing. Without gravity and drag it is stiff.
+- `"ramp"`: three colors for the dark, middle and bright parts of a gray sheet, so one sheet of heat
+  is a torch's orange here and a spell's violet there. The alpha is the cover, as always.
+- `Placement.strength` (an emitter's Strength) turns a running effect down: 0 is out, 1 all of it, and
+  up to 2 it flares.
 
 ## Custom updates
 

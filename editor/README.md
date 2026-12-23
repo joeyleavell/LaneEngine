@@ -367,7 +367,7 @@ duplicate or delete is one undo step.
 - `effects.lane`: particles (eng.game's `ParticleHost`): the scene's emitters while editing
   (Overlays > Preview particles) and in Play, files and textures read again when they change, a full
   pool told in the status bar, and the Inspector's Particles section (the effect from the project's
-  `.lfx` files, Size, Tint, Seed, Autoplay). + Add > Particles, or an effect dropped on the
+  `.lfx` files, Size, Strength, Tint, Seed, Autoplay). + Add > Particles, or an effect dropped on the
   viewport, makes an entity with one. `commands_effects.lane`: `set_component "particles"`,
   `write_effect`, `list_effects` and `preview_effect` for tools.
 - `cutscenes.lane`: Window > Cutscene: a `.lcine` in the viewport, scrubbed or played, through its
