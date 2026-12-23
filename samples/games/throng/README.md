@@ -17,4 +17,4 @@ WASD walks, the left mouse button runs, Space jumps, E locks or unlocks the door
 
 **Source and licence.** [tools/make_scene.py](tools/make_scene.py) makes the level and both scenes; the figure and its state machine are [Parade](../parade/README.md)'s, generated too. Nothing comes from anyone else.
 
-Build here with `lane build`, run `lane test src`, play `lane-out\throng\throng.exe`.
+Build here with `lane build`, run `lane test --lanes 8 src` (without `--lanes`: at four lane counts, some minutes), play `lane-out\throng\throng.exe`.
