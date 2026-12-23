@@ -21,6 +21,8 @@ def ms(ns, q):
 def checks(path):
     out = {}
     for line in open(path):
+        if ":" not in line:
+            continue
         name, rest = line.split(":", 1)
         out[name] = [float(x) for x in re.findall(r"[-+]?\d+\.?\d*(?:e[-+]?\d+)?", rest)]
     return out
@@ -42,7 +44,7 @@ def main():
     quality = [checks(p) for p in sys.argv[3:5]]
     by_name = {s["name"]: s for s in jolt["scenarios"]}
     o = [
-        "Milliseconds a step: median (95th percentile), and how many threads.",
+        "Milliseconds a step: median (95th percentile, worst), and how many threads.",
         "",
         f"| scenario | bodies | eng.physics, 1 thread | Jolt, 1 thread | Jolt / ours | eng.physics, threads | Jolt, threads | Jolt / ours |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",
@@ -53,7 +55,7 @@ def main():
         for k in ("one", "many"):
             a, b = ms(s[k]["ns"], 0.5), ms(j[k]["ns"], 0.5)
             ta, tb = (f", {x[k]['threads']}" if k == "many" else "" for x in (s, j))
-            row += f"| {a:.2f} ({ms(s[k]['ns'], 0.95):.2f}){ta} | {b:.2f} ({ms(j[k]['ns'], 0.95):.2f}){tb} | {b / a:.2f}x "
+            row += f"| {a:.2f} ({ms(s[k]['ns'], 0.95):.2f}, {ms(s[k]['ns'], 1):.2f}){ta} | {b:.2f} ({ms(j[k]['ns'], 0.95):.2f}, {ms(j[k]['ns'], 1):.2f}){tb} | {b / a:.2f}x "
         o.append(row + "|")
     o += [
         "",
@@ -73,6 +75,12 @@ def main():
             f"| {cell(5, '.0f')} | {cell(7, '.3f')} | {cell(8, '.2f')} "
             f"| {s['one']['energy'][-1]:.3g} / {j['one']['energy'][-1]:.3g} | {s['one']['awake'][-1]} / {j['one']['awake'][-1]} |"
         )
+    joints = [k for k in quality[0] if k.endswith(" joints")]
+    if joints:
+        o += ["", "Joints (ours / Jolt):", "", "| scenario | mean gap, mm | most, mm |", "|---|---:|---:|"]
+    for n in joints:
+        a, b = (q[n] for q in quality)
+        o.append(f"| {n[:-7]} | {a[0]:.2f} / {b[0]:.2f} | {a[1]:.1f} / {b[1]:.1f} |")
     text = "\n".join(o) + "\n"
     open(sys.argv[5], "w", encoding="utf-8", newline="\n").write(text)
     print(text)
