@@ -22,8 +22,8 @@ occlusion). For tools: `compare_to_truth`. Over fixed views of a project, into a
 4. Both are compared where they show the same lit surface: not in the sky, at silhouettes (more than 2%
    apart in depth), on unlit surfaces or on those with their own shader.
 
-The path tracer does not have terrain yet: outdoors the ground is not compared, and what the ground would
-shadow or light is wrong in the truth.
+Far terrain is coarser in the path tracer than drawn: where their depths are more than 2% apart it is left
+out like a silhouette (`edges_percent` says how much).
 
 What moves in the scene once step 2 is done makes it begin again.
 

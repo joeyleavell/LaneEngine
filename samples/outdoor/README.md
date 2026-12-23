@@ -34,6 +34,9 @@ Change them there, in the editor's Render Settings > Terrain, or with the editor
 | `--range M`, `--far-from S` | Meters of full detail; samples a pixel from which the far map is taken |
 | `--none` | Without the terrain: what the rest of the frame costs |
 | `--occlusion auto\|always\|never` | Whether patches that others hide are left out |
+| `--mirrors` | A ball and slabs of metal in the meadow and on the path |
+| `--reflections none\|screen\|rays` | Where reflections come from; `rays` traces the terrain too |
+| `--ray-ground N` | Samples around the camera that rays meet at full detail (default 96; 0: rays pass through the terrain) |
 | `--edit` | A brush at work in every frame of the bench |
 | `--bake` | Bake the materials again |
 | `--validation`, `--size WxH`, `--frames N` | |

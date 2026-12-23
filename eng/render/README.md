@@ -438,9 +438,13 @@ the far map only 0.11 but blurred underfoot. Drawing from a cached blend near th
 need texels of a few millimeters there, so it was not built. Full detail to 160, 256 and 512
 samples costs 0.30, 0.35 and 0.40; at 160 distant cliffs turned into mounds.
 
-**What it does not do yet.** Voxel GI, the ray tracing scene and local lights' shadow maps do not
-see the terrain. With voxel GI on, its rays pass through the ground: it neither blocks the sky and
-sun nor bounces them there, so light also comes up from below. Its far map holds no normals, so distant ground is lit by its shape alone.
+**For rays** it is there as coarser chunks around the camera, built only while something traces
+([the ray scene](ray_scene/README.md)): ray-traced reflections and the path tracer see it.
+
+**What it does not do yet.** Voxel GI and local lights' shadow maps do not see the terrain. With voxel
+GI on, its rays pass through the ground: it neither blocks the sky and sun nor bounces them there, so
+light also comes up from below. Its far map holds no normals, so distant ground is lit by its shape
+alone.
 
 ### Skinned meshes
 
@@ -1277,7 +1281,7 @@ off by default, and off it costs nothing: no pass, no memory. It needs a GPU wit
 
 What it does not do: hits have base color, roughness, metalness and emission, no normal maps, and
 library materials only their constant values; glass, sprites, clouds and fog are not in reflections of
-what is off screen; the terrain is not in the scene rays trace, so ground out of view shows the sky; metal in a reflection has the voxels' or the environment's own reflection past the
+what is off screen; metal in a reflection has the voxels' or the environment's own reflection past the
 last bounce. `reflect_tests` compares a mirror's picture with the same things seen directly.
 
 What rays add to screen-space reflections, at 2560x1440 on an RX 7900 XTX: GPU ms, medians of 240 frames

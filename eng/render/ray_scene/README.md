@@ -7,10 +7,12 @@ all that is always kept). On a GPU without ray queries it stays off, and says wh
 | Where | What |
 |---|---|
 | `ray_scene.lane`, `pool.lane`, `together.lane` | the structures: built, compacted, refitted, freed; their memory; many builds in one command |
+| `ground.lane` | the terrain: which chunks of it there are, and their builds |
 | `../rays.lane` | the renderer's side: who asks, what changed this frame |
 | `../shaders/rays/build.lane` | kernels that decode positions and write an instance per object row |
 | `../shaders/rays/trace.lane` | **what a shader uses**: rays, hits, surfaces |
-| `../ray_tests` | the tests, on the GPU |
+| `../shaders/rays/ground.lane` | a chunk's triangles, and what a hit on the terrain is |
+| `../ray_tests`, `../ground_tests` | the tests, on the GPU |
 
 ## Using it
 
@@ -54,7 +56,11 @@ pub kernel mirror(scene: *const rays.Tables, ..) grid(1) group(64)
   shadow maps do not.
 - The mask says what a ray meets: `SOLID` (what the G-buffer draws), `SHADOW` (of that, what casts
   shadows), `GLASS` (transparent surfaces, which `SOLID` leaves out), or-ed as wanted.
-- `closest` and `blocked` handle alpha-tested surfaces. `h.id` and `s.object` are the object's row.
+- `closest` and `blocked` handle alpha-tested surfaces. `h.id` and `s.object` are the object's row,
+  or the terrain's: look at `is_ground(id)` before you read the object table with one.
+- A ray that starts on something **drawn** goes through `over_ground` last (`reflect.lane`): far away
+  the ground that rays meet is coarser than the drawn, and may lie a little over it. Rays that start
+  at a hit need not.
 - `width` is how wide the ray's cone is at the hit: it picks the textures' level. 0 reads them at full
   size.
 - A hit's material goes through the G-buffer's own functions (`deferred.standard_values`, `perturb`).
@@ -77,6 +83,19 @@ pose, and built anew every 120 to 240 poses, in turn.
 **The top level** has an instance per object row, whose index is the row. A kernel writes them from the
 object table, so the CPU does nothing per object. It is built anew, in a frame where a row, a material
 or a pose changed or a mesh arrived, and otherwise left as it is.
+
+**The terrain** ([eng.terrain](../../terrain/README.md)) has no meshes, so its structures are chunks
+of 32 x 32 cells, with the heights the drawn patches have at that level of detail. A quadtree cuts them
+finer toward the camera: every sample within `RaySettings.ground` samples (96), every second one twice
+as far, and so on to the terrain's end. (At High every sample is drawn out to 512.) Chunks go
+through the meshes' batches, in what those leave of the budget: ground that rays do not meet at all
+first, then what was edited, then finer detail, the nearest first. Until a chunk is built rays meet the
+one it replaces, the coarser one or the ground as it was, so there is never a gap and never both. An
+edit is there 3 to 6 frames later, a large one in as many batches as it needs. Where chunks of different levels meet, skirts close the cracks. Holes
+are open, as they are drawn at that level.
+
+A hit reads the height samples and the ground's materials itself, nothing more is stored: two materials
+blended as `ground_fs` does, or the far map where the ray's cone is wide.
 
 **Builds are batched** (`together.lane`). `std.gpu` records one build a call, and the driver runs those one
 after another: Sponza took 31.6 ms in one frame that way, and takes 2.8 ms with its builds in one call.
@@ -118,6 +137,7 @@ characters, and 0.27% in Sponza with `--no-lod`, nearly all on its plants (below
 - **Materials of a library's own** (`eng.material`): geometry and holes are right (holes by the base
   color map), but `surface` gives only their base color factor and map, roughness and metalness, with
   `custom` set.
+- **Small holes in far terrain** are closed there, as they are drawn: a level has only its own samples.
 - **Glass** is there under `GLASS`, but `surface` says nothing of how it transmits.
 - Particles, fog and sprites are not in it.
 - **Big crowds**: every skinned mesh that moves is refitted every frame, wherever it is.

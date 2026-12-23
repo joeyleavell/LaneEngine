@@ -46,7 +46,6 @@ between the two pictures is a difference in how light gets there, not in what a 
 
 ## What it does not cover
 
-- **Terrain** is not in the scene for ray queries yet: rays go through the ground.
 - Fog, glass, particles, depth of field, motion blur and the custom post passes are not drawn.
 - Surfaces with a [shader of their own](../../../material/README.md) are lit with the material's plain
   base color, roughness and metalness.
