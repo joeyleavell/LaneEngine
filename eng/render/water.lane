@@ -1,0 +1,619 @@
+// Water (shaders/water): what of it is on the GPU, and its two passes. Nothing of it is there
+// until a land with water is shown.
+
+import std.gpu;
+import std.mem;
+import eng.render.data;
+import eng.render.frame;
+import eng.render.shaders.shadows;
+import eng.render.shaders.water as water_shaders;
+import eng.terrain;
+import eng.water;
+
+// Around one still water, at its level.
+struct WaterBox
+{
+    lo: f32x2,
+    hi: f32x2,
+    level: f32,
+}
+
+struct Waters
+{
+    corners: gpu.Buffer,   // data.FRAMES times: a slot's are written again when they changed
+    corner_room: u32,               // of one slot
+    room: []water_shaders.Corner,   // `count` of them
+    arena: mem.Arena,               // where that is
+    count: u32,
+    boxes: [water.MAX_STILLS]WaterBox,
+    box_count: u32,
+    in_view: bool,                  // this frame; when not, its passes do nothing
+    looks: [water_shaders.LOOKS]water_shaders.Look,
+    said: u32,                      // another after each set_water
+    slot_said: [data.FRAMES]u32,
+    frames: gpu.Buffer,
+    ripples: gpu.Image,
+    smp: u32,
+    take: gpu.Pipeline,
+    shrink: gpu.Pipeline,
+    draw: gpu.Pipeline,
+    ready: bool,                    // what does not depend on the picture's size
+    failed: bool,
+    images: bool,
+}
+
+const RIPPLE_SIDE: u32 = 256;
+const RIPPLE_MIPS: u32 = 9;
+const RIPPLE_WAVES: u32 = 48;
+
+// The water to draw, or null for none; `d` is what it was built from. Between frames, after each
+// change (w.revision). What they hold is copied.
+pub fn set_water(r: *Renderer, w: *const water.Water, d: *const water.Desc)
+{
+    let g = r.water;
+    g.count = 0;
+    g.box_count = 0;
+    g.said += 1;
+    if (w == null || d == null || len(w.pools) == 0) { release_water(r); return; }
+    if (len(g.room) == 0)
+    {
+        g.arena = mem.arena_reserve(u64(1) << 20);
+        g.room = mem.alloc(
+            &g.arena,
+            water_shaders.Corner,
+            u64(water.MAX_STILLS) * u64(water.OUTLINE_POINTS) * 3,
+        );
+    }
+    let out = g.room;
+    for (k in 0..trunc(u32, len(w.pools)))
+    {
+        let q = &w.pools[k];
+        let s = &d.stills[k];
+        let line = w.outline[u64(q.first)..u64(q.first + q.count)];
+        var ears: [water.OUTLINE_POINTS * 3]u16 = undefined;
+        let n = water.cover(line, ears[..]);
+        for (i in 0..n * 3)
+        {
+            let p = line[ears[i]];
+            out[g.count] = { at = f32x3(p.x, q.level, p.y), look = k };
+            g.count += 1;
+        }
+        g.boxes[k] = { lo = q.lo, hi = q.hi, level = q.level };
+        g.looks[k] = look_of(s.color, s.clear, s.ripple, s.foam);
+    }
+    g.box_count = trunc(u32, len(w.pools));
+    g.failed = false;
+}
+
+fn look_of(color: f32x3, clear: f32, ripple: f32, foam: f32) -> water_shaders.Look
+{
+    // Water keeps longest the light it gives back.
+    let c = select(max(color.x, max(color.y, color.z)) > 0.0, max(color, f32x3(0.0)), water.USUAL);
+    let most = max(max(c.x, max(c.y, c.z)), 1.0e-4);
+    return {
+        absorb = (f32x3(1.0) - c / most * 0.6) * (3.0 / max(clear, 0.05)),
+        ripple = max(ripple, 0.0),
+        scatter = c,
+        foam = max(foam, 0.0),
+    };
+}
+
+// The GPU memory of the water now, in bytes.
+pub fn water_bytes(r: *const Renderer) -> u64
+{
+    let g = r.water;
+    var all: u64 = 0;
+    if (g.ready)
+    {
+        all += g.corners.size + g.frames.size + u64(RIPPLE_SIDE) * u64(RIPPLE_SIDE) * 8 * 4 / 3;
+    }
+    if (g.images)
+    {
+        let small = quarter(r);
+        all += u64(r.width) * u64(r.height) * 6 + u64(small.x) * u64(small.y) * 4;
+    }
+    return all;
+}
+
+const WATER_IMAGES: [3]frame.Res = [.water_picture, .water_small, .water_behind];
+
+fn quarter(r: *const Renderer) -> u32x2 { return (u32x2(r.width, r.height) + 3) / 4; }
+
+fn release_water_images(r: *Renderer)
+{
+    let g = r.water;
+    if (!g.images) { return; }
+    for (k in 0..u32(3))
+    {
+        gpu.destroy_image(r.dev, target(r, WATER_IMAGES[k]));
+        r.image_layout[bitcast(u8, WATER_IMAGES[k])] = .discard;
+    }
+    g.images = false;
+}
+
+fn release_water(r: *Renderer)
+{
+    let g = r.water;
+    if (!g.ready && !g.images) { return; }
+    if (!wait(r, r.submitted)) { return; }
+    release_water_images(r);
+    if (!g.ready) { return; }
+    gpu.destroy_buffer(r.dev, g.corners);
+    gpu.destroy_buffer(r.dev, g.frames);
+    gpu.destroy_image(r.dev, g.ripples);
+    g.corners = { .. };
+    g.corner_room = 0;
+    g.ready = false;
+}
+
+// Whether this frame has water; makes what it needs.
+fn ensure_water(r: *Renderer) -> bool
+{
+    let g = r.water;
+    if (g.count == 0 || g.failed || !r.quality.allow_water || r.graph_cfg.path) { return false; }
+    if (g.ready && g.count <= g.corner_room && g.images) { return true; }
+    g.failed = true;
+    if (!g.ready && !make_water(r)) { return false; }
+    if (g.count > g.corner_room)
+    {
+        if (!wait(r, r.submitted)) { return false; }
+        if (g.corner_room > 0) { gpu.destroy_buffer(r.dev, g.corners); }
+        g.corner_room = max(g.count * 3 / 2, u32(1024));
+        let (b, e) = gpu.create_buffer(
+            r.dev,
+            {
+                size = u64(g.corner_room) * size_of(water_shaders.Corner) * u64(data.FRAMES),
+                usage = { storage = 1, .. },
+                memory = .upload,
+                name = "water",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "water")) { g.corner_room = 0; return false; }
+        g.corners = b;
+        for (s in 0..data.FRAMES) { g.slot_said[s] = 0; }
+    }
+    if (!g.images && !make_water_images(r)) { return false; }
+    g.failed = false;
+    return true;
+}
+
+fn make_water_images(r: *Renderer) -> bool
+{
+    let formats: [3]gpu.Format = [.b10g11r11_float, .b10g11r11_float, .r16_float];
+    for (k in 0..u32(3))
+    {
+        let size = select(k == 1, quarter(r), u32x2(r.width, r.height));
+        let (image, e) = gpu.create_image(
+            r.dev,
+            {
+                format = formats[k],
+                usage = { sampled = 1, storage = 1, .. },
+                width = size.x,
+                height = size.y,
+                name = "water: what is behind",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "water"))
+        {
+            for (i in 0..k) { gpu.destroy_image(r.dev, target(r, WATER_IMAGES[i])); }
+            return false;
+        }
+        r.targets[bitcast(u8, WATER_IMAGES[k])] = image;
+        r.image_layout[bitcast(u8, WATER_IMAGES[k])] = .discard;
+    }
+    r.water.images = true;
+    return true;
+}
+
+fn make_water(r: *Renderer) -> bool
+{
+    let g = r.water;
+    if (g.draw.handle == 0)
+    {
+        gpu.check_pipeline(water_shaders.water_vs, water_shaders.water_fs);
+        let (take, e0) = gpu.create_compute_pipeline(
+            r.dev,
+            {
+                code = gpu.spirv(water_shaders.take),
+                info = gpu.kernel_info(water_shaders.take),
+                ..
+            },
+        );
+        let (shrink, e4) = gpu.create_compute_pipeline(
+            r.dev,
+            {
+                code = gpu.spirv(water_shaders.shrink),
+                info = gpu.kernel_info(water_shaders.shrink),
+                ..
+            },
+        );
+        let targets: [2]gpu.ColorTarget = [
+            { format = r.hdr_format, .. },
+            { format = gpu.Format.rg16_float, .. },
+        ];
+        let (draw, e1) = gpu.create_graphics_pipeline(
+            r.dev,
+            {
+                vs = {
+                    code = gpu.spirv(water_shaders.water_vs),
+                    entry = gpu.stage_info(water_shaders.water_vs).name,
+                },
+                fs = {
+                    code = gpu.spirv(water_shaders.water_fs),
+                    entry = gpu.stage_info(water_shaders.water_fs).name,
+                },
+                colors = targets[..],
+                cull = .none,
+                depth_format = DEPTH_FORMAT,
+                depth_test = true,
+                depth_write = true,
+                depth_compare = .greater,
+                name = "water",
+                ..
+            },
+        );
+        let (smp, e2) = gpu.create_sampler(r.dev, { anisotropy = 4.0, .. });
+        if (!ok(r.dev, e4, "water")) { return false; }
+        if (!ok(r.dev, e0, "water") || !ok(r.dev, e1, "water") || !ok(r.dev, e2, "water"))
+        {
+            return false;
+        }
+        g.take = take;
+        g.shrink = shrink;
+        g.draw = draw;
+        g.smp = gpu.sampler_index(smp);
+    }
+    let (frames, e3) = gpu.create_buffer(
+        r.dev,
+        {
+            size = size_of(water_shaders.Frame) * u64(data.FRAMES),
+            usage = { storage = 1, .. },
+            memory = .upload,
+            name = "water frame",
+            ..
+        },
+    );
+    if (!ok(r.dev, e3, "water")) { return false; }
+    g.frames = frames;
+    if (!make_ripples(r)) { gpu.destroy_buffer(r.dev, frames); return false; }
+    g.ready = true;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// The ripples: one tile of waves in all directions but against the wind, whose heights repeat.
+
+struct RippleWave
+{
+    k: i32x2,   // whole waves across the tile
+    high: f32,
+    phase: f32,
+}
+
+fn ripple_waves(out: *[RIPPLE_WAVES]RippleWave)
+{
+    var h: u32 = 77;
+    for (i in 0..RIPPLE_WAVES)
+    {
+        // Shorter waves are lower, so that all lengths are about as steep.
+        let long = 1.6 * exp(log(f32(26.0)) * f32(i) / f32(RIPPLE_WAVES));
+        h = h * 1664525 + 1013904223;
+        let turn = (f32(h >> 16) / 65536.0 - 0.5) * 2.6;
+        h = h * 1664525 + 1013904223;
+        let kx = i32(round(cos(turn) * long));
+        let ky = i32(round(sin(turn) * long));
+        let k = max(sqrt(f32(kx * kx + ky * ky)), 1.0);
+        out[i] = {
+            k = i32x2(max(kx, 1), ky),
+            high = 1.0 / (k * sqrt(sqrt(k))),
+            phase = f32(h >> 16) / 65536.0 * 6.2831853,
+        };
+    }
+}
+
+// Row y of the tile: slope along x and z, their square, the height.
+spmd fn ripple_row(
+    waves: uniform *const [RIPPLE_WAVES]RippleWave,
+    y: uniform u32,
+    out: uniform []f32x4,
+)
+{
+    foreach (x in 0..RIPPLE_SIDE)
+    {
+        var v: varying f32x4 = f32x4(0.0);
+        for (i in 0..RIPPLE_WAVES)
+        {
+            let q = waves[i];
+            let turns = trunc(u32, bitcast(u32, q.k.x) * x + bitcast(u32, q.k.y) * y)
+                & (RIPPLE_SIDE - 1);
+            let a = f32(turns) * (6.2831853 / f32(RIPPLE_SIDE)) + q.phase;
+            v += f32x4(f32(q.k.x) * -sin(a), f32(q.k.y) * -sin(a), 0.0, cos(a)) * q.high;
+        }
+        out[x] = v;
+    }
+}
+
+// The tile, its slopes' mean square 1.
+fn fill_ripples(out: []f32x4)
+{
+    var waves: [RIPPLE_WAVES]RippleWave = undefined;
+    ripple_waves(&waves);
+    for (y in 0..RIPPLE_SIDE)
+    {
+        ripple_row(&waves, y, out[u64(y) * u64(RIPPLE_SIDE)..u64(y + 1) * u64(RIPPLE_SIDE)]);
+    }
+    var square: f64 = 0.0;
+    var high: f64 = 0.0;
+    for (i in 0..len(out))
+    {
+        square += f64(out[i].x * out[i].x + out[i].y * out[i].y);
+        high += f64(out[i].w * out[i].w);
+    }
+    let a = f32(1.0 / sqrt(square / f64(len(out))));
+    let b = f32(1.0 / sqrt(high / f64(len(out))));
+    for (i in 0..len(out))
+    {
+        let v = out[i] * f32x4(a, a, 0.0, b);
+        out[i] = f32x4(v.x, v.y, v.x * v.x + v.y * v.y, v.w);
+    }
+}
+
+fn make_ripples(r: *Renderer) -> bool
+{
+    let g = r.water;
+    var scratch = mem.arena_reserve(u64(1) << 23);
+    defer mem.arena_release(&scratch);
+    let side = u64(RIPPLE_SIDE);
+    var from = mem.alloc(&scratch, f32x4, side * side);
+    fill_ripples(from);
+    let (image, e) = gpu.create_image(
+        r.dev,
+        {
+            format = .rgba16_float,
+            usage = { sampled = 1, copy_dst = 1, .. },
+            width = RIPPLE_SIDE,
+            height = RIPPLE_SIDE,
+            mips = RIPPLE_MIPS,
+            name = "ripples",
+            ..
+        },
+    );
+    if (!ok(r.dev, e, "ripples")) { return false; }
+    if (!begin_load(r)) { gpu.destroy_image(r.dev, image); return false; }
+    to_copy_dst(r, image);
+    var l = Loader{ ok = true, .. };
+    var s = RIPPLE_SIDE;
+    for (m in 0..RIPPLE_MIPS)
+    {
+        let halves = mem.alloc(&scratch, u16, u64(s) * u64(s) * 4);
+        for (i in 0..u64(s) * u64(s))
+        {
+            for (c in 0..u32(4))
+            {
+                halves[i * 4 + u64(c)] = trunc(u16, data.half_bits(from[i][c]));
+            }
+        }
+        let bytes = slice(ptr_cast(u8, halves.ptr), len(halves) * 2);
+        upload_level(r, &l, image, .rgba16_float, m, s, s, bytes);
+        if (s == 1) { break; }
+        let half = s / 2;
+        let next = mem.alloc(&scratch, f32x4, u64(half) * u64(half));
+        for (y in 0..half)
+        {
+            for (x in 0..half)
+            {
+                let at = u64(y * 2) * u64(s) + u64(x * 2);
+                next[y * half + x] = (from[at]
+                    + from[at + 1]
+                    + from[at + u64(s)]
+                    + from[at + u64(s) + 1])
+                    * 0.25;
+            }
+        }
+        from = next;
+        s = half;
+    }
+    to_read(r, image);
+    if (!l.ok || !end_load(r)) { gpu.destroy_image(r.dev, image); return false; }
+    g.ripples = image;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// The frame
+
+// How steep the wind makes ripples: their slopes' mean square (Cox and Munk 1954, by `speed`,
+// meters a second), and a little without any.
+fn steepness(speed: f32) -> f32 { return 0.0012 + 0.0035 * clamp(speed, 0.0, 14.0); }
+
+// Whether a camera may see the box: false only when all of it is beyond one side of the picture.
+fn box_in_view(m: f32x4x4, b: *const WaterBox) -> bool
+{
+    var out = u32x4(0);
+    for (k in 0..u32(4))
+    {
+        let x = select((k & 1) != 0, b.hi.x, b.lo.x);
+        let z = select((k & 2) != 0, b.hi.y, b.lo.y);
+        let c = m * f32x4(x, b.level, z, 1.0);
+        out += u32x4(
+            u32(u1(c.x < -c.w)),
+            u32(u1(c.x > c.w)),
+            u32(u1(c.y < -c.w)),
+            u32(u1(c.y > c.w)),
+        );
+    }
+    return max(max(out.x, out.y), max(out.z, out.w)) < 4;
+}
+
+// Before a frame with water is recorded.
+fn write_water(r: *Renderer, s: u32)
+{
+    let g = r.water;
+    if (g.slot_said[s] != g.said)
+    {
+        let size = size_of(water_shaders.Corner);
+        let at = u64(s) * u64(g.corner_room) * size;
+        let to = gpu.values(
+            r.dev,
+            gpu.range(g.corners, at, u64(g.count) * size),
+            water_shaders.Corner,
+        );
+        for (i in 0..u64(g.count)) { to[i] = g.room[i]; }
+        g.slot_said[s] = g.said;
+    }
+    let now = f64(material_seconds(r));
+    let m = slot_upload(r, s).header.view.view_proj;
+    g.in_view = false;
+    for (k in 0..g.box_count) { g.in_view = g.in_view || box_in_view(m, &g.boxes[k]); }
+    if (!g.in_view) { return; }
+    var o = water_shaders.Frame{
+        steps = r.quality.water_steps,
+        picture = gpu.texture(target(r, .water_picture)),
+        behind = gpu.texture(target(r, .water_behind)),
+        ripples = gpu.texture(g.ripples),
+        smp = g.smp,
+        seconds = f32(now),
+        small = gpu.texture(target(r, .water_small)),
+        tall = 0.5 * f32(r.height) * length(f32x3(m[0].y, m[1].y, m[2].y)),
+        ..
+    };
+    for (k in 0..water_shaders.LOOKS) { o.looks[k] = g.looks[k]; }
+    // A tile of each size, and which way it goes from the wind's.
+    let sizes: [3]f32 = [2.3, 7.9, 27.0];
+    let off: [3]f32 = [0.5, -0.35, 0.15];
+    let share: [3]f32 = [0.45, 0.35, 0.2];
+    let wind = wind_way(r.lighting.wind_from);
+    let steep = steepness(r.lighting.wind);
+    for (k in 0..water_shaders.LAYERS)
+    {
+        let c = cos(off[k]);
+        let d = sin(off[k]);
+        let way = f32x2(wind.x * c - wind.y * d, wind.x * d + wind.y * c);
+        // As fast as a wave of a fifth of the tile runs in deep water.
+        let speed = sqrt(9.81 * sizes[k] * 0.2 / 6.2831853);
+        let drift = now * f64(speed / sizes[k]);
+        o.layers[k] = f32x4(
+            f32(floor(drift) - drift),
+            0.37 * f32(k),
+            1.0 / sizes[k],
+            sqrt(steep * share[k]),
+        );
+        o.turns[k] = f32x4(way, 0.0, 0.0);
+    }
+    gpu.values(r.dev, water_frame(r, s), water_shaders.Frame)[0] = o;
+}
+
+fn water_frame(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    let size = size_of(water_shaders.Frame);
+    return gpu.range(r.water.frames, u64(s) * size, size);
+}
+
+fn record_water_take(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    if (!r.water.in_view) { return; }
+    gpu.bind_pipeline(r.dev, cmd, r.water.take);
+    var push = gpu.push_constants(
+        water_shaders.take,
+        u32x2(r.width, r.height),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .hdr))),
+        bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .water_picture))),
+        bitcast(rwtex2d<f32>, gpu.texture(target(r, .water_behind))),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, (r.width + 7) / 8, (r.height + 7) / 8, 1);
+}
+
+fn record_water_shrink(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    if (!r.water.in_view) { return; }
+    gpu.bind_pipeline(r.dev, cmd, r.water.shrink);
+    var push = gpu.push_constants(
+        water_shaders.shrink,
+        u32x2(r.width, r.height),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .water_picture))),
+        bitcast(sampler, r.linear_clamp),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .water_small))),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    let half = quarter(r);
+    gpu.dispatch(r.dev, cmd, (half.x + 7) / 8, (half.y + 7) / 8, 1);
+}
+
+fn record_water(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer, s: u32)
+{
+    let g = r.water;
+    if (!g.in_view) { return; }
+    let t = r.tables;
+    let colors: [2]gpu.Attachment = [
+        { image = target(r, .hdr), load = .load, .. },
+        { image = target(r, .velocity), load = .load, .. },
+    ];
+    gpu.begin_rendering(
+        r.dev,
+        cmd,
+        {
+            width = r.width,
+            height = r.height,
+            colors = colors[..],
+            depth = { image = target(r, .depth), load = .load, .. },
+            ..
+        },
+    );
+    gpu.set_viewport(r.dev, cmd, { width = f32(r.width), height = f32(r.height), .. });
+    gpu.set_scissor(r.dev, cmd, 0, 0, r.width, r.height);
+    gpu.bind_pipeline(r.dev, cmd, g.draw);
+    let size = size_of(water_shaders.Corner);
+    var push = gpu.push_constants(
+        water_shaders.water_vs,
+        up,
+        gpu.range(up, offset_of(data.FrameUpload, lighting), size_of(data.LightingHeader)),
+        water_frame(r, s),
+        gpu.range(g.corners, u64(s) * u64(g.corner_room) * size, u64(g.count) * size),
+        gpu.range(
+            up,
+            offset_of(data.FrameUpload, cascades),
+            u64(data.CASCADES) * size_of(data.Cascade),
+        ),
+        t.lights,
+        t.cluster_counts,
+        t.cluster_lights,
+        bitcast(tex2d<f32x4>, gpu.texture(probe_image(r))),
+        bitcast(sampler, r.linear_clamp),
+        bitcast(tex2d<f32>, gpu.texture(target(r, .shadow_map))),
+        bitcast(sampler, r.shadow_cmp),
+        bitcast(tex2d<f32>, gpu.texture(r.stbn)),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.draw(r.dev, cmd, g.count, 1, 0, 0);
+    gpu.end_rendering(r.dev, cmd);
+}
+
+test "ripples repeat, are as steep as one, and turn the wind's way"
+{
+    var arena = mem.arena_reserve(u64(1) << 22);
+    defer mem.arena_release(&arena);
+    let n = u64(RIPPLE_SIDE);
+    let all = mem.alloc(&arena, f32x4, n * n);
+    fill_ripples(all);
+    var sum = f64x4(0.0);
+    var most: f32 = 0.0;
+    for (y in 0..n)
+    {
+        for (x in 0..n)
+        {
+            let v = all[y * n + x];
+            sum += f64x4(f64(v.x), f64(v.y), f64(v.z), f64(v.w));
+            let w = all[y * n + (x + 1) % n].w;
+            let z = all[(y + 1) % n * n + x].w;
+            most = max(most, max(abs(w - v.w), abs(z - v.w)));
+        }
+    }
+    let count = f64(n * n);
+    expect(abs(sum.x / count) < 0.001 && abs(sum.y / count) < 0.001 && abs(sum.w / count) < 0.001);
+    expect(abs(sum.z / count - 1.0) < 0.001);
+    expect(most < 0.7);
+}

@@ -203,6 +203,8 @@ reflect_shade   compute    the light on what those rays hit
 ssr_resolve     compute    four nearby hits and the radiance pyramid -> radiance, confidence and distance
 ssr_temporal    compute    reproject, reject and clip history -> filtered half-resolution reflections
 ssr_composite   compute    replace specular IBL and generate next frame's radiance pyramid
+water_take      compute    water is in view: the lit picture and its depth, copied (water_shrink: and at a quarter of the size)
+water           graphics   the surface -> HDR, depth and velocity, before the clouds, the sky and the fog
 particle_depth  compute    Quality.particle_half: the nearest of 2x2 depths
 particle_pane   graphics   with glass: its nearest depth as a depth buffer of the sprites' size
 particles_back  graphics   the sprites behind the nearest pane -> HDR, before the glass (oit_* passes)
@@ -551,6 +553,52 @@ over the 0.10 they were to stay under. GPU memory: 14.7 MB.
 
 **What it does not do yet.** Voxel GI, ray tracing, reflections beyond the screen and local lights' shadow maps
 have no trees. Only the sun shines through leaves. Far crowns are smooth lumps when a lens looks closely.
+
+### Water
+
+`render.set_water(&r, &water, &desc)` draws a land's [water](../water/README.md); null takes it away with
+its passes and memory. Code: `water.lane`, `shaders/water/`. The scene's terrain does this itself. Drawn so
+far: bays, lakes and ponds. Rivers and falls are dug and answer questions, but nothing draws them yet.
+
+**The surface** is the outline's triangles at the water's level, made once. The depth test takes away what land and
+trees hide before anything is shaded, and the land draws the shoreline. It is drawn after the light and
+before the clouds, the sky's air and the fog, and writes depth and motion: they all lie over it as over
+land, and temporal anti-aliasing, depth of field and motion blur know it.
+
+**Ripples** are one tile of 48 waves, laid three times at 2.3, 7.9 and 27 m, each drifting at the speed waves of its
+size have, across the wind. The scene's wind says how steep they are (Cox and Munk's slopes). A mip
+holds the mean square of the slopes too: what is too small to see makes the water rougher, so far water shines
+in a wide band and does not sparkle.
+
+**Under it**: the picture without the water, shifted by the ripples where the water is deep enough, and dimmed by how
+much water the light went through, there and back. Where the shifted place lies in front of the
+water, the straight one is taken: what stands in the water is never smeared into it.
+
+**In it**: a march through the depth of the picture, 20 places at High, and past the picture's edge or behind things the
+sky's light, as reflections elsewhere fall back. What it finds is taken from a picture as soft as the
+ripples spread a pixel; calm water mirrors sharply. The sun and lamps glint on it, in their shadows.
+
+**Its looks** are the scene's, per water: `color`, `clear` (meters one sees into it), `ripple`, `foam`. Quality has only
+how many places the march tries.
+
+**Measured.** `outdoor.exe --bench`, the lake over 46% of the picture, the camera moving at 1.5 m/s, 1440p, RX 7900 XTX,
+ms of all three passes, medians of 120 frames:
+
+| | Low | Medium | High | Ultra |
+|---|---|---|---|---|
+| The lake | 0.24 * | 0.37 | 0.44 | 0.59 |
+| Budget, over half the picture | 0.30 | 0.50 | 0.80 | |
+
+Other programs were drawing on the same GPU, so no worst frame is given: they were 1.3 to 4.7 ms, and
+as long in passes that have nothing to do with water. * At Low they also disturbed the median (0.48 to 0.75
+in five runs): 0.24 is the water pass, 0.19 to 0.21 in seven single frames, and the copy in an undisturbed one.
+Water that is in the picture's sides but behind a hill costs the copy, 0.05; none in view, 0.007 or less.
+CPU: 0.009 ms a frame. GPU memory at 1440p: 23.8 MB, of 24.
+
+**What it does not do yet.** No waves: the surface is flat, only its light ripples. From below it is drawn as from
+above, with no fog of water around the camera. A mirrored thing that is not in the picture is missing, most
+seen at the picture's sides. While the camera moves, mirrored trees are a little grainy in rippled water. Path-traced pictures, voxel GI and ray-traced reflections have no water, and
+nothing under it is lit in moving patterns.
 
 ### Skinned meshes
 
@@ -950,6 +998,7 @@ make targets again and wait for the GPU once, so it is not meant for every frame
 | Terrain: full detail within, far map from | 160 samples, 0.2 samples a pixel | 256, 0.28 | 512, 0.35 | 768, 0.6 |
 | Grass: all blades within, last ones at | 9 m, 70 m | 15, 110 | 24, 180 | 30, 250 |
 | Trees: detail, the same in shadows, last ones at | 0.5, 0.25, 2 km | 0.75, 0.3, 3 | 1, 0.3, 4 | 1.5, 0.4, 6 |
+| Water: places tried for what it mirrors | 0, the sky alone | 10 | 20 | 40 |
 | Stochastic lights | off | off | off | off |
 | Depth of field, if the scene wants it: taps | 12 | 20 | 36 | 64 |
 | Particles: alive at most, size | 32,768, half | 65,536, half | 131,072, full | 262,144, full |

@@ -2,9 +2,10 @@
 
 A valley of 4 x 4 km: hills, a level meadow, cliffs, mountains at its edge and a path through it,
 under the atmosphere and clouds, with grass that bends in the wind and under whoever walks through,
-and 360,000 trees and bushes: autumn woods, conifers up the mountains, dead trunks between them.
+and 360,000 trees and bushes: autumn woods, conifers up the mountains, dead trunks between them. A brook
+falls into a lake (the lake is drawn, the brook not yet).
 It shows and measures [eng.terrain](../../eng/terrain/README.md), the
-[grass](../../eng/render/README.md#grass) and the [trees](../../eng/render/README.md#trees-and-plants).
+[grass](../../eng/render/README.md#grass), the [trees](../../eng/render/README.md#trees-and-plants) and the [water](../../eng/render/README.md#water).
 
 **Bake the materials first.** They are not in the repository (37 MB). From the repository's root:
 
@@ -36,7 +37,7 @@ Change them there, in the editor's Render Settings > Terrain, or with the editor
 | `--wind M` | Meters a second, in place of the sample's 4 |
 | `--walkers N` | That many go in rings ahead of the camera, laying the grass down |
 | `--move M` | A shot's camera goes sideways, meters a second |
-| `--no-plants`, `--no-grass`, `--no-contact`, `--no-ao` | Without one thing |
+| `--no-plants`, `--no-grass`, `--no-water`, `--no-contact`, `--no-ao` | Without one thing |
 | `--far near\|far\|both` | Materials only, far map only, or both (the default) |
 | `--range M`, `--far-from S` | Meters of full detail; samples a pixel from which the far map is taken |
 | `--none` | Without the terrain: what the rest of the frame costs |

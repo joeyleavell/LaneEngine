@@ -2,7 +2,7 @@
 
 Rivers, streams, falls, bays and ponds on a terrain: what they are, the beds they dig, and what
 water there is at a place. [eng.terrain.land](../terrain/README.md#rivers-and-still-water) keeps them in the
-`.lterrain` file. Nothing draws them yet.
+`.lterrain` file, and [eng.render](../render/README.md#water) draws still water. Nothing draws rivers yet.
 
 ```lane
 water.build(&arena, &desc, &field, 0.0);                // from rivers and outlines; again when they change
@@ -22,6 +22,13 @@ false: for land that has them, or a quay of stone.
 level, so the outline may reach under the shore, and the land draws the shoreline. It digs only
 when told to. With `deep` and without `dig`, that is the depth told in place of the land's: for a basin
 made of meshes.
+
+A bay that goes to the horizon needs only an outline that goes far beyond the land. Take 40 km: at 9 km its
+edge is seen from a hill. Past the land's end it looks deep, and answers with a depth of 5 m or more, never dry.
+
+How it **looks**, for rivers and still water alike: `color` where it is deep (linear), `clear`, about how many meters
+one sees into it (4), `ripple`, times what the wind makes (1; near 0 for a sheltered pool), and `foam`, how
+deep it still foams at a shore (0.2 m; 0 for none).
 
 A river that ends in still water slows down before it and comes to its level.
 
@@ -62,6 +69,7 @@ sample, `--ask-water`; other work ran on the machine at the time):
 | `water.lane` | `Desc` (rivers and stills as data) and `build`: the line, its slope and speed, the grid, the maps |
 | `query.lane` | `at_many`, `at_one`, `point_at` (in spmd code), `near` |
 | `search.lane` | The stretches of river near a point |
+| `cover.lane` | Triangles over an outline, to draw it |
 | `lay.lane` | Digging beds and banks into a field, and painting them |
 
 ## Tests

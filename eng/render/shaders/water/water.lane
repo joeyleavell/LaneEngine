@@ -1,0 +1,396 @@
+// Water (eng.render's water.lane): bays, lakes and ponds, drawn over the lit picture before the
+// sky and the fog, which then lie over it as over all else.
+//
+//   take       (compute) the lit picture and its depth, copied: what is seen through the water,
+//              and in it
+//   shrink     (compute) the copy at a quarter of its size, for what ripples mirror
+//   water_fs   (graphics) the surface: ripples, what is under them, bent and dimmed by how much
+//              water it is seen through, and what they mirror
+//
+// The surface is triangles, in front of what lies under it: the depth test leaves out what land
+// and trees hide before anything is shaded. It writes depth and motion like any surface.
+
+import eng.render.data;
+import eng.render.shaders.cloud_shadow;
+import eng.render.shaders.clustered;
+import eng.render.shaders.common;
+import eng.render.shaders.deferred;
+import eng.render.shaders.shadows;
+import eng.render.shaders.sky;
+
+// `behind` holds the depth times this: 16 bits a pixel hold it so to a millimeter of water at a
+// walker's height, and to the horizon.
+const DEEP: f32 = 4096.0;
+
+pub const LOOKS: u32 = 32;   // waters of a land, at most
+
+// One water's looks.
+pub struct Look
+{
+    absorb: f32x3,    // of light, a world unit of water
+    ripple: f32,      // times the wind's
+    scatter: f32x3,   // what of the light in it comes back out, as an albedo
+    foam: f32,        // how deep the water still foams at a shore
+}
+
+// Ripples are three layers of one tile, each of another size and heading. xy: where the layer
+// has drifted to, in tiles; z: tiles a world unit; w: how steep it is.
+pub const LAYERS: u32 = 3;
+
+pub struct Frame
+{
+    looks: [LOOKS]Look,
+    layers: [LAYERS]f32x4,
+    turns: [LAYERS]f32x4,   // xy: cosine and sine of its heading
+    steps: u32,             // of the march for what is mirrored; 0: the sky alone
+    picture: u32,           // textures: the copies,
+    behind: u32,
+    ripples: u32,           // the tile: slopes along x and z, their square, the height
+    smp: u32,
+    seconds: f32,
+    small: u32,             // the picture's copy, a quarter as wide and high
+    tall: f32,   // the picture's height in pixels over twice the tangent of half its angle
+}
+
+pub struct Corner
+{
+    at: f32x3,
+    look: u32,
+}
+
+pub kernel take(
+    size: u32x2,
+    hdr: tex2d<f32x4>,
+    depth: tex2d<f32>,
+    picture: rwtex2d<f32x4>,
+    behind: rwtex2d<f32>,
+) grid(2) group(64, 1)
+{
+    let p = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    if (p.x < size.x && p.y < size.y)
+    {
+        store(picture, p, load(hdr, p));
+        store(behind, p, load(depth, p) * DEEP);
+    }
+}
+
+pub kernel shrink(
+    size: u32x2,
+    picture: tex2d<f32x4>,
+    smp: sampler,
+    out: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let p = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    let most = (size + 3) / 4;
+    if (p.x < most.x && p.y < most.y)
+    {
+        // Each of the four between four texels: the mean of all sixteen.
+        let texel = f32x2(1.0 / f32(size.x), 1.0 / f32(size.y));
+        let at = (f32x2(f32(p.x), f32(p.y)) * 4.0 + 1.0) * texel;
+        let sum = sample_lod(picture, smp, at, 0.0)
+            + sample_lod(picture, smp, at + f32x2(2.0, 0.0) * texel, 0.0)
+            + sample_lod(picture, smp, at + f32x2(0.0, 2.0) * texel, 0.0)
+            + sample_lod(picture, smp, at + f32x2(2.0, 2.0) * texel, 0.0);
+        store(out, p, sum * 0.25);
+    }
+}
+
+pub struct Varyings
+{
+    @position clip: f32x4,
+    world: f32x3,
+    @flat look: u32,
+}
+
+pub struct Targets
+{
+    @target(0) color: f32x4,
+    @target(1) velocity: f32x2,
+}
+
+pub vertex water_vs(
+    frame: *const data.FrameHeader,
+    l: *const data.LightingHeader,
+    w: *const Frame,
+    corners: []const Corner,
+    cascades: *const data.Cascade,
+    lights: *const data.Light,
+    counts: *const u32,
+    ids: *const u16,
+    env: tex2d<f32x4>,
+    smp: sampler,
+    shadow: tex2d<f32>,
+    cmp: sampler,
+    stbn: tex2d<f32>,
+) -> Varyings
+{
+    let c = gather(corners, vertex_id);
+    let clip = frame.view.view_proj * f32x4(c.at, 1.0);
+    let size = f32x2(f32(frame.view.size.x), f32(frame.view.size.y));
+    return {
+        clip = clip + f32x4(frame.jitter * (2.0 * clip.w) / size, 0.0, 0.0),
+        world = c.at,
+        look = c.look,
+    };
+}
+
+// The surface's slope along x and z, the mean square of what a pixel cannot show of it, and the
+// ripples' height.
+spmd fn ripple(w: uniform *const Frame, at: varying f32x2) -> varying f32x4
+{
+    var slope: varying f32x2 = f32x2(0.0);
+    var lost: varying f32 = 0.0;
+    var high: varying f32 = 0.0;
+    for (k in 0..LAYERS)
+    {
+        let y = w.layers[k];
+        let t = w.turns[k];
+        let q = f32x2(at.x * t.x + at.y * t.y, at.y * t.x - at.x * t.y);
+        let s = sample(bitcast(tex2d<f32x4>, w.ripples), bitcast(sampler, w.smp), q * y.z + y.xy);
+        slope += f32x2(s.x * t.x - s.y * t.y, s.x * t.y + s.y * t.x) * y.w;
+        lost += max(s.z - dot(s.xy, s.xy), 0.0) * y.w * y.w;
+        high += s.w * y.w;
+    }
+    return f32x4(slope, lost, high);
+}
+
+// Where a world point is in the picture: xy its pixel, z its view depth (under 0: behind).
+spmd fn on_screen(
+    frame: uniform *const data.FrameHeader,
+    l: uniform *const data.LightingHeader,
+    p: varying f32x3,
+) -> varying f32x3
+{
+    let c = frame.view.view_proj * f32x4(p, 1.0);
+    let size = f32x2(f32(l.size.x), f32(l.size.y));
+    return f32x3((c.xy / max(c.w, 1.0e-6) * 0.5 + 0.5) * size + l.jitter.xy, c.w);
+}
+
+// What a ray from `from` meets on the screen: xy its pixel, z its view depth, w how far to
+// believe it (0: nothing, or it leaves the picture).
+//
+// The ray is a line in the picture, and 1 / its depth changes evenly along that. `steps` places on
+// it, closer together near its start, until one lies behind what is drawn there; then the crossing
+// between the last two is halved a few times.
+spmd fn march(
+    frame: uniform *const data.FrameHeader,
+    l: uniform *const data.LightingHeader,
+    depth: uniform tex2d<f32>,
+    steps: uniform u32,
+    from: varying f32x3,
+    dir: varying f32x3,
+    away: varying f32,
+) -> varying f32x4
+{
+    let size = f32x2(f32(l.size.x), f32(l.size.y));
+    let a = frame.view.view_proj * f32x4(from, 1.0);
+    let d = frame.view.view_proj * f32x4(dir, 0.0);
+    // As far as it stays before the camera.
+    var long: varying f32 = away * 8.0 + 200.0;
+    long = select(d.w < 0.0, min(long, a.w * 0.9 / max(-d.w, 1.0e-6)), long);
+    let b = a + d * long;
+    let p0 = (a.xy / a.w * 0.5 + 0.5) * size + l.jitter.xy;
+    let p1 = (b.xy / b.w * 0.5 + 0.5) * size + l.jitter.xy;
+    let run = p1 - p0;
+    // To the picture's edge.
+    let to_x = select(run.x > 0.0, size.x - 1.0 - p0.x, p0.x) / max(abs(run.x), 1.0e-4);
+    let to_y = select(run.y > 0.0, size.y - 1.0 - p0.y, p0.y) / max(abs(run.y), 1.0e-4);
+    let end = clamp(min(to_x, to_y), 0.0, 1.0);
+    let i0 = 1.0 / a.w;
+    let i1 = 1.0 / b.w;
+    let near = l.camera.w * DEEP;
+    var lo: varying f32 = 0.0;
+    var hi: varying f32 = 0.0;
+    var hit: varying bool = false;
+    for (k in 1..steps + 1)
+    {
+        let u = f32(k) / f32(steps);
+        let t = u * u * end;
+        if (!hit)
+        {
+            let q = p0 + run * t;
+            let there = load(depth, u32x2(u32(q.x), u32(q.y)));
+            // (both 1 / view depth, but for the near plane)
+            hit = there > (i0 + (i1 - i0) * t) * near;
+            hi = t;
+            if (!hit) { lo = t; }
+        }
+        if (!any(!hit)) { break; }
+    }
+    if (!hit) { return f32x4(0.0); }
+    for (_ in 0..u32(5))
+    {
+        let t = (lo + hi) * 0.5;
+        let q = p0 + run * t;
+        let behind = load(depth, u32x2(u32(q.x), u32(q.y))) > (i0 + (i1 - i0) * t) * near;
+        hi = select(behind, t, hi);
+        lo = select(behind, lo, t);
+    }
+    let q = p0 + run * hi;
+    let z = near / max(load(depth, u32x2(u32(q.x), u32(q.y))), 1.0e-10);
+    let mine = 1.0 / (i0 + (i1 - i0) * hi);
+    // (it went by behind something, rather than into it)
+    let thick = mine * 0.05 + 0.5 + abs(1.0 / (i0 + (i1 - i0) * lo) - mine);
+    let past = clamp(2.0 - (mine - z) / thick, 0.0, 1.0);
+    let edge = min(min(q.x, size.x - q.x) / size.x, min(q.y, size.y - q.y) / size.y);
+    return f32x4(q, z, past * clamp(edge * 20.0, 0.0, 1.0));
+}
+
+pub fragment water_fs(
+    frame: *const data.FrameHeader,
+    l: *const data.LightingHeader,
+    w: *const Frame,
+    corners: []const Corner,
+    cascades: *const data.Cascade,
+    lights: *const data.Light,
+    counts: *const u32,
+    ids: *const u16,
+    env: tex2d<f32x4>,
+    smp: sampler,
+    shadow: tex2d<f32>,
+    cmp: sampler,
+    stbn: tex2d<f32>,
+    input: Varyings,
+) -> Targets
+{
+    let look = gather(w.looks[..], input.look);
+    let picture = bitcast(tex2d<f32x4>, w.picture);
+    let behind = bitcast(tex2d<f32>, w.behind);
+    // (all read here: an index read inside the branch below gave black, a wave at a time)
+    let small = bitcast(tex2d<f32x4>, w.small);
+    let size = f32x2(f32(l.size.x), f32(l.size.y));
+    let pixel = input.clip.xy;
+    let p = u32x2(u32(pixel.x), u32(pixel.y));
+    let z = l.camera.w / max(input.clip.z, 1.0e-10);
+    // (as the G-buffer does: exact on triangles that reach the horizon)
+    let world = l.camera.xyz + common.ray(l, pixel) * z;
+    let to_eye = l.camera.xyz - world;
+    let away = length(to_eye);
+    let v = to_eye / away;
+    let under = l.camera.y < world.y;
+
+    let r = ripple(w, input.world.xz)
+        * f32x4(look.ripple, look.ripple, look.ripple * look.ripple, look.ripple);
+    let n = normalize(f32x3(-r.x, 1.0, -r.y));
+    // How much the surface turns from this pixel to the next.
+    let turns = sqrt(dot(ddx(r.xy), ddx(r.xy)) + dot(ddy(r.xy), ddy(r.xy)));
+    let alpha2 = 1.6e-5 + r.z;
+    let rough = sqrt(sqrt(alpha2));
+
+    // Under it. How much water the straight way through goes, then the same where the ripples
+    // bend it to; not where something stands in front of the water.
+    let near = l.camera.w * DEEP;
+    let sky_far = near * 1.0e-5;
+    let z0 = near / max(load(behind, p), sky_far);
+    let deep0 = max(z0 / z - 1.0, 0.0) * away * abs(v.y);
+    let bend = min(deep0, 3.0) * 0.35;
+    let moved = on_screen(frame, l, world + f32x3(r.x, 0.0, r.y) * bend).xy;
+    let at = clamp(moved, f32x2(0.5), size - 0.5);
+    let z1 = near / max(load(behind, u32x2(u32(at.x), u32(at.y))), sky_far);
+    let clear = z1 > z;
+    let q = select(clear, at, pixel);
+    let deep = max(select(clear, z1, z0) / z - 1.0, 0.0) * away * abs(v.y);
+    // (light goes steeper in water than in air)
+    let steep = sqrt(1.0 - (1.0 - v.y * v.y) * 0.5653);
+    let left = exp(-look.absorb * (deep / steep + deep));
+    let bottom = sample_lod(picture, smp, q / size, 0.0).xyz;
+
+    // The light on it.
+    let up = f32x3(0.0, 1.0, 0.0);
+    var sun: varying f32 = 1.0;
+    if (l.flags.shadows == 1)
+    {
+        sun = shadows.direct_visibility(
+            shadows.SunShadowMode.pcf,
+            l,
+            slice(cascades, data.CASCADES),
+            shadow,
+            cmp,
+            stbn,
+            p,
+            world,
+            up,
+            z,
+        );
+    }
+    sun *= cloud_shadow.sun_left(l, world);
+    let around = data.unpack_rgb9e5(l.ambient) * l.post.z;
+    let lit = l.sun_color.xyz * (sun * max(l.sun_dir.y, 0.0) / 3.14159265)
+        + deferred.probe(env, smp, up, 5.0) * around;
+    let through = bottom * left + look.scatter * lit * (f32x3(1.0) - left);
+
+    // In it: the sky, or what stands before that.
+    var mirror = n * (2.0 * dot(n, v)) - v;
+    mirror = normalize(f32x3(mirror.x, max(mirror.y, 0.004), mirror.z));
+    var seen = deferred.probe(env, smp, mirror, rough * 4.0) * around;
+    if (w.steps > 0 && !under)
+    {
+        let hit = march(frame, l, behind, w.steps, world, mirror, away);
+        if (hit.w > 0.0)
+        {
+            let uv = hit.xy / size;
+            // What a pixel mirrors is as wide as its ripples spread it: a smaller picture for that.
+            let ray = common.ray(l, hit.xy);
+            let there = l.camera.xyz + ray * hit.z;
+            let wide = (turns + sqrt(r.z)) * 2.0 * length(there - world) / hit.z * w.tall;
+            let fine = sample_lod(picture, smp, uv, 0.0).xyz;
+            // (four places in it, as far apart as that; ripples draw things out in height most)
+            let far = min(wide, 32.0) * 0.25;
+            let x = f32x2(far * 0.6, far * 0.4) / size;
+            let y = f32x2(far * -0.3, far * 1.3) / size;
+            let soft = (sample_lod(small, smp, uv + x, 0.0).xyz
+                + sample_lod(small, smp, uv - x, 0.0).xyz
+                + sample_lod(small, smp, uv + y, 0.0).xyz
+                + sample_lod(small, smp, uv - y, 0.0).xyz)
+                * 0.25;
+            let c = fine + (soft - fine) * clamp((wide - 1.0) * 0.4, 0.0, 1.0);
+            let gone = length(ray) * hit.z;
+            let haze = sky.air(l, smp, (hit.xy - l.jitter.xy) / size, gone);
+            seen += (c * haze.w + haze.xyz - seen) * hit.w;
+        }
+    }
+    // Ripples too small to see turn some of it toward the eye (Bruneton et al. 2010).
+    let spread = sqrt(r.z * 0.5);
+    let nv = clamp(dot(n, v), 0.0, 1.0);
+    let f = 0.02
+        + 0.98 * pow(1.0 - nv, 5.0 * exp(-2.69 * spread)) / (1.0 + 22.7 * spread * sqrt(spread));
+    var glint = deferred.brdf(n, v, l.sun_dir.xyz, f32x3(0.0), rough, 0.0) * l.sun_color.xyz * sun;
+    let cluster = clustered.cluster_of(l.cluster, l.size, pixel, z);
+    let total = min(gather(slice(counts, data.CLUSTERS), cluster), data.MAX_CLUSTER_LIGHTS);
+    for (k in u32(0)..total)
+    {
+        let id = u32(
+            gather(slice(ids, data.LIGHT_TILES_AT), cluster * data.MAX_CLUSTER_LIGHTS + k),
+        );
+        let light = gather(slice(lights, data.MAX_LIGHTS), id);
+        let d = light.pos_radius.xyz - world;
+        glint += deferred.brdf(n, v, d / max(length(d), 1.0e-6), f32x3(0.0), rough, 0.0)
+            * data.unpack_rgb9e5(light.color)
+            * (deferred.falloff(light, d) * l.exposure.y);
+    }
+    var color = through * (1.0 - f) + seen * f + glint;
+    // Where it laps at a shore, it foams.
+    if (look.foam > 0.0)
+    {
+        let shallow = 1.0 - clamp(deep0 / look.foam, 0.0, 1.0);
+        let lap = shallow + r.w * 0.6 + 0.12 * sin(w.seconds * 0.9 + deep0 * 9.0) - 0.75;
+        let foam = clamp(lap * 5.0, 0.0, 1.0) * 0.55;
+        color += (lit * 0.75 - color) * foam;
+    }
+    // No line where it is as thin as nothing.
+    let thin = clamp(deep0 / 0.04, 0.0, 1.0);
+    color = bottom + (color - bottom) * thin;
+
+    let prev = frame.prev_vp * f32x4(world, 1.0);
+    let old = (prev.xy / max(prev.w, 0.00001) * 0.5 + 0.5) * size;
+    let motion = select(frame.motion != 0, old - pixel + frame.jitter, f32x2(0.0));
+    return {
+        color = f32x4(min(color, f32x3(64512.0)), 1.0),
+        velocity = select(
+            prev.w > 0.0,
+            clamp(motion, f32x2(-64000.0), f32x2(64000.0)),
+            f32x2(64000.0),
+        ),
+    };
+}

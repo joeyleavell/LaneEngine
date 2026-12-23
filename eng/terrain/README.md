@@ -95,6 +95,7 @@ Where a brush set how many there are, the set's map holds for that tile in place
 A river's bed is dug and painted again whenever the land is made from its numbers, as paths are. Tiles
 that were sculpted keep their heights, and get new beds dug into them; an old bed there stays until
 it is sculpted away. Trees do not grow in water; grass does, unless `bed` names a layer without any.
+`color`, `clear`, `ripple` and `foam` say how each looks ([eng.water](../water/README.md#what-one-says)).
 `land.wet` is what to ask where water is.
 
 ## Files

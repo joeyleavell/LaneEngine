@@ -111,7 +111,8 @@ in step.
   (`"terrain": true, "plant": "wood/oak"`). A wood is one call: `set_terrain {"plants": [{"name", "spacing",
   "on", "kinds": [{"model", "tints"}]}]}`. A stream is too:
   `set_terrain {"rivers": [{"name": "brook", "bed": 4, "points": [[x, z, width], ...]}]}` lies on the ground and
-  digs its bed; with `[x, y, z, width]` you give the surface's height. `still` holds bays and ponds. `get_terrain`
+  digs its bed; with `[x, y, z, width]` you give the surface's height. `still` holds bays and ponds;
+  `color`, `clear`, `ripple` and `foam` say how water looks. `get_terrain`
   with `points` tells the water's surface, depth and flow there. See
   [eng.terrain](../../eng/terrain/README.md).
 - **Collision:** `raycast` (a ray, or a sphere with `radius`, through the scene's
