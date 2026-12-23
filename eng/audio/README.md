@@ -187,6 +187,11 @@ The sample with all 256 voices for 67 s (4000 frames): 6664 blocks, no underruns
 updates; under the Vulkan validation layer, no messages. `update` itself, with nothing to
 mix, is a few microseconds (one `GetCurrentPadding`).
 
+Music (48 kHz stereo files, a minute of each through the mixer's own calls, Release, on a machine
+other work shared): one layer takes 29 µs a 10 ms block (0.3 % of a core), two 47 µs, three
+128-148 µs (1.3-1.5 %). Each layer decodes a packet (21 ms) at a time, so the time comes in lumps:
+in a minute of three layers 1-2 % of the blocks took over 0.5 ms, and the worst 3 to 13 ms.
+
 ## Files
 
 - `audio.lane`: the API, the command and ended rings, `update` and `mix_block`.
