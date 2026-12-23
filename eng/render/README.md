@@ -605,9 +605,10 @@ view or not: 0.05 ms at High and Ultra, 0.10 at Medium and Low, where sprites ar
 Over budget: a river that fills half the picture at Low, by 0.03. The worst frames are single ones, and
 some hold a wait for other programs on the same GPU.
 Water that is in the picture's sides but behind a hill costs the copy, 0.05; none in view, 0.007 or less.
-CPU: 0.009 ms a frame, of 0.02. GPU memory at 1440p: 23.9 MB, of 24, and 0.1 MB more for each km of river.
-Falls take both over budget in a scene that has no other particles: their passes are 0.03 to 0.04 ms more of
-CPU, and the pool that all effects of a scene share is 19 MB.
+CPU, on a quiet PC, with the passes' barriers: 0.02 to 0.04 ms a frame, and the particle passes of a land with a
+fall 0.02 to 0.04 more, so 0.04 to 0.07 together, over the budget of 0.02. (0.009, said here before, was timed while
+other programs ran.) GPU memory at 1440p: 23.9 MB, of 24, and 0.1 MB more for each km of river. In a scene
+that has no other particles, falls add the pool that all effects of a scene share: 19 MB.
 
 **What it does not do yet.** No waves: the surface is flat, only its light ripples. A fall's sheet follows the rock and
 does not arc free of it, and its mist does not drift in the scene's wind. From below it is drawn as from above,
