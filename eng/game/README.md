@@ -171,6 +171,14 @@ game.duck_music(s.audio, 0.4, 0.3);                                  // somebody
 let bar = game.music_mark(s.audio, s.title, "bold");                 // for MusicParams.from
 ```
 
+Spoken lines are files of the same kind, one a line, read when they are spoken:
+
+```lane
+let line = game.speak(s.audio, "assets/voice/one.lmus", 1.0, 0.08);  // cuts the last one short
+let seconds = game.speech_seconds(s.audio, line);                    // 0: no recording, only text
+game.stop_speech(s.audio, 0.15);
+```
+
 A sound the host cannot load when it is looked up (the editor binds a game while its asset
 database is still reading the project) comes back deferred: the host looks it up again when it
 plays. One that never loads plays nothing, and the host counts it (`SoundHost.stats`: `finds`,

@@ -10,7 +10,7 @@ defer audio.destroy(&a);
 let (boom, _) = audio.load_wav(&a, &scratch, "boom.wav");      // or add_wav(bytes), add_sound(samples, channels, rate)
 let v = audio.play(&a, boom, audio.PlayParams{ pan = -0.5, pitch = 1.2, .. });
 audio.set_volume(&a, v, 0.5);                                  // set_pan, set_pitch, stop(&a, v, fade_seconds)
-audio.set_group_volume(&a, audio.Group.music, 0.3);            // music, sfx, ui; set_master_volume
+audio.set_group_volume(&a, audio.Group.music, 0.3);            // music, sfx, ui, voice; set_master_volume
 let hum = audio.play(&a, motor, { spatial = true, position = p, radius = 30.0, looping = true, .. });
 audio.set_position(&a, hum, p, velocity);                      // a 3D voice moves (velocity: Doppler)
 audio.set_listener(&a, { position = eye, forward = look, up = f32x3(0.0, 1.0, 0.0), velocity = v });
@@ -55,6 +55,24 @@ let now = audio.music_state(&a);                                     // track, b
 - `from` starts at a bar; `mark_at` and `bar_at` find the bar of a named place, for a cutscene.
 - The file's bytes and its tables (some 120 KB) stay in memory for each track: 64 tracks at most,
   never unloaded.
+
+### Speech
+
+A line that is spoken is an `.lmus` file of its own (mono sound on both sides costs next to
+nothing more; 24 kHz is enough for a voice):
+
+```lane
+let (line, e) = audio.load_speech(&a, "one.lmus");
+audio.speak(&a, line, 1.0, 0.08);                  // a line that still sounds fades in 80 ms
+audio.stop_speech(&a, 0.15);
+let said = audio.music_state(&a).speech_seconds;   // into `speech`, 0 when nobody speaks
+```
+
+Lines are read when they are needed onto four shelves that are used again and again, so a game
+may have any number of them; `track_file` gives a line's marks (where a phrase starts, to show
+its text in time) until its shelf is used again. One line sounds at a time, on two streams of the
+player, so that one can be cut short without a click. `Group.voice` is its volume, and that of
+sounds of the pool that are speech; nothing ducks it, and it ducks nothing: the game says when.
 
 ## Design
 

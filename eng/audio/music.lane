@@ -8,17 +8,24 @@
 // The mixer thread does all of it: it decodes a packet when a playing layer runs out (1024
 // samples, some 40 microseconds) and adds the result to the block before the limiter. A layer
 // nobody hears is not decoded, and joins in step when its level comes up.
+//
+// Speech goes the same way: a line is an LMUS file of its own, read when it is needed into one
+// of a few shelves that are used again and again, so there may be any number of lines. One is
+// heard at a time; the next takes the word from it. Nothing holds speech down.
 
 import std.mem;
 import std.fs;
 import std.cpu;
 
 pub const MAX_TRACKS: u32 = 64;
-const DECKS: u32 = 4;      // tracks sounding at once: three of music, and the last for stings
+const DECKS: u32 = 6;   // tracks sounding at once: three of music, one for stings, two for speech
 const STING: u32 = 3;
-const AHEAD: u32 = 4096;   // a layer's ring of decoded samples (a power of two)
-const EVENTS: u32 = 16;    // changes waiting for their beat
+const SPEECH: u32 = 4;   // this deck and the next: a line, and the one it cuts short
+pub const SHELVES: u32 = 4;              // lines of speech in memory at once
+const AHEAD: u32 = 4096;                 // a layer's ring of decoded samples (a power of two)
+const EVENTS: u32 = 16;                  // changes waiting for their beat
 const NONE: u32 = 0xFFFFFFFF;
+const SHELF_SIZE: u64 = u64(32) << 20;   // reserved; a line takes some 200 KB
 
 pub struct Track
 {
@@ -47,13 +54,17 @@ pub struct MusicParams
 // What the music is doing, as the mixer last said.
 pub struct MusicState
 {
-    track: u32,      // 0: nothing plays
+    track: u32,            // 0: nothing plays
     bar: u32,
-    beat: f32,       // in the bar
-    seconds: f32,    // into the piece
-    rounds: u32,     // times it has gone round
-    waiting: bool,   // a change waits for its beat
-    ducked: f32,     // 1: not held down
+    beat: f32,             // in the bar
+    seconds: f32,          // into the piece
+    rounds: u32,           // times it has gone round
+    waiting: bool,         // a change waits for its beat
+    ducked: f32,           // 1: not held down
+    speech: u32,           // the line of speech that sounds; 0: none
+    speech_seconds: f32,   // into it
+    shelves: u32,          // the shelves of speech that sound, a bit each
+    heard: u32,            // calls of speak() the mixer has come to
 }
 
 struct Layer
@@ -103,11 +114,14 @@ struct Event
 pub struct Music
 {
     // The game's side.
-    files: []MusicFile,
+    files: []MusicFile,   // MAX_TRACKS, then SHELVES of speech
     hashes: []u64,
-    count: u32,   // tracks, silence included
+    count: u32,           // tracks, silence included
+    shelf: [4]mem.Arena,
+    shelf_used: [4]u32,   // `asked` when its line was last read or spoken
+    asked: u32,           // calls of speak()
     // The mixer's side.
-    decks: [4]Deck,
+    decks: [DECKS]Deck,
     lead: u32,       // the deck changes are timed by
     events: [16]Event,
     clock: u64,
@@ -117,6 +131,8 @@ pub struct Music
     under: f32,
     under_to: f32,
     level: f32,      // group and master volume after the last block
+    spoken: f32,     // speech's
+    heard: u32,
     decoder: Decoder,
     two: []f32x2,    // a packet
     ring: []f32x2,   // DECKS * MAX_LAYERS * AHEAD
@@ -131,7 +147,7 @@ pub fn create_music(arena: *mem.Arena) -> Music
 {
     let slots = u64(DECKS * MAX_LAYERS);
     var m = Music{
-        files = mem.alloc(arena, MusicFile, u64(MAX_TRACKS)),
+        files = mem.alloc(arena, MusicFile, u64(MAX_TRACKS + SHELVES)),
         hashes = mem.alloc(arena, u64, u64(MAX_TRACKS)),
         count = 1,
         lead = NONE,
@@ -141,6 +157,7 @@ pub fn create_music(arena: *mem.Arena) -> Music
         under = 1.0,
         under_to = 1.0,
         level = 1.0,
+        spoken = 1.0,
         decoder = create_decoder(arena),
         two = mem.alloc(arena, f32x2, u64(FRAME) * 2),
         ring = mem.alloc(arena, f32x2, slots * u64(AHEAD)),
@@ -198,8 +215,68 @@ pub fn music_problem(a: *const Audio, scratch: *mem.Arena, path: []const u8) -> 
 // A track's file: its bars, marks, layers and length. null for none.
 pub fn track_file(a: *const Audio, t: Track) -> *const MusicFile
 {
+    if (is_speech(t)) { return &a.music.files[t.id]; }
     if (t.id == 0 || t.id >= a.music.count) { return null; }
     return &a.music.files[t.id];
+}
+
+fn is_speech(t: Track) -> bool { return t.id >= MAX_TRACKS && t.id < MAX_TRACKS + SHELVES; }
+
+// How long a track or a line lasts; 0 for none.
+pub fn track_seconds(a: *const Audio, t: Track) -> f32
+{
+    let f = track_file(a, t);
+    if (f == null) { return 0.0; }
+    return f32(f.frames) / f32(f.rate);
+}
+
+// Reads a line of speech, an LMUS file, onto the shelf used longest ago. The line (its Track,
+// and what track_file says of it) is good until SHELVES more have been read. .no_room: every
+// shelf still sounds, or waits for the mixer.
+pub fn load_speech(a: *Audio, path: []const u8) -> (Track, MusicError)
+{
+    let m = &a.music;
+    let now = music_state(a);
+    var k: u32 = NONE;
+    for (i in 0..SHELVES)
+    {
+        let sounds = (now.shelves >> i & 1) != 0 || bitcast(i32, m.shelf_used[i] - now.heard) > 0;
+        if (sounds) { continue; }
+        if (k == NONE || bitcast(i32, m.shelf_used[i] - m.shelf_used[k]) < 0) { k = i; }
+    }
+    if (k == NONE) { return ({ id = 0 }, .no_room); }
+    let shelf = &m.shelf[k];
+    if (shelf.base == null) { m.shelf[k] = mem.arena_reserve(SHELF_SIZE); }
+    shelf.used = 0;
+    let (bytes, err) = fs.read_file(shelf, path);
+    if (err != .ok) { return ({ id = 0 }, .not_music); }
+    let (f, e) = parse_music(shelf, bytes);
+    if (e != .ok) { return ({ id = 0 }, e); }
+    m.files[MAX_TRACKS + k] = f;
+    m.shelf_used[k] = m.asked;
+    return ({ id = MAX_TRACKS + k }, .ok);
+}
+
+// Speaks a line from its start; one that sounds is faded out over `fade` seconds. Its volume is
+// `volume` times the voice group's and the master's.
+pub fn speak(a: *Audio, t: Track, volume: f32, fade: f32) -> bool
+{
+    if (!is_speech(t) || a.music.files[t.id].frames == 0) { return false; }
+    var c = music_command(.speech, t.id);
+    c.x = volume;
+    c.z = fade;
+    if (!push(a, c)) { return false; }
+    a.music.asked += 1;
+    a.music.shelf_used[t.id - MAX_TRACKS] = a.music.asked;
+    return true;
+}
+
+// Silences the line that sounds.
+pub fn stop_speech(a: *Audio, fade: f32) -> bool
+{
+    var c = music_command(.speech_stop, 0);
+    c.z = fade;
+    return push(a, c);
 }
 
 fn music_command(op: Op, t: u32) -> Command
@@ -289,6 +366,7 @@ fn apply_music(m: *Music, rate: u32, c: *const Command)
         m.duck_rate = abs(m.duck_to - m.duck) / max(finite(c.y), 0.005);
         return;
     }
+    if (c.op == .speech || c.op == .speech_stop) { apply_speech(m, c); return; }
     var e = Event{
         change = .play,
         at = m.clock,
@@ -333,6 +411,22 @@ fn apply_music(m: *Music, rate: u32, c: *const Command)
     }
     fire(m, &e);       // sixteen changes are waiting: this one does not
 }
+
+fn apply_speech(m: *Music, c: *const Command)
+{
+    // the deck that is silent, or nearest to it
+    let k = select(sound_of(&m.decks[SPEECH + 1]) < sound_of(&m.decks[SPEECH]), SPEECH + 1, SPEECH);
+    for (i in SPEECH..DECKS)
+    {
+        if (m.decks[i].on && m.decks[i].to > 0.0) { fade_out(&m.decks[i], max(finite(c.z), 0.0)); }
+    }
+    if (c.op == .speech_stop) { return; }
+    let e = Event{ track = c.sound, x = max(finite(c.x), 0.0), layer = NONE, .. };
+    start_deck(m, k, &e);
+    m.heard += 1;
+}
+
+fn sound_of(d: *const Deck) -> f32 { return select(d.on, d.fade * d.volume, -1.0); }
 
 fn step_for(f: *const MusicFile, rate: u32) -> u64
 {
@@ -556,8 +650,9 @@ fn mix_deck(m: *Music, k: u32, out: []f32x2, n: u32, rate: u32, over0: f32, over
     }
 }
 
-// Adds a block of music to `out`, changes and all. `level` is the group's volume.
-fn mix_music(m: *Music, out: []f32x2, n: u32, rate: u32, level: f32)
+// Adds a block of music and speech to `out`, changes and all. `level` and `spoken` are the
+// volumes of their groups.
+fn mix_music(m: *Music, out: []f32x2, n: u32, rate: u32, level: f32, spoken: f32)
 {
     var at: u32 = 0;
     while (at < n)
@@ -592,11 +687,18 @@ fn mix_music(m: *Music, out: []f32x2, n: u32, rate: u32, level: f32)
         let v0 = m.level;
         let v1 = v0 + (level - v0) * f32(run) / f32(n - at);
         m.level = v1;
+        let s0 = m.spoken;
+        let s1 = s0 + (spoken - s0) * f32(run) / f32(n - at);
+        m.spoken = s1;
         for (k in 0..DECKS)
         {
             if (!m.decks[k].on) { continue; }
             let part = out[at..at + run];
-            if (k == STING)
+            if (k >= SPEECH)
+            {
+                mix_deck(m, k, part, run, rate, s0, s1);
+            }
+            else if (k == STING)
             {
                 mix_deck(m, k, part, run, rate, v0, v1);
             }
@@ -632,6 +734,16 @@ fn tell(m: *Music)
         s.beat = f32(f.beats) * f32(at - a) / f32(bar_frame(f, s.bar + 1) - a);
         s.seconds = f32(at) / f32(f.rate);
         if (f.loops) { s.rounds = trunc(u32, (d.from + (d.pos >> 32)) / u64(f.frames)); }
+    }
+    s.heard = m.heard;
+    for (k in SPEECH..DECKS)
+    {
+        let d = &m.decks[k];
+        if (!d.on) { continue; }
+        s.shelves |= u32(1) << (d.track - MAX_TRACKS);
+        if (d.to <= 0.0) { continue; }
+        s.speech = d.track;
+        s.speech_seconds = f32(place_in(&m.files[d.track], d)) / f32(m.files[d.track].rate);
     }
     for (k in 0..EVENTS) { s.waiting = s.waiting || m.events[k].change != .none; }
     cpu.atomic_store(&m.turn, m.turn + 1, .release);
