@@ -26,7 +26,7 @@ Change them there, in the editor's Render Settings > Terrain, or with the editor
 ## Measuring
 
     outdoor.exe --bench                 a 40 s flight at walking height, up and back, at 1440p
-    outdoor.exe --shot out.ppm --view 1 one picture; views 0 to 13 (10 to 13: the lake, the brook, its fall, in the spray)
+    outdoor.exe --shot out.ppm --view 1 one picture; views 0 to 14 (10 to 14: the lake, the brook, its fall, in the spray, the lake's middle)
     outdoor.exe --prove --size 640x360  is the depth the same with occlusion culling as without
     outdoor.exe --ask-water             nanoseconds to ask for the water at a place
 
@@ -38,6 +38,8 @@ Change them there, in the editor's Render Settings > Terrain, or with the editor
 | `--walkers N` | That many go in rings ahead of the camera, laying the grass down |
 | `--move M` | A shot's camera goes sideways, meters a second |
 | `--no-plants`, `--no-grass`, `--no-water`, `--no-spray`, `--no-contact`, `--no-ao` | Without one thing |
+| `--swell 0.3`, `--swell-length 12`, `--boats 6` | Waves on the lake, meters high and long, and boats that lie on them |
+| `--bench --view 14` | That view alone |
 | `--far near\|far\|both` | Materials only, far map only, or both (the default) |
 | `--range M`, `--far-from S` | Meters of full detail; samples a pixel from which the far map is taken |
 | `--none` | Without the terrain: what the rest of the frame costs |

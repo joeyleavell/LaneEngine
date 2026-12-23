@@ -584,6 +584,17 @@ The faster and steeper, the rougher; then foam, which on a fall becomes streaks,
 lands. A fall frays at its sides. Where a river digs, its ribbon goes a meter into the banks, which hide its edge. Where it ends in still water it takes on that water's
 looks, at its sides first, so that the join does not show, up to a mouth of 260 m.
 
+**Swell.** Water with a [swell](../water/README.md#swell) has a pipeline of its own (`waves_fs`); level water and
+rivers cost what they did. There is no mesh of waves. The outline's triangles are drawn as high as a crest, and
+a pixel goes on down its ray to the surface, with the same four waves as `water.at_many`: in two steps where no wave is
+steep enough to hide another, else by trying five places first. It writes the depth it finds, so what floats is cut by the water where the
+water is. Far off, where a ray would meet many waves, they are drawn lower, and as
+the eye comes within two crests of the water they sink too; their slopes stay in the light, those finer than a pixel as roughness.
+
+Their clock is `render.set_water_time(&r, seconds)`, each frame: the time of the simulation's state that is shown
+(`game.water_seconds`), so that a ship's waterline fits. The player and the editor's Play do it; under 0, or never called,
+they go by the ripples' own clock.
+
 **Its looks** are the scene's, per water: `color`, `clear` (meters one sees into it), `ripple`, `foam`. Quality has only
 how many places the march tries (`water_steps`); under 16 a river carries two layers of ripples, at 0 one.
 
@@ -610,7 +621,8 @@ fall 0.02 to 0.04 more, so 0.04 to 0.07 together, over the budget of 0.02. (0.00
 other programs ran.) GPU memory at 1440p: 23.9 MB, of 24, and 0.1 MB more for each km of river. In a scene
 that has no other particles, falls add the pool that all effects of a scene share: 19 MB.
 
-**What it does not do yet.** No waves: the surface is flat, only its light ripples. A fall's sheet follows the rock and
+**What it does not do yet.** Waves do not break, have no foam on their crests and do not reach the shore. Water stands
+inside an open boat. A fall's sheet follows the rock and
 does not arc free of it, and its mist does not drift in the scene's wind. From below it is drawn as from above,
 with no fog of water around the camera. A mirrored thing that is not in the picture is missing, most
 seen at the picture's sides. While the camera moves, mirrored trees are a little grainy in rippled water. Path-traced pictures, voxel GI and ray-traced reflections have no water, and

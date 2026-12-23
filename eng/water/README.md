@@ -30,6 +30,24 @@ How it **looks**, for rivers and still water alike: `color` where it is deep (li
 one sees into it (4), `ripple`, times what the wind makes (1; near 0 for a sheltered pool), and `foam`, how
 deep it still foams at a shore (0.2 m; 0 for none).
 
+## Swell
+
+`swell` gives still water four long low waves that lift what floats: meters from trough to crest, 0.1 to 0.3 for a
+harbor or a lake, 1 and more for an open sea; 0, as it is unless told, for none. `swell_long` is the longest, from crest to crest (0: 45
+times the height, 8 to 300 m), and `swell_from` the degrees they come from, as the wind's: 0 north (-z), 90 east.
+The scene's wind does not steer them: physics and a server know no scene.
+
+They run at the speed that waves of their length have in deep water, and only lift: the surface goes up and
+down in place, so what is asked at a point needs no search. An answer's `y`, `slope` and `flow` have them.
+
+They die away toward shores and quays, where the water is under six crests deep; at the edge of their
+outline; and where a river comes in, so that waters which meet have no step there. A map of cells of 2 m, 512 a
+side at most, says how much is left, made with the water. **Land sculpted later moves the shore at once, but not this map**, until the water
+is built again (the editor does that with any change to the water). Two bays that share an edge at one level are level along
+it.
+
+## Rivers into still water
+
 A river that ends in still water slows down before it and comes to its level. Inside that water it digs if its
 bed is lower, but builds nothing up: no banks run out into a lake.
 
@@ -55,7 +73,7 @@ whenever the water may have changed.
 `at_many` only reads: no allocation, no lock, no scratch, so any number of threads may ask at once. A
 point's answer depends on the point, the time and the water, never on the points asked with it or on
 how many lanes the processor has, so a replay and a server get the same water. `time` is the
-simulation's; until there are waves it changes nothing. A scene's water is `World.water`.
+simulation's, and moves only a swell: in a step, the time at its end. A scene's water is `World.water`.
 
 Waters that meet run into each other: a river gives way to the bay or the river it is in toward its
 sides and its end, so height, depth and flow have no step there that would push a boat. Waters more
@@ -63,7 +81,7 @@ than a meter apart in height lie over each other instead, and the highest answer
 `y - depth` is under the bed, and dry: a tunnel under a river.
 
 `near` never misses water, and says more than there is at times. A body on `.still` water may
-sleep; on `.moving` it may not. `revision` is another after each change.
+sleep; on `.moving`, which water with a swell is, it may not. `revision` is another after each change.
 
 Depth is the land's height under the surface, looked up when asked: sculpting needs no call here.
 
@@ -90,11 +108,13 @@ sample, `--ask-water`; other work ran on the machine at the time):
 | `cover.lane` | Triangles over an outline and a river's two sides, to draw them |
 | `falls.lane` | Where the falls are, and the churned water under them |
 | `spray/` | Their mist and drops (`eng.water.spray`) |
+| `waves/` | The four waves (`eng.water.waves`), one code for this and the shader |
+| `calm.lane` | How much of a swell is left where |
 | `lay.lane` | Digging beds and banks into a field, and painting them |
 
 ## Tests
 
 `lane test eng/water` (half a minute): a river in its bed, over a fall and into a bay; many points at once
 against each alone; waters that meet, without a step;
-nothing built up in still water; falls, each once; given depths; and one digest of every bit, the same
-at 4, 8, 16 and 64 lanes.
+nothing built up in still water; falls, each once; given depths; a swell whole in the open and gone at the
+shore and a river's mouth; and digests of every bit, with and without a swell, the same at 4, 8, 16 and 64 lanes.

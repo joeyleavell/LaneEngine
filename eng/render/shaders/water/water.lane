@@ -4,7 +4,7 @@
 //   take       (compute) the lit picture and its depth, copied: what is seen through the water,
 //              and in it
 //   shrink     (compute) the copy at a quarter of its size, for what ripples mirror
-//   water_fs, river_fs   (graphics) the surface: ripples, what is under them, bent and dimmed by how much
+//   water_fs, waves_fs, river_fs   (graphics) the surface: ripples, what is under them, bent and dimmed by how much
 //              water it is seen through, and what they mirror
 //
 // The surface is triangles, in front of what lies under it: the depth test leaves out what land
@@ -17,12 +17,14 @@ import eng.render.shaders.common;
 import eng.render.shaders.deferred;
 import eng.render.shaders.shadows;
 import eng.render.shaders.sky;
+import eng.water.waves;
 
 // `behind` holds the depth times this: 16 bits a pixel hold it so to a millimeter of water at a
 // walker's height, and to the horizon.
 const DEEP: f32 = 4096.0;
 
-pub const LOOKS: u32 = 32;   // waters of a land, at most
+pub const LOOKS: u32 = 32;    // waters of a land, at most
+pub const SWELLS: u32 = 16;   // and still ones, which come first and may have waves
 
 // One water's looks.
 pub struct Look
@@ -33,6 +35,18 @@ pub struct Look
     foam: f32,        // how deep the water still foams at a shore
 }
 
+// A still water's waves, now.
+pub struct Swell
+{
+    waves: [waves.COUNT]waves.Wave,
+    phase: f32x4,
+    level: f32,
+    top: f32,     // how high over the level its triangles are drawn: a crest
+    share: f32,   // of the waves that is drawn as height: less when the eye is hardly over them
+    long: f32,    // the longest wave
+    steep: f32,   // no slope of theirs is more
+}
+
 // Ripples are three layers of one tile, each of another size and heading. xy: where the layer
 // has drifted to, in tiles; z: tiles a world unit; w: how steep it is.
 pub const LAYERS: u32 = 3;
@@ -40,6 +54,11 @@ pub const LAYERS: u32 = 3;
 pub struct Frame
 {
     looks: [LOOKS]Look,
+    swells: [SWELLS]Swell,
+    calm_lo: f32x2,         // the map of how much is left of them (eng.water's calm.lane):
+    calm_per: f32,          // maps a world unit
+    calm_past: f32,         // and a unit past its end, over which they are whole again
+    calm: u32,
     layers: [LAYERS]f32x4,
     turns: [LAYERS]f32x4,   // xy: cosine and sine of its heading
     steps: u32,             // of the march for what is mirrored; 0: the sky alone
@@ -139,11 +158,13 @@ pub vertex water_vs(
 ) -> Varyings
 {
     let c = gather(corners, vertex_id);
-    let clip = frame.view.view_proj * f32x4(c.at, 1.0);
+    var at = c.at;
+    if ((c.look & 0xFFFF) < SWELLS) { at.y += gather(w.swells[..], c.look & 0xFFFF).top; }
+    let clip = frame.view.view_proj * f32x4(at, 1.0);
     let size = f32x2(f32(frame.view.size.x), f32(frame.view.size.y));
     return {
         clip = clip + f32x4(frame.jitter * (2.0 * clip.w) / size, 0.0, 0.0),
-        world = c.at,
+        world = at,
         flow = c.flow,
         slope = c.slope,
         edge = f32x4(c.across, c.into, c.rest, c.churn),
@@ -312,6 +333,9 @@ spmd fn shade(
     cmp: uniform sampler,
     stbn: uniform tex2d<f32>,
     input: varying Varyings,
+    z: varying f32,         // its view depth
+    waves: varying f32x4,   // slope along x and z, and the mean square of what is too small to see
+    hidden: varying bool,   // not to be drawn
     runs: uniform bool,
 ) -> varying Targets
 {
@@ -323,7 +347,6 @@ spmd fn shade(
     let size = f32x2(f32(l.size.x), f32(l.size.y));
     let pixel = input.clip.xy;
     let p = u32x2(u32(pixel.x), u32(pixel.y));
-    let z = l.camera.w / max(input.clip.z, 1.0e-10);
     // (as the G-buffer does: exact on triangles that reach the horizon)
     let world = l.camera.xyz + common.ray(l, pixel) * z;
     let to_eye = l.camera.xyz - world;
@@ -332,6 +355,8 @@ spmd fn shade(
     let under = l.camera.y < world.y;
 
     var r = ripple(w, input.world.xz);
+    // (not before the reads above, which came out black after it)
+    if (hidden) { return { color = f32x4(0.0), velocity = f32x2(0.0) }; }
     var torn: varying f32 = 0.0;       // how much of a river is foam
     var stands: varying f32 = 0.0;     // 1: it falls, rather than lies
     var froth: varying f32 = 0.0;      // how thick that is, about 0
@@ -375,7 +400,7 @@ spmd fn shade(
     }
     else
     {
-        r = r * f32x4(look.ripple, look.ripple, look.ripple * look.ripple, look.ripple);
+        r = r * f32x4(look.ripple, look.ripple, look.ripple * look.ripple, look.ripple) + waves;
     }
     let n = normalize(f32x3(-r.x, 1.0, -r.y));
     // How much the surface turns from this pixel to the next.
@@ -506,6 +531,209 @@ spmd fn shade(
     };
 }
 
+// A water's waves as the shader wants them: read once, four at a time.
+struct Four
+{
+    x: f32x4,     // turns per world unit along x and z
+    z: f32x4,
+    high: f32x4,
+    phase: f32x4,
+    long: f32,    // the longest
+    top: f32,     // a crest of all four
+    steep: f32,   // no slope of theirs is more
+    level: f32,
+    share: f32,
+}
+
+const TURN: f32 = 6.2831853;
+
+spmd fn four_of(w: uniform *const Frame, k: varying u32) -> varying Four
+{
+    let q = gather(w.swells[..], k);
+    let a = q.waves[0];
+    let b = q.waves[1];
+    let c = q.waves[2];
+    let d = q.waves[3];
+    return {
+        x = f32x4(a.k.x, b.k.x, c.k.x, d.k.x),
+        z = f32x4(a.k.y, b.k.y, c.k.y, d.k.y),
+        high = f32x4(a.high, b.high, c.high, d.high),
+        phase = q.phase,
+        long = q.long,
+        top = q.top,
+        steep = q.steep,
+        level = q.level,
+        share = q.share,
+    };
+}
+
+// The waves at p, `foot` world units a pixel there: height over their level, slope, and the mean
+// square of the slopes that are too fine for that. (The processor's own sine: eng.water's answers
+// are a rounding away.)
+spmd fn swell_at(
+    f: varying Four,
+    p: varying f32x2,
+    left: varying f32,
+    foot: varying f32,
+) -> varying f32x4
+{
+    let turns = (f.x * p.x + f.z * p.y - f.phase) * TURN;
+    let long = sqrt(f.x * f.x + f.z * f.z);
+    let seen = clamp(f32x4(2.0) - long * (foot * 4.0), f32x4(0.0), f32x4(1.0));
+    let high = f.high * left;
+    let steep = high * long * TURN;
+    let rise = cos(turns) * high * seen * TURN;
+    return f32x4(
+        dot(sin(turns) * high, seen),
+        dot(rise, f.x),
+        dot(rise, f.z),
+        dot(steep * steep, f32x4(1.0) - seen * seen) * 0.5,
+    );
+}
+
+// How high they are at p.
+spmd fn lifted(f: varying Four, p: varying f32x2) -> varying f32
+{
+    return dot(sin((f.x * p.x + f.z * p.y - f.phase) * TURN), f.high);
+}
+
+// And their slope.
+spmd fn rising(f: varying Four, p: varying f32x2) -> varying f32x3
+{
+    let turns = (f.x * p.x + f.z * p.y - f.phase) * TURN;
+    let rise = cos(turns) * f.high * TURN;
+    return f32x3(dot(sin(turns), f.high), dot(rise, f.x), dot(rise, f.z));
+}
+
+const SEARCH: u32 = 5;   // places among the waves that a ray is tried at
+
+pub struct Deep
+{
+    @target(0) color: f32x4,
+    @target(1) velocity: f32x2,
+    @depth depth: f32,
+}
+
+// Still water with waves. Its triangles lie as high as a crest; from there the pixel's ray goes on
+// down to the surface, the same one that eng.water answers with.
+pub fragment waves_fs(
+    frame: *const data.FrameHeader,
+    l: *const data.LightingHeader,
+    w: *const Frame,
+    corners: []const Corner,
+    cascades: *const data.Cascade,
+    lights: *const data.Light,
+    counts: *const u32,
+    ids: *const u16,
+    env: tex2d<f32x4>,
+    smp: sampler,
+    shadow: tex2d<f32>,
+    cmp: sampler,
+    stbn: tex2d<f32>,
+    input: Varyings,
+) -> Deep
+{
+    let k = min(input.look, SWELLS - 1);
+    let f = four_of(w, k);
+    let level = f.level;
+    let ray = common.ray(l, input.clip.xy);
+    let down = -ray.y;
+    let flat = l.camera.w / max(input.clip.z, 1.0e-10);
+    // (from under it, and at the horizon, it is level)
+    let over = l.camera.y > level && down > 1.0e-6;
+    var z = flat;
+    if (over) { z = (l.camera.y - level) / max(down, 1.0e-6); }
+    let at = l.camera.xz + ray.xz * z;
+    let uv = (at - w.calm_lo) * w.calm_per;
+    let map = sample_lod(bitcast(tex2d<f32>, w.calm), smp, uv, 0.0);
+    let past = max(abs(uv.x - 0.5), abs(uv.y - 0.5)) - 0.5;
+    let left = map + (1.0 - map) * smooth(past * w.calm_past);
+    // The ray is among the waves from the height of a crest down to that of a trough. Far off that
+    // is so long a way that it would meet many of them: they are drawn lower there, to be about
+    // one.
+    let top = f.top;
+    let run = max(length(ray.xz), 1.0e-6);
+    let tall = f.share * min(down * f.long * 0.4 / (run * max(top, 1.0e-4)), 1.0);
+    let foot = z * z * dot(ray, ray) / (w.tall * max(l.camera.y - level, 0.05));
+    let high = l.camera.y - level;
+    if (over && f.steep * left * tall * run < down * 0.7)
+    {
+        // No wave is steep enough to hide another: down to it.
+        for (_ in 0..u32(2))
+        {
+            let h = rising(f, l.camera.xz + ray.xz * z) * (left * tall);
+            z += (high - down * z - h.x) / (down + dot(h.yz, ray.xz));
+        }
+        z = max(z, 1.0e-3);
+    }
+    else if (over)
+    {
+        let crest = top * tall;
+        // Where it is first under them, and the place before that.
+        var lo = (high - crest) / down;
+        var hi = (high + crest) / down;
+        var above: varying f32 = 0.0;
+        var below: varying f32 = 0.0;
+        let step = (hi - lo) / f32(SEARCH);
+        var found: varying bool = false;
+        var last = lo;
+        var was: varying f32 = crest * 0.01;
+        for (n in 1..SEARCH + 1)
+        {
+            let q = (high - crest) / down + step * f32(n);
+            let d = high - down * q - lifted(f, l.camera.xz + ray.xz * q) * left * tall;
+            if (!found)
+            {
+                lo = last;
+                above = was;
+                hi = q;
+                below = d;
+                found = d <= 0.0;
+            }
+            last = q;
+            was = d;
+        }
+        for (_ in 0..u32(2))
+        {
+            let q = lo + (hi - lo) * clamp(above / max(above - below, 1.0e-6), 0.02, 0.98);
+            let d = high - down * q - lifted(f, l.camera.xz + ray.xz * q) * left * tall;
+            hi = select(d <= 0.0, q, hi);
+            below = select(d <= 0.0, d, below);
+            lo = select(d <= 0.0, lo, q);
+            above = select(d <= 0.0, above, d);
+        }
+        z = max(lo + (hi - lo) * clamp(above / max(above - below, 1.0e-6), 0.0, 1.0), 1.0e-3);
+    }
+    let s = swell_at(f, l.camera.xz + ray.xz * z, left, foot);
+    let mine = l.camera.w / z;
+    let p = u32x2(u32(input.clip.x), u32(input.clip.y));
+    // (the depth test comes after this, and a depth of 0 never passes it: what is hidden need
+    // not be shaded. The copy is rounded)
+    let hidden = load(bitcast(tex2d<f32>, w.behind), p) > mine * DEEP * 1.002;
+    var v = input;
+    v.world = l.camera.xyz + ray * z;
+    let out = shade(
+        frame,
+        l,
+        w,
+        cascades,
+        lights,
+        counts,
+        ids,
+        env,
+        smp,
+        shadow,
+        cmp,
+        stbn,
+        v,
+        z,
+        f32x4(s.y, s.z, s.w, 0.0),
+        hidden,
+        false,
+    );
+    return { color = out.color, velocity = out.velocity, depth = select(hidden, 0.0, mine) };
+}
+
 // Still water.
 pub fragment water_fs(
     frame: *const data.FrameHeader,
@@ -538,6 +766,9 @@ pub fragment water_fs(
         cmp,
         stbn,
         input,
+        l.camera.w / max(input.clip.z, 1.0e-10),
+        f32x4(0.0),
+        false,
         false,
     );
 }
@@ -574,6 +805,9 @@ pub fragment river_fs(
         cmp,
         stbn,
         input,
+        l.camera.w / max(input.clip.z, 1.0e-10),
+        f32x4(0.0),
+        false,
         true,
     );
 }

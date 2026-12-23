@@ -9,6 +9,7 @@ import eng.render.shaders.shadows;
 import eng.render.shaders.water as water_shaders;
 import eng.terrain;
 import eng.water;
+import eng.water.waves;
 
 const RIVER_BOXES: u32 = 8;   // at most, of one river
 
@@ -22,16 +23,24 @@ struct WaterBox
 struct Waters
 {
     corners: gpu.Buffer,   // data.FRAMES times: a slot's are written again when they changed
-    corner_room: u32,               // of one slot
-    room: []water_shaders.Corner,   // `count` of them
-    arena: mem.Arena,               // where that is
+    corner_room: u32,                                // of one slot
+    room: []water_shaders.Corner,                    // `count` of them
+    arena: mem.Arena,                                // where that is
     count: u32,
-    still_corners: u32,             // the first of them; the others are rivers'
+    still_corners: u32,                              // the first of them; the others are rivers'
+    level_corners: u32,                              // of those the first: water without a swell
     boxes: [water.MAX_STILLS + water.MAX_RIVERS * RIVER_BOXES]WaterBox,
     box_count: u32,
-    in_view: bool,                  // this frame; when not, its passes do nothing
+    in_view: bool,                                   // this frame; when not, its passes do nothing
     looks: [water_shaders.LOOKS]water_shaders.Look,
-    said: u32,                      // another after each set_water
+    swells: [water.MAX_STILLS]water_shaders.Swell,   // but for what changes with time
+    calm: []u8,   // eng.water's map of them; none: no water has a swell
+    calm_lo: f32x2,
+    calm_per: f32,
+    calm_side: u32,
+    calm_map: gpu.Image,
+    calm_said: u32,                                  // which `said` that is of
+    said: u32,                                       // another after each set_water
     slot_said: [data.FRAMES]u32,
     frames: gpu.Buffer,
     ripples: gpu.Image,
@@ -40,7 +49,8 @@ struct Waters
     shrink: gpu.Pipeline,
     draw: gpu.Pipeline,
     draw_rivers: gpu.Pipeline,
-    ready: bool,                    // what does not depend on the picture's size
+    draw_waves: gpu.Pipeline,
+    ready: bool,                                     // what does not depend on the picture's size
     failed: bool,
     images: bool,
 }
@@ -68,12 +78,32 @@ pub fn set_water(r: *Renderer, w: *const water.Water, d: *const water.Desc)
     {
         if (len(g.room) > 0) { mem.arena_release(&g.arena); }
         let size = size_of(water_shaders.Corner);
-        g.arena = mem.arena_reserve(need * 2 * size + (u64(1) << 16));
+        g.arena = mem.arena_reserve(need * 2 * size + CALM_ROOM + (u64(1) << 16));
         g.room = mem.alloc(&g.arena, water_shaders.Corner, need * 2);
+        g.calm = mem.alloc(&g.arena, u8, CALM_ROOM);
     }
+    g.calm_side = w.calm_side;
+    g.calm_lo = w.calm_lo;
+    g.calm_per = w.calm_cells / f32(max(w.calm_side, 1));
+    for (i in 0..len(w.calm)) { g.calm[i] = w.calm[i]; }
+    // Level water, then that with waves.
+    add_stills(g, w, d, false);
+    g.level_corners = g.count;
+    add_stills(g, w, d, true);
+    g.box_count = trunc(u32, len(w.pools));
+    g.still_corners = g.count;
+    add_rivers(g, w, d);
+    g.failed = false;
+}
+
+const CALM_ROOM: u64 = 512 * 512;   // eng.water's map is no larger
+
+fn add_stills(g: *Waters, w: *const water.Water, d: *const water.Desc, moving: bool)
+{
     let out = g.room;
     for (k in 0..trunc(u32, len(w.pools)))
     {
+        if ((w.pools[k].rise > 0.0) != moving) { continue; }
         let q = &w.pools[k];
         let s = &d.stills[k];
         let line = w.outline[u64(q.first)..u64(q.first + q.count)];
@@ -85,14 +115,28 @@ pub fn set_water(r: *Renderer, w: *const water.Water, d: *const water.Desc)
             out[g.count] = { at = f32x3(p.x, q.level, p.y), look = k, .. };
             g.count += 1;
         }
-        g.boxes[k] = { lo = f32x3(q.lo.x, q.level, q.lo.y), hi = f32x3(q.hi.x, q.level, q.hi.y) };
+        g.boxes[k] = {
+            lo = f32x3(q.lo.x, q.level - q.rise, q.lo.y),
+            hi = f32x3(q.hi.x, q.level + q.rise, q.hi.y),
+        };
         g.looks[k] = look_of(s.color, s.clear, s.ripple, s.foam);
+        let long = 1.0 / max(length(q.waves[0].k), 1.0e-6);
+        var steep: f32 = 0.0;
+        for (i in 0..waves.COUNT) { steep += q.waves[i].high * length(q.waves[i].k) * 6.2831853; }
+        g.swells[k] = {
+            waves = q.waves,
+            level = q.level,
+            top = q.rise,
+            long = long,
+            steep = steep,
+            ..
+        };
     }
-    g.box_count = trunc(u32, len(w.pools));
-    g.still_corners = g.count;
-    add_rivers(g, w, d);
-    g.failed = false;
 }
+
+// The time the water shows, in seconds, until it is set again; under 0: the materials' clock. In
+// Play it is that of the state shown, so that a ship lies on the waves that lift it.
+pub fn set_water_time(r: *Renderer, seconds: f64) { r.water_time = seconds; }
 
 // Two triangles a stretch, from side to side. The banks a river digs hide what goes beyond its
 // edge, so that no gap shows between two samples of the land.
@@ -212,6 +256,7 @@ fn release_water(r: *Renderer)
     gpu.destroy_buffer(r.dev, g.corners);
     gpu.destroy_buffer(r.dev, g.frames);
     gpu.destroy_image(r.dev, g.ripples);
+    drop_calm(r);
     g.corners = { .. };
     g.corner_room = 0;
     g.ready = false;
@@ -222,7 +267,8 @@ fn ensure_water(r: *Renderer) -> bool
 {
     let g = r.water;
     if (g.count == 0 || g.failed || !r.quality.allow_water || r.graph_cfg.path) { return false; }
-    if (g.ready && g.count <= g.corner_room && g.images) { return true; }
+    let mapped = g.calm_side == 0 || g.calm_said == g.said;
+    if (g.ready && g.count <= g.corner_room && g.images && mapped) { return true; }
     g.failed = true;
     if (!g.ready && !make_water(r)) { return false; }
     if (g.count > g.corner_room)
@@ -245,7 +291,44 @@ fn ensure_water(r: *Renderer) -> bool
         for (s in 0..data.FRAMES) { g.slot_said[s] = 0; }
     }
     if (!g.images && !make_water_images(r)) { return false; }
+    if (!mapped && !make_calm(r)) { return false; }
     g.failed = false;
+    return true;
+}
+
+fn drop_calm(r: *Renderer)
+{
+    if (r.water.calm_said == 0) { return; }
+    gpu.destroy_image(r.dev, r.water.calm_map);
+    r.water.calm_said = 0;
+}
+
+fn make_calm(r: *Renderer) -> bool
+{
+    let g = r.water;
+    if (!wait(r, r.submitted)) { return false; }
+    drop_calm(r);
+    let side = g.calm_side;
+    let (image, e) = gpu.create_image(
+        r.dev,
+        {
+            format = .r8_unorm,
+            usage = { sampled = 1, copy_dst = 1, .. },
+            width = side,
+            height = side,
+            name = "calm water",
+            ..
+        },
+    );
+    if (!ok(r.dev, e, "calm water")) { return false; }
+    if (!begin_load(r)) { gpu.destroy_image(r.dev, image); return false; }
+    to_copy_dst(r, image);
+    var l = Loader{ ok = true, .. };
+    upload_level(r, &l, image, .r8_unorm, 0, side, side, g.calm[0..u64(side) * u64(side)]);
+    to_read(r, image);
+    if (!l.ok || !end_load(r)) { gpu.destroy_image(r.dev, image); return false; }
+    g.calm_map = image;
+    g.calm_said = g.said;
     return true;
 }
 
@@ -312,6 +395,7 @@ fn make_water(r: *Renderer) -> bool
     {
         gpu.check_pipeline(water_shaders.water_vs, water_shaders.water_fs);
         gpu.check_pipeline(water_shaders.water_vs, water_shaders.river_fs);
+        gpu.check_pipeline(water_shaders.water_vs, water_shaders.waves_fs);
         let (take, e0) = gpu.create_compute_pipeline(
             r.dev,
             {
@@ -338,7 +422,12 @@ fn make_water(r: *Renderer) -> bool
             gpu.spirv(water_shaders.river_fs),
             gpu.stage_info(water_shaders.river_fs).name,
         );
-        if (!k1 || !k2) { return false; }
+        let (moving, k3) = water_pipeline(
+            r,
+            gpu.spirv(water_shaders.waves_fs),
+            gpu.stage_info(water_shaders.waves_fs).name,
+        );
+        if (!k1 || !k2 || !k3) { return false; }
         let (smp, e2) = gpu.create_sampler(r.dev, { anisotropy = 4.0, .. });
         if (!ok(r.dev, e4, "water")) { return false; }
         if (!ok(r.dev, e0, "water") || !ok(r.dev, e2, "water"))
@@ -349,6 +438,7 @@ fn make_water(r: *Renderer) -> bool
         g.shrink = shrink;
         g.draw = draw;
         g.draw_rivers = rivers;
+        g.draw_waves = moving;
         g.smp = gpu.sampler_index(smp);
     }
     let (frames, e3) = gpu.create_buffer(
@@ -550,7 +640,7 @@ fn write_water(r: *Renderer, s: u32)
         for (i in 0..u64(g.count)) { to[i] = g.room[i]; }
         g.slot_said[s] = g.said;
     }
-    let now = f64(material_seconds(r));
+    let now = select(r.water_time >= 0.0, r.water_time, f64(material_seconds(r)));
     let m = slot_upload(r, s).header.view.view_proj;
     g.in_view = false;
     for (k in 0..g.box_count) { g.in_view = g.in_view || box_in_view(m, &g.boxes[k]); }
@@ -570,6 +660,23 @@ fn write_water(r: *Renderer, s: u32)
         ..
     };
     for (k in 0..water_shaders.LOOKS) { o.looks[k] = g.looks[k]; }
+    if (g.calm_side > 0)
+    {
+        o.calm = gpu.texture(g.calm_map);
+        o.calm_lo = g.calm_lo;
+        o.calm_per = g.calm_per;
+        o.calm_past = f32(g.calm_side) / 8.0;
+        let eye = slot_upload(r, s).header.view.camera_pos.y;
+        for (k in 0..water.MAX_STILLS)
+        {
+            var q = g.swells[k];
+            q.phase = waves.phases(&q.waves, now);
+            // (the triangles have to stay under the eye)
+            q.share = clamp((eye - q.level) / max(q.top, 1.0e-3) - 1.0, 0.0, 1.0);
+            q.top *= q.share;
+            o.swells[k] = q;
+        }
+    }
     // A tile of each size, and which way it goes from the wind's.
     let sizes: [3]f32 = [2.3, 7.9, 27.0];
     let off: [3]f32 = [0.5, -0.35, 0.15];
@@ -678,7 +785,13 @@ fn record_water(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer, s: u32)
         bitcast(tex2d<f32>, gpu.texture(r.stbn)),
     );
     gpu.push(r.dev, cmd, push[..]);
-    if (g.still_corners > 0) { gpu.draw(r.dev, cmd, g.still_corners, 1, 0, 0); }
+    if (g.level_corners > 0) { gpu.draw(r.dev, cmd, g.level_corners, 1, 0, 0); }
+    if (g.still_corners > g.level_corners)
+    {
+        gpu.bind_pipeline(r.dev, cmd, g.draw_waves);
+        gpu.push(r.dev, cmd, push[..]);
+        gpu.draw(r.dev, cmd, g.still_corners - g.level_corners, 1, g.level_corners, 0);
+    }
     if (g.count > g.still_corners)
     {
         gpu.bind_pipeline(r.dev, cmd, g.draw_rivers);
