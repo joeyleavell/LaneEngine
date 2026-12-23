@@ -1,12 +1,17 @@
-// eng.nav.stage: a scene's navmesh in a game, with its rigid bodies in the way.
+// eng.nav.stage: a scene's navmesh in a game, with who walks on it and what gets in the way.
 //
-//     stage.build(&s.nav, w, nav_stage.options(...));      // configure: the mesh
-//     stage.follow_bodies(&s.nav, &s.stage, w);            // and what moves in it
-//     stage.step(&s.nav, &s.stage);                        // each step, after the bodies'
+//     stage.build(&s.nav, w, { pool = .., .. });    // configure: the mesh, and the scene's agents
+//     stage.follow_bodies(&s.nav, &s.stage, w);     // the rigid bodies that move, if there are any
+//     crowd.go_to(&s.nav.crowd, stage.agent_of(&s.nav, e), goal);
+//     stage.step(&s.nav, &s.stage, dt);             // each step, after the bodies'
+//     stage.pose(&s.nav, w, alpha);                 // each frame: the agents' entities
 //
-// Bodies are not in the mesh while they move: whoever walks sees them (the
-// crowd does). One that comes to rest is an obstacle there: the few tiles
-// around it are made anew, at most `tiles` of them in a step.
+// The agents are a crowd (eng.nav.crowd; walkers.lane here).
+//
+// Bodies are not in the mesh while they move: those who walk go round them. One that comes to rest
+// is an obstacle there: the few tiles around it are made anew, at most `tiles` of them in a step.
+//
+// A stage without agents does nothing in a step, unless Options.always.
 
 import std.bits;
 import std.cpu;
@@ -14,6 +19,7 @@ import std.mem;
 import eng.collision.authoring;
 import eng.nav;
 import eng.nav.authoring as nav_authoring;
+import eng.nav.crowd;
 import eng.physics;
 import eng.physics.stage;
 import eng.scene;
@@ -25,12 +31,18 @@ pub struct Options
     settings: nav.Settings,     // { .. }: made for the scene's agents
     tiles: u32 = 1,             // made anew in one step, for obstacles
     rest: u32 = 30,             // steps a body is still before it is an obstacle
+    more: u32 = 0,              // agents there is room for, beyond the scene's
+    guided: bool = false,       // a character controller moves the agents (walkers.lane)
+    always: bool = false,       // bodies are obstacles without agents too: the game asks for paths
+    crowd: crowd.Settings,      // { .. }: the usual; `agents` is counted here
 }
 
 struct Follower
 {
     body: physics.Body,
     obstacle: u32,
+    radius: f32,   // across the ground, and up and down: as who walks sees it
+    half: f32,
 }
 
 // Keep it where it is after `build`.
@@ -42,7 +54,11 @@ pub struct Stage
     options: Options,
     followers: []Follower,
     count: u32,
-    left_out: u32,   // bodies there was no room for (Settings.obstacles)
+    left_out: u32,             // bodies there was no room for (Settings.obstacles)
+    crowd: crowd.Crowd,
+    agent_at: []crowd.Agent,   // by entity
+    first: []u8,               // see `mark`
+    before: []f32x3,   // where each stood a step ago, by row: for showing them between steps
 }
 
 pub fn free(s: *Stage)
@@ -50,6 +66,9 @@ pub fn free(s: *Stage)
     if (s.held) { mem.arena_release(&s.arena); }
     s.held = false;
     s.mesh = nav.Nav{ .. };
+    s.crowd = crowd.Crowd{ .. };
+    s.agent_at = s.agent_at[0..0];
+    s.first = s.first[0..0];
     s.count = 0;
 }
 
@@ -69,6 +88,18 @@ pub fn build(s: *Stage, w: *const scene.World, o: Options)
     s.followers = mem.alloc(&s.arena, Follower, u64(bodies));
     s.count = 0;
     s.left_out = 0;
+    s.crowd = crowd.Crowd{ .. };
+    let agents = count_agents(w) + o.more;
+    if (!s.mesh.built || agents == 0) { return; }
+    var c = o.crowd;
+    if (c.agents == 0) { c = crowd.Settings{ .. }; }
+    c.agents = agents;
+    c.movers += bodies;
+    s.crowd = crowd.make(&s.arena, &s.mesh, c);
+    s.agent_at = mem.alloc(&s.arena, crowd.Agent, u64(w.cap));
+    for (i in 0..len(s.agent_at)) { s.agent_at[i] = crowd.NOBODY; }
+    s.before = mem.alloc(&s.arena, f32x3, u64(agents));
+    gather_agents(s, w);
 }
 
 // The scene's moving bodies are obstacles from now on, where they rest.
@@ -82,8 +113,8 @@ pub fn follow_bodies(s: *Stage, p: *const stage.Stage, w: *const scene.World)
         let id = stage.body_of(p, e);
         if (physics.same(id, physics.NO_BODY)) { continue; }
         if (scene.body_of(w, e).kind == .fixed || scene.collider_of(w, e).trigger) { continue; }
-        // Agents are no obstacles to themselves.
-        if (scene.has_nav_of(w, e) && scene.nav_of(w, e).kind == .agent) { continue; }
+        // Agents are no obstacles to themselves, and for a door its area speaks.
+        if (scene.has_nav_of(w, e)) { continue; }
         var c = scene.place_collider(w, e);
         if (c.shape == .mesh && !authoring.builtin_shape(w, e, &c)) { continue; }
         let at = physics.position_of(&p.world, id);
@@ -97,14 +128,29 @@ pub fn follow_bodies(s: *Stage, p: *const stage.Stage, w: *const scene.World)
         }
         let o = nav.add_obstacle(&s.mesh, b, e.index);
         if (o == nav.NONE || u64(s.count) >= len(s.followers)) { s.left_out += 1; continue; }
-        s.followers[s.count] = { body = id, obstacle = o };
+        let wide = select(c.shape == .box, max(c.half.x, c.half.z) * 1.15, c.radius);
+        s.followers[s.count] = {
+            body = id,
+            obstacle = o,
+            radius = wide,
+            half = select(c.shape == .box, c.half.y, length(c.b - c.a) * 0.5 + c.radius),
+        };
         s.count += 1;
     }
     nav.update(&s.mesh, 0);
 }
 
-// Once a step, after the bodies have moved.
-pub fn step(s: *Stage, p: *const stage.Stage)
+// Once a step, after the bodies have moved. p null: there are none.
+pub fn step(s: *Stage, p: *const stage.Stage, dt: f32)
+{
+    if (s.crowd.count == 0 && !s.options.always) { return; }
+    if (p != null) { step_bodies(s, p); }
+    if (s.crowd.count == 0) { return; }
+    keep_before(s);
+    crowd.step(&s.crowd, dt, s.options.pool);
+}
+
+fn step_bodies(s: *Stage, p: *const stage.Stage)
 {
     if (s.count == 0) { return; }
     for (i in 0..s.count)
@@ -115,12 +161,18 @@ pub fn step(s: *Stage, p: *const stage.Stage)
             nav.remove_obstacle(&s.mesh, f.obstacle);
             continue;
         }
-        nav.follow(
-            &s.mesh,
-            f.obstacle,
-            physics.position_of(&p.world, f.body),
-            physics.rotation_of(&p.world, f.body),
-            s.options.rest,
+        let at = physics.position_of(&p.world, f.body);
+        nav.follow(&s.mesh, f.obstacle, at, physics.rotation_of(&p.world, f.body), s.options.rest);
+        // Not in the mesh: those who walk see it.
+        if (s.crowd.count == 0 || s.mesh.obstacles[f.obstacle].now.used) { continue; }
+        crowd.add_mover(
+            &s.crowd,
+            {
+                at = at - f32x3(0.0, f.half, 0.0),
+                velocity = physics.velocity_of(&p.world, f.body),
+                radius = f.radius,
+                height = f.half * 2.0,
+            },
         );
     }
     nav.update(&s.mesh, s.options.tiles);

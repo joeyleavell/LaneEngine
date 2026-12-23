@@ -1,0 +1,231 @@
+// eng.nav.stage: the scene's agents, a crowd on its navmesh.
+//
+// Every entity with an agent component is in the crowd from `build` on. By itself an agent moves
+// over the mesh. With Options.guided a character controller moves it, as it does a player: on the
+// level's own floor, held up by what the mesh does not know.
+
+import std.bits;
+import std.cpu;
+import std.mem;
+import eng.collision;
+import eng.nav;
+import eng.nav.crowd;
+import eng.scene;
+
+// The crowd member that entity e is, or crowd.NOBODY.
+pub fn agent_of(s: *const Stage, e: scene.Entity) -> crowd.Agent
+{
+    if (u64(e.index) >= len(s.agent_at)) { return crowd.NOBODY; }
+    return s.agent_at[e.index];
+}
+
+pub fn desc_of(w: *const scene.World, e: scene.Entity, guided: bool) -> crowd.Desc
+{
+    let k = scene.nav_of(w, e);
+    return {
+        at = scene.world_transform(w, e).position,
+        radius = k.radius,
+        height = k.height,
+        speed = k.speed,
+        acceleration = k.acceleration,
+        priority = k.priority,
+        guided = guided,
+        owner = e.index,
+        ..
+    };
+}
+
+// Puts e in the crowd: one that was spawned, or shown, since `build`.
+pub fn add_agent(s: *Stage, w: *const scene.World, e: scene.Entity) -> crowd.Agent
+{
+    if (!s.mesh.built || u64(e.index) >= len(s.agent_at)) { return crowd.NOBODY; }
+    let a = crowd.add(&s.crowd, desc_of(w, e, s.options.guided));
+    s.agent_at[e.index] = a;
+    if (crowd.valid(&s.crowd, a)) { s.before[a.row] = crowd.position_of(&s.crowd, a); }
+    return a;
+}
+
+fn count_agents(w: *const scene.World) -> u32
+{
+    var n: u32 = 0;
+    var it = bits.iter_and(&w.has_nav, &w.world_visible);
+    while (bits.next(&it))
+    {
+        if (scene.nav_of(w, scene.entity_at(w, it.index)).kind == .agent) { n += 1; }
+    }
+    return n;
+}
+
+fn gather_agents(s: *Stage, w: *const scene.World)
+{
+    var it = bits.iter_and(&w.has_nav, &w.world_visible);
+    while (bits.next(&it))
+    {
+        let e = scene.entity_at(w, it.index);
+        if (scene.nav_of(w, e).kind == .agent) { add_agent(s, w, e); }
+    }
+}
+
+// Where it is drawn, `alpha` of the way from the step before to the last one.
+pub fn shown(s: *const Stage, a: crowd.Agent, alpha: f32) -> f32x3
+{
+    let to = crowd.position_of(&s.crowd, a);
+    if (!crowd.valid(&s.crowd, a)) { return to; }
+    let from = s.before[a.row];
+    return from + (to - from) * alpha;
+}
+
+// The scene's agents where they are now.
+pub fn pose(s: *const Stage, w: *scene.World, alpha: f32)
+{
+    for (i in 0..s.crowd.high)
+    {
+        let r = &s.crowd.rows[i];
+        if (!r.used || r.owner == 0xFFFFFFFF) { continue; }
+        let a = crowd.Agent{ row = i, born = r.born };
+        let e = scene.entity_at(w, r.owner);
+        if (!scene.is_alive(w, e)) { continue; }
+        scene.set_position(w, e, shown(s, a, alpha));
+        scene.set_rotation(w, e, crowd.rotation_of(&s.crowd, a));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guided agents
+
+const GRAVITY: f32 = 9.81;
+const PART: u32 = 8;   // agents a thread takes at a time
+
+struct Guide
+{
+    crowd: *crowd.Crowd,
+    level: *const collision.Level,
+    others: *const collision.Level,
+    slope: f32,
+    step: f32,
+    dt: f32,
+    next: u32,   // atomic
+}
+
+fn guide_one(g: *Guide, i: u32)
+{
+    let c = g.crowd;
+    let r = &c.rows[i];
+    if (!r.used || !r.guided || r.doing == .lost) { return; }
+    var up = select(r.stands, f32(0.0), r.fall) - GRAVITY * g.dt;
+    if (r.doing == .crossing)
+    {
+        let kind = c.mesh.jumps[r.jump].kind;
+        if (kind == .ladder) { return; }   // the crowd moves it there itself
+        if (kind == .jump && r.stands && r.t < 0.5)
+        {
+            // Off the ground, to be over there when it comes down.
+            up = (r.to.y - r.from.y) / r.time + GRAVITY * r.time * 0.5;
+        }
+    }
+    let who = collision.Character{
+        radius = r.radius,
+        height = max(r.height - r.radius * 2.0, 0.02),
+        step = g.step,
+        slope = g.slope,
+        ..
+    };
+    let from = f32x3(r.at.at.x, r.feet, r.at.at.z);
+    let go = f32x3(r.want.x, up, r.want.z) * g.dt;
+    let on = r.stands && up <= 0.0;
+    let m = collision.move_character_among(g.level, g.others, who, from, go, on);
+    r.stands = m.grounded;
+    r.fall = select(m.grounded, 0.0, up);
+    let v = (m.feet - from) / g.dt;
+    crowd.moved(c, { row = i, born = r.born }, m.feet, f32x3(v.x, 0.0, v.z));
+}
+
+fn guide_some(g: *Guide)
+{
+    while (true)
+    {
+        let i = cpu.atomic_add(&g.next, PART, .relaxed);
+        if (i >= g.crowd.high) { return; }
+        for (k in i..min(i + PART, g.crowd.high)) { guide_one(g, k); }
+    }
+}
+
+kernel guide_item(g: *Guide) grid(1) group(1024)
+{
+    if (subgroup_id != 0) { return; }
+    guide_some(g);
+}
+
+// Moves the guided agents as the crowd's last step wanted, against `level` and, if it is not
+// null, `others` (what moves). After `step`.
+pub fn guide(s: *Stage, level: *const collision.Level, others: *const collision.Level, dt: f32)
+{
+    if (s.crowd.count == 0) { return; }
+    var g = Guide{
+        crowd = &s.crowd,
+        level = level,
+        others = others,
+        slope = cos(s.mesh.agent.slope * nav.PI / 180.0),
+        step = s.mesh.agent.step,
+        dt = dt,
+        next = 0,
+    };
+    let pool = s.options.pool;
+    if (pool == null || s.crowd.count < PART * 2) { guide_some(&g); return; }
+    let w = min((s.crowd.count + PART - 1) / PART, pool.threads);
+    cpu.dispatch(pool, guide_item, w * 1024, &g);
+}
+
+// ---------------------------------------------------------------------------
+// Going back in time: the mesh's obstacles and the crowd
+
+pub fn state_size(s: *const Stage) -> u64
+{
+    if (!s.mesh.built) { return 0; }
+    return 8 + nav.state_size(&s.mesh) + crowd.state_size(&s.crowd);
+}
+
+// The bytes it takes; nothing is written when `out` is too small.
+pub fn save(s: *const Stage, out: []u8) -> u64
+{
+    let size = state_size(s);
+    if (len(out) < size || size == 0) { return size; }
+    let first = nav.state_size(&s.mesh);
+    for (i in u64(0)..8) { out[i] = trunc(u8, first >> trunc(u32, i * 8)); }
+    nav.save(&s.mesh, out[8..8 + first]);
+    crowd.save(&s.crowd, out[8 + first..size]);
+    return size;
+}
+
+pub fn restore(s: *Stage, from: []const u8) -> bool
+{
+    if (!s.mesh.built || len(from) < 8) { return false; }
+    var first: u64 = 0;
+    for (i in u64(0)..8) { first |= u64(from[i]) << trunc(u32, i * 8); }
+    if (first > len(from) - 8) { return false; }
+    if (!nav.restore(&s.mesh, from[8..8 + first])) { return false; }
+    if (!crowd.restore(&s.crowd, from[8 + first..len(from)])) { return false; }
+    keep_before(s);
+    return true;
+}
+
+// The state now is the one `go_back` returns to: once, after `build` and `follow_bodies`.
+pub fn mark(s: *Stage)
+{
+    if (!s.mesh.built) { return; }
+    let size = state_size(s);
+    if (len(s.first) < size) { s.first = mem.alloc(&s.arena, u8, size); }
+    s.first = s.first[0..size];
+    save(s, s.first);
+}
+
+pub fn go_back(s: *Stage) -> bool { return len(s.first) > 0 && restore(s, s.first); }
+
+fn keep_before(s: *Stage)
+{
+    for (i in 0..s.crowd.high)
+    {
+        let r = &s.crowd.rows[i];
+        s.before[i] = f32x3(r.at.at.x, r.feet, r.at.at.z);
+    }
+}

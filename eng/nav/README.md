@@ -63,17 +63,82 @@ fixed, or under an animator or an agent.
 - [authoring](authoring/authoring.lane): `mesh_of(&arena, w, models, { .. }, pool)` is the
   scene's mesh. `Keeper` ([keeper.lane](authoring/keeper.lane)) keeps one up to date while the
   scene is edited: 0.2 s after the last change, on threads of its own, only the changed tiles.
-- [stage](stage/stage.lane) is for games: the mesh, and the scene's rigid bodies as obstacles
-  where they rest.
+- [stage](stage/stage.lane) is for games: the mesh, the scene's agents as a [crowd](#crowds) on it,
+  and its rigid bodies in their way: one goes round them while they move, and where they rest
+  they are obstacles in the mesh.
 
 ```lane
-nav_stage.build(&s.nav, w, { models = o.models, .. });      // configure
-nav_stage.follow_bodies(&s.nav, &s.stage, w);
-nav_stage.step(&s.nav, &s.stage);                           // step, after stage.step
+nav_stage.build(&s.nav, w, game.nav_options(s.support, 0));   // configure: the mesh and the agents
+nav_stage.follow_bodies(&s.nav, &s.stage, w);                 // if the scene has moving bodies
+crowd.go_to(&s.nav.crowd, nav_stage.agent_of(&s.nav, e), at);
+nav_stage.step(&s.nav, &s.stage, dt);                         // step, after stage.step (or null)
+nav_stage.pose(&s.nav, w, alpha);                             // pose: the agents' entities
 ```
 
+`mark` and `go_back` are for a restart, `state_size`, `save` and `restore` for going back in time.
+A door is an area of kind `door` (`nav.set_open`); a body on the same entity is not an obstacle.
+A stage without agents does nothing in a step; a game that only asks for paths and wants bodies
+in the mesh sets `Options.always`.
+
+**With a character controller** (`Options.guided`): the crowd says how fast each would go
+(`Row.want`) and `nav_stage.guide(&s.nav, &level, null, dt)`, after `step`, moves them with
+`collision.move_character` and tells the crowd where they got. A game with a controller of its own
+calls `crowd.moved` instead. Without it an agent moves over the mesh by itself, which costs less.
+
+**With an animation state machine:** `crowd.motion_of` is the speed ahead and to the right, what a
+blend of walk cycles goes by, and `crowd.in_air` says when it jumps, drops or climbs.
+
 In the editor the eye menu has **Navigation** (N) and **Test a Path**: click two places. Tools
-have `navmesh` and `find_path` ("can the player reach this?").
+have `navmesh` and `find_path` ("can the player reach this?"). In Play a game shows its own mesh,
+with what is in the way now, and what everyone means to do, by its `overlay` hook:
+[draw](draw/draw.lane)'s `draw_mesh` and `draw_crowd` (a ring in the colour of what it does, its
+velocity, its way).
+
+## Crowds
+
+[crowd](crowd/crowd.lane): many who walk, each its own way, round each other and what moves.
+
+```lane
+var c = crowd.make(&arena, &n, { agents = 1000, .. });
+let who = crowd.add(&c, { at = feet, speed = 3.0, .. });
+crowd.go_to(&c, who, goal);        // as often as you like; a goal that moves a little costs nothing
+crowd.add_mover(&c, { at = feet, velocity = v, radius = 0.35, height = 1.8 });   // the player
+crowd.step(&c, dt, pool);
+```
+
+- **A way** is searched when one is needed, at most `Settings.paths` in a step; the rest wait their
+  turn (`waiting`). `doing` tells `arrived` from `short` (it cannot be reached; this is as near as
+  one gets).
+- **Round each other:** everyone sees the ten nearest who come close within 1.4 s and takes the
+  velocity nearest to the one it wants that hits none of them (half-planes, as in ORCA); of two who meet
+  each does a part, less the more `priority` it has. Where there is no such velocity it slows down.
+- **Places:** up to 24 who go to one place, or after somebody (`Row.near` metres from them), get a
+  spot each round it. More than that stop beside those who stand there already.
+- **Order:** each reads how the others stood when the step began and writes only itself, so the
+  outcome is the same bits at every thread and lane count. A row is plain data; the state is the rows.
+
+- **Networked games:** the server has the crowd and steps it. Clients need only what they draw: where
+  each is, which way it looks and what `motion_of` and `in_air` say, a few bytes each.
+
+**Many to one place** (`Settings.share`, 24 or more waiting for a way to the same goal) share one
+search backwards from the goal ([goal.lane](goal.lane)) and read their ways from it.
+
+## Behaviour
+
+[mind](mind/mind.lane) has what games write anew for everyone who acts by themselves. Decisions stay plain Lane:
+a switch over an enum of the game's own (`mind.think`, `mind.now`, `mind.after`).
+
+| | |
+|---|---|
+| `sees` | in front, near enough, and nothing of the level between |
+| `notice` | how sure one is: seen for a moment is not noticed, out of sight is not forgotten; where it was last |
+| `make_noise`, `hear` | the clearest noise, half as loud behind a wall |
+| `patrol` | a round of places, a while at each |
+| `chase` | after somebody, to `keep` metres; several stand round them |
+| `flee` | to where it is best to get away from somebody, not past them |
+| `take_cover`, `cover_from` | the nearest place where the level hides one from an eye |
+
+[Lantern Run](../../samples/games/lantern/README.md)'s shades are chase, flee and home in ten lines.
 
 ## What it costs
 
@@ -95,6 +160,8 @@ shorter lists: `Settings.tile`.
 
 ## What it does not do
 
+- Agents do not push bodies, and do not come to rest in a tidy disc: a hundred at one place stand up to 9 m from it.
+- Through a door 1.2 m wide go about 2 a second, one behind the other.
 - One mesh is for one size of agent. Two that differ much (a person and a truck) need two.
 - Polygons follow whole cells: along a wall that is not on an axis the mesh is up to 5 cm further
   from it than needed, and gaps within a cell or two of the agent's width may be closed.
