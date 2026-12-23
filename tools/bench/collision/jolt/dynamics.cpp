@@ -22,6 +22,7 @@
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/GroupFilterTable.h>
@@ -108,6 +109,24 @@ static RefConst<Shape> hull_shape(uint32_t which)
     ConvexHullShapeSettings s(p);   // its defaults: convex radius 0.05, hull tolerance 1 mm
     made[which] = s.Create().Get();
     return made[which];
+}
+
+// The terrain: as land_height in ../lane/dynamics_scenarios.lane.
+static RefConst<Shape> land_shape()
+{
+    auto hill = [](uint32_t at, uint32_t wide, uint32_t tall) {
+        uint32_t k = at % (wide * 2), m = std::min(k, wide * 2 - k);
+        return tall * m * m * (wide * 3 - m * 2) / (wide * wide * wide);
+    };
+    constexpr uint32_t n = 256;
+    std::vector<float> h(n * n);
+    for (uint32_t z = 0; z < n; z++)
+        for (uint32_t x = 0; x < n; x++)
+            h[z * n + x] = (float)(hill(x * 2 + z, 48, 7000) + hill(x + 512 - z * 2, 36, 4000) + (x * 7919 + z * 104729) % 13 * 15) * 0.001f;
+    HeightFieldShapeSettings s(h.data(), Vec3(-128.0f, 0.0f, -128.0f), Vec3::sReplicate(1.0f), n);   // its defaults: 8 bits a sample, blocks of 2
+    Shape::ShapeResult r = s.Create();
+    if (r.HasError()) { std::printf("height field: %s\n", r.GetError().c_str()); std::exit(1); }
+    return r.Get();
 }
 
 static RefConst<Shape> body_shape(const BodyD &b)
@@ -198,9 +217,10 @@ static Run run(const ScenarioD &s, const Shape *sponza, JobSystem &js)
     sys.SetGravity(Vec3(0.0f, -9.81f, 0.0f));
     TempAllocatorImpl temp(512 * 1024 * 1024);
     BodyInterface &bi = sys.GetBodyInterfaceNoLock();
-    if (s.kind == DYNAMICS_SPONZA)
+    if (s.kind == DYNAMICS_SPONZA || s.kind == DYNAMICS_LAND)
     {
-        BodyCreationSettings cs(sponza, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, Layers::NON_MOVING);
+        RefConst<Shape> land = s.kind == DYNAMICS_LAND ? land_shape() : nullptr;
+        BodyCreationSettings cs(land ? land.GetPtr() : sponza, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, Layers::NON_MOVING);
         cs.mFriction = 0.5f;
         bi.CreateAndAddBody(cs, EActivation::DontActivate);
     }

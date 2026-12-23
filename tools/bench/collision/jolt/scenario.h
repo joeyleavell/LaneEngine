@@ -9,7 +9,7 @@
 // ---------------------------------------------------------------------------
 // The scenario file (see ../lane/scenarios.lane), shared by both Jolt harnesses.
 
-enum Kind : uint32_t { SPONZA_RAYS = 1, MOVING_RAYS = 2, BROAD_PHASE = 3, SWEEPS = 4, OVERLAPS = 5, CHARACTERS = 6, DYNAMICS = 7, DYNAMICS_SPONZA = 8, DYNAMICS_SLEEP = 9 };
+enum Kind : uint32_t { SPONZA_RAYS = 1, MOVING_RAYS = 2, BROAD_PHASE = 3, SWEEPS = 4, OVERLAPS = 5, CHARACTERS = 6, DYNAMICS = 7, DYNAMICS_SPONZA = 8, DYNAMICS_SLEEP = 9, DYNAMICS_LAND = 10 };
 enum Shp : uint32_t { SPHERE = 0, BOX = 1, CAPSULE = 2, HULL = 3 };
 
 struct F3 { float x, y, z; };
