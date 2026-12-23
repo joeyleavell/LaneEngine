@@ -1288,6 +1288,9 @@ of a still view (`samples/sponza --bench --1440p --ssr`, then `--rt`; the budget
 | Sponza at night, `--polished`, view 0 | 0.44 | 0.62 | 0.84 |
 | of it in Sponza: rays, light on hits, filters | 0.16, 0.13, 0.15 | 0.17, 0.25, 0.20 | 0.18, 0.42, 0.24 |
 
+With the camera on its whole path at High: 0.61 in Sponza, 0.91 in the mirror room, where metal fills
+the picture for much of the way; single frames there are over 1.0.
+
 The scene for ray queries is not in these: 0.06 ms a frame in the two samples, nothing in a still Sponza.
 At High the effect holds 18 MB, beside that scene's own (21 MB for the mirror room).
 
