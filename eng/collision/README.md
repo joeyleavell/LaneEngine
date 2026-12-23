@@ -76,8 +76,8 @@ same tests as if each had been added, at every lane count. A hit's `prim` then h
 `GROUND`: use `is_ground`, `owner_of` and `triangle_of`, not the level's arrays. The ground may
 change between queries; there is nothing to build again.
 
-`box_all` lists the ground's triangles in a box; `box_prims` does not, so `eng.physics` bodies
-do not touch the ground yet.
+`box_all` lists the ground's triangles in a box, for `eng.physics`; `box_prims` does not.
+`ground_corners` and `ground_beyond` give one triangle's corners and what is across its edges.
 
 ## The grid (`grid.lane`): moving bodies
 

@@ -71,9 +71,8 @@ bounds and test the cells they reach. Hits name the triangle (`collision.is_grou
 `collision.triangle_of` gives its corners. A character walks on it like on any level. Holes are
 samples painted `HOLE`: no triangle touches them, drawn or solid.
 
-`collision.box_all` lists the ground's triangles in a box along with the level's own.
-`collision.box_prims`, which rigid bodies use, leaves the ground out for now: **rigid bodies do
-not touch the terrain yet.**
+Rigid bodies rest on it, fall through its holes and wake when it is sculpted
+([eng.physics](../physics/README.md#terrain)).
 
 ## Tests
 
