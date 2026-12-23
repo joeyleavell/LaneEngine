@@ -377,7 +377,8 @@ fn stairs(m: *pg.Mesh, pp: *const void)
 
 Either way the baker then gives the mesh **normals** (smooth across edges under 50
 degrees, split over them) and **triplanar UVs** (each triangle projected along its
-normal's largest axis, `uv_scale` units per meter; a builder may set `m.uv_scale`), and
+normal's largest axis, `uv_scale` units per meter; a builder may set `m.uv_scale`, or give corners UVs of
+their own with `triangle_uv` and `quad_uv`, as bark needs to run along a branch), and
 writes `<stem>.glb` beside the `.lproc`: positions, normals, UVs, one mesh and node per
 material, named for it, with the `.lmat` path the recipe gave it in the material's
 `extras.lmat`, and the bake's stamp in `asset.extras`. The asset database converts it like
