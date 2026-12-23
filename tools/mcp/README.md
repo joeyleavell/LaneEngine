@@ -122,7 +122,8 @@ in step.
   when it cannot, `ends_at` and `short_by`. `navmesh` tells what can be walked on, which links lead
   nowhere and, `at` a place, how much can be reached from there; `show: true` draws it over the
   viewport for a screenshot. Both make the [navmesh](../../eng/nav/README.md) anew first when the scene
-  changed. The component `"nav"` makes an entity an agent, a link or an area.
+  changed. The component `"nav"` makes an entity an agent, a link, an
+  area, or a region: in a world wider than 1 km, a box around each place agents walk in.
 - **Rigid bodies:** the built-in component `"body"` makes an entity with a collider a [rigid
   body](../../eng/scene/README.md#rigid-bodies): fields `kind` (dynamic, kinematic, fixed), `mass`
   (kg; 0: from `density`), `density`, `friction`, `restitution`, `gravity`, `linear_damping`,

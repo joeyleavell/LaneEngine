@@ -61,6 +61,20 @@ Two components of the scene ([scene.Nav](../scene/README.md#navigation)) say wha
 widest and tallest of them. What moves is not ground: a collider with a rigid body that is not
 fixed, or under an animator or an agent.
 
+### Large worlds
+
+Without anything else a mesh takes the terrain around what stands in the scene, up to 1,024 m a side. For a
+world wider than that, give entities a **Nav region**: a box, `half` around the entity, of any height. With any
+region in the scene the mesh is in the regions and nowhere else, and costs what they cover, not what lies
+between them.
+
+- One around each place where agents walk.
+- One along each road between two places: long, narrow and turned with the entity, overlapping both. Then
+  paths lead from one place to the other. A road that bends takes a region for each straight part.
+- The tools' `navmesh` says `terrain_left_out` when a scene needs regions and has none.
+
+In code they are `Settings.regions`. All regions share one cell size, chosen from what they cover together.
+
 - [authoring](authoring/authoring.lane): `mesh_of(&arena, w, models, { .. }, pool)` is the
   scene's mesh. `Keeper` ([keeper.lane](authoring/keeper.lane)) keeps one up to date while the
   scene is edited: 0.2 s after the last change, on threads of its own, only the changed tiles.
@@ -182,8 +196,10 @@ shorter lists: `Settings.tile`.
 - Through a door 1.2 m wide go about 2 a second, one behind the other. Two crowds of 60 against each
   other get about 0.8 a second through it and 1.6 through 1.8 m, up to 0.4 m into each other. More
   people than the doors can take still queue.
-- Of a terrain, only what is within 128 m (`Settings.land`) of what stands or walks in the scene, and at
-  most 1,024 m a side, is in the mesh. The larger, the coarser its cells, up to an agent's radius.
+- Without regions (above), only what is within 128 m (`Settings.land`) of what stands or walks in the scene,
+  and at most 1,024 m a side, is in the mesh of a terrain. The more ground a mesh covers, the coarser its
+  cells, up to an agent's radius: one cell size for all its regions.
+- The mesh does not follow the player: what no region covers has no floor for agents.
 - One mesh is for one size of agent. Two that differ much (a person and a truck) need two.
 - Polygons follow whole cells: along a wall that is not on an axis the mesh is up to 5 cm further
   from it than needed, and gaps within a cell or two of the agent's width may be closed.
