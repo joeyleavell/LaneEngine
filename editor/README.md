@@ -25,6 +25,12 @@ banner over the viewport. `--commands FILE` runs the same requests from a file
 (answers on stdout), `--exit-after-commands` quits after them, `--no-remote`
 leaves the pipe closed. If no secondary display is available the editor exits before creating a window.
 
+**An editor nobody works in rests.** Three seconds after another window takes the keyboard, with the
+mouse elsewhere, nothing loading and no tool waiting, it draws 30 frames a second; one that tools
+started (`--pipe`, `--commands`, `--secondary`) draws 8, or 30 in Play. A command, a click or the mouse
+over it wakes it at once. Read frame times within those three seconds, or measure with `--frames N`,
+which never rests.
+
 **Projects.** The editor works in a project (`eng/project/README.md`): a
 `.lproject` named on the command line, else the sample project
 (`samples\project\Sample.lproject`, from the repository's root), else the
