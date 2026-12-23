@@ -42,6 +42,37 @@ Ambient occlusion has its own scale: how much of the surroundings within the eff
 sees, 0 to 1, against the same measured with rays. Light from glowing surfaces counts as bounce light
 and reflections, as in the engine.
 
+## The first table
+
+Means over five fixed views a scene, 2026-12-22, quality High, 1024 samples: bias / error, each over the true
+light of that part. Every view is in [tools/truth/results.md](../../../tools/truth/results.md).
+
+| Scene (5 views each) | All light | FLIP | Direct and shadows | Diffuse bounce | Reflections | Ambient occlusion |
+|---|---:|---:|---:|---:|---:|---:|
+| Sponza night, as it ships (no GI, no reflections) | -16% / 18% | 0.103 | +1% / 6% | -98% / 98% | -98% / 98% | +5% / 16% |
+| Breach, as it ships (no GI, no reflections) | -8% / 12% | 0.047 | +2% / 4% | -68% / 75% | -78% / 82% | +1% / 8% |
+| Light Lab, as it ships (screen GI and reflections) | -23% / 27% | 0.175 | -6% / 16% | -78% / 78% | -60% / 65% | +0% / 9% |
+| Sponza night, voxel GI and screen reflections | -4% / 9% | 0.051 | +1% / 6% | -26% / 38% | -38% / 49% | +5% / 16% |
+| Breach, the same | +3% / 11% | 0.040 | +2% / 4% | +32% / 77% | -15% / 67% | +1% / 8% |
+| Light Lab, the same | +7% / 27% | 0.162 | -6% / 16% | +80% / 97% | -28% / 55% | +0% / 9% |
+| Sponza day, voxel GI and screen reflections | -14% / 24% | 0.044 | +7% / 14% | -46% / 54% | -54% / 64% | +5% / 16% |
+| Light Lab, voxel GI and ray-traced reflections | +11% / 26% | 0.153 | -6% / 16% | +80% / 97% | -0% / 44% | +0% / 9% |
+
+Where the frame is furthest off:
+
+1. **Bounce light that is not there.** Sponza and Breach ship with GI off, and on average 16% and 8% of all their
+   light is missing. That is most of what is wrong with them.
+2. **Voxel GI near glowing surfaces and lamps is far too bright**: 1.6 to 2 times the truth in Light Lab, 2.3 times
+   on Breach's yard under its lamp.
+3. **Voxel GI is too dark where light has to travel**: 26% on average in Sponza at night, 46% by day, and 75% in the
+   side aisle by day, whose light all comes off the sunlit floor outside.
+4. **Screen reflections** lose what is off the screen: 15 to 54% too dark by scene. Rays bring the mean right in
+   Light Lab, but pixels are still 44% off: what is reflected is lit by the same voxel GI.
+5. **Direct light and shadows** are the closest: within 2% on average in Sponza at night and Breach. Sun
+   shadows' edges are too bright by day (7%, and 28% in the side aisle, where little other direct light is), lamps
+   leak along ledges and folds of cloth, and Light Lab's 6% are highlights on balls (see below).
+6. **Ambient occlusion** is right on average but for Sponza from above, 22% too open.
+
 ## Memory
 
 While a comparison is on it holds 112 bytes a pixel, and the path tracer 48 more than usual to keep the parts:
@@ -52,7 +83,8 @@ While a comparison is on it holds 112 bytes a pixel, and the path tracer 48 more
 - **Reflections of bounce light are only as good as `live.lane`'s copy of the passes.** An effect that
   adds light from around must be added there, or its light counts as direct.
 - **Specular anti-aliasing counts as error.** The G-buffer makes shiny surfaces rougher where their normals
-  turn within a pixel (`deferred/gbuffer.lane`), which spreads highlights on small balls: too bright
-  around them.
+  turn within a pixel (`deferred/gbuffer.lane`), which spreads highlights on small balls: too dark in their
+  middle, too bright around it. A few such pixels are so bright that they weigh on the mean (Light Lab's low
+  view: 30% too dark) though no one sees it (FLIP 0.006).
 - **The sky's diffuse light is 4% too bright on every rough surface.** The frame gives it all to the
   diffuse color; the truth, and the frame's own direct light, first take what Fresnel reflects.

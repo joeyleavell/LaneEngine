@@ -15,5 +15,5 @@ lane build --target editor
 ```
 
 And the same with `lightlab_gi.jsonl`, `sponza_gi.jsonl` and `breach_gi.jsonl`. `lightlab_rays.jsonl` has ray-traced
-reflections instead of the screen's. Add `--quality low|medium|ultra` to measure another preset, and a `screenshot` command after a
+reflections instead of the screen's, `sponza_day.jsonl` a sun and a sky. The first results: [results.md](results.md). Add `--quality low|medium|ultra` to measure another preset, and a `screenshot` command after a
 comparison to keep its picture.
