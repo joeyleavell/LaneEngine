@@ -294,7 +294,9 @@ Joints (ours / Jolt):
 - A body more than about 45 m across finds only the first 4096 triangles of 1 m terrain under it.
 - Water: a hull is solid, so an open boat is a closed one of a lower density. No lift from speed, no
   waves made, no splash. A body does not shield another from the current. One that rests against
-  something in a river sleeps there; that has to change when the water gets waves.
+  something in a river sleeps there. On water with a swell what floats never sleeps, so it costs its
+  step; what lies on the bed does. A ship's [dry hull](../water/README.md) is not known here: cargo in
+  its hold floats as if in the lake.
 - Characters (`walk`) do not swim: they walk on the bed.
 - No rolling friction: a ball on a flat floor is stopped only by its damping.
 
