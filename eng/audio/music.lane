@@ -1,0 +1,635 @@
+// Music: long pieces decoded as they play, on the mixer's own clock.
+//
+// A track (an LMUS file, codec.lane) is up to four layers that play in step, each with a level
+// that moves on its own. Tracks change at once, or on the next beat, bar or end of what plays,
+// to the sample; the old one fades while the new one comes in. A sting plays over the music and
+// holds it down; duck() holds it down for as long as somebody speaks.
+//
+// The mixer thread does all of it: it decodes a packet when a playing layer runs out (1024
+// samples, some 40 microseconds) and adds the result to the block before the limiter. A layer
+// nobody hears is not decoded, and joins in step when its level comes up.
+
+import std.mem;
+import std.fs;
+import std.cpu;
+
+pub const MAX_TRACKS: u32 = 64;
+const DECKS: u32 = 4;      // tracks sounding at once: three of music, and the last for stings
+const STING: u32 = 3;
+const AHEAD: u32 = 4096;   // a layer's ring of decoded samples (a power of two)
+const EVENTS: u32 = 16;    // changes waiting for their beat
+const NONE: u32 = 0xFFFFFFFF;
+
+pub struct Track
+{
+    id: u32,   // 0: none
+}
+
+// When a change happens, in the time of the music that plays (at once when none does).
+pub enum When : u32
+{
+    now,
+    beat,
+    bar,
+    end,   // where the piece ends or goes round
+}
+
+pub struct MusicParams
+{
+    when: When = .now,
+    fade_in: f32 = 0.0,         // seconds
+    fade_out: f32 = 1.5,   // of what played before; with .end a piece that ends is left to ring
+    volume: f32 = 1.0,
+    from: f32 = 0.0,            // the bar to start at
+    layers: u32 = 0xFFFFFFFF,   // the ones heard from the start, a bit each
+}
+
+// What the music is doing, as the mixer last said.
+pub struct MusicState
+{
+    track: u32,      // 0: nothing plays
+    bar: u32,
+    beat: f32,       // in the bar
+    seconds: f32,    // into the piece
+    rounds: u32,     // times it has gone round
+    waiting: bool,   // a change waits for its beat
+    ducked: f32,     // 1: not held down
+}
+
+struct Layer
+{
+    level: f32,
+    to: f32,
+    rate: f32,      // level a second
+    made: u64,      // samples of the deck's time decoded so far
+    tail_of: u32,   // the packet whose second half `tail` holds
+}
+
+struct Deck
+{
+    on: bool,
+    track: u32,
+    from: u64,   // the file's sample the deck started at
+    pos: u64,    // 32.32 samples since then
+    volume: f32,
+    fade: f32,   // 0..1
+    to: f32,
+    rate: f32,   // fade a second; at 0 going down the deck ends
+    layers: [4]Layer,
+}
+
+enum Change : u32
+{
+    none,
+    play,
+    stop,
+    layer,
+    sting,
+}
+
+struct Event
+{
+    change: Change,
+    at: u64,      // the mixer's clock, output frames
+    track: u32,
+    layer: u32,   // which, or the layers heard (play)
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+    ring: bool,   // the old track is not faded
+}
+
+pub struct Music
+{
+    // The game's side.
+    files: []MusicFile,
+    hashes: []u64,
+    count: u32,   // tracks, silence included
+    // The mixer's side.
+    decks: [4]Deck,
+    lead: u32,       // the deck changes are timed by
+    events: [16]Event,
+    clock: u64,
+    duck: f32,       // the game's hold, and the stings'
+    duck_to: f32,
+    duck_rate: f32,
+    under: f32,
+    under_to: f32,
+    level: f32,      // group and master volume after the last block
+    decoder: Decoder,
+    two: []f32x2,    // a packet
+    ring: []f32x2,   // DECKS * MAX_LAYERS * AHEAD
+    tail: []f32x2,   // DECKS * MAX_LAYERS * FRAME
+    packets: u64,    // decoded so far
+    // mixer -> game: written between two steps of `turn` (odd while it is being written)
+    turn: u32,
+    state: MusicState,
+}
+
+pub fn create_music(arena: *mem.Arena) -> Music
+{
+    let slots = u64(DECKS * MAX_LAYERS);
+    var m = Music{
+        files = mem.alloc(arena, MusicFile, u64(MAX_TRACKS)),
+        hashes = mem.alloc(arena, u64, u64(MAX_TRACKS)),
+        count = 1,
+        lead = NONE,
+        duck = 1.0,
+        duck_to = 1.0,
+        duck_rate = 1.0,
+        under = 1.0,
+        under_to = 1.0,
+        level = 1.0,
+        decoder = create_decoder(arena),
+        two = mem.alloc(arena, f32x2, u64(FRAME) * 2),
+        ring = mem.alloc(arena, f32x2, slots * u64(AHEAD)),
+        tail = mem.alloc(arena, f32x2, slots * u64(FRAME)),
+        ..
+    };
+    m.state.ducked = 1.0;
+    // an arena used before does not give zeros
+    for (k in 0..len(m.ring)) { m.ring[k] = f32x2(0.0); }
+    for (k in 0..len(m.tail)) { m.tail[k] = f32x2(0.0); }
+    return m;
+}
+
+// ---------------------------------------------------------------------------
+// The game's side
+
+// A track from the bytes of an LMUS file, which must stay where they are as long as the Audio
+// does, as must `arena` (the file's tables, some 120 KB).
+pub fn add_music(a: *Audio, arena: *mem.Arena, bytes: []const u8) -> (Track, MusicError)
+{
+    let m = &a.music;
+    if (m.count >= MAX_TRACKS) { return ({ id = 0 }, .no_room); }
+    let (f, e) = parse_music(arena, bytes);
+    if (e != .ok) { return ({ id = 0 }, e); }
+    m.files[m.count] = f;
+    m.count += 1;
+    return ({ id = m.count - 1 }, .ok);
+}
+
+// A track from a file, read into `arena`.
+pub fn load_music(a: *Audio, arena: *mem.Arena, path: []const u8) -> (Track, bool)
+{
+    let mark = arena.used;
+    let (bytes, err) = fs.read_file(arena, path);
+    if (err == .ok)
+    {
+        let (t, e) = add_music(a, arena, bytes);
+        if (e == .ok) { return (t, true); }
+    }
+    arena.used = mark;
+    return ({ id = 0 }, false);
+}
+
+// Why load_music refuses the file at `path` ("" when it would load now).
+pub fn music_problem(a: *const Audio, scratch: *mem.Arena, path: []const u8) -> []const u8
+{
+    let (bytes, err) = fs.read_file(scratch, path);
+    if (err == .not_found) { return "there is no such file"; }
+    if (err != .ok) { return "the file cannot be read"; }
+    let (_, e) = parse_music(scratch, bytes);
+    if (e == .ok && a.music.count >= MAX_TRACKS) { return music_error_text(.no_room); }
+    return music_error_text(e);
+}
+
+// A track's file: its bars, marks, layers and length. null for none.
+pub fn track_file(a: *const Audio, t: Track) -> *const MusicFile
+{
+    if (t.id == 0 || t.id >= a.music.count) { return null; }
+    return &a.music.files[t.id];
+}
+
+fn music_command(op: Op, t: u32) -> Command
+{
+    var c = command(op, { index = 0, generation = 0 });
+    c.sound = t;
+    return c;
+}
+
+// Makes `t` the music. A change still waiting for its beat is forgotten. Whether it was sent.
+pub fn play_music(a: *Audio, t: Track, p: MusicParams) -> bool
+{
+    if (t.id == 0 || t.id >= a.music.count) { return false; }
+    var c = music_command(.music_play, t.id);
+    c.group = bitcast(u32, p.when);
+    c.flags = p.layers;
+    c.x = p.volume;
+    c.y = p.fade_in;
+    c.z = p.fade_out;
+    c.w = p.from;
+    return push(a, c);
+}
+
+pub fn stop_music(a: *Audio, when: When, fade: f32) -> bool
+{
+    var c = music_command(.music_stop, 0);
+    c.group = bitcast(u32, when);
+    c.z = fade;
+    return push(a, c);
+}
+
+// Moves layer k of the music that plays when the change happens to `level` over `fade` seconds.
+pub fn set_layer(a: *Audio, k: u32, level: f32, fade: f32, when: When) -> bool
+{
+    if (k >= MAX_LAYERS) { return false; }
+    var c = music_command(.music_layer, 0);
+    c.group = bitcast(u32, when);
+    c.flags = k;
+    c.x = level;
+    c.y = fade;
+    return push(a, c);
+}
+
+// Plays `t` over the music, which goes down to `under` of itself until the last second of it.
+pub fn sting(a: *Audio, t: Track, when: When, volume: f32, under: f32) -> bool
+{
+    if (t.id == 0 || t.id >= a.music.count) { return false; }
+    var c = music_command(.music_sting, t.id);
+    c.group = bitcast(u32, when);
+    c.x = volume;
+    c.y = under;
+    return push(a, c);
+}
+
+// Holds the music (not the stings) at `level` of itself, there in `fade` seconds: 0.4 while
+// somebody speaks, 1 after.
+pub fn duck_music(a: *Audio, level: f32, fade: f32) -> bool
+{
+    var c = music_command(.music_duck, 0);
+    c.x = level;
+    c.y = fade;
+    return push(a, c);
+}
+
+// What the music is doing: up to a block old.
+pub fn music_state(a: *const Audio) -> MusicState
+{
+    let m = &a.music;
+    var s = MusicState{ ducked = 1.0, .. };
+    for (tries in 0..1000)
+    {
+        let before = cpu.atomic_load(&m.turn, .acquire);
+        s = m.state;
+        if ((before & 1) == 0 && cpu.atomic_load(&m.turn, .acquire) == before) { break; }
+    }
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// The mixer's side
+
+fn apply_music(m: *Music, rate: u32, c: *const Command)
+{
+    if (c.op == .music_duck)
+    {
+        m.duck_to = clamp(finite(c.x), 0.0, 4.0);
+        m.duck_rate = abs(m.duck_to - m.duck) / max(finite(c.y), 0.005);
+        return;
+    }
+    var e = Event{
+        change = .play,
+        at = m.clock,
+        track = c.sound,
+        layer = c.flags,
+        x = max(finite(c.x), 0.0),
+        y = max(finite(c.y), 0.0),
+        z = max(finite(c.z), 0.0),
+        w = max(finite(c.w), 0.0),
+        ring = false,
+    };
+    if (c.op == .music_stop) { e.change = .stop; }
+    if (c.op == .music_layer) { e.change = .layer; }
+    if (c.op == .music_sting) { e.change = .sting; }
+    if (e.change == .play || e.change == .stop)
+    {
+        for (k in 0..EVENTS)
+        {
+            let was = m.events[k].change;
+            if (was == .play || was == .stop) { m.events[k].change = .none; }
+        }
+    }
+    let when = bitcast(When, min(c.group, 3));
+    if (when != .now && m.lead != NONE)
+    {
+        let d = &m.decks[m.lead];
+        e.at = m.clock + frames_until(m, d, when, rate);
+        e.ring = when == .end && !m.files[d.track].loops;
+    }
+    for (k in 0..EVENTS)
+    {
+        if (m.events[k].change == .none)
+        {
+            m.events[k] = e;
+            return;
+        }
+    }
+    fire(m, &e);   // sixteen changes are waiting: this one does not
+}
+
+fn step_for(f: *const MusicFile, rate: u32) -> u64
+{
+    return (u64(f.rate) << 32) / u64(max(rate, 1));
+}
+
+// The sample of its file a deck is at.
+fn place_in(f: *const MusicFile, d: *const Deck) -> u32
+{
+    let at = d.from + (d.pos >> 32);
+    if (f.loops) { return trunc(u32, at % u64(f.frames)); }
+    return trunc(u32, min(at, u64(f.frames)));
+}
+
+// Output frames until the next beat, bar or end of a deck's track.
+fn frames_until(m: *const Music, d: *const Deck, when: When, rate: u32) -> u64
+{
+    let f = &m.files[d.track];
+    let at = place_in(f, d);
+    let last = bar_frame(f, f.bars);
+    if (at >= last) { return 0; }   // in the tail of a piece that has ended
+    let bar = bar_at(f, at);
+    var to = bar_frame(f, bar + 1);
+    if (when == .end) { to = last; }
+    if (when == .beat)
+    {
+        let a = bar_frame(f, bar);
+        let k = u32(f32(at - a) / f32(to - a) * f32(f.beats) + 0.0001) + 1;
+        if (k < f.beats) { to = max(a + trunc(u32, u64(to - a) * u64(k) / u64(f.beats)), at + 1); }
+    }
+    let step = step_for(f, rate);
+    let part = d.pos & 0xFFFFFFFF;
+    return ((u64(to - at) << 32) - part + step - 1) / step;
+}
+
+fn fade_out(d: *Deck, seconds: f32)
+{
+    d.to = 0.0;
+    d.rate = max(d.fade, 0.001) / max(seconds, 0.01);
+}
+
+fn start_deck(m: *Music, k: u32, e: *const Event)
+{
+    let f = &m.files[e.track];
+    let d = &m.decks[k];
+    var from = bar_frame(f, min(u32(e.w), f.bars - 1));
+    slice(d, 1)[0] = {
+        on = true,
+        track = e.track,
+        from = u64(from),
+        pos = 0,
+        volume = e.x,
+        fade = select(e.y > 0.0, 0.0, 1.0),
+        to = 1.0,
+        rate = 1.0 / max(e.y, 0.01),
+        ..
+    };
+    for (l in 0..MAX_LAYERS)
+    {
+        let level = f32(u1((e.layer >> l & 1) != 0));
+        d.layers[l] = { level = level, to = level, rate = 1.0, made = 0, tail_of = NONE };
+        m.ring[ring_at(k, l) + AHEAD - 1] = f32x2(0.0);
+    }
+}
+
+fn fire(m: *Music, e: *const Event)
+{
+    switch (e.change)
+    {
+        case .play:
+        {
+            if (m.lead != NONE && !e.ring) { fade_out(&m.decks[m.lead], e.z); }
+            // a free deck, or the one nearest silence
+            var best: u32 = 0;
+            var least: f32 = 1.0e9;
+            for (k in 0..STING)
+            {
+                let d = &m.decks[k];
+                let loud = select(
+                    d.on,
+                    d.fade * d.volume + select(k == m.lead, f32(10.0), 0.0),
+                    -1.0,
+                );
+                if (loud < least) { least = loud; best = k; }
+            }
+            start_deck(m, best, e);
+            m.lead = best;
+        }
+        case .stop:
+        {
+            if (m.lead != NONE && !e.ring) { fade_out(&m.decks[m.lead], e.z); }
+            m.lead = NONE;
+        }
+        case .layer:
+        {
+            if (m.lead != NONE && e.layer < MAX_LAYERS)
+            {
+                let l = &m.decks[m.lead].layers[e.layer];
+                l.to = e.x;
+                l.rate = abs(l.to - l.level) / max(e.y, 0.005);
+            }
+        }
+        case .sting:
+        {
+            var once = slice(e, 1)[0];
+            once.y = 0.0;
+            once.w = 0.0;
+            once.layer = NONE;
+            start_deck(m, STING, &once);
+            m.under_to = clamp(e.y, 0.0, 1.0);
+        }
+        default: {}
+    }
+}
+
+fn ring_at(deck: u32, layer: u32) -> u32 { return (deck * MAX_LAYERS + layer) * AHEAD; }
+
+// Decodes a layer until `to` (samples of the deck's time) is there.
+fn make_ready(m: *Music, k: u32, l: u32, to: u64)
+{
+    let d = &m.decks[k];
+    let f = &m.files[d.track];
+    let y = &d.layers[l];
+    let ring = m.ring[ring_at(k, l)..ring_at(k, l) + AHEAD];
+    let tail_at = (k * MAX_LAYERS + l) * FRAME;
+    let tail = m.tail[tail_at..tail_at + FRAME];
+    while (y.made < to)
+    {
+        var at = d.from + y.made;
+        if (f.loops) { at = at % u64(f.frames); }
+        if (at >= u64(f.frames))
+        {
+            for (i in 0..FRAME) { ring[trunc(u32, y.made + u64(i)) & (AHEAD - 1)] = f32x2(0.0); }
+            y.made += u64(FRAME);
+            continue;
+        }
+        let packet = trunc(u32, at / u64(FRAME));
+        let skip = trunc(u32, at % u64(FRAME));
+        if (y.tail_of != packet)
+        {
+            decode_packet(f, &m.decoder, l, packet, m.two);
+            for (i in 0..FRAME) { tail[i] = m.two[FRAME + i]; }
+            m.packets += 1;
+        }
+        decode_packet(f, &m.decoder, l, packet + 1, m.two);
+        m.packets += 1;
+        let n = min(FRAME - skip, trunc(u32, u64(f.frames) - at));
+        let first = trunc(u32, y.made);
+        for (i in 0..n) { ring[(first + i) & (AHEAD - 1)] = tail[skip + i] + m.two[skip + i]; }
+        for (i in 0..FRAME) { tail[i] = m.two[FRAME + i]; }
+        y.tail_of = packet + 1;
+        y.made += u64(n);
+    }
+}
+
+fn move_to(x: f32, to: f32, by: f32) -> f32
+{
+    return select(x < to, min(x + by, to), max(x - by, to));
+}
+
+// Halfway through a crossfade both sides are at 0.7: the loudness holds.
+fn curve(x: f32) -> f32 { return select(x < 1.0, sin(x * 1.57079633), x); }
+
+// Adds `n` frames of a deck to `out`; `over0` and `over1` are the gains over it at both ends.
+fn mix_deck(m: *Music, k: u32, out: []f32x2, n: u32, rate: u32, over0: f32, over1: f32)
+{
+    let d = &m.decks[k];
+    let f = &m.files[d.track];
+    let seconds = f32(n) / f32(rate);
+    let step = step_for(f, rate);
+    let g0 = curve(d.fade) * d.volume * over0;
+    d.fade = move_to(d.fade, d.to, d.rate * seconds);
+    let g1 = curve(d.fade) * d.volume * over1;
+    let first = (d.pos >> 32);
+    let to = ((d.pos + step * u64(n - 1)) >> 32) + 3;
+    for (l in 0..f.layers)
+    {
+        let y = &d.layers[l];
+        let l0 = y.level;
+        y.level = move_to(y.level, y.to, y.rate * seconds);
+        if (l0 <= 0.0 && y.level <= 0.0) { continue; }
+        // a layer that was not heard: from here on, and the sample before for the curve through it
+        if (y.made < first)
+        {
+            y.made = select(first > 0, first - 1, first);
+            y.tail_of = NONE;
+        }
+        make_ready(m, k, l, to);
+        let ring = m.ring[ring_at(k, l)..ring_at(k, l) + AHEAD];
+        let a = g0 * l0;
+        let b = (g1 * y.level - a) / f32(n);
+        if (step == 0x100000000 && (d.pos & 0xFFFFFFFF) == 0)
+        {
+            let from = trunc(u32, first);
+            for (i in 0..n) { out[i] += ring[(from + i) & (AHEAD - 1)] * (a + b * f32(i)); }
+            continue;
+        }
+        var pos = d.pos;
+        for (i in 0..n)
+        {
+            let at = trunc(u32, pos >> 32);
+            let t = f32(trunc(u32, pos)) / 4294967296.0;
+            let sm = ring[(at - 1) & (AHEAD - 1)];
+            let s0 = ring[at & (AHEAD - 1)];
+            let s1 = ring[(at + 1) & (AHEAD - 1)];
+            let s2 = ring[(at + 2) & (AHEAD - 1)];
+            let a0 = s1 - sm;
+            let a1 = sm * 2.0 - s0 * 5.0 + s1 * 4.0 - s2;
+            let a2 = (s0 - s1) * 3.0 + s2 - sm;
+            out[i] += (s0 + (a0 + (a1 + a2 * t) * t) * (t * 0.5)) * (a + b * f32(i));
+            pos += step;
+        }
+    }
+    d.pos += step * u64(n);
+    let gone = d.to <= 0.0 && d.fade <= 0.0;
+    let over = !f.loops && d.from + (d.pos >> 32) >= u64(f.frames);
+    if (gone || over)
+    {
+        d.on = false;
+        if (m.lead == k) { m.lead = NONE; }
+    }
+}
+
+// Adds a block of music to `out`, changes and all. `level` is the group's volume.
+fn mix_music(m: *Music, out: []f32x2, n: u32, rate: u32, level: f32)
+{
+    var at: u32 = 0;
+    while (at < n)
+    {
+        var run = n - at;
+        // due changes, in the order they were asked for
+        for (k in 0..EVENTS)
+        {
+            let e = m.events[k];
+            if (e.change == .none) { continue; }
+            if (e.at <= m.clock)
+            {
+                m.events[k].change = .none;
+                fire(m, &e);
+            }
+            else
+            {
+                run = trunc(u32, min(u64(run), e.at - m.clock));
+            }
+        }
+        let seconds = f32(run) / f32(rate);
+        let sting = &m.decks[STING];
+        if (!sting.on || time_left(m, sting) < 1.0) { m.under_to = 1.0; }
+        let was = m.duck * m.under;
+        m.duck = move_to(m.duck, m.duck_to, m.duck_rate * seconds);
+        m.under = move_to(
+            m.under,
+            m.under_to,
+            seconds * select(m.under_to < m.under, f32(8.0), 1.0),
+        );
+        let is = m.duck * m.under;
+        let v0 = m.level;
+        let v1 = v0 + (level - v0) * f32(run) / f32(n - at);
+        m.level = v1;
+        for (k in 0..DECKS)
+        {
+            if (!m.decks[k].on) { continue; }
+            let part = out[at..at + run];
+            if (k == STING)
+            {
+                mix_deck(m, k, part, run, rate, v0, v1);
+            }
+            else
+            {
+                mix_deck(m, k, part, run, rate, v0 * was, v1 * is);
+            }
+        }
+        m.clock += u64(run);
+        at += run;
+    }
+    tell(m);
+}
+
+fn time_left(m: *const Music, d: *const Deck) -> f32
+{
+    let f = &m.files[d.track];
+    let at = d.from + (d.pos >> 32);
+    return f32(u64(f.frames) - min(at, u64(f.frames))) / f32(f.rate);
+}
+
+fn tell(m: *Music)
+{
+    var s = MusicState{ ducked = m.duck * m.under, .. };
+    if (m.lead != NONE)
+    {
+        let d = &m.decks[m.lead];
+        let f = &m.files[d.track];
+        let at = place_in(f, d);
+        s.track = d.track;
+        s.bar = bar_at(f, at);
+        let a = bar_frame(f, s.bar);
+        s.beat = f32(f.beats) * f32(at - a) / f32(bar_frame(f, s.bar + 1) - a);
+        s.seconds = f32(at) / f32(f.rate);
+        if (f.loops) { s.rounds = trunc(u32, (d.from + (d.pos >> 32)) / u64(f.frames)); }
+    }
+    for (k in 0..EVENTS) { s.waiting = s.waiting || m.events[k].change != .none; }
+    cpu.atomic_store(&m.turn, m.turn + 1, .release);
+    m.state = s;
+    cpu.atomic_store(&m.turn, m.turn + 1, .release);
+}

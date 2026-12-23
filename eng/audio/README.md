@@ -23,6 +23,39 @@ sliders for the volumes, pan and pitch, a button that starts all 256 voices, a s
 meters drawn with draw2d, and the mixer's cost and the device's underruns live.
 `audio.exe --bench` times the mixer alone (`--3d`: every voice in 3D and moving).
 
+## Music
+
+Long pieces are not sounds of the pool: they stay small in memory and are decoded as they play.
+
+```lane
+let (tavern, ok) = audio.load_music(&a, &arena, "tavern.lmus");
+audio.play_music(&a, tavern, { fade_in = 1.0, layers = 1, .. });     // only its first layer
+audio.set_layer(&a, 1, 1.0, 2.0, .bar);                              // the second joins at the next bar
+audio.play_music(&a, night, { when = .bar, fade_out = 2.0, .. });    // now, beat, bar or end
+audio.play_music(&a, rest, { when = .end, .. });                     // after what plays; its tail rings on
+audio.sting(&a, found, .beat, 1.0, 0.5);                             // over the music, held at half
+audio.duck_music(&a, 0.4, 0.3);                                      // while somebody speaks; 1.0 after
+let now = audio.music_state(&a);                                     // track, bar, beat, seconds, waiting
+```
+
+- **Files** (`codec.lane`, `.lmus`): `encode_music` takes up to four stereo layers of one length,
+  the frame each bar starts at, the beats in a bar and named marks, and writes about 1 MB a
+  minute a layer (some 140 kbit/s; `quality` moves it by dB). It is an MDCT codec: packets of
+  1024 samples as mid and side, rounded in steps a masking model allows in each of 28 bands,
+  less where an attack would let the noise be heard before it, coded with rANS against tables
+  counted from the file. A packet needs no other to be read. Every offset is checked when the
+  file is opened, and a damaged packet is noise, never a read outside the file.
+- **The player** (`music.lane`) runs on the mixer thread, in the mixer's clock. Three tracks
+  can sound at once, and a sting; what plays last sets the time for changes, which happen
+  on the exact output frame. Layers are always in step; a silent one is not decoded and joins
+  where the others are. A loop goes round without a seam whatever its length, since the file
+  was written with its end running into its start.
+- **Volumes**: the music group's and the master's, then the fades (a crossfade holds its
+  loudness), then the ducks: the game's and the sting's multiply.
+- `from` starts at a bar; `mark_at` and `bar_at` find the bar of a named place, for a cutscene.
+- The file's bytes and its tables (some 120 KB) stay in memory for each track: 64 tracks at most,
+  never unloaded.
+
 ## Design
 
 - **Voices are a table.** 256 rows, one column per property (sound, generation, group,
@@ -165,7 +198,8 @@ mix, is a few microseconds (one `GetCurrentPadding`).
 - `wav.lane`: RIFF/WAVE: PCM 8/16/24/32-bit, float32, mono or stereo, any rate,
   `WAVE_FORMAT_EXTENSIBLE`. Every offset is checked before it is read; truncated or
   inconsistent files are refused (`WavError`).
-- `tests.lane`: `lane test eng/audio`.
+- `codec.lane`, `music.lane`: music files and the player (see Music).
+- `tests.lane`, `tests_music.lane`: `lane test eng/audio` (about three minutes; `--lanes 8`: one).
 
 ## OGG Vorbis
 
@@ -188,9 +222,8 @@ libraries:
   acceptable today. The mixer decodes every sound whole into its pool, so Vorbis would not
   save memory until streaming exists.
 
-So it is not reasonable for this milestone. Cheaper steps, in order: IMA ADPCM in `.wav`
-(4:1, a page of Lane for each direction, decoded at load), then streaming long sounds from
-disk, then a Vorbis decoder if packaged size matters.
+So it was not reasonable then. Music has a codec of its own since (`codec.lane`, about a tenth
+of the WAV); a Vorbis decoder would only be for reading other people's files.
 
 ## Limits
 
@@ -204,10 +237,8 @@ disk, then a Vorbis decoder if packaged size matters.
 ## Next
 
 - A shorter device buffer (now `buffer_ms` 100) and latency, measured against underruns.
-- Streaming: music and long ambiences decoded a block ahead into a ring per voice instead
-  of the pool, so a sound need not fit in memory.
-- Smaller files (see OGG Vorbis below): IMA ADPCM first.
+- Long ambiences as voices in the world: the music's files, one ring per voice.
 - 3D: distance filtering (a one-pole low-pass per voice), occlusion, HRTF.
-- Effects: per-group filters (biquads), a send to a reverb, ducking music under dialogue.
+- Effects: per-group filters (biquads), a send to a reverb.
 - Voice stealing by priority and audibility, and virtual voices that keep their cursor
   while silent.

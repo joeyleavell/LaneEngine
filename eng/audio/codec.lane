@@ -1,0 +1,753 @@
+// Music in small files: "LMUS", about 1 MB a minute for a stereo layer at the default quality.
+//
+// A file is one or more stereo layers of the same length, cut into frames of 1024 samples. Each
+// frame is an MDCT of itself and the frame before it (mid and side), its numbers rounded in steps
+// that a masking model allows for each of 28 bands, and coded with rANS against tables counted
+// from the file itself. A frame needs no other frame to be read, so a player can start anywhere,
+// skip a layer nobody hears, and join a loop's end to its start without a seam.
+//
+// Beside the sound the file knows its own music: where every bar starts, the beats in a bar, and
+// named places (marks) for a cutscene to hold on to.
+
+import std.mem;
+import eng.fft;
+
+pub const FRAME: u32 = 1024;
+pub const MAX_LAYERS: u32 = 4;
+const BANDS: u32 = 28;
+const TOP: u32 = 864;        // numbers kept: up to 20 kHz at 48 kHz
+const SYMBOLS: u32 = 18;     // 0..16, and 17: a larger one follows
+const ESCAPE: u32 = 17;
+const CONTEXTS: u32 = 52;
+const STEPS: u32 = 64;       // how the step moves from band to band
+const TABLES: u32 = 53;      // the contexts, then the steps
+const BITS: u32 = 11;
+const ONE: u32 = 2048;
+const LOW: u32 = 0x800000;   // the coder's state stays above this
+const HEADER: u64 = 64;
+const VERSION: u32 = 1;
+const NAME: u64 = 20;
+
+const EDGES: [29]u32 = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+    448, 512, 608, 704, 784, 864,
+];
+
+pub struct Mark
+{
+    name: []const u8,
+    frame: u32,
+}
+
+pub struct MusicDesc
+{
+    layers: [4][]const f32,   // each interleaved stereo, all as long as the first
+    names: [4][]const u8,
+    layer_count: u32,
+    rate: u32 = 48000,
+    loops: bool,
+    beats: u32 = 4,           // in a bar
+    bars: []const u32,        // the frame every bar starts at, and where the last ends
+    marks: []const Mark,
+    quality: f32 = 0.0,       // dB finer (more) or coarser (less) than usual
+}
+
+pub enum MusicError : u32
+{
+    ok,
+    not_music,   // not an LMUS file, or another version
+    truncated,
+    inconsistent,
+    no_room,     // the player's table of tracks is full
+}
+
+// A file ready to be read: views into its bytes, and its tables opened up.
+pub struct MusicFile
+{
+    bytes: []const u8,
+    rate: u32,
+    frames: u32,    // of sound
+    packets: u32,   // coded frames a layer
+    layers: u32,
+    loops: bool,
+    beats: u32,
+    bars: u32,
+    marks: u32,
+    bars_at: u64,
+    marks_at: u64,
+    names_at: u64,
+    offsets_at: u64,
+    data_at: u64,
+    lookup: []u8,   // TABLES * ONE: the symbol of each slot
+    start: []u16,   // TABLES * 64: where it starts
+    share: []u16,   // and how many slots it has
+}
+
+// What decoding needs to work in, for one thread.
+pub struct Decoder
+{
+    mdct: fft.Mdct,
+    mid: []f32,
+    side: []f32,
+    near: []u32,   // magnitudes of the mid just read
+    wave: []f32,   // 2 frames
+}
+
+pub fn create_decoder(arena: *mem.Arena) -> Decoder
+{
+    return {
+        mdct = fft.create_mdct(arena, FRAME),
+        mid = mem.alloc(arena, f32, u64(FRAME)),
+        side = mem.alloc(arena, f32, u64(FRAME)),
+        near = mem.alloc(arena, u32, u64(FRAME)),
+        wave = mem.alloc(arena, f32, u64(FRAME) * 2),
+    };
+}
+
+fn width_of(table: u32) -> u32 { return select(table < CONTEXTS, SYMBOLS, STEPS); }
+
+fn two_to(x: f32) -> f32 { return exp(x * 0.69314718); }
+
+fn log_two(x: f32) -> f32 { return log(x) * 1.44269504; }
+
+fn step_of(s: i32) -> f32 { return two_to(f32(s) * 0.25 - 24.0); }
+
+// What to expect of a number: its two neighbours below, and for the side the mid beside it.
+fn context_of(a: u32, b: u32, before: u32, beside: u32, side: bool) -> u32
+{
+    let t = a * 2 + b;
+    var c: u32 = 0;
+    if (t == 0)
+    {
+        c = select(before == 0, u32(0), 1);
+    }
+    else if (t < 5)
+    {
+        c = t + 1;
+    }
+    else if (t < 7)
+    {
+        c = 6;
+    }
+    else if (t < 9)
+    {
+        c = 7;
+    }
+    else if (t < 12)
+    {
+        c = 8;
+    }
+    else if (t < 16)
+    {
+        c = 9;
+    }
+    else if (t < 23)
+    {
+        c = 10;
+    }
+    else if (t < 33)
+    {
+        c = 11;
+    }
+    else
+    {
+        c = 12;
+    }
+    if (!side) { return c; }
+    return c + 13 * select(beside == 0, u32(1), select(beside < 3, u32(2), 3));
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+pub fn parse_music(arena: *mem.Arena, bytes: []const u8) -> (MusicFile, MusicError)
+{
+    var f = MusicFile{ bytes = bytes, .. };
+    let n = u64(len(bytes));
+    if (n < HEADER || !tag(bytes, 0, "LMUS") || le32(bytes, 4) != VERSION)
+    {
+        return (f, .not_music);
+    }
+    f.rate = le32(bytes, 8);
+    f.frames = le32(bytes, 12);
+    f.packets = le32(bytes, 16);
+    f.layers = le32(bytes, 20);
+    f.loops = le32(bytes, 24) != 0;
+    f.beats = le32(bytes, 28);
+    f.bars = le32(bytes, 32);
+    f.marks = le32(bytes, 36);
+    if (f.rate < 8000
+        || f.rate > 192000
+        || f.frames == 0
+        || f.frames >= 0x40000000
+        || f.packets != (f.frames + FRAME - 1) / FRAME + 1
+        || f.layers < 1
+        || f.layers > MAX_LAYERS
+        || f.beats < 1
+        || f.beats > 64
+        || f.bars < 1
+        || f.bars > 100000
+        || f.marks > 1000)
+    {
+        return (f, .inconsistent);
+    }
+    f.names_at = HEADER;
+    f.bars_at = f.names_at + NAME * u64(f.layers);
+    f.marks_at = f.bars_at + 4 * (u64(f.bars) + 1);
+    let tables_at = f.marks_at + (NAME + 4) * u64(f.marks);
+    f.offsets_at = tables_at + 2 * u64(CONTEXTS * SYMBOLS + STEPS);
+    f.data_at = f.offsets_at + 4 * (u64(f.packets) * u64(f.layers) + 1);
+    if (f.data_at > n) { return (f, .truncated); }
+    var last: u32 = 0;
+    for (k in 0..f.bars + 1)
+    {
+        let at = le32(bytes, f.bars_at + 4 * u64(k));
+        if (at > f.frames || (k > 0 && at <= last)) { return (f, .inconsistent); }
+        last = at;
+    }
+    for (k in 0..f.marks)
+    {
+        if (le32(bytes, f.marks_at + u64(k) * (NAME + 4) + NAME) > f.frames)
+        {
+            return (f, .inconsistent);
+        }
+    }
+    last = 0;
+    for (k in 0..f.packets * f.layers + 1)
+    {
+        let at = le32(bytes, f.offsets_at + 4 * u64(k));
+        if (at < last) { return (f, .inconsistent); }
+        last = at;
+    }
+    if (f.data_at + u64(last) > n) { return (f, .truncated); }
+    f.lookup = mem.alloc(arena, u8, u64(TABLES * ONE));
+    f.start = mem.alloc(arena, u16, u64(TABLES) * 64);
+    f.share = mem.alloc(arena, u16, u64(TABLES) * 64);
+    var at = tables_at;
+    for (t in 0..TABLES)
+    {
+        var sum: u32 = 0;
+        for (s in 0..width_of(t))
+        {
+            let share = le16(bytes, at);
+            at += 2;
+            if (sum + share > ONE) { return (f, .inconsistent); }
+            f.start[t * 64 + s] = trunc(u16, sum);
+            f.share[t * 64 + s] = trunc(u16, share);
+            for (k in sum..sum + share) { f.lookup[t * ONE + k] = trunc(u8, s); }
+            sum += share;
+        }
+        if (sum != ONE) { return (f, .inconsistent); }
+    }
+    return (f, .ok);
+}
+
+pub fn music_error_text(e: MusicError) -> []const u8
+{
+    switch (e)
+    {
+        case .ok: { return ""; }
+        case .not_music: { return "it is not a music file this version reads (.lmus)"; }
+        case .truncated: { return "the file is cut short"; }
+        case .inconsistent: { return "the file contradicts itself"; }
+        case .no_room: { return "the table of tracks is full"; }
+    }
+}
+
+// The frame bar k starts at (k = f.bars: where the last one ends).
+pub fn bar_frame(f: *const MusicFile, k: u32) -> u32
+{
+    return le32(f.bytes, f.bars_at + 4 * u64(min(k, f.bars)));
+}
+
+// The bar a frame is in (the last one for a tail after it).
+pub fn bar_at(f: *const MusicFile, frame: u32) -> u32
+{
+    var a: u32 = 0;
+    var b = f.bars;
+    while (a + 1 < b)
+    {
+        let m = (a + b) / 2;
+        if (bar_frame(f, m) <= frame) { a = m; } else { b = m; }
+    }
+    return a;
+}
+
+fn name_at(f: *const MusicFile, at: u64) -> []const u8
+{
+    var n: u64 = 0;
+    while (n < NAME && f.bytes[at + n] != 0) { n += 1; }
+    return f.bytes[at..at + n];
+}
+
+pub fn layer_name(f: *const MusicFile, k: u32) -> []const u8
+{
+    if (k >= f.layers) { return ""; }
+    return name_at(f, f.names_at + NAME * u64(k));
+}
+
+pub fn mark_at(f: *const MusicFile, k: u32) -> Mark
+{
+    let at = f.marks_at + (NAME + 4) * u64(k);
+    return { name = name_at(f, at), frame = le32(f.bytes, at + NAME) };
+}
+
+struct Reader
+{
+    bytes: []const u8,
+    at: u32,
+    x: u32,
+}
+
+// Past the end it reads zeros: a damaged packet is noise, never a read outside the file.
+fn next_byte(r: *Reader) -> u32
+{
+    var b: u32 = 0;
+    if (u64(r.at) < len(r.bytes)) { b = u32(r.bytes[r.at]); }
+    r.at += 1;
+    return b;
+}
+
+fn read_symbol(f: *const MusicFile, r: *Reader, table: u32) -> u32
+{
+    let slot = r.x & (ONE - 1);
+    let s = u32(f.lookup[table * ONE + slot]);
+    let e = table * 64 + s;
+    r.x = u32(f.share[e]) * (r.x >> BITS) + slot - u32(f.start[e]);
+    while (r.x < LOW && r.at < 0x1000000) { r.x = (r.x << 8) | next_byte(r); }
+    return s;
+}
+
+fn read_bits(r: *Reader, bits: u32) -> u32
+{
+    let v = r.x & ((u32(1) << bits) - 1);
+    r.x >>= bits;
+    while (r.x < LOW && r.at < 0x1000000) { r.x = (r.x << 8) | next_byte(r); }
+    return v;
+}
+
+fn read_channel(f: *const MusicFile, r: *Reader, out: []f32, near: []u32, side: bool)
+{
+    for (k in 0..FRAME) { out[k] = 0.0; }
+    let bands = min(read_bits(r, 5), BANDS);
+    var s = bitcast(i32, read_bits(r, 7));
+    var a: u32 = 0;
+    var b: u32 = 0;
+    var c: u32 = 0;
+    var d: u32 = 0;
+    for (band in 0..bands)
+    {
+        if (band > 0) { s += bitcast(i32, read_symbol(f, r, CONTEXTS)) - 32; }
+        let step = step_of(clamp(s, 0, 127));
+        for (k in EDGES[band]..EDGES[band + 1])
+        {
+            let t = context_of(a, b, c + d, select(side, near[k], 0), side);
+            var v = read_symbol(f, r, t);
+            if (v == ESCAPE)
+            {
+                let bits = read_bits(r, 4);
+                v = ESCAPE + (u32(1) << bits) - 1;
+                if (bits > 8) { v += read_bits(r, bits - 8) << 8; }
+                if (bits > 0) { v += read_bits(r, min(bits, 8)); }
+            }
+            d = c;
+            c = b;
+            b = a;
+            a = v;
+            if (!side) { near[k] = v; }
+            if (v != 0)
+            {
+                // a hair towards zero, where most of what was rounded came from
+                let size = (f32(v) - select(v == 1, f32(0.04), 0.02)) * step;
+                out[k] = select(read_bits(r, 1) != 0, -size, size);
+            }
+        }
+    }
+    if (!side) { for (k in EDGES[bands]..FRAME) { near[k] = 0; } }
+}
+
+// Packet k of a layer: 2 frames of windowed samples from frame (k - 1) * FRAME on, whose first
+// half completes the packet before and whose second half waits for the one after.
+pub fn decode_packet(f: *const MusicFile, d: *Decoder, layer: u32, k: u32, out: []f32x2)
+{
+    if (k >= f.packets || layer >= f.layers)
+    {
+        for (i in 0..FRAME * 2) { out[i] = f32x2(0.0); }
+        return;
+    }
+    let p = f.offsets_at + 4 * u64(k * f.layers + layer);
+    let from = f.data_at + u64(le32(f.bytes, p));
+    let to = f.data_at + u64(le32(f.bytes, p + 4));
+    var r = Reader{ bytes = f.bytes[from..to], at = 0, x = 0 };
+    for (i in 0..4) { r.x = (r.x << 8) | next_byte(&r); }
+    if (r.x < LOW)
+    {
+        for (i in 0..FRAME * 2) { out[i] = f32x2(0.0); }   // an empty packet: silence
+        return;
+    }
+    read_channel(f, &r, d.mid, d.near, false);
+    read_channel(f, &r, d.side, d.near, true);
+    // the transform is linear, so left and right come out of it as well as mid and side
+    for (i in 0..TOP)
+    {
+        let m = d.mid[i];
+        let s = d.side[i];
+        d.mid[i] = (m + s) * 0.70710678;
+        d.side[i] = (m - s) * 0.70710678;
+    }
+    fft.imdct(&d.mdct, d.mid, d.wave);
+    for (i in 0..FRAME * 2) { out[i].x = d.wave[i]; }
+    fft.imdct(&d.mdct, d.side, d.wave);
+    for (i in 0..FRAME * 2) { out[i].y = d.wave[i]; }
+}
+
+// A whole layer decoded, for tools and tests: f.frames stereo frames.
+pub fn decode_layer(arena: *mem.Arena, f: *const MusicFile, layer: u32) -> []f32x2
+{
+    let out = mem.alloc(arena, f32x2, u64(f.packets) * u64(FRAME));
+    var d = create_decoder(arena);
+    let two = mem.alloc(arena, f32x2, u64(FRAME) * 2);
+    let tail = mem.alloc(arena, f32x2, u64(FRAME));
+    for (k in 0..f.packets)
+    {
+        decode_packet(f, &d, layer, k, two);
+        for (i in 0..FRAME)
+        {
+            if (k > 0) { out[(k - 1) * FRAME + i] = tail[i] + two[i]; }
+            tail[i] = two[FRAME + i];
+        }
+    }
+    return out[0..f.frames];
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+// What the rounding may hide under, per band: the band itself and its neighbours (more upward
+// than downward), less for a frame with an attack in it, whose noise would be heard before it.
+fn allowed(x: []const f32, attack: f32, quality: f32, out: *[28]f32)
+{
+    var level: [28]f32 = undefined;
+    for (b in 0..BANDS)
+    {
+        var sum: f32 = 0.0;
+        for (k in EDGES[b]..EDGES[b + 1]) { sum += x[k] * x[k]; }
+        level[b] = sum / f32(EDGES[b + 1] - EDGES[b]);
+    }
+    for (b in 1..BANDS) { level[b] = max(level[b], level[b - 1] * 0.1); }
+    for (b in 1..BANDS)
+    {
+        let i = BANDS - 1 - b;
+        level[i] = max(level[i], level[i + 1] * 0.01);
+    }
+    for (b in 0..BANDS)
+    {
+        // tones below, noise above: 24 dB under the low bands, 15 under the high ones
+        let under = 24.0 - 9.0 * f32(b) / f32(BANDS - 1) + quality;
+        let quiet = select(b < 24, f32(6.0e-10), 3.0e-9);
+        out[b] = max(level[b] * two_to(-under * 0.33219281) * attack, quiet);
+    }
+}
+
+// How much less rounding a frame with a sudden rise can hide: what sounds before the rise is as
+// loud as the quiet there.
+fn attack_of(x: []const f32) -> f32
+{
+    var e: [16]f32 = undefined;
+    for (i in u32(0)..16)
+    {
+        var sum: f32 = 1.0e-7;
+        for (k in i * 128..i * 128 + 128) { sum += x[k] * x[k]; }
+        e[i] = sum;
+    }
+    var least: f32 = 1.0;
+    var after: f32 = 0.0;
+    for (j in u32(0)..16)
+    {
+        let i = 15 - j;
+        after = max(after, e[i]);
+        least = min(least, e[i] / after);
+    }
+    return clamp(least * 10.0, 0.02, 1.0);
+}
+
+struct Coded
+{
+    table: u8,   // 255: plain bits, `value` of `bits`
+    bits: u8,
+    value: u16,
+}
+
+struct Writer
+{
+    code: []Coded,
+    count: u32,
+    counts: []u32,   // TABLES * 64, when counting
+}
+
+fn put(w: *Writer, table: u32, value: u32)
+{
+    w.code[w.count] = { table = trunc(u8, table), bits = 0, value = trunc(u16, value) };
+    w.count += 1;
+    w.counts[table * 64 + value] += 1;
+}
+
+fn put_bits(w: *Writer, bits: u32, value: u32)
+{
+    w.code[w.count] = { table = 255, bits = trunc(u8, bits), value = trunc(u16, value) };
+    w.count += 1;
+}
+
+fn write_channel(w: *Writer, x: []const f32, limit: *const [28]f32, near: []u32, side: bool)
+{
+    var steps: [28]i32 = undefined;
+    var bands: u32 = 0;
+    for (b in 0..BANDS)
+    {
+        steps[b] = clamp(i32(floor((log_two(sqrt(limit[b] * 12.0)) + 24.0) * 4.0)), 0, 127);
+        var peak: f32 = 0.0;
+        for (k in EDGES[b]..EDGES[b + 1]) { peak = max(peak, abs(x[k])); }
+        // numbers that would pass 15 bits are rounded in larger steps
+        while (peak / step_of(steps[b]) > 30000.0) { steps[b] += 1; }
+        if (peak / step_of(steps[b]) >= 0.58) { bands = b + 1; }
+    }
+    put_bits(w, 5, bands);
+    put_bits(w, 7, bitcast(u32, steps[0]));
+    var a: u32 = 0;
+    var b: u32 = 0;
+    var c: u32 = 0;
+    var d: u32 = 0;
+    for (band in 0..bands)
+    {
+        if (band > 0)
+        {
+            steps[band] = clamp(steps[band], steps[band - 1] - 32, steps[band - 1] + 31);
+            put(w, CONTEXTS, bitcast(u32, steps[band] - steps[band - 1] + 32));
+        }
+        let step = step_of(steps[band]);
+        for (k in EDGES[band]..EDGES[band + 1])
+        {
+            let t = context_of(a, b, c + d, select(side, near[k], 0), side);
+            let v = min(u32(abs(x[k]) / step + 0.42), 32000);
+            if (v < ESCAPE)
+            {
+                put(w, t, v);
+            }
+            else
+            {
+                put(w, t, ESCAPE);
+                let more = v - ESCAPE + 1;
+                var bits: u32 = 0;
+                while ((more >> (bits + 1)) != 0) { bits += 1; }
+                put_bits(w, 4, bits);
+                let low = more - (u32(1) << bits);
+                if (bits > 8) { put_bits(w, bits - 8, low >> 8); }
+                if (bits > 0) { put_bits(w, min(bits, 8), low & 0xFF); }
+            }
+            d = c;
+            c = b;
+            b = a;
+            a = v;
+            if (!side) { near[k] = v; }
+            if (v != 0) { put_bits(w, 1, u32(u1(x[k] < 0.0))); }
+        }
+    }
+    if (!side) { for (k in EDGES[bands]..FRAME) { near[k] = 0; } }
+}
+
+// Counts to shares of ONE, none that was counted left without.
+fn share_out(counts: []const u32, share: []u16, n: u32)
+{
+    var sum: u64 = 0;
+    for (k in 0..n) { sum += u64(counts[k]) + 1; }
+    var left = bitcast(i32, ONE);
+    var most: u32 = 0;
+    for (k in 0..n)
+    {
+        // every symbol keeps a slot: a table is right for any sound, not only this one
+        let s = max(trunc(u32, (u64(counts[k]) + 1) * u64(ONE) / sum), 1);
+        share[k] = trunc(u16, s);
+        left -= bitcast(i32, s);
+        if (share[k] > share[most]) { most = k; }
+    }
+    share[most] = trunc(u16, bitcast(u32, bitcast(i32, u32(share[most])) + left));
+}
+
+fn store16(b: []u8, at: u64, v: u32)
+{
+    b[at] = trunc(u8, v);
+    b[at + 1] = trunc(u8, v >> 8);
+}
+
+fn store32(b: []u8, at: u64, v: u32)
+{
+    store16(b, at, v & 0xFFFF);
+    store16(b, at + 2, v >> 16);
+}
+
+// The file of a piece; empty when the description makes no sense. Slow beside reading it.
+pub fn encode_music(arena: *mem.Arena, desc: *const MusicDesc) -> []const u8
+{
+    let frames = trunc(u32, len(desc.layers[0]) / 2);
+    let bars = trunc(u32, max(len(desc.bars), 1)) - 1;
+    let marks = trunc(u32, len(desc.marks));
+    let none: []const u8 = "";
+    if (frames == 0 || bars == 0 || desc.layer_count < 1 || desc.layer_count > MAX_LAYERS)
+    {
+        return none;
+    }
+    for (k in 0..desc.layer_count)
+    {
+        if (trunc(u32, len(desc.layers[k]) / 2) != frames) { return none; }
+    }
+    let layers = desc.layer_count;
+    let packets = (frames + FRAME - 1) / FRAME + 1;
+    let total = packets * layers;
+    var m = fft.create_mdct(arena, FRAME);
+    let x = mem.alloc(arena, f32, u64(FRAME) * 2);
+    let mid = mem.alloc(arena, f32, u64(FRAME));
+    let side = mem.alloc(arena, f32, u64(FRAME));
+    let near = mem.alloc(arena, u32, u64(FRAME));
+    let ends = mem.alloc(arena, u32, u64(total) + 1);
+    // a number takes at most a symbol, a sign, and an escape's three
+    let room = min(u64(total) * u64(TOP) * 6 + 64, u64(1) << 31);
+    var w = Writer{
+        code = mem.alloc(arena, Coded, room),
+        count = 0,
+        counts = mem.alloc(arena, u32, u64(TABLES) * 64),
+    };
+    for (k in 0..TABLES * 64) { w.counts[k] = 0; }
+    ends[0] = 0;
+    for (p in 0..packets)
+    {
+        for (layer in 0..layers)
+        {
+            let s = desc.layers[layer];
+            var attack: f32 = 1.0;
+            var loud: f32 = 0.0;
+            var limit: [28]f32 = undefined;
+            for (c in u32(0)..2)
+            {
+                for (i in 0..FRAME * 2)
+                {
+                    // before the start and after the end: silence, or the loop's other end
+                    let at = i64(p) * i64(FRAME) - i64(FRAME) + i64(i);
+                    var from = at;
+                    if (desc.loops) { from = (at + i64(frames) * 2048) % i64(frames); }
+                    x[i] = 0.0;
+                    if (from >= 0 && from < i64(frames))
+                    {
+                        let l = s[from * 2];
+                        let r = s[from * 2 + 1];
+                        x[i] = select(c == 0, l + r, l - r) * 0.70710678;
+                    }
+                    loud = max(loud, abs(x[i]));
+                }
+                attack = min(attack, attack_of(x));
+                fft.mdct(&m, x, select(c == 0, mid, side));
+            }
+            if (loud > 1.0e-6)
+            {
+                allowed(mid, attack, desc.quality, &limit);
+                write_channel(&w, mid, &limit, near, false);
+                allowed(side, attack, desc.quality, &limit);
+                write_channel(&w, side, &limit, near, true);
+            }
+            ends[p * layers + layer + 1] = w.count;
+        }
+    }
+    let share = mem.alloc(arena, u16, u64(TABLES) * 64);
+    let start = mem.alloc(arena, u16, u64(TABLES) * 64);
+    for (t in 0..TABLES)
+    {
+        let at = t * 64;
+        share_out(w.counts[at..at + 64], share[at..at + 64], width_of(t));
+        var sum: u32 = 0;
+        for (k in 0..width_of(t))
+        {
+            start[at + k] = trunc(u16, sum);
+            sum += u32(share[at + k]);
+        }
+    }
+    // the head
+    let names_at = HEADER;
+    let bars_at = names_at + NAME * u64(layers);
+    let marks_at = bars_at + 4 * (u64(bars) + 1);
+    let tables_at = marks_at + (NAME + 4) * u64(marks);
+    let offsets_at = tables_at + 2 * u64(CONTEXTS * SYMBOLS + STEPS);
+    let data_at = offsets_at + 4 * (u64(total) + 1);
+    // no number takes more than 4 bytes
+    let out = mem.alloc(arena, u8, data_at + u64(w.count) * 2 + u64(total) * 8 + 64);
+    for (k in 0..data_at) { out[k] = 0; }
+    let magic = "LMUS";
+    for (k in 0..4) { out[k] = magic[k]; }
+    let head: [9]u32 = [
+        VERSION,
+        desc.rate,
+        frames,
+        packets,
+        layers,
+        u32(u1(desc.loops)),
+        desc.beats,
+        bars,
+        marks,
+    ];
+    for (k in u32(0)..9) { store32(out, 4 + 4 * u64(k), head[k]); }
+    for (k in 0..layers) { store_name(out, names_at + NAME * u64(k), desc.names[k]); }
+    for (k in 0..bars + 1) { store32(out, bars_at + 4 * u64(k), desc.bars[k]); }
+    for (k in 0..marks)
+    {
+        store_name(out, marks_at + (NAME + 4) * u64(k), desc.marks[k].name);
+        store32(out, marks_at + (NAME + 4) * u64(k) + NAME, desc.marks[k].frame);
+    }
+    var at = tables_at;
+    for (t in 0..TABLES)
+    {
+        for (s in 0..width_of(t))
+        {
+            store16(out, at, u32(share[t * 64 + s]));
+            at += 2;
+        }
+    }
+    // the sound: rANS gives back last what went in last, so each packet is written from its end
+    let back = mem.alloc(arena, u8, u64(TOP) * 24 + 64);
+    var used: u32 = 0;
+    for (p in 0..total)
+    {
+        store32(out, offsets_at + 4 * u64(p), used);
+        if (ends[p] == ends[p + 1]) { continue; }
+        var r = LOW;
+        var n: u32 = 0;
+        for (j in 0..ends[p + 1] - ends[p])
+        {
+            let c = w.code[ends[p + 1] - 1 - j];
+            var size: u32 = 1;
+            var first = u32(c.value);
+            var bits = u32(c.bits);
+            if (c.table != 255)
+            {
+                size = u32(share[u32(c.table) * 64 + u32(c.value)]);
+                first = u32(start[u32(c.table) * 64 + u32(c.value)]);
+                bits = BITS;
+            }
+            let high = u64(LOW >> bits) * 256 * u64(size);
+            while (u64(r) >= high)
+            {
+                back[n] = trunc(u8, r);
+                n += 1;
+                r >>= 8;
+            }
+            r = ((r / size) << bits) + r % size + first;
+        }
+        for (k in u32(0)..4) { out[data_at + u64(used + k)] = trunc(u8, r >> (24 - 8 * k)); }
+        for (k in 0..n) { out[data_at + u64(used + 4 + k)] = back[n - 1 - k]; }
+        used += 4 + n;
+    }
+    store32(out, offsets_at + 4 * u64(total), used);
+    return out[0..data_at + u64(used)];
+}
+
+fn store_name(out: []u8, at: u64, name: []const u8)
+{
+    for (k in 0..min(len(name), NAME - 1)) { out[at + k] = name[k]; }
+}
