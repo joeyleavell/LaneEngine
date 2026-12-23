@@ -29,6 +29,8 @@ simulation step. `run_dynamics.ps1` does all of it.
 - `collision_bench dynamics` ([lane/dynamics.lane](lane/dynamics.lane)) and `jolt_dynamics`
   ([jolt/dynamics.cpp](jolt/dynamics.cpp)) step them on one thread, then on `--threads`.
   `--only NAME` runs one.
+- `--fine N` on both takes N steps for each frame, to see what a finer step changes. It is not
+  for timing.
 - `collision_bench check` puts either engine's final poses into one world and measures depth,
   how far bodies went, and which fell through: one checker for both.
 - `compare_dynamics.py` writes the tables.
