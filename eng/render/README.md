@@ -293,7 +293,8 @@ the sun changes no texel of the map. A cascade folds its depth once a frame, bet
 and that pyramid is the next frame's guess too. A cascade where little is hidden
 (`SHADOW_WORTH`, 256 objects) is only asked again every 16th frame.
 
-**When it runs.** From 256 objects in view on (`OCCLUSION_LEAST`; for the sun, in the far cascade).
+**When it runs.** From 256 objects in view on, a patch of the terrain counting as one
+(`OCCLUSION_LEAST`; for the sun, objects in the far cascade).
 Below, the passes are not in the frame at all.
 
 **Glass** is culled by the same tests, with everything else, and its draws come from both lists. It
@@ -387,7 +388,7 @@ only what changed is sent. Code: `terrain.lane`, `shaders/terrain/`.
 a vertex reads its height. A compute pass walks the quadtree from the coarsest level and cuts a
 patch into four while the camera is nearer than its level's range, dropping what the frustum or the
 occlusion pyramid hides (the two passes of the occlusion culling, so the ground hides objects and
-objects hide the ground). Within a level the odd vertices slide onto the parent's as the patch
+objects hide the ground; `r.terrain_stats` counts them). Within a level the odd vertices slide onto the parent's as the patch
 nears the end of its range, which is why there are no cracks and nothing pops. Coarser levels
 average the heights around a vertex: taken one by one, a distant cliff turns to teeth. The nearest level is
 the terrain's own triangles, the ones physics uses.
@@ -431,7 +432,8 @@ need texels of a few millimeters there, so it was not built. Full detail to 160,
 samples costs 0.30, 0.35 and 0.40; at 160 distant cliffs turned into mounds.
 
 **What it does not do yet.** Voxel GI, the ray tracing scene and local lights' shadow maps do not
-see the terrain. Its far map holds no normals, so distant ground is lit by its shape alone.
+see the terrain. With voxel GI on, its rays pass through the ground: it neither blocks the sky and
+sun nor bounces them there, so light also comes up from below. Its far map holds no normals, so distant ground is lit by its shape alone.
 
 ### Skinned meshes
 
