@@ -228,8 +228,7 @@ anim.mix_of(rig, &s.machine, back, &mix);              // (scene.set_machine doe
   the layers changed: then it begins again.
 - **Nothing is allocated** by `step` or `mix_of`. Sizes are fixed: 16 values, 4 layers, 64 states, 128
   transitions, 64 clips, 32 events at 128 places.
-- **A ragdoll** will be one more layer's source: a layer already goes over the ones below by a weight
-  and a mask.
+- **A ragdoll** goes over all layers: see [joints held from outside](#joints-held-from-outside).
 
 ### Events, and moving by the clip
 
@@ -322,6 +321,18 @@ only of clips that turn: a sway of the hips stays in the pose. Heights always st
 that does not travel is its own `in_place` and moves nothing. The GPU knows nothing of this: it
 plays one clip or the other.
 
+## Joints held from outside
+
+What is not a clip, such as a [ragdoll](../ragdoll/README.md), holds joints by rows ([held.lane](held.lane)):
+a joint, the rotation it has in the model's space, by which weight, and for one that `moves` its place too. The
+walk down the skeleton puts a row in when it gets to its joint, so what hangs below follows, and a joint with
+no row above keeps its bone's length at every weight. The GPU does it in the same pass as the clips; `pose_held`
+is the same on the CPU, and a test compares them. At most 48 rows a character.
+
+- `scene.set_held(w, e, rows)` gives an entity its rows until the next call; none lets it go.
+- Limbs ([IK](#limbs-feet-on-the-ground-a-hand-on-a-gun-a-look)) come after the rows. A character whose topmost joint is moved has none: it is not
+  standing where its feet would look for the ground.
+
 ## Many characters
 
 The GPU takes a character a lane, whatever its rig. On the CPU `pose_models` samples characters that share a rig a gang at a time: a lane per character, the
@@ -338,4 +349,4 @@ tight box by about a limb's thickness.
 
 ## Not here
 
-Morph targets and ragdolls.
+Morph targets. Ragdolls are [eng.ragdoll](../ragdoll/README.md)'s.
