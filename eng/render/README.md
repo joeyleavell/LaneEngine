@@ -176,6 +176,7 @@ particle_sort   compute    radix sort, far to near, and the draw's arguments
 gbuffer         graphics   albedo, normal, material, depth ← one indirect multi-draw, `count` draws
 occlusion x5    compute    plan, mid-frame farthest depths, retest and the second draw list (Occlusion culling)
 gbuffer (late)  graphics   what the first pass left out by mistake
+terrain         graphics   a terrain is set (terrain_* passes): its patches chosen, drawn, the hidden ones tested again
 depth_range     compute    per 64² tile, the nearest and farthest covered depth → stats (the split range)
 ao_depth        compute    depth → weighted linear AO depths and nearest reverse Z for SSR and SSGI in separate R32F images, and the farthest for the next frame's occlusion culling
 contact_shadow  compute    `Lighting.contact_shadows`: depth marched toward the sun -> R8 visibility
@@ -375,6 +376,39 @@ At a million objects the LOD split is about 44,600 / 300 / 2,200 / 266,500 draws
 - **The draws are the cost, not the triangles.** Culling cuts the G-buffer pass in proportion to the draws (3.3× at a million objects). With LOD on, the same draws cost half as much or less (9.6 → 5.3 ms). Even so, at ≈300,000 draws the command processor is the limit (≈17 ns a draw), with almost every one of them a 36-triangle sphere: the next step is to group draws of one mesh and LOD into instanced draws, or meshlets, which the culled, compacted list makes possible.
 - **The CPU's frame does not depend on the scene.** It is the same work with culling on or off, at 100,000 objects or a million: 1024 object updates, the 2D overlay, the header, submit and present, ≈0.2–0.3 ms. (The spread between rows is noise from the machine; it does not follow the mode or the count.) Loading a million objects is one copy: ≈3–4 ms.
 - **Validated.** `samples/culling` (1M objects, and `--bench` at 100,000 through all three modes) runs clean under the validation layer with synchronization validation.
+
+### Terrain
+
+`render.set_terrain(&r, &field, layers)` draws a height field ([eng.terrain](../terrain/README.md));
+null takes it away, with its passes and its memory. The caller edits the field between frames and
+only what changed is sent. Code: `terrain.lane`, `shaders/terrain/`.
+
+**Geometry.** Patches of 16 x 16 cells, drawn instanced from one index buffer, with no vertex data:
+a vertex reads its height. A compute pass walks the quadtree from the coarsest level and cuts a
+patch into four while the camera is nearer than its level's range, dropping what the frustum or the
+occlusion pyramid hides (the two passes of the occlusion culling, so the ground hides objects and
+objects hide the ground). Within a level the odd vertices slide onto the parent's as the patch
+nears the end of its range, which is why there are no cracks and nothing pops. The nearest level is
+the terrain's own triangles, the ones physics uses.
+Mesh shaders or tessellation would bring finer triangles than the data has, which the materials'
+normal maps already show; a clipmap of rings is as cheap but has no good way to leave out what is
+hidden, and here a hill hides much.
+
+**Materials.** Each sample of the ground names one material and how firmly it holds, one byte.
+A pixel lies among three samples and blends the two that weigh most, by weight and by the
+materials' own heights: gravel stays between stones, grass grows over a path's edge. So a pixel
+costs at most 6 texture samples, however many of the 31 materials the terrain has. Each sample also
+turns and shifts its material by chance, which hides the repetition, and lays it on the plane that
+suits its slope: cliffs cost no more than meadows, without triplanar sampling.
+
+**Distance.** Where a pixel covers more than about a third of a sample, it takes the far map: five
+levels of 768 x 768 around the camera with the blended color and roughness, filled in strips as
+the camera moves. Drawn all from the far map the ground is cheaper still, but blurred near the
+camera; drawn all from the materials it costs about the same and shimmers at the horizon. The
+default uses both.
+
+**What it does not do yet.** Voxel GI, the ray tracing scene and local lights' shadow maps do not
+see the terrain. Its far map holds no normals, so distant ground is lit by its shape alone.
 
 ### Skinned meshes
 
@@ -770,6 +804,7 @@ make targets again and wait for the GPU once, so it is not meant for every frame
 | Global illumination, if the scene wants it | off | off | on | on |
 | Reflections, if the scene wants them | off | on | on | on, traces run to the end |
 | Contact shadows, if the scene wants them | off | 28 pixels | 60 | 124 |
+| Terrain: full detail within, far map from | 96 m, 0.2 samples a pixel | 128 m, 0.28 | 160 m, 0.35 | 256 m, 0.6 |
 | Stochastic lights | off | off | off | off |
 | Depth of field, if the scene wants it: taps | 12 | 20 | 36 | 64 |
 | Particles: alive at most, size | 32,768, half | 65,536, half | 131,072, full | 262,144, full |

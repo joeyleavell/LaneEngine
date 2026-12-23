@@ -1,0 +1,437 @@
+// eng.terrain: a landscape of height samples and painted ground, on the CPU. The renderer
+// (eng.render's terrain.lane) copies what changed to the GPU, eng.collision reads the same
+// samples, and the editor's brushes (brush.lane) write them.
+//
+// What the layouts mean is in data/data.lane. Whoever writes samples says so (heights_changed,
+// paint_changed): that keeps the bounds, and says what to upload, save and collide with again.
+
+import std.mem;
+import eng.collision;
+import eng.terrain.data;
+
+pub struct Desc
+{
+    tiles: u32x2,         // of data.TILE samples; up to data.MAX_SIDE a side
+    spacing: f32 = 1.0,   // world units between samples
+    origin: f32x3,        // the corner of least x and z, at the lowest height there is
+    range: f32 = 512.0,   // world units from the lowest height to the highest
+}
+
+// Samples x0..x1, z0..z1 (the ends left out).
+pub struct Region
+{
+    x0: u32,
+    z0: u32,
+    x1: u32,
+    z1: u32,
+}
+
+// What the renderer has not taken of a tile, by rows (from == to: nothing). The ground of a
+// sample depends on heights up to REACH away.
+pub struct Waiting
+{
+    heights: Rows,
+    ground: Rows,
+}
+
+pub struct Rows
+{
+    from: u32,
+    to: u32,
+}
+
+pub const REACH: u32 = 4;
+
+pub struct Field
+{
+    grid: data.Grid,
+    range: f32,
+    slots: []u32,          // each tile's place in heights and paint
+    heights: []u16,
+    paint: []u8,           // data.painted
+    bounds: []u32,         // data.bounds_start
+    painted: []bool,       // by tile: has paint
+    revisions: []u32,      // by tile: goes up with each change
+    holed: []bool,         // by tile: has holes
+    waiting: []Waiting,    // by tile, its own rows
+    waiting_nodes: Rows,   // rows of level 0's bounds, and of the levels over them
+    any_waiting: bool,
+    revision: u32,         // the last tile's
+    rules: [data.MAX_LAYERS]data.Rule,
+    layer_count: u32,
+    rules_revision: u32,   // goes up when the rules change (set_rules)
+}
+
+pub fn join(a: Rows, b: Rows) -> Rows
+{
+    if (a.from >= a.to) { return b; }
+    if (b.from >= b.to) { return a; }
+    return { from = min(a.from, b.from), to = max(a.to, b.to) };
+}
+
+pub fn empty(r: Region) -> bool { return r.x0 >= r.x1 || r.z0 >= r.z1; }
+
+pub fn cover(a: Region, b: Region) -> Region
+{
+    if (empty(a)) { return b; }
+    if (empty(b)) { return a; }
+    return {
+        x0 = min(a.x0, b.x0),
+        z0 = min(a.z0, b.z0),
+        x1 = max(a.x1, b.x1),
+        z1 = max(a.z1, b.z1),
+    };
+}
+
+pub fn overlap(a: Region, b: Region) -> Region
+{
+    return {
+        x0 = max(a.x0, b.x0),
+        z0 = max(a.z0, b.z0),
+        x1 = min(a.x1, b.x1),
+        z1 = min(a.z1, b.z1),
+    };
+}
+
+pub fn whole(f: *const Field) -> Region
+{
+    return { x0 = 0, z0 = 0, x1 = f.grid.samples.x, z1 = f.grid.samples.y };
+}
+
+// The samples within `reach` of world x and z.
+pub fn around(f: *const Field, x: f32, z: f32, reach: f32) -> Region
+{
+    let g = &f.grid;
+    let cx = (x - g.origin.x) * g.inv_spacing;
+    let cz = (z - g.origin.z) * g.inv_spacing;
+    let r = reach * g.inv_spacing;
+    let w = f32(g.samples.x);
+    let h = f32(g.samples.y);
+    return {
+        x0 = u32(clamp(ceil(cx - r), 0.0, w)),
+        z0 = u32(clamp(ceil(cz - r), 0.0, h)),
+        x1 = u32(clamp(floor(cx + r) + 1.0, 0.0, w)),
+        z1 = u32(clamp(floor(cz + r) + 1.0, 0.0, h)),
+    };
+}
+
+// The bytes a field of this size takes in its arena, and a little more.
+pub fn field_bytes(tiles: u32x2) -> u64
+{
+    let n = u64(tiles.x) * u64(tiles.y);
+    return n * u64(data.TILE_SAMPLES) * 3 + n * 4096 + 65536;
+}
+
+// A flat terrain at the lowest height. `desc.tiles` and `spacing` are kept in what is allowed.
+pub fn create(arena: *mem.Arena, desc: Desc) -> Field
+{
+    let tiles = u32x2(clamp(desc.tiles.x, 1, data.MAX_SIDE), clamp(desc.tiles.y, 1, data.MAX_SIDE));
+    let n = u64(tiles.x) * u64(tiles.y);
+    let spacing = clamp(desc.spacing, 0.01, 1000.0);
+    let range = max(desc.range, 0.01);
+    var levels: u32 = 1;
+    while (levels < data.MAX_LEVELS
+        && (data.PATCH << (levels - 1)) < max(tiles.x, tiles.y) * data.TILE)
+    {
+        levels += 1;
+    }
+    var f = Field{
+        grid = {
+            origin = desc.origin,
+            spacing = spacing,
+            step = range / 65535.0,
+            inv_spacing = 1.0 / spacing,
+            tiles = tiles,
+            samples = tiles * data.TILE,
+            levels = levels,
+            _pad = 0,
+        },
+        range = range,
+        slots = mem.alloc(arena, u32, n),
+        heights = mem.alloc(arena, u16, n * u64(data.TILE_SAMPLES)),
+        paint = mem.alloc(arena, u8, n * u64(data.TILE_SAMPLES)),
+        painted = mem.alloc(arena, bool, n),
+        revisions = mem.alloc(arena, u32, n),
+        waiting = mem.alloc(arena, Waiting, n),
+        holed = mem.alloc(arena, bool, n),
+        revision = 0,
+        ..
+    };
+    f.bounds = mem.alloc(arena, u32, u64(data.bounds_start(&f.grid, levels)));
+    for (i in 0..trunc(u32, n)) { f.slots[i] = i; }
+    heights_changed(&f, whole(&f));
+    return f;
+}
+
+// ---------------------------------------------------------------------------
+// Samples
+
+pub fn row_of(f: *const Field, x: u32, z: u32) -> u64
+{
+    let px = min(x, f.grid.samples.x - 1);
+    let pz = min(z, f.grid.samples.y - 1);
+    let tile = (pz >> data.TILE_SHIFT) * f.grid.tiles.x + (px >> data.TILE_SHIFT);
+    return u64(f.slots[tile]) * u64(data.TILE_SAMPLES)
+        + u64((pz & (data.TILE - 1)) * data.TILE + (px & (data.TILE - 1)));
+}
+
+pub fn raw(f: *const Field, x: u32, z: u32) -> u32 { return u32(f.heights[row_of(f, x, z)]); }
+
+// World y as a sample's value, the nearest there is.
+pub fn raw_of(f: *const Field, y: f32) -> u16
+{
+    return trunc(u16, u32(clamp((y - f.grid.origin.y) / f.grid.step + 0.5, 0.0, 65535.0)));
+}
+
+pub fn y_of(f: *const Field, h: u32) -> f32 { return f.grid.origin.y + f32(h) * f.grid.step; }
+
+pub fn is_hole(paint: u8) -> bool
+{
+    return data.is_hole(paint);
+}
+
+// ---------------------------------------------------------------------------
+// The surface
+
+pub struct Surface
+{
+    y: f32,
+    normal: f32x3,   // of the triangle there
+    inside: bool,    // of the terrain, and not in a hole
+}
+
+// The ground straight above or below world x and z: exactly the triangle drawn and collided with.
+pub fn surface_at(f: *const Field, x: f32, z: f32) -> Surface
+{
+    let g = &f.grid;
+    let cx = (x - g.origin.x) * g.inv_spacing;
+    let cz = (z - g.origin.z) * g.inv_spacing;
+    let inside = cx >= 0.0 && cz >= 0.0 && cx <= f32(g.samples.x) && cz <= f32(g.samples.y);
+    let ix = u32(clamp(floor(cx), 0.0, f32(g.samples.x - 1)));
+    let iz = u32(clamp(floor(cz), 0.0, f32(g.samples.y - 1)));
+    let fx = clamp(cx - f32(ix), 0.0, 1.0);
+    let fz = clamp(cz - f32(iz), 0.0, 1.0);
+    let h00 = f32(raw(f, ix, iz));
+    let h11 = f32(raw(f, ix + 1, iz + 1));
+    let east = fx >= fz;
+    let side = select(east, f32(raw(f, ix + 1, iz)), f32(raw(f, ix, iz + 1)));
+    let dx = select(east, side - h00, h11 - side);
+    let dz = select(east, h11 - side, side - h00);
+    let k = g.step * g.inv_spacing;
+    let open = is_hole(f.paint[row_of(f, ix, iz)])
+        || is_hole(f.paint[row_of(f, ix + 1, iz + 1)])
+        || is_hole(f.paint[row_of(f, select(east, ix + 1, ix), select(east, iz, iz + 1))]);
+    return {
+        y = g.origin.y + (h00 + dx * fx + dz * fz) * g.step,
+        normal = normalize(f32x3(-dx * k, 1.0, -dz * k)),
+        inside = inside && !open,
+    };
+}
+
+// Which ground material the sample nearest world x and z has: what the GPU draws there.
+pub fn layer_at(f: *const Field, x: f32, z: f32) -> u32
+{
+    let g = &f.grid;
+    let ix = i32(clamp((x - g.origin.x) * g.inv_spacing + 0.5, 0.0, f32(g.samples.x - 1)));
+    let iz = i32(clamp((z - g.origin.z) * g.inv_spacing + 0.5, 0.0, f32(g.samples.y - 1)));
+    let paint = u32(f.paint[row_of(f, bitcast(u32, ix), bitcast(u32, iz))]);
+    return ground_one(f, ix, iz, paint) & 31;
+}
+
+spmd fn ground_one(
+    f: uniform *const Field,
+    x: uniform i32,
+    z: uniform i32,
+    paint: uniform u32,
+) -> uniform u32
+{
+    return broadcast_first(
+        data.ground_at(&f.grid, f.slots, f.heights, f.rules[..], f.layer_count, x, z, paint),
+    );
+}
+
+pub fn set_rules(f: *Field, rules: []const data.Rule)
+{
+    f.layer_count = trunc(u32, min(len(rules), u64(data.MAX_LAYERS)));
+    for (i in 0..f.layer_count) { f.rules[i] = rules[i]; }
+    f.rules_revision += 1;
+    ground_again(f);
+}
+
+// Every sample's ground is worked out again.
+pub fn ground_again(f: *Field)
+{
+    for (i in 0..len(f.waiting)) { f.waiting[i].ground = { from = 0, to = data.TILE }; }
+    f.any_waiting = true;
+}
+
+// The renderer starts from nothing.
+pub fn send_all(f: *Field)
+{
+    for (i in 0..len(f.waiting)) { f.waiting[i].heights = { from = 0, to = data.TILE }; }
+    f.waiting_nodes = { from = 0, to = f.grid.samples.y / data.PATCH };
+    ground_again(f);
+}
+
+// ---------------------------------------------------------------------------
+// Changes
+
+// Call after writing heights of `r`.
+pub fn heights_changed(f: *Field, r: Region)
+{
+    let all = overlap(r, whole(f));
+    if (empty(all)) { return; }
+    f.revision += 1;
+    note(f, all, true);
+    note(f, grown(f, all, REACH), false);
+    measure(f, all);
+}
+
+// Call after writing paint of `r`.
+pub fn paint_changed(f: *Field, r: Region)
+{
+    let all = overlap(r, whole(f));
+    if (empty(all)) { return; }
+    f.revision += 1;
+    note(f, all, false);
+    for (tz in all.z0 / data.TILE..(all.z1 - 1) / data.TILE + 1)
+    {
+        for (tx in all.x0 / data.TILE..(all.x1 - 1) / data.TILE + 1)
+        {
+            let tile = tz * f.grid.tiles.x + tx;
+            let (some, holes) = look_at_paint(f, f.slots[tile]);
+            f.painted[tile] = some;
+            f.holed[tile] = holes;
+        }
+    }
+}
+
+pub fn grown(f: *const Field, r: Region, by: u32) -> Region
+{
+    return {
+        x0 = r.x0 - min(r.x0, by),
+        z0 = r.z0 - min(r.z0, by),
+        x1 = min(r.x1 + by, f.grid.samples.x),
+        z1 = min(r.z1 + by, f.grid.samples.y),
+    };
+}
+
+fn note(f: *Field, r: Region, heights: bool)
+{
+    for (tz in r.z0 / data.TILE..(r.z1 - 1) / data.TILE + 1)
+    {
+        let z = tz * data.TILE;
+        let rows = Rows{ from = max(r.z0, z) - z, to = min(r.z1, z + data.TILE) - z };
+        for (tx in r.x0 / data.TILE..(r.x1 - 1) / data.TILE + 1)
+        {
+            let tile = tz * f.grid.tiles.x + tx;
+            let w = &f.waiting[tile];
+            if (heights)
+            {
+                w.heights = join(w.heights, rows);
+            }
+            else
+            {
+                w.ground = join(w.ground, rows);
+            }
+            f.revisions[tile] = f.revision;
+        }
+    }
+    f.any_waiting = true;
+}
+
+// Whether a tile has any paint, and holes.
+spmd fn look_at_paint(f: uniform *const Field, slot: uniform u32) -> uniform (bool, bool)
+{
+    let rows = f.paint[u64(slot) * u64(data.TILE_SAMPLES)..u64(slot + 1) * u64(data.TILE_SAMPLES)];
+    var some: varying u32 = 0;
+    var holes: varying bool = false;
+    foreach (i in 0..data.TILE_SAMPLES)
+    {
+        let p = u32(rows[i]);
+        some |= p;
+        holes = holes || ((p & 31) == data.HOLE && p >= (4 << 5));
+    }
+    return (reduce_or(some) != 0, any(holes));
+}
+
+// The bounds of every node with a sample in `r`, and of the nodes over them.
+fn measure(f: *Field, r: Region)
+{
+    // A node's samples run to its neighbour's first.
+    var x0 = (max(r.x0, 1) - 1) / data.PATCH;
+    var z0 = (max(r.z0, 1) - 1) / data.PATCH;
+    var x1 = (r.x1 - 1) / data.PATCH;
+    var z1 = (r.z1 - 1) / data.PATCH;
+    f.waiting_nodes = join(f.waiting_nodes, { from = z0, to = z1 + 1 });
+    let wide = f.grid.samples.x / data.PATCH;
+    for (z in z0..z1 + 1)
+    {
+        for (x in x0..x1 + 1) { f.bounds[z * wide + x] = measure_patch(f, x, z); }
+    }
+    for (k in 1..f.grid.levels)
+    {
+        let below = data.nodes_at(&f.grid, k - 1);
+        let here = data.nodes_at(&f.grid, k);
+        let from = data.bounds_start(&f.grid, k - 1);
+        let to = data.bounds_start(&f.grid, k);
+        x0 /= 2;
+        z0 /= 2;
+        x1 /= 2;
+        z1 /= 2;
+        for (z in z0..z1 + 1)
+        {
+            for (x in x0..x1 + 1)
+            {
+                var lo: u32 = 65535;
+                var hi: u32 = 0;
+                for (i in 0..u32(4))
+                {
+                    let cx = x * 2 + (i & 1);
+                    let cz = z * 2 + (i >> 1);
+                    if (cx >= below.x || cz >= below.y) { continue; }
+                    let b = f.bounds[from + cz * below.x + cx];
+                    lo = min(lo, b & 0xFFFF);
+                    hi = max(hi, b >> 16);
+                }
+                f.bounds[to + z * here.x + x] = lo | (hi << 16);
+            }
+        }
+    }
+}
+
+spmd fn measure_patch(f: uniform *const Field, x: uniform u32, z: uniform u32) -> uniform u32
+{
+    var lo: varying u32 = 65535;
+    var hi: varying u32 = 0;
+    for (j in 0..data.PATCH + 1)
+    {
+        // (the samples up to the tile's edge are in a row)
+        let row = f.heights[row_of(f, x * data.PATCH, z * data.PATCH + j)..];
+        foreach (i in 0..data.PATCH)
+        {
+            let h = u32(row[i]);
+            lo = min(lo, h);
+            hi = max(hi, h);
+        }
+        let last = raw(f, (x + 1) * data.PATCH, z * data.PATCH + j);
+        lo = min(lo, last);
+        hi = max(hi, last);
+    }
+    return reduce_min(lo) | (reduce_max(hi) << 16);
+}
+
+// The field for eng.collision's queries (collision.set_ground): views of it, so edits are in
+// them at once.
+pub fn ground_of(f: *const Field, owner: u32, layers: u32) -> collision.Ground
+{
+    return {
+        grid = &f.grid,
+        slots = f.slots,
+        heights = f.heights,
+        paint = f.paint,
+        bounds = f.bounds,
+        owner = owner,
+        layers = layers,
+    };
+}

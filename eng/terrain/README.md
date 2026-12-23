@@ -1,0 +1,82 @@
+# eng.terrain
+
+Land: hills, cliffs, meadows and paths, up to 16 x 16 km, as one field of heights that is
+drawn, walked on, sculpted and saved from the same numbers. `eng.render` draws it
+([render's README](../render/README.md#terrain)), `eng.collision` answers rays and sweeps
+against it, the editor and its tools shape it.
+
+```lane
+var l = &mem.alloc(&arena, land.Land, 1)[0];
+land.load(&arena, &pool, "assets/terrain/valley.lterrain", l);     // or land.make from numbers
+let s = terrain.surface_at(&l.field, x, z);                        // height, normal, hole
+let r = terrain.stroke(&l.field, { kind = .raise, radius = 12.0, amount = 3.0, .. }, a, b);
+collision.set_ground(&level, terrain.ground_of(&l.field, 0, collision.SOLID));
+render.set_terrain(&renderer, &l.field, layers[..]);
+```
+
+## What is stored
+
+| | Size | Where |
+|---|---|---|
+| Height | R16, one a sample, `y = origin.y + h * range / 65535` | CPU and GPU |
+| Paint | u8: material (5 bits) and strength (3 bits), 0 where nobody painted | CPU |
+| Ground | u8: the material that won there and by how much, the rules and the paint together | GPU |
+| Bounds | lowest and highest height of each 16 x 16 patch, and of the patches of every coarser level | both |
+
+Normals, slopes and tangents are worked out from the heights where they are needed. At 1 m a
+sample, 4 x 4 km takes 32 MB of heights and 16 MB of ground on the GPU. A range of 512 m gives
+steps of 8 mm.
+
+Samples lie in tiles of 256 x 256, each on its own: a table says which slot a tile is in, and
+nothing else knows. Only tiles that changed are sent to the GPU (the rows that changed) and
+saved. Loading tiles as one walks is not built; this is what it would stand on.
+
+The cell between four samples is two triangles, split along (0, 0)-(1, 1): what is drawn
+nearest the camera, and exactly what everything collides with.
+
+## Modules
+
+| Module | |
+|---|---|
+| `eng.terrain.data` | The layout shared with shaders: `Grid`, sample addressing, slopes, the quadtree, the rules (`ground_at`) |
+| `eng.terrain` | `Field`: making one, `shape` (land from numbers), brushes, paths, `surface_at`, `layer_at`, the collision `Ground` |
+| `eng.terrain.land` | A terrain as a file: text plus a file of heights and one of paint a tile; undo; heightmap import |
+| `eng.terrain.mount` | A scene's terrain (`environment.terrain`) loaded, given to the world and shown: the editor and the player |
+
+## Materials: rules, then paint
+
+Up to 31 layers, each a material and a rule: how much it wants a sample by slope, by height, by
+hollow or crest, broken up by noise. The layer that wants a sample most gets it, and the margin is
+kept as its strength. Paint overrides the rules, and its strength falls evenly over a brush's edge:
+where two strengths meet says where between the samples the edge runs, so a path's edge is
+smooth though samples are 1 m apart.
+
+The CPU answers `layer_at` with the same function the GPU runs, from operations that give the
+same bits on both ([eng.procgen](../procgen/README.md)), so no copy of the result is kept for it.
+
+## Files
+
+`valley.lterrain` is text a person or an agent can edit: extent, `shape` (seed, hills,
+mountains, cliffs, a level meadow), `layers`, and `ways` (paths, laid again whenever the land is
+shaped). Beside it, `valley.tiles/` holds `x_z.r16` and `x_z.paint` for tiles that were
+sculpted or painted by hand, and only for those: land made from numbers costs a kilobyte.
+
+`land.read_heightmap` reads 16-bit gray PNGs and square `.r16`/`.raw` files; `lay_heights` lays
+one over the terrain, stretched to fit.
+
+## Collision
+
+`collision.Ground` is a view of the field: rays, sweeps and overlaps walk its patches by their
+bounds and test the cells they reach. Hits name the triangle (`collision.is_ground`), and
+`collision.triangle_of` gives its corners. A character walks on it like on any level. Holes are
+samples painted `HOLE`: no triangle touches them, drawn or solid.
+
+`collision.box_all` lists the ground's triangles in a box along with the level's own.
+`collision.box_prims`, which rigid bodies use, leaves the ground out for now: **rigid bodies do
+not touch the terrain yet.**
+
+## Tests
+
+`lane test eng/terrain` (about 2 minutes) checks the collision against the same triangles in a
+plain level: rays, sweeps, overlaps, a walk up a slope and into a wall. `lane test
+eng/terrain/land` (about 90 s) checks files, undo and ways.

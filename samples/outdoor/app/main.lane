@@ -1,0 +1,467 @@
+// samples/outdoor: a landscape to walk through, and to measure the ground in.
+//
+//   lane-out\outdoor\outdoor.exe [--validation] [--frames N] [--view K]
+//       In a window: Space flies the path, 1-6 hold a view, W A S D Q E and the right mouse
+//       button fly by hand (Shift fast), F1 the GPU profiler, Escape quits.
+//   lane-out\outdoor\outdoor.exe --shot FILE.ppm [--view K] [--time T]
+//   lane-out\outdoor\outdoor.exe --bench [--frames N]
+//       along the path and at each view: the median and the worst GPU times of the ground
+//   --size WxH (default 2560x1440), --quality LEVEL, --bake (make every material again),
+//   --sun noon|low|overcast, --show MODE (a debug view), --far near|both|far (the ground's
+//   materials blended in the pixel, by both ways, or from the far map alone), --range N
+
+import std.cpu;
+import std.fmt;
+import std.fs;
+import std.gpu;
+import std.io;
+import std.mem;
+import std.meta;
+import std.os;
+import std.str;
+import std.time;
+import eng.platform.window;
+import eng.project;
+import eng.render;
+import eng.render.camera;
+import eng.render.data;
+import eng.render.debug;
+import eng.render.frame;
+import eng.render.profiler;
+import eng.terrain;
+import eng.terrain.land;
+import eng.ui;
+
+enum Sun : u8 { noon, low, overcast }
+
+struct Options
+{
+    project: []const u8,
+    shot: []const u8,
+    size: u32x2,
+    validation: bool = false,
+    bench_run: bool = false,
+    bake: bool = false,
+    frames: u64 = 0,
+    view: u32 = 0xFFFFFFFF,
+    time: f32 = 0.0,
+    quality: render.QualityLevel = .high,
+    show: debug.ViewMode = .lit,
+    sun: Sun = .noon,
+    range: f32,           // over 0: in place of the quality's
+    fine: f32,
+    ground: render.TerrainSettings,
+    edit: bool = false,   // a brush at work in every frame of the bench
+}
+
+// ---------------------------------------------------------------------------
+// The camera
+
+struct Camera
+{
+    eye: f32x3,
+    target: f32x3,
+}
+
+const VIEWS: u32 = 6;
+const VIEW_NAMES: [VIEWS][]const u8 = [
+    "meadow",
+    "path",
+    "cliff",
+    "ridge",
+    "from above",
+    "at the feet",
+];
+
+// Eyes are over the ground, targets too: y is the height above it.
+fn view_at(f: *const terrain.Field, k: u32) -> Camera
+{
+    let views: [VIEWS]Camera = [
+        { eye = f32x3(-20.0, 1.8, 60.0), target = f32x3(260.0, 12.0, -420.0) },
+        { eye = f32x3(-150.0, 1.7, 40.0), target = f32x3(-90.0, 0.5, -10.0) },
+        { eye = f32x3(330.0, 2.0, -260.0), target = f32x3(420.0, 14.0, -330.0) },
+        { eye = f32x3(620.0, 10.0, -760.0), target = f32x3(-200.0, 0.0, 200.0) },
+        { eye = f32x3(0.0, 400.0, 500.0), target = f32x3(0.0, 0.0, -300.0) },
+        { eye = f32x3(-60.0, 1.7, 10.0), target = f32x3(-58.0, 0.0, 7.0) },
+    ];
+    let v = views[k % VIEWS];
+    return over(f, v);
+}
+
+fn over(f: *const terrain.Field, v: Camera) -> Camera
+{
+    return {
+        eye = f32x3(v.eye.x, v.eye.y + terrain.surface_at(f, v.eye.x, v.eye.z).y, v.eye.z),
+        target = f32x3(
+            v.target.x,
+            v.target.y + terrain.surface_at(f, v.target.x, v.target.z).y,
+            v.target.z,
+        ),
+    };
+}
+
+const PATH_SECONDS: f32 = 40.0;
+const STOPS: u32 = 9;
+
+// At walking height through the meadow, up over the hills, and back over the land.
+fn path_at(f: *const terrain.Field, seconds: f32) -> Camera
+{
+    // x, z and the height over the ground
+    let stops: [STOPS]f32x3 = [
+        f32x3(-150.0, 40.0, 1.7),
+        f32x3(-60.0, 10.0, 1.7),
+        f32x3(60.0, -60.0, 1.8),
+        f32x3(190.0, -170.0, 2.2),
+        f32x3(330.0, -260.0, 3.0),
+        f32x3(520.0, -520.0, 20.0),
+        f32x3(620.0, -900.0, 60.0),
+        f32x3(100.0, -900.0, 120.0),
+        f32x3(-300.0, -200.0, 30.0),
+    ];
+    let s = clamp(seconds / PATH_SECONDS, 0.0, 0.9999) * f32(STOPS - 1);
+    let a = along(stops[..], s);
+    let b = along(stops[..], min(s + 0.35, f32(STOPS) - 1.001));
+    var ahead = f32x3(b.x - a.x, 0.0, b.y - a.y);
+    if (s > f32(STOPS) - 1.4)
+    {
+        ahead = f32x3(
+            stops[STOPS - 1].x - stops[STOPS - 2].x,
+            0.0,
+            stops[STOPS - 1].y - stops[STOPS - 2].y,
+        );
+    }
+    ahead = normalize(ahead);
+    let eye = f32x3(a.x, terrain.surface_at(f, a.x, a.y).y + a.z, a.y);
+    let down = clamp(a.z * 0.006, 0.02, 0.45);
+    return { eye = eye, target = eye + ahead * 10.0 - f32x3(0.0, down * 10.0, 0.0) };
+}
+
+fn along(p: []const f32x3, s: f32) -> f32x3
+{
+    let n = trunc(u32, len(p));
+    let k = min(u32(s), n - 2);
+    let t = s - f32(k);
+    let a = p[max(k, 1) - 1];
+    let b = p[k];
+    let c = p[k + 1];
+    let d = p[min(k + 2, n - 1)];
+    return (b * 2.0
+        + (c - a) * t
+        + (a * 2.0 - b * 5.0 + c * 4.0 - d) * (t * t)
+        + (b * 3.0 - a - c * 3.0 + d) * (t * t * t))
+        * 0.5;
+}
+
+fn view_of(c: Camera, r: *const render.Renderer, frame_index: u64) -> data.View
+{
+    let v = camera.look_at(c.eye, c.target, f32x3(0.0, 1.0, 0.0));
+    let p = camera.perspective(1.05, f32(r.width) / f32(r.height), 0.1);
+    return {
+        view_proj = p * v,
+        camera_pos = f32x4(c.eye, 1.0),
+        size = u32x2(r.width, r.height),
+        frame = trunc(u32, frame_index),
+        _pad = 0,
+    };
+}
+
+// ---------------------------------------------------------------------------
+
+fn write_ppm(arena: *mem.Arena, path: []const u8, bgra: []const u32, size: u32x2) -> bool
+{
+    var b = str.builder(arena, 32 + len(bgra) * 3);
+    str.append(&b, f"P6\n{size.x} {size.y}\n255\n");
+    for (i in 0..len(bgra))
+    {
+        let c = bgra[i];
+        str.append_byte(&b, trunc(u8, c >> 16));
+        str.append_byte(&b, trunc(u8, c >> 8));
+        str.append_byte(&b, trunc(u8, c));
+    }
+    return fs.write_file(path, str.text(&b)) == .ok;
+}
+
+fn open_land(
+    arena: *mem.Arena,
+    pool: *cpu.Pool,
+    r: *render.Renderer,
+    o: *const Options,
+) -> (*terrain.Field, bool)
+{
+    var q = render.quality_preset(o.quality);
+    if (o.range > 0.0) { q.terrain_range = o.range; }
+    if (o.fine > 0.0) { q.terrain_fine = o.fine; }
+    render.set_quality(r, q);
+    let (p, opened, why) = project.open(arena, o.project);
+    if (!opened) { io.print(f"cannot open {o.project}: {why}\n"); return (null, false); }
+    let l = &mem.alloc(arena, land.Land, 1)[0];
+    let f = &l.field;
+    if (!load_land(arena, pool, p, r, l, o.bake)) { return (f, false); }
+    render.set_terrain_settings(r, o.ground);
+    set_sky(r, o.sun);
+    return (f, true);
+}
+
+fn set_sky(r: *render.Renderer, sun: Sun)
+{
+    var l = render.Lighting{ .. };
+    l.sky_mode = .atmosphere;
+    // (daylight in real units, as the editor starts a scene: scene.daylight_environment)
+    let lux: f32 = 128000.0;
+    l.environment_intensity = 37000.0;
+    l.ev100 = 14.3;
+    var toward = normalize(f32x3(0.62, 0.62, 0.3));
+    l.clouds = render.cloud_sky(.fair);
+    if (sun == .low)
+    {
+        toward = normalize(f32x3(0.75, 0.16, -0.45));
+        l.clouds = render.cloud_sky(.high);
+        l.ev100 = 13.2;
+    }
+    if (sun == .overcast)
+    {
+        l.clouds = render.cloud_sky(.overcast);
+        l.ev100 = 13.0;
+    }
+    render.set_lighting(r, l);
+    render.set_sun(r, toward, f32x3(1.0, 0.97, 0.92), lux);
+}
+
+fn draw_frame(r: *render.Renderer, c: Camera, index: u64) -> bool
+{
+    if (!render.begin_frame(r)) { return false; }
+    return render.end_frame(r, view_of(c, r, index));
+}
+
+fn run_shot(arena: *mem.Arena, pool: *cpu.Pool, o: *const Options) -> i32
+{
+    let (created, made) = render.create(
+        arena,
+        {
+            width = o.size.x,
+            height = o.size.y,
+            validation = o.validation,
+            lit = true,
+            readback = true,
+            ..
+        },
+    );
+    var r = created;
+    if (!made) { return 1; }
+    defer render.destroy(&r);
+    let (f, ok) = open_land(arena, pool, &r, o);
+    if (!ok) { return 1; }
+    let frames = select(o.frames > 0, o.frames, u64(48));
+    let view = select(o.view == 0xFFFFFFFF, path_at(f, o.time), view_at(f, o.view));
+    for (i in 0..frames) { if (!draw_frame(&r, view, i)) { return 1; } }
+    render.wait_idle(&r);
+    if (!write_ppm(arena, o.shot, render.lit_pixels(&r), u32x2(r.width, r.height))) { return 1; }
+    print_times(&r);
+    return 0;
+}
+
+fn print_times(r: *render.Renderer)
+{
+    io.print(f"GPU {r.gpu_ns / 1.0e6:.2} ms\n");
+    for (k in 0..r.graph.pass_count)
+    {
+        let p = bitcast(frame.Pass, r.graph.passes[k]);
+        let ns = render.pass_ns_at(r, k);
+        if (ns > 20000.0) { io.print(f"  {meta.name_of(p)} {r.graph.args[k]}: {ns / 1.0e6:.3}\n"); }
+    }
+}
+
+fn run_window(arena: *mem.Arena, pool: *cpu.Pool, o: *const Options) -> i32
+{
+    let (opened, has_window) = window.open("Lane engine - Outdoor", 1600, 900);
+    var w = opened;
+    if (!has_window) { io.print("no window\n"); return 1; }
+    defer window.close(&w);
+    let (created, made) = render.create(
+        arena,
+        {
+            width = w.width,
+            height = w.height,
+            validation = o.validation,
+            hinstance = w.instance,
+            hwnd = w.hwnd,
+            ..
+        },
+    );
+    var r = created;
+    if (!made) { io.print("renderer: startup failed\n"); return 1; }
+    defer render.destroy(&r);
+    let (f, ok) = open_land(arena, pool, &r, o);
+    if (!ok) { return 1; }
+    let (font, has_font) = render.load_font(&r, arena, "C:\\Windows\\Fonts\\segoeui.ttf", 16.0);
+    if (!has_font) { io.print("cannot load Segoe UI\n"); return 1; }
+    var gui = ui.create(arena, &font);
+    var gpu_profiler = profiler.State{ .. };
+    var fly = o.view == 0xFFFFFFFF;
+    var cam = view_at(f, select(fly, u32(0), o.view));
+    var path_t = o.time;
+    var mouse = w.mouse;
+    let start = time.now_ns();
+    var prev = start;
+    var frames: u64 = 0;
+    while (window.pump(&w))
+    {
+        if (w.pressed[window.KEY_ESCAPE]) { break; }
+        if (o.frames != 0 && frames >= o.frames) { break; }
+        if (w.width == 0 || w.height == 0) { window.sleep_ms(16); continue; }
+        if (w.resized && !render.resize(&r)) { return 1; }
+        let now = time.now_ns();
+        let dt = min(f32(f64(now - prev) / 1.0e9), 0.1);
+        prev = now;
+        for (k in 0..VIEWS)
+        {
+            if (w.pressed['1' + k]) { cam = view_at(f, k); fly = false; }
+        }
+        if (w.pressed[window.KEY_SPACE]) { fly = !fly; }
+        if (w.pressed[0x70]) { gpu_profiler.visible = !gpu_profiler.visible; }
+        if (fly)
+        {
+            path_t += dt;
+            if (path_t > PATH_SECONDS) { path_t = 0.0; }
+            cam = path_at(f, path_t);
+        }
+        else
+        {
+            cam = steer(cam, &w, w.mouse - mouse, dt);
+        }
+        mouse = w.mouse;
+        if (!render.begin_frame(&r)) { return 1; }
+        ui.begin(&gui, render.canvas(&r), ui.input_of(&w, f32(f64(now - start) / 1.0e9)));
+        if (ui.begin_window(&gui, "Outdoor", 16.0, 16.0, 330.0, 130.0))
+        {
+            var line: [160]u8 = undefined;
+            ui.label(
+                &gui,
+                fmt.buf(line[..], f"GPU {r.gpu_ns / 1.0e6:.2} ms, ground {ground_ms(&r):.2} ms"),
+            );
+            ui.label(&gui, "Space path, 1-6 views, WASD QE fly, F1 profiler");
+        }
+        ui.end_window(&gui);
+        profiler.draw(&gpu_profiler, &gui, &r, 360.0, 16.0);
+        ui.end(&gui);
+        if (!render.end_frame(&r, view_of(cam, &r, frames))) { return 1; }
+        frames += 1;
+    }
+    render.wait_idle(&r);
+    return 0;
+}
+
+fn ground_ms(r: *render.Renderer) -> f64
+{
+    return (render.pass_ns(r, .terrain_select)
+        + render.pass_ns(r, .terrain_draw)
+        + render.pass_ns(r, .terrain_retest)
+        + render.pass_ns(r, .terrain_shadow))
+        / 1.0e6;
+}
+
+// Flown by hand: the keys move, the right button turns.
+fn steer(c: Camera, w: *const window.Window, moved: i32x2, dt: f32) -> Camera
+{
+    var ahead = normalize(c.target - c.eye);
+    if (w.buttons[window.MOUSE_RIGHT])
+    {
+        let side = normalize(cross(ahead, f32x3(0.0, 1.0, 0.0)));
+        ahead = normalize(
+            ahead + side * (f32(moved.x) * 0.003) - f32x3(0.0, f32(moved.y) * 0.003, 0.0),
+        );
+    }
+    let side = normalize(cross(ahead, f32x3(0.0, 1.0, 0.0)));
+    var go = f32x3(0.0);
+    if (w.down['W']) { go += ahead; }
+    if (w.down['S']) { go -= ahead; }
+    if (w.down['D']) { go += side; }
+    if (w.down['A']) { go -= side; }
+    if (w.down['E']) { go += f32x3(0.0, 1.0, 0.0); }
+    if (w.down['Q']) { go -= f32x3(0.0, 1.0, 0.0); }
+    let eye = c.eye + go * (dt * select(w.down[0x10], f32(80.0), f32(12.0)));
+    return { eye = eye, target = eye + ahead };
+}
+
+fn parse(args: []const []const u8, o: *Options) -> bool
+{
+    var i: u64 = 0;
+    while (i < len(args))
+    {
+        let a = args[i];
+        let more = i + 1 < len(args);
+        i += 1;
+        if (str.equal(a, "--validation")) { o.validation = true; continue; }
+        if (str.equal(a, "--bench")) { o.bench_run = true; continue; }
+        if (str.equal(a, "--bake")) { o.bake = true; continue; }
+        if (str.equal(a, "--edit")) { o.edit = true; continue; }
+        if (!more) { io.print(f"unknown option, or no value for it: {a}\n"); return false; }
+        let v = args[i];
+        i += 1;
+        if (str.equal(a, "--project")) { o.project = v; continue; }
+        if (str.equal(a, "--shot")) { o.shot = v; continue; }
+        if (str.equal(a, "--quality"))
+        {
+            let (q, ok) = render.level_named(v);
+            if (ok) { o.quality = q; continue; }
+        }
+        if (str.equal(a, "--sun"))
+        {
+            let (s, ok) = meta.from_name(Sun, v);
+            if (ok) { o.sun = s; continue; }
+        }
+        if (str.equal(a, "--show"))
+        {
+            let (m, ok) = meta.from_name(debug.ViewMode, v);
+            if (ok) { o.show = m; continue; }
+        }
+        if (str.equal(a, "--far"))
+        {
+            if (str.equal(v, "both")) { o.ground.show = 0; continue; }
+            if (str.equal(v, "far")) { o.ground.show = 1; continue; }
+            if (str.equal(v, "near")) { o.ground.show = 2; continue; }
+        }
+        if (str.equal(a, "--size"))
+        {
+            let (x, found) = str.find(v, "x");
+            if (found)
+            {
+                let (sx, ok) = str.parse_uint(v[0..x]);
+                let (sy, ok2) = str.parse_uint(v[x + 1..len(v)]);
+                if (ok && ok2 && sx >= 64 && sy >= 64)
+                {
+                    o.size = u32x2(trunc(u32, sx), trunc(u32, sy));
+                    continue;
+                }
+            }
+        }
+        let (t, has) = str.parse_float(v);
+        if (has && str.equal(a, "--time")) { o.time = f32(t); continue; }
+        if (has && str.equal(a, "--range")) { o.range = f32(t); continue; }
+        if (has && str.equal(a, "--contrast")) { o.ground.contrast = f32(t); continue; }
+        if (has && str.equal(a, "--far-from")) { o.fine = f32(t); continue; }
+        let (n, ok) = str.parse_uint(v);
+        if (ok && str.equal(a, "--frames")) { o.frames = n; continue; }
+        if (ok && str.equal(a, "--view")) { o.view = trunc(u32, n); continue; }
+        io.print(f"unknown option or value: {a} {v}\n");
+        return false;
+    }
+    return true;
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(u64(1) << 35);
+    defer mem.arena_release(&arena);
+    var o = Options{
+        project = "samples/outdoor/Outdoor.lproject",
+        size = u32x2(2560, 1440),
+        ground = { .. },
+        ..
+    };
+    if (!parse(os.args(&arena), &o)) { return 1; }
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    if (len(o.shot) > 0) { return run_shot(&arena, &pool, &o); }
+    if (o.bench_run) { return run_bench(&arena, &pool, &o); }
+    return run_window(&arena, &pool, &o);
+}

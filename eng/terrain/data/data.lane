@@ -1,0 +1,174 @@
+// eng.terrain.data: the terrain's layouts, one definition for the host, the kernels and the
+// graphics stages.
+//
+// A terrain is a grid of height samples, `spacing` world units apart, cut into tiles of TILE x
+// TILE samples. A tile owns its samples; the cells along its far edges end at the next tile's
+// first ones, so tiles share nothing and each is stored, sent and saved alone. Past the last
+// sample the terrain repeats it.
+//
+//   heights  u16 a sample: world y = origin.y + h * step
+//   ground   u8 a sample: which material it is, and how firmly (Ground below)
+//
+// Both are kept tile after tile (a tile's `slot`), rows of x within one. The cell from sample
+// (x, z) to (x + 1, z + 1) is two triangles that share the edge between those two corners: what
+// is drawn nearest the camera and what everything collides with (LEVELS below).
+
+pub const TILE: u32 = 256;      // samples a side
+pub const TILE_SHIFT: u32 = 8;
+pub const TILE_SAMPLES: u32 = TILE * TILE;
+pub const MAX_SIDE: u32 = 64;   // tiles a side
+pub const MAX_TILES: u32 = MAX_SIDE * MAX_SIDE;
+pub const NO_SLOT: u32 = 0xFFFFFFFF;
+
+// The terrain's shape.
+pub struct Grid
+{
+    origin: f32x3,    // sample (0, 0) at height 0
+    spacing: f32,
+    step: f32,        // world units per unit of height
+    inv_spacing: f32,
+    tiles: u32x2,
+    samples: u32x2,   // tiles * TILE
+    levels: u32,      // of detail (below)
+    _pad: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Where a sample is
+
+// Sample (x, z)'s row in heights and ground; outside the terrain, the nearest inside.
+pub spmd fn sample_row(
+    g: uniform *const Grid,
+    slots: uniform []const u32,
+    x: varying i32,
+    z: varying i32,
+) -> varying u32
+{
+    let px = bitcast(u32, clamp(x, 0, bitcast(i32, g.samples.x) - 1));
+    let pz = bitcast(u32, clamp(z, 0, bitcast(i32, g.samples.y) - 1));
+    let slot = gather(slots, (pz >> TILE_SHIFT) * g.tiles.x + (px >> TILE_SHIFT));
+    return slot * TILE_SAMPLES + (pz & (TILE - 1)) * TILE + (px & (TILE - 1));
+}
+
+pub spmd fn height(
+    g: uniform *const Grid,
+    slots: uniform []const u32,
+    heights: uniform []const u16,
+    x: varying i32,
+    z: varying i32,
+) -> varying f32
+{
+    return f32(u32(gather(heights, sample_row(g, slots, x, z)))) * g.step;
+}
+
+// The slope at a sample: world units up per world unit along x and z, over `reach` samples to
+// each side.
+pub spmd fn slope(
+    g: uniform *const Grid,
+    slots: uniform []const u32,
+    heights: uniform []const u16,
+    x: varying i32,
+    z: varying i32,
+    reach: varying i32,
+) -> varying f32x2
+{
+    let west = height(g, slots, heights, x - reach, z);
+    let east = height(g, slots, heights, x + reach, z);
+    let north = height(g, slots, heights, x, z - reach);
+    let south = height(g, slots, heights, x, z + reach);
+    return f32x2(east - west, south - north) * (g.inv_spacing * 0.5 / f32(reach));
+}
+
+pub spmd fn normal_of(slope: varying f32x2) -> varying f32x3
+{
+    return normalize(f32x3(-slope.x, 1.0, -slope.y));
+}
+
+// ---------------------------------------------------------------------------
+// Detail. The terrain is drawn in patches of PATCH x PATCH cells; a patch of level k takes every
+// 2^k-th sample. Patches form a quadtree: a node is cut into its four children while its nearest
+// point is within range_of(k) of the camera, k the children's level. Within a level, the odd
+// vertices slide onto the even ones as they near the end of its range, where the patch has become
+// its parent's: neighbouring levels meet on the same vertices, and nothing jumps.
+
+pub const PATCH: u32 = 16;
+pub const PATCH_SHIFT: u32 = 4;
+pub const MAX_LEVELS: u32 = 11;     // a patch of MAX_SIDE tiles
+pub const SLIDE_FROM: f32 = 0.75;   // of a level's range
+
+// The nodes a side of level k.
+pub fn nodes_at(g: *const Grid, k: u32) -> u32x2
+{
+    let size = PATCH << k;
+    return (g.samples + (size - 1)) / size;
+}
+
+// Where level k's nodes start among the terrain's `bounds`: each the lowest and highest sample of
+// its cells (lowest in the low half), rows of x.
+pub fn bounds_start(g: *const Grid, k: u32) -> u32
+{
+    var at: u32 = 0;
+    for (i in 0..k)
+    {
+        let n = nodes_at(g, i);
+        at += n.x * n.y;
+    }
+    return at;
+}
+
+// A node in a draw list.
+pub packed struct Node : u32
+{
+    x: u12,
+    z: u12,
+    level: u4,
+    _: u4,
+}
+
+// ---------------------------------------------------------------------------
+// Ground
+
+pub const MAX_LAYERS: u32 = 31;
+pub const HOLE: u32 = 31;   // no triangle touches this sample
+
+pub packed struct Ground : u8
+{
+    layer: u5,
+    strength: u3,   // against its neighbours' layers, where they meet
+}
+
+// What a person or a tool painted at a sample; `strength` 0: nothing, and the rules decide.
+pub fn painted(layer: u32, strength: u32) -> u8
+{
+    return trunc(u8, (min(layer, 31) & 31) | (min(strength, 7) << 5));
+}
+
+// Whether a sample's paint opens the ground there.
+pub fn is_hole(paint: u8) -> bool { return (u32(paint) & 31) == HOLE && (u32(paint) >> 5) >= 4; }
+
+// A ground material's rule: how much it wants a sample. The sample takes the layer that wants it
+// most, the first of equals.
+pub struct Rule
+{
+    // slopes as tangents (rise over run), and world heights: from, to, and how wide the edges are
+    slope: f32x2,
+    slope_soft: f32,
+    height_soft: f32,
+    height: f32x2,
+    amount: f32,      // 0: only where painted
+    noise: f32,       // how much of that a noise takes away or adds
+    frequency: f32,   // of the noise, a world unit
+    seed: u32,
+    hollow: f32,      // wanted more (or less) where the ground is hollow
+    _pad: u32,
+}
+
+test "layouts"
+{
+    static_assert(size_of(Node) == 4, "Node");
+    static_assert(size_of(Ground) == 1, "Ground");
+    static_assert(size_of(Rule) == 48, "Rule");
+    static_assert(size_of(Grid) == 48, "Grid");
+    static_assert(TILE == u32(1) << TILE_SHIFT, "TILE_SHIFT");
+    static_assert(PATCH == u32(1) << PATCH_SHIFT, "PATCH_SHIFT");
+}

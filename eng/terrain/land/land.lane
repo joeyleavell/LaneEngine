@@ -1,0 +1,661 @@
+// eng.terrain.land: a terrain with its materials, and its file.
+//
+//   valley.lterrain         JSON: its size, the shape it is made from, its layers and their rules
+//   valley.tiles/3_7.r16    the heights of tile (3, 7), u16 little-endian, 256 x 256, rows of x
+//   valley.tiles/3_7.paint  what is painted on it, a byte a sample (data.painted)
+//
+// A tile has a file only when it is not what the shape makes of it (flat, without a shape), or
+// something is painted on it: a landscape made from numbers is a page of text. Saving writes the
+// tiles that changed since they were last read or written, and nothing else.
+
+import std.cpu;
+import std.fmt;
+import std.fs;
+import std.mem;
+import std.str;
+import eng.asset.json;
+import eng.project;
+import eng.terrain;
+import eng.terrain.data;
+
+pub const NAME_CAP: u32 = 200;
+
+pub struct Name
+{
+    bytes: [NAME_CAP]u8,
+    len: u32,
+}
+
+pub fn name_text(n: *const Name) -> []const u8 { return n.bytes[0..u64(n.len)]; }
+
+pub fn set_name(n: *Name, s: []const u8)
+{
+    n.len = trunc(u32, min(len(s), u64(NAME_CAP)));
+    for (i in 0..n.len) { n.bytes[i] = s[i]; }
+}
+
+// A ground material and where it goes.
+pub struct Layer
+{
+    material: Name,    // a .lmat, by its path in the project
+    size: f32 = 2.5,   // world units its texture covers
+    turn: f32 = 1.0,   // how far its repeats are turned about, to hide them (0..1)
+    bump: f32 = 1.0,   // of its normal map
+    rule: data.Rule,
+}
+
+pub const MAX_WAYS: u32 = 8;
+pub const WAY_POINTS: u32 = 24;
+
+// A path over the shaped land, graded and painted (terrain.path), its corners rounded. Part of
+// the numbers, so it is there again after the land is shaped anew.
+pub struct Way
+{
+    points: [WAY_POINTS]f32x2,   // world x and z
+    count: u32,
+    width: f32 = 4.0,
+    bank: f32 = 4.0,             // over which it eases into the land beside it
+    layer: u32 = data.HOLE,      // painted on it (HOLE: nothing)
+}
+
+pub struct Land
+{
+    desc: terrain.Desc,
+    shaped: bool,     // made from `shape`; else flat
+    shape: terrain.Shape,
+    layers: [data.MAX_LAYERS]Layer,
+    layer_count: u32,
+    ways: [MAX_WAYS]Way,
+    way_count: u32,
+    field: terrain.Field,
+    edited: []bool,   // by tile: its heights are not the shape's
+    kept: []u32,      // by tile: the revision its files hold
+    said: u32,        // goes up when the layers, their rules or the shape's numbers change
+    said_kept: u32,   // `said` as the file has it
+}
+
+pub fn default_rule() -> data.Rule
+{
+    return {
+        slope = f32x2(0.0, 1000.0),
+        slope_soft = 0.15,
+        height = f32x2(-100000.0, 100000.0),
+        height_soft = 2.0,
+        amount = 1.0,
+        frequency = 0.03,
+        ..
+    };
+}
+
+pub fn default_layer() -> Layer { return { rule = default_rule(), .. }; }
+
+// The field of `l.desc` and `l.shape`, untouched, with the layers' rules.
+pub fn make(arena: *mem.Arena, pool: *cpu.Pool, l: *Land)
+{
+    l.field = terrain.create(arena, l.desc);
+    // (as create keeps them)
+    l.desc.tiles = l.field.grid.tiles;
+    l.desc.spacing = l.field.grid.spacing;
+    l.desc.range = l.field.range;
+    let n = u64(l.desc.tiles.x) * u64(l.desc.tiles.y);
+    l.edited = mem.alloc(arena, bool, n);
+    l.kept = mem.alloc(arena, u32, n);
+    if (l.shaped) { terrain.shape(&l.field, pool, l.shape); }
+    lay_ways(l);
+    use_rules(l);
+    settle(l);
+}
+
+// The layers' rules to the field, after any of them changed.
+pub fn use_rules(l: *Land)
+{
+    var rules: [data.MAX_LAYERS]data.Rule = undefined;
+    for (k in 0..l.layer_count) { rules[k] = l.layers[k].rule; }
+    terrain.set_rules(&l.field, rules[0..l.layer_count]);
+    l.said += 1;
+}
+
+// The land from l.shape again, all of it: what was sculpted is gone, what was painted stays.
+pub fn reshape(l: *Land, pool: *cpu.Pool)
+{
+    l.shaped = true;
+    terrain.shape(&l.field, pool, l.shape);
+    lay_ways(l);
+    for (t in 0..len(l.edited)) { l.edited[t] = false; }
+    l.said += 1;
+}
+
+fn lay_ways(l: *Land)
+{
+    for (k in 0..l.way_count)
+    {
+        let w = &l.ways[k];
+        var line: [WAY_POINTS * 8]f32x2 = undefined;
+        let n = rounded(w.points[0..u64(w.count)], line[..]);
+        terrain.path(&l.field, line[0..n], w.width, w.bank, w.layer);
+    }
+}
+
+// Takes the paint of the ways off again, before they change.
+pub fn clear_ways(l: *Land)
+{
+    for (k in 0..l.way_count)
+    {
+        let w = &l.ways[k];
+        var line: [WAY_POINTS * 8]f32x2 = undefined;
+        let n = rounded(w.points[0..u64(w.count)], line[..]);
+        for (i in 1..n)
+        {
+            terrain.stroke(
+                &l.field,
+                { kind = .erase, radius = w.width * 0.5 + 1.0, soft = 0.0, .. },
+                line[i - 1],
+                line[i],
+            );
+        }
+    }
+}
+
+// A curve through `p` (Catmull-Rom), 8 points for each stretch.
+fn rounded(p: []const f32x2, out: []f32x2) -> u64
+{
+    if (len(p) < 2) { return 0; }
+    var n: u64 = 0;
+    for (k in 0..len(p) - 1)
+    {
+        let a = p[max(k, u64(1)) - 1];
+        let b = p[k];
+        let c = p[k + 1];
+        let d = p[min(k + 2, len(p) - 1)];
+        for (i in 0..u32(8))
+        {
+            let t = f32(i) / 8.0;
+            let u = a * 2.0 - b * 5.0 + c * 4.0 - d;
+            let v = b * 3.0 - a - c * 3.0 + d;
+            out[n] = (b * 2.0 + (c - a) * t + u * (t * t) + v * (t * t * t)) * 0.5;
+            n += 1;
+        }
+    }
+    out[n] = p[len(p) - 1];
+    return n + 1;
+}
+
+// Every tile is as its files have it.
+fn settle(l: *Land)
+{
+    for (t in 0..len(l.kept)) { l.kept[t] = l.field.revisions[t]; }
+    l.said_kept = l.said;
+}
+
+// After heights of `r` were edited (not by the shape): those tiles are the terrain's own now.
+pub fn note_edit(l: *Land, r: terrain.Region)
+{
+    let all = terrain.overlap(r, terrain.whole(&l.field));
+    if (terrain.empty(all)) { return; }
+    for (z in all.z0 / data.TILE..(all.z1 - 1) / data.TILE + 1)
+    {
+        for (x in all.x0 / data.TILE..(all.x1 - 1) / data.TILE + 1)
+        {
+            l.edited[z * l.field.grid.tiles.x + x] = true;
+        }
+    }
+}
+
+// Whether a tile is not in its files as it is now.
+pub fn unsaved(l: *const Land) -> bool
+{
+    for (t in 0..len(l.kept)) { if (l.kept[t] != l.field.revisions[t]) { return true; } }
+    return l.said != l.said_kept;
+}
+
+// ---------------------------------------------------------------------------
+// The text
+
+fn put_text(b: *str.Builder, s: []const u8)
+{
+    str.append_byte(b, '"');
+    for (i in 0..len(s))
+    {
+        let c = s[i];
+        if (c == '"' || c == '\\') { str.append_byte(b, '\\'); }
+        str.append_byte(b, select(c < 32, u8(' '), c));
+    }
+    str.append_byte(b, '"');
+}
+
+fn put(b: *str.Builder, key: []const u8, v: f32)
+{
+    str.append(b, ", \"");
+    str.append(b, key);
+    str.append(b, "\": ");
+    str.append_fixed(b, f64(v), 6);
+}
+
+fn put_pair(b: *str.Builder, key: []const u8, v: f32x2)
+{
+    str.append(b, ", \"");
+    str.append(b, key);
+    str.append(b, "\": [");
+    str.append_fixed(b, f64(v.x), 6);
+    str.append(b, ", ");
+    str.append_fixed(b, f64(v.y), 6);
+    str.append_byte(b, ']');
+}
+
+pub fn write_text(b: *str.Builder, l: *const Land)
+{
+    let d = &l.desc;
+    str.append(b, f"{{\n  \"version\": 1,\n  \"tiles\": [{d.tiles.x}, {d.tiles.y}]");
+    str.append(b, ",\n  \"scale\": {\"spacing\": ");
+    str.append_fixed(b, f64(d.spacing), 6);
+    put(b, "range", d.range);
+    put(b, "x", d.origin.x);
+    put(b, "y", d.origin.y);
+    put(b, "z", d.origin.z);
+    str.append_byte(b, '}');
+    if (l.shaped)
+    {
+        let s = &l.shape;
+        str.append(b, f",\n  \"shape\": {{\"seed\": {s.seed}");
+        put(b, "base", s.base);
+        put(b, "hills", s.hills);
+        put(b, "hill_size", s.hill_size);
+        put(b, "mountains", s.mountains);
+        put(b, "mountain_size", s.mountain_size);
+        put(b, "mountain_share", s.mountain_share);
+        put(b, "wear", s.wear);
+        put(b, "detail", s.detail);
+        put(b, "cliffs", s.cliffs);
+        put(b, "cliff_share", s.cliff_share);
+        put(b, "meadow_x", s.meadow.x);
+        put(b, "meadow_z", s.meadow.y);
+        put(b, "meadow_radius", s.meadow.z);
+        str.append_byte(b, '}');
+    }
+    str.append(b, ",\n  \"layers\": [");
+    for (k in 0..l.layer_count)
+    {
+        let y = &l.layers[k];
+        let r = &y.rule;
+        str.append(b, select(k > 0, ",\n    {\"material\": ", "\n    {\"material\": "));
+        put_text(b, name_text(&y.material));
+        put(b, "size", y.size);
+        put(b, "turn", y.turn);
+        put(b, "bump", y.bump);
+        put(b, "amount", r.amount);
+        put_pair(b, "slope", r.slope);
+        put(b, "slope_soft", r.slope_soft);
+        put_pair(b, "height", r.height);
+        put(b, "height_soft", r.height_soft);
+        put(b, "noise", r.noise);
+        put(b, "frequency", r.frequency);
+        str.append(b, f", \"seed\": {r.seed}");
+        put(b, "hollow", r.hollow);
+        str.append_byte(b, '}');
+    }
+    str.append(b, select(l.layer_count > 0, "\n  ]", "]"));
+    if (l.way_count > 0) { str.append(b, ",\n  \"ways\": ["); }
+    for (k in 0..l.way_count)
+    {
+        let w = &l.ways[k];
+        str.append(b, select(k > 0, ",\n    {\"width\": ", "\n    {\"width\": "));
+        str.append_fixed(b, f64(w.width), 6);
+        put(b, "bank", w.bank);
+        if (w.layer < data.HOLE) { str.append(b, f", \"layer\": {w.layer}"); }
+        str.append(b, ", \"points\": [");
+        for (i in 0..w.count)
+        {
+            str.append(b, select(i > 0, ", [", "["));
+            str.append_fixed(b, f64(w.points[i].x), 3);
+            str.append(b, ", ");
+            str.append_fixed(b, f64(w.points[i].y), 3);
+            str.append_byte(b, ']');
+        }
+        str.append(b, "]}");
+    }
+    if (l.way_count > 0) { str.append(b, "\n  ]"); }
+    str.append(b, "\n}\n");
+}
+
+fn pair_or(j: *const json.Json, t: u32, fallback: f32x2) -> f32x2
+{
+    if (t == json.NONE || !json.is(j, t, .array) || json.length(j, t) != 2) { return fallback; }
+    return f32x2(
+        json.float_or(j, json.at(j, t, 0), fallback.x),
+        json.float_or(j, json.at(j, t, 1), fallback.y),
+    );
+}
+
+// What the text says of `l`, over defaults: (well formed, why not). The field is not made.
+pub fn read_text(scratch: *mem.Arena, text: []const u8, l: *Land) -> (bool, []const u8)
+{
+    let (doc, ok) = json.parse(scratch, text);
+    if (!ok || !json.is(&doc, 0, .object)) { return (false, "not a terrain file"); }
+    let j = &doc;
+    if (json.uint_or(j, json.get(j, 0, "version"), 0) != 1)
+    {
+        return (false, "a terrain file of another version");
+    }
+    let tiles = json.get(j, 0, "tiles");
+    if (tiles == json.NONE || !json.is(j, tiles, .array) || json.length(j, tiles) != 2)
+    {
+        return (false, "it does not say how many tiles");
+    }
+    let scale = json.get(j, 0, "scale");
+    l.desc = {
+        tiles = u32x2(
+            json.uint_or(j, json.at(j, tiles, 0), 1),
+            json.uint_or(j, json.at(j, tiles, 1), 1),
+        ),
+        ..
+    };
+    if (scale != json.NONE && json.is(j, scale, .object))
+    {
+        l.desc.spacing = json.float_or(j, json.get(j, scale, "spacing"), l.desc.spacing);
+        l.desc.range = json.float_or(j, json.get(j, scale, "range"), l.desc.range);
+        l.desc.origin = f32x3(
+            json.float_or(j, json.get(j, scale, "x"), 0.0),
+            json.float_or(j, json.get(j, scale, "y"), 0.0),
+            json.float_or(j, json.get(j, scale, "z"), 0.0),
+        );
+    }
+    let s = json.get(j, 0, "shape");
+    l.shaped = s != json.NONE && json.is(j, s, .object);
+    l.shape = { .. };
+    if (l.shaped) { l.shape = shape_over(j, s, l.shape); }
+    ways_over(j, json.get(j, 0, "ways"), l);
+    l.layer_count = 0;
+    let list = json.get(j, 0, "layers");
+    if (list == json.NONE || !json.is(j, list, .array)) { return (true, ""); }
+    for (k in 0..min(json.length(j, list), data.MAX_LAYERS))
+    {
+        let o = json.at(j, list, k);
+        if (!json.is(j, o, .object)) { continue; }
+        l.layers[l.layer_count] = layer_over(j, o, default_layer());
+        l.layer_count += 1;
+    }
+    return (true, "");
+}
+
+// The members of object `o` over shape `was`: a file's, or a command's.
+pub fn shape_over(j: *const json.Json, o: u32, was: terrain.Shape) -> terrain.Shape
+{
+    var s = was;
+    s.seed = json.uint_or(j, json.get(j, o, "seed"), s.seed);
+    s.base = json.float_or(j, json.get(j, o, "base"), s.base);
+    s.hills = json.float_or(j, json.get(j, o, "hills"), s.hills);
+    s.hill_size = json.float_or(j, json.get(j, o, "hill_size"), s.hill_size);
+    s.mountains = json.float_or(j, json.get(j, o, "mountains"), s.mountains);
+    s.mountain_size = json.float_or(j, json.get(j, o, "mountain_size"), s.mountain_size);
+    s.mountain_share = json.float_or(j, json.get(j, o, "mountain_share"), s.mountain_share);
+    s.wear = json.float_or(j, json.get(j, o, "wear"), s.wear);
+    s.detail = json.float_or(j, json.get(j, o, "detail"), s.detail);
+    s.cliffs = json.float_or(j, json.get(j, o, "cliffs"), s.cliffs);
+    s.cliff_share = json.float_or(j, json.get(j, o, "cliff_share"), s.cliff_share);
+    s.meadow = f32x3(
+        json.float_or(j, json.get(j, o, "meadow_x"), s.meadow.x),
+        json.float_or(j, json.get(j, o, "meadow_z"), s.meadow.y),
+        json.float_or(j, json.get(j, o, "meadow_radius"), s.meadow.z),
+    );
+    return s;
+}
+
+// The ways of list `t` in place of the land's: false when it is no list of ways.
+pub fn ways_over(j: *const json.Json, t: u32, l: *Land) -> bool
+{
+    l.way_count = 0;
+    if (t == json.NONE || !json.is(j, t, .array)) { return false; }
+    for (k in 0..min(json.length(j, t), MAX_WAYS))
+    {
+        let o = json.at(j, t, k);
+        if (!json.is(j, o, .object)) { return false; }
+        let points = json.get(j, o, "points");
+        if (points == json.NONE || !json.is(j, points, .array)) { return false; }
+        var w = Way{ .. };
+        w.width = clamp(json.float_or(j, json.get(j, o, "width"), w.width), 0.1, 1000.0);
+        w.bank = clamp(json.float_or(j, json.get(j, o, "bank"), w.bank), 0.1, 1000.0);
+        w.layer = min(json.uint_or(j, json.get(j, o, "layer"), data.HOLE), data.HOLE);
+        w.count = min(json.length(j, points), WAY_POINTS);
+        for (i in 0..w.count) { w.points[i] = pair_or(j, json.at(j, points, i), f32x2(0.0)); }
+        l.ways[l.way_count] = w;
+        l.way_count += 1;
+    }
+    return true;
+}
+
+pub fn layer_over(j: *const json.Json, o: u32, was: Layer) -> Layer
+{
+    var y = was;
+    let m = json.get(j, o, "material");
+    if (m != json.NONE && json.is(j, m, .string)) { set_name(&y.material, json.text_of(j, m)); }
+    y.size = max(json.float_or(j, json.get(j, o, "size"), y.size), 0.01);
+    y.turn = clamp(json.float_or(j, json.get(j, o, "turn"), y.turn), 0.0, 1.0);
+    y.bump = json.float_or(j, json.get(j, o, "bump"), y.bump);
+    var r = y.rule;
+    r.amount = json.float_or(j, json.get(j, o, "amount"), r.amount);
+    r.slope = pair_or(j, json.get(j, o, "slope"), r.slope);
+    r.slope_soft = json.float_or(j, json.get(j, o, "slope_soft"), r.slope_soft);
+    r.height = pair_or(j, json.get(j, o, "height"), r.height);
+    r.height_soft = json.float_or(j, json.get(j, o, "height_soft"), r.height_soft);
+    r.noise = json.float_or(j, json.get(j, o, "noise"), r.noise);
+    r.frequency = json.float_or(j, json.get(j, o, "frequency"), r.frequency);
+    r.seed = json.uint_or(j, json.get(j, o, "seed"), r.seed);
+    r.hollow = json.float_or(j, json.get(j, o, "hollow"), r.hollow);
+    y.rule = r;
+    return y;
+}
+
+// ---------------------------------------------------------------------------
+// Files
+
+// `<dir>/<stem>.tiles` and, with a tile, `/<x>_<z><ext>`.
+fn tile_path(path: []const u8, x: u32, z: u32, ext: []const u8, out: []u8) -> []const u8
+{
+    var stem = len(path);
+    while (stem > 0 && path[stem - 1] != '.' && path[stem - 1] != '/' && path[stem - 1] != '\\')
+    {
+        stem -= 1;
+    }
+    if (stem == 0 || path[stem - 1] != '.') { stem = len(path); } else { stem -= 1; }
+    if (len(ext) == 0) { return fmt.buf(out, f"{path[0..stem]}.tiles"); }
+    return fmt.buf(out, f"{path[0..stem]}.tiles/{x}_{z}{ext}");
+}
+
+// The terrain of file `path`, its field and all, in `arena`. A tile file that cannot be read
+// leaves that tile as the shape makes it, and says so.
+pub fn load(arena: *mem.Arena, pool: *cpu.Pool, path: []const u8, l: *Land) -> (bool, []const u8)
+{
+    var scratch = mem.arena_reserve(u64(1) << 26);
+    defer mem.arena_release(&scratch);
+    let (bytes, e) = fs.read_file(&scratch, path);
+    if (e != fs.Error.ok) { return (false, fs.describe(e)); }
+    let (ok, why) = read_text(&scratch, bytes, l);
+    if (!ok) { return (false, why); }
+    make(arena, pool, l);
+    var said: []const u8 = "";
+    let f = &l.field;
+    for (z in 0..f.grid.tiles.y)
+    {
+        for (x in 0..f.grid.tiles.x)
+        {
+            let tile = z * f.grid.tiles.x + x;
+            let at = u64(f.slots[tile]) * u64(data.TILE_SAMPLES);
+            let r = terrain.Region{
+                x0 = x * data.TILE,
+                z0 = z * data.TILE,
+                x1 = (x + 1) * data.TILE,
+                z1 = (z + 1) * data.TILE,
+            };
+            var p: [1100]u8 = undefined;
+            let high = tile_path(path, x, z, ".r16", p[..]);
+            if (project.exists(high))
+            {
+                let mark = scratch.used;
+                let (b, e2) = fs.read_file(&scratch, high);
+                if (e2 == fs.Error.ok && len(b) == u64(data.TILE_SAMPLES) * 2)
+                {
+                    for (i in 0..u64(data.TILE_SAMPLES))
+                    {
+                        f.heights[at + i] = u16(b[i * 2]) | (u16(b[i * 2 + 1]) << 8);
+                    }
+                    terrain.heights_changed(f, r);
+                    l.edited[tile] = true;
+                }
+                else
+                {
+                    said = "some tiles' files could not be read";
+                }
+                scratch.used = mark;
+            }
+            let over = tile_path(path, x, z, ".paint", p[..]);
+            if (project.exists(over))
+            {
+                let mark = scratch.used;
+                let (b, e2) = fs.read_file(&scratch, over);
+                if (e2 == fs.Error.ok && len(b) == u64(data.TILE_SAMPLES))
+                {
+                    for (i in 0..u64(data.TILE_SAMPLES)) { f.paint[at + i] = b[i]; }
+                    terrain.paint_changed(f, r);
+                }
+                else
+                {
+                    said = "some tiles' files could not be read";
+                }
+                scratch.used = mark;
+            }
+        }
+    }
+    settle(l);
+    return (true, said);
+}
+
+// Writes the text, and the files of the tiles that changed: (done, why not, tiles written).
+pub fn save(l: *Land, path: []const u8) -> (bool, []const u8, u32)
+{
+    var scratch = mem.arena_reserve(u64(1) << 22);
+    defer mem.arena_release(&scratch);
+    var p: [1100]u8 = undefined;
+    var h: [1100]u8 = undefined;
+    let f = &l.field;
+    var written: u32 = 0;
+    let room = mem.alloc(&scratch, u8, u64(data.TILE_SAMPLES) * 2);
+    for (z in 0..f.grid.tiles.y)
+    {
+        for (x in 0..f.grid.tiles.x)
+        {
+            let tile = z * f.grid.tiles.x + x;
+            if (l.kept[tile] == f.revisions[tile]) { continue; }
+            let at = u64(f.slots[tile]) * u64(data.TILE_SAMPLES);
+            let over = tile_path(path, x, z, ".paint", p[..]);
+            // (paint that was taken off again: its file says so)
+            let paint = f.painted[tile] || project.exists(over);
+            // (sculpting that was taken back: its file says so too)
+            let high = tile_path(path, x, z, ".r16", h[..]);
+            let sculpted = l.edited[tile] || project.exists(high);
+            if (!sculpted && !paint) { l.kept[tile] = f.revisions[tile]; continue; }
+            var d: [1100]u8 = undefined;
+            if (written == 0 && !project.make_folders(tile_path(path, 0, 0, "", d[..])))
+            {
+                return (false, "cannot make the tiles' folder", written);
+            }
+            if (paint)
+            {
+                let e = put_file(over, f.paint[at..at + u64(data.TILE_SAMPLES)]);
+                if (e != fs.Error.ok) { return (false, fs.describe(e), written); }
+            }
+            if (sculpted)
+            {
+                for (i in 0..u64(data.TILE_SAMPLES))
+                {
+                    let v = f.heights[at + i];
+                    room[i * 2] = trunc(u8, v & 0xFF);
+                    room[i * 2 + 1] = trunc(u8, v >> 8);
+                }
+                let e = put_file(high, room);
+                if (e != fs.Error.ok) { return (false, fs.describe(e), written); }
+            }
+            l.kept[tile] = f.revisions[tile];
+            written += 1;
+        }
+    }
+    var b = str.builder(&scratch, 65536);
+    write_text(&b, l);
+    let e = put_file(path, str.text(&b));
+    if (e != fs.Error.ok) { return (false, fs.describe(e), written); }
+    l.said_kept = l.said;
+    return (true, "", written);
+}
+
+// The text alone, of a land not made yet: its numbers and layers. "" or why not.
+pub fn write_file(l: *const Land, path: []const u8) -> []const u8
+{
+    var scratch = mem.arena_reserve(u64(1) << 21);
+    defer mem.arena_release(&scratch);
+    var b = str.builder(&scratch, 65536);
+    write_text(&b, l);
+    let e = put_file(path, str.text(&b));
+    if (e != fs.Error.ok) { return fs.describe(e); }
+    return "";
+}
+
+// A whole file or the old one.
+fn put_file(path: []const u8, bytes: []const u8) -> fs.Error
+{
+    var t: [1120]u8 = undefined;
+    let part = fmt.buf(t[..], f"{path}.partial");
+    let e = fs.write_file(part, bytes);
+    if (e != fs.Error.ok) { return e; }
+    if (!project.replace_file(part, path)) { return .access_denied; }
+    return .ok;
+}
+
+// ---------------------------------------------------------------------------
+// A heightmap from elsewhere
+
+// Lays `w` x `h` 16-bit heights (rows from north to south) over the whole terrain, stretched to
+// fit: 0 becomes `low` and 65535 `high`, in world units.
+pub fn lay_heights(l: *Land, src: []const u16, w: u32, h: u32, low: f32, high: f32) -> bool
+{
+    if (w < 2 || h < 2 || len(src) < u64(w) * u64(h)) { return false; }
+    let f = &l.field;
+    for (z in 0..f.grid.samples.y) { lay_row(f, src, w, h, low, high, z); }
+    terrain.heights_changed(f, terrain.whole(f));
+    note_edit(l, terrain.whole(f));
+    return true;
+}
+
+spmd fn lay_row(
+    f: uniform *terrain.Field,
+    src: uniform []const u16,
+    w: uniform u32,
+    h: uniform u32,
+    low: uniform f32,
+    high: uniform f32,
+    z: uniform u32,
+)
+{
+    let v = f32(z) * f32(h - 1) / f32(f.grid.samples.y - 1);
+    let y0 = min(u32(v), h - 2);
+    let fy = v - f32(y0);
+    let kx = f32(w - 1) / f32(f.grid.samples.x - 1);
+    let base = (low - f.grid.origin.y) / f.grid.step;
+    let scale = (high - low) / 65535.0 / f.grid.step;
+    for (tx in 0..f.grid.tiles.x)
+    {
+        let at = terrain.row_of(f, tx * data.TILE, z);
+        foreach (i in 0..data.TILE)
+        {
+            let u = f32(tx * data.TILE + i) * kx;
+            let x0 = min(u32(u), w - 2);
+            let fx = u - f32(x0);
+            let a = f32(u32(gather(src, y0 * w + x0)));
+            let b = f32(u32(gather(src, y0 * w + x0 + 1)));
+            let c = f32(u32(gather(src, (y0 + 1) * w + x0)));
+            let d = f32(u32(gather(src, (y0 + 1) * w + x0 + 1)));
+            let n = a + (b - a) * fx;
+            let s = c + (d - c) * fx;
+            let y = base + (n + (s - n) * fy) * scale;
+            f.heights[at + u64(i)] = trunc(u16, u32(clamp(y + 0.5, 0.0, 65535.0)));
+        }
+    }
+}

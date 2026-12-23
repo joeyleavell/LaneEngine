@@ -97,6 +97,10 @@ scene.apply_environment(&w, &r);   // render.set_sun + render.set_lighting
   exposure, the camera's lens, volumetric fog, screen-space global illumination and reflections, shadows, cascades, clusters). `apply_environment` pushes it; it is not
   part of `sync_render`, so a host that frames its own lighting (eng.assetdb's thumbnails) keeps
   it. `clear` (and so every load) resets it to `default_environment()`, the renderer's defaults.
+- **Terrain.** `Environment.terrain` names a `.lterrain` file (`"terrain"` in a file, left out when
+  there is none). The scene only names it: `eng.terrain.mount` loads it, puts its ground in
+  `World.ground`, where colliders and picking find it, and shows it. See
+  [eng.terrain](../terrain/README.md).
 - **Focus.** `Environment.focus` is an entity the camera keeps in focus: `apply_environment`
   gives the renderer the middle of its mesh's bounds (or its position). With none, or one that
   is gone, `lighting.focus_distance` holds. Files save it by the entity's row (`"focus"`).

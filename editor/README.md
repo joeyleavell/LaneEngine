@@ -227,6 +227,23 @@ Open **Render Settings** beside the Inspector. It holds the scene's look, saved 
 
 Lights are in real units: a point or spot light in lumens or candela, a sun in lux (buttons for full sun, overcast and moonlight), the environment and emissive colors in nits. A new light, sun or emissive color starts bright enough to see at the scene's current exposure. A new scene is daylight: 100,000 lux at EV 15. Scenes from before keep their numbers and their look (EV -0.26, where 1 nit shows as 1; their old exposure is the compensation).
 
+### Terrain
+
+**Render Settings** > **Terrain** makes a terrain for the scene, or opens a `.lterrain` file. The
+scene then stands on it: new entities and dropped assets land on the ground, and Play walks on it.
+
+- **Shape** holds the land's numbers: seed, hills, mountains, cliffs, a level meadow. A change
+  shapes the whole land again; what was sculpted goes, paint stays.
+- **Brush** sculpts (raise, lower, smooth, flatten, noise) and paints (a material, erase, holes)
+  where the pointer drags in the view. `Esc` puts the brush away. A stroke is one undo step.
+- **Materials** lists up to 31 layers, each a material of the project with its rule: slopes and
+  heights it likes, noise, and how much it wants its places against the others.
+- **Import** stretches a 16-bit gray PNG or a square `.r16`/`.raw` over the terrain.
+
+`Ctrl+S` saves the terrain with the scene, only the tiles that changed. Tools do the same with
+`create_terrain`, `get_terrain`, `set_terrain`, `edit_terrain` and `import_heightmap`
+([tools/mcp](../tools/mcp/README.md)). How it works: [eng.terrain](../eng/terrain/README.md).
+
 ### Quality
 
 The toolbar's **Quality** button shows the current preset and opens its menu: **Low**, **Medium**, **High** (the default) or **Ultra** for everything, then one setting per group (anti-aliasing, sun shadows, local shadows, fog, ambient occlusion, global illumination, reflections, stochastic lights) and **Advanced**. A mix shows as **Custom**.

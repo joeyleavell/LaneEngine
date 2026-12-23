@@ -67,6 +67,18 @@ stack never overflows).
   one query, nearest first. The walk collects candidate primitives, the gang tests them
   together and compacts the hits (`prefix_add`), then a merge sort orders them.
 
+## The ground (`ground.lane`): a height field
+
+`set_ground(level, ground)` adds a terrain ([eng.terrain](../terrain/README.md)) to a level
+without making primitives of it: a view of its 16-bit heights and of the lowest and highest
+height of its patches. Every level query answers for it too, with the same triangles and the
+same tests as if each had been added, at every lane count. A hit's `prim` then has the bit
+`GROUND`: use `is_ground`, `owner_of` and `triangle_of`, not the level's arrays. The ground may
+change between queries; there is nothing to build again.
+
+`box_all` lists the ground's triangles in a box; `box_prims` does not, so `eng.physics` bodies
+do not touch the ground yet.
+
 ## The grid (`grid.lane`): moving bodies
 
 `make_grid(arena, { lo, hi, cell, cap })`, then `build_grid` every step from the body
@@ -153,7 +165,7 @@ and rides and pushes them too.
 `eng.collision.authoring` turns an eng.scene's colliders into level primitives:
 `add_scene(level, world)` adds every visible entity's box, sphere and capsule collider
 where its world transform puts it (owner: the entity's slot; layers: the collider's
-layer bit, or `TRIGGER` for triggers) and returns how many mesh colliders there are;
+layer bit, or `TRIGGER` for triggers), takes the world's terrain as the level's ground, and returns how many mesh colliders there are;
 `add_mesh(level, world, entity, asset)` adds one entity's mesh, its full-detail LOD, as
 triangles from the loaded model. Then `build`. The editor's `raycast` and `overlap`
 tool commands do this per call ([tools/mcp](../../tools/mcp/README.md)). Colliders are

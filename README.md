@@ -13,6 +13,11 @@ Build with `..\Lane\bin\lane.exe build <project dir>`.
 The pre-commit hook in `.githooks` runs `lane fmt` on the staged `.lane` files (Lane's canonical
 layout) and stages the result. Turn it on in a clone with `git config core.hooksPath .githooks`.
 
+## Landscapes
+
+`samples/outdoor` is a 4 x 4 km valley with hills, cliffs, a meadow and a path, to walk through.
+[eng.terrain](eng/terrain/README.md) holds the land, for drawing, collision, the editor and tools.
+
 ## Sound
 
 [eng.audio](eng/audio/README.md) mixes 256 voices (3D: distance, pan, cones, Doppler) through

@@ -1,0 +1,447 @@
+// The ground's vertex and fragment stages.
+//
+// A pixel near the camera blends at most two materials, whatever the terrain has: each sample of
+// the ground names one, a pixel lies in a triangle of three samples, and it takes the two that
+// weigh most there, less what the third weighs (or with it, where it has the material of one of
+// them). So the weights meet at nothing where the third would enter, and the materials' own heights
+// (their base color's alpha, or their occlusion) decide who shows, gravel between the stones.
+//
+// Each sample also turns and shifts its material by chance, which hides that it repeats, and
+// picks the plane it is laid on by how steep the ground is there: cliffs cost no more samples.
+//
+// Far away, where a pixel is wider than the samples, it takes the far map instead.
+
+import eng.material;
+import eng.render.data;
+import eng.render.shaders.deferred;
+import eng.terrain.data as land;
+
+pub struct GroundVaryings
+{
+    @position clip: f32x4,
+    world: f32x3,
+    slope: f32x2,   // of the ground: up per unit of x and z
+}
+
+struct Vertex
+{
+    world: f32x3,
+    slope: f32x2,
+}
+
+// A patch's vertex, slid towards its parent's by how far it is.
+spmd fn vertex_at(
+    f: uniform *const Frame,
+    slots: uniform []const u32,
+    heights: uniform []const u16,
+    ground: uniform []const u8,
+    n: varying land.Node,
+    at: varying i32x2,
+    slopes: uniform bool,
+) -> varying Vertex
+{
+    let g = &f.grid;
+    let level = u32(n.level);
+    let step = bitcast(i32, u32(1) << level);
+    let (first, _) = cells_of(n);
+    let end = i32x2(bitcast(i32, g.samples.x), bitcast(i32, g.samples.y));
+    let s = min(first + at * step, end);
+    let into = min(first + (at - (at & 1)) * step, end);
+    let here = f32x2(f32(s.x), f32(s.y));
+    let there = f32x2(f32(into.x), f32(into.y));
+    let d = here * g.spacing + g.origin.xz - f.eye.xz;
+    let range = f.range * f32(u32(1) << level);
+    let away = sqrt(dot(d, d) + f.above * f.above) / range;
+    var t = clamp((away - land.SLIDE_FROM) / (1.0 - land.SLIDE_FROM), 0.0, 1.0);
+    if (level + 1 == g.levels) { t = 0.0; }
+    let y0 = land.height(g, slots, heights, s.x, s.y);
+    let y1 = land.height(g, slots, heights, into.x, into.y);
+    // (exactly the parent's at the end, so that the two levels meet)
+    let c = select(t >= 1.0, there, here + (there - here) * t);
+    let y = select(t >= 1.0, y1, y0 + (y1 - y0) * t);
+    var out: varying Vertex = undefined;
+    out.world = g.origin + f32x3(c.x * g.spacing, y, c.y * g.spacing);
+    if (f.holes == 1)
+    {
+        let b = u32(gather(ground, land.sample_row(g, slots, s.x, s.y)));
+        // (a triangle with a corner that is not a number is not drawn)
+        if ((b & 31) == land.HOLE) { out.world.y = bitcast(f32, u32(0x7FC00000)); }
+    }
+    out.slope = f32x2(0.0);
+    if (slopes)
+    {
+        let a = land.slope(g, slots, heights, s.x, s.y, step);
+        let b = land.slope(g, slots, heights, into.x, into.y, step * 2);
+        out.slope = a + (b - a) * t;
+    }
+    return out;
+}
+
+pub vertex ground_vs(
+    f: *const Frame,
+    frame: *const data.FrameHeader,
+    lists: *const Lists,
+    slots: []const u32,
+    heights: []const u16,
+    ground: []const u8,
+    list: u32,
+) -> GroundVaryings
+{
+    let n = gather(lists.nodes, list * MAX_NODES + instance_id);
+    let at = i32x2(bitcast(i32, vertex_id & 31), bitcast(i32, vertex_id >> 5));
+    let v = vertex_at(f, slots, heights, ground, n, at, true);
+    let size = f32x2(f32(frame.view.size.x), f32(frame.view.size.y));
+    let clip = frame.view.view_proj * f32x4(v.world, 1.0);
+    return {
+        clip = clip + f32x4(frame.jitter * (2.0 * clip.w) / size, 0.0, 0.0),
+        world = v.world,
+        slope = v.slope,
+    };
+}
+
+pub struct ShadeVaryings
+{
+    @position clip: f32x4,
+}
+
+pub struct NoTargets
+{
+}
+
+// The same into a cascade's map: `frame` is the cascade's header.
+pub vertex ground_shadow_vs(
+    f: *const Frame,
+    frame: *const data.FrameHeader,
+    lists: *const Lists,
+    slots: []const u32,
+    heights: []const u16,
+    ground: []const u8,
+    list: u32,
+) -> ShadeVaryings
+{
+    let n = gather(lists.nodes, list * MAX_NODES + instance_id);
+    let at = i32x2(bitcast(i32, vertex_id & 31), bitcast(i32, vertex_id >> 5));
+    let v = vertex_at(f, slots, heights, ground, n, at, false);
+    return { clip = frame.prev_vp * f32x4(v.world, 1.0) };
+}
+
+pub fragment ground_shadow_fs(
+    f: *const Frame,
+    frame: *const data.FrameHeader,
+    lists: *const Lists,
+    slots: []const u32,
+    heights: []const u16,
+    ground: []const u8,
+    list: u32,
+    input: ShadeVaryings,
+) -> NoTargets
+{
+    return {};
+}
+
+// ---------------------------------------------------------------------------
+// Materials
+
+// What a pixel gets of a material, or of a blend of them.
+struct Coat
+{
+    color: f32x3,
+    height: f32,
+    bump: f32x3,   // added to the normal, in the world
+    rough: f32,
+    metal: f32,
+    open: f32,     // 1: nothing hides it
+}
+
+spmd fn mix_hash(x: varying i32, z: varying i32) -> varying u32
+{
+    var h = bitcast(u32, x) * 0x9E3779B1 + bitcast(u32, z) * 0x85EBCA77;
+    h ^= h >> 15;
+    h *= 0x2C1B3C6D;
+    h ^= h >> 12;
+    h *= 0x297A2D39;
+    return h ^ (h >> 15);
+}
+
+// Material `layer` as sample `corner` lays it, at cell coordinates c and world height y. All
+// derivatives are the screen's own: corner and plane are the same over each 2 x 2 pixels.
+// plane 0: from above; 1: along x; 2: along z.
+spmd fn coat(
+    f: uniform *const Frame,
+    lists: uniform *const Lists,
+    layer: varying u32,
+    corner: varying i32x2,
+    plane: varying u32,
+    c: varying f32x2,
+    y: varying f32,
+) -> varying Coat
+{
+    let l = gather(lists.layers, min(layer, 31));
+    let smp = bitcast(sampler, l.smp);
+    let base = f32x2(f32(corner.x), f32(corner.y));
+    let off = (c - base) * f.grid.spacing;
+    let h = mix_hash(corner.x, corner.y);
+    let chance = f32x3(f32(h & 1023), f32((h >> 10) & 1023), f32(h >> 20)) * (1.0 / 1024.0);
+    let turned = l.turn > 0.0;
+    let angle = (chance.x * 2.0 - 1.0) * l.turn * 3.14159265;
+    let cs = cos(angle);
+    let sn = sin(angle);
+    // Where on the plane, from the sample's own place; then in repeats.
+    let flat = plane == 0;
+    var p = off;
+    p.x = select(plane == 1, off.y, off.x);
+    p.y = select(flat, off.y, -y);
+    var start = base * (f.grid.spacing * l.inv_size);
+    start.x = select(plane == 1, start.y, start.x);
+    start.y = select(flat, start.y, 0.0);
+    start = select(turned, f32x2(chance.y, chance.z), start - floor(start));
+    let q = p * l.inv_size;
+    let uv = f32x2(q.x * cs - q.y * sn, q.x * sn + q.y * cs) + start;
+    let color = sample(bitcast(tex2d<f32x4>, l.base), smp, uv);
+    let orm = sample(bitcast(tex2d<f32x4>, l.orm), smp, uv);
+    let ts = sample(bitcast(tex2d<f32x4>, l.normal), smp, uv).xy * 2.0 - 1.0;
+    let up = sqrt(max(1.0 - dot(ts, ts), 0.04));
+    // The texture's axes on the plane, then the plane's in the world (v runs down the map).
+    let g = ts * (l.bump / up);
+    let on = f32x2(g.x * cs - g.y * sn, -g.x * sn - g.y * cs);
+    var bump = f32x3(on.x, 0.0, on.y);
+    if (any(!flat))
+    {
+        bump = select(plane == 1, f32x3(0.0, -on.y, on.x), bump);
+        bump = select(plane == 2, f32x3(on.x, -on.y, 0.0), bump);
+    }
+    return {
+        color = color.xyz * data.unpack_rgba8(l.color).xyz,
+        height = color.w * orm.x,
+        bump = bump,
+        rough = orm.y * l.rough,
+        metal = orm.z * l.metal,
+        open = orm.x,
+    };
+}
+
+// The plane sample `at` lays its material on.
+spmd fn plane_of(
+    f: uniform *const Frame,
+    slots: uniform []const u32,
+    heights: uniform []const u16,
+    at: varying i32x2,
+) -> varying u32
+{
+    let s = land.slope(&f.grid, slots, heights, at.x, at.y, 1);
+    let steep = dot(s, s) > 1.0;   // over 45 degrees
+    return select(steep, select(abs(s.x) > abs(s.y), u32(1), u32(2)), u32(0));
+}
+
+// Cell coordinates bent a little, a quarter of a cell, for where one material ends and the next
+// starts: else the edges follow the triangles, and one sees the samples. What the materials show
+// there is not bent.
+spmd fn bent(c: varying f32x2) -> varying f32x2
+{
+    let slow = sin(c.yx * f32x2(1.71, 1.93) + sin(c * 0.83) * 1.7);
+    let quick = sin(c.yx * f32x2(5.3, 4.7) + slow * 1.9);
+    return c + slow * 0.2 + quick * 0.05;
+}
+
+// The ground at cell coordinates c, of two materials.
+spmd fn near_ground(
+    f: uniform *const Frame,
+    lists: uniform *const Lists,
+    slots: uniform []const u32,
+    heights: uniform []const u16,
+    ground: uniform []const u8,
+    c: varying f32x2,
+    origin: varying f32x2,   // the first of the 2 x 2 pixels'
+    y: varying f32,
+    steep: varying bool,
+) -> varying Coat
+{
+    let g = &f.grid;
+    let from = bent(origin);
+    let cell = floor(from);
+    let a = i32x2(i32(cell.x), i32(cell.y));
+    let o = from - cell;
+    let east = o.x >= o.y;
+    let b = a + select(east, i32x2(1, 0), i32x2(0, 1));
+    let d = a + i32x2(1, 1);
+    // Each sample's weight: its share of the triangle, by how firmly it holds.
+    let ga = u32(gather(ground, land.sample_row(g, slots, a.x, a.y)));
+    let gb = u32(gather(ground, land.sample_row(g, slots, b.x, b.y)));
+    let gd = u32(gather(ground, land.sample_row(g, slots, d.x, d.y)));
+    let firm = f32x3(f32(ga >> 5), f32(gb >> 5), f32(gd >> 5)) + 1.0;
+    let at = bent(c) - cell;
+    let far = select(east, at.x, at.y);
+    let short = select(east, at.y, at.x);
+    let w = max(f32x3(1.0 - far, far - short, short), f32x3(0.0)) * firm;
+    let far0 = select(east, o.x, o.y);
+    let short0 = select(east, o.y, o.x);
+    let w0 = f32x3(1.0 - far0, far0 - short0, short0) * firm;
+    // Leave out the one that weighs least; the first of the others is the heavier.
+    let no_a = w0.x <= w0.y && w0.x <= w0.z;
+    let no_b = !no_a && w0.y <= w0.z;
+    let no_d = !no_a && !no_b;
+    let w1 = select(no_a, w.y, w.x);
+    let w2 = select(no_d, w.y, w.z);
+    let less = select(no_a, w.x, select(no_b, w.y, w.z));
+    let swap = select(no_d, w0.y, w0.z) > select(no_a, w0.y, w0.x);
+    let g1 = select(no_a, gb, ga);
+    let g2 = select(no_d, gb, gd);
+    let c1 = select(no_a, b, a);
+    let c2 = select(no_d, b, d);
+    let at1 = select(swap, c2, c1);
+    let at2 = select(swap, c1, c2);
+    let l1 = select(swap, g2, g1) & 31;
+    let l2 = select(swap, g1, g2) & 31;
+    let l3 = select(no_a, ga, select(no_b, gb, gd)) & 31;
+    // Where the third has the material of one of the two and the other has not, it counts for
+    // that one: the edge between two materials is then one line through the triangles, not teeth
+    // along them. (The lightest weighs a third at most: at a contrast of 3 it comes in at nothing.)
+    let joins1 = l1 != l2 && l3 == l1;
+    let joins2 = l1 != l2 && l3 == l2;
+    let apart = !joins1 && !joins2;
+    let near = max(select(swap, w2, w1) + select(joins1, less, select(apart, -less, 0.0)), 0.0);
+    let other = max(select(swap, w1, w2) + select(joins2, less, select(apart, -less, 0.0)), 0.0);
+    let share = other / max(near + other, 1.0e-5);
+    let hard = select(apart, f.contrast, max(f.contrast, 3.0));
+    let t = clamp((share - 0.5) * hard + 0.5, 0.0, 1.0);
+    var plane1: varying u32 = 0;
+    var plane2: varying u32 = 0;
+    if (any(steep))
+    {
+        plane1 = select(steep, plane_of(f, slots, heights, at1), 0);
+        plane2 = select(steep, plane_of(f, slots, heights, at2), 0);
+    }
+    var out = coat(f, lists, l1, at1, plane1, c, y);
+    if (any(t > 0.0))
+    {
+        let m = coat(f, lists, l2, at2, plane2, c, y);
+        // The higher of the two shows, by a soft edge; at t = 0 nothing of the second.
+        let soft: uniform f32 = 0.25;
+        let r1 = (1.0 - t) + out.height * (1.0 - soft);
+        let r2 = t + m.height * (1.0 - soft);
+        let top = max(r1, r2) - soft;
+        let k1 = max(r1 - top, 0.0);
+        let k2 = max(r2 - top, 0.0);
+        let k = select(t > 0.0, k2 / (k1 + k2), 0.0);
+        out.color = out.color + (m.color - out.color) * k;
+        out.bump = out.bump + (m.bump - out.bump) * k;
+        out.rough = out.rough + (m.rough - out.rough) * k;
+        out.metal = out.metal + (m.metal - out.metal) * k;
+        out.open = out.open + (m.open - out.open) * k;
+    }
+    return out;
+}
+
+// The far map at cell coordinates c: color and roughness. `wide`: a pixel's narrow side there.
+spmd fn far_ground(
+    f: uniform *const Frame,
+    c: varying f32x2,
+    origin: varying f32x2,
+    wide: varying f32,
+) -> varying f32x4
+{
+    let g = &f.grid;
+    let eye = (f.eye.xz - g.origin.xz) * g.inv_spacing;
+    let d = abs(origin - eye);
+    // The finest level that reaches here (a texel of margin, and room to blend), no finer than
+    // the pixel.
+    let reach = max(d.x, d.y) * (1.0 / (f32(FAR_SIDE) * 0.5 - 40.0));
+    let fine = log(max(max(reach, wide * 1.5), 1.0e-6)) * 1.442695;
+    let last = f32(f.far_levels - 1);
+    let level = clamp(fine + 1.0, 0.0, last);
+    let k = min(u32(level), f.far_levels - 1);
+    let t = clamp((level - f32(k)) * 4.0 - 3.0, 0.0, 1.0);
+    let up = min(k + 1, f.far_levels - 1);
+    let smp = bitcast(sampler, f.far_smp);
+    let scale = 1.0 / f32(FAR_SIDE);
+    let near = bitcast(tex2d<f32x4>, gather(f.far, k));
+    var out = sample(near, smp, (c + 0.5) * (scale / f32(u32(1) << k)));
+    if (any(t > 0.0))
+    {
+        let next = bitcast(tex2d<f32x4>, gather(f.far, up));
+        let m = sample(next, smp, (c + 0.5) * (scale / f32(u32(1) << up)));
+        out = out + (m - out) * t;
+    }
+    return out;
+}
+
+pub fragment ground_fs(
+    f: *const Frame,
+    frame: *const data.FrameHeader,
+    lists: *const Lists,
+    slots: []const u32,
+    heights: []const u16,
+    ground: []const u8,
+    list: u32,
+    input: GroundVaryings,
+) -> deferred.GTargets
+{
+    let g = &f.grid;
+    let c = (input.world.xz - g.origin.xz) * g.inv_spacing;
+    let cx = ddx(c);
+    let cy = ddy(c);
+    let px = f32(u32(input.clip.x) & 1);
+    let py = f32(u32(input.clip.y) & 1);
+    let origin = c - cx * px - cy * py;
+    // The pixel's footprint, in samples: its long side and, about, its short one.
+    let long = sqrt(max(dot(cx, cx), dot(cy, cy)));
+    let area = abs(cx.x * cy.y - cx.y * cy.x);
+    let short = area / max(long, 1.0e-6);
+    var t = clamp(max(long * 0.125, short) / f.far_from - 1.0, 0.0, 1.0);
+    if (f.show == 1) { t = 1.0; }
+    if (f.show == 2) { t = 0.0; }
+    let flat = land.normal_of(input.slope);
+
+    var coat: varying Coat = undefined;
+    coat.color = f32x3(0.0);
+    coat.height = 0.0;
+    coat.bump = f32x3(0.0);
+    coat.rough = 0.0;
+    coat.metal = 0.0;
+    coat.open = 1.0;
+    if (any(t < 1.0))
+    {
+        coat = near_ground(
+            f,
+            lists,
+            slots,
+            heights,
+            ground,
+            c,
+            origin,
+            input.world.y,
+            flat.y < 0.93,
+        );
+    }
+    if (any(t > 0.0))
+    {
+        let m = far_ground(f, c, origin, short);
+        coat.color = coat.color + (m.xyz * m.xyz - coat.color) * t;
+        coat.rough = coat.rough + (m.w - coat.rough) * t;
+        coat.metal = coat.metal * (1.0 - t);
+        coat.bump = coat.bump * (1.0 - t);
+        coat.open = coat.open + (1.0 - coat.open) * t;
+    }
+    let v: varying deferred.GVaryings = {
+        clip = input.clip,
+        previous = frame.view.view_proj * f32x4(input.world, 1.0),
+        normal = flat,
+        world = input.world,
+        uv = c,
+        material = 0,
+    };
+    return deferred.gbuffer_targets(
+        frame,
+        v,
+        {
+            base_color = coat.color,
+            opacity = 1.0,
+            normal = normalize(flat + coat.bump),
+            roughness = clamp(coat.rough, 0.03, 1.0),
+            metalness = coat.metal,
+            occlusion = coat.open,
+            emission = f32x3(0.0),
+            unlit = false,
+        },
+    );
+}

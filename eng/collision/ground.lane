@@ -1,0 +1,422 @@
+// eng.collision: a terrain in the level (eng/terrain), met by the same queries.
+//
+// Nothing is built and no triangle is kept: the queries read the terrain's own heights, its
+// holes, and the quadtree of lowest and highest heights the renderer chooses patches by. An
+// edit of the terrain is in the next query.
+//
+// A triangle's number is GROUND + the cell's sample * 2 + its side, so it does not index the
+// level's arrays: triangle_of and owner_of take either kind of number.
+//
+// One query at a time: it goes down the quadtree nearest first, then along the rows of a patch,
+// taking of each row the cells it passes over; the gang tests their triangles together.
+
+import eng.terrain.data as land;
+
+pub const GROUND: u32 = u32(1) << 30;
+
+pub struct Ground
+{
+    grid: *const land.Grid,   // null: none
+    slots: []const u32,
+    heights: []const u16,
+    paint: []const u8,
+    bounds: []const u32,
+    owner: u32,
+    layers: u32,
+}
+
+pub fn set_ground(l: *Level, g: Ground) { l.ground = g; }
+
+pub fn has_ground(l: *const Level, mask: u32) -> bool
+{
+    return l.ground.grid != null && (l.ground.layers & mask) != 0;
+}
+
+pub fn is_ground(p: u32) -> bool { return p != NONE && (p & GROUND) != 0; }
+
+pub fn owner_of(l: *const Level, p: u32) -> u32
+{
+    if (p == NONE) { return NONE; }
+    return select(is_ground(p), l.ground.owner, l.owner[select(is_ground(p), u32(0), p)]);
+}
+
+// A ground triangle's corners, its front up.
+pub spmd fn ground_triangle(
+    g: uniform *const Ground,
+    p: varying u32,
+) -> varying (f32x3, f32x3, f32x3)
+{
+    let n = p & (GROUND - 1);
+    let cell = n >> 1;
+    let west = (n & 1) != 0;
+    let x = bitcast(i32, cell % g.grid.samples.x);
+    let z = bitcast(i32, cell / g.grid.samples.x);
+    let a = ground_corner(g, x, z);
+    let far = ground_corner(g, x + 1, z + 1);
+    let side = ground_corner(g, select(west, x, x + 1), select(west, z + 1, z));
+    return (a, select(west, side, far), select(west, far, side));
+}
+
+// (the same arithmetic for a corner whichever cell asks, so neighbours share it exactly)
+spmd fn ground_corner(g: uniform *const Ground, x: varying i32, z: varying i32) -> varying f32x3
+{
+    let o = g.grid.origin;
+    return f32x3(
+        o.x + f32(x) * g.grid.spacing,
+        o.y + land.height(g.grid, g.slots, g.heights, x, z),
+        o.z + f32(z) * g.grid.spacing,
+    );
+}
+
+// Triangle p's corners, the level's own or the ground's.
+pub spmd fn triangle_of(l: uniform *const Level, p: varying u32) -> varying (f32x3, f32x3, f32x3)
+{
+    if (l.ground.grid == null) { return (gather(l.a, p), gather(l.b, p), gather(l.c, p)); }
+    let on = (p & GROUND) != 0;
+    if (all(on)) { return ground_triangle(&l.ground, p); }
+    let i = select(on, 0, p);
+    var a = gather(l.a, i);
+    var b = gather(l.b, i);
+    var c = gather(l.c, i);
+    if (any(on))
+    {
+        let (ga, gb, gc) = ground_triangle(&l.ground, select(on, p, GROUND));
+        a = select(on, ga, a);
+        b = select(on, gb, b);
+        c = select(on, gc, c);
+    }
+    return (a, b, c);
+}
+
+// ---------------------------------------------------------------------------
+// The walk
+
+const PATCH_ROOM: u32 = land.PATCH * land.PATCH * 2;
+const GROUND_STACK: u32 = land.MAX_LEVELS * 3 + 4;
+
+struct Sweep
+{
+    o: f32x3,
+    d: f32x3,
+    inv: f32x3,
+    grow_lo: f32x3,   // the shape, around the point that moves
+    grow_hi: f32x3,
+    shape: Shape,
+    tmax: f32,
+}
+
+fn sweep_of(o: f32x3, d: f32x3, tmax: f32, shape: Shape) -> Sweep
+{
+    // (and a hair, so that rounding leaves no cell out)
+    let hair = 1.0e-3 + (abs(o.x) + abs(o.z)) * 1.0e-6;
+    return {
+        o = o,
+        d = d,
+        inv = 1.0 / select(abs(d) < f32x3(1.0e-30), f32x3(1.0e-30), d),
+        grow_lo = max(shape.seg, f32x3(0.0)) + f32x3(shape.radius + hair),
+        grow_hi = f32x3(shape.radius + hair) - min(shape.seg, f32x3(0.0)),
+        shape = shape,
+        tmax = tmax,
+    };
+}
+
+struct Box
+{
+    lo: f32x3,
+    hi: f32x3,
+}
+
+fn node_box(g: *const Ground, level: u32, x: u32, z: u32) -> Box
+{
+    let n = land.nodes_at(g.grid, level);
+    let b = g.bounds[land.bounds_start(g.grid, level) + z * n.x + x];
+    let size = f32(land.PATCH << level) * g.grid.spacing;
+    let o = g.grid.origin;
+    return {
+        lo = f32x3(o.x + f32(x) * size, o.y + f32(b & 0xFFFF) * g.grid.step, o.z + f32(z) * size),
+        hi = f32x3(
+            o.x + f32(x + 1) * size,
+            o.y + f32(b >> 16) * g.grid.step,
+            o.z + f32(z + 1) * size,
+        ),
+    };
+}
+
+// When the sweep is in a box: (enters, leaves).
+spmd fn span_in(s: uniform *const Sweep, b: uniform Box) -> uniform (f32, f32)
+{
+    let (t0, t1) = box_span(s.o, s.d, s.inv, b.lo - s.grow_lo, b.hi + s.grow_hi);
+    return (broadcast_first(t0), broadcast_first(t1));
+}
+
+fn enters(s: *const Sweep, b: Box, limit: f32) -> f32
+{
+    let (near, far) = span_in(s, b);
+    if (near > far || far < 0.0 || near > limit) { return MISS; }
+    return max(near, 0.0);
+}
+
+struct GroundWalk
+{
+    node: [GROUND_STACK]land.Node,
+    t: [GROUND_STACK]f32,
+    count: u32,
+}
+
+fn walk_from_top(g: *const Ground, s: *const Sweep, w: *GroundWalk)
+{
+    let t = enters(s, node_box(g, g.grid.levels - 1, 0, 0), s.tmax);
+    w.count = 0;
+    if (t == MISS) { return; }
+    var top = land.Node{ .. };
+    top.level = trunc(u4, g.grid.levels - 1);
+    w.node[0] = top;
+    w.t[0] = t;
+    w.count = 1;
+}
+
+// The next patch no farther than `limit`: (x, z, found), nearest first.
+fn next_patch(g: *const Ground, s: *const Sweep, w: *GroundWalk, limit: f32) -> (u32, u32, bool)
+{
+    while (w.count > 0)
+    {
+        w.count -= 1;
+        if (w.t[w.count] > limit) { continue; }
+        let n = w.node[w.count];
+        let level = u32(n.level);
+        if (level == 0) { return (u32(n.x), u32(n.z), true); }
+        let below = land.nodes_at(g.grid, level - 1);
+        let first = w.count;
+        for (k in 0..u32(4))
+        {
+            let x = u32(n.x) * 2 + (k & 1);
+            let z = u32(n.z) * 2 + (k >> 1);
+            if (x >= below.x || z >= below.y) { continue; }
+            let t = enters(s, node_box(g, level - 1, x, z), limit);
+            if (t == MISS) { continue; }
+            // the nearest last, to come off first
+            var at = w.count;
+            while (at > first && w.t[at - 1] < t)
+            {
+                w.t[at] = w.t[at - 1];
+                w.node[at] = w.node[at - 1];
+                at -= 1;
+            }
+            var child = land.Node{ .. };
+            child.x = trunc(u12, x);
+            child.z = trunc(u12, z);
+            child.level = trunc(u4, level - 1);
+            w.t[at] = t;
+            w.node[at] = child;
+            w.count += 1;
+        }
+    }
+    return (0, 0, false);
+}
+
+// A sample's row in heights and paint; past the edge, the edge's.
+fn ground_row(g: *const Ground, x: u32, z: u32) -> u32
+{
+    let px = min(x, g.grid.samples.x - 1);
+    let pz = min(z, g.grid.samples.y - 1);
+    let slot = g.slots[(pz >> land.TILE_SHIFT) * g.grid.tiles.x + (px >> land.TILE_SHIFT)];
+    return slot * land.TILE_SAMPLES + (pz & (land.TILE - 1)) * land.TILE + (px & (land.TILE - 1));
+}
+
+fn open_at(g: *const Ground, x: u32, z: u32) -> bool
+{
+    return land.is_hole(g.paint[ground_row(g, x, z)]);
+}
+
+// The triangles of patch (px, pz) in the cells the sweep passes over, into `out`.
+fn patch_triangles(
+    g: *const Ground,
+    s: *const Sweep,
+    px: u32,
+    pz: u32,
+    limit: f32,
+    out: []u32,
+) -> u32
+{
+    let box = node_box(g, 0, px, pz);
+    let (t0, t1) = span_in(s, box);
+    let from = max(t0, 0.0);
+    let to = min(t1, limit);
+    if (from > to) { return 0; }
+    let space = g.grid.spacing;
+    let inv = g.grid.inv_spacing;
+    let x0 = px * land.PATCH;
+    let z0 = pz * land.PATCH;
+    let x1 = min(x0 + land.PATCH, g.grid.samples.x);
+    let z1 = min(z0 + land.PATCH, g.grid.samples.y);
+    let still = abs(s.d.z) < 1.0e-30;
+    var n: u32 = 0;
+    for (z in z0..z1)
+    {
+        // when it is over this row, and where along it then
+        let lo = g.grid.origin.z + f32(z) * space - s.grow_lo.z;
+        let hi = g.grid.origin.z + f32(z + 1) * space + s.grow_hi.z;
+        var a = from;
+        var b = to;
+        if (still)
+        {
+            if (s.o.z < lo || s.o.z > hi) { continue; }
+        }
+        else
+        {
+            let ta = (lo - s.o.z) * s.inv.z;
+            let tb = (hi - s.o.z) * s.inv.z;
+            a = max(a, min(ta, tb));
+            b = min(b, max(ta, tb));
+            if (a > b) { continue; }
+        }
+        let xa = s.o.x + s.d.x * a;
+        let xb = s.o.x + s.d.x * b;
+        let left = (min(xa, xb) - s.grow_hi.x - g.grid.origin.x) * inv;
+        let right = (max(xa, xb) + s.grow_lo.x - g.grid.origin.x) * inv;
+        if (right < f32(x0) || left > f32(x1)) { continue; }
+        let first = max(u32(max(floor(left), 0.0)), x0);
+        let last = min(u32(max(floor(right), 0.0)) + 1, x1);
+        for (x in first..last)
+        {
+            let cell = z * g.grid.samples.x + x;
+            if (open_at(g, x, z) || open_at(g, x + 1, z + 1)) { continue; }
+            if (!open_at(g, x + 1, z)) { out[n] = GROUND + cell * 2; n += 1; }
+            if (!open_at(g, x, z + 1)) { out[n] = GROUND + cell * 2 + 1; n += 1; }
+        }
+    }
+    return n;
+}
+
+// The first of `list` the sweep meets: (t, triangle), equals by number.
+spmd fn first_ground(
+    g: uniform *const Ground,
+    list: uniform []const u32,
+    n: uniform u32,
+    s: uniform *const Sweep,
+) -> uniform (f32, u32)
+{
+    var best_t: varying f32 = MISS;
+    var best_p: varying u32 = NONE;
+    foreach (k in 0..n)
+    {
+        let p = list[k];
+        let (a, b, c) = ground_triangle(g, p);
+        let (t, _) = sweep_triangle(s.o, s.shape.seg, s.shape.radius, s.d, s.tmax, a, b, c);
+        let better = t < best_t || (t == best_t && t < MISS && p < best_p);
+        best_t = select(better, t, best_t);
+        best_p = select(better, p, best_p);
+    }
+    let t = reduce_min(best_t);
+    return (t, reduce_min(select(best_t == t && t < MISS, best_p, NONE)));
+}
+
+// The first ground triangle a query meets, when that is before (best_t, best_p); else those.
+fn ground_first(
+    l: *const Level,
+    o: f32x3,
+    d: f32x3,
+    tmax: f32,
+    shape: Shape,
+    best_t: f32,
+    best_p: u32,
+) -> (f32, u32)
+{
+    let g = &l.ground;
+    let s = sweep_of(o, d, tmax, shape);
+    var w: GroundWalk = undefined;
+    walk_from_top(g, &s, &w);
+    var list: [PATCH_ROOM]u32 = undefined;
+    var t = best_t;
+    var p = best_p;
+    while (true)
+    {
+        let (x, z, found) = next_patch(g, &s, &w, min(t, tmax));
+        if (!found) { break; }
+        let n = patch_triangles(g, &s, x, z, min(t, tmax), list[..]);
+        let (t2, p2) = first_ground(g, list[..], n, &s);
+        if (p2 != NONE && (t2 < t || (t2 == t && p2 < p)))
+        {
+            t = t2;
+            p = p2;
+        }
+    }
+    return (t, p);
+}
+
+// Every ground triangle a query's sweep passes near, after the `n` already in `out`: returns how
+// many there are then (out keeps those that fit).
+fn ground_candidates(
+    l: *const Level,
+    o: f32x3,
+    d: f32x3,
+    tmax: f32,
+    shape: Shape,
+    out: []u32,
+    n: u32,
+) -> u32
+{
+    let g = &l.ground;
+    let s = sweep_of(o, d, tmax, shape);
+    var w: GroundWalk = undefined;
+    walk_from_top(g, &s, &w);
+    var list: [PATCH_ROOM]u32 = undefined;
+    var count = n;
+    while (true)
+    {
+        let (x, z, found) = next_patch(g, &s, &w, tmax);
+        if (!found) { break; }
+        let m = patch_triangles(g, &s, x, z, tmax, list[..]);
+        for (k in 0..m)
+        {
+            if (u64(count) < len(out)) { out[count] = list[k]; }
+            count += 1;
+        }
+    }
+    return count;
+}
+
+// box_all's part: the ground triangles whose own box meets lo..hi.
+fn ground_in(l: *const Level, lo: f32x3, hi: f32x3, out: []u32, n: u32) -> u32
+{
+    let g = &l.ground;
+    let inv = g.grid.inv_spacing;
+    let first = (lo.xz - g.grid.origin.xz) * inv;
+    let last = (hi.xz - g.grid.origin.xz) * inv;
+    let most = f32x2(f32(g.grid.samples.x), f32(g.grid.samples.y));
+    if (last.x < 0.0 || last.y < 0.0 || first.x > most.x || first.y > most.y) { return n; }
+    let x0 = u32(clamp(floor(first.x), 0.0, most.x - 1.0));
+    let z0 = u32(clamp(floor(first.y), 0.0, most.y - 1.0));
+    let x1 = u32(clamp(floor(last.x), 0.0, most.x - 1.0));
+    let z1 = u32(clamp(floor(last.y), 0.0, most.y - 1.0));
+    var count = n;
+    for (z in z0..z1 + 1)
+    {
+        for (x in x0..x1 + 1)
+        {
+            let a = ground_y(g, x, z);
+            let c = ground_y(g, x + 1, z + 1);
+            if (open_at(g, x, z) || open_at(g, x + 1, z + 1)) { continue; }
+            for (side in 0..u32(2))
+            {
+                let sx = x + 1 - side;
+                let sz = z + side;
+                let b = ground_y(g, sx, sz);
+                if (min(min(a, b), c) > hi.y || max(max(a, b), c) < lo.y) { continue; }
+                if (open_at(g, sx, sz)) { continue; }
+                if (u64(count) < len(out))
+                {
+                    out[count] = GROUND + (z * g.grid.samples.x + x) * 2 + side;
+                }
+                count += 1;
+            }
+        }
+    }
+    return count;
+}
+
+fn ground_y(g: *const Ground, x: u32, z: u32) -> f32
+{
+    let h = f32(u32(g.heights[ground_row(g, x, z)])) * g.grid.step;
+    return g.grid.origin.y + h;
+}

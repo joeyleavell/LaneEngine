@@ -1,0 +1,227 @@
+// The patches each view draws (common.lane).
+
+import eng.render.data;
+import eng.render.shaders.culling;
+import eng.render.shaders.occlusion;
+import eng.terrain.data as land;
+
+struct Block
+{
+    lo: f32x3,
+    hi: f32x3,
+}
+
+// What holds a node, in the world.
+spmd fn block_of(
+    f: uniform *const Frame,
+    bounds: uniform []const u32,
+    level: uniform u32,
+    node: varying u32x2,
+) -> varying Block
+{
+    let g = &f.grid;
+    let wide = land.nodes_at(g, level).x;
+    let b = gather(bounds, land.bounds_start(g, level) + node.y * wide + node.x);
+    let size = f32(land.PATCH << level) * g.spacing;
+    let x = g.origin.x + f32(node.x) * size;
+    let z = g.origin.z + f32(node.y) * size;
+    return {
+        lo = f32x3(x, g.origin.y + f32(b & 0xFFFF) * g.step, z),
+        hi = f32x3(x + size, g.origin.y + f32(b >> 16) * g.step, z + size),
+    };
+}
+
+// The distance every choice of level goes by, squared: along the ground, and one height for all,
+// so that a vertex two patches share is as far for both.
+spmd fn away(f: uniform *const Frame, lo: varying f32x2, hi: varying f32x2) -> varying f32
+{
+    let eye = f.eye.xz;
+    let d = max(max(lo - eye, eye - hi), f32x2(0.0));
+    return dot(d, d) + f.above * f.above;
+}
+
+spmd fn outside(p: uniform f32x4, mid: varying f32x3, half: varying f32x3) -> varying bool
+{
+    return dot(p.xyz, mid) + p.w < -dot(abs(p.xyz), half);
+}
+
+spmd fn in_view(f: uniform culling.Frustum, b: varying Block) -> varying bool
+{
+    let mid = (b.lo + b.hi) * 0.5;
+    let half = (b.hi - b.lo) * 0.5;
+    return !(outside(f.left, mid, half)
+        || outside(f.right, mid, half)
+        || outside(f.bottom, mid, half)
+        || outside(f.top, mid, half)
+        || outside(f.near, mid, half)
+        || outside(f.far, mid, half));
+}
+
+// A block on the screen (as shaders/occlusion's shape_of has it for objects).
+spmd fn shape_of(
+    m: uniform f32x4x4,
+    size: uniform u32x2,
+    jitter: uniform f32x2,
+    b: varying Block,
+) -> varying occlusion.Shape
+{
+    let c = m * f32x4((b.lo + b.hi) * 0.5, 1.0);
+    let half = (b.hi - b.lo) * 0.5 + 0.001;
+    let x = m * f32x4(half.x, 0.0, 0.0, 0.0);
+    let y = m * f32x4(0.0, half.y, 0.0, 0.0);
+    let z = m * f32x4(0.0, 0.0, half.z, 0.0);
+    var lo = f32x2(1.0e30);
+    var hi = f32x2(-1.0e30);
+    var depth: varying f32 = 0.0;
+    var cut: varying bool = false;
+    for (k in 0..u32(8))
+    {
+        let sx: uniform f32 = select((k & 1) != 0, 1.0, -1.0);
+        let sy: uniform f32 = select((k & 2) != 0, 1.0, -1.0);
+        let sz: uniform f32 = select((k & 4) != 0, 1.0, -1.0);
+        let p = c + x * sx + y * sy + z * sz;
+        cut = cut || p.w <= 1.0e-6 || p.z >= p.w * 0.999;
+        let inv = 1.0 / max(p.w, 1.0e-6);
+        lo = min(lo, p.xy * inv);
+        hi = max(hi, p.xy * inv);
+        depth = max(depth, p.z * inv);
+    }
+    let s = f32x2(f32(size.x), f32(size.y));
+    var out: varying occlusion.Shape = undefined;
+    out.lo = (lo * 0.5 + 0.5) * s + jitter - occlusion.SPILL;
+    out.hi = (hi * 0.5 + 0.5) * s + jitter + occlusion.SPILL;
+    out.depth = min(depth * occlusion.NEARER, 1.0);
+    out.cut = cut;
+    return out;
+}
+
+// Adds a node to list `list` in the lanes that are on.
+spmd fn put(out: uniform *Lists, list: uniform u32, n: varying land.Node)
+{
+    if (list == HIDDEN)
+    {
+        let at = atomic_add(&out.again[3], 1);
+        scatter(out.nodes, list * MAX_NODES + min(at, MAX_NODES - 1), n);
+    }
+    else
+    {
+        let at = atomic_add(&out.args[list * ARGS + 1], 1);
+        scatter(out.nodes, list * MAX_NODES + min(at, MAX_NODES - 1), n);
+    }
+}
+
+pub kernel clear_lists(out: *Lists) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < DRAWS * ARGS) { scatter(out.args, i, select(i % ARGS == 0, PATCH_INDICES, 0)); }
+    if (i < 4) { scatter(out.again, i, select(i == 1 || i == 2, u32(1), u32(0))); }
+}
+
+// A lane a node: on each level, window x window of them around the camera, which hold all that
+// this level could draw.
+pub kernel select_patches(
+    f: *const Frame,
+    up: *const data.FrameUpload,
+    bounds: []const u32,
+    depth: *const occlusion.State,
+    out: *Lists,
+) grid(1) group(64)
+{
+    let g = &f.grid;
+    let each = f.window * f.window;
+    let i = global_id.x;
+    // (every lane of a gang on one level: the window's nodes are a multiple of 64)
+    let level = broadcast_first(i / each);
+    if (level >= g.levels) { return; }
+    let k = i - level * each;
+    let count = land.nodes_at(g, level);
+    let size = f32(land.PATCH << level) * g.spacing;
+    let half = f32(f.window / 2);
+    let mid = floor((f.eye.xz - g.origin.xz) / (size * 2.0) + 0.5) * 2.0;   // of parents
+    let nx = i32(mid.x - half) + bitcast(i32, k % f.window);
+    let nz = i32(mid.y - half) + bitcast(i32, k / f.window);
+    let there = nx >= 0 && nz >= 0 && nx < bitcast(i32, count.x) && nz < bitcast(i32, count.y);
+    let node = u32x2(bitcast(u32, max(nx, 0)), bitcast(u32, max(nz, 0)));
+    let at = u32x2(min(node.x, count.x - 1), min(node.y, count.y - 1));
+    let b = block_of(f, bounds, level, at);
+    let reach = f.range * f32(u32(1) << level);
+    let parent = g.origin.xz + f32x2(f32(at.x & ~u32(1)), f32(at.y & ~u32(1))) * size;
+    let wanted = level + 1 == g.levels || away(f, parent, parent + size * 2.0) < reach * reach;
+    let cut = level > 0 && away(f, b.lo.xz, b.hi.xz) < reach * reach * 0.25;
+    let drawn = there && wanted && !cut;
+    if (!any(drawn)) { return; }
+    var n = land.Node{ .. };
+    n.x = trunc(u12, at.x);
+    n.z = trunc(u12, at.y);
+    n.level = trunc(u4, level);
+
+    let view = &up.header.view;
+    let seen = culling.frustum_of(view.view_proj, view.size.y);
+    let shown = drawn && (f.cull == 0 || in_view(seen, b));
+    var hidden: varying bool = false;
+    if (f.guess == 1 && any(shown))
+    {
+        let then = shape_of(up.header.prev_vp, view.size, f32x2(0.0), b);
+        let was = occlusion.pixels_of(then, view.size);
+        hidden = shown
+            && !then.cut
+            && was.x <= was.z
+            && was.y <= was.w
+            && occlusion.behind(depth, view.size, was, then.depth);
+    }
+    if (shown && !hidden) { put(out, CAMERA, n); }
+    if (hidden) { put(out, HIDDEN, n); }
+    for (c in 0..f.cascades)
+    {
+        let v = &up.shadow_views[c].view;
+        let lit = culling.frustum_of(v.view_proj, v.size.y);
+        if (drawn && in_view(lit, b)) { put(out, CASCADE + c, n); }
+    }
+}
+
+// After select: how much retest has to do, and the depth pyramid it asks, folded if the objects'
+// culling did not ask for it.
+pub kernel plan_retest(size: u32x2, state: *occlusion.State, out: *Lists) grid(1) group(32)
+{
+    let n = min(out.again[3], MAX_NODES);
+    if (lane_id == 0)
+    {
+        out.again[0] = (n + 63) / 64;
+        if (n > 0)
+        {
+            let tiles = occlusion.tiles_of(size);
+            state.tiles = u32x4(tiles.x, tiles.y, 1, 0);
+            state.top = u32x4(1, 1, 1, 0);
+        }
+    }
+}
+
+pub kernel retest_patches(
+    f: *const Frame,
+    header: *const data.FrameHeader,
+    bounds: []const u32,
+    depth: *const occlusion.State,
+    out: *Lists,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= min(out.again[3], MAX_NODES)) { return; }
+    let n = gather(out.nodes, HIDDEN * MAX_NODES + i);
+    let view = &header.view;
+    // (lanes may be of different levels)
+    var b: varying Block = undefined;
+    for (level in 0..f.grid.levels)
+    {
+        let mine = u32(n.level) == level;
+        if (any(mine))
+        {
+            let x = block_of(f, bounds, level, select(mine, u32x2(u32(n.x), u32(n.z)), u32x2(0)));
+            b.lo = select(mine, x.lo, b.lo);
+            b.hi = select(mine, x.hi, b.hi);
+        }
+    }
+    let s = shape_of(view.view_proj, view.size, header.jitter, b);
+    let shown = s.cut
+        || !occlusion.behind(depth, view.size, occlusion.pixels_of(s, view.size), s.depth);
+    if (shown) { put(out, LATE, n); }
+}

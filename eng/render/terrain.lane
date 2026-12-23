@@ -1,0 +1,955 @@
+// The ground: eng.terrain's height field in the frame (shaders/terrain says how it is drawn).
+//
+//     render.set_terrain(&r, &field, layers[..]);     // null: none
+//     ... the caller edits the field between frames, and says what changed as eng.terrain has it
+//
+// The GPU keeps the heights, a byte a sample of which material it is, the bounds, and the far
+// map; what changed goes there with the next frame, a bounded amount each. With no terrain
+// there are no passes and no memory.
+
+import std.gpu;
+import eng.render.data;
+import eng.render.frame;
+import eng.render.shaders.occlusion;
+import eng.render.shaders.terrain as ground_shaders;
+import eng.terrain;
+import eng.terrain.data as land;
+
+// How a terrain's layer (its rule's index) looks.
+pub struct GroundLayer
+{
+    material: u32,     // a row of the material table
+    size: f32 = 2.0,   // world units its maps cover
+    turn: f32 = 1.0,   // how far each sample may turn it: 0 not at all (bricks), 1 any way
+    bump: f32 = 1.0,   // how strong its normal map is
+}
+
+// Measurements, and tuning.
+pub struct TerrainSettings
+{
+    contrast: f32 = 2.0,   // how sharply neighbouring materials part
+    cull: bool = true,
+    show: u32 = 0,         // 1: the far map everywhere, 2: nowhere
+}
+
+pub const MIN_TERRAIN_RANGE: f32 = 96.0;   // (less, and neighbouring patches would not meet)
+
+const FAR_LEVELS: u32 = ground_shaders.FAR_LEVELS;
+const FAR_SIDE: i32 = bitcast(i32, ground_shaders.FAR_SIDE);
+const GROUND_STAGING: u64 = 4 << 20;   // a frame's changes, at most
+const GROUND_AT: u64 = 8192;           // where they start in a frame slot's upload
+const RULES_AT: u64 = 4096;
+const GROUND_SLOT: u64 = GROUND_AT + GROUND_STAGING;
+const MAX_COPIES: u32 = 2048;
+const MAX_RESOLVES: u32 = 1024;
+const MAX_FILLS: u32 = 64;
+const FRAME_RESOLVES: u32 = 24;        // tiles a frame
+
+struct GroundCopy
+{
+    from: u64,   // in the upload
+    to: u64,     // in `data`
+    size: u64,
+}
+
+struct Resolve
+{
+    tile: u32x2,
+    first: u32,
+    rows: u32,
+    paint: u64,   // in the upload; NO_PAINT: none
+}
+
+const NO_PAINT: u64 = 0xFFFFFFFFFFFFFFFF;
+
+struct FarFill
+{
+    level: u32,
+    first: i32x2,
+    size: u32x2,
+}
+
+// A field's GPU side.
+struct GroundTables
+{
+    data: gpu.Buffer,     // all of these, the heights first
+    bounds_at: u64,
+    heights: gpu.Buffer,
+    ground: gpu.Buffer,
+    bounds: gpu.Buffer,
+    slots: gpu.Buffer,
+    lists: gpu.Buffer,
+    indices: gpu.Buffer,
+    upload: gpu.Buffer,   // per frame slot GROUND_SLOT: Frame, Rules, the changes
+    far: [ground_shaders.FAR_LEVELS]gpu.Image,
+}
+
+struct Terrain
+{
+    field: *terrain.Field,
+    settings: TerrainSettings,
+    layers: [32]GroundLayer,
+    layer_count: u32,
+    t: GroundTables,
+    made: bool,
+    failed: bool,
+    pipelines: bool,
+    select: gpu.Pipeline,
+    clear: gpu.Pipeline,
+    plan: gpu.Pipeline,
+    retest: gpu.Pipeline,
+    resolve: gpu.Pipeline,
+    take: gpu.Pipeline,
+    fill: gpu.Pipeline,
+    draw: gpu.Pipeline,
+    shadow: gpu.Pipeline,
+    far_smp: gpu.Sampler,
+    // the work of the frame (or load) being made
+    copies: [MAX_COPIES]GroundCopy,
+    copy_count: u32,
+    resolves: [MAX_RESOLVES]Resolve,
+    resolve_count: u32,
+    fills: [MAX_FILLS]FarFill,
+    fill_count: u32,
+    changed: terrain.Region,                    // ground that this frame resolves
+    far_at: [ground_shaders.FAR_LEVELS]i32x2,   // the far map's first texels
+    far_good: bool,                             // it holds what it should
+    far_cleared: bool,                          // its images have a layout
+    above: f32,                                 // the camera's height over the ground, smoothed
+    eye: f32x3,
+    window: u32,
+}
+
+// The GPU memory of the terrain now, in bytes: what the ground is (heights, materials, bounds),
+// the far map, and the rest (lists and uploads).
+pub fn terrain_bytes(r: *const Renderer) -> (u64, u64, u64)
+{
+    let t = r.terrain;
+    if (!t.made) { return (0, 0, 0); }
+    return (
+        t.t.data.size,
+        u64(FAR_LEVELS) * u64(ground_shaders.FAR_SIDE) * u64(ground_shaders.FAR_SIDE) * 4,
+        t.t.lists.size + t.t.indices.size + t.t.upload.size,
+    );
+}
+
+// The ground of the frames from now on, or null for none; `layers` are its rules' materials, in
+// the rules' order. The field stays the caller's and must live as long. Between frames; a new
+// field is sent whole, and this waits for it. False: there was no room, and nothing is drawn.
+pub fn set_terrain(r: *Renderer, field: *terrain.Field, layers: []const GroundLayer) -> bool
+{
+    let t = r.terrain;
+    let fresh = field != t.field || !t.made;
+    if (fresh) { release_terrain(r); }
+    t.field = field;
+    set_ground_layers(r, layers);
+    if (field == null || !fresh) { return true; }
+    if (!make_ground_pipelines(r) || !make_ground_tables(r))
+    {
+        t.failed = true;
+        t.field = null;
+        return false;
+    }
+    t.made = true;
+    t.failed = false;
+    t.above = -1.0;
+    terrain.send_all(field);
+    return load_ground(r);
+}
+
+pub fn set_ground_layers(r: *Renderer, layers: []const GroundLayer)
+{
+    let t = r.terrain;
+    t.layer_count = trunc(u32, min(len(layers), u64(land.MAX_LAYERS)));
+    for (i in 0..t.layer_count) { t.layers[i] = layers[i]; }
+    t.far_good = false;
+}
+
+pub fn set_terrain_settings(r: *Renderer, s: TerrainSettings)
+{
+    r.terrain.settings = s;
+}
+
+fn has_terrain(r: *const Renderer) -> bool { return r.has_scene && r.terrain.made; }
+
+// Material `row` changed: the far map has its color.
+fn note_ground_material(r: *Renderer, row: u32)
+{
+    let t = r.terrain;
+    if (!t.made) { return; }
+    for (i in 0..t.layer_count)
+    {
+        if (t.layers[i].material == row) { t.far_good = false; }
+    }
+}
+
+fn release_terrain(r: *Renderer)
+{
+    let t = r.terrain;
+    if (!t.made) { return; }
+    if (!wait(r, r.submitted)) { return; }
+    gpu.destroy_buffer(r.dev, t.t.data);
+    gpu.destroy_buffer(r.dev, t.t.lists);
+    gpu.destroy_buffer(r.dev, t.t.indices);
+    gpu.destroy_buffer(r.dev, t.t.upload);
+    for (k in 0..FAR_LEVELS) { gpu.destroy_image(r.dev, t.t.far[k]); }
+    t.t = { .. };
+    t.made = false;
+    t.far_good = false;
+    t.far_cleared = false;
+}
+
+// ---------------------------------------------------------------------------
+// Making it
+
+fn ground_kernel(r: *Renderer, code: []const u32, info: gpu.KernelInfo) -> (gpu.Pipeline, bool)
+{
+    let (p, e) = gpu.create_compute_pipeline(r.dev, { code = code, info = info, .. });
+    return (p, ok(r.dev, e, "terrain"));
+}
+
+fn make_ground_pipelines(r: *Renderer) -> bool
+{
+    let t = r.terrain;
+    if (t.pipelines) { return true; }
+    gpu.check_pipeline(ground_shaders.ground_vs, ground_shaders.ground_fs);
+    gpu.check_pipeline(ground_shaders.ground_shadow_vs, ground_shaders.ground_shadow_fs);
+    let (a, a1) = ground_kernel(
+        r,
+        gpu.spirv(ground_shaders.select_patches),
+        gpu.kernel_info(ground_shaders.select_patches),
+    );
+    let (b, b1) = ground_kernel(
+        r,
+        gpu.spirv(ground_shaders.clear_lists),
+        gpu.kernel_info(ground_shaders.clear_lists),
+    );
+    let (c, c1) = ground_kernel(
+        r,
+        gpu.spirv(ground_shaders.plan_retest),
+        gpu.kernel_info(ground_shaders.plan_retest),
+    );
+    let (d, d1) = ground_kernel(
+        r,
+        gpu.spirv(ground_shaders.retest_patches),
+        gpu.kernel_info(ground_shaders.retest_patches),
+    );
+    let (e, e1) = ground_kernel(
+        r,
+        gpu.spirv(ground_shaders.resolve),
+        gpu.kernel_info(ground_shaders.resolve),
+    );
+    let (g, g1) = ground_kernel(
+        r,
+        gpu.spirv(ground_shaders.take_layers),
+        gpu.kernel_info(ground_shaders.take_layers),
+    );
+    let (h, h1) = ground_kernel(
+        r,
+        gpu.spirv(ground_shaders.fill_far),
+        gpu.kernel_info(ground_shaders.fill_far),
+    );
+    if (!a1 || !b1 || !c1 || !d1 || !e1 || !g1 || !h1) { return false; }
+    t.select = a;
+    t.clear = b;
+    t.plan = c;
+    t.retest = d;
+    t.resolve = e;
+    t.take = g;
+    t.fill = h;
+    let targets: [4]gpu.ColorTarget = [
+        { format = ALBEDO_FORMAT, .. },
+        { format = NORMAL_FORMAT, .. },
+        { format = MATERIAL_FORMAT, .. },
+        { format = gpu.Format.rg16_float, .. },
+    ];
+    let (draw, k1) = gpu.create_graphics_pipeline(
+        r.dev,
+        {
+            vs = {
+                code = gpu.spirv(ground_shaders.ground_vs),
+                entry = gpu.stage_info(ground_shaders.ground_vs).name,
+            },
+            fs = {
+                code = gpu.spirv(ground_shaders.ground_fs),
+                entry = gpu.stage_info(ground_shaders.ground_fs).name,
+            },
+            colors = targets[..],
+            cull = .back,
+            front_face = .ccw,
+            depth_format = DEPTH_FORMAT,
+            depth_test = true,
+            depth_write = true,
+            depth_compare = .greater,
+            name = "terrain",
+            ..
+        },
+    );
+    if (!ok(r.dev, k1, "terrain")) { return false; }
+    let (shadow, k2) = gpu.create_graphics_pipeline(
+        r.dev,
+        {
+            vs = {
+                code = gpu.spirv(ground_shaders.ground_shadow_vs),
+                entry = gpu.stage_info(ground_shaders.ground_shadow_vs).name,
+            },
+            fs = {
+                code = gpu.spirv(ground_shaders.ground_shadow_fs),
+                entry = gpu.stage_info(ground_shaders.ground_shadow_fs).name,
+            },
+            colors = [],
+            cull = .none,
+            depth_format = SHADOW_FORMAT,
+            depth_test = true,
+            depth_write = true,
+            depth_compare = .greater,
+            depth_clamp = true,
+            name = "terrain shadow",
+            ..
+        },
+    );
+    if (!ok(r.dev, k2, "terrain shadow")) { return false; }
+    let (smp, k3) = gpu.create_sampler(r.dev, { anisotropy = 8.0, .. });
+    if (!ok(r.dev, k3, "terrain sampler")) { return false; }
+    t.draw = draw;
+    t.shadow = shadow;
+    t.far_smp = smp;
+    t.pipelines = true;
+    return true;
+}
+
+fn make_ground_tables(r: *Renderer) -> bool
+{
+    let t = r.terrain;
+    let f = t.field;
+    let heights = len(f.heights) * 2;
+    let ground_at = align_up(heights, 256);
+    let bounds_at = align_up(ground_at + len(f.paint), 256);
+    let slots_at = align_up(bounds_at + len(f.bounds) * 4, 256);
+    let bytes = slots_at + len(f.slots) * 4;
+    let (all, e1) = gpu.create_buffer(
+        r.dev,
+        { size = bytes, usage = { storage = 1, copy_dst = 1, .. }, name = "terrain", .. },
+    );
+    let (lists, e2) = gpu.create_buffer(
+        r.dev,
+        {
+            size = size_of(ground_shaders.Lists),
+            usage = { storage = 1, indirect = 1, .. },
+            name = "terrain patches",
+            ..
+        },
+    );
+    let (indices, e3) = gpu.create_buffer(
+        r.dev,
+        {
+            size = u64(ground_shaders.PATCH_INDICES) * 2,
+            usage = { index = 1, copy_dst = 1, .. },
+            name = "terrain patch",
+            ..
+        },
+    );
+    let (upload, e4) = gpu.create_buffer(
+        r.dev,
+        {
+            size = GROUND_SLOT * u64(data.FRAMES),
+            usage = { storage = 1, copy_src = 1, .. },
+            memory = .upload,
+            name = "terrain upload",
+            ..
+        },
+    );
+    var good = ok(r.dev, e1, "terrain")
+        && ok(r.dev, e2, "terrain patches")
+        && ok(r.dev, e3, "terrain patch")
+        && ok(r.dev, e4, "terrain upload");
+    var far: [ground_shaders.FAR_LEVELS]gpu.Image = undefined;
+    for (k in 0..FAR_LEVELS)
+    {
+        let (image, e) = gpu.create_image(
+            r.dev,
+            {
+                format = .rgba8_unorm,
+                usage = { sampled = 1, storage = 1, .. },
+                width = ground_shaders.FAR_SIDE,
+                height = ground_shaders.FAR_SIDE,
+                name = "terrain from afar",
+                ..
+            },
+        );
+        far[k] = image;
+        good = good && ok(r.dev, e, "terrain from afar");
+    }
+    if (!good) { return false; }
+    t.t = {
+        data = all,
+        bounds_at = bounds_at,
+        heights = gpu.range(all, 0, heights),
+        ground = gpu.range(all, ground_at, len(f.paint)),
+        bounds = gpu.range(all, bounds_at, len(f.bounds) * 4),
+        slots = gpu.range(all, slots_at, len(f.slots) * 4),
+        lists = lists,
+        indices = indices,
+        upload = upload,
+        far = far,
+    };
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Changes
+
+// Room for the next bytes of an upload.
+struct Room
+{
+    buffer: gpu.Buffer,
+    at: u64,
+    end: u64,
+}
+
+fn upload_words(r: *Renderer, room: *Room, src: []const u8) -> u64
+{
+    let at = room.at;
+    let dst = gpu.bytes(r.dev, room.buffer);
+    copy_words(
+        slice(ptr_cast(u32, dst[at..].ptr), len(src) / 4),
+        slice(ptr_cast(u32, src.ptr), len(src) / 4),
+    );
+    room.at += len(src);
+    return at;
+}
+
+fn as_bytes(src: []const u16) -> []const u8
+{
+    return slice(ptr_cast(u8, src.ptr), len(src) * 2);
+}
+
+// Takes what fits of the field's changes into the upload, and what it means for the GPU into
+// copies and resolves. Heights first: the ground is worked out from them.
+fn take_changes(r: *Renderer, room: *Room, most_resolves: u32)
+{
+    let t = r.terrain;
+    let f = t.field;
+    t.copy_count = 0;
+    t.resolve_count = 0;
+    t.changed = { .. };
+    if (!f.any_waiting) { return; }
+    var left = false;
+    let n = trunc(u32, len(f.waiting));
+    for (i in 0..n)
+    {
+        let w = &f.waiting[i];
+        let rows = w.heights;
+        if (rows.from >= rows.to) { continue; }
+        let bytes = u64(rows.to - rows.from) * u64(land.TILE) * 2;
+        if (room.at + bytes > room.end || t.copy_count >= MAX_COPIES - land.MAX_LEVELS)
+        {
+            left = true;
+            break;
+        }
+        let first = u64(f.slots[i]) * u64(land.TILE_SAMPLES) + u64(rows.from * land.TILE);
+        let from = upload_words(r, room, as_bytes(f.heights[first..first + bytes / 2]));
+        t.copies[t.copy_count] = { from = from, to = first * 2, size = bytes };
+        t.copy_count += 1;
+        w.heights = { .. };
+    }
+    let rows = f.waiting_nodes;
+    if (rows.from < rows.to)
+    {
+        for (k in 0..f.grid.levels)
+        {
+            let size = land.nodes_at(&f.grid, k);
+            let first = land.bounds_start(&f.grid, k) + (rows.from >> k) * size.x;
+            let last = land.bounds_start(&f.grid, k)
+                + min(((rows.to - 1) >> k) + 1, size.y) * size.x;
+            let bytes = u64(last - first) * 4;
+            // (bounds are small: 340 KB of 4 x 4 km)
+            if (room.at + bytes > room.end) { left = true; break; }
+            let src = f.bounds[first..last];
+            let from = upload_words(r, room, slice(ptr_cast(u8, src.ptr), bytes));
+            t.copies[t.copy_count] = {
+                from = from,
+                to = t.t.bounds_at + u64(first) * 4,
+                size = bytes,
+            };
+            t.copy_count += 1;
+        }
+        if (!left) { f.waiting_nodes = { .. }; }
+    }
+    if (left) { return; }
+    for (i in 0..n)
+    {
+        let w = &f.waiting[i];
+        let g = w.ground;
+        if (g.from >= g.to) { continue; }
+        if (t.resolve_count >= most_resolves) { left = true; break; }
+        var paint = NO_PAINT;
+        if (f.painted[i])
+        {
+            let bytes = u64(g.to - g.from) * u64(land.TILE);
+            if (room.at + bytes > room.end) { left = true; break; }
+            let first = u64(f.slots[i]) * u64(land.TILE_SAMPLES) + u64(g.from * land.TILE);
+            paint = upload_words(r, room, f.paint[first..first + bytes]);
+        }
+        let tile = u32x2(i % f.grid.tiles.x, i / f.grid.tiles.x);
+        t.resolves[t.resolve_count] = {
+            tile = tile,
+            first = g.from,
+            rows = g.to - g.from,
+            paint = paint,
+        };
+        t.resolve_count += 1;
+        t.changed = terrain.cover(
+            t.changed,
+            {
+                x0 = tile.x * land.TILE,
+                z0 = tile.y * land.TILE + g.from,
+                x1 = (tile.x + 1) * land.TILE,
+                z1 = tile.y * land.TILE + g.to,
+            },
+        );
+        w.ground = { .. };
+    }
+    f.any_waiting = left;
+}
+
+fn write_rules(r: *Renderer, buffer: gpu.Buffer)
+{
+    let f = r.terrain.field;
+    let rules = &gpu.values(r.dev, buffer, ground_shaders.Rules)[0];
+    rules.grid = f.grid;
+    rules.count = f.layer_count;
+    for (i in 0..f.layer_count) { rules.rules[i] = f.rules[i]; }
+}
+
+// The copies and resolves; `up`: the upload they are in, its rules at `rules`.
+fn record_changes(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer, rules: gpu.Buffer)
+{
+    let t = r.terrain;
+    if (t.copy_count == 0 && t.resolve_count == 0) { return; }
+    let all = gpu.Stages{ all_commands = 1, .. };
+    let any = gpu.Access{ memory_read = 1, memory_write = 1, .. };
+    let sync: [1]gpu.MemoryBarrier = [
+        { src_stages = all, src_access = any, dst_stages = all, dst_access = any },
+    ];
+    // (the last frame may still read what this one writes)
+    gpu.barrier(r.dev, cmd, sync[..], []);
+    for (i in 0..t.copy_count)
+    {
+        let c = t.copies[i];
+        gpu.copy_buffer(
+            r.dev,
+            cmd,
+            gpu.range(up, c.from, c.size),
+            gpu.range(t.t.data, c.to, c.size),
+        );
+    }
+    if (t.copy_count > 0) { gpu.barrier(r.dev, cmd, sync[..], []); }
+    if (t.resolve_count == 0) { return; }
+    gpu.bind_pipeline(r.dev, cmd, t.resolve);
+    for (i in 0..t.resolve_count)
+    {
+        let v = t.resolves[i];
+        var paint = gpu.range(up, 0, 0);
+        if (v.paint != NO_PAINT) { paint = gpu.range(up, v.paint, u64(v.rows * land.TILE)); }
+        var push = gpu.push_constants(
+            ground_shaders.resolve,
+            rules,
+            t.t.slots,
+            t.t.heights,
+            paint,
+            t.t.ground,
+            v.tile,
+            v.first,
+            v.rows,
+        );
+        gpu.push(r.dev, cmd, push[..]);
+        gpu.dispatch(r.dev, cmd, v.rows * land.TILE / 64, 1, 1);
+    }
+    gpu.barrier(r.dev, cmd, sync[..], []);
+}
+
+// All of a new field, through staging.
+fn load_ground(r: *Renderer) -> bool
+{
+    let t = r.terrain;
+    let f = t.field;
+    let sources: [1]gpu.Buffer = [r.staging];
+    var indices: [ground_shaders.PATCH_INDICES]u16 = undefined;
+    ground_shaders.patch_indices(indices[..]);
+    var first = true;
+    while (first || f.any_waiting)
+    {
+        var room = Room{ buffer = sources[0], at = GROUND_AT, end = STAGING_SIZE };
+        write_rules(r, gpu.range(r.staging, 0, size_of(ground_shaders.Rules)));
+        if (!begin_load(r)) { return false; }
+        if (first)
+        {
+            let at = upload_words(r, &room, as_bytes(indices[..]));
+            gpu.copy_buffer(
+                r.dev,
+                r.load_cmd,
+                gpu.range(r.staging, at, t.t.indices.size),
+                t.t.indices,
+            );
+            let slots = upload_words(r, &room, slice(ptr_cast(u8, f.slots.ptr), len(f.slots) * 4));
+            gpu.copy_buffer(
+                r.dev,
+                r.load_cmd,
+                gpu.range(r.staging, slots, t.t.slots.size),
+                t.t.slots,
+            );
+        }
+        take_changes(r, &room, MAX_RESOLVES);
+        record_changes(
+            r,
+            r.load_cmd,
+            r.staging,
+            gpu.range(r.staging, 0, size_of(ground_shaders.Rules)),
+        );
+        if (!end_load(r)) { return false; }
+        first = false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// The far map
+
+fn floor_div(a: i32, b: i32) -> i32 { return select(a >= 0, a / b, -((b - 1 - a) / b)); }
+
+fn add_fill(t: *Terrain, level: u32, lo: i32x2, hi: i32x2)
+{
+    if (lo.x >= hi.x || lo.y >= hi.y || t.fill_count >= MAX_FILLS) { return; }
+    t.fills[t.fill_count] = {
+        level = level,
+        first = lo,
+        size = u32x2(bitcast(u32, hi.x - lo.x), bitcast(u32, hi.y - lo.y)),
+    };
+    t.fill_count += 1;
+}
+
+// What the camera's moves and this frame's changes leave to fill.
+fn plan_far(r: *Renderer, eye: f32x2)
+{
+    let t = r.terrain;
+    let half = FAR_SIDE / 2;
+    t.fill_count = 0;
+    for (k in 0..FAR_LEVELS)
+    {
+        let size = i32(1) << k;
+        let c = i32x2(i32(floor(eye.x)), i32(floor(eye.y)));
+        // (in steps of 8 texels)
+        let at = i32x2(floor_div(c.x, size * 8) * 8 - half, floor_div(c.y, size * 8) * 8 - half);
+        let old = t.far_at[k];
+        let end = at + i32x2(FAR_SIDE, FAR_SIDE);
+        t.far_at[k] = at;
+        let dx = at.x - old.x;
+        let dz = at.y - old.y;
+        if (!t.far_good || abs(dx) >= FAR_SIDE || abs(dz) >= FAR_SIDE)
+        {
+            add_fill(t, k, at, end);
+            continue;
+        }
+        if (dx > 0) { add_fill(t, k, i32x2(old.x + FAR_SIDE, at.y), end); }
+        if (dx < 0) { add_fill(t, k, at, i32x2(old.x, end.y)); }
+        if (dz > 0) { add_fill(t, k, i32x2(at.x, old.y + FAR_SIDE), end); }
+        if (dz < 0) { add_fill(t, k, at, i32x2(end.x, old.y)); }
+        let g = t.changed;
+        if (terrain.empty(g)) { continue; }
+        let lo = i32x2(bitcast(i32, g.x0 >> k), bitcast(i32, g.z0 >> k));
+        let hi = i32x2(bitcast(i32, (g.x1 - 1) >> k) + 1, bitcast(i32, (g.z1 - 1) >> k) + 1);
+        add_fill(
+            t,
+            k,
+            i32x2(max(lo.x, at.x), max(lo.y, at.y)),
+            i32x2(min(hi.x, end.x), min(hi.y, end.y)),
+        );
+    }
+    t.far_good = true;
+}
+
+// ---------------------------------------------------------------------------
+// The frame
+
+fn ground_slot(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    return gpu.range(r.terrain.t.upload, u64(s) * GROUND_SLOT, GROUND_SLOT);
+}
+
+fn ground_frame(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    return gpu.range(ground_slot(r, s), 0, size_of(ground_shaders.Frame));
+}
+
+// Before a frame with terrain is recorded: its settings and changes.
+fn write_terrain(r: *Renderer, s: u32)
+{
+    static_assert(size_of(ground_shaders.Frame) <= RULES_AT, "the frame's slot");
+    static_assert(RULES_AT + size_of(ground_shaders.Rules) <= GROUND_AT, "the frame's slot");
+    let t = r.terrain;
+    let f = t.field;
+    let slot = ground_slot(r, s);
+    let up = slot_upload(r, s);
+    let eye = up.header.view.camera_pos.xyz;
+    let set = t.settings;
+    if (f.any_waiting)
+    {
+        write_rules(r, gpu.range(slot, RULES_AT, size_of(ground_shaders.Rules)));
+    }
+    var room = Room{ buffer = slot, at = GROUND_AT, end = GROUND_SLOT };
+    take_changes(r, &room, FRAME_RESOLVES);
+
+    // How high the camera is over the ground, smoothed (a cliff's edge would make the detail
+    // jump), and at once after a cut.
+    let under = terrain.surface_at(f, eye.x, eye.z).y;
+    let above = max(eye.y - under, 0.0);
+    let step = eye - t.eye;
+    let cut = t.above < 0.0 || dot(step, step) > 400.0;
+    t.above = select(cut, above, t.above + (above - t.above) * 0.1);
+    t.eye = eye;
+
+    let spacing = f.grid.spacing;
+    let range = max(r.quality.terrain_range, MIN_TERRAIN_RANGE) * spacing;
+    let cells = u32((range * f.grid.inv_spacing + 2.0 * f32(land.PATCH)) / f32(land.PATCH));
+    t.window = (cells * 2 + 4 + 7) / 8 * 8;
+    var o = ground_shaders.Frame{
+        grid = f.grid,
+        eye = eye,
+        above = t.above,
+        range = range,
+        window = t.window,
+        layers = t.layer_count,
+        cascades = select(r.graph_cfg.shadows, data.CASCADES, 0),
+        guess = u32(up.header.cull.guess),
+        cull = u32(u1(set.cull && r.culling.frustum)),
+        clip_hidden = u32(u1(r.graph_cfg.occlusion)),
+        contrast = set.contrast,
+        far_from = r.quality.terrain_fine,
+        holes = 0,
+        show = set.show,
+        far_levels = FAR_LEVELS,
+        far_smp = gpu.sampler_index(t.far_smp),
+        ..
+    };
+    for (i in 0..len(f.holed)) { if (f.holed[i]) { o.holes = 1; break; } }
+    for (k in 0..FAR_LEVELS) { o.far[k] = gpu.texture(t.t.far[k]); }
+    for (i in 0..u32(32))
+    {
+        // (a layer without a material: the first's, or the table's first row)
+        let l = t.layers[select(i < t.layer_count, i, 0)];
+        o.materials[i] = min(l.material, data.MAX_MATERIALS - 1);
+        o.settings[i] = f32x4(l.size, clamp(l.turn, 0.0, 1.0), l.bump, 0.0);
+    }
+    gpu.values(r.dev, ground_frame(r, s), ground_shaders.Frame)[0] = o;
+    plan_far(r, (eye.xz - f.grid.origin.xz) * f.grid.inv_spacing + 0.5);
+}
+
+fn record_terrain_select(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
+{
+    let dev = r.dev;
+    let t = r.terrain;
+    let g = &t.t;
+    let frame_at = ground_frame(r, s);
+    let slot = ground_slot(r, s);
+    record_changes(r, cmd, slot, gpu.range(slot, RULES_AT, size_of(ground_shaders.Rules)));
+
+    gpu.bind_pipeline(dev, cmd, t.clear);
+    var clear = gpu.push_constants(ground_shaders.clear_lists, g.lists);
+    gpu.push(dev, cmd, clear[..]);
+    gpu.dispatch(dev, cmd, 1, 1, 1);
+    gpu.bind_pipeline(dev, cmd, t.take);
+    var take = gpu.push_constants(
+        ground_shaders.take_layers,
+        frame_at,
+        r.tables.materials,
+        g.lists,
+    );
+    gpu.push(dev, cmd, take[..]);
+    gpu.dispatch(dev, cmd, 1, 1, 1);
+
+    let compute = gpu.Stages{ compute_shader = 1, .. };
+    let any = gpu.Access{ storage_read = 1, storage_write = 1, .. };
+    let sync: [1]gpu.MemoryBarrier = [
+        { src_stages = compute, src_access = any, dst_stages = compute, dst_access = any },
+    ];
+    gpu.barrier(dev, cmd, sync[..], []);
+
+    if (t.fill_count > 0) { record_far(r, cmd, frame_at); }
+    let occluding = r.graph_cfg.occlusion;
+    // (without occlusion culling nothing reads it)
+    let state = select(occluding, r.occlusion.state, frame_at);
+    gpu.bind_pipeline(dev, cmd, t.select);
+    var push = gpu.push_constants(
+        ground_shaders.select_patches,
+        frame_at,
+        slot_range(r, s),
+        g.bounds,
+        state,
+        g.lists,
+    );
+    gpu.push(dev, cmd, push[..]);
+    gpu.dispatch(dev, cmd, t.window * t.window / 64 * t.field.grid.levels, 1, 1);
+    if (!occluding) { return; }
+    gpu.barrier(dev, cmd, sync[..], []);
+    gpu.bind_pipeline(dev, cmd, t.plan);
+    var plan = gpu.push_constants(
+        ground_shaders.plan_retest,
+        u32x2(r.width, r.height),
+        state,
+        g.lists,
+    );
+    gpu.push(dev, cmd, plan[..]);
+    gpu.dispatch(dev, cmd, 1, 1, 1);
+}
+
+// The far map's fills: its images are read by the ground alone, so their barriers are here.
+fn record_far(r: *Renderer, cmd: gpu.CommandBuffer, frame_at: gpu.Buffer)
+{
+    let dev = r.dev;
+    let t = r.terrain;
+    let g = &t.t;
+    var images: [ground_shaders.FAR_LEVELS]gpu.ImageBarrier = undefined;
+    for (k in 0..FAR_LEVELS)
+    {
+        images[k] = {
+            image = g.far[k],
+            old_layout = select(t.far_cleared, gpu.Layout.read, gpu.Layout.discard),
+            new_layout = .general,
+            src_stages = { fragment_shader = 1, compute_shader = 1, .. },
+            src_access = { .. },
+            dst_stages = { compute_shader = 1, .. },
+            dst_access = { storage_write = 1, .. },
+            ..
+        };
+    }
+    t.far_cleared = true;
+    gpu.barrier(dev, cmd, [], images[..]);
+    gpu.bind_pipeline(dev, cmd, t.fill);
+    for (i in 0..t.fill_count)
+    {
+        let f = t.fills[i];
+        var push = gpu.push_constants(
+            ground_shaders.fill_far,
+            frame_at,
+            g.lists,
+            g.slots,
+            g.ground,
+            bitcast(rwtex2d<f32x4>, gpu.texture(g.far[f.level])),
+            f.level,
+            f.first,
+            f.size,
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch(dev, cmd, (f.size.x + 7) / 8, (f.size.y + 7) / 8, 1);
+    }
+    for (k in 0..FAR_LEVELS)
+    {
+        images[k].old_layout = .general;
+        images[k].new_layout = .read;
+        images[k].src_stages = { compute_shader = 1, .. };
+        images[k].src_access = { storage_write = 1, .. };
+        images[k].dst_stages = { fragment_shader = 1, compute_shader = 1, .. };
+        images[k].dst_access = { sampled_read = 1, .. };
+    }
+    gpu.barrier(dev, cmd, [], images[..]);
+}
+
+fn draw_ground(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, header: gpu.Buffer, list: u32)
+{
+    let g = &r.terrain.t;
+    var push = gpu.push_constants(
+        ground_shaders.ground_vs,
+        ground_frame(r, s),
+        header,
+        g.lists,
+        g.slots,
+        g.heights,
+        g.ground,
+        list,
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    let size = trunc(u32, size_of(data.DrawIndexed));
+    gpu.draw_indexed_indirect(r.dev, cmd, gpu.range(g.lists, u64(list * size), u64(size)), 1, size);
+}
+
+fn record_terrain(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, late: bool)
+{
+    let colors: [4]gpu.Attachment = [
+        { image = target(r, .albedo), load = .load, .. },
+        { image = target(r, .normal), load = .load, .. },
+        { image = target(r, .material), load = .load, .. },
+        { image = target(r, .velocity), load = .load, .. },
+    ];
+    gpu.begin_rendering(
+        r.dev,
+        cmd,
+        {
+            width = r.width,
+            height = r.height,
+            colors = colors[..],
+            depth = { image = target(r, .depth), load = .load, .. },
+            ..
+        },
+    );
+    gpu.set_viewport(r.dev, cmd, { width = f32(r.width), height = f32(r.height), .. });
+    gpu.set_scissor(r.dev, cmd, 0, 0, r.width, r.height);
+    gpu.bind_pipeline(r.dev, cmd, r.terrain.draw);
+    gpu.bind_index_buffer(r.dev, cmd, r.terrain.t.indices, .uint16);
+    let header = gpu.range(slot_range(r, s), 0, size_of(data.FrameHeader));
+    draw_ground(r, cmd, s, header, select(late, ground_shaders.LATE, ground_shaders.CAMERA));
+    gpu.end_rendering(r.dev, cmd);
+}
+
+fn record_terrain_retest(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
+{
+    let g = &r.terrain.t;
+    gpu.bind_pipeline(r.dev, cmd, r.terrain.retest);
+    var push = gpu.push_constants(
+        ground_shaders.retest_patches,
+        ground_frame(r, s),
+        gpu.range(slot_range(r, s), 0, size_of(data.FrameHeader)),
+        g.bounds,
+        r.occlusion.state,
+        g.lists,
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch_indirect(
+        r.dev,
+        cmd,
+        gpu.range(g.lists, offset_of(ground_shaders.Lists, again), 12),
+    );
+}
+
+// Every cascade's, over what its objects drew.
+fn record_terrain_shadow(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
+{
+    let side = r.shadow_size;
+    gpu.begin_rendering(
+        r.dev,
+        cmd,
+        {
+            width = side * 2,
+            height = side * 2,
+            colors = [],
+            depth = { image = target(r, .shadow_map), load = .load, .. },
+            ..
+        },
+    );
+    gpu.bind_pipeline(r.dev, cmd, r.terrain.shadow);
+    gpu.bind_index_buffer(r.dev, cmd, r.terrain.t.indices, .uint16);
+    for (k in 0..data.CASCADES)
+    {
+        let x = (k % 2) * side;
+        let y = (k / 2) * side;
+        gpu.set_viewport(
+            r.dev,
+            cmd,
+            { x = f32(x), y = f32(y), width = f32(side), height = f32(side), .. },
+        );
+        gpu.set_scissor(r.dev, cmd, bitcast(i32, x), bitcast(i32, y), side, side);
+        let header = shadow_header(slot_range(r, s), k);
+        draw_ground(r, cmd, s, header, ground_shaders.CASCADE + k);
+    }
+    gpu.end_rendering(r.dev, cmd);
+}
