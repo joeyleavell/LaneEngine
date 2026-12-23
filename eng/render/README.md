@@ -1278,6 +1278,19 @@ library materials only their constant values; glass, sprites, clouds and fog are
 what is off screen; the terrain is not in the scene rays trace, so ground out of view shows the sky; metal in a reflection has the voxels' or the environment's own reflection past the
 last bounce. `reflect_tests` compares a mirror's picture with the same things seen directly.
 
+What rays add to screen-space reflections, at 2560x1440 on an RX 7900 XTX: GPU ms, medians of 240 frames
+of a still view (`samples/sponza --bench --1440p --ssr`, then `--rt`; the budget at High was 1.0).
+
+| | Medium | High | Ultra |
+|---|---:|---:|---:|
+| Reflections sample, gallery, view 4 | 0.42 | 0.67 | 0.93 |
+| Reflections sample, mirror room, view 0 | 0.48 | 0.77 | 0.90 |
+| Sponza at night, `--polished`, view 0 | 0.44 | 0.62 | 0.84 |
+| of it in Sponza: rays, light on hits, filters | 0.16, 0.13, 0.15 | 0.17, 0.25, 0.20 | 0.18, 0.42, 0.24 |
+
+The scene for ray queries is not in these: 0.06 ms a frame in the two samples, nothing in a still Sponza.
+At High the effect holds 18 MB, beside that scene's own (21 MB for the mirror room).
+
 For a stationary stability check, run
 `lane-out/sponza/sponza.exe --showroom --noise --view 0 --frames 32`.
 The reference row uses deterministic local lighting with SSR enabled. Repeat
