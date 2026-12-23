@@ -170,6 +170,23 @@ let p = scene.place_collider(&w, e);        // where it is in the world (centre,
   capsules. An unknown shape or a layer above 30 is `bad_schema`. Files without colliders load
   as before (still version 1).
 
+## Navigation
+
+The navmesh is made from the colliders ([eng.nav](../nav/README.md)); a scene needs no component
+for it. `scene.Nav` (`nav.lane`) says what geometry cannot, one per entity:
+
+- **Agent**: someone who walks. `radius`, `height`, `speed`, `acceleration`, `priority` (who gives
+  way: the lower). The mesh is made for the widest and tallest. Its colliders and those under it
+  are not ground.
+- **Link**: a way that is not walked, from the entity to `to` in its space: `way` 0 drop, 1 jump,
+  2 ladder; `both` ways or one; `cost`; `open`.
+- **Area**: a box of half size `half` around the entity, turned with it, whose `ground` is 0 ground,
+  1 road, 2 slow, 3 danger, 4 door, 5 blocked; `cost` a metre and `open`.
+
+`set_nav` (clamped), `clear_nav`, `nav_of`, `has_nav_of`; every field by a row of one table
+(`nav_field`), which the Inspector, the files and the tools share. In files: `"nav": { "kind": "link",
+"way": "jump", "to": [0, 0, 3], ... }`. Prefab override: `OVER_NAV`, the whole component.
+
 ## Rigid bodies
 
 ```lane

@@ -1,0 +1,518 @@
+// eng.nav.authoring: a scene's navmesh.
+//
+//     let n = nav_authoring.mesh_of(&arena, &world, &models, pool);
+//
+// The ground is what stands still and blocks: every visible collider that is no
+// trigger, has no moving rigid body and is not under a character. Entities with
+// a nav component (scene.Nav) add areas and links, and its agents say how large
+// those who walk are.
+//
+// It is made in two steps, so that a host can do the second on another thread
+// (keeper.lane): `survey` reads the scene, `build` makes the mesh from what
+// that found.
+
+import std.bits;
+import std.cpu;
+import std.mem;
+import std.str;
+import eng.asset;
+import eng.collision;
+import eng.collision.authoring;
+import eng.nav;
+import eng.scene;
+
+const PATH: u32 = 256;
+
+// A model's meshes that colliders use, each as a level in its own space. Kept
+// from one build to the next: a model that moves is not read again.
+struct Shape
+{
+    path: [256]u8,
+    path_len: u32,
+    mesh: u32,
+    ok: bool,
+    arena: mem.Arena,
+    level: collision.Level,
+}
+
+pub const MAX_SHAPES: u32 = 4096;
+
+pub struct Shapes
+{
+    list: []Shape,
+    count: u32,
+}
+
+pub fn make_shapes(arena: *mem.Arena) -> Shapes
+{
+    return { list = mem.alloc(arena, Shape, u64(MAX_SHAPES)), count = 0 };
+}
+
+pub fn free_shapes(s: *Shapes)
+{
+    for (i in 0..s.count) { mem.arena_release(&s.list[i].arena); }
+    s.count = 0;
+}
+
+struct Placed
+{
+    entity: u32,
+    shape: u32,   // of Shapes
+    position: f32x3,
+    rotation: f32x4,
+    scale: f32,
+    lo: f32x3,
+    hi: f32x3,
+}
+
+// What a scene has for a navmesh.
+pub struct Survey
+{
+    settings: nav.Settings,
+    solids: collision.Level,   // boxes, spheres and capsules
+    models: []Placed,          // models' meshes
+    model_count: u32,
+    shapes: *Shapes,
+    areas: []nav.Area,
+    area_count: u32,
+    jumps: []nav.Jump,
+    jump_count: u32,
+    marks: []Mark,             // by entity slot: what it is, to see what changed
+    slots: u32,
+    lost: u32,                 // colliders whose model could not be read
+}
+
+struct Mark
+{
+    stamp: u64,   // 0: nothing
+    lo: f32x3,
+    hi: f32x3,
+}
+
+fn mixed(h: u64, v: u64) -> u64
+{
+    var x = (h ^ v) * 0x9E3779B97F4A7C15;
+    x ^= x >> 29;
+    return x;
+}
+
+fn mixed3(h: u64, v: f32x3) -> u64
+{
+    return mixed(
+        mixed(mixed(h, u64(bitcast(u32, v.x))), u64(bitcast(u32, v.y))),
+        u64(bitcast(u32, v.z)),
+    );
+}
+
+fn mixed4(h: u64, v: f32x4) -> u64 { return mixed(mixed3(h, v.xyz), u64(bitcast(u32, v.w))); }
+
+fn shape_at(s: *const Shapes, path: []const u8, mesh: u32) -> u32
+{
+    for (i in 0..s.count)
+    {
+        let p = &s.list[i];
+        if (p.mesh == mesh && str.equal(p.path[0..u64(p.path_len)], path)) { return i; }
+    }
+    return nav.NONE;
+}
+
+// Reads the file's meshes that the scene's colliders use into `s`, those not there yet.
+fn read_shapes(s: *Shapes, w: *const scene.World, models: *const authoring.Models)
+{
+    var it = bits.iter_and(&w.has_collider, &w.world_visible);
+    var read: u32 = scene.NONE;   // the model in `temp`
+    var temp = mem.arena_reserve(u64(16) << 30);
+    defer mem.arena_release(&temp);
+    var a = asset.Asset{ .. };
+    var ok = false;
+    // Model by model: a scene has few, and one is in memory at a time.
+    for (ai in 0..w.asset_count)
+    {
+        if (w.assets[ai].kind == .builtin) { continue; }
+        read = scene.NONE;
+        it = bits.iter_and(&w.has_collider, &w.world_visible);
+        while (bits.next(&it))
+        {
+            let e = scene.entity_at(w, it.index);
+            if (!stands_still(w, e) || !of_model(w, e)) { continue; }
+            let rec = w.meshes[w.mesh[e.index]];
+            if (rec.asset != ai) { continue; }
+            let path = scene.asset_path(w, ai);
+            if (len(path) > u64(PATH) || s.count >= MAX_SHAPES) { continue; }
+            if (shape_at(s, path, rec.asset_mesh) != nav.NONE) { continue; }
+            if (read != ai)
+            {
+                mem.arena_release(&temp);
+                temp = mem.arena_reserve(u64(16) << 30);
+                a = asset.Asset{ .. };
+                ok = false;
+                if (models != null && models.load != null)
+                {
+                    let (got, fine) = models.load(models.host, &temp, path);
+                    a = got;
+                    ok = fine;
+                }
+                read = ai;
+            }
+            let p = &s.list[s.count];
+            s.count += 1;
+            for (i in 0..len(path)) { p.path[i] = path[i]; }
+            p.path_len = trunc(u32, len(path));
+            p.mesh = rec.asset_mesh;
+            p.arena = mem.arena_reserve(u64(4) << 30);
+            p.ok = ok && u64(p.mesh) < len(a.meshes);
+            let room = select(
+                p.ok,
+                a.meshes[select(p.ok, u64(p.mesh), 0)].lods[0].index_count / 3,
+                0,
+            );
+            p.level = collision.make(&p.arena, room + 1);
+            if (p.ok) { add_triangles(&p.level, &a, p.mesh); }
+            collision.build(&p.level);
+        }
+    }
+}
+
+// Mesh `mesh` of a model, at full detail, in its own space.
+fn add_triangles(l: *collision.Level, a: *const asset.Asset, mesh: u32)
+{
+    let m = a.meshes[mesh];
+    let lod = m.lods[0];
+    var i: u32 = 0;
+    while (i + 3 <= lod.index_count)
+    {
+        var v: [3]f32x3 = undefined;
+        for (k in 0..u32(3))
+        {
+            let at = u32(a.indices[lod.first_index + i + k]) + m.vertex_offset;
+            if (u64(at) >= len(a.positions)) { return; }
+            // (21-bit coordinates over the bounds: data.decode_position)
+            let q = a.positions[at];
+            let c = f32x3(
+                f32(q.x & 0x1FFFFF),
+                f32((q.x >> 21) | ((q.y & 0x3FF) << 11)),
+                f32((q.y >> 10) & 0x1FFFFF),
+            );
+            v[k] = m.bounds.xyz + (c * (2.0 / f32(0x1FFFFF)) - 1.0) * m.bounds.w;
+        }
+        collision.add_triangle(l, v[0], v[1], v[2], 0, 1);
+        i += 3;
+    }
+}
+
+// Is e's collider a model's mesh?
+fn of_model(w: *const scene.World, e: scene.Entity) -> bool
+{
+    if (scene.collider_of(w, e).shape != .mesh || !scene.has_mesh_of(w, e)) { return false; }
+    let ai = w.meshes[w.mesh[e.index]].asset;
+    return ai < w.asset_count && w.assets[ai].kind != .builtin;
+}
+
+// Is e's collider part of the ground? Not what physics moves, nor what is under
+// a character or an agent, nor what a hinge holds to a moving body.
+fn stands_still(w: *const scene.World, e: scene.Entity) -> bool
+{
+    if (scene.collider_of(w, e).trigger) { return false; }
+    var at = e;
+    while (scene.is_valid(at))
+    {
+        if (scene.has_body_of(w, at) && scene.body_of(w, at).kind != .fixed) { return false; }
+        if (scene.has_animator_of(w, at)) { return false; }
+        if (scene.has_nav_of(w, at) && scene.nav_of(w, at).kind == .agent) { return false; }
+        at = scene.parent_of(w, at);
+    }
+    return true;
+}
+
+// How large the scene's agents are: the widest and the tallest of them, and what else `like` has.
+pub fn agent_of(w: *const scene.World, like: nav.Agent) -> nav.Agent
+{
+    var a = like;
+    var some = false;
+    var it = bits.iter(&w.has_nav);
+    while (bits.next(&it))
+    {
+        let n = &w.navs[it.index];
+        if (n.kind != .agent) { continue; }
+        a.radius = select(some, max(a.radius, n.radius), n.radius);
+        a.height = select(some, max(a.height, n.height), n.height);
+        some = true;
+    }
+    if (some) { a.step = min(like.step, a.height * 0.4); }
+    return a;
+}
+
+// Reads the scene into `arena`. `shapes` keeps the models' meshes; it must
+// live as long as the survey. models null or without `load`: those are left out.
+pub fn survey(
+    arena: *mem.Arena,
+    w: *const scene.World,
+    models: *const authoring.Models,
+    shapes: *Shapes,
+    settings: nav.Settings,
+) -> Survey
+{
+    read_shapes(shapes, w, models);
+    var s = Survey{ shapes = shapes, .. };
+    s.settings = settings;
+    if (s.settings.agent.radius <= 0.0) { s.settings.agent = nav.Agent{ .. }; }
+    s.settings.agent = agent_of(w, s.settings.agent);
+    let colliders = scene.collider_count(w);
+    s.slots = w.cap;
+    s.marks = mem.alloc(arena, Mark, u64(w.cap));
+    s.solids = collision.make(arena, colliders + 1);
+    s.models = mem.alloc(arena, Placed, u64(colliders));
+    var it = bits.iter_and(&w.has_collider, &w.world_visible);
+    while (bits.next(&it))
+    {
+        let e = scene.entity_at(w, it.index);
+        if (!stands_still(w, e)) { continue; }
+        if (of_model(w, e)) { add_model(&s, w, e); continue; }
+        var p = scene.place_collider(w, e);
+        if (p.shape == .mesh && !authoring.builtin_shape(w, e, &p)) { continue; }
+        let l = &s.solids;
+        var k: u32 = 0;
+        switch (p.shape)
+        {
+            case .box: { k = collision.add_box(l, p.center, p.half, p.rotation, it.index, 1); }
+            case .sphere: { k = collision.add_sphere(l, p.center, p.radius, it.index, 1); }
+            case .capsule: { k = collision.add_capsule(l, p.a, p.b, p.radius, it.index, 1); }
+            case .mesh: {}
+        }
+        var h = mixed(11, u64(l.kind[k]));
+        h = mixed4(mixed3(mixed3(h, l.a[k]), l.b[k]), l.q[k]);
+        h = mixed(h, u64(bitcast(u32, l.r[k])));
+        s.marks[it.index] = { stamp = h | 1, lo = l.lo[k], hi = l.hi[k] };
+    }
+    collision.build(&s.solids);
+    // (the bounds of a primitive are known once the level is built)
+    for (k in 0..s.solids.count)
+    {
+        let m = &s.marks[s.solids.owner[k]];
+        m.lo = s.solids.lo[k];
+        m.hi = s.solids.hi[k];
+    }
+    survey_components(arena, &s, w);
+    return s;
+}
+
+fn add_model(s: *Survey, w: *const scene.World, e: scene.Entity)
+{
+    let rec = w.meshes[w.mesh[e.index]];
+    let k = shape_at(s.shapes, scene.asset_path(w, rec.asset), rec.asset_mesh);
+    if (k == nav.NONE || !s.shapes.list[k].ok) { s.lost += 1; return; }
+    let l = &s.shapes.list[k].level;
+    if (l.node_count == 0) { return; }
+    let t = scene.world_transform(w, e);
+    let mid = (l.nodes[0].lo + l.nodes[0].hi) * 0.5 * t.scale;
+    let half = (l.nodes[0].hi - l.nodes[0].lo) * 0.5 * t.scale;
+    let r = abs(scene.quat_rotate(t.rotation, f32x3(half.x, 0.0, 0.0)))
+        + abs(scene.quat_rotate(t.rotation, f32x3(0.0, half.y, 0.0)))
+        + abs(scene.quat_rotate(t.rotation, f32x3(0.0, 0.0, half.z)));
+    let c = t.position + scene.quat_rotate(t.rotation, mid);
+    s.models[s.model_count] = {
+        entity = e.index,
+        shape = k,
+        position = t.position,
+        rotation = t.rotation,
+        scale = t.scale,
+        lo = c - r,
+        hi = c + r,
+    };
+    s.model_count += 1;
+    var h = mixed(mixed(13, u64(k)), u64(bitcast(u32, t.scale)));
+    h = mixed4(mixed3(h, t.position), t.rotation);
+    s.marks[e.index] = { stamp = h | 1, lo = c - r, hi = c + r };
+}
+
+fn ground_kind(i: u32) -> nav.Ground
+{
+    let kinds: [6]nav.Ground = [.ground, .road, .slow, .danger, .door, .blocked];
+    return kinds[min(i, 5)];
+}
+
+fn jump_kind(i: u32) -> nav.JumpKind
+{
+    let kinds: [3]nav.JumpKind = [.drop, .jump, .ladder];
+    return kinds[min(i, 2)];
+}
+
+fn survey_components(arena: *mem.Arena, s: *Survey, w: *const scene.World)
+{
+    let count = u64(scene.nav_count(w));
+    s.areas = mem.alloc(arena, nav.Area, count);
+    s.jumps = mem.alloc(arena, nav.Jump, count);
+    var it = bits.iter_and(&w.has_nav, &w.world_visible);
+    while (bits.next(&it))
+    {
+        let n = &w.navs[it.index];
+        let e = scene.entity_at(w, it.index);
+        let t = scene.world_transform(w, e);
+        if (n.kind == .area)
+        {
+            s.areas[s.area_count] = {
+                kind = ground_kind(n.ground),
+                cost = n.cost,
+                centre = t.position,
+                half = n.half * t.scale,
+                rotation = t.rotation,
+                owner = it.index,
+                open = n.open,
+            };
+            s.area_count += 1;
+        }
+        if (n.kind == .link)
+        {
+            s.jumps[s.jump_count] = {
+                kind = jump_kind(n.way),
+                from = t.position,
+                to = t.position + scene.quat_rotate(t.rotation, n.to * t.scale),
+                both = n.both,
+                cost = n.cost,
+                open = n.open,
+                owner = it.index,
+                ..
+            };
+            s.jump_count += 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The mesh
+
+// Where the triangles are: `s` has to stay as long as the mesh is being built.
+pub fn sources_of(s: *const Survey) -> [2]nav.Source
+{
+    var lo = f32x3(1.0e30);
+    var hi = f32x3(-1.0e30);
+    for (i in 0..s.model_count)
+    {
+        lo = min(lo, s.models[i].lo);
+        hi = max(hi, s.models[i].hi);
+    }
+    var solid = nav.level_source(&s.solids);
+    if (s.solids.count == 0) { solid.lo = f32x3(1.0e30); solid.hi = f32x3(-1.0e30); }
+    return [solid, { host = s, gather = gather_models, lo = lo, hi = hi }];
+}
+
+fn gather_models(host: *const void, lo: f32x3, hi: f32x3, out: *nav.Soup, at: *nav.Cursor) -> bool
+{
+    let s = ptr_cast(Survey, host);
+    while (at.item < s.model_count)
+    {
+        let p = &s.models[at.item];
+        let apart = p.lo.x > hi.x
+            || p.lo.y > hi.y
+            || p.lo.z > hi.z
+            || p.hi.x < lo.x
+            || p.hi.y < lo.y
+            || p.hi.z < lo.z;
+        if (!apart)
+        {
+            let l = &s.shapes.list[p.shape].level;
+            if (nav.gather_placed(l, p.position, p.rotation, p.scale, lo, hi, out, at))
+            {
+                return true;
+            }
+        }
+        at.item += 1;
+        at.started = false;
+        at.sp = 0;
+        at.at = 0;
+        at.end = 0;
+    }
+    return false;
+}
+
+const MAX_CHANGED: u32 = 1024;
+
+// The boxes of what is not the same in both; NONE: too many, or areas changed.
+fn differences(a: *const Survey, b: *const Survey, out: []nav.Box) -> u32
+{
+    if (a.area_count != b.area_count || a.slots != b.slots) { return nav.NONE; }
+    for (i in 0..a.area_count)
+    {
+        let p = &a.areas[i];
+        let q = &b.areas[i];
+        let same = p.kind == q.kind
+            && p.owner == q.owner
+            && equal3(p.centre, q.centre)
+            && equal3(p.half, q.half)
+            && equal3(p.rotation.xyz, q.rotation.xyz)
+            && p.rotation.w == q.rotation.w;
+        if (!same) { return nav.NONE; }
+    }
+    var n: u32 = 0;
+    for (i in 0..a.slots)
+    {
+        let p = &a.marks[i];
+        let q = &b.marks[i];
+        if (p.stamp == q.stamp) { continue; }
+        if (n + 2 > trunc(u32, len(out))) { return nav.NONE; }
+        if (p.stamp != 0) { out[n] = { lo = p.lo, hi = p.hi }; n += 1; }
+        if (q.stamp != 0) { out[n] = { lo = q.lo, hi = q.hi }; n += 1; }
+    }
+    return n;
+}
+
+fn equal3(a: f32x3, b: f32x3) -> bool { return a.x == b.x && a.y == b.y && a.z == b.z; }
+
+// The mesh of what a survey found, in `arena`. old: a mesh of `was`, the survey
+// before, whose tiles are taken where nothing changed; or null.
+pub fn build(
+    arena: *mem.Arena,
+    s: *const Survey,
+    pool: *cpu.Pool,
+    old: *const nav.Nav,
+    was: *const Survey,
+) -> nav.Nav
+{
+    let from = sources_of(s);
+    let areas = s.areas[0..u64(s.area_count)];
+    let jumps = s.jumps[0..u64(s.jump_count)];
+    if (old != null && was != null)
+    {
+        var boxes: [1024]nav.Box = undefined;
+        let n = differences(was, s, boxes[..]);
+        if (n != nav.NONE)
+        {
+            return nav.build_from(
+                arena,
+                from[..],
+                s.settings,
+                areas,
+                jumps,
+                pool,
+                old,
+                boxes[0..u64(n)],
+            );
+        }
+    }
+    return nav.build(arena, from[..], s.settings, areas, jumps, pool);
+}
+
+// The scene's navmesh, on this thread and `pool`'s: what a game calls when it starts.
+pub fn mesh_of(
+    arena: *mem.Arena,
+    w: *const scene.World,
+    models: *const authoring.Models,
+    settings: nav.Settings,
+    pool: *cpu.Pool,
+) -> nav.Nav
+{
+    var temp = mem.arena_reserve(u64(16) << 30);
+    defer mem.arena_release(&temp);
+    var shapes = make_shapes(&temp);
+    defer free_shapes(&shapes);
+    let s = survey(&temp, w, models, &shapes, settings);
+    return build(arena, &s, pool, null, null);
+}
+
+// The entity a door, area or link is of opens or shuts, in the scene and in the mesh.
+pub fn open(n: *nav.Nav, w: *scene.World, e: scene.Entity, is_open: bool)
+{
+    if (!scene.has_nav_of(w, e)) { return; }
+    w.navs[e.index].open = is_open;
+    nav.set_open(n, e.index, is_open);
+}

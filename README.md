@@ -44,6 +44,13 @@ coarse for; `samples/grass` is a dense field to judge and time them with.
 of boxes, spheres and capsules stack, tumble and sleep, with the same result at every
 thread count. [Tumble](samples/games/tumble/README.md) is the sample; the README has the times against Jolt Physics.
 
+## Navigation
+
+[eng.nav](eng/nav/README.md) makes a navmesh from a scene's colliders by itself, finds paths and
+drops, jumps and ladders over it, and keeps it up to date while the scene is edited or crates
+are pushed about. The editor draws it (N) and tests a path between two clicks; tools ask `find_path`
+whether a player can reach a place.
+
 ## Multiplayer
 
 In progress: a game splits into a server and clients that share one contract

@@ -1,0 +1,166 @@
+// eng.nav.authoring: a navmesh that follows a scene while it is edited.
+//
+// A host keeps a Keeper and calls `keep` once a frame. Some time after the
+// scene last changed, the caller's thread reads what the scene has (survey)
+// and another makes the mesh, only the tiles that are not as they were. The
+// old mesh stays until the new one is done.
+//
+// For editors and tools. A game makes its mesh when it starts (mesh_of), and
+// what changes in play are obstacles (eng.nav.add_obstacle).
+
+import std.cpu;
+import std.mem;
+import std.time;
+import eng.collision.authoring;
+import eng.nav;
+import eng.scene;
+
+const STILL: f32 = 0.2;   // seconds without a change: not in every frame of a drag
+
+struct Side
+{
+    held: bool,
+    arena: mem.Arena,
+    survey: Survey,
+    mesh: nav.Nav,
+}
+
+pub struct Keeper
+{
+    begun: bool,
+    arena: mem.Arena,
+    shapes: Shapes,
+    pool: cpu.Pool,   // its own: hosts use theirs meanwhile
+    sides: [2]Side,   // the mesh there is, and the one being made
+    now: u32,
+    settings: nav.Settings,
+    stamp: u32,       // what the scene's stamp was when it was last read
+    asked: u32,
+    has_stamp: bool,
+    still: f32,
+    working: bool,
+    done: u32,        // atomic: the thread is through
+    thread: cpu.Thread,
+    version: u32,     // goes up with every new mesh
+    took_ns: u64,     // the last one, survey and all
+    survey_ns: u64,   // of that, on the caller's thread
+}
+
+fn work(k: *Keeper)
+{
+    let s = &k.sides[1 - k.now];
+    let o = &k.sides[k.now];
+    let had = o.held && o.mesh.built;
+    if (had)
+    {
+        s.mesh = build(&s.arena, &s.survey, &k.pool, &o.mesh, &o.survey);
+    }
+    else
+    {
+        s.mesh = build(&s.arena, &s.survey, &k.pool, null, null);
+    }
+    cpu.atomic_store(&k.done, 1, .release);
+}
+
+fn begin(k: *Keeper, threads: u32)
+{
+    if (k.begun) { return; }
+    k.begun = true;
+    k.arena = mem.arena_reserve(u64(1) << 30);
+    k.shapes = make_shapes(&k.arena);
+    k.pool = cpu.create_pool(&k.arena, { threads = threads });
+}
+
+fn drop_side(s: *Side)
+{
+    if (s.held) { mem.arena_release(&s.arena); }
+    s.held = false;
+    s.mesh = nav.Nav{ .. };
+}
+
+fn finish(k: *Keeper)
+{
+    cpu.join(k.thread);
+    k.working = false;
+    drop_side(&k.sides[k.now]);
+    k.now = 1 - k.now;
+    k.version += 1;
+}
+
+fn start(k: *Keeper, w: *const scene.World, models: *const authoring.Models)
+{
+    let from = time.now_ns();
+    let s = &k.sides[1 - k.now];
+    drop_side(s);
+    s.arena = mem.arena_reserve(u64(16) << 30);
+    s.held = true;
+    s.survey = survey(&s.arena, w, models, &k.shapes, k.settings);
+    k.survey_ns = time.now_ns() - from;
+    cpu.atomic_store(&k.done, 0, .release);
+    k.working = true;
+    k.thread = cpu.spawn(&s.arena, work, k);
+}
+
+// Once a frame. `stamp` changes when the scene may have. Returns true in the frame a new mesh
+// is there.
+pub fn keep(
+    k: *Keeper,
+    w: *const scene.World,
+    models: *const authoring.Models,
+    stamp: u32,
+    dt: f32,
+) -> bool
+{
+    begin(k, 4);
+    var fresh = false;
+    if (k.working && cpu.atomic_load(&k.done, .acquire) != 0)
+    {
+        finish(k);
+        k.took_ns = k.survey_ns + k.sides[k.now].mesh.stats.build_ns;
+        fresh = true;
+    }
+    k.still = select(k.has_stamp && k.asked == stamp, k.still + dt, 0.0);
+    k.asked = stamp;
+    let changed = !k.has_stamp || k.stamp != stamp;
+    if (!k.working && changed && (k.still >= STILL || k.version == 0))
+    {
+        k.stamp = stamp;
+        k.has_stamp = true;
+        start(k, w, models);
+    }
+    k.has_stamp = true;
+    return fresh;
+}
+
+// The mesh as of now, waiting for it: for tools.
+pub fn keep_now(k: *Keeper, w: *const scene.World, models: *const authoring.Models, stamp: u32)
+{
+    begin(k, 4);
+    if (k.working) { finish(k); }
+    if (k.version == 0 || k.stamp != stamp)
+    {
+        k.stamp = stamp;
+        k.asked = stamp;
+        k.has_stamp = true;
+        start(k, w, models);
+        finish(k);
+        k.took_ns = k.survey_ns + k.sides[k.now].mesh.stats.build_ns;
+    }
+}
+
+// The mesh there is; not built (Nav.built) when there is none yet, or no ground.
+pub fn mesh(k: *Keeper) -> *nav.Nav { return &k.sides[k.now].mesh; }
+
+// Colliders of the mesh whose model could not be read.
+pub fn missing(k: *const Keeper) -> u32 { return k.sides[k.now].survey.lost; }
+
+pub fn close(k: *Keeper)
+{
+    if (!k.begun) { return; }
+    if (k.working) { finish(k); }
+    drop_side(&k.sides[0]);
+    drop_side(&k.sides[1]);
+    free_shapes(&k.shapes);
+    mem.arena_release(&k.arena);
+    slice(k, 1)[0] = { .. };
+}
