@@ -8,7 +8,7 @@ water there is at a place. [eng.terrain.land](../terrain/README.md#rivers-and-st
 water.build(&arena, &desc, &field, 0.0);                // from rivers and outlines; again when they change
 let p = water.at_one(&w, time, place);                  // surface, depth, flow, slope, kind
 water.at_many(&w, time, places[..], points[..]);        // the same for many, to the bit
-if (water.near(&w, box_lo, box_hi)) { ... }             // cheap; false: no water in the box
+water.near(&w, box_lo, box_hi)                          // cheap: .none, .still or .moving water in a box
 ```
 
 ## What one says
@@ -23,15 +23,22 @@ level, so the outline may reach under the shore, and the land draws the shorelin
 when told to. With `deep` and without `dig`, that is the depth told in place of the land's: for a basin
 made of meshes.
 
-A river that ends in still water slows down before it.
+A river that ends in still water slows down before it and comes to its level.
 
 ## Asking
 
 `at_many` only reads: no allocation, no lock, no scratch, so any number of threads may ask at once. A
 point's answer depends on the point, the time and the water, never on the points asked with it or on
-how many lanes the processor has, so a replay and a server get the same water. Where two waters lie
-over each other, the highest one answers. `time` is the simulation's; until there are waves it
-changes nothing.
+how many lanes the processor has, so a replay and a server get the same water. `time` is the
+simulation's; until there are waves it changes nothing. A scene's water is `World.water`.
+
+Waters that meet run into each other: a river gives way to the bay or the river it is in toward its
+sides and its end, so height, depth and flow have no step there that would push a boat. Waters more
+than a meter apart in height lie over each other instead, and the highest answers. What is below
+`y - depth` is under the bed, and dry: a tunnel under a river.
+
+`near` never misses water, and says more than there is at times. A body on `.still` water may
+sleep; on `.moving` it may not. `revision` is another after each change.
 
 Depth is the land's height under the surface, looked up when asked: sculpting needs no call here.
 
@@ -50,4 +57,4 @@ inside or outside at once; only a cell that the outline cuts walks its edges.
 ## Tests
 
 `lane test eng/water` (half a minute): a river in its bed, over a fall and into a bay; many points at once
-against each alone; given depths; and one digest of every bit, the same at 4, 8, 16 and 64 lanes.
+against each alone; waters that meet, without a step; given depths; and one digest of every bit, the same at 4, 8, 16 and 64 lanes.
