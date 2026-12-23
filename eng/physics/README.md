@@ -110,6 +110,35 @@ across it, so a box slides over flat land without catching.
   half the body's inner radius counts as under the ground, as in a cave.
 - One friction for all of it (`ground_friction`), whatever its layers look like.
 
+## Water
+
+Bodies float, drift and sink in [eng.water](../water/README.md)'s lakes and rivers
+([float.lane](float.lane)). A scene's own water works by itself; without a scene:
+
+```lane
+physics.bind_water(&w, &rivers);                     // bodies wake when it is built again
+let part = physics.in_water(&w, crate);              // 0 to 1, as of its last step: for a splash
+```
+
+- **Lift** is the weight of the water displaced, at the middle of what is under the surface: a crate lies as
+  deep as its `density` says, turns over when it is top-heavy, and a raft goes down under a load.
+  Boxes, hulls and spheres are cut by the surface exactly, capsules within a few percent.
+- **Drag** is against the speed through the water, by the sides the body shows: a river takes
+  a log along, and a long one goes ahead easier than sideways. Half of the displaced water moves with
+  the body, so light things do not shoot out.
+- `BodyDesc.lift` and `water_drag` are factors on the two (1). `lift = 0`: it sinks.
+- **Large bodies** (more than 0.75 m from centre to corner) ask for the water at five places and
+  take the plane and the eddy through them; smaller ones ask at their centre.
+- It works in any density: a cube of half the water's floats on an edge, as real ones do.
+- **What it costs**, 4,000 bodies afloat and awake on a lake, all apart, on a PC 17% busy with
+  other programs (`collision_bench float`; 23 December 2026):
+
+| | water, a body, 1 thread | whole step, 1 thread | whole step, 12 threads |
+|---|---:|---:|---:|
+| Boxes | 280 ns | 1.4 ms | 0.3 to 0.4 ms |
+| Spheres | 145 ns | 0.8 ms | 0.2 ms |
+| Capsules | 170 ns | 1.0 ms | 0.3 ms |
+
 ## Joints
 
 ```lane
@@ -150,6 +179,7 @@ if (physics.joint_force(&w, j) > 5000.0) { physics.remove_joint(&w, j); }   // i
 | pairs | Each body has a box fattened by a margin and its motion. One that left its box looks for new pairs in a hash grid; the rest keep theirs | [contacts.lane](contacts.lane), [grid.lane](grid.lane) |
 | narrow | Every near pair's manifold: a normal, up to 4 points and their depths. One kernel for each two kinds of shape, a gang at a time | [manifold.lane](manifold.lane) |
 | ground | The level's triangles near each body, met 8 at a time and merged into at most 4 patches a body. An edge inside a flat floor does not catch | [ground.lane](ground.lane), [level.lane](level.lane) |
+| water | Lift, drag and carried water of each body that is in some, once a step | [float.lane](float.lane) |
 | solve | 4 substeps (`substeps`; 2 are enough at 120 Hz): gravity, contacts, positions, contacts again without the push out of depth | [solve.lane](solve.lane) |
 | finish | New poses. A body that went more than half its own half width sweeps a ball against the level and what is fixed, and stops there | [bodies.lane](bodies.lane) |
 | sleep | Every 8 steps: a group of touching bodies that has been still for half a second leaves every list until something touches it | [sleep.lane](sleep.lane) |
@@ -262,6 +292,10 @@ Joints (ours / Jolt):
   model. Its centre of mass is that of its shape, as if solid throughout.
 - Queries (`cast`, `overlap`) test hulls one by one, not in lanes.
 - A body more than about 45 m across finds only the first 4096 triangles of 1 m terrain under it.
+- Water: a hull is solid, so an open boat is a closed one of a lower density. No lift from speed, no
+  waves made, no splash. A body does not shield another from the current. One that rests against
+  something in a river sleeps there; that has to change when the water gets waves.
+- Characters (`walk`) do not swim: they walk on the bed.
 - No rolling friction: a ball on a flat floor is stopped only by its damping.
 
 ## What comes next fits here
@@ -286,5 +320,6 @@ Joints (ours / Jolt):
 
 `lane test eng/physics`: falling, stacks, rolling and friction angles, bounce, fast bodies,
 inner edges, sleeping and waking, events, sensors and layers, queries, characters, joints (chains, doors,
-limits, motors, heavy loads), hulls, terrain (rest, slides, holes, digging, crushing), and the same
+limits, motors, heavy loads), hulls, terrain (rest, slides, holes, digging, crushing), water
+(what is under the surface, depth afloat, loads, bobbing, a river), and the same
 bits at every lane count, after `restore`, and whatever a crowded body does to the others.

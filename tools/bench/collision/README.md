@@ -36,3 +36,5 @@ simulation step. `run_dynamics.ps1` does all of it.
 - `collision_bench check` puts either engine's final poses into one world and measures depth,
   how far bodies went, and which fell through: one checker for both.
 - `compare_dynamics.py` writes the tables.
+- `collision_bench float` ([lane/floating.lane](lane/floating.lane)) needs no files: what 4,000
+  floating bodies cost a step, ours only.

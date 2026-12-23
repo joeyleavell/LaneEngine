@@ -209,6 +209,8 @@ scene.set_body(&w, e, b);                   // clamped; clear_body takes it off
   its own. `mass` 0 takes the mass from `density` and the collider's size.
 - **What cannot move:** a model's mesh collider (it can be `fixed`; its hull moves) and a body without a
   collider. The Inspector's Rigid body section says which.
+- **Water.** In a terrain's lakes and rivers bodies [float or sink](../physics/README.md#water) by
+  their density: 1000 kg/m3, the default, is water's own, so it hangs in it. Wood is about 600.
 - **The scene only stores it.** [eng.physics.stage](../physics/README.md#scenes-and-games) makes
   the bodies when Play starts and writes their places back; Stop restores the scene.
 - **Files.** `"body": { "kind": "dynamic", "density": 600, "friction": 0.6 }`; missing fields have
