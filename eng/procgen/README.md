@@ -349,7 +349,8 @@ The baker samples it on the grid (the recipe's SPMD batch on 8 threads), then:
 - `pg.either(a, b)` keeps each shape's material; `pg.without(a, d)` cuts one away.
 
 **Built recipes** (`pg.built_mesh`): an `fn` that emits triangles with a small library
-for low-poly architecture and props:
+for low-poly architecture and props (at most 16 million vertices or triangles: a recipe
+that makes more fails its bake and says so):
 
 | | |
 |---|---|
