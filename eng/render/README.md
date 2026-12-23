@@ -1299,6 +1299,9 @@ the picture for much of the way; single frames there are over 1.0.
 
 The scene for ray queries is not in these: 0.06 ms a frame in the two samples, nothing in a still Sponza.
 At High the effect holds 18 MB, beside that scene's own (21 MB for the mirror room).
+Outdoors, the terrain in that scene adds 0.03 to 0.05 ms for the light on hits and 35 MB in a still view,
+and 1.3 ms at the 95th percentile of a flight, in frames that build ground as the camera moves on
+([the ray scene](ray_scene/README.md)).
 
 For a stationary stability check, run
 `lane-out/sponza/sponza.exe --showroom --noise --view 0 --frames 32`.

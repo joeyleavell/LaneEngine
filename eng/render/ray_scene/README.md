@@ -97,6 +97,8 @@ are open, as they are drawn at that level.
 A hit reads the height samples and the ground's materials itself, nothing more is stored: two materials
 blended as `ground_fs` does, or the far map where the ray's cone is wide.
 
+![Metal in samples/outdoor: rays pass through the ground (left), and meet it (right)](terrain.jpg)
+
 **Builds are batched** (`together.lane`). `std.gpu` records one build a call, and the driver runs those one
 after another: Sponza took 31.6 ms in one frame that way, and takes 2.8 ms with its builds in one call.
 
@@ -113,6 +115,22 @@ RX 7900 XTX, medians, GPU time of the `ray scene` pass:
 | 100 characters (400 skinned meshes, 372,000 triangles), all moving | 0.72 ms, 1.08 at most | 142 MiB |
 | 1,000 characters (4,000 skinned meshes, 3.7 million triangles), all moving | 6.9 ms, 7.8 at most | 796 MiB |
 
+The terrain, in `samples/outdoor` with `--mirrors --reflections rays` at 2560x1440: GPU ms, the lowest
+median of three runs in turn, on a GPU that other programs used too:
+
+| | Without it (`--ray-ground 0`) | With it | And a brush at work every frame |
+|---|---|---|---|
+| `ray scene`, camera still | 0.001 | 0.001 | 0.050 to 0.066 |
+| `ray scene`, on a 40 s flight: median, 95% | 0.001, 0.002 | 0.001, 1.32 | 0.002, 1.41 |
+| Light on what reflections hit, meadow and path | 0.039, 0.019 | 0.084, 0.050 | 0.084, 0.051 |
+| Whole frame, on the flight | 4.68 | 4.91 | 5.00 |
+
+The reflections' rays themselves take 0.3 to 0.5 ms there with and without it, too noisy to tell apart.
+The CPU's median is 0.1 ms higher on the flight, and 0.2 while a brush is at work. Some 90 to 240 chunks
+of 2,304 triangles each are in the scene. Memory: 17 MB without the terrain, 52 MB with it once builds have
+rested for 240 frames, 80 while they go on, and up to 147 on the flight: the pool's blocks double in size
+and are kept, and a camera that jumps has the chunks of both places for a while.
+
 Off: no pass, 0 bytes, and the G-buffer takes what it did (0.374 ms in Sponza, the same image bit for
 bit). A build costs about 0.3 ms and 9 ns a triangle.
 
@@ -120,6 +138,7 @@ bit). A build costs about 0.3 ms and 9 ns a triangle.
 lane-out\culling\culling.exe --headless --bench --objects 10000 --rays
 lane-out\sponza\sponza.exe --bench --1440p --view 0 --rays [--ray-budget N]
 lane-out\character\character.exe --bench --rays
+lane-out\outdoor\outdoor.exe --bench --mirrors --reflections rays [--ray-ground N] [--edit]
 lane-out\sponza\sponza.exe --shot FILE --view-mode 33 [--no-lod]   (debug.ViewMode.ray_error)
 ```
 
