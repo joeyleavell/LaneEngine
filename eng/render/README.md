@@ -580,8 +580,8 @@ ripples spread a pixel; calm water mirrors sharply. The sun and lamps glint on i
 **Rivers** are ribbons, two triangles a stretch, drawn by the same shading (`river_fs`). A corner knows how the water
 flows there, how steep it is and how far the bank is. The flow carries ripples of its own, up to
 three layers, each in two sets that take turns so that none is stretched for long (Max and Becker 1996).
-The faster and steeper, the rougher; then foam, which on a fall becomes streaks. Where a river digs, its ribbon
-goes a meter into the banks, which hide its edge. Where it ends in still water it takes on that water's
+The faster and steeper, the rougher; then foam, which on a fall becomes streaks, and churns where it
+lands. A fall frays at its sides. Where a river digs, its ribbon goes a meter into the banks, which hide its edge. Where it ends in still water it takes on that water's
 looks, at its sides first, so that the join does not show, up to a mouth of 260 m.
 
 **Its looks** are the scene's, per water: `color`, `clear` (meters one sees into it), `ripple`, `foam`. Quality has only
@@ -596,14 +596,22 @@ the median of 120 frames, and the worst.
 | The brook, with its lower fall | 0.11, 0.36 | 0.14, 0.18 | 0.14, 0.54 | 0.16, 0.20 | 0.40 |
 | The high fall and the brook | 0.09, 0.18 | 0.10, 0.30 | 0.10, 0.16 | 0.11, 0.16 | |
 | A river 240 m wide in the lake's place | 0.33, 0.52 | 0.48, 0.54 | 0.60, 0.62 | 0.81, 1.24 | as the lake's |
+| 6 m from the high fall, in its mist | 0.22, 0.69 | 0.28, 0.31 | 0.32, 0.36 | 0.38, 0.54 | with its spray 0.70 at High |
+| and its spray | 0.14, 0.78 | 0.14, 0.16 | 0.24, 0.29 | 0.24, 0.62 | |
+
+The spray is [eng.particles](../particles/README.md)' passes. They run wherever a land with a fall is drawn, the fall in
+view or not: 0.05 ms at High and Ultra, 0.10 at Medium and Low, where sprites are drawn at half size.
 
 Over budget: a river that fills half the picture at Low, by 0.03. The worst frames are single ones, and
 some hold a wait for other programs on the same GPU.
 Water that is in the picture's sides but behind a hill costs the copy, 0.05; none in view, 0.007 or less.
-CPU: 0.009 ms a frame. GPU memory at 1440p: 23.9 MB, of 24, and 0.1 MB more for each km of river.
+CPU: 0.009 ms a frame, of 0.02. GPU memory at 1440p: 23.9 MB, of 24, and 0.1 MB more for each km of river.
+Falls take both over budget in a scene that has no other particles: their passes are 0.03 to 0.04 ms more of
+CPU, and the pool that all effects of a scene share is 19 MB.
 
-**What it does not do yet.** No waves: the surface is flat, only its light ripples, and a fall has no spray and no foam where it lands. From below it is drawn as from
-above, with no fog of water around the camera. A mirrored thing that is not in the picture is missing, most
+**What it does not do yet.** No waves: the surface is flat, only its light ripples. A fall's sheet follows the rock and
+does not arc free of it, and its mist does not drift in the scene's wind. From below it is drawn as from above,
+with no fog of water around the camera. A mirrored thing that is not in the picture is missing, most
 seen at the picture's sides. While the camera moves, mirrored trees are a little grainy in rippled water. Path-traced pictures, voxel GI and ray-traced reflections have no water, and
 nothing under it is lit in moving patterns.
 

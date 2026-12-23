@@ -226,8 +226,8 @@ nothing. A missing file, or one that does not read, is reported once with the re
 The host's side is `ParticleHost`, the same in the editor and in [eng.player](../player/README.md):
 `particle_frame` (once a frame, after `pose`) keeps the scene's [particle
 emitters](../scene/README.md#particle-emitters) at their entities and moves everything on by the
-frame's seconds, `effects_changed` reads changed files again, and `append_particle_stats` is
-`game_state`'s `particles`.
+frame's seconds, and runs the [spray of a land's falls](../water/README.md#falls). `effects_changed`
+reads changed files again, and `append_particle_stats` is `game_state`'s `particles`.
 
 ## Animation
 

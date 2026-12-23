@@ -36,8 +36,19 @@ bed is lower, but builds nothing up: no banks run out into a lake.
 How fast it runs follows from its slope: 0.25 m/s where it is level, 1.8 at a tenth, at most 8, measured along its
 surface, all times the river's `speed`.
 
+## Falls
+
+A drop of 1 m or more that is steeper than a half is a fall: `Water.falls` has the lip, the foot, the way, the
+width and the drop of each, up to 32. Under it the water is churned for a few widths (`Station.churn`).
+
 A fall's bed is 0.35 m under its water measured across the fall, so `depth`, which is straight down, says more the
-steeper it is.
+steeper it is. Where it lands the bed is dug back by a land sample and a half, or the ground, straight from one
+sample to the next, would stand in the water.
+
+`eng.water.spray` runs mist and drops at the foot of each by [eng.particles](../particles/README.md), as wide
+as the fall and livelier the higher it is. The editor and the player do this themselves (`game.ParticleHost`);
+nobody has to place an effect. Another program calls `spray.follow(&state, &system, &water)`, again
+whenever the water may have changed.
 
 ## Asking
 
@@ -77,9 +88,13 @@ sample, `--ask-water`; other work ran on the machine at the time):
 | `query.lane` | `at_many`, `at_one`, `point_at` (in spmd code), `near` |
 | `search.lane` | The stretches of river near a point |
 | `cover.lane` | Triangles over an outline and a river's two sides, to draw them |
+| `falls.lane` | Where the falls are, and the churned water under them |
+| `spray/` | Their mist and drops (`eng.water.spray`) |
 | `lay.lane` | Digging beds and banks into a field, and painting them |
 
 ## Tests
 
 `lane test eng/water` (half a minute): a river in its bed, over a fall and into a bay; many points at once
-against each alone; waters that meet, without a step; nothing built up in still water; given depths; and one digest of every bit, the same at 4, 8, 16 and 64 lanes.
+against each alone; waters that meet, without a step;
+nothing built up in still water; falls, each once; given depths; and one digest of every bit, the same
+at 4, 8, 16 and 64 lanes.
