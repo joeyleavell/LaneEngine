@@ -26,6 +26,7 @@ A game with a scene does not start here but at [the scene's bodies](#scenes-and-
 | Moving them | `push`, `push_centre`, `twist` (impulses); `add_force`, `add_torque` (one step long); `set_velocity`, `set_spin`, `place`, `move_to`, `wake` |
 | Layers | `layers` is what a body is, `mask` what it touches; both must want the other |
 | Sensors | `sensor = true`: events, no push |
+| Joints | `add_joint` with `point`, `hinge`, `rod` or `rope`: see [Joints](#joints) |
 | Events | `events(w)`: `begin` with point, normal and speed; `end`. In a fixed order, valid until the next step |
 | Queries | `cast` (a ray or a moving shape, the first body), `overlap` (all bodies in a shape). The level's own queries are eng.collision's |
 | Characters | [character.lane](character.lane): `walk` is eng.collision's controller among bodies too: it stands on them, rides them, pushes them with at most `strength` newtons and weighs on them |
@@ -43,6 +44,7 @@ stage.build(&s.stage, w, game.physics_options(s.support));   // configure: the l
 stage.step(&s.stage, gameplay.DT);                           // step
 stage.pose(&s.stage, w, s.alpha);                            // pose: between the last two steps
 let crate = stage.body_of(&s.stage, entity);                 // for push, velocities, events
+let hinge = stage.joint_of(&s.stage, door_hinge);            // for its motor, limits, angle, force
 ```
 
 `s.stage.world` is the `World`, and a body's or hit's `owner` its entity's slot. `move_entity`
@@ -55,6 +57,33 @@ threads and the models that mesh colliders need.
 A project without a game needs none of it: its bodies move in Play and in the player by
 themselves ([eng/game/bodies.lane](../game/bodies.lane)).
 [Tumble](../../samples/games/tumble/README.md) is a game with all of it.
+
+## Joints
+
+```lane
+var d = physics.hinge(door, frame, at, f32x3(0.0, 1.0, 0.0));   // frame: NO_BODY is the world
+d.low = -1.7;                                                   // radians from this pose
+d.high = 1.7;
+let j = physics.add_joint(&w, d);
+physics.set_motor(&w, j, 2.0, 50.0);                            // rad/s, at most 50 N m
+if (physics.joint_force(&w, j) > 5000.0) { physics.remove_joint(&w, j); }   // it breaks
+```
+
+| | |
+|---|---|
+| `point` | A point of one stays on a point of the other. `swing` limits how far the axle leans, `low` and `high` the twist about it: a ragdoll's shoulder |
+| `hinge` | And they turn about the axle only, within `low` and `high`, with a motor. A motor of speed 0 is a brake |
+| `rod`, `rope` | Two points keep their distance, or get no farther apart |
+| Read | `joint_position` (the angle, or the distance), `joint_force` (newtons) |
+
+- The two bodies leave each other alone unless `collide` is set. One that is removed takes its joints
+  with it, and touching one wakes what hangs on it.
+- A joint takes a colour from the contacts' colouring and is solved in blocks of 8 of its kind ahead
+  of its colour's contacts, so joints run on the same threads and give the same bits
+  ([joints.lane](joints.lane), [joint_solve.lane](joint_solve.lane)).
+- Heavy things on light chains hold: 500 to 1 is tested. A joint under a load it cannot carry
+  gives, up to centimetres, and comes back.
+- `Desc.joints` is the room for them; `stats.joints_lost` counts those that found none.
 
 ## How a step goes
 
@@ -140,18 +169,15 @@ Where the bodies were left (one checker for both; ours / Jolt):
 - At most 1024 level triangles touched by one body and 4 surfaces at once; more are dropped,
   the shallowest first. `stats.dropped` counts pairs lost to full tables (`Desc.contacts`,
   `Desc.triangles`).
-- No joints, convex hulls, compound bodies or moving meshes yet. One shape a body, its centre of
+- No convex hulls, compound bodies or moving meshes yet. One shape a body, its centre of
   mass in the middle.
 - No rolling friction: a ball on a flat floor is stopped only by its damping.
 
 ## What comes next fits here
 
-**Joints.** A joint is a constraint between two bodies like a contact: it takes a colour from the
-same colouring, warm starts from its own row, and is solved in blocks of 8 of its kind before the
-contacts of its colour. It needs a table of joints with stable handles (as bodies have), a
-row a kind (point, hinge, distance, then limits and motors), its two bodies left out of each
-other's pairs, and an edge in the islands of `sleep.lane`. Ragdolls are capsules and point joints
-with limits; vehicles are casts and `add_force`, or joints with motors.
+**Ragdolls and vehicles.** Ragdolls are capsules, point joints with limits and hinges (the benchmark
+has 300 of them); what is missing is making one from a character's skeleton and handing the pose
+over. Vehicles are casts and `add_force`, or joints with motors.
 
 **Convex hulls.** `ShapeKind` and the lists a kind (`KINDS`) are where one goes in, with kernels
 of its own against each other kind.
@@ -173,5 +199,6 @@ of its own against each other kind.
 ## Tests
 
 `lane test eng/physics`: falling, stacks, rolling and friction angles, bounce, fast bodies,
-inner edges, sleeping and waking, events, sensors and layers, queries, characters, and the same
+inner edges, sleeping and waking, events, sensors and layers, queries, characters, joints (chains, doors,
+limits, motors, heavy loads), and the same
 bits at every lane count, after `restore`, and whatever a crowded body does to the others.

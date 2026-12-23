@@ -109,6 +109,11 @@ in step.
   (kg; 0: from `density`), `density`, `friction`, `restitution`, `gravity`, `linear_damping`,
   `angular_damping` and `asleep`. `play_step` moves them, in a project without a game too;
   `get_entity` then gives their places, and `stop` puts them back.
+- **Joints:** the built-in component `"joint"` on an entity under a rigid body holds that body to
+  another ([how](../../eng/scene/README.md#joints)): fields `kind` (point, hinge, distance), `to` (the
+  other entity's name; empty: the world), `low` and `high` (degrees about its Y axis; for distance
+  metres, -1: as placed), `swing`, `speed` and `torque` (a hinge's motor), `collide`. `get_entity`
+  gives its `problem` when it does nothing.
 - **Sound:** sound emitters are the built-in component `"sound"` of `set_component` and
   `remove_component`: fields `sound` (a `.wav` of the project, e.g.
   `assets/sounds/hum.wav`), `volume`, `pitch`, `loop`, `autoplay` (starts with Play),

@@ -8,7 +8,8 @@
 // build makes everything anew in memory of the stage's own, so it can be
 // called again and again (Play, Stop, Play). Visible entities with a collider
 // and no body are the level; with a body they are bodies. The owner of both
-// is the entity's slot (scene.entity_at). A trigger is a sensor.
+// is the entity's slot (scene.entity_at). A trigger is a sensor. The scene's
+// joints (joint.lane) hold bodies to each other or to the level.
 //
 // pose writes what moved back into the scene, between the last two steps, so
 // that it looks smooth at any frame rate. The steps never read it.
@@ -26,7 +27,7 @@ pub struct Options
 {
     gravity: f32 = 9.81,        // m/s2, down
     substeps: u32 = 2,          // solver steps a step: 2 at 120 Hz, 4 at 60 Hz
-    more: u32 = 64,             // room for bodies the game adds itself
+    more: u32 = 64,             // room for bodies the game adds itself, and joints
     models: authoring.Models,   // for mesh colliders on models
     pool: *cpu.Pool = null,     // threads to step with (physics.make_pool); null: one
     threads: u32 = 1,
@@ -56,12 +57,14 @@ pub struct Stage
     held: bool,
     world: physics.World,
     level: collision.Level,
-    bodies: []physics.Body,   // by entity slot
-    movers: []Mover,          // parents before children
+    bodies: []physics.Body,    // by entity slot
+    joints: []physics.Joint,   // by entity slot
+    movers: []Mover,           // parents before children
     count: u32,
-    marked: []u8,             // see `mark`
+    marked: []u8,              // see `mark`
     mark_size: u64,
-    skipped: u32,             // bodies and mesh colliders left out: see `problem`
+    skipped: u32,              // bodies and mesh colliders left out: see `problem`
+    loose: u32,                // joints left out
 }
 
 // Gives the stage's memory back.
@@ -104,16 +107,33 @@ pub fn build(s: *Stage, w: *const scene.World, o: Options)
     room += scene.collider_count(w);
     s.world = physics.make(
         &s.arena,
-        { bodies = room, gravity = f32x3(0.0, -o.gravity, 0.0), substeps = o.substeps, .. },
+        {
+            bodies = room,
+            joints = scene.joint_count(w) + o.more,
+            gravity = f32x3(0.0, -o.gravity, 0.0),
+            substeps = o.substeps,
+            ..
+        },
     );
     if (o.pool != null) { physics.use_pool(&s.world, o.pool, o.threads); }
     physics.bind_level(&s.world, &s.arena, &s.level);
     s.bodies = mem.alloc(&s.arena, physics.Body, u64(w.cap));
-    for (i in 0..w.cap) { s.bodies[i] = physics.NO_BODY; }
+    s.joints = mem.alloc(&s.arena, physics.Joint, u64(w.cap));
+    for (i in 0..w.cap)
+    {
+        s.bodies[i] = physics.NO_BODY;
+        s.joints[i] = physics.NO_JOINT;
+    }
+    s.loose = 0;
     s.movers = mem.alloc(&s.arena, Mover, u64(scene.collider_count(w)) + 1);
     s.count = 0;
+    var frames = bits.create(&s.arena, w.cap);
+    scene.joint_frames(w, &frames);
     var it = bits.iter_and(&w.has_collider, &w.world_visible);
-    while (bits.next(&it)) { add_entity(s, w, scene.entity_at(w, it.index)); }
+    while (bits.next(&it))
+    {
+        add_entity(s, w, scene.entity_at(w, it.index), bits.get(&frames, it.index));
+    }
     // Bodies without a shape.
     var all = bits.iter_and(&w.has_body, &w.world_visible);
     while (bits.next(&all))
@@ -121,13 +141,59 @@ pub fn build(s: *Stage, w: *const scene.World, o: Options)
         if (!bits.get(&w.has_collider, all.index)) { s.skipped += 1; }
     }
     sort_movers(s);
+    var held = bits.iter_and(&w.has_joint, &w.world_visible);
+    while (bits.next(&held)) { join_entity(s, w, scene.entity_at(w, held.index)); }
 }
 
-fn add_entity(s: *Stage, w: *const scene.World, e: scene.Entity)
+const RADIANS: f32 = 3.14159265 / 180.0;
+
+// Joins what e's joint names, where it is now.
+fn join_entity(s: *Stage, w: *const scene.World, e: scene.Entity)
+{
+    if (len(scene.joint_problem(w, e)) > 0) { s.loose += 1; return; }
+    let j = scene.joint_of(w, e);
+    let other = scene.joint_other(w, e);
+    let b = scene.body_above(w, other);
+    var d = physics.JointDesc{ .. };
+    d.a = body_of(s, scene.body_above(w, e));
+    // (what has no body may still be a frame; a model's mesh is the level's: the world)
+    d.b = body_of(s, select(scene.is_valid(b), b, other));
+    let gone = physics.same(d.b, physics.NO_BODY) && scene.is_valid(b);
+    if (gone && scene.body_of(w, b).kind != .fixed) { s.loose += 1; return; }
+    let t = scene.world_transform(w, e);
+    d.at = t.position;
+    d.at_b = t.position;
+    d.axle = scene.quat_rotate(t.rotation, f32x3(0.0, 1.0, 0.0));
+    d.collide = j.collide;
+    d.low = j.low * RADIANS;
+    d.high = j.high * RADIANS;
+    d.swing = j.swing * RADIANS;
+    if (j.kind == .hinge)
+    {
+        d.kind = .hinge;
+        d.speed = j.speed * RADIANS;
+        d.torque = j.torque;
+    }
+    else if (j.kind == .distance)
+    {
+        d.kind = .distance;
+        d.at_b = scene.world_transform(w, other).position;
+        let there = length(d.at_b - d.at);
+        d.low = select(j.low < 0.0, there, j.low);
+        d.high = select(j.high < 0.0, there, j.high);
+        d.low = min(d.low, d.high);
+    }
+    let id = physics.add_joint(&s.world, d);
+    if (bitcast(u32, id) == bitcast(u32, physics.NO_JOINT)) { s.loose += 1; }
+    s.joints[e.index] = id;
+}
+
+// `frame`: a joint names it, so it is a body, standing still.
+fn add_entity(s: *Stage, w: *const scene.World, e: scene.Entity, frame: bool)
 {
     let c = scene.collider_of(w, e);
     let has = scene.has_body_of(w, e);
-    if (!has && !c.trigger) { return; }   // the level's
+    if (!has && !c.trigger && !frame) { return; }   // the level's
     let b = scene.body_of(w, e);
     var p = scene.place_collider(w, e);
     if (p.shape == .mesh && !authoring.builtin_shape(w, e, &p))
@@ -208,7 +274,11 @@ fn sort_movers(s: *Stage)
 // What was left out, for a person; "" when nothing was.
 pub fn problem(s: *const Stage) -> []const u8
 {
-    if (s.skipped == 0) { return ""; }
+    if (s.skipped == 0 && s.loose == 0) { return ""; }
+    if (s.skipped == 0)
+    {
+        return "Some joints are left out: the Inspector says what each needs";
+    }
     return "Some bodies are left out: a body needs a collider, and a model's mesh cannot move";
 }
 
@@ -236,6 +306,13 @@ pub fn body_of(s: *const Stage, e: scene.Entity) -> physics.Body
 {
     if (!s.held || u64(e.index) >= len(s.bodies)) { return physics.NO_BODY; }
     return s.bodies[e.index];
+}
+
+// The entity's joint, NO_JOINT when it has none: for motors, limits, or to break it.
+pub fn joint_of(s: *const Stage, e: scene.Entity) -> physics.Joint
+{
+    if (!s.held || u64(e.index) >= len(s.joints)) { return physics.NO_JOINT; }
+    return s.joints[e.index];
 }
 
 fn mover_of(s: *const Stage, e: scene.Entity) -> u32

@@ -187,6 +187,33 @@ scene.set_body(&w, e, b);                   // clamped; clear_body takes it off
   their defaults, `mass` is written when it is set. Prefab overrides, snapshots, undo and
   duplicates treat it as they do a collider.
 
+## Joints
+
+```lane
+var j = scene.default_joint(.hinge);        // .point, .hinge, .distance
+scene.aim_joint(&j, "Frame");               // the other entity, by name; none: the world
+j.low = -100.0;
+j.high = 100.0;
+scene.set_joint(&w, hinge, j);              // clamped; clear_joint takes it off
+```
+
+- **The component** (`joint.lane`) goes on an entity of its own under a rigid body, as `Hinge` under
+  `Door`: it joins the body it is on or under (`body_above`) to the one its `to` names. The entity's
+  place is where the two meet and its Y axis the axle, so the gizmos set a joint up. A body can
+  have any number.
+- **Kinds.** `point`: the two share the point; `swing` is how far the axle may lean, `low` and
+  `high` how far they twist. `hinge`: they turn about the axle only, from `low` to `high`, with a motor
+  (`speed`, and `torque`, the most it uses). `distance`: the joint's place stays between `low` and `high`
+  metres from the entity `to` names; -1 is the distance they are placed at, and `low` 0 makes a rope.
+  Angles are in degrees from the placed pose; -180 to 180 is free.
+- **`to` is a name**, looked for beside the joint first and then farther up, so a copy of a whole
+  door hangs on its own frame. What it names needs no body: a frame that is only a collider holds still
+  and the door passes through it. A model's mesh holds too, but the two touch.
+- **The two bodies do not touch each other** unless `collide` is set. `joint_problem` says why a joint
+  does nothing, as the Inspector does.
+- **Files.** `"joint": { "kind": "hinge", "to": "Frame", "low": -100, "high": 100 }`. Prefab
+  overrides, snapshots, undo and duplicates treat it as they do a body.
+
 ## Sound emitters
 
 ```lane

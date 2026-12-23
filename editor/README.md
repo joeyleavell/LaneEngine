@@ -303,6 +303,10 @@ duplicate or delete is one undo step.
   Restitution, Gravity, damping, Start asleep, and why a body cannot move). `commands_body.lane`:
   `set_component "body"` for tools. Play in a project without a game moves its scene's bodies
   (`load_bodies` in `play.lane` builds and loads [tools/bodies](../tools/bodies/README.md)).
+- `panel_joint.lane`: the Inspector's Joint section (Point, Hinge, Distance, Joined to, its limits and
+  motor, and why a joint does nothing). `commands_joint.lane`: `set_component "joint"` for tools. The
+  eye menu's Colliders draws joints too: lines to what each joins, a hinge's axle, red when it does
+  nothing.
 - `bones.lane`: the Inspector's Attachment section: Character puts the selected entity under a
   character, where it is; Bone puts it on one of its bones (the first time, at the bone itself).
   Tools: `set_parent` with `bone`.
