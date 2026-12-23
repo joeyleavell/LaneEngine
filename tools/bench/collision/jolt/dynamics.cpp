@@ -174,6 +174,29 @@ static void add_joints(PhysicsSystem &sys, const ScenarioD &s, const std::vector
             c.mPoint1 = c.mPoint2 = at;
             sys.AddConstraint(c.Create(*b, *a));
         }
+        else if (q.radius > 3.0f)
+        {
+            // A person's: a cone (2) or a bend (4), braked (+8) or driven to its first pose (+16).
+            bool driven = q.radius >= 16.0f, bend = q.radius == 12.0f || q.radius == 20.0f;
+            SwingTwistConstraintSettings c;
+            c.mPosition1 = c.mPosition2 = at;
+            c.mTwistAxis1 = c.mTwistAxis2 = axle;
+            c.mPlaneAxis1 = c.mPlaneAxis2 = side;
+            c.mNormalHalfConeAngle = c.mPlaneHalfConeAngle = bend ? 0.3f : q.half;
+            c.mTwistMinAngle = bend ? 0.0f : -q.half * 0.5f;
+            c.mTwistMaxAngle = bend ? q.half : q.half * 0.5f;
+            if (!driven) c.mMaxFrictionTorque = 3.0f;
+            // (critically damped; 20 / s)
+            c.mSwingMotorSettings = c.mTwistMotorSettings = MotorSettings(3.2f, 1.0f, 0.0f, 60.0f);
+            auto *k = static_cast<SwingTwistConstraint *>(c.Create(*b, *a));
+            if (driven)
+            {
+                k->SetSwingMotorState(EMotorState::Position);
+                k->SetTwistMotorState(EMotorState::Position);
+                k->SetTargetOrientationCS(Quat::sIdentity());
+            }
+            sys.AddConstraint(k);
+        }
         else if (q.radius == 2.0f)
         {
             SwingTwistConstraintSettings c;

@@ -25,7 +25,8 @@ simulation step. `run_dynamics.ps1` does all of it.
 - `collision_bench export-dynamics Sponza.glb dynamics.bin` writes the scenarios
   ([lane/dynamics_scenarios.lane](lane/dynamics_scenarios.lane)): piles of mixed shapes, stacks,
   a brick wall, a pyramid, bodies dropped into Sponza's triangles, 20,000 bodies of which
-  most sleep, chains, bridges and ragdolls of joints, convex hulls in a pile and in Sponza, and
+  most sleep, chains, bridges and ragdolls of joints, a hundred people of 16 bodies with
+  a person's limits falling limp (`people_1600`) and holding a pose (`driven_1600`), convex hulls in a pile and in Sponza, and
   bodies rolling over a terrain (Jolt's side: its height field shape).
 - `collision_bench dynamics` ([lane/dynamics.lane](lane/dynamics.lane)) and `jolt_dynamics`
   ([jolt/dynamics.cpp](jolt/dynamics.cpp)) step them on one thread, then on `--threads`.
