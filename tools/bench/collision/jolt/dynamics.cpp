@@ -23,6 +23,10 @@
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/GroupFilterTable.h>
+#include <Jolt/Physics/Constraints/HingeConstraint.h>
+#include <Jolt/Physics/Constraints/PointConstraint.h>
+#include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/RegisterTypes.h>
@@ -75,6 +79,66 @@ static RefConst<Shape> body_shape(const BodyD &b)
     if (b.kind == SPHERE) return new SphereShape(b.size.x);
     if (b.kind == BOX) return new BoxShape(Vec3(b.size.x, b.size.y, b.size.z));   // the default convex radius, 0.05
     return new CapsuleShape(b.size.y, b.size.x);
+}
+
+// A scenario's queries are joints (../lane/scenarios.lane): origin the point,
+// dir the axle, shape body a, max body b (-1: the world), radius the kind
+// (0 point, 1 hinge, 2 cone, 3 elbow), half the limit.
+static void add_joints(PhysicsSystem &sys, const ScenarioD &s, const std::vector<BodyID> &ids)
+{
+    BodyInterface &bi = sys.GetBodyInterfaceNoLock();
+    if (s.queries.empty()) return;
+    // Joined bodies do not touch each other: one filter for all, by a group a body.
+    static constexpr uint cMost = 64;
+    std::vector<uint32_t> first(ids.size()), sub(ids.size());
+    for (uint32_t i = 0; i < ids.size(); i++) first[i] = i;
+    for (const QueryD &q : s.queries) if (q.max >= 0.0f) first[q.shape] = first[(uint32_t)q.max];
+    std::vector<uint32_t> count(ids.size());
+    for (uint32_t i = 0; i < ids.size(); i++) sub[i] = count[first[i]]++;
+    std::vector<Ref<GroupFilterTable>> filters(ids.size());
+    for (const QueryD &q : s.queries)
+    {
+        if (q.max < 0.0f) continue;
+        uint32_t f = first[q.shape];
+        if (!filters[f]) filters[f] = new GroupFilterTable(cMost);
+        filters[f]->DisableCollision(sub[q.shape], sub[(uint32_t)q.max]);
+    }
+    for (uint32_t i = 0; i < ids.size(); i++)
+        if (filters[first[i]]) bi.SetCollisionGroup(ids[i], CollisionGroup(filters[first[i]], first[i], sub[i]));
+    for (const QueryD &q : s.queries)
+    {
+        Body *a = sys.GetBodyLockInterfaceNoLock().TryGetBody(ids[q.shape]);
+        Body *b = q.max >= 0.0f ? sys.GetBodyLockInterfaceNoLock().TryGetBody(ids[(uint32_t)q.max]) : &Body::sFixedToWorld;
+        RVec3 at(q.origin.x, q.origin.y, q.origin.z);
+        Vec3 axle = Vec3(q.dir.x, q.dir.y, q.dir.z).Normalized();
+        Vec3 side = axle.GetNormalizedPerpendicular();
+        if (q.radius == 0.0f)
+        {
+            PointConstraintSettings c;
+            c.mPoint1 = c.mPoint2 = at;
+            sys.AddConstraint(c.Create(*b, *a));
+        }
+        else if (q.radius == 2.0f)
+        {
+            SwingTwistConstraintSettings c;
+            c.mPosition1 = c.mPosition2 = at;
+            c.mTwistAxis1 = c.mTwistAxis2 = axle;
+            c.mPlaneAxis1 = c.mPlaneAxis2 = side;
+            c.mNormalHalfConeAngle = c.mPlaneHalfConeAngle = q.half;
+            c.mTwistMinAngle = -q.half * 0.5f;
+            c.mTwistMaxAngle = q.half * 0.5f;
+            sys.AddConstraint(c.Create(*b, *a));
+        }
+        else
+        {
+            HingeConstraintSettings c;
+            c.mPoint1 = c.mPoint2 = at;
+            c.mHingeAxis1 = c.mHingeAxis2 = axle;
+            c.mNormalAxis1 = c.mNormalAxis2 = side;
+            if (q.radius == 3.0f) { c.mLimitsMin = 0.0f; c.mLimitsMax = q.half; }
+            sys.AddConstraint(c.Create(*b, *a));
+        }
+    }
 }
 
 struct Run
@@ -133,6 +197,7 @@ static Run run(const ScenarioD &s, const Shape *sponza, JobSystem &js)
         BodyInterface::AddState st = bi.AddBodiesPrepare(v.data(), (int)v.size());
         bi.AddBodiesFinalize(v.data(), (int)v.size(), st, EActivation::Activate);
     }
+    add_joints(sys, s, ids);
     sys.OptimizeBroadPhase();
     for (uint32_t f = 0; f < s.frames; f++)
     {
