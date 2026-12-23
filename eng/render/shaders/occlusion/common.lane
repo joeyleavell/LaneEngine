@@ -1,0 +1,180 @@
+// eng.render.shaders.occlusion: which objects the view need not draw because
+// others hide them. Two passes, and never a late one: what the first pass's
+// guess drops wrongly, the second draws in the same frame.
+//
+//   first        every object: out of view, or covering no pixel's centre, or
+//                (a guess) behind the last frame's depth. The rest is drawn.
+//   plan         one workgroup: the frame's counts, and how much the passes
+//                below have to do (nothing at all if the guess dropped nothing)
+//   far_depth    the farthest depth of every 4 x 4 pixels and up, of what the
+//                first pass drew
+//   retest       what the guess dropped, against that: what is not behind it is
+//                drawn now
+//
+// (The frame's last depth is folded the same way for the next frame's guess, in
+// shaders/ao's depth pass, which reads the whole depth buffer anyway.)
+//
+// The second test decides alone what is not drawn, so it only errs one way: an
+// object's box (turned with it) is a little larger than its vertices, the
+// pixels it could cover are counted out to a tenth of a pixel more, and it is
+// hidden only where its nearest point is behind the farthest depth of them all.
+// The G-buffer keeps the strictly nearer depth, so nothing dropped could have
+// shown in any pixel.
+
+import eng.render.data;
+import eng.render.shaders.culling;
+import eng.render.shaders.picking;
+
+// The depth pyramid: level k has a texel per (4 << k) pixels a side, the
+// farthest (smallest: reverse Z) depth of them. Pixels past the target count as
+// nearest, so they hide nothing and spoil nothing.
+pub const LEVELS: u32 = 7;
+pub const TILE: u32 = 32;           // a workgroup's pixels a side: one texel of level 3
+pub const MAX_SIDE: u32 = 16384;    // the largest target, in pixels
+pub const MAX_TILES: u32 = (MAX_SIDE / TILE) * (MAX_SIDE / TILE);
+pub const FAR_PER_TILE: u32 = 88;   // floats: 64 + 16 + 4 + 1, and the levels above
+
+// What the passes keep on the GPU. `far` is as long as the target needs.
+pub struct State
+{
+    // dispatch arguments: far_depth's, its last levels', retest's and build_draws', scan's
+    tiles: u32x4,
+    top: u32x4,
+    rows: u32x4,
+    one: u32x4,
+    // per block of rows, by the first pass: out of view, covering no pixel, hidden by the guess
+    dropped: [culling.CULL_BLOCKS]u32x4,
+    far: [MAX_TILES * FAR_PER_TILE]f32,
+}
+
+pub fn tiles_of(size: u32x2) -> u32x2 { return (size + (TILE - 1)) / TILE; }
+
+// The bytes of a State for a target of `size` pixels.
+pub fn state_bytes(size: u32x2) -> u64
+{
+    let t = tiles_of(size);
+    return offset_of(State, far) + (u64(t.x) * u64(t.y) + 8) * u64(FAR_PER_TILE) * 4;
+}
+
+// Where level k starts in `far`, and its texels a row.
+pub fn level_width(tiles: u32, k: u32) -> u32
+{
+    if (k <= 3) { return tiles << (3 - k); }
+    return (tiles + (u32(1) << (k - 3)) - 1) >> (k - 3);
+}
+
+pub fn level_start(tiles: u32x2, k: u32) -> u32
+{
+    var at: u32 = 0;
+    for (i in 0..k) { at += level_width(tiles.x, i) * level_width(tiles.y, i); }
+    return at;
+}
+
+// A box on the screen.
+struct Shape
+{
+    lo: f32x2,    // pixels
+    hi: f32x2,
+    depth: f32,   // its nearest point's
+    cut: bool,    // part of it is nearer than the near plane: the rest means nothing
+}
+
+const SPILL: f32 = 0.1;       // pixels past a shape that rounding may still reach
+const NEARER: f32 = 1.0002;   // and how much nearer its depth may come out
+
+// Object o's box under matrix m; `jitter` in pixels.
+spmd fn shape_of(
+    m: uniform f32x4x4,
+    size: uniform u32x2,
+    jitter: uniform f32x2,
+    o: varying data.Object,
+    box: varying picking.Box,
+) -> varying Shape
+{
+    let half = (box.hi.xyz - box.lo.xyz) * 0.5;
+    // (a vertex rounds to the mesh's 21-bit grid, and again on its way to the screen)
+    let h = (half + length(half) * 1.0e-4 + 1.0e-6) * o.pos_scale.w;
+    let q = data.unpack_quat(o.rotation);
+    let c = m * f32x4(data.object_to_world(o, (box.lo.xyz + box.hi.xyz) * 0.5), 1.0);
+    let x = m * f32x4(data.rotate(q, f32x3(h.x, 0.0, 0.0)), 0.0);
+    let y = m * f32x4(data.rotate(q, f32x3(0.0, h.y, 0.0)), 0.0);
+    let z = m * f32x4(data.rotate(q, f32x3(0.0, 0.0, h.z)), 0.0);
+    var lo = f32x2(1.0e30);
+    var hi = f32x2(-1.0e30);
+    var depth: f32 = 0.0;
+    var cut = false;
+    for (k in 0..u32(8))
+    {
+        let sx: uniform f32 = select((k & 1) != 0, 1.0, -1.0);
+        let sy: uniform f32 = select((k & 2) != 0, 1.0, -1.0);
+        let sz: uniform f32 = select((k & 4) != 0, 1.0, -1.0);
+        let p = c + x * sx + y * sy + z * sz;
+        cut = cut || p.w <= 1.0e-6 || p.z >= p.w * 0.999;
+        let inv = 1.0 / max(p.w, 1.0e-6);
+        lo = min(lo, p.xy * inv);
+        hi = max(hi, p.xy * inv);
+        depth = max(depth, p.z * inv);
+    }
+    let s = f32x2(f32(size.x), f32(size.y));
+    var out: Shape = undefined;
+    out.lo = (lo * 0.5 + 0.5) * s + jitter - SPILL;
+    out.hi = (hi * 0.5 + 0.5) * s + jitter + SPILL;
+    out.depth = depth * NEARER;
+    out.cut = cut;
+    return out;
+}
+
+// The pixels whose centres a shape may cover: first and last, on the screen (last < first: none).
+spmd fn pixels_of(s: varying Shape, size: uniform u32x2) -> varying i32x4
+{
+    let w = f32(size.x);
+    let h = f32(size.y);
+    return i32x4(
+        i32(ceil(clamp(s.lo.x - 0.5, 0.0, w))),
+        i32(ceil(clamp(s.lo.y - 0.5, 0.0, h))),
+        i32(floor(clamp(s.hi.x - 0.5, -1.0, w - 1.0))),
+        i32(floor(clamp(s.hi.y - 0.5, -1.0, h - 1.0))),
+    );
+}
+
+// Whether the pyramid's depth is nearer than `depth` at all of `pixels`. At most 4 x 4 texels of
+// one level are read; what is too large for that is not hidden.
+spmd fn behind(
+    s: uniform *const State,
+    size: uniform u32x2,
+    pixels: varying i32x4,
+    depth: varying f32,
+) -> varying bool
+{
+    let tiles = tiles_of(size);
+    let x0 = bitcast(u32, max(pixels.x, 0));
+    let y0 = bitcast(u32, max(pixels.y, 0));
+    let x1 = bitcast(u32, max(pixels.z, 0));
+    let y1 = bitcast(u32, max(pixels.w, 0));
+    var level = LEVELS;
+    var start: u32 = 0;
+    var width: u32 = 0;
+    for (k in 0..LEVELS)
+    {
+        let shift = k + 2;
+        let fits = level == LEVELS
+            && (x1 >> shift) - (x0 >> shift) <= 3
+            && (y1 >> shift) - (y0 >> shift) <= 3;
+        level = select(fits, k, level);
+        start = select(fits, level_start(tiles, k), start);
+        width = select(fits, level_width(tiles.x, k), width);
+    }
+    if (level == LEVELS) { return false; }
+    let shift = level + 2;
+    var far: f32 = 1.0;
+    for (j in 0..u32(4))
+    {
+        for (i in 0..u32(4))
+        {
+            let x = min((x0 >> shift) + i, x1 >> shift);
+            let y = min((y0 >> shift) + j, y1 >> shift);
+            far = min(far, gather(s.far, start + y * width + x));
+        }
+    }
+    return depth < far;
+}

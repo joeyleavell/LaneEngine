@@ -226,7 +226,8 @@ pub fn local_max_level(max_side: u32, atlas: u32) -> u32
 // tiles (lit frames).
 const STATS_SIZE: u64 = METER_AT + u64(post.METER_TILES) * size_of(f32);
 const LIGHT_STATS_AT: u64 = size_of(data.DrawStats) * u64(1 + data.CASCADES);
-const DEPTH_TILES_AT: u64 = 256;
+const OCCLUSION_STATS_AT: u64 = LIGHT_STATS_AT + size_of(data.LightStats);
+const DEPTH_TILES_AT: u64 = 512;
 // the meter pass's tile means
 const METER_AT: u64 = DEPTH_TILES_AT + u64(shadows.MAX_DEPTH_TILES) * size_of(f32x2);
 
@@ -268,6 +269,11 @@ pub struct Culling
     frustum: bool = true,      // drop objects outside the view frustum
     lod: bool = true,          // pick each object's LOD from its projected size (else LOD 0)
     lod_error_px: f32 = 1.0,   // the coarsest LOD whose error projects to at most this many pixels
+    // Drop what others hide (shaders/occlusion), in lit frames of at least OCCLUSION_ROWS
+    // objects. The picture is the same either way.
+    occlusion: bool = true,
+    // A debugging aid: keep the draw lists as they are, whatever the camera does.
+    freeze: bool = false,
 }
 
 // A tool's view of the lit frame (eng.render.debug, for the editor's view modes): a pass that
@@ -532,17 +538,18 @@ pub struct Renderer
     pick_pipeline: gpu.Pipeline,
     box_pipeline: gpu.Pipeline,
     grid_pipeline: gpu.Pipeline,
-    grid: data.EditorGrid,          // the editor's ground grid, from the next end_frame on
-    mesh_boxes: gpu.Buffer,
+    grid: data.EditorGrid,                  // the editor's ground grid, from the next end_frame on
+    mesh_boxes: gpu.Buffer,   // each mesh's own box, for occlusion culling and the editor
+    occlusion_stats: data.OcclusionStats,   // the last finished frame's of this slot
     pick_pixel: u32x2,
     selected_count: u32,
     selection_rows: gpu.Buffer,
     selection: []u32,
     gbuffer: gpu.Pipeline,
     oit: Transparency,
-    sprites: *Sprites,              // particles (sprites.lane; out of line as surf is)
-    voxels: *VoxelScene,            // the off-screen scene (voxels.lane; out of line as surf is)
-    gbuffer_masked: gpu.Pipeline,   // the masked bucket's draw (data.BUCKET_MASKED)
+    sprites: *Sprites,                      // particles (sprites.lane; out of line as surf is)
+    voxels: *VoxelScene,   // the off-screen scene (voxels.lane; out of line as surf is)
+    gbuffer_masked: gpu.Pipeline,           // the masked bucket's draw (data.BUCKET_MASKED)
     // the view's buckets and the surface materials' pipelines (surface_materials.lane;
     // out of line: Renderer is a value the x86 back end must still carry)
     surf: *SurfaceState,
@@ -618,6 +625,7 @@ pub struct Renderer
     shadow_blur: gpu.Pipeline,
     gtao: gpu.Pipeline,
     ao_depth: gpu.Pipeline,
+    occlusion: Occlusion,   // occlusion.lane
     smaa_edges: gpu.Pipeline,
     smaa_weights: gpu.Pipeline,
     smaa_blend: gpu.Pipeline,
@@ -891,11 +899,18 @@ fn draw_bucket(
 }
 
 // Bucket b of the view's draws (bind its pipeline and push first).
-fn draw_visible(r: *Renderer, cmd: gpu.CommandBuffer, b: u32)
+// With occlusion culling there are two lists: the g-buffer passes draw one each, whoever comes
+// after them both.
+fn draw_visible(r: *Renderer, cmd: gpu.CommandBuffer, b: u32, first: bool, late: bool)
 {
     let t = r.tables;
+    let n = r.surf.view_bucket_count;
     gpu.bind_index_buffer(r.dev, cmd, t.indices, .uint16);
-    draw_bucket(r, cmd, t.draws, t.count, data.MAX_OBJECTS, r.surf.view_bucket_count, b);
+    if (first) { draw_bucket(r, cmd, t.draws, t.count, data.MAX_OBJECTS, n, b); }
+    if (late && r.graph_cfg.occlusion)
+    {
+        draw_bucket(r, cmd, r.occlusion.draws, r.occlusion.count, data.MAX_OBJECTS, n, b);
+    }
 }
 
 fn skin_upload(up: gpu.Buffer) -> gpu.Buffer
@@ -905,6 +920,7 @@ fn skin_upload(up: gpu.Buffer) -> gpu.Buffer
 
 fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, arg: u32)
 {
+    if (r.occlusion.frozen && culling_pass(pass, arg)) { return; }
     let dev = r.dev;
     let t = r.tables;
     let stats = gpu.range(r.stats_buffer, u64(s) * STATS_SIZE, size_of(data.DrawStats));
@@ -968,8 +984,8 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                 t.pose_boxes,
                 t.skin_states,
                 t.meshes,
-                select(r.editor, r.mesh_boxes, t.pose_boxes),
-                u32(u1(r.editor)),
+                r.mesh_boxes,
+                1,
             );
             gpu.push(dev, cmd, push[..]);
             gpu.dispatch(dev, cmd, (r.skinning.jobs + 63) / 64, 1, 1);
@@ -1002,8 +1018,17 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             gpu.push(dev, cmd, push[..]);
             gpu.dispatch(dev, cmd, (r.skinning.attached + 63) / 64, 1, 1);
         }
+        case .occlusion_plan, .far_depth, .occlusion_retest, .late_scan, .late_build:
+        {
+            record_occlusion(r, cmd, s, pass, arg, header);
+        }
         case .cull:
         {
+            if (r.graph_cfg.occlusion)
+            {
+                record_occlusion(r, cmd, s, pass, arg, header);
+                return;
+            }
             gpu.bind_pipeline(dev, cmd, r.cull);
             var push = gpu.push_constants(
                 culling.cull,
@@ -1065,7 +1090,7 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
             gpu.bind_pipeline(dev, cmd, r.id_pipeline);
             var push = gpu.push_constants(picking.id_vs, header, t.positions, t.meshes, t.objects);
             gpu.push(dev, cmd, push[..]);
-            for (b in 0..r.surf.view_bucket_count) { draw_visible(r, cmd, b); }
+            for (b in 0..r.surf.view_bucket_count) { draw_visible(r, cmd, b, true, true); }
             gpu.end_rendering(dev, cmd);
         }
         case .pick:
@@ -1109,11 +1134,12 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
         }
         case .gbuffer:
         {
+            let load = select(arg == 1, gpu.Load.load, gpu.Load.clear);   // (cleared to zero)
             let colors: [4]gpu.Attachment = [
-                { image = target(r, .albedo), .. },   // cleared to zero
-                { image = target(r, .normal), .. },
-                { image = target(r, .material), .. },
-                { image = target(r, .velocity), .. },
+                { image = target(r, .albedo), load = load, .. },
+                { image = target(r, .normal), load = load, .. },
+                { image = target(r, .material), load = load, .. },
+                { image = target(r, .velocity), load = load, .. },
             ];
             gpu.begin_rendering(
                 dev,
@@ -1123,7 +1149,7 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                     height = r.height,
                     colors = colors[..],
                     // reverse-Z: 0 is far
-                    depth = { image = target(r, .depth), clear_depth = 0.0, .. },
+                    depth = { image = target(r, .depth), load = load, clear_depth = 0.0, .. },
                     ..
                 },
             );
@@ -1147,7 +1173,7 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                     b,
                 );
                 gpu.push(dev, cmd, push[..]);
-                draw_visible(r, cmd, b);
+                draw_visible(r, cmd, b, arg == 0, arg == 1);
             }
             gpu.end_rendering(dev, cmd);
         }
@@ -1509,6 +1535,8 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                     ),
                 ),
                 select(r.graph_cfg.ssr || r.graph_cfg.ssgi, u32(1), u32(0)),
+                u32(u1(r.graph_cfg.occlusion)),
+                select(r.graph_cfg.occlusion, r.occlusion.state, header),
             );
             gpu.push(dev, cmd, push[..]);
             gpu.dispatch(
@@ -1518,6 +1546,7 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                 (r.height + ao.DEPTH_TILE - 1) / ao.DEPTH_TILE,
                 1,
             );
+            if (r.graph_cfg.occlusion) { record_far_top(r, cmd, false); }
         }
         case .smaa_edges:
         {
@@ -2124,6 +2153,7 @@ fn record_frame(r: *Renderer, cmd: gpu.CommandBuffer, s: u32) -> bool
         gpu.write_timestamp(r.dev, cmd, r.timestamps[s], 0, all);
     }
     prepare_images(r, cmd);
+    update_frozen(r);
     for (p in 0..r.graph.pass_count)
     {
         record_barriers(
@@ -2247,6 +2277,10 @@ fn update_graph(r: *Renderer)
             && !r.fog_failed
             && (r.fog_ready || make_fog(r)),
         skinned = r.has_scene && r.skinning.any,
+        occlusion = lit
+            && r.culling.occlusion
+            && r.object_count >= OCCLUSION_ROWS
+            && ensure_occlusion(r),
         stochastic = lit
             && l.stochastic
             && !r.stoch_failed
@@ -2268,6 +2302,7 @@ fn update_graph(r: *Renderer)
     but.gather = cfg.gather;
     but.voxel_gi = cfg.voxel_gi;
     but.ssgi = cfg.ssgi;
+    but.occlusion = cfg.occlusion;
     let keep = r.graph_gen != 0 && frame.same(cfg, but);
     // (beside the probes SSGI gathers something else: ssgi.lane)
     if (cfg.voxel_gi != r.graph_cfg.voxel_gi) { r.gi_valid = false; }
@@ -2753,6 +2788,18 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     {
         return (r, false);
     }
+    let (boxes, box_err) = gpu.create_buffer(
+        dev,
+        {
+            size = u64(data.MESH_ROWS) * size_of(picking.Box),
+            usage = { storage = 1, .. },
+            memory = .upload,
+            name = "mesh boxes",
+            ..
+        },
+    );
+    if (!ok(dev, box_err, "mesh boxes")) { return (r, false); }
+    r.mesh_boxes = boxes;
     r.apply = apply;
     r.cull = cull;
     r.scan = scan;
@@ -3380,6 +3427,7 @@ fn make_targets(r: *Renderer) -> bool
     if (r.post_ready && !make_post_images(r)) { return false; }
     if (r.contact_ready && !make_contact_image(r)) { return false; }
     if (r.voxels.gather.light_ready && !make_probe_images(r)) { return false; }
+    if (r.occlusion.ready && !ensure_occlusion(r)) { return false; }
     if (r.lit && !r.presenting)
     {
         let (lit, i5) = gpu.create_image(
@@ -3674,14 +3722,7 @@ pub fn add_mesh_lods(
     // Staging, written in the GPU's formats: positions, attributes, indices, the mesh row.
     let quantized = gpu.values(r.dev, gpu.range(r.staging, 0, pos_bytes), u32x2);
     for (i in 0..len(positions)) { quantized[i] = data.pack_position(positions[i], mesh.bounds); }
-    if (r.editor)
-    {
-        gpu.values(
-            r.dev,
-            r.mesh_boxes,
-            picking.Box,
-        )[r.mesh_count] = mesh_box(quantized, mesh.bounds);
-    }
+    gpu.values(r.dev, r.mesh_boxes, picking.Box)[r.mesh_count] = mesh_box(quantized, mesh.bounds);
     stage_bytes(r, attr_at, slice(ptr_cast(u8, attrs.ptr), attr_bytes));
     let narrow = gpu.values(r.dev, gpu.range(r.staging, index_at, index_bytes), u16);
     for (i in 0..len(indices)) { narrow[i] = trunc(u16, indices[i]); }
@@ -3901,14 +3942,11 @@ pub fn add_asset(r: *Renderer, a: *const asset.Asset) -> (u32, u32, bool)
     for (m in 0..nm)
     {
         let src = &a.meshes[m];
-        if (r.editor)
-        {
-            let start = u64(src.vertex_offset);
-            gpu.values(r.dev, r.mesh_boxes, picking.Box)[u64(r.mesh_count) + m] = mesh_box(
-                a.positions[start..start + u64(src.vertex_count)],
-                src.bounds,
-            );
-        }
+        let start = u64(src.vertex_offset);
+        gpu.values(r.dev, r.mesh_boxes, picking.Box)[u64(r.mesh_count) + m] = mesh_box(
+            a.positions[start..start + u64(src.vertex_count)],
+            src.bounds,
+        );
         if (src.skin != 0)
         {
             r.skinning.sources[u64(r.mesh_count) + m] = {
@@ -4007,6 +4045,8 @@ pub fn clear_scene(r: *Renderer) -> bool
     r.local_reset = true;
     reset_voxels(r);
     r.object_count = 0;
+    r.occlusion.frozen = false;
+    r.culling.freeze = false;
     camera_cut(r);
     return true;
 }
@@ -4077,6 +4117,11 @@ fn read_back_stats(r: *Renderer, s: u32)
             data.DrawStats,
         );
         r.stats = stats[0];
+        r.occlusion_stats = { .. };
+        if (r.graph_cfg.occlusion && r.slot_graph_gen[s] == r.graph_gen)
+        {
+            r.occlusion_stats = gpu.values(r.dev, occlusion_stats(r, s), data.OcclusionStats)[0];
+        }
         if (r.lit)
         {
             let valid = r.slot_graph_gen[s] == r.graph_gen && r.graph_cfg.shadows;
@@ -4661,6 +4706,7 @@ pub fn end_frame(r: *Renderer, view: data.View) -> bool
     var flags = data.CullFlags{ .. };
     flags.frustum = u1(r.culling.frustum);
     flags.lod = u1(r.culling.lod);
+    flags.guess = u1(r.graph_cfg.occlusion && r.occlusion.guess);
     up.header = {
         view = view,
         object_count = r.object_count,
@@ -4750,6 +4796,7 @@ pub fn end_frame(r: *Renderer, view: data.View) -> bool
         // (what the probes saw before it was filled does not count)
         r.voxels.gather.valid = r.graph_cfg.gather && (r.voxels.warm > 0 || !r.lighting.voxel_gi);
         r.voxels.gather.light_valid = r.graph_cfg.voxel_gi;
+        r.occlusion.guess = r.graph_cfg.occlusion;
         r.ssr_valid = r.graph_cfg.ssr;
         r.ssr_current = r.lighting.ssr_current;
         r.fog_valid = r.graph_cfg.fog;

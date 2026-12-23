@@ -150,6 +150,15 @@ pub enum Pass : u8
     cloud_light,
     cloud_march,
     cloud_resolve,
+    // compute (Config.occlusion, shaders/occlusion; cull is its first pass then): how much the
+    // second pass has to do; the farthest depths (arg 0: of what the first pass drew, 1: of
+    // the frame); what it dropped as hidden, against them; and that pass's own draw list, for
+    // a second g-buffer pass (arg 1)
+    occlusion_plan,
+    far_depth,
+    occlusion_retest,
+    late_scan,
+    late_build,
 }
 
 // The resources passes hand to each other, in the order of RESOURCES.
@@ -278,8 +287,14 @@ pub enum Res : u8
     dof_far,
     dof_old_near,
     dof_near,
-    hdr_alt,   // the HDR format
-    sdr_alt,   // RGBA8_UNORM
+    occlusion,        // occlusion.State but its depths: the second pass's arguments and counts
+    far,              // its depths
+    late_drawn,       // the culling tables again, for the second pass
+    late_offsets,
+    late_count,
+    late_draws,
+    hdr_alt,          // the HDR format
+    sdr_alt,          // RGBA8_UNORM
 }
 
 pub const RESOURCE_COUNT: u32 = u32(bitcast(u8, Res.sdr_alt)) + 1;
@@ -440,6 +455,7 @@ pub struct Config
     voxel_gi: bool = false,          // and the lit frame takes it (with gather only)
     dof: bool = false,               // depth of field
     clouds: bool = false,            // the atmosphere has clouds (with atmosphere only)
+    occlusion: bool = false,         // what the depth hides is not drawn (shaders/occlusion)
     post_lighting: u8 = 0,
     post_hdr: u8 = 0,
     post_sdr: u8 = 0,
@@ -481,6 +497,7 @@ pub fn same(a: Config, b: Config) -> bool
         && a.voxel_gi == b.voxel_gi
         && a.dof == b.dof
         && a.clouds == b.clouds
+        && a.occlusion == b.occlusion
         && a.post_lighting == b.post_lighting
         && a.post_hdr == b.post_hdr
         && a.post_sdr == b.post_sdr
@@ -671,6 +688,12 @@ pub fn build(cfg: Config) -> graph.Graph
         { name = "defocus behind", kind = .color_image },
         { name = "defocus in front, last", kind = .color_image },
         { name = "defocus in front", kind = .color_image },
+        { name = "occlusion", kind = .buffer },
+        { name = "farthest depths", kind = .buffer },
+        { name = "late drawn", kind = .buffer },
+        { name = "late offsets", kind = .buffer },
+        { name = "late count", kind = .buffer },
+        { name = "late draws", kind = .buffer },
         { name = "hdr alt", kind = .color_image },
         { name = "sdr alt", kind = .color_image },
     ];
@@ -756,12 +779,71 @@ pub fn build(cfg: Config) -> graph.Graph
     ];
     let HOST: [2]graph.Access = [use(.readback, .host_read), use(.stats, .host_read)];
     let STATS: [1]graph.Access = [use(.stats, .host_read)];
-    let AO_DEPTH: [3]graph.Access = [
+    // The passes of occlusion culling (shaders/occlusion). The later draws of both lists, the
+    // editor's ids and glass, read them in the g-buffer passes' stage: no barrier is missing.
+    let FIRST: [6]graph.Access = [
+        use(.materials, .compute_read),
+        use(.objects, .compute_read),
+        use(.far, .compute_read),
+        use(.drawn, .compute_write),
+        use(.blocks, .compute_write),
+        use(.occlusion, .compute_write),
+    ];
+    let OCCLUSION_PLAN: [3]graph.Access = [
+        use(.occlusion, .compute_update),
+        use(.late_count, .compute_write),
+        use(.stats, .compute_write),
+    ];
+    let FAR_DEPTH: [3]graph.Access = [
+        use(.depth, .compute_read),
+        use(.occlusion, .indirect_read),
+        use(.far, .compute_write),
+    ];
+    let RETEST: [6]graph.Access = [
+        use(.objects, .compute_read),
+        use(.drawn, .compute_read),
+        use(.far, .compute_read),
+        use(.occlusion, .indirect_read),
+        use(.late_drawn, .compute_write),
+        use(.late_offsets, .compute_write),
+    ];
+    let LATE_SCAN: [5]graph.Access = [
+        use(.late_drawn, .compute_read),
+        use(.occlusion, .indirect_read),
+        use(.late_offsets, .compute_update),
+        use(.late_count, .compute_write),
+        use(.stats, .compute_write),
+    ];
+    let LATE_BUILD: [4]graph.Access = [
+        use(.late_drawn, .compute_read),
+        use(.late_offsets, .compute_read),
+        use(.occlusion, .indirect_read),
+        use(.late_draws, .compute_write),
+    ];
+    let GBUFFER_LATE: [9]graph.Access = [
+        use(.late_draws, .indirect_read),
+        use(.late_count, .indirect_read),
+        use(.objects, .vertex_read),
+        use(.materials, .fragment_read),
+        use(.albedo, .color_update),
+        use(.normal, .color_update),
+        use(.material, .color_update),
+        use(.velocity, .color_update),
+        use(.depth, .depth_target),
+    ];
+    var depth_levels: [4]graph.Access = [
         use(.depth, .compute_read),
         use(select(cfg.ao, Res.ao_depth, Res.hiz), .compute_write),
         use(.hiz, .compute_write),
+        use(.far, .compute_write),
     ];
-    let depth_count = select(cfg.ao && (cfg.ssr || cfg.ssgi), u32(3), u32(2));
+    var depth_count = select(cfg.ao && (cfg.ssr || cfg.ssgi), u32(3), u32(2));
+    let levels = cfg.ao || cfg.ssr || cfg.ssgi;
+    if (cfg.occlusion)
+    {
+        depth_levels[depth_count] = use(.far, .compute_write);
+        depth_count += 1;
+    }
     let GTAO: [4]graph.Access = [
         use(.normal, .fragment_read),
         use(.depth, .fragment_read),
@@ -1089,7 +1171,15 @@ pub fn build(cfg: Config) -> graph.Graph
         }
         add(&list, pass("voxel moving", .voxel_moving, VOXEL_FILL[..]));
     }
-    add(&list, pass("cull", .cull, CULL[..]));
+    if (cfg.occlusion)
+    {
+        add(&list, pass("cull", .cull, FIRST[..]));
+        add(&list, pass("occlusion plan", .occlusion_plan, OCCLUSION_PLAN[..]));
+    }
+    else
+    {
+        add(&list, pass("cull", .cull, CULL[..]));
+    }
     add(&list, pass("scan", .scan, SCAN[..]));
     add(&list, pass("build draws", .build_draws, BUILD_DRAWS[..]));
     if (cfg.lit && cfg.shadows)
@@ -1155,6 +1245,35 @@ pub fn build(cfg: Config) -> graph.Graph
         }
     }
     add(&list, pass("g-buffer", .gbuffer, GBUFFER_PASS[..]));
+    if (cfg.occlusion)
+    {
+        add(&list, pass("occlusion depth", .far_depth, FAR_DEPTH[..]));
+        add(&list, pass("occlusion retest", .occlusion_retest, RETEST[..]));
+        add(&list, pass("late scan", .late_scan, LATE_SCAN[..]));
+        add(&list, pass("late build", .late_build, LATE_BUILD[..]));
+        add(
+            &list,
+            {
+                name = "late g-buffer",
+                pass = bitcast(u8, Pass.gbuffer),
+                arg = 1,
+                accesses = GBUFFER_LATE[..],
+            },
+        );
+        if (!levels)
+        {
+            // (else with the depth levels below)
+            add(
+                &list,
+                {
+                    name = "next occlusion depth",
+                    pass = bitcast(u8, Pass.far_depth),
+                    arg = 1,
+                    accesses = FAR_DEPTH[..],
+                },
+            );
+        }
+    }
     if (cfg.lit)
     {
         if (cfg.voxels && cfg.voxel_light && cfg.gather)
@@ -1168,9 +1287,9 @@ pub fn build(cfg: Config) -> graph.Graph
             add(&list, pass("depth range", .depth_range, DEPTH_RANGE[..]));
             // Compute after compute, ahead of the shadow draws: gtao's wait for it is long
             // satisfied and does not drain them.
-            if (cfg.ao || cfg.ssr || cfg.ssgi)
+            if (levels)
             {
-                add(&list, pass("depth levels", .ao_depth, AO_DEPTH[0..depth_count]));
+                add(&list, pass("depth levels", .ao_depth, depth_levels[0..depth_count]));
             }
             if (cfg.contact) { add(&list, pass("contact shadow", .contact_shadow, CONTACT[..])); }
             add(&list, shadow_pass("shadow 0", 0, SHADOW[..]));
@@ -1182,9 +1301,9 @@ pub fn build(cfg: Config) -> graph.Graph
         {
             add(&list, pass("local shadow", .local_shadow, LOCAL_SHADOW[..]));
         }
-        if (!cfg.shadows && (cfg.ao || cfg.ssr || cfg.ssgi))
+        if (!cfg.shadows && levels)
         {
-            add(&list, pass("depth levels", .ao_depth, AO_DEPTH[0..depth_count]));
+            add(&list, pass("depth levels", .ao_depth, depth_levels[0..depth_count]));
         }
         if (cfg.ao)
         {

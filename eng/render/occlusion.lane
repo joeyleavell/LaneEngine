@@ -1,0 +1,316 @@
+// Occlusion culling (shaders/occlusion): made the first time a frame wants it.
+
+import std.gpu;
+
+import eng.render.data;
+import eng.render.frame;
+import eng.render.shaders.culling;
+import eng.render.shaders.occlusion;
+
+// Fewer object rows than this are drawn without asking what hides them: the passes would cost
+// more than the draws.
+pub const OCCLUSION_ROWS: u32 = 64;
+
+struct Occlusion
+{
+    ready: bool,
+    failed: bool,
+    first: gpu.Pipeline,
+    plan: gpu.Pipeline,
+    far_depth: gpu.Pipeline,
+    far_top: gpu.Pipeline,
+    retest: gpu.Pipeline,
+    state: gpu.Buffer,   // occlusion.State, as long as the target needs
+    size: u32x2,         // the target it is for
+    guess: bool,         // its pyramid is the last frame's
+    // the second pass's culling tables and draw list
+    drawn: gpu.Buffer,
+    blocks: gpu.Buffer,
+    offsets: gpu.Buffer,
+    count: gpu.Buffer,
+    draws: gpu.Buffer,
+    frozen: bool,   // the lists are the last ones built
+    buckets: u32,   // and the draw buckets they were built for
+}
+
+fn ensure_occlusion(r: *Renderer) -> bool
+{
+    let o = &r.occlusion;
+    let size = u32x2(r.width, r.height);
+    if (o.failed) { return false; }
+    if (o.ready && o.size.x == size.x && o.size.y == size.y) { return true; }
+    o.failed = true;
+    if (!o.ready && !make_occlusion(r)) { return false; }
+    let old = o.state;
+    let (state, e) = gpu.create_buffer(
+        r.dev,
+        {
+            size = occlusion.state_bytes(size),
+            usage = { storage = 1, indirect = 1, .. },
+            memory = .device,
+            name = "occlusion depth",
+            ..
+        },
+    );
+    if (!ok(r.dev, e, "occlusion depth")) { return false; }
+    if (o.ready)
+    {
+        // (a resize: no frame that used the old one is still running)
+        if (!wait(r, r.submitted)) { return false; }
+        gpu.destroy_buffer(r.dev, old);
+    }
+    o.state = state;
+    o.size = size;
+    o.guess = false;
+    o.ready = true;
+    o.failed = false;
+    return true;
+}
+
+fn occlusion_kernel(r: *Renderer, code: []const u32, info: gpu.KernelInfo) -> (gpu.Pipeline, bool)
+{
+    let (p, e) = gpu.create_compute_pipeline(r.dev, { code = code, info = info, .. });
+    return (p, ok(r.dev, e, "occlusion culling"));
+}
+
+fn make_occlusion(r: *Renderer) -> bool
+{
+    let o = &r.occlusion;
+    let (first, a) = occlusion_kernel(
+        r,
+        gpu.spirv(occlusion.first),
+        gpu.kernel_info(occlusion.first),
+    );
+    let (plan, b) = occlusion_kernel(r, gpu.spirv(occlusion.plan), gpu.kernel_info(occlusion.plan));
+    let (far, c) = occlusion_kernel(
+        r,
+        gpu.spirv(occlusion.far_depth),
+        gpu.kernel_info(occlusion.far_depth),
+    );
+    let (top, d) = occlusion_kernel(
+        r,
+        gpu.spirv(occlusion.far_top),
+        gpu.kernel_info(occlusion.far_top),
+    );
+    let (retest, e) = occlusion_kernel(
+        r,
+        gpu.spirv(occlusion.retest),
+        gpu.kernel_info(occlusion.retest),
+    );
+    if (!a || !b || !c || !d || !e) { return false; }
+    o.first = first;
+    o.plan = plan;
+    o.far_depth = far;
+    o.far_top = top;
+    o.retest = retest;
+    // The first pass's tables again: every row may be drawn late.
+    let blocks_at = align_up(u64(data.MAX_OBJECTS) * size_of(data.Drawn), 256);
+    let offsets_at = align_up(blocks_at + u64(culling.CULL_BLOCKS) * size_of(u32x4), 256);
+    let count_at = align_up(offsets_at + BUCKET_OFFSETS, 256);
+    let draws_at = align_up(count_at + BUCKET_COUNTS, 256);
+    let draw_bytes = u64(data.MAX_OBJECTS) * size_of(data.DrawIndexed);
+    let (tables, err) = gpu.create_buffer(
+        r.dev,
+        {
+            size = draws_at + draw_bytes,
+            usage = { storage = 1, indirect = 1, .. },
+            memory = .device,
+            name = "second draw list",
+            ..
+        },
+    );
+    if (!ok(r.dev, err, "second draw list")) { return false; }
+    o.drawn = gpu.range(tables, 0, u64(data.MAX_OBJECTS) * size_of(data.Drawn));
+    o.blocks = gpu.range(tables, blocks_at, u64(culling.CULL_BLOCKS) * size_of(u32x4));
+    o.offsets = gpu.range(tables, offsets_at, BUCKET_OFFSETS);
+    o.count = gpu.range(tables, count_at, BUCKET_COUNTS);
+    o.draws = gpu.range(tables, draws_at, draw_bytes);
+    return true;
+}
+
+// Before a frame is recorded: whether its culling passes are left out, and the last lists
+// drawn again (Culling.freeze).
+fn update_frozen(r: *Renderer)
+{
+    let o = &r.occlusion;
+    let same = o.buckets == r.surf.view_bucket_count
+        && r.slot_graph_gen[1 - slot(r)] == r.graph_gen;
+    // (it takes one frame of these passes to have lists to keep)
+    o.frozen = r.culling.freeze && (o.frozen || r.frame > 0) && same;
+    o.buckets = r.surf.view_bucket_count;
+}
+
+// The passes that make the draw lists.
+fn culling_pass(p: frame.Pass, arg: u32) -> bool
+{
+    switch (p)
+    {
+        case .cull, .scan, .build_draws, .occlusion_plan, .occlusion_retest, .late_scan, .late_build:
+        {
+            return true;
+        }
+        case .far_depth: { return arg == 0; }
+        default: { return false; }
+    }
+}
+
+fn occlusion_stats(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    return gpu.range(
+        r.stats_buffer,
+        u64(s) * STATS_SIZE + OCCLUSION_STATS_AT,
+        size_of(data.OcclusionStats),
+    );
+}
+
+fn compute_barrier(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    let memory: [1]gpu.MemoryBarrier = [
+        {
+            src_stages = { compute_shader = 1, .. },
+            src_access = { storage_write = 1, .. },
+            dst_stages = { compute_shader = 1, .. },
+            dst_access = { storage_read = 1, .. },
+        },
+    ];
+    gpu.barrier(r.dev, cmd, memory[..], []);
+}
+
+// The levels past a tile, once the tiles are done.
+fn record_far_top(r: *Renderer, cmd: gpu.CommandBuffer, indirect: bool)
+{
+    let o = &r.occlusion;
+    compute_barrier(r, cmd);
+    gpu.bind_pipeline(r.dev, cmd, o.far_top);
+    var push = gpu.push_constants(occlusion.far_top, u32x2(r.width, r.height), o.state);
+    gpu.push(r.dev, cmd, push[..]);
+    if (indirect)
+    {
+        gpu.dispatch_indirect(r.dev, cmd, gpu.range(o.state, offset_of(occlusion.State, top), 12));
+        return;
+    }
+    gpu.dispatch(r.dev, cmd, 1, 1, 1);
+}
+
+// The frame's passes that are only there with occlusion culling (and `cull`, which it replaces).
+fn record_occlusion(
+    r: *Renderer,
+    cmd: gpu.CommandBuffer,
+    s: u32,
+    pass: frame.Pass,
+    arg: u32,
+    header: gpu.Buffer,
+)
+{
+    let dev = r.dev;
+    let o = &r.occlusion;
+    let t = r.tables;
+    let rows = gpu.range(o.state, offset_of(occlusion.State, rows), 12);
+    let one = gpu.range(o.state, offset_of(occlusion.State, one), 12);
+    switch (pass)
+    {
+        case .cull:
+        {
+            gpu.bind_pipeline(dev, cmd, o.first);
+            var push = gpu.push_constants(
+                occlusion.first,
+                header,
+                t.meshes,
+                t.objects,
+                t.materials,
+                r.mesh_boxes,
+                t.drawn,
+                t.blocks,
+                t.offsets,
+                o.state,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, culling.CULL_BLOCKS, 1, 1);
+        }
+        case .occlusion_plan:
+        {
+            gpu.bind_pipeline(dev, cmd, o.plan);
+            var push = gpu.push_constants(
+                occlusion.plan,
+                header,
+                o.state,
+                o.count,
+                occlusion_stats(r, s),
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, 1, 1, 1);
+        }
+        case .far_depth:
+        {
+            // arg 0: in the middle of the frame, if something needs it; 1: at its end
+            gpu.bind_pipeline(dev, cmd, o.far_depth);
+            var push = gpu.push_constants(
+                occlusion.far_depth,
+                header,
+                bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+                o.state,
+            );
+            gpu.push(dev, cmd, push[..]);
+            if (arg == 0)
+            {
+                gpu.dispatch_indirect(dev, cmd, gpu.range(o.state, 0, 12));
+            }
+            else
+            {
+                let tiles = occlusion.tiles_of(o.size);
+                gpu.dispatch(dev, cmd, tiles.x, tiles.y, 1);
+            }
+            record_far_top(r, cmd, arg == 0);
+        }
+        case .occlusion_retest:
+        {
+            gpu.bind_pipeline(dev, cmd, o.retest);
+            var push = gpu.push_constants(
+                occlusion.retest,
+                header,
+                t.objects,
+                r.mesh_boxes,
+                t.drawn,
+                o.drawn,
+                o.blocks,
+                o.offsets,
+                o.state,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch_indirect(dev, cmd, rows);
+        }
+        case .late_scan:
+        {
+            gpu.bind_pipeline(dev, cmd, r.scan);
+            var push = gpu.push_constants(
+                culling.scan_blocks,
+                header,
+                o.blocks,
+                o.offsets,
+                o.count,
+                gpu.range(
+                    occlusion_stats(r, s),
+                    offset_of(data.OcclusionStats, late),
+                    size_of(data.DrawStats),
+                ),
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch_indirect(dev, cmd, one);
+        }
+        case .late_build:
+        {
+            gpu.bind_pipeline(dev, cmd, r.build);
+            var push = gpu.push_constants(
+                culling.build_draws,
+                header,
+                t.meshes,
+                o.drawn,
+                o.offsets,
+                o.draws,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch_indirect(dev, cmd, rows);
+        }
+        default: {}
+    }
+}
