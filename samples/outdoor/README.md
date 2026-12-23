@@ -28,12 +28,20 @@ Change them there, in the editor's Render Settings > Terrain, or with the editor
     outdoor.exe --bench                 a 40 s flight at walking height, up and back, at 1440p
     outdoor.exe --shot out.ppm --view 1 one picture; views 0 to 14 (10 to 14: the lake, the brook, its fall, in the spray, the lake's middle)
     outdoor.exe --prove --size 640x360  is the depth the same with occlusion culling as without
+    outdoor.exe --mist-shots FILE       mist in seven views: FILE0.ppm to FILE6.ppm
+    outdoor.exe --mist-bench            what it costs in each, by the frame with it and without
     outdoor.exe --ask-water             nanoseconds to ask for the water at a place
 
 | Option | |
 |---|---|
 | `--quality low\|medium\|high\|ultra` | The engine's presets (default high) |
 | `--sun` | `noon`, `low`, `overcast` or `clear` (no clouds) |
+| `--mist` | With mist in the valleys; in the window, M lets it come and go |
+| `--mist-amount`, `--mist-level`, `--mist-softness`, `--mist-pooling`, `--mist-grade`, `--mist-base` | Its settings ([Mist](../../eng/render/README.md#mist)) |
+| `--mist-bank`, `--mist-paint` | A bank on the highest mountain; mist painted away from the lake and up the western slopes |
+| `--mist-roll` | A shot's mist comes from none to all over its frames |
+| `--mist-march` | The near part marched too, not in the froxel fog |
+| `--mist-bench --view K`, `--passes` | One view (0 to 6); the passes that cost more or less with mist |
 | `--wind M` | Meters a second, in place of the sample's 4 |
 | `--walkers N` | That many go in rings ahead of the camera, laying the grass down |
 | `--move M` | A shot's camera goes sideways, meters a second |

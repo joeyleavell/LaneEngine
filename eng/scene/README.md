@@ -117,9 +117,14 @@ Fog fields are optional. Missing `fog_density` defaults to zero (off).
 files without it have none. A layer's `material` names a cloud material of the project's library,
 with its parameters as a fog volume's. See [Clouds](../render/README.md#clouds).
 
+`mist` and `mist_amount`, `mist_level`, `mist_softness`, `mist_color`, `mist_patches`,
+`mist_patch_size`, `mist_drift`, `mist_pooling`, `mist_grade` and `mist_base` are the mist that lies
+in valleys out to the horizon; files without them have none. See [Mist](../render/README.md#mist).
+
 ## Local fog volumes
 
-An entity can have a `fog` object alongside a mesh or light. The scene holds up
+An entity can have a `fog` object alongside a mesh or light. `"far": true` shows it at any
+distance, with the scene's mist on. The scene holds up
 to 32 volumes, including hidden ones. Use `set_fog`, `fog_of`, `has_fog_of` and
 `clear_fog`. A new component starts from `default_fog(.box)` or
 `default_fog(.sphere)`. After updating transforms, call `apply_environment` as

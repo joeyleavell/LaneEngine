@@ -42,6 +42,7 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one Lane m
 | `shaders/post` | `bloom.lane` runs the reduction and reconstruction passes and calls `tonemap.lane` for display through the same pipeline | yes |
 | `shaders/shadows` | Cascade rendering in `depth.lane`, split range in `depth_range.lane` and hard, PCF and PCSS sampling in `sampling.lane` | yes, `depth_range` tested |
 | `shaders/local_shadows` | Point and spot light shadows in one atlas: `select.lane` (tile sizes and packing), `schedule.lane` (cache and budget), `cull.lane` (objects against scheduled tiles), `depth.lane` (one render pass, clip distances per tile) and `sampling.lane` (PCF in compose) | yes, select, faces and cull tested |
+| `shaders/mist`, `shaders/mist_medium` | Mist out to the horizon: the map it lies by, the march and the composition; how thick it is at a place and along a ray, for whoever asks | yes, tested |
 | `shaders/sprites` | Particles: `draw.lane` lights and shades the sorted sprites, `half.lane` is their half-size depth and blend, `pane.lane` the glass's depth | yes, half size tested |
 | `shapes` | Procedural cube and sphere meshes, a sphere with LODs, hue colors | yes |
 | `camera` | `look_at`, reverse-Z infinite `perspective`, `inverse`, quaternions | yes, tested |
@@ -1028,6 +1029,7 @@ make targets again and wait for the GPU once, so it is not meant for every frame
 | Sun shadows | PCF, 60% distance, LOD 4 px | PCF, 80%, 2 px | PCSS, 100%, 1 px | PCSS, 100%, 0.5 px |
 | Local shadows: tile, faces a frame, scale | 256, 6, 0.5 | 512, 8, 0.75 | 1024, 16, 1 | 2048, 32, 1.5 |
 | Fog: tile, slices, cap | 16 px, 32, 120x68 | 16 px, 64, 120x68 | 8 px, 64, 240x135 | 8 px, 128, 240x135 |
+| Mist, if the scene has it: size, stretches, near part in the fog | 1/4, 6, no | 1/2, 8, yes | 1/2, 10, yes | 1/2, 16, yes |
 | Ambient occlusion | off | on | on | on |
 | Global illumination, if the scene wants it | off | off | on | on |
 | Reflections, if the scene wants them | off | on | on | on, traces run to the end |
@@ -1610,7 +1612,7 @@ or capture a repeatable frame. The default follows the renderer's clock.
   change or fog distance change resets history.
 - **Volume materials.** A material library's injection stage (`render.set_volume_stage`; `eng/material/README.md`) replaces `fog_inject` in frames that have a volume whose `FogVolume.material.x` (its definition's slot) is not 0, Standard Volume. The stage is built from the same steps as the built-in one (`froxel`, `global_medium`, `shape`, `add_standard`, `add_custom`, `light` in `shaders/fog`), so the built-in frame is bit for bit what it was. Each volume record carries its material instance's 96 parameter bytes. With volume materials the anisotropy is the scattering-weighted mean of each volume's `g` and the global one. A volume whose slot the library does not have is left out.
 - **Surface materials** (`surface_materials.lane`, `eng/material/README.md`): a library's G-buffer stage per definition slot (`render.set_surface_stage`: an opaque and a no-cull pipeline). The view's draw buckets are one per (definition, coverage) pair material rows use, assigned as rows are written (`assign_bucket`, into the row's flags; up to `data.MAX_BUCKETS`, 32); culling reads the row's bucket in the view (`FrameHeader.bucket_view`) and its coverage in depth views. Buckets are kept for the renderer's life, not reset with the scene, since rows written by others (an asset database's) keep theirs, so custom surfaces cast shadows like Standard Surface. `render.surface_row` makes an instance's row. Sponza with 16 definitions: G-buffer 0.175 → 0.126 ms at 1080p (simpler than Standard's five maps), culling 0.017 → 0.036 ms.
-- **Post-process materials** (`post_materials.lane`, `eng/material/README.md`) run at four points of the frame: after compose and stochastic lighting (HDR, before fog), after fog (HDR, before bloom and tone mapping), after tone mapping (SDR, before anti-aliasing) and before UI (SDR, after anti-aliasing: TAA does not smear what it adds). Before UI, TAA and FXAA write `sdr_alt` still sRGB-encoded (`taa_gamma_fs`, `fxaa_gamma_fs`), the chain alternates it with `sdr_raw`, and `Pass.post_display` writes the display's target, which the grid, the selection and the overlay continue (`Config.post_ui`). A screenshot's capture is taken before anti-aliasing, so it leaves the before-UI chain out. `render.set_post_stage` makes a library stage a pipeline; `render.set_post_chain` sets the frame's passes (4 per point, 8 in all), which `frame.build` lists as `Pass.post` (arg: the chain entry) from `Config.post_lighting`, `post_hdr` and `post_sdr`. A chain ping-pongs between the point's target (`hdr`, `sdr_raw`) and its alternate (`hdr_alt`, `sdr_alt`, made on first use); an odd chain ends with a `post_copy` back, so the passes after the point read their usual target. Without a chain the frame is what it was. `graph.MAX_PASSES` is 92 and `MAX_BARRIERS` 256 for the longest chains.
+- **Post-process materials** (`post_materials.lane`, `eng/material/README.md`) run at four points of the frame: after compose and stochastic lighting (HDR, before fog), after fog (HDR, before bloom and tone mapping), after tone mapping (SDR, before anti-aliasing) and before UI (SDR, after anti-aliasing: TAA does not smear what it adds). Before UI, TAA and FXAA write `sdr_alt` still sRGB-encoded (`taa_gamma_fs`, `fxaa_gamma_fs`), the chain alternates it with `sdr_raw`, and `Pass.post_display` writes the display's target, which the grid, the selection and the overlay continue (`Config.post_ui`). A screenshot's capture is taken before anti-aliasing, so it leaves the before-UI chain out. `render.set_post_stage` makes a library stage a pipeline; `render.set_post_chain` sets the frame's passes (4 per point, 8 in all), which `frame.build` lists as `Pass.post` (arg: the chain entry) from `Config.post_lighting`, `post_hdr` and `post_sdr`. A chain ping-pongs between the point's target (`hdr`, `sdr_raw`) and its alternate (`hdr_alt`, `sdr_alt`, made on first use); an odd chain ends with a `post_copy` back, so the passes after the point read their usual target. Without a chain the frame is what it was. `graph.MAX_PASSES` is 152 and `MAX_BARRIERS` 448 for the longest chains.
 - **Fog composition** samples the integrated volume at the surface depth with two
   bilinear taps clamped inside their slices. HDR blending adds the scattered radiance
   to the attenuated scene after stochastic lighting and before bloom.
@@ -1733,6 +1735,78 @@ edges are blocky, and where a ridge only just reaches a deck's base a pale line 
 can show on it. Flying through clouds works but is neither tuned nor measured. Shadows are as fine as the
 map, 64 m times the size. A layer shades only what is under the lowest one, and the panorama is
 seen from the ground. The moon does not light clouds, since there is none.
+
+### Mist
+
+`Lighting.mist` is mist that pools in valleys, lies on lakes and leaves the mountains' tops out,
+from the camera to the horizon (`mist.lane`, `shaders/mist`, `shaders/mist_medium`). It is off by
+default; a scene without it, or `Quality.allow_mist` off, has no passes, images or buffers for it.
+
+```text
+l.mist = true;
+l.mist_amount = 3.0;    // 0 none; at 1 one sees about 500 m into it
+l.mist_level = 30.0;    // meters it reaches over the low ground
+render.set_lighting(r, l);
+```
+
+| Setting | Default | |
+|---|---|---|
+| `mist_amount`, `mist_level`, `mist_softness` | 2, 35 m, 0.6 | How thick, how high, how gradually its top thins out |
+| `mist_color` | near white | The light it scatters |
+| `mist_patches`, `mist_patch_size`, `mist_drift` | 0.5, 1,400 m, 1 | It gathers and thins from place to place, and that moves with the scene's `wind` |
+| `mist_pooling` | 1 | 1: it lies in each hollow, high or low. 0: one level sea over `mist_base` |
+| `mist_grade` | 0.08 | The steepest ground it rests on, meters up a meter |
+| `mist_base` | 0 | World Y of the level sea, and of the layer in a scene without a terrain |
+
+All but `mist_grade` can change in every frame, from a game or a cutscene: the shaders read them,
+nothing is made again and the history stays. Mist that comes from none to all in two seconds is
+1.6 of 255 behind the picture it ends in. A color or amount for one place is a fog volume's.
+
+- **Where it lies.** A 256 x 256 map over the terrain holds the height of the floor the mist lies
+  on: the highest surface under the ground (and on still water) that climbs no more than
+  `mist_grade`. So valleys fill and steep slopes stand out. The same map holds how high the land's
+  shadow reaches, toward the sun. It is made again on the GPU when the land, the sun or the paint
+  changes: 0.42 ms, only in those frames. Past the terrain's edge a level sea goes on.
+- **Paint.** `render.set_mist_paint` takes a byte a texel over the terrain: 128 leaves the mist as
+  it lies, 0 takes it away, 255 lets it climb the slope there. The editor has no brush for it yet.
+- **The march** (`mist_march`) is half size. A ray is cut to where mist can be, then takes 3 to
+  `mist_steps` stretches, longer with distance. The density has a known integral over height, so a
+  stretch takes no small steps. Its light is the sun's, through the clouds' shadow map and the land's
+  shadow, and the sky's. Up to 12 frames are gathered. Against 64 stretches it is 0.2 to 1.5 of 255
+  off, the mean over seven views.
+- **Over the picture** (`mist_apply`) one filtered read a pixel, and four weighted by depth where a
+  block has an edge, so ridges stay sharp.
+- **Near the camera** the froxels have the same mist, with its shadows and local lights. The two
+  cross over from 0.55 to 1 of `fog_distance`. This turns the froxel fog on in a scene that has no
+  other. `Quality.mist_near` off (Low) marches the near part too.
+- **Boxes and spheres.** A fog volume with `far` on (the editor's Seen from afar) is marched to any
+  distance, for a bank on a mountainside. `Lighting.mist` must be on; the amount may be 0. At
+  most 8, of Standard Volume with a positive density; from afar they are without their noise.
+- **Order.** Sky, clouds, mist, froxel fog. Water mirrors it (the layer, not the boxes); glass and
+  particles have the mist before them, by a shorter sum.
+
+GPU time at 2560 x 1440 on an RX 7900 XTX (`samples/outdoor --mist-bench`, the fastest tenth of 120
+frames, twice; other programs shared the GPU). The budget for march and composition together was
+0.25 ms at High and 0.10 at Low:
+
+| ms | High: march + over = both | Low |
+|---|---|---|
+| A valley from a ridge | 0.101 + 0.029 = 0.130 | 0.064 |
+| The same at a low sun | 0.102 + 0.029 = 0.131 | 0.066 |
+| Inside a bank | 0.141 + 0.064 = 0.205 | **0.105**, over the budget |
+| Above the clouds | 0.130 + 0.023 = 0.153 | 0.065 |
+| A lake at a low sun | 0.131 + 0.030 = 0.161 | 0.077 |
+| In its top, along it | 0.151 + 0.040 = 0.191 | 0.086 |
+| Only sky | 0.047 + 0.021 = 0.068 | 0.045 |
+
+**The froxels are not in these.** They take another 0.20 ms at High and 0.10 at Medium in a scene
+that has no other fog, and nothing at Low; with them, High is 0.26 to 0.41 ms. No other pass gets
+slower. Memory at 1440p: 32 MB, 10 at Low.
+
+Not handled: reflections on anything but water, the sky's light on surfaces and the path tracer do
+not know of the mist. The far part has no local lights. A lamp glows in mist only within
+`fog_distance`. A camera that moves
+sideways at 30 m/s can show a faint band (6 of 255) along a ridge before bright mist.
 
 ### Environment and post-processing
 

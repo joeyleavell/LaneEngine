@@ -225,6 +225,10 @@ Set **Height falloff** to zero for uniform fog. **Fog distance** limits how far
 fog accumulates. **Albedo** colors the scattered light. Positive **Anisotropy**
 brightens fog toward lights. Right-click a field to reset it. Save the scene with Ctrl+S.
 
+**Render Settings** > **Mist** fills the valleys out to the horizon: check **Mist**, then set
+**Amount**, **Level** and **Softness**. **Pooling** at 0 makes one level sea over **Base height**.
+A fog volume with **Seen from afar** on puts a bank where you want one, such as on a mountainside.
+
 Open **Render Settings** beside the Inspector. It holds the scene's look, saved in the scene, with undo: **Sun**, **Lighting** (environment and ambient), **Exposure** (Manual at an EV100, Auto between two, or Camera, from the f-stop, shutter and ISO; compensation in all three), **Camera** (f-stop, shutter, ISO, sensor height, the view's focal length, and the focus: a distance, a point clicked in the view with Pick focus, or an entity with Follow selected; and **Depth of field**, with its largest blur and the aperture's blades; and **Motion blur**, by the shutter's time or an angle, with its longest blur and how much the camera's own motion counts), **Volumetric fog**, **Shadows** (distance and softness), **Ambient Occlusion** (strength, radius, power), **Global Illumination** (the Diffuse method: None, Screen Space or Voxel; the Specular method: None or Screen Space; it says when your quality runs less), **Post Processing** (bloom, the tone curve), and **Advanced** (cascade splits, caster reach, the cluster range).
 
 Lights are in real units: a point or spot light in lumens or candela, a sun in lux (buttons for full sun, overcast and moonlight), the environment and emissive colors in nits. A new light, sun or emissive color starts bright enough to see at the scene's current exposure. A new scene is daylight: 100,000 lux at EV 15. Scenes from before keep their numbers and their look (EV -0.26, where 1 nit shows as 1; their old exposure is the compensation).
