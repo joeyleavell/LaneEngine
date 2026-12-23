@@ -25,7 +25,7 @@ about. Its code is not in this repository.
 |---|---|---|
 | Sponza's mesh, 1 thread | 115-170 ms | 143-158 ms |
 | the same, 24 threads | 15-23 ms | 17-20 ms (its tiles on threads of the benchmark's) |
-| an obstacle moved | 1.1-1.5 ms | **0.07-0.11 ms** (its tile cache) |
+| an obstacle moved | 0.3-0.5 ms (made faster later, timed without Detour beside it) | **0.07-0.11 ms** (its tile cache) |
 | 1,000 paths, 1 thread | **2.8-3.2 ms** | 3.9-4.2 ms |
 | 1,000 places looked up | **0.3-0.5 ms** | 0.7-1.0 ms |
 | 1,000 rays along the ground | 0.5-0.7 ms | **0.25 ms** |

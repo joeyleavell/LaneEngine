@@ -46,7 +46,9 @@ nothing changed from an older mesh.
    joined into solid columns: their tops with enough room above are floors.
 3. `field.lane`: which floors join (a step), how far each is from a wall or a ledge, the kind of
    ground.
-4. `carve.lane`: areas and obstacles, then regions of joined floors.
+4. `carve.lane`: areas and obstacles, then regions of joined floors. An obstacle that moves starts
+   here: a tile keeps its floors and which of them join (2 bytes a floor), and is left alone when
+   the obstacles take the same floors of it as before.
 5. `contour.lane`, `poly.lane`: the regions' outlines straightened, then cut into convex
    polygons of at most 8 corners.
 6. `tile.lane`, `jump.lane`: joined to the tiles around, drops and jumps found.
@@ -168,7 +170,7 @@ cells: 60 tiles, 362 polygons), Ryzen 9 5900X, release build:
 | The whole mesh | 101-114 ms | 14 ms |
 | 1,000 paths (11 m, 11 polygons on average) | 2.7 ms | 0.30 ms |
 | Half a metre of the level changed: 2 tiles | 12-13 ms | |
-| An obstacle moved: 4 tiles, 0.25 ms each | 1.0 ms, 1.7 at most | |
+| An obstacle moved: 3 tiles, 0.1 ms each | 0.3-0.5 ms, 0.8 at most | |
 | 1,000 nearest points | 0.17 ms | |
 | 1,000 rays along the ground | 0.5 ms | |
 

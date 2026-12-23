@@ -6,11 +6,13 @@
 
 import std.mem;
 
-const FLOORS: u32 = 16384;   // of one tile
+const FLOORS: u32 = 16384;    // of one tile
+const WAY: u32 = 16392;       // from one way's joins to the next's (TileWork.near)
 const REGIONS: u32 = 1024;
-const TURNS: u32 = 16384;    // corners of outlines before they are straightened
-const ROUGH: u32 = 4096;     // and after
-const NO_REGION: u16 = 0xFFFF;
+const TURNS: u32 = 16384;     // corners of outlines before they are straightened
+const ROUGH: u32 = 4096;      // and after
+const NO_REGION: u32 = 0xFFFF;
+const NOBODY: u32 = 0xFFFE;   // while flooding: a floor nobody can stand on
 
 pub struct TileWork
 {
@@ -23,12 +25,14 @@ pub struct TileWork
     up: []i32,
     kind: []u8,     // the area; WALLED
     live: []u8,     // the same with the obstacles
-    near: []u32,    // 4 a floor
-    region: []u16,
-    seen: []u16,    // by cell: the region that has it
+    near: []u32,    // the floor each joins over each way, WAY rows a way; NONE
+    region: []u32,
+    seen: []u32,    // by cell: the region that has it
     queue: []u32,
-    marks: []u8,    // edges still to follow, a bit a way
-    poly: []u16,
+    edges: []u8,    // over which ways a floor's region ends, a bit a way
+    marks: []u8,    // those still to follow
+    poly: []u32,
+    stamped: u64,   // which floors the obstacles take: 0 none, else a number for the set
     regions: u32,
     region_area: []u8,
     // contour.lane
@@ -67,12 +71,13 @@ fn make_tile_work(arena: *mem.Arena) -> TileWork
         up = mem.alloc(arena, i32, n),
         kind = mem.alloc(arena, u8, n),
         live = mem.alloc(arena, u8, n),
-        near = mem.alloc(arena, u32, n * 4),
-        region = mem.alloc(arena, u16, n),
-        seen = mem.alloc(arena, u16, cells),
+        near = mem.alloc(arena, u32, u64(WAY) * 4),
+        region = mem.alloc(arena, u32, n),
+        seen = mem.alloc(arena, u32, cells),
         queue = mem.alloc(arena, u32, n),
+        edges = mem.alloc(arena, u8, n),
         marks = mem.alloc(arena, u8, n),
-        poly = mem.alloc(arena, u16, n),
+        poly = mem.alloc(arena, u32, n),
         region_area = mem.alloc(arena, u8, u64(REGIONS)),
         turn = mem.alloc(arena, Turn, u64(TURNS)),
         path = mem.alloc(arena, Turn, u64(ROUGH)),
@@ -92,13 +97,57 @@ fn make_tile_work(arena: *mem.Arena) -> TileWork
     };
 }
 
-// t.live and t.region from t.kind and the obstacles.
-fn carve(n: *const Nav, t: *TileWork, x: i32, z: i32)
+// t.near, which nothing that stands in the way changes: a tile keeps it (Nav.floor_near).
+fn join_tile(n: *const Nav, t: *TileWork)
 {
-    for (k in 0..t.floors) { t.live[k] = t.kind[k]; }
-    stamp_obstacles(n, t, f32(x) * n.size, f32(z) * n.size);
     join_floors(t, n.side, i32(ceil(n.agent.height * HEIGHTS)), step_units(n));
-    flood(n, t);
+}
+
+const NO_JOIN: u32 = 15;
+
+fn beyond(d: u32, side: u32) -> u32
+{
+    let s = bitcast(i32, side);
+    return bitcast(u32, way_x(d) + way_z(d) * s);
+}
+
+// t.near in 4 bits a way: which floor of the next cell it is, from the lowest. False: some cell
+// has too many floors for that.
+fn pack_joins(t: *const TileWork, side: u32, out: []u16) -> bool
+{
+    for (k in 0..t.floors) { out[k] = 0; }
+    for (d in 0..u32(4))
+    {
+        let off = beyond(d, side);
+        for (k in 0..t.floors)
+        {
+            let o = t.near[d * WAY + k];
+            var at = NO_JOIN;
+            if (o != NONE)
+            {
+                at = o - t.first[t.cell[k] + off];
+                if (at >= NO_JOIN) { return false; }
+            }
+            out[k] |= trunc(u16, at << d * 4);
+        }
+    }
+    return true;
+}
+
+spmd fn unpack_joins(t: uniform *TileWork, side: uniform u32, from: uniform []const u16)
+{
+    for (d in 0..u32(4))
+    {
+        let off = beyond(d, side);
+        let row = d * WAY;
+        foreach (k in 0..t.floors)
+        {
+            let at = u32(from[k]) >> d * 4 & NO_JOIN;
+            let none = at == NO_JOIN;
+            let c = select(none, 0, t.cell[k] + off);
+            t.near[row + k] = select(none, NONE, gather(t.first, c) + at);
+        }
+    }
 }
 
 // t.near: as join_groups, among the tile's own floors.
@@ -132,7 +181,7 @@ spmd fn join_floors(t: uniform *TileWork, side: uniform u32, height: uniform i32
                 off = select(joins, by, off);
                 j += 1;
             }
-            scatter(t.near, g * 4 + d, best);
+            t.near[d * WAY + g] = best;
         }
     }
 }
@@ -148,19 +197,37 @@ fn leaves(c: u32, d: u32, side: u32) -> bool
     return c / side == 0;
 }
 
+// t.region: nobody has a floor yet, or nobody can. t.edges: none.
+spmd fn start_flood(t: uniform *TileWork, cells: uniform u32)
+{
+    foreach (k in 0..t.floors)
+    {
+        t.region[k] = select(t.live[k] < SOLID, NO_REGION, NOBODY);
+        t.edges[k] = 0;
+    }
+    foreach (c in 0..cells) { t.seen[c] = NO_REGION; }
+}
+
+spmd fn end_flood(t: uniform *TileWork)
+{
+    foreach (k in 0..t.floors)
+    {
+        t.region[k] = select(t.region[k] == NOBODY, NO_REGION, t.region[k]);
+    }
+}
+
 // The regions, in the order of their first floors.
 fn flood(n: *const Nav, t: *TileWork)
 {
     let side = n.side;
     t.regions = 0;
-    for (k in 0..t.floors) { t.region[k] = NO_REGION; }
-    for (c in 0..side * side) { t.seen[c] = NO_REGION; }
+    start_flood(t, side * side);
     let least = u32(n.settings.island / (n.cell * n.cell));
     for (s in 0..t.floors)
     {
-        if (!is_live(t, s) || t.region[s] != NO_REGION) { continue; }
+        if (t.region[s] != NO_REGION) { continue; }
         if (t.regions >= REGIONS) { t.dropped += 1; break; }
-        let id = trunc(u16, t.regions);
+        let id = t.regions;
         let area = t.live[s];
         var head: u32 = 0;
         var tail: u32 = 1;
@@ -172,14 +239,19 @@ fn flood(n: *const Nav, t: *TileWork)
         {
             let k = t.queue[head];
             head += 1;
+            // (what does not join now never will)
+            var edges: u32 = 0;
             for (d in 0..u32(4))
             {
-                if (leaves(t.cell[k], d, side)) { alone = false; continue; }
-                let o = t.near[k * 4 + d];
-                if (o == NONE || !is_live(t, o) || t.region[o] == id) { continue; }
-                if (t.region[o] != NO_REGION || t.live[o] != area || t.seen[t.cell[o]] == id)
+                let o = t.near[d * WAY + k];
+                if (o == NONE) { edges |= u32(1) << d; continue; }
+                let r = t.region[o];
+                if (r == id) { continue; }
+                if (r == NOBODY) { edges |= u32(1) << d; continue; }
+                if (r != NO_REGION || t.live[o] != area || t.seen[t.cell[o]] == id)
                 {
                     alone = false;
+                    edges |= u32(1) << d;
                     continue;
                 }
                 t.region[o] = id;
@@ -187,14 +259,16 @@ fn flood(n: *const Nav, t: *TileWork)
                 t.queue[tail] = o;
                 tail += 1;
             }
+            t.edges[k] = trunc(u8, edges);
         }
-        if (alone && tail < least)
+        if (alone && tail < least && !reaches_out(t, side, tail))
         {
             // An island too small to matter.
             for (q in 0..tail)
             {
-                t.region[t.queue[q]] = NO_REGION;
+                t.region[t.queue[q]] = NOBODY;
                 t.live[t.queue[q]] = WALLED;
+                t.edges[t.queue[q]] = 0;
             }
             for (q in 0..tail) { t.seen[t.cell[t.queue[q]]] = NO_REGION; }
             continue;
@@ -202,4 +276,17 @@ fn flood(n: *const Nav, t: *TileWork)
         t.region_area[id] = area;
         t.regions += 1;
     }
+    end_flood(t);
+}
+
+// Whether any of the first `count` floors of the queue is at the tile's edge.
+fn reaches_out(t: *const TileWork, side: u32, count: u32) -> bool
+{
+    for (q in 0..count)
+    {
+        let c = t.cell[t.queue[q]];
+        let x = c % side;
+        if (x == 0 || x == side - 1 || c < side || c >= side * (side - 1)) { return true; }
+    }
+    return false;
 }
