@@ -74,7 +74,7 @@ fn tense(s: *synth.Sound, p: *const Tense)
   pattern is as long as its steps, rounded up to whole beats. A token that is not one
   makes the bake fail with the reason. `transpose(g, p, semitones)` moves one.
 - **Notes**: `note("C#4")`, `chord(root, .minor7, out)`, `degree(root, .dorian, d)`
-  (scales: major, minor, harmonic, dorian, phrygian, pentatonic, blues, chromatic).
+  (scales: major, minor, harmonic, dorian, mixolydian, lydian, phrygian, pentatonic, blues, chromatic).
 - **Instruments**: `bass(wave)`, `sub_bass`, `lead`, `pad`, `pluck`, `bell` (FM),
   `strings`, and drums `kick`, `snare`, `hat(open)`, `clap`, `tom` (pitched), `cymbal`,
   `rim`. Each is an `Instrument`: change its `patch` (two oscillators with unison spread,
@@ -87,6 +87,11 @@ fn tense(s: *synth.Sound, p: *const Tense)
   start (panned), the reverb send, then the end either wrapped onto the start (`loops`:
   releases and the reverb's tail continue into bar 1, so the loop has no seam, and the
   `.wav` gets a `smpl` loop) or kept as a ring-out and trimmed.
+
+## Acoustic instruments
+
+[eng.synth.acoustic](acoustic/README.md) has modelled strings, winds, drums and bells, played
+from scores written as text by players in a hall or a tavern.
 
 ## Judging a sound without hearing it
 

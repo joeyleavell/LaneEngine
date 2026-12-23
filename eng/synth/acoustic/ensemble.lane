@@ -1,0 +1,1138 @@
+// eng.synth.acoustic: players in a room.
+//
+//     var e = acoustic.ensemble(arena, 48000.0, 3, 92.0, acoustic.HALL, seed);
+//     acoustic.key(&e, "D", .dorian);
+//     let harp = acoustic.player(&e, acoustic.harp(), f32x3(6.0, 1.0, 13.0), 0.0);
+//     let fiddle = acoustic.player(&e, acoustic.fiddle(), f32x3(9.5, 1.5, 12.0), -2.0);
+//     acoustic.write(&e, harp, "mp D3+A+D4+F&*3 | C3+G+C4+E&*3", 1.0, 0.0);
+//     acoustic.write(&e, fiddle, "mf (D5*2 E) | (F*2 E),", 1.0, 0.0);
+//     let s = acoustic.perform(&e, 2.0, false, 4);
+//
+// The band keeps one pulse that leans on the ends of phrases and never runs
+// like a clock. Each player is a little early or late in a way that wanders,
+// starts notes unevenly by a few milliseconds, plays the first beat of a bar
+// a shade fuller, shapes each phrase towards a high point and lets it go,
+// and never plays anything twice the same.
+
+import std.mem;
+import std.str;
+import std.cpu;
+import eng.synth;
+
+pub const MAX_PARTS: u32 = 24;
+const MAX_TEMPI: u32 = 64;
+const GRID: u32 = 16;   // tempo map points a beat
+const MAX_BREATHS: u32 = 1024;
+
+pub struct Hit
+{
+    beat: f32,
+    level: f32,
+    place: f32,
+    bend: f32,
+    damp: f32,
+}
+
+pub struct Part
+{
+    instrument: Instrument,
+    seat: f32x3,    // meters in the room
+    gain: f32,
+    wash: f32,      // how much of it goes to the room's tail
+    players: u32,   // a section of several
+    spread: f32,    // meters they sit apart
+    loose: f32,     // seconds this player strays
+    push: f32,      // seconds ahead (-) or behind (+) of the pulse
+    leads: bool,    // the band leans on this part's phrases
+    stem: u32,      // which layer it is in
+    events: []Event,
+    count: u32,
+    hits: []Hit,
+    hit_count: u32,
+    loud: f32,      // the loudness its next text starts with
+}
+
+pub struct Tempo
+{
+    beat: f32,
+    bpm: f32,
+}
+
+pub struct Ensemble
+{
+    arena: *mem.Arena,
+    rate: f32,
+    beats_per_bar: f32,
+    seed: u32,
+    room: RoomKind,
+    parts: [24]Part,
+    part_count: u32,
+    tempi: [64]Tempo,
+    tempo_count: u32,
+    breaths: []f32,
+    breath_count: u32,
+    lean: f32,   // how much the pulse gives at the end of a phrase (0.06: 6 %)
+    sway: f32,   // how much it wanders (0.008)
+    // beats that belong together: 3 in a jig written in eighths
+    group: f32,
+    // a dance's unevenness: how much later (in beats) the second note of a group
+    // of three, or the offbeat of a beat, comes
+    lilt: f32,
+    key_root: f32,       // 0..11
+    key_scale: synth.Scale,
+    seconds_of: []f32,   // the tempo map, GRID points a beat
+    grid_count: u32,
+    lufs: f32,           // the loudness perform aims for (0: leave it)
+    gain: f32,           // what perform multiplied by, for stems
+    warmth: f32,         // dB more (or less) under 150 Hz in the finished piece
+    air: f32,            // and above 4 kHz
+    fixed_gain: f32,     // use this one (0: work it out)
+    stems: u32,          // which stems perform plays, a bit each
+    error: []const u8,
+}
+
+pub fn ensemble(
+    arena: *mem.Arena,
+    rate: f32,
+    beats_per_bar: u32,
+    bpm: f32,
+    room: RoomKind,
+    seed: u32,
+) -> Ensemble
+{
+    var e = Ensemble{
+        arena = arena,
+        rate = rate,
+        beats_per_bar = f32(beats_per_bar),
+        seed = seed,
+        room = room,
+        breaths = mem.alloc(arena, f32, u64(MAX_BREATHS)),
+        lean = 0.05,
+        sway = 0.008,
+        group = 1.0,
+        lilt = 0.0,
+        lufs = -18.0,
+        warmth = -1.5,
+        air = 2.0,
+        stems = 0xFFFFFFFF,
+        key_scale = .major,
+        ..
+    };
+    e.error = "";
+    e.tempi[0] = { beat = 0.0, bpm = bpm };
+    e.tempo_count = 1;
+    return e;
+}
+
+pub fn key(e: *Ensemble, root: []const u8, scale: synth.Scale)
+{
+    var name: [4]u8 = [0, 0, 0, 0];
+    let n = min(len(root), u64(2));
+    for (k in 0..n) { name[k] = root[k]; }
+    name[n] = '4';
+    let m = synth.note(name[0..n + 1]);
+    e.key_root = m - 12.0 * floor(m / 12.0);
+    e.key_scale = scale;
+}
+
+// The tempo from `bar` on, reached in a straight line from the point before
+// (two points close together: a jump).
+pub fn tempo(e: *Ensemble, bar: f32, bpm: f32)
+{
+    if (e.tempo_count >= MAX_TEMPI) { return; }
+    e.tempi[e.tempo_count] = { beat = bar * e.beats_per_bar, bpm = bpm };
+    e.tempo_count += 1;
+}
+
+// Seats a player; the number to write for. `gain_db` against the others.
+pub fn player(e: *Ensemble, instrument: Instrument, seat_at: f32x3, gain_db: f32) -> u32
+{
+    if (e.part_count >= MAX_PARTS)
+    {
+        e.error = "more than 24 parts";
+        return 0;
+    }
+    let k = e.part_count;
+    e.parts[k] = {
+        instrument = instrument,
+        seat = seat_at,
+        gain = synth.db_to_gain(gain_db),
+        wash = 1.0,
+        players = 1,
+        spread = 0.8,
+        loose = 0.007,
+        push = 0.0,
+        leads = false,
+        stem = 0,
+        events = mem.alloc(e.arena, Event, 6000),
+        count = 0,
+        hits = mem.alloc(e.arena, Hit, 6000),
+        hit_count = 0,
+        loud = 0.5,
+    };
+    e.part_count += 1;
+    return k;
+}
+
+fn fail_at(e: *Ensemble, part: u32, why: []const u8, text: []const u8, at: u64)
+{
+    if (len(e.error) > 0) { return; }
+    var b = str.builder(e.arena, 400);
+    str.append(&b, e.parts[part].instrument.name);
+    str.append(&b, ": ");
+    str.append(&b, why);
+    str.append(&b, ", at: ");
+    let from = select(at > 30, at - 30, u64(0));
+    str.append(&b, text[from..min(at + 24, len(text))]);
+    e.error = str.text(&b);
+}
+
+// Writes text (score.lane) for a part from `bar` on, in units of `unit`
+// beats. Gives the bar it ends on.
+pub fn write(e: *Ensemble, part: u32, text: []const u8, unit: f32, bar: f32) -> f32
+{
+    let p = &e.parts[part];
+    let start = bar * e.beats_per_bar;
+    let t = read_tune(e.arena, text, unit, e.beats_per_bar, start, p.loud);
+    if (len(t.error) > 0)
+    {
+        fail_at(e, part, t.error, text, t.error_at);
+        return bar;
+    }
+    let phrases = p.count * 64;
+    for (k in 0..t.count)
+    {
+        if (u64(p.count) >= len(p.events))
+        {
+            fail_at(e, part, "too many notes", text, 0);
+            break;
+        }
+        var ev = t.events[k];
+        if (ev.pitch < p.instrument.lowest || ev.pitch > p.instrument.highest)
+        {
+            var b = str.builder(e.arena, 80);
+            str.append(
+                &b,
+                f"a note out of its range (MIDI {ev.pitch:.0}, beat {ev.beat:.1} of the text)",
+            );
+            fail_at(e, part, str.text(&b), text, 0);
+        }
+        ev.beat += start;
+        ev.phrase += phrases;
+        p.events[p.count] = ev;
+        p.count += 1;
+    }
+    if (p.leads)
+    {
+        for (k in 0..t.breath_count)
+        {
+            if (e.breath_count < MAX_BREATHS)
+            {
+                e.breaths[e.breath_count] = t.breaths[k] + start;
+                e.breath_count += 1;
+            }
+        }
+    }
+    return bar + t.beats / e.beats_per_bar;
+}
+
+// Drum hits as text: x a stroke, X a strong one, o a soft one, d deep in the
+// middle, r on the rim, u the stick's upstroke, m muffled by the hand; . silence;
+// `|` checked as in write; loudness marks as in write; x:0.7. `times` in a row.
+pub fn beat(e: *Ensemble, part: u32, text: []const u8, unit: f32, bar: f32, times: u32) -> f32
+{
+    let p = &e.parts[part];
+    var at = bar * e.beats_per_bar;
+    for (round in 0..times)
+    {
+        var loud = p.loud;
+        var i: u64 = 0;
+        while (i < len(text))
+        {
+            while (i < len(text) && blank(text[i])) { i += 1; }
+            if (i >= len(text)) { break; }
+            let from = i;
+            while (i < len(text) && !blank(text[i])) { i += 1; }
+            let tok = text[from..i];
+            if (str.equal(tok, "|"))
+            {
+                let b = at / e.beats_per_bar;
+                if (abs(b - floor(b + 0.5)) > 0.002)
+                {
+                    fail_at(e, part, "a bar line is not on a bar", text, from);
+                }
+                continue;
+            }
+            let l = loudness_of(tok);
+            if (l >= 0.0)
+            {
+                loud = l;
+                continue;
+            }
+            var h = Hit{ beat = at, level = loud, place = 0.42, bend = 0.0, damp = 0.0 };
+            var sounds = true;
+            switch (tok[0])
+            {
+                case 'x': {}
+                case 'X': { h.level = loud * 1.25; h.place = 0.3; }
+                case 'o': { h.level = loud * 0.62; h.place = 0.5; }
+                case 'd': { h.level = loud * 1.15; h.place = 0.08; }
+                case 'r': { h.level = loud * 0.75; h.place = 0.9; h.bend = 1.0; }
+                case 'u': { h.level = loud * 0.7; h.place = 0.58; h.bend = 0.5; }
+                case 'm': { h.level = loud * 0.8; h.place = 0.35; h.bend = 3.0; h.damp = 0.12; }
+                case '.': { sounds = false; }
+                default:
+                {
+                    fail_at(e, part, "not a stroke (x X o d r u m .)", text, from);
+                    return bar;
+                }
+            }
+            var j: u64 = 1;
+            var length = unit;
+            while (j < len(tok))
+            {
+                var q = j + 1;
+                while (q < len(tok) && ((tok[q] >= '0' && tok[q] <= '9') || tok[q] == '.'))
+                {
+                    q += 1;
+                }
+                let (v, ok) = str.parse_float(tok[j + 1..q]);
+                if (!ok)
+                {
+                    fail_at(e, part, "a number is missing", text, from);
+                    return bar;
+                }
+                if (tok[j] == '*') { length *= f32(v); }
+                if (tok[j] == '/') { length /= f32(v); }
+                if (tok[j] == ':') { h.level *= f32(v); }
+                j = q;
+            }
+            if (sounds && u64(p.hit_count) < len(p.hits))
+            {
+                p.hits[p.hit_count] = h;
+                p.hit_count += 1;
+            }
+            at += length;
+        }
+    }
+    return at / e.beats_per_bar;
+}
+
+// ---------------------------------------------------------------------------
+// Time
+
+fn build_time(e: *Ensemble, beats: f32)
+{
+    let n = u32((beats + 40.0) * f32(GRID)) + 2;
+    e.seconds_of = mem.alloc(e.arena, f32, u64(n));
+    e.grid_count = n;
+    // the points in order
+    for (a in 0..e.tempo_count)
+    {
+        for (b in 1..e.tempo_count)
+        {
+            if (e.tempi[b].beat < e.tempi[b - 1].beat)
+            {
+                let x = e.tempi[b];
+                e.tempi[b] = e.tempi[b - 1];
+                e.tempi[b - 1] = x;
+            }
+        }
+    }
+    var t: f64 = 0.0;
+    var seg: u32 = 0;
+    for (i in 0..n)
+    {
+        e.seconds_of[i] = f32(t);
+        let b = (f32(i) + 0.5) / f32(GRID);
+        while (seg + 1 < e.tempo_count && b >= e.tempi[seg + 1].beat) { seg += 1; }
+        var bpm = e.tempi[seg].bpm;
+        if (seg + 1 < e.tempo_count)
+        {
+            let p = e.tempi[seg];
+            let q = e.tempi[seg + 1];
+            bpm = synth.lerp(
+                p.bpm,
+                q.bpm,
+                clamp((b - p.beat) / max(q.beat - p.beat, 0.001), 0.0, 1.0),
+            );
+        }
+        // the band leans back into a breath and picks up after it
+        var give: f32 = 0.0;
+        for (k in 0..e.breath_count)
+        {
+            let d = b - e.breaths[k];
+            if (d > -1.6 && d < 0.6)
+            {
+                let u = select(d < 0.0, 1.0 + d / 1.6, 1.0 - d / 0.6);
+                give = max(give, u * u);
+            }
+        }
+        bpm *= 1.0 - e.lean * give;
+        bpm *= 1.0 + e.sway * wander(e.seed ^ 0x7E, b, 0.13);
+        t += 60.0 / f64(bpm) / f64(GRID);
+    }
+}
+
+// When `beat` comes, in seconds from the start (after perform).
+pub fn seconds_at(e: *const Ensemble, beat_at: f32) -> f32
+{
+    let x = clamp(beat_at * f32(GRID), 0.0, f32(e.grid_count - 2));
+    let i = u32(x);
+    return synth.lerp(e.seconds_of[i], e.seconds_of[i + 1], x - f32(i));
+}
+
+fn in_key(e: *const Ensemble, pitch: f32, steps: i32) -> f32
+{
+    // the next note of the key above or below
+    var p = pitch;
+    let way = select(steps > 0, 1.0, -1.0);
+    for (k in u32(0)..4)
+    {
+        p += way;
+        let c = p - e.key_root;
+        let m = c - 12.0 * floor(c / 12.0);
+        for (d in i32(0)..12)
+        {
+            let q = synth.degree(0.0, e.key_scale, d);
+            if (q < 12.0 && abs(q - m) < 0.1) { return p; }
+        }
+    }
+    return pitch + way * 2.0;
+}
+
+// ---------------------------------------------------------------------------
+// Playing
+
+// One player's notes, as times and efforts.
+struct Played
+{
+    notes: []Note,
+    count: u32,
+}
+
+fn shape_level(e: *const Ensemble, p: *const Part, k: u32, seed: u32) -> f32x2
+{
+    let ev = &p.events[k];
+    // where in its phrase
+    var first = ev.beat;
+    var last = ev.beat + ev.beats;
+    var a = k;
+    while (a > 0 && p.events[a - 1].phrase == ev.phrase) { a -= 1; }
+    var b = k;
+    while (b + 1 < p.count && p.events[b + 1].phrase == ev.phrase) { b += 1; }
+    first = p.events[a].beat;
+    last = p.events[b].beat + p.events[b].beats;
+    let u = clamp((ev.beat - first) / max(last - first, 0.5), 0.0, 1.0);
+    // up to a high point two thirds in, then away
+    let arch = select(u < 0.62, u / 0.62, 1.0 - 0.8 * (u - 0.62) / 0.38);
+    var by = -0.045 + 0.085 * arch;
+    // the bar's weight
+    let in_bar = ev.beat - e.beats_per_bar * floor(ev.beat / e.beats_per_bar);
+    let group = in_bar / e.group;
+    let frac = group - floor(group + 0.01);
+    if (in_bar < 0.02)
+    {
+        by += 0.045;
+    }
+    else if (frac < 0.02)
+    {
+        by += 0.012;
+    }
+    else
+    {
+        by -= 0.022;
+    }
+    // higher in the line: a little more
+    by += 0.05 * synth.signed(synth.hash(k, seed ^ 0xA1));
+    let s = ev.scale;
+    return f32x2(clamp((ev.level + by) * s, 0.03, 1.1), clamp((ev.level_end + by) * s, 0.03, 1.1));
+}
+
+// Where a dance puts a beat.
+fn lilted(e: *const Ensemble, b: f32) -> f32
+{
+    if (e.lilt == 0.0) { return b; }
+    let g = floor(b / e.group + 0.0005) * e.group;
+    let u = max(b - g, 0.0);
+    if (e.group < 2.5)
+    {
+        let h = e.group * 0.5;
+        let late = h + e.lilt;
+        return g + select(u < h, u / h * late, late + (u - h) / h * (e.group - late));
+    }
+    // long, short, middling
+    let a = 1.0 + e.lilt;
+    let c = 2.0 + e.lilt * 0.45;
+    if (u < 1.0) { return g + u * a; }
+    if (u < 2.0) { return g + a + (u - 1.0) * (c - a); }
+    return g + c + (u - 2.0) / (e.group - 2.0) * (e.group - c);
+}
+
+fn onset_of(e: *const Ensemble, p: *const Part, beat_at: f32, k: u32, seed: u32) -> f32
+{
+    let t = seconds_at(e, lilted(e, beat_at));
+    let drift = p.loose * wander(seed ^ 0x3D, t, 0.22);
+    let jitter = p.loose * 0.45 * synth.signed(synth.hash(k, seed ^ 0x9E));
+    return max(t + p.push + drift + jitter, 0.0);
+}
+
+fn add_note(q: *Played, n: Note)
+{
+    if (u64(q.count) < len(q.notes))
+    {
+        q.notes[q.count] = n;
+        q.count += 1;
+    }
+}
+
+// A line for a bow or a breath: one note after another.
+fn play_line(e: *const Ensemble, scratch: *mem.Arena, p: *const Part, seed: u32) -> Played
+{
+    var q = Played{ notes = mem.alloc(scratch, Note, u64(p.count) * 6 + 8), count = 0 };
+    let blown = p.instrument.model == .wind;
+    var k: u32 = 0;
+    while (k < p.count)
+    {
+        let ev = &p.events[k];
+        if (ev.chord > 0)
+        {
+            k += 1;   // one string at a time: the lowest note of a chord is played
+            continue;
+        }
+        let lv = shape_level(e, p, k, seed);
+        var on = onset_of(e, p, ev.beat, k, seed);
+        if (ev.grace > 0.0)
+        {
+            // quick notes borrow from the end of what came before
+            var more: u32 = 0;
+            while (k + more < p.count && p.events[k + more].grace > 0.0) { more += 1; }
+            let each = 0.062;
+            let main_on = onset_of(e, p, ev.beat, k + more, seed);
+            for (g in 0..more)
+            {
+                let ge = &p.events[k + g];
+                let at = main_on - each * f32(more - g);
+                if (g == 0 && q.count > 0) { cut(&q, at); }
+                add_note(
+                    &q,
+                    {
+                        pitch = ge.pitch,
+                        on = max(at, 0.0),
+                        off = max(at + each, 0.01),
+                        level = lv.x * 0.92,
+                        level_end = lv.x * 0.92,
+                        joined = g > 0 || ge.joined,
+                        brief = true,
+                        ..
+                    },
+                );
+            }
+            k += more;
+            continue;
+        }
+        let end_beat = ev.beat + ev.beats;
+        // the next note's start, if it follows at once
+        var next = k + 1;
+        while (next < p.count && (p.events[next].chord > 0 || p.events[next].grace > 0.0))
+        {
+            next += 1;
+        }
+        let follows = next < p.count && abs(p.events[next].beat - end_beat) < 0.02;
+        var off = seconds_at(e, end_beat);
+        if (follows) { off = onset_of(e, p, p.events[next].beat, next, seed); }
+        let whole = off - on;
+        if (ev.short)
+        {
+            off = on + max(whole * 0.42, 0.06);
+        }
+        else if (ev.last)
+        {
+            off -= min(0.16, whole * 0.22);
+        }
+        else if (follows && !p.events[next].joined && blown && !ev.full)
+        {
+            off -= min(0.028, whole * 0.12);   // the tongue
+        }
+        off = max(off, on + 0.03);
+        if (q.count > 0 && q.notes[q.count - 1].off > on) { cut(&q, on); }
+        let long_note = synth.smoothstep(0.45, 1.4, off - on);
+        var n = Note{
+            pitch = ev.pitch,
+            on = on,
+            off = off,
+            level = lv.x,
+            level_end = lv.y - select(ev.last, 0.16, 0.04) * long_note,
+            swell = 0.11 * long_note,
+            accent = ev.accent,
+            joined = ev.joined,
+            vibrato = select(ev.straight, 0.0, 1.0),
+            ..
+        };
+        if (ev.ornament)
+        {
+            let d = off - on;
+            let above = in_key(e, ev.pitch, 1);
+            let below = in_key(e, ev.pitch, -1);
+            if (d > 0.42)
+            {
+                // a roll: the note, a flick above, the note, a flick below, the note
+                let times: [5]f32 = [0.13, 0.045, 0.085, 0.045, 0.0];
+                let steps: [5]f32 = [ev.pitch, above, ev.pitch, below, ev.pitch];
+                var at = on;
+                for (g in u32(0)..5)
+                {
+                    let end = select(
+                        g == 4,
+                        off,
+                        at + times[g] * synth.range_of(seed, k * 8 + g, 0.85, 1.15),
+                    );
+                    var m = n;
+                    m.pitch = steps[g];
+                    m.on = at;
+                    m.off = end;
+                    m.brief = g < 4;
+                    if (g > 0)
+                    {
+                        m.joined = true;
+                        m.accent = 0.0;
+                    }
+                    add_note(&q, m);
+                    at = end;
+                }
+            }
+            else
+            {
+                var m = n;
+                m.pitch = above;
+                m.off = on + 0.045;
+                m.brief = true;
+                add_note(&q, m);
+                n.on = on + 0.045;
+                n.joined = true;
+                n.accent = 0.0;
+                add_note(&q, n);
+            }
+        }
+        else
+        {
+            add_note(&q, n);
+        }
+        k += 1;
+    }
+    return q;
+}
+
+fn cut(q: *Played, at: f32)
+{
+    let n = &q.notes[q.count - 1];
+    n.off = max(min(n.off, at), n.on + 0.012);
+}
+
+// Strings that are plucked: every note its own, each on a string.
+fn play_strings(
+    e: *const Ensemble,
+    scratch: *mem.Arena,
+    p: *const Part,
+    body: *Body,
+    seed: u32,
+    bridge: []f32,
+    noise: []f32,
+)
+{
+    let i = &p.instrument;
+    let n = p.count;
+    let at = mem.alloc(scratch, Pluck, u64(n) * 3 + 1);
+    let string = mem.alloc(scratch, u32, u64(n) * 3 + 1);
+    var count: u32 = 0;
+    var free_at: [48]f32 = undefined;
+    for (s in 0..MAX_STRINGS) { free_at[s] = -1.0; }
+    for (k in 0..n)
+    {
+        let ev = &p.events[k];
+        let lv = shape_level(e, p, k, seed);
+        var on = onset_of(e, p, ev.beat, k, seed);
+        if (ev.grace > 0.0) { on -= 0.07; }
+        // a rolled chord opens like a hand; a plain one is never quite together
+        var chord_seed = synth.hash(u32(ev.beat * 16.0), seed);
+        let gap = select(
+            ev.roll > 0.0,
+            0.034 * synth.lerp(0.75, 1.35, synth.unit(chord_seed)),
+            0.0045,
+        );
+        on += f32(ev.chord) * gap;
+        var off = seconds_at(e, ev.beat + ev.beats) + 0.03;
+        if (ev.short) { off = on + max((off - on) * 0.4, 0.08); }
+        // melody over a chord: the top comes out
+        var level = lv.x * (1.0 - 0.12 * f32(min(ev.chord, 1)));
+        if (k + 1 < n && ev.chord > 0 && p.events[k + 1].chord == 0) { level = lv.x * 1.02; }
+        level = clamp(level + ev.accent * 0.16, 0.03, 1.0);
+        var pitches: [3]f32 = [ev.pitch, 0.0, 0.0];
+        var m: u32 = 1;
+        if (ev.ornament)
+        {
+            pitches[1] = in_key(e, ev.pitch, 1);
+            pitches[2] = ev.pitch;
+            m = 3;
+        }
+        for (g in 0..m)
+        {
+            let start = on + f32(g) * 0.068;
+            var s: u32 = 0;
+            if (i.strings > 0)
+            {
+                // the highest string that is free and reaches it, or the one
+                // resting longest
+                var best: f32 = 1.0e9;
+                for (t in 0..i.strings)
+                {
+                    let fret = pitches[g] - i.open[t];
+                    if (fret < -0.1 || fret > 15.0) { continue; }
+                    let busy = max(free_at[t] - start, 0.0);
+                    let cost = fret + min(busy, 1.0) * 14.0;
+                    if (cost < best)
+                    {
+                        best = cost;
+                        s = t;
+                    }
+                }
+                if (g > 0) { s = string[count - 1]; }
+                free_at[s] = off;
+            }
+            else
+            {
+                s = 1000 + u32(ev.pitch);
+            }
+            string[count] = s;
+            at[count] = {
+                pitch = pitches[g],
+                start = u32(max(start, 0.0) * e.rate),
+                stop = select(ev.short || i.strings > 0, u32(max(off, 0.0) * e.rate), 0xFFFFFFFF),
+                force = select(g == 0, level * select(ev.grace > 0.0, 0.7, 1.0), level * 0.62),
+                seed = synth.hash(k * 4 + g, seed ^ 0x51AA),
+                bend = 0.0,
+                bend_hz = 5.0,
+            };
+            count += 1;
+        }
+    }
+    // a string plucked again stops what it was doing
+    for (a in 0..count)
+    {
+        for (b in a + 1..count)
+        {
+            if (string[b] == string[a] && at[b].start > at[a].start)
+            {
+                let before = u32(0.012 * e.rate);
+                at[a].stop = min(
+                    at[a].stop,
+                    select(at[b].start > before, at[b].start - before, u32(0)),
+                );
+                break;
+            }
+        }
+        var kind = i.string;
+        // the same string struck again is stopped even on a harp
+        if (at[a].stop != 0xFFFFFFFF) { kind.ring = false; }
+        pluck(scratch, e.rate, &kind, body, &at[a], bridge, noise);
+    }
+}
+
+// The other strings answer the bridge: a halo under every note.
+fn ring_along(scratch: *mem.Arena, rate: f32, i: *const Instrument, seed: u32, bridge: []f32)
+{
+    if (i.sings_on <= 0.0) { return; }
+    let mark = scratch.used;
+    var r = synth.rng(seed ^ 0x51);
+    var b = bank(scratch, rate, 512);
+    var open: [48]f32 = undefined;
+    var count: u32 = 0;
+    if (i.model == .bow)
+    {
+        for (k in u32(0)..4) { open[count] = i.bow.open[k]; count += 1; }
+    }
+    else if (i.strings > 0)
+    {
+        for (k in 0..i.strings) { open[count] = i.open[k]; count += 1; }
+    }
+    else
+    {
+        // a harp's or a dulcimer's own scale, seven strings an octave
+        var p = i.lowest;
+        while (count < 40 && p < min(i.highest, 84.0))
+        {
+            open[count] = p;
+            count += 1;
+            p += select(count % 7 == 3 || count % 7 == 0, 1.0, 2.0);
+        }
+    }
+    for (k in 0..count)
+    {
+        let f0 = synth.note_hz(open[k] + synth.range(&r, -0.03, 0.03));
+        let partials = select(count > 12, u32(5), u32(12));
+        for (n in u32(1)..partials + 1)
+        {
+            let hz = f0 * f32(n);
+            let t60 = 2.6 / (1.0 + hz / 900.0);
+            // a mode's answer at its pitch is drive / (1 - r): keep that even
+            let g = 6.9 / (t60 * rate);
+            add_mode(&b, hz, t60, g * i.sings_on * 0.10, 1.0, 0.0);
+        }
+    }
+    let n = len(bridge);
+    var t: u64 = 0;
+    let x = mem.alloc(scratch, f32, 1024);
+    let o = mem.alloc(scratch, f32, 1024);
+    let o2 = mem.alloc(scratch, f32, 1024);
+    while (t < n)
+    {
+        let m = min(n - t, 1024);
+        for (k in 0..m)
+        {
+            x[k] = bridge[t + k];
+            o[k] = 0.0;
+        }
+        run_bank(&b, x[0..m], o[0..m], o2[0..m], 0.0, false);
+        for (k in 0..m) { bridge[t + k] += o[k]; }
+        t += m;
+    }
+    scratch.used = mark;
+}
+
+// One player of a part, dry, into its two sides.
+fn play_player(
+    e: *const Ensemble,
+    scratch: *mem.Arena,
+    part: u32,
+    who: u32,
+    a: []f32,
+    b: []f32,
+    bridge: []f32,
+    noise: []f32,
+)
+{
+    let p = &e.parts[part];
+    let i = &p.instrument;
+    let seed = synth.hash(part * 97 + who, e.seed ^ 0xBA2D);
+    let seconds = f32(trunc(u32, len(a))) / e.rate;
+    let mark = scratch.used;
+    switch (i.model)
+    {
+        case .strings:
+        {
+            var body = make_body(scratch, e.rate, &i.body, seed);
+            play_strings(e, scratch, p, &body, seed, bridge, noise);
+            ring_along(scratch, e.rate, i, seed, bridge);
+            for (k in 0..len(a)) { bridge[k] = bridge[k] + noise[k]; }
+            run_body(&body, bridge, a, b);
+        }
+        case .bow:
+        {
+            var body = make_body(scratch, e.rate, &i.body, seed);
+            let q = play_line(e, scratch, p, seed);
+            var h = i.habits;
+            var r = synth.rng(seed);
+            h.vibrato_hz *= synth.range(&r, 0.93, 1.07);
+            h.vibrato_cents *= synth.range(&r, 0.85, 1.15);
+            if (p.players > 1) { h.miss_cents *= 1.3; }
+            let tr = trace(scratch, e.rate, q.notes[0..q.count], &h, seconds, seed);
+            bow_line(scratch, e.rate, &i.bow, q.notes[0..q.count], &tr, seed, bridge);
+            ring_along(scratch, e.rate, i, seed, bridge);
+            run_body(&body, bridge, a, b);
+        }
+        case .wind:
+        {
+            let q = play_line(e, scratch, p, seed);
+            let tr = trace(scratch, e.rate, q.notes[0..q.count], &i.habits, seconds, seed);
+            blow_line(scratch, e.rate, &i.wind, q.notes[0..q.count], &tr, seed, a);
+            // the mouth hole and the far end are heard a little apart
+            let late = u32(0.0011 * e.rate);
+            for (k in 0..len(a))
+            {
+                let j = len(a) - 1 - k;
+                b[j] = select(j >= u64(late), a[max(j, u64(late)) - u64(late)] * 0.55, 0.0)
+                    + a[j] * 0.45;
+            }
+        }
+        case .skin, .boot:
+        {
+            for (k in 0..p.hit_count)
+            {
+                let h = p.hits[k];
+                let at = u32(onset_of(e, p, h.beat, k, seed) * e.rate);
+                let force = clamp(
+                    h.level + 0.05 * synth.signed(synth.hash(k, seed ^ 0xA1)),
+                    0.03,
+                    1.0,
+                );
+                if (i.model == .boot)
+                {
+                    foot_tap(e.rate, at, force, synth.hash(k, seed), a, b);
+                }
+                else
+                {
+                    let s = Strike{
+                        at = at,
+                        force = force,
+                        place = h.place,
+                        bend = h.bend,
+                        damp = h.damp,
+                        seed = synth.hash(k, seed),
+                    };
+                    strike_skin(scratch, e.rate, &i.skin, &s, a, b);
+                }
+            }
+        }
+        case .bell:
+        {
+            for (k in 0..p.count)
+            {
+                let ev = &p.events[k];
+                let at = u32(onset_of(e, p, ev.beat, k, seed) * e.rate);
+                let lv = shape_level(e, p, k, seed);
+                ring_bell(scratch, e.rate, &i.bell, ev.pitch, at, lv.x, synth.hash(k, seed), a, b);
+            }
+        }
+    }
+    let g = i.level * p.gain / sqrt(f32(max(p.players, 1)));
+    var cut_a = synth.biquad_at(e.rate, .highpass, max(i.low_cut, 10.0), 0.6, 0.0);
+    var cut_b = cut_a;
+    var air_a = synth.biquad_at(e.rate, .highshelf, 3000.0, 0.6, i.air);
+    var air_b = air_a;
+    for (k in 0..len(a))
+    {
+        a[k] = synth.run(&air_a, synth.run(&cut_a, a[k])) * g;
+        b[k] = synth.run(&air_b, synth.run(&cut_b, b[k])) * g;
+    }
+    scratch.used = mark;
+}
+
+// One part alone and dry, without a room, for looking at an instrument:
+// `left` and `right` are its two sides.
+pub fn play_alone(e: *Ensemble, part: u32, left: []f32, right: []f32)
+{
+    build_time(e, f32(trunc(u32, len(left))) / e.rate * 8.0);
+    var scratch = mem.arena_reserve(u64(3) << 30);
+    let bridge = mem.alloc(&scratch, f32, len(left));
+    let noise = mem.alloc(&scratch, f32, len(left));
+    play_player(e, &scratch, part, 0, left, right, bridge, noise);
+    mem.arena_release(&scratch);
+}
+
+// ---------------------------------------------------------------------------
+// The whole band
+
+struct Job
+{
+    part: u32,
+    who: u32,
+}
+
+struct Work
+{
+    e: *Ensemble,
+    room: *const Room,
+    jobs: []const Job,
+    next: u32,   // the job to take
+    turn: u32,   // whose turn it is to mix
+    frames: u64,
+    left: []f32,
+    right: []f32,
+    send_a: []f32,
+    send_b: []f32,
+}
+
+fn worker(w: *Work)
+{
+    var scratch = mem.arena_reserve(u64(3) << 30);
+    let n = w.frames;
+    let a = mem.alloc(&scratch, f32, n);
+    let b = mem.alloc(&scratch, f32, n);
+    let bridge = mem.alloc(&scratch, f32, n);
+    let noise = mem.alloc(&scratch, f32, n);
+    let l = mem.alloc(&scratch, f32, n);
+    let r = mem.alloc(&scratch, f32, n);
+    while (true)
+    {
+        let k = cpu.atomic_add(&w.next, 1, .acq_rel);
+        if (u64(k) >= len(w.jobs)) { break; }
+        let job = w.jobs[k];
+        for (i in 0..n)
+        {
+            a[i] = 0.0;
+            b[i] = 0.0;
+            bridge[i] = 0.0;
+            noise[i] = 0.0;
+            l[i] = 0.0;
+            r[i] = 0.0;
+        }
+        let p = &w.e.parts[job.part];
+        play_player(w.e, &scratch, job.part, job.who, a, b, bridge, noise);
+        // where this player sits
+        var s = p.seat;
+        if (p.players > 1)
+        {
+            let u = f32(job.who) / f32(p.players - 1) - 0.5;
+            s.x += u * p.spread * f32(p.players);
+            s.z += p.spread * 0.7 * synth.signed(synth.hash(job.who, 0x5EA7));
+        }
+        let mark = scratch.used;
+        let paths = seat(&scratch, w.room, s);
+        convolve(&scratch, a, b, &paths, l, r);
+        scratch.used = mark;
+        // the sums are made in the order of the parts, so the bytes never
+        // depend on which thread was first
+        while (cpu.atomic_load(&w.turn, .acquire) != k) { rest(); }
+        for (i in 0..n)
+        {
+            w.left[i] += l[i];
+            w.right[i] += r[i];
+            w.send_a[i] += a[i] * p.wash;
+            w.send_b[i] += b[i] * p.wash;
+        }
+        cpu.atomic_store(&w.turn, k + 1, .release);
+    }
+    mem.arena_release(&scratch);
+}
+
+@link("kernel32") extern "C" fn Sleep(ms: u32);
+
+fn rest() { Sleep(1); }
+
+// Plays the first `bars` bars on `threads` threads. With `loops`, what rings
+// past the end is laid over the start: the piece goes round without a seam.
+// The sound is in the ensemble's arena.
+pub fn perform(e: *Ensemble, bars: f32, loops: bool, threads: u32) -> synth.Sound
+{
+    var s = synth.sound(e.arena, u32(e.rate), e.seed);
+    if (len(e.error) > 0)
+    {
+        synth.fail(&s, e.error);
+        return s;
+    }
+    let beats = bars * e.beats_per_bar;
+    build_time(e, beats);
+    let length = seconds_at(e, beats);
+    let tail = 5.0 + e.room.seconds;
+    synth.begin(&s, length + tail, 2);
+    let n = u64(s.frames);
+    let jobs = mem.alloc(e.arena, Job, 256);
+    var count: u32 = 0;
+    for (p in 0..e.part_count)
+    {
+        if ((e.stems >> e.parts[p].stem & 1) == 0) { continue; }
+        if (e.parts[p].count == 0 && e.parts[p].hit_count == 0) { continue; }
+        for (who in 0..max(e.parts[p].players, 1))
+        {
+            if (count < 256)
+            {
+                jobs[count] = { part = p, who = who };
+                count += 1;
+            }
+        }
+    }
+    let room = make_room(e.arena, e.rate, &e.room, 0x20D);
+    var w = Work{
+        e = e,
+        room = &room,
+        jobs = jobs[0..count],
+        next = 0,
+        turn = 0,
+        frames = n,
+        left = mem.alloc(e.arena, f32, n),
+        right = mem.alloc(e.arena, f32, n),
+        send_a = mem.alloc(e.arena, f32, n),
+        send_b = mem.alloc(e.arena, f32, n),
+    };
+    let t = clamp(threads, 1, 16);
+    var th: [16]cpu.Thread = undefined;
+    for (k in 0..t) { th[k] = cpu.spawn(e.arena, worker, &w); }
+    for (k in 0..t) { cpu.join(th[k]); }
+    var scratch = mem.arena_reserve(u64(1) << 30);
+    let wash = 0.30 * e.room.late;
+    for (i in 0..n)
+    {
+        w.send_a[i] = w.send_a[i] * wash;
+        w.send_b[i] = w.send_b[i] * wash;
+    }
+    add_tail(&scratch, &room, w.send_a, w.send_b, w.left, w.right);
+    mem.arena_release(&scratch);
+    // below 25 Hz there is only rumble
+    var hl = synth.highpass(&s, 28.0, 0.7);
+    var hr = hl;
+    var wl = synth.biquad_at(e.rate, .lowshelf, 150.0, 0.6, e.warmth);
+    var wr = wl;
+    var al = synth.biquad_at(e.rate, .highshelf, 4000.0, 0.6, e.air);
+    var ar = al;
+    for (i in 0..s.frames)
+    {
+        s.data[u64(i) * 2] = synth.run(&al, synth.run(&wl, synth.run(&hl, w.left[i])));
+        s.data[u64(i) * 2 + 1] = synth.run(&ar, synth.run(&wr, synth.run(&hr, w.right[i])));
+    }
+    if (loops)
+    {
+        let total = synth.frame_at(&s, length);
+        for (i in total..s.frames)
+        {
+            let j = (i - total) % max(total, 1);
+            s.data[u64(j) * 2] += s.data[u64(i) * 2];
+            s.data[u64(j) * 2 + 1] += s.data[u64(i) * 2 + 1];
+        }
+        s.frames = total;
+        s.data = s.data[0..u64(total) * 2];
+        s.loop_start = 0;
+    }
+    master(e, &s, loops);
+    return s;
+}
+
+// Evens the piece to the loudness asked for and holds its peaks under -1 dB.
+fn master(e: *Ensemble, s: *synth.Sound, loops: bool)
+{
+    var g = e.fixed_gain;
+    if (g == 0.0)
+    {
+        g = 1.0;
+        if (e.lufs < 0.0)
+        {
+            let now = synth.loudness(s);
+            if (now > -100.0) { g = synth.db_to_gain(e.lufs - now); }
+        }
+    }
+    e.gain = g;
+    synth.scale(s, g);
+    limit(s, 0.89);
+    if (!loops) { synth.trim(s, -72.0); }
+}
+
+// A limiter that sees 4 ms ahead: peaks over `top` are turned down smoothly.
+pub fn limit(s: *synth.Sound, top: f32)
+{
+    let look = max(s.rate / 250, 1);
+    var g: f32 = 1.0;
+    let back = 1.0 - synth.exp(-1.0 / (0.12 * f32(s.rate)));
+    if (synth.peak(s) <= top) { return; }
+    let need = mem.alloc(s.arena, f32, u64(s.frames) + u64(look) + 1);
+    for (i in 0..len(need)) { need[i] = 1.0; }
+    for (i in 0..s.frames)
+    {
+        let v = synth.get(s, i);
+        let m = max(abs(v.x), abs(v.y));
+        if (m > top)
+        {
+            // everything up to `look` before it comes down in a line
+            let want = top / m;
+            for (k in 0..min(look, i) + 1)
+            {
+                let u = f32(k) / f32(look);
+                need[i - k] = min(need[i - k], synth.lerp(want, 1.0, u));
+            }
+        }
+    }
+    for (i in 0..s.frames)
+    {
+        g = min(need[i], g + (1.0 - g) * back);
+        let v = synth.get(s, i) * g;
+        synth.set2(s, i, v.x, v.y);
+    }
+}
