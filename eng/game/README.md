@@ -133,6 +133,17 @@ game.play_emitter(s.audio, door);                                           // a
 game.set_listener(s.audio, { position = head, forward = look, .. });        // this frame only
 ~~~
 
+Music (`.lmus` files, layers, changes on the beat: [eng.audio](../audio/README.md#music)) goes
+through the same `Audio`:
+
+```lane
+s.tavern = game.find_music(s.audio, "assets/music/tavern.lmus");
+game.play_music(s.audio, s.tavern, { fade_in = 1.0, layers = 1, .. });
+game.set_music_layer(s.audio, 1, 1.0, 2.0, .bar);
+game.duck_music(s.audio, 0.4, 0.3);                                  // somebody speaks
+let bar = game.music_mark(s.audio, s.title, "bold");                 // for MusicParams.from
+```
+
 A sound the host cannot load when it is looked up (the editor binds a game while its asset
 database is still reading the project) comes back deferred: the host looks it up again when it
 plays. One that never loads plays nothing, and the host counts it (`SoundHost.stats`: `finds`,
