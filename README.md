@@ -30,7 +30,8 @@ plays, and [compute passes](eng/render/README.md#skinned-meshes) animate every s
 every character once a frame for all passes, with motion vectors. Scenes hold them as
 [animators](eng/scene/README.md#animators), the editor previews them, and games drive them
 ([eng.game](eng/game/README.md#animation)). A [state machine](eng/anim/README.md#state-machines) in a text
-file can choose and blend the clips from the values a game sets.
+file can choose and blend the clips from the values a game sets. Clips made for one skeleton play
+on others, whatever their proportions and their bones' names.
 [Stroll](samples/games/stroll/README.md) walks one, [Parade](samples/games/parade/README.md) steers one;
 [samples/character](samples/character/README.md) measures crowds.
 

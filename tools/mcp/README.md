@@ -130,7 +130,9 @@ in step.
   changes the ones that run. Textures come first (`write_texture`, `import_asset`).
 - **Animation:** a character's root has the built-in component `"animator"`: `set_component`
   fields `clip` (a name; `get_entity` lists its `clips`), `files` (model files whose clips it can
-  play too, matched by joint names: Mixamo animations without a skin), `speed`, `loop`,
+  play too, fitted to its skeleton whatever its proportions and its bones' names: Mixamo
+  animations without a skin, or another character; `fits` in `get_entity` says how many bones matched
+  and the size), `speed`, `loop`,
   `autoplay`, `root_motion` (a clip that goes somewhere, like a walk not made in place, moves the
   entity in Play). Import a character and its animations with `import_asset`, `create_entity` the
   character, then set `files`. To put something in its hand: `set_parent` with `parent` the

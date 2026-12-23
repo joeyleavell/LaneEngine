@@ -392,7 +392,7 @@ def bind_matrices():
     return [inverse(trs(PLACE[j], TURN[j], (1, 1, 1))) for j in range(len(NAMES))]
 
 
-def write_character(path, cell, clips=None):
+def write_character(path, cell, clips=None, prefix='mixamorig:'):
     g = Glb()
     prims = []
     total = 0
@@ -406,7 +406,7 @@ def write_character(path, cell, clips=None):
             'indices': g.indices(part['idx'], 5123), 'material': part['material']})
     nodes = []
     for j, n in enumerate(NAMES):
-        node = {'name': 'mixamorig:' + n, 'translation': list(REST[j][0]), 'rotation': list(REST[j][1])}
+        node = {'name': prefix + n, 'translation': list(REST[j][0]), 'rotation': list(REST[j][1])}
         kids = [k for k in range(len(NAMES)) if PARENT[k] == j]
         if kids:
             node['children'] = kids
@@ -414,7 +414,7 @@ def write_character(path, cell, clips=None):
     nodes.append({'name': 'Figure', 'mesh': 0, 'skin': 0})
     ibm = g.accessor(g.view(b''.join(struct.pack('<16f', *columns(m)) for m in bind_matrices())), 5126, len(NAMES), 'MAT4')
     anims = []
-    for clip in clips or CLIPS:
+    for clip in CLIPS if clips is None else clips:
         f = frames(clip)
         times = g.floats([(i / RATE,) for i in range(len(f))], 'SCALAR', True)
         samplers, channels = [], []
@@ -432,7 +432,7 @@ def write_character(path, cell, clips=None):
         'skins': [{'joints': list(range(len(NAMES))), 'inverseBindMatrices': ibm, 'skeleton': 0}],
         'materials': [{'name': n, 'pbrMetallicRoughness': {'baseColorFactor': [*c, 1.0], 'roughnessFactor': r, 'metallicFactor': 0.0}}
                       for n, c, r in MATERIALS],
-        'animations': anims})
+        **({'animations': anims} if anims else {})})
     print('             %d vertices, %d triangles' % (total, sum(len(p['idx']) for p in []) or sum(g.accessors[p['indices']]['count'] for p in prims) // 3))
 
 

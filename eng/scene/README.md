@@ -277,8 +277,9 @@ scene.set_animator(&w, character, a);
   root_motion }`. It
   moves the skinned meshes of its entity and everything under it, down to the next animator.
   Spawning a model with a skeleton and meshes gives its root one.
-- **Its clips** are its model's own and those of `files` (up to 16 model files), matched by joint
-  names: Mixamo's "without skin" downloads, a file an animation. A clip without a name of its own
+- **Its clips** are its model's own and those of `files` (up to 16 model files),
+  [fitted](../anim/README.md#clips-from-other-files) to its skeleton: Mixamo's "without skin"
+  downloads, a file an animation, or another character's. `file_fit(w, e, i)` says how well. A clip without a name of its own
   (`mixamo.com`, `Take 001`) goes by its file's: `walk.fbx` is `walk`. `clip_count` and
   `clip_label` list them; `find_clip(w, e, name)` gives a game an `anim.ClipRef` to play.
 - **Who plays it.** Until a game says otherwise, the component: hosts call `advance_animators`
@@ -344,8 +345,8 @@ let (hand, ok) = scene.bone_transform(&w, character, "RightHand");   // or only 
 - **An entity on a bone** (`bone.lane`) follows that joint of the nearest animator above it, and so
   does what is under it: meshes, lights, anything. Its local transform is where it sits on the
   bone, and nothing but its owner writes it. `frame_of` is what that transform is relative to.
-- **Names** ignore namespaces (`mixamorig:RightHand` is `RightHand`). A name the character does not
-  have is kept, and the entity follows its parent. `bone_count` and `bone_label` list a
+- **Names** ignore namespaces (`mixamorig:RightHand` is `RightHand`), and find the same bone under
+  another tool's name (`hand_r`). A name the character does not have is kept, and the entity follows its parent. `bone_count` and `bone_label` list a
   character's; `character_above` says whose bones an entity can take.
 - **Scale** is the parent's, whatever units the skeleton is in; a clip that scales the bone scales
   what is on it by as much.

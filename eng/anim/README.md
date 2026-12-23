@@ -9,7 +9,7 @@ plain data. No GPU, no scene, no allocation while running.
 ```lane
 var lib = anim.make(&arena, { .. });                         // tables for everything loaded
 let model = anim.add_model(&lib, &source);                   // a file's skeleton, skins and clips
-anim.add_clips(&lib, model, &walk_source);                   // clips from another file, by joint name
+anim.add_clips(&lib, model, &walk_source);                   // another file's clips, fitted to it
 var p = anim.Playback{ .. };
 anim.play(&p, anim.clip_of(&lib, anim.find_clip(&lib, model, "Walk")), 0.0);
 ...
@@ -30,6 +30,8 @@ let box = anim.palette(&lib, skin, joints, rows);            // 3x4 matrices to 
 | `playback.lane` | `Playback`: what a character plays |
 | `mix.lane` | `Mix`: layers of clips by weight; its `Row`s, and `mixed_pose`, the GPU's and the CPU's |
 | `space.lane` | `Space`: clips on a line or a plane, and the weights at a point between them |
+| `parts.lane` | which part of the body a joint's name means, in the words of several tools |
+| `fit.lane` | a clip for another skeleton: other proportions, names, axes, rest pose |
 | `graph.lane` | `Graph`, `Machine`: a state machine, the character that is in it, `step`, `mix_of`, `pack_machine` |
 | `told.lane` | `step_told`'s `Told`: the events a step passed, how far its clips carried the character |
 | `graph_file.lane` | `read_graph`: the `.lanim` file |
@@ -66,12 +68,39 @@ A `Source` is views into a loaded [`.lasset`](../asset/README.md). `add_model` c
 
 ## Clips from other files
 
-Mixamo's "without skin" files hold a skeleton and a clip and no mesh. `add_clips`
-matches the file's joints to the model's by name, ignoring any namespace (`mixamorig:Hips`
-matches `Hips` and `mixamorig1:Hips`). A joint the file lacks stays at rest. It returns how many
-matched. `borrow_clip` does the same from one loaded model to another, sharing the keys: a clip
-file can be loaded once and played by every character it fits. This is not retargeting: clips are expected to be made for the same
-skeleton, or one with the same rest rotations.
+Mixamo's "without skin" files hold a skeleton and a clip and no mesh. `add_clips` fits a file's clips
+to a model and adds them; `borrow_clip` does the same from one loaded model to another, the first
+time it is asked for, so a clip file is loaded once and played by every character. A walk made for one
+plays on another that is shorter in the leg, has other names for its bones, turns them about other
+axes or rests with its arms down (`fit.lane`):
+
+- **Which joint is which** (`parts.lane`): by name, ignoring any namespace (`mixamorig:Hips` matches
+  `Hips`), then by the part of the body: `LeftForeArm`, `lowerarm_l`, `Bip01 L Forearm`, `forearm.L`
+  and `J_Bip_L_LowerArm` are one. Spines and necks of different lengths go from bottom to top. A joint
+  without a counterpart stays at rest. `find_joint` knows the same words, so one `.lanim`'s masks and
+  limbs, and a gun on `RightHand`, serve all characters.
+- **Turns.** A joint turns from its rest as its counterpart does from its own, in the model's space.
+  Arms and legs are first laid the way the other's rest has them: an A-pose takes a T-pose's clip. A
+  file whose rest is a pose of its clip is seen by that, and if its bones have this skeleton's
+  axes its rotations are taken as they are.
+- **Lengths** are this skeleton's. **The hips** go as far as the legs are long, so a clip that travels
+  takes this character's strides.
+- **Feet** come down where the other's do, by the same ratio: where the legs are not simply a scaled
+  copy, hips and knees are bent to that. A foot that stands still in the clip stands still here.
+
+What comes out is a clip like any other, so **playing it costs nothing more** (1,000 characters,
+own / fitted clip: 0.033 / 0.035 ms for skeletons, 0.066 / 0.066 for skinning). Fitting takes about a
+millisecond a clip, once: 1.0 ms for a one-second walk and 3.3 ms for a dance on 22 joints from
+52. A state machine's clips are fitted when it is bound; one that a component or a game names, when
+it is first shown. Keys are made only for what differs, 8 bytes a joint and frame: the same skeleton, and one
+half the size, share all rotations. `fit_of(&lib, clip)` says how many joints matched, the size, and
+whether knees were bent.
+
+What it does not do: hands that touch something (each other, a gun, a table) turn as the clip's do
+and miss by the difference in the arms, which is what the `"ik"`'s [hands](#limbs-feet-on-the-ground-a-hand-on-a-gun-a-look) are for;
+characters of another size need their speeds divided by `Fit.scale` before a blend by speed, or
+their feet slide (Parade does); bodies that are not a person's are matched by name only and scaled by
+their extent; and bones named without meaning (`Bone.012`) match only a file that names them so.
 
 ## Playback
 
@@ -309,5 +338,4 @@ tight box by about a limb's thickness.
 
 ## Not here
 
-Morph targets, ragdolls and retargeting between skeletons of
-different proportions.
+Morph targets and ragdolls.

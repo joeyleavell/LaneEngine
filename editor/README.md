@@ -288,7 +288,9 @@ duplicate or delete is one undo step.
 - `animators.lane`: the Inspector's Animation section (the clip, other files' clips, Speed, Loop,
   Autoplay, Root motion; Preview plays the scene's animators while editing and Time scrubs the selected one) and
   loading the clip files animators name. An animation file dropped on the viewport joins the
-  selected character's clips. `commands_animator.lane`: `set_component "animator"` for tools.
+  selected character's clips. Under each file it says how many of the character's bones have a
+  counterpart in it and the size its clips are [fitted](../eng/anim/README.md#clips-from-other-files)
+  at. `commands_animator.lane`: `set_component "animator"` for tools.
 - `machines.lane`: [state machines](../eng/anim/README.md#state-machines) (`.lanim`). State machine in the
   Animation section chooses the character's file (or drop one on it). Below it, a bar a layer says
   the state it is in and how far along, and each value has its control: a slider, a checkbox, or a

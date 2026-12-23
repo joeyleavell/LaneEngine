@@ -5,7 +5,7 @@ Skinned characters straight on [eng.anim](../../eng/anim/README.md) and [eng.ren
 ```
 lane build --target character
 lane-out\character\character.exe                                  one character; its clips, speed and fade
-lane-out\character\character.exe Hero.fbx Walk.fbx Run.fbx        a Mixamo character and its animations
+lane-out\character\character.exe Hero.fbx Walk.fbx Run.fbx        a Mixamo character and its animations (or any other's: they are fitted to it)
 lane-out\character\character.exe --count 1000                     a crowd
 lane-out\character\character.exe --shot out.ppm --frames 60       60 moving frames, the last one saved
 lane-out\character\character.exe --bench [--still]                0, 1, 100 and 1,000 characters

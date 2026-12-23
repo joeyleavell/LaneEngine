@@ -1,0 +1,710 @@
+// Fitting a clip to another skeleton: longer legs, other names, bones that point another way, arms
+// that hang at rest where the other's are held out.
+//
+// It is done once, when a character first borrows a clip (or a file's clips join its model), and
+// what comes out is a clip like any other, so playing it costs what playing its own costs. Channels
+// that fit as they are share the source's keys.
+//
+//   turns     a joint turns from its rest as its counterpart does from its own, in the model's
+//             space: what the bones' own axes are does not matter. Arms and legs are first laid the
+//             way the other's rest has them, so an A-pose and a T-pose go together.
+//   lengths   are the skeleton's own.
+//   places    the hips (and what is above them) go as far as the other's do, by the ratio of the
+//             legs; so a clip that travels takes steps of this skeleton's size.
+//   feet      come down where the other's do, by the same ratio: knees and hips are bent to that
+//             where the legs are not simply a scaled copy. Feet that stand still in the clip stand
+//             still here.
+//
+// Fingers and hands turn, and are not brought to what they touch: that is a limb's (limb.lane).
+
+// What became of a clip on its model.
+pub struct Fit
+{
+    matched: u32,   // joints that have a counterpart
+    joints: u32,
+    scale: f32,     // this skeleton's size, of the one the clip was made for
+    made: u32,      // channels with keys of their own; 0: it fits as it is
+    legs: bool,     // knees were bent for the feet's sake
+}
+
+// Tables of a fit, one entry a joint: the library's, so that nothing is allocated.
+struct FitWork
+{
+    map: []u32,     // a joint's counterpart
+    fix: []f32x4,   // from the counterpart's axes to the joint's own
+    rest: []Mat,
+    rest_turn: []f32x4,
+    now: []Mat,
+    now_turn: []f32x4,
+    from_rest: []Mat,
+    from_rest_turn: []f32x4,
+    from_now: []Mat,
+    from_turn: []f32x4,
+    keys: []u32,    // where a joint's made channels start, 3 each; NONE: not made
+}
+
+fn fit_work(arena: *mem.Arena, joints: u64) -> FitWork
+{
+    let n = min(joints, u64(MAX_JOINTS));
+    return {
+        map = mem.alloc(arena, u32, n),
+        fix = mem.alloc(arena, f32x4, n),
+        rest = mem.alloc(arena, Mat, n),
+        rest_turn = mem.alloc(arena, f32x4, n),
+        now = mem.alloc(arena, Mat, n),
+        now_turn = mem.alloc(arena, f32x4, n),
+        from_rest = mem.alloc(arena, Mat, u64(MAX_JOINTS)),
+        from_rest_turn = mem.alloc(arena, f32x4, u64(MAX_JOINTS)),
+        from_now = mem.alloc(arena, Mat, u64(MAX_JOINTS)),
+        from_turn = mem.alloc(arena, f32x4, u64(MAX_JOINTS)),
+        keys = mem.alloc(arena, u32, n * 3),
+    };
+}
+
+// The skeleton a clip was made for.
+struct Made
+{
+    joints: []const Joint,
+    names: []const u8,
+}
+
+struct Leg
+{
+    joint: [3]u32,   // thigh, shin, foot
+    from: [3]u32,
+    off: f32x3,      // of the foot, over the other's times the scale
+}
+
+// How one skeleton takes another's clips.
+struct Plan
+{
+    matched: u32,
+    scale: f32,
+    yaw: f32x4,     // the other's model faces another way
+    hips: u32,      // NONE: not known
+    legged: bool,   // both legs are known in both
+    bend: bool,
+    legs: [2]Leg,
+    fore: f32x3,    // the way its knees go
+}
+
+const NO_TURN: f32x4 = f32x4(0.0, 0.0, 0.0, 1.0);
+
+// Rotations nearer than this (the dot product of the two) are the same: a quarter of a degree.
+const SAME_TURN: f32 = 0.9999976;
+
+fn same_turn(a: f32x4, b: f32x4) -> bool { return abs(dot(a, b)) > SAME_TURN; }
+
+fn arc_of(a: f32x3, b: f32x3) -> f32x4
+{
+    let w = 1.0 + dot(a, b);
+    if (w > 1.0e-5) { return normalize_quat(f32x4(cross(a, b), w)); }
+    let across = select(abs(a.x) < 0.7, f32x3(0.0, -a.z, a.y), f32x3(a.z, 0.0, -a.x));
+    return normalize_quat(f32x4(across, 0.0));
+}
+
+fn about_y(half: f32x2) -> f32x4 { return f32x4(0.0, half.x, 0.0, half.y); }
+
+fn rest_all(joints: []const Joint, mats: []Mat, turns: []f32x4)
+{
+    for (j in 0..len(joints))
+    {
+        let k = &joints[j];
+        let own = from_trs(k.translation, k.rotation, k.scale);
+        let p = u64(k.parent);
+        let root = k.parent == NONE;
+        mats[j] = own;
+        turns[j] = k.rotation;
+        if (!root)
+        {
+            mats[j] = mul(mats[p], own);
+            turns[j] = normalize_quat(product(turns[p], k.rotation));
+        }
+    }
+}
+
+fn parent_in(joints: []const Joint, j: u32) -> u32
+{
+    if (j == NONE) { return NONE; }
+    return joints[j].parent;
+}
+
+// Whether j hangs from the same as its counterpart does.
+fn hangs_alike(w: *const FitWork, to: []const Joint, from: []const Joint, j: u32) -> bool
+{
+    let p = to[j].parent;
+    let q = parent_in(from, w.map[j]);
+    if (p == NONE || q == NONE) { return p == q; }
+    return w.map[p] == q;
+}
+
+fn way_between(m: []const Mat, a: u32, b: u32) -> f32x3
+{
+    return translation_of(m[b]) - translation_of(m[a]);
+}
+
+fn leg_length(m: []const Mat, j: *const [3]u32) -> f32
+{
+    return length(way_between(m, j[0], j[1])) + length(way_between(m, j[1], j[2]));
+}
+
+// The joint a limb's bone points to: the next part's.
+fn next_part(p: BodyPart) -> BodyPart
+{
+    var n = p;
+    n.part = .none;
+    if (p.part == .arm) { n.part = .forearm; }
+    if (p.part == .forearm) { n.part = .hand; }
+    if (p.part == .thigh) { n.part = .shin; }
+    if (p.part == .shin) { n.part = .foot; }
+    return n;
+}
+
+// Whether the two skeletons' bones have the same axes: where several hang from one, they go the
+// same way from it.
+fn same_axes(w: *const FitWork, to: []const Joint, from: []const Joint) -> bool
+{
+    var told: u32 = 0;
+    var same: u32 = 0;
+    for (j in 0..trunc(u32, len(to)))
+    {
+        if (w.map[j] == NONE || to[j].parent == NONE || !hangs_alike(w, to, from, j)) { continue; }
+        var beside: u32 = 0;
+        for (i in 0..trunc(u32, len(to)))
+        {
+            if (to[i].parent == to[j].parent && w.map[i] != NONE) { beside += 1; }
+        }
+        let a = to[j].translation;
+        let b = from[w.map[j]].translation;
+        let size = length(a) * length(b);
+        if (beside < 2 || !(size > 0.0)) { continue; }
+        told += 1;
+        same += select(dot(a, b) > 0.94 * size, u32(1), u32(0));
+    }
+    return told >= 3 && same * 4 >= told * 3;
+}
+
+fn plan_fit(l: *const Library, m: u32, from: *const Made) -> Plan
+{
+    let w = &l.fitting;
+    let k = l.models[m];
+    let to = l.joints[k.first_joint..][0..k.joints];
+    let n = k.joints;
+    var p = Plan{ scale = 1.0, yaw = NO_TURN, hips = NONE, fore = f32x3(0.0, 0.0, 1.0), .. };
+    p.matched = match_joints(to, l.names, from.joints, from.names, w.map);
+    if (p.matched == 0) { return p; }
+    rest_all(to, w.rest, w.rest_turn);
+    rest_all(from.joints, w.from_rest, w.from_rest_turn);
+
+    let hips = part_in(to, l.names, { part = .hips, .. });
+    if (hips != NONE && w.map[hips] != NONE) { p.hips = hips; }
+    p.legged = p.hips != NONE;
+    let parts: [3]PartKind = [.thigh, .shin, .foot];
+    for (s in 0..u32(2))
+    {
+        for (i in 0..u32(3))
+        {
+            let j = part_in(to, l.names, { part = parts[i], side = s + 1, .. });
+            p.legs[s].joint[i] = j;
+            if (j == NONE || w.map[j] == NONE) { p.legged = false; continue; }
+            p.legs[s].from[i] = w.map[j];
+        }
+    }
+
+    // A file whose rest is a pose of its clip, not a T-pose, says nothing of what a turn means.
+    // When the bones have the same axes, this skeleton's rest is taken for its.
+    var apart = false;
+    for (j in 0..n)
+    {
+        let q = w.map[j];
+        let up = to[j].parent;
+        if (q == NONE || up == NONE || !hangs_alike(w, to, from.joints, j)) { continue; }
+        let a = way_between(w.rest, up, j);
+        let b = way_between(w.from_rest, from.joints[q].parent, q);
+        let part = part_of(name_in(l.names, &to[up])).part;
+        let limb = part == .arm || part == .forearm || part == .thigh || part == .shin;
+        // (a sixth of a right angle)
+        if (limb && dot(a, b) < 0.966 * length(a) * length(b)) { apart = true; }
+    }
+    let copied = apart && same_axes(w, to, from.joints);
+    if (copied)
+    {
+        for (j in 0..n)
+        {
+            if (w.map[j] != NONE) { w.from_rest_turn[w.map[j]] = w.rest_turn[j]; }
+        }
+        for (i in 0..len(from.joints))
+        {
+            let q = &from.joints[i];
+            var at = q.translation;
+            var size = q.scale;
+            if (q.parent != NONE)
+            {
+                let up = w.from_rest[q.parent];
+                at = transform(up, at);
+                size *= column_size(up);
+            }
+            w.from_rest[i] = from_trs(at, w.from_rest_turn[i], size);
+        }
+    }
+
+    // Which way it faces, by its legs, to a quarter turn.
+    if (p.legged)
+    {
+        let a = way_between(w.rest, p.legs[1].joint[0], p.legs[0].joint[0]);
+        let b = way_between(w.from_rest, p.legs[1].from[0], p.legs[0].from[0]);
+        let c = a.x * b.x + a.z * b.z;
+        let s = a.x * b.z - a.z * b.x;   // about y, from b to a
+        let h = sqrt(0.5);
+        if (abs(s) > abs(c))
+        {
+            p.yaw = f32x4(0.0, select(s > 0.0, h, -h), 0.0, h);
+        }
+        else if (c < 0.0)
+        {
+            p.yaw = f32x4(0.0, 1.0, 0.0, 0.0);
+        }
+        let ahead = cross(a, f32x3(0.0, 1.0, 0.0));
+        if (dot(ahead, ahead) > 0.0) { p.fore = ahead / length(ahead); }
+        if (!same_turn(p.yaw, NO_TURN))
+        {
+            let t = from_trs(f32x3(0.0), p.yaw, f32x3(1.0));
+            for (i in 0..len(from.joints))
+            {
+                w.from_rest[i] = mul(t, w.from_rest[i]);
+                w.from_rest_turn[i] = product(p.yaw, w.from_rest_turn[i]);
+            }
+        }
+    }
+
+    // How large it is.
+    var mine: f32 = 0.0;
+    var other: f32 = 0.0;
+    if (p.legged)
+    {
+        for (s in 0..2)
+        {
+            mine += leg_length(w.rest, &p.legs[s].joint);
+            other += leg_length(w.from_rest, &p.legs[s].from);
+        }
+    }
+    else
+    {
+        var top = NONE;
+        for (j in 0..n)
+        {
+            if (w.map[j] == NONE) { continue; }
+            if (top == NONE) { top = j; }
+            mine = max(mine, length(way_between(w.rest, top, j)));
+            other = max(other, length(way_between(w.from_rest, w.map[top], w.map[j])));
+        }
+    }
+    if (mine > 0.0 && other > 0.0) { p.scale = mine / other; }
+    if (abs(p.scale - 1.0) < 1.0e-3) { p.scale = 1.0; }
+
+    if (p.legged)
+    {
+        // A rest that does not stand on the ground is put there, by its feet.
+        let foot = translation_of(w.rest[p.legs[0].joint[2]]);
+        let its = translation_of(w.from_rest[p.legs[0].from[2]]);
+        let hip = translation_of(w.from_rest[w.map[p.hips]]);
+        if (copied || abs(its.y) * p.scale > 0.25 * mine)
+        {
+            let mid = translation_of(w.rest[p.hips]);
+            let by = f32x3(mid.x, foot.y, mid.z) / p.scale - f32x3(hip.x, its.y, hip.z);
+            for (i in 0..len(from.joints))
+            {
+                for (r in 0..3) { w.from_rest[i].r[r].w += by[r]; }
+            }
+        }
+        for (s in 0..2)
+        {
+            let g = &p.legs[s];
+            g.off = translation_of(w.rest[g.joint[2]])
+                - translation_of(w.from_rest[g.from[2]]) * p.scale;
+            for (i in 0..u32(3))
+            {
+                let a = way_between(w.rest, p.hips, g.joint[i]);
+                let b = way_between(w.from_rest, w.map[p.hips], g.from[i]);
+                if (length(a - b * p.scale) > 0.004 * mine) { p.bend = true; }
+            }
+        }
+    }
+
+    // From the other's axes to its own.
+    let own = w.now_turn;   // (what a joint is turned by to lie as the other's does)
+    for (j in 0..n)
+    {
+        let q = w.map[j];
+        let up = to[j].parent;
+        var lay = NO_TURN;
+        if (up != NONE) { lay = own[up]; }
+        let part = part_of(name_in(l.names, &to[j]));
+        if (part.part == .foot) { lay = NO_TURN; }
+        let then = next_part(part);
+        if (q != NONE && then.part != .none)
+        {
+            let t = part_in(to, l.names, then);
+            if (t != NONE && w.map[t] != NONE)
+            {
+                let a = way_between(w.rest, j, t);
+                let b = way_between(w.from_rest, q, w.map[t]);
+                if (length(a) > 0.0 && length(b) > 0.0)
+                {
+                    lay = arc_of(a / length(a), b / length(b));
+                }
+            }
+        }
+        own[j] = lay;
+        w.fix[j] = NO_TURN;
+        if (q == NONE || copied) { continue; }
+        let f = normalize_quat(
+            product(conjugate(w.from_rest_turn[q]), product(lay, w.rest_turn[j])),
+        );
+        if (!same_turn(f, NO_TURN)) { w.fix[j] = f; }
+    }
+    return p;
+}
+
+fn column_size(m: Mat) -> f32x3
+{
+    return f32x3(
+        length(f32x3(m.r[0].x, m.r[1].x, m.r[2].x)),
+        length(f32x3(m.r[0].y, m.r[1].y, m.r[2].y)),
+        length(f32x3(m.r[0].z, m.r[1].z, m.r[2].z)),
+    );
+}
+
+fn mean3(v: f32x3) -> f32 { return (v.x + v.y + v.z) / 3.0; }
+
+fn largest_part(v: f32x3) -> f32 { return max(max(abs(v.x), abs(v.y)), abs(v.z)); }
+
+// Whether j's place is the model's to say (the hips and what is above them), not its bone's.
+fn is_carried(p: *const Plan, w: *const FitWork, to: []const Joint, j: u32) -> bool
+{
+    if (w.map[j] == NONE) { return false; }
+    if (p.hips != NONE)
+    {
+        var a = p.hips;
+        while (a != NONE && a > j) { a = to[a].parent; }
+        return a == j;
+    }
+    var up = to[j].parent;
+    while (up != NONE)
+    {
+        if (w.map[up] != NONE) { return false; }
+        up = to[up].parent;
+    }
+    return true;
+}
+
+// Clip `c`'s tracks for model m, at the library's next ones, from `tracks`, those of the skeleton
+// `p` was made for. false: no room; the library is as it was, but for tracks past its count.
+fn fit_tracks(
+    l: *Library,
+    m: u32,
+    p: *const Plan,
+    from: *const Made,
+    tracks: []const Track,
+    c: *const Clip,
+) -> (Fit, bool)
+{
+    let w = l.fitting;
+    let k = l.models[m];
+    let to = l.joints[k.first_joint..][0..k.joints];
+    let n = k.joints;
+    let out = l.tracks[l.track_count..][0..n];
+    var fit = Fit{ matched = p.matched, joints = n, scale = p.scale, legs = p.bend, .. };
+    let straight = same_turn(p.yaw, NO_TURN);
+    let eps = 1.0e-4 * leg_or_size(p, w.rest, n);
+
+    // What can be shared, and what has to be made.
+    var rotations: u64 = 0;
+    var vectors: u64 = 0;
+    for (j in 0..n)
+    {
+        out[j] = { .. };
+        for (i in 0..u32(3)) { w.keys[j * 3 + i] = NONE; }
+        let q = w.map[j];
+        if (q == NONE) { continue; }
+        let t = tracks[q];
+        let up = to[j].parent;
+        var alike = straight && hangs_alike(&w, to, from.joints, j);
+        if (alike && up != NONE) { alike = same_turn(w.fix[up], NO_TURN); }
+        let turned = alike && same_turn(w.fix[j], NO_TURN);
+        var leg = false;
+        if (p.bend)
+        {
+            for (s in 0..2)
+            {
+                for (i in 0..u32(3)) { leg = leg || p.legs[s].joint[i] == j; }
+            }
+        }
+        if (turned && !leg)
+        {
+            out[j].rotation = t.rotation;
+            out[j].rotation_count = t.rotation_count;
+        }
+        else
+        {
+            w.keys[j * 3] = 0;
+            rotations += u64(c.frames);
+        }
+        let carried = is_carried(p, &w, to, j);
+        let same = largest_part(to[j].translation - from.joints[q].translation) <= eps;
+        if (t.translation_count > 0 || (carried && !alike))
+        {
+            if (alike && same && p.scale == 1.0)
+            {
+                out[j].translation = t.translation;
+                out[j].translation_count = t.translation_count;
+            }
+            else
+            {
+                w.keys[j * 3 + 1] = 0;
+                vectors += u64(c.frames);
+            }
+        }
+        if (t.scale_count > 0)
+        {
+            if (turned && largest_part(to[j].scale - from.joints[q].scale) < 1.0e-4)
+            {
+                out[j].scale = t.scale;
+                out[j].scale_count = t.scale_count;
+            }
+            else
+            {
+                w.keys[j * 3 + 2] = 0;
+                vectors += u64(c.frames);
+            }
+        }
+    }
+    if (rotations == 0 && vectors == 0) { return (fit, true); }
+    if (!room(l.rotation_count, rotations, len(l.rotations))
+        || !room(l.vector_count, vectors, len(l.vectors)))
+    {
+        return (fit, false);
+    }
+    var nr = l.rotation_count;
+    var nv = l.vector_count;
+    for (j in 0..n)
+    {
+        for (i in 0..u32(3))
+        {
+            if (w.keys[j * 3 + i] == NONE) { continue; }
+            fit.made += 1;
+            w.keys[j * 3 + i] = select(i == 0, nr, nv);
+            if (i == 0) { nr += c.frames; } else { nv += c.frames; }
+        }
+    }
+
+    let hips = p.hips;
+    var head = f32x2(0.0, 1.0);
+    for (f in 0..c.frames)
+    {
+        for (i in 0..trunc(u32, len(from.joints)))
+        {
+            let r = &from.joints[i];
+            let t = tracks[i];
+            let turn = rotation_key(l, &t, r.rotation, f);
+            let own = from_trs(
+                vector_key(l, t.translation, t.translation_count, r.translation, f),
+                turn,
+                vector_key(l, t.scale, t.scale_count, r.scale, f),
+            );
+            if (r.parent == NONE)
+            {
+                w.from_turn[i] = normalize_quat(product(p.yaw, turn));
+                w.from_now[i] = mul(from_trs(f32x3(0.0), p.yaw, f32x3(1.0)), own);
+            }
+            else
+            {
+                w.from_turn[i] = normalize_quat(product(w.from_turn[r.parent], turn));
+                w.from_now[i] = mul(w.from_now[r.parent], own);
+            }
+        }
+        var facing = NO_TURN;
+        if (hips != NONE)
+        {
+            let q = w.map[hips];
+            head = turn_between(w.from_rest_turn[q], w.from_turn[q], head);
+            facing = about_y(head);
+        }
+        for (j in 0..n)
+        {
+            let q = w.map[j];
+            let up = to[j].parent;
+            var above = NO_TURN;
+            var hang = identity();
+            if (up != NONE) { above = w.now_turn[up]; hang = w.now[up]; }
+            var turn = to[j].rotation;
+            var at = to[j].translation;
+            if (q != NONE)
+            {
+                w.now_turn[j] = normalize_quat(product(w.from_turn[q], w.fix[j]));
+                turn = product(conjugate(above), w.now_turn[j]);
+                if (is_carried(p, &w, to, j))
+                {
+                    let off = translation_of(w.rest[j]) - translation_of(w.from_rest[q]) * p.scale;
+                    let place = translation_of(w.from_now[q]) * p.scale + rotate_by(facing, off);
+                    at = transform(inverse(hang), place);
+                }
+                else if (tracks[q].translation_count > 0)
+                {
+                    let t = tracks[q];
+                    let r = &from.joints[q];
+                    var by = vector_key(l, t.translation, t.translation_count, r.translation, f)
+                        - r.translation;
+                    var size = p.scale;
+                    if (r.parent != NONE) { size *= mean3(column_size(w.from_rest[r.parent])); }
+                    if (up != NONE)
+                    {
+                        size /= max(mean3(column_size(w.rest[up])), 1.0e-9);
+                        by = rotate_by(conjugate(w.fix[up]), by);
+                    }
+                    at += by * size;
+                }
+            }
+            else
+            {
+                w.now_turn[j] = normalize_quat(product(above, turn));
+            }
+            w.now[j] = mul(hang, from_trs(at, turn, to[j].scale));
+            if (w.keys[j * 3 + 1] != NONE) { l.vectors[w.keys[j * 3 + 1] + f] = at; }
+            if (w.keys[j * 3 + 2] != NONE)
+            {
+                let t = tracks[q];
+                let was = from.joints[q].scale;
+                let s = vector_key(l, t.scale, t.scale_count, was, f);
+                var by = f32x3(ratio(s.x, was.x), ratio(s.y, was.y), ratio(s.z, was.z));
+                if (!same_turn(w.fix[j], NO_TURN)) { by = f32x3(mean3(by)); }
+                l.vectors[w.keys[j * 3 + 2] + f] = to[j].scale * by;
+            }
+        }
+        if (p.bend)
+        {
+            var goals: [2]Goal = undefined;
+            for (s in 0..2)
+            {
+                let g = &p.legs[s];
+                let foot = translation_of(w.from_now[g.from[2]]) * p.scale;
+                goals[s] = {
+                    at = foot + rotate_by(facing, g.off),
+                    turn = NO_TURN,
+                    weight = 1.0,
+                    pole = rotate_by(facing, p.fore),
+                    root = g.joint[0],
+                    mid = g.joint[1],
+                    tip = g.joint[2],
+                    base = NONE,
+                    kind = GOAL_REACH,
+                    turning = TURN_ALONG,
+                    ..
+                };
+            }
+            let list = pack_goals(0, 2);
+            bend_models(l, m, goals[..], slice(&list, 1), w.now[0..n]);
+            for (s in 0..2)
+            {
+                for (i in 0..2)
+                {
+                    let j = p.legs[s].joint[i];
+                    w.now_turn[j] = rotation_of(w.now[j]);
+                }
+            }
+        }
+        for (j in 0..n)
+        {
+            let up = to[j].parent;
+            var above = NO_TURN;
+            if (up != NONE) { above = w.now_turn[up]; }
+            if (w.map[j] == NONE)
+            {
+                w.now_turn[j] = normalize_quat(product(above, to[j].rotation));
+                continue;
+            }
+            let at = w.keys[j * 3];
+            if (at == NONE) { continue; }
+            var q = normalize_quat(product(conjugate(above), w.now_turn[j]));
+            var last = to[j].rotation;
+            if (f > 0) { last = unpack_quat(l.rotations[at + f - 1]); }
+            if (dot(q, last) < 0.0) { q = -q; }
+            l.rotations[at + f] = pack_quat(q);
+        }
+    }
+
+    // What does not change needs one key, and none when it is the rest.
+    nr = l.rotation_count;
+    nv = l.vector_count;
+    for (j in 0..n)
+    {
+        for (i in 0..u32(3))
+        {
+            let at = w.keys[j * 3 + i];
+            if (at == NONE) { continue; }
+            var still = true;
+            var resting = true;
+            for (f in 0..c.frames)
+            {
+                if (i == 0)
+                {
+                    let q = normalize_quat(unpack_quat(l.rotations[at + f]));
+                    let first = normalize_quat(unpack_quat(l.rotations[at]));
+                    still = still && length(q - first) < 1.0e-4;
+                    resting = resting && same_turn(q, to[j].rotation);
+                    continue;
+                }
+                let v = l.vectors[at + f];
+                let own = select(i == 1, to[j].translation, to[j].scale);
+                let near = select(i == 1, eps, f32(1.0e-4));
+                still = still && largest_part(v - l.vectors[at]) <= near;
+                resting = resting && largest_part(v - own) <= near;
+            }
+            var count = select(still, u32(1), c.frames);
+            if (still && resting) { count = 0; }
+            let t = &out[j];
+            if (i == 0)
+            {
+                for (f in 0..count) { l.rotations[nr + f] = l.rotations[at + f]; }
+                t.rotation = select(count > 0, nr, u32(0));
+                t.rotation_count = count;
+                nr += count;
+                continue;
+            }
+            for (f in 0..count) { l.vectors[nv + f] = l.vectors[at + f]; }
+            let first = select(count > 0, nv, u32(0));
+            if (i == 1)
+            {
+                t.translation = first;
+                t.translation_count = count;
+            }
+            else
+            {
+                t.scale = first;
+                t.scale_count = count;
+            }
+            nv += count;
+        }
+    }
+    l.rotation_count = nr;
+    l.vector_count = nv;
+    return (fit, true);
+}
+
+fn leg_or_size(p: *const Plan, rest: []const Mat, n: u32) -> f32
+{
+    if (p.legged) { return leg_length(rest, &p.legs[0].joint); }
+    var size: f32 = 0.0;
+    for (j in 0..n) { size = max(size, length(way_between(rest, 0, j))); }
+    return size;
+}
+
+// How clip c came to its model: its own file's fit as they are.
+pub fn fit_of(l: *const Library, c: u32) -> Fit
+{
+    if (c >= l.clip_count) { return { .. }; }
+    let f = l.clip_fit[c];
+    if (f.joints > 0) { return f; }
+    let n = l.models[l.clip_model[c]].joints;
+    return { matched = n, joints = n, scale = 1.0, .. };
+}
