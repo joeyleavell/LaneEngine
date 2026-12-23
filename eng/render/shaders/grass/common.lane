@@ -1,0 +1,236 @@
+// eng.render.shaders.grass: blades of grass, each made on the GPU for the frame it is drawn in
+// (after Eric Wohllaib, "Procedural Grass in Ghost of Tsushima", GDC 2021).
+//
+//   select_tiles   the squares of ground around the camera that are in view and not hidden
+//   make_blades    a lane a blade: where it stands, what grows there, how it is bent; those in
+//                  view go into one of two lists, the near ones and the rest
+//   end_lists      how many batches of blades to draw
+//   grass_vs/fs    a blade is a strip along a curve; both lists into the G-buffer
+//   push_grass     the map of what was walked down
+//
+// **Where blades stand.** On a grid of GRASS_BLADES a world unit, each cell its own, always: the
+// same blade is there when one comes back. Further away the grid is coarser: a cell of level k
+// covers 2 x 2 of level k - 1 and has the blade of one of them, chosen by chance. So the blades
+// of a level are among those of the finer one, and at the end of a level's distance the other
+// three shrink into the ground while the fourth grows wider: nothing appears or vanishes.
+
+import eng.render.data;
+import eng.terrain.data as land;
+
+pub const TILE: u32 = 32;          // blades a side
+pub const TILE_GROUPS: u32 = 16;   // that make them
+pub const LEVELS: u32 = 6;         // of distance, at most
+pub const MAX_TILES: u32 = 4096;
+pub const NEAR_BLADES: u32 = 3 << 15;
+pub const FAR_BLADES: u32 = 1 << 19;
+pub const BATCH: u32 = 64;         // blades an instance
+pub const NEAR_ROWS: u32 = 7;      // of quads along a blade, the last a triangle
+pub const FAR_ROWS: u32 = 3;
+pub const NEAR_INDICES: u32 = (NEAR_ROWS * 2 - 1) * 3;
+pub const FAR_INDICES: u32 = (FAR_ROWS * 2 - 1) * 3;
+
+// What was walked down, around the camera: PUSH_SIDE texels a side, at its index modulo that.
+pub const PUSH_SIDE: u32 = 256;
+pub const PUSH_TEXEL: f32 = 0.125;   // world units
+pub const MAX_PUSHERS: u32 = 32;
+
+pub const MAX_HEIGHT: f32 = 4.0;   // that a blade can have, and half as wide
+pub const MAX_WIDTH: f32 = 1.0;
+
+pub struct Frame
+{
+    grid: land.Grid,
+    eye: f32x3,
+    above: f32,          // the camera's height over the ground
+    near: f32,           // level 0 reaches this far, each next twice as far
+    distance: f32,       // and all of it ends here
+    fine: f32,           // blades nearer than this have NEAR_ROWS
+    pixel: f32,          // a pixel's height at distance 1
+    levels: u32,
+    window: u32,         // tiles a side that select looks at, on each level
+    occlusion: u32,      // 1: this frame's depth so far is there to hide by
+    _pad: u32,
+    wind: f32x2,         // the way it blows (unit), world x and z
+    speed: f32,          // world units a second
+    gusts: f32,
+    time: f32,           // seconds, and as it was the frame before
+    before: f32,
+    pushed: u32,         // 1: something was walked down
+    _pad2: u32,
+    grass_of: [32]u32,   // by ground material: 1 + the grass, 0 none
+    grasses: [land.MAX_GRASSES]land.Grass,
+}
+
+pub packed struct Tile : u32
+{
+    x: u14,
+    z: u14,
+    level: u4,
+}
+
+// A blade to draw.
+pub struct Blade
+{
+    root: f32x3,
+    size: u32,     // u16 height / MAX_HEIGHT, u16 width / MAX_WIDTH
+    lean: u32,     // snorm16 x 2: its tip from over its root, in heights, world x and z
+    before: u32,   // the same the frame before
+    // u8: the way its width runs (a half turn); how curved; the ground's slope along x and z
+    // (-2..2)
+    set: u32,
+    // u8: brightness; how dry; how much like the ground from afar (0..1); then the grass (4 bits),
+    // 16: it has a flower
+    look: u32,
+}
+
+// What was walked down, around the camera (push.lane): how far and which way a blade lies there,
+// world x and z, now and the frame before.
+pub struct Pushed
+{
+    lean: [PUSH_SIDE * PUSH_SIDE]u32x2,
+}
+
+// What a frame drew, for the CPU.
+pub struct Counts
+{
+    tiles: u32,
+    near: u32,   // blades; more than NEAR_BLADES or FAR_BLADES: the rest were left out
+    far: u32,
+    _pad: u32,
+}
+
+pub const ARGS: u32 = 5;
+
+pub struct Lists
+{
+    near: [ARGS]u32,   // data.DrawIndexed
+    far: [ARGS]u32,
+    tiles: [3]u32,     // make_blades' dispatch
+    tile_count: u32,
+    near_count: u32,   // blades wanted, which may be more than there is room for
+    far_count: u32,
+    list: [MAX_TILES]Tile,
+}
+
+pub spmd fn hash(x: varying u32, z: varying u32, k: varying u32) -> varying u32
+{
+    var h = x * 0x9E3779B1 + z * 0x85EBCA77 + k * 0xC2B2AE3D;
+    h ^= h >> 15;
+    h *= 0x2C1B3C6D;
+    h ^= h >> 12;
+    h *= 0x297A2D39;
+    return h ^ (h >> 15);
+}
+
+pub spmd fn unit(bits: varying u32) -> varying f32 { return f32(bits & 0xFFFF) * (1.0 / 65536.0); }
+
+pub spmd fn smooth(a: varying f32, b: varying f32, x: varying f32) -> varying f32
+{
+    let t = clamp((x - a) / max(b - a, 1.0e-6), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// Which of its four children a cell of level k >= 1 takes its blade from.
+pub spmd fn child_of(cell: varying u32x2, k: varying u32) -> varying u32x2
+{
+    let h = hash(cell.x, cell.y, k * 31 + 5);
+    return u32x2((h >> 7) & 1, (h >> 19) & 1);
+}
+
+// The cell of level 0 whose blade a cell of level k has.
+pub spmd fn home_of(cell: varying u32x2, k: uniform u32) -> varying u32x2
+{
+    var c = cell;
+    for (i in 0..k) { c = c * 2 + child_of(c, k - i); }
+    return c;
+}
+
+// The wind at world x and z: which way a blade is bent by it, 0..1. Gusts run over the field
+// with it, as patches that are longer across than along.
+pub spmd fn wind_at(
+    f: uniform *const Frame,
+    p: varying f32x2,
+    time: uniform f32,
+    chance: varying f32,
+) -> varying f32x2
+{
+    let across: uniform f32x2 = f32x2(-f.wind.y, f.wind.x);
+    let strength: uniform f32 = clamp(f.speed / 14.0, 0.0, 1.0);
+    let u = dot(p, f.wind) - time * f.speed * 1.3;
+    let v = dot(p, across);
+    let slow = value(f32x2(u * 0.11, v * 0.045));
+    let quick = value(f32x2(u * 0.37 + 17.0, v * 0.21 + time * 0.13));
+    let gust = slow * 0.65 + quick * 0.35;
+    let push = strength * (1.0 - f.gusts * 0.8 + f.gusts * 1.7 * gust * gust);
+    // Each blade swings at its own pace, more as the wind is stronger.
+    let pace = time * (2.6 + chance * 2.4) + chance * 40.0;
+    let swing = strength * (0.10 + 0.16 * gust);
+    return f.wind * (push + swing * sin(pace))
+        + across * (swing * 0.8 * sin(pace * 0.73 + chance * 9.0));
+}
+
+// Smooth noise, 0..1.
+spmd fn value(p: varying f32x2) -> varying f32
+{
+    let c = floor(p);
+    let q = p - c;
+    let t = q * q * (f32x2(3.0) - q * 2.0);
+    let x = bitcast(u32, i32(c.x));
+    let z = bitcast(u32, i32(c.y));
+    let a = unit(hash(x, z, 91));
+    let b = unit(hash(x + 1, z, 91));
+    let d = unit(hash(x, z + 1, 91));
+    let e = unit(hash(x + 1, z + 1, 91));
+    let n = a + (b - a) * t.x;
+    let s = d + (e - d) * t.x;
+    return n + (s - n) * t.y;
+}
+
+pub spmd fn pack_snorm(v: varying f32x2) -> varying u32
+{
+    let q = clamp(v, f32x2(-1.0), f32x2(1.0)) * 32767.0;
+    return (bitcast(u32, i32(round(q.x))) & 0xFFFF) | (bitcast(u32, i32(round(q.y))) << 16);
+}
+
+pub spmd fn unpack_snorm(b: varying u32) -> varying f32x2
+{
+    let x = bitcast(i32, b << 16) >> 16;
+    let y = bitcast(i32, b) >> 16;
+    return f32x2(f32(x), f32(y)) * (1.0 / 32767.0);
+}
+
+pub spmd fn pack_units(v: varying f32x4) -> varying u32
+{
+    let a = clamp(v, f32x4(0.0), f32x4(1.0)) * 255.0 + 0.5;
+    return u32(a.x) | (u32(a.y) << 8) | (u32(a.z) << 16) | (u32(a.w) << 24);
+}
+
+// The two blades' indices, near ones first: of batches of BATCH, an index is the blade times 16
+// (8 in the far list) and its vertex; vertices go left, right, a row at a time, the tip last.
+pub fn blade_indices(out: []u16)
+{
+    var n: u32 = 0;
+    for (kind in 0..u32(2))
+    {
+        let rows = select(kind == 0, NEAR_ROWS, FAR_ROWS);
+        let each = select(kind == 0, u32(16), u32(8));
+        for (b in 0..BATCH)
+        {
+            for (r in 0..rows)
+            {
+                let a = b * each + r * 2;
+                let corners: [6]u32 = [a, a + 1, a + 2, a + 1, a + 3, a + 2];
+                let count = select(r + 1 == rows, u32(3), u32(6));
+                for (k in 0..count) { out[n] = trunc(u16, corners[k]); n += 1; }
+            }
+        }
+    }
+}
+
+test "layouts"
+{
+    static_assert(size_of(Frame) % 16 == 0, "Frame");
+    static_assert(size_of(Blade) == 32, "Blade");
+    static_assert(size_of(Tile) == 4, "Tile");
+    static_assert(size_of(data.DrawIndexed) == u64(ARGS) * 4, "ARGS");
+}

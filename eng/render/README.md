@@ -180,6 +180,7 @@ gbuffer         graphics   albedo, normal, material, depth ← one indirect mult
 occlusion x5    compute    plan, mid-frame farthest depths, retest and the second draw list (Occlusion culling)
 gbuffer (late)  graphics   what the first pass left out by mistake
 terrain         graphics   a terrain is set (terrain_* passes): its patches chosen, drawn, the hidden ones tested again
+grass           both       something grows on it: the frame's blades made, then drawn
 depth_range     compute    per 64² tile, the nearest and farthest covered depth → stats (the split range)
 ao_depth        compute    depth → weighted linear AO depths and nearest reverse Z for SSR and SSGI in separate R32F images, and the farthest for the next frame's occlusion culling
 contact_shadow  compute    `Lighting.contact_shadows`: depth marched toward the sun -> R8 visibility
@@ -441,10 +442,59 @@ samples costs 0.30, 0.35 and 0.40; at 160 distant cliffs turned into mounds.
 **For rays** it is there as coarser chunks around the camera, built only while something traces
 ([the ray scene](ray_scene/README.md)): ray-traced reflections and the path tracer see it.
 
-**What it does not do yet.** Voxel GI and local lights' shadow maps do not see the terrain. With voxel
-GI on, its rays pass through the ground: it neither blocks the sky and sun nor bounces them there, so
-light also comes up from below. Its far map holds no normals, so distant ground is lit by its shape
-alone.
+**What it does not do yet.** Local lights' shadow maps do not see the terrain. Its far map holds no
+normals, so distant ground is lit by its shape alone.
+
+### Grass
+
+`render.set_grass(&r, kinds, of_layer)` grows grass on the terrain's materials; none takes it away with
+its passes and memory. Code: `grass.lane`, `shaders/grass/`. The scene's terrain does this itself
+([eng.terrain](../terrain/README.md)). It follows Eric Wohllaib's "Procedural Grass in Ghost of
+Tsushima" (GDC 2021), from what is generally known of the talk; neither slides nor video were at hand.
+
+**No blade is stored.** Each frame compute passes choose the squares of ground in view, then work out
+every blade: where it stands (a grid of 16 a meter, each cell its own by hash), what grows there
+(the ground's own material byte, so rules, paint and paths decide), its height, lean and tuft, and how
+wind and feet bend it. What is in view and not hidden goes into two lists: near blades of 7 rows of
+vertices, others of 3. A blade is 32 bytes and a quadratic curve. The CPU sends 4 KB a frame, whatever
+grows.
+
+**Distance.** Past `grass_near` a cell of 2 x 2 keeps one of its four blades, past twice that again. The
+three that go shrink into the ground at their own moment while the fourth widens, so no ring shows
+and nothing pops. No blade is thinner than 1.4 pixels, and blades take the ground's normal and the
+grass's mean color as they get small, or a field would glitter. The terrain has that color too: in its
+far map, and between the blades where they are thinned.
+
+**Hiding.** Squares and blades are tested against the depth pyramid of this same frame (Occlusion
+culling), after the ground and the objects are drawn, so nothing arrives a frame late.
+
+**Light.** The G-buffer marks a surface as a leaf and how much light passes it (`data.leaf`): the sun
+shines through from behind, and shadows are looked up on the side it is lit from. Blades are not
+drawn into shadow maps. They shade each other with contact shadows, which a scene has to switch on.
+
+**Wind and feet.** `Lighting.wind`, `wind_from` and `wind_gusts` bend them: gusts cross the field as
+patches. `render.press_grass(&r, { id, at, radius })` each frame lays grass down around something; it
+rises again over some seconds. The scene does it for characters and moving bodies. The map of what
+lies is 32 x 32 m around the camera and is only updated while something lies in it. Motion vectors have both.
+
+**Measured.** `outdoor.exe --bench`, 1440p, RX 7900 XTX, medians in ms, making and drawing together:
+
+| | Low | Medium | High | Ultra |
+|---|---|---|---|---|
+| Budget | 0.35 | 0.65 | 1.00 | |
+| The flight | 0.09 | 0.14 | 0.27 | 0.34 |
+| A meadow to the horizon | 0.16 | 0.26 | 0.43 | 0.61 |
+| Looking down at the feet | 0.24 | 0.33 | 0.49 | 0.65 |
+| Blades in the meadow | 36,000 | 100,000 | 258,000 | 402,000 |
+
+Other programs were using the GPU, and passes that never vary jumped by milliseconds too, so the worst
+frames (2 to 6 ms) say nothing about grass; its own worst is not known. GPU memory: 20.5 MB. Eight
+things walking through it cost nothing measurable.
+
+**What it does not do yet.** Contact shadows cost more over it: 0.27 ms in the meadow.
+A still camera sees fine blades flicker by about 2 of 255 from frame to frame (0.3 without grass),
+because the temporal anti-aliasing blends only two frames. Lamps do not shine through leaves, only the
+sun does. Voxel GI, ray tracing and reflections beyond the screen have no blades.
 
 ### Skinned meshes
 
@@ -842,6 +892,7 @@ make targets again and wait for the GPU once, so it is not meant for every frame
 | Ray-traced reflections, if the scene wants them: rays a frame, up to roughness | off (nor screen space) | 196,608, 0.3 | 393,216, 0.45 | 1,048,576, 0.6, two shadow rays |
 | Contact shadows, if the scene wants them | off | 28 pixels | 60 | 124 |
 | Terrain: full detail within, far map from | 160 samples, 0.2 samples a pixel | 256, 0.28 | 512, 0.35 | 768, 0.6 |
+| Grass: all blades within, last ones at | 9 m, 70 m | 15, 110 | 24, 180 | 30, 250 |
 | Stochastic lights | off | off | off | off |
 | Depth of field, if the scene wants it: taps | 12 | 20 | 36 | 64 |
 | Particles: alive at most, size | 32,768, half | 65,536, half | 131,072, full | 262,144, full |

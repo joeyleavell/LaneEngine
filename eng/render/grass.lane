@@ -1,0 +1,588 @@
+// Grass on the terrain (shaders/grass says how it is made and drawn).
+//
+//     render.set_grass(&r, grasses[..], grass_of[..]);     // none: no grass
+//     render.press_grass(&r, { id = 7, at = feet, radius = 0.5 });   // each frame it is there
+//
+// The CPU sends a page of numbers a frame, whatever grows. With nothing that grows, or no
+// terrain, there are no passes and no memory. The wind is the scene's (Lighting.wind).
+
+import std.gpu;
+import eng.render.data;
+import eng.render.shaders.grass as grass_shaders;
+import eng.terrain;
+import eng.terrain.data as land;
+
+// As many as a frame takes: those nearest to the camera.
+pub const MAX_GRASS_PUSHERS: u32 = grass_shaders.MAX_PUSHERS;
+const MAX_PRESSED: u32 = 256;
+
+// Something that lays the grass down where it goes.
+pub struct GrassPusher
+{
+    id: u32,       // the same from frame to frame: the grass goes along with what moves
+    at: f32x3,     // the middle of its feet
+    radius: f32,   // how far around it grass gives way
+}
+
+struct Grasses
+{
+    grasses: [land.MAX_GRASSES]land.Grass,
+    of: [32]u32,                                           // by ground material: 1 + the grass
+    count: u32,
+    made: bool,
+    failed: bool,
+    pipelines: bool,
+    clear: gpu.Pipeline,
+    select: gpu.Pipeline,
+    plan: gpu.Pipeline,
+    make: gpu.Pipeline,
+    end: gpu.Pipeline,
+    push: gpu.Pipeline,
+    draw: gpu.Pipeline,
+    lists: gpu.Buffer,
+    blades: gpu.Buffer,
+    pushed: gpu.Buffer,
+    indices: gpu.Buffer,                                   // written once, from the host
+    upload: gpu.Buffer,                                    // per frame slot: Frame, PushFrame
+    pushers: [MAX_PRESSED]GrassPusher,                     // for the next frame
+    pusher_count: u32,
+    pushed_last: [grass_shaders.MAX_PUSHERS]GrassPusher,   // the last frame's
+    last_count: u32,
+    lying: bool,                                           // something may still lie in the map
+    rest: f32,                                             // seconds until all of it has risen
+    push_now: bool,                                        // this frame changes the map
+    push_fresh: bool,                                      // and the map has nothing yet
+    time: f32,                                             // the last frame's
+    timed: bool,
+    last_eye: f32x2,
+    window: u32,
+    levels: u32,
+}
+
+const GRASS_SLOT: u64 = 8192;
+const PUSH_FRAME_AT: u64 = 4096;
+const RISES_IN: f32 = 14.0;   // seconds after which nothing that was pushed lies any more
+
+// What grows: up to land.MAX_GRASSES kinds, and for each of the terrain's layers 1 + the kind that
+// grows on it, or 0. Between frames.
+pub fn set_grass(r: *Renderer, grasses: []const land.Grass, grass_of: []const u32)
+{
+    let g = r.grass;
+    g.count = trunc(u32, min(len(grasses), u64(land.MAX_GRASSES)));
+    for (i in 0..g.count) { g.grasses[i] = grasses[i]; }
+    var any = false;
+    for (i in 0..u32(32))
+    {
+        g.of[i] = 0;
+        if (u64(i) >= len(grass_of) || grass_of[i] == 0 || grass_of[i] > g.count) { continue; }
+        g.of[i] = grass_of[i];
+        any = true;
+    }
+    if (!any) { g.count = 0; }
+    g.failed = false;
+    r.terrain.far_good = false;   // (the ground's color from afar has the grass's)
+    if (g.count == 0) { release_grass(r); }
+}
+
+// Something lays the grass down around it in the next frame. It rises again behind it.
+pub fn press_grass(r: *Renderer, p: GrassPusher)
+{
+    let g = r.grass;
+    if (!g.made || g.pusher_count == MAX_PRESSED || p.radius <= 0.0) { return; }
+    g.pushers[g.pusher_count] = p;
+    g.pusher_count += 1;
+}
+
+// Those of the frame's that are on the ground and near, the nearest first in g.pushers.
+fn choose_pushers(r: *Renderer, eye: f32x3)
+{
+    let g = r.grass;
+    let reach = grass_shaders.PUSH_TEXEL * f32(grass_shaders.PUSH_SIDE) * 0.5;
+    var n: u32 = 0;
+    for (i in 0..g.pusher_count)
+    {
+        let p = g.pushers[i];
+        let to = p.at.xz - eye.xz;
+        if (max(abs(to.x), abs(to.y)) > reach + p.radius) { continue; }
+        let ground = terrain.surface_at(r.terrain.field, p.at.x, p.at.z);
+        if (!ground.inside || p.at.y > ground.y + 0.4 || p.at.y < ground.y - 4.0) { continue; }
+        g.pushers[n] = p;
+        n += 1;
+    }
+    let want = min(n, MAX_GRASS_PUSHERS);
+    for (i in 0..want)
+    {
+        var best = i;
+        for (k in i + 1..n)
+        {
+            let a = g.pushers[k].at.xz - eye.xz;
+            let b = g.pushers[best].at.xz - eye.xz;
+            if (dot(a, a) < dot(b, b)) { best = k; }
+        }
+        let p = g.pushers[best];
+        g.pushers[best] = g.pushers[i];
+        g.pushers[i] = p;
+    }
+    g.pusher_count = want;
+}
+
+// How far p came since the last frame.
+fn moved_of(g: *const Grasses, p: *const GrassPusher) -> f32x3
+{
+    for (i in 0..g.last_count)
+    {
+        if (g.pushed_last[i].id == p.id) { return p.at - g.pushed_last[i].at; }
+    }
+    return f32x3(0.0);
+}
+
+// The GPU memory of the grass now, in bytes.
+pub fn grass_bytes(r: *const Renderer) -> u64
+{
+    let g = r.grass;
+    if (!g.made) { return 0; }
+    return g.lists.size + g.blades.size + g.pushed.size + g.indices.size + g.upload.size;
+}
+
+// Whether this frame has grass; makes what it needs the first time.
+fn ensure_grass(r: *Renderer) -> bool
+{
+    let g = r.grass;
+    if (g.count == 0 || g.failed || !r.quality.allow_grass || !has_terrain(r)) { return false; }
+    if (g.made) { return true; }
+    if (!make_grass_pipelines(r) || !make_grass_buffers(r))
+    {
+        g.failed = true;
+        return false;
+    }
+    g.made = true;
+    g.push_fresh = true;
+    g.timed = false;
+    return true;
+}
+
+fn release_grass(r: *Renderer)
+{
+    let g = r.grass;
+    if (!g.made) { return; }
+    if (!wait(r, r.submitted)) { return; }
+    gpu.destroy_buffer(r.dev, g.lists);
+    gpu.destroy_buffer(r.dev, g.blades);
+    gpu.destroy_buffer(r.dev, g.pushed);
+    gpu.destroy_buffer(r.dev, g.indices);
+    gpu.destroy_buffer(r.dev, g.upload);
+    g.made = false;
+    g.lying = false;
+}
+
+fn grass_kernel(r: *Renderer, code: []const u32, info: gpu.KernelInfo) -> (gpu.Pipeline, bool)
+{
+    let (p, e) = gpu.create_compute_pipeline(r.dev, { code = code, info = info, .. });
+    return (p, ok(r.dev, e, "grass"));
+}
+
+fn make_grass_pipelines(r: *Renderer) -> bool
+{
+    let g = r.grass;
+    if (g.pipelines) { return true; }
+    gpu.check_pipeline(grass_shaders.grass_vs, grass_shaders.grass_fs);
+    let (a, a1) = grass_kernel(
+        r,
+        gpu.spirv(grass_shaders.clear_lists),
+        gpu.kernel_info(grass_shaders.clear_lists),
+    );
+    let (b, b1) = grass_kernel(
+        r,
+        gpu.spirv(grass_shaders.select_tiles),
+        gpu.kernel_info(grass_shaders.select_tiles),
+    );
+    let (c, c1) = grass_kernel(
+        r,
+        gpu.spirv(grass_shaders.plan_blades),
+        gpu.kernel_info(grass_shaders.plan_blades),
+    );
+    let (d, d1) = grass_kernel(
+        r,
+        gpu.spirv(grass_shaders.make_blades),
+        gpu.kernel_info(grass_shaders.make_blades),
+    );
+    let (e, e1) = grass_kernel(
+        r,
+        gpu.spirv(grass_shaders.end_lists),
+        gpu.kernel_info(grass_shaders.end_lists),
+    );
+    let (h, h1) = grass_kernel(
+        r,
+        gpu.spirv(grass_shaders.push_grass),
+        gpu.kernel_info(grass_shaders.push_grass),
+    );
+    if (!a1 || !b1 || !c1 || !d1 || !e1 || !h1) { return false; }
+    g.clear = a;
+    g.select = b;
+    g.plan = c;
+    g.make = d;
+    g.end = e;
+    g.push = h;
+    let targets: [4]gpu.ColorTarget = [
+        { format = ALBEDO_FORMAT, .. },
+        { format = NORMAL_FORMAT, .. },
+        { format = MATERIAL_FORMAT, .. },
+        { format = gpu.Format.rg16_float, .. },
+    ];
+    let (draw, k) = gpu.create_graphics_pipeline(
+        r.dev,
+        {
+            vs = {
+                code = gpu.spirv(grass_shaders.grass_vs),
+                entry = gpu.stage_info(grass_shaders.grass_vs).name,
+            },
+            fs = {
+                code = gpu.spirv(grass_shaders.grass_fs),
+                entry = gpu.stage_info(grass_shaders.grass_fs).name,
+            },
+            colors = targets[..],
+            cull = .none,
+            depth_format = DEPTH_FORMAT,
+            depth_test = true,
+            depth_write = true,
+            depth_compare = .greater,
+            name = "grass",
+            ..
+        },
+    );
+    if (!ok(r.dev, k, "grass")) { return false; }
+    g.draw = draw;
+    g.pipelines = true;
+    return true;
+}
+
+fn make_grass_buffers(r: *Renderer) -> bool
+{
+    let g = r.grass;
+    let blades = u64(grass_shaders.NEAR_BLADES + grass_shaders.FAR_BLADES)
+        * size_of(grass_shaders.Blade);
+    let count = u64(grass_shaders.BATCH)
+        * u64(grass_shaders.NEAR_INDICES + grass_shaders.FAR_INDICES);
+    let (lists, e1) = gpu.create_buffer(
+        r.dev,
+        {
+            size = size_of(grass_shaders.Lists),
+            usage = { storage = 1, indirect = 1, .. },
+            name = "grass lists",
+            ..
+        },
+    );
+    let (all, e2) = gpu.create_buffer(
+        r.dev,
+        { size = blades, usage = { storage = 1, .. }, name = "grass blades", .. },
+    );
+    let (pushed, e3) = gpu.create_buffer(
+        r.dev,
+        {
+            size = size_of(grass_shaders.Pushed),
+            usage = { storage = 1, .. },
+            name = "grass pushed",
+            ..
+        },
+    );
+    let (indices, e4) = gpu.create_buffer(
+        r.dev,
+        { size = count * 2, usage = { index = 1, .. }, memory = .upload, name = "grass blade", .. },
+    );
+    let (upload, e5) = gpu.create_buffer(
+        r.dev,
+        {
+            size = GRASS_SLOT * u64(data.FRAMES),
+            usage = { storage = 1, .. },
+            memory = .upload,
+            name = "grass upload",
+            ..
+        },
+    );
+    if (!ok(r.dev, e1, "grass lists")
+        || !ok(r.dev, e2, "grass blades")
+        || !ok(r.dev, e3, "grass pushed")
+        || !ok(r.dev, e4, "grass blade")
+        || !ok(r.dev, e5, "grass upload"))
+    {
+        return false;
+    }
+    grass_shaders.blade_indices(gpu.values(r.dev, indices, u16)[0..count]);
+    g.lists = lists;
+    g.blades = all;
+    g.pushed = pushed;
+    g.indices = indices;
+    g.upload = upload;
+    return true;
+}
+
+fn grass_frame(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    return gpu.range(r.grass.upload, u64(s) * GRASS_SLOT, size_of(grass_shaders.Frame));
+}
+
+// Which way the scene's wind blows, along world x and z.
+pub fn wind_way(from: f32) -> f32x2
+{
+    let a = from * 0.01745329252;
+    return f32x2(-sin(a), cos(a));
+}
+
+// Before a frame with grass is recorded, after write_terrain.
+fn write_grass(r: *Renderer, s: u32)
+{
+    static_assert(size_of(grass_shaders.Frame) <= PUSH_FRAME_AT, "the grass's slot");
+    static_assert(
+        PUSH_FRAME_AT + size_of(grass_shaders.PushFrame) <= GRASS_SLOT,
+        "the grass's slot",
+    );
+    let g = r.grass;
+    let q = &r.quality;
+    let header = &slot_upload(r, s).header;
+    let eye = header.view.camera_pos.xyz;
+    let now = material_seconds(r);
+    if (!g.timed) { g.time = now; g.last_eye = eye.xz; }
+    let dt = clamp(now - g.time, 0.0, 0.1);
+    let near = max(q.grass_near, 4.0);
+    let end = grass_end(r);
+    g.levels = 1;
+    while (g.levels < grass_shaders.LEVELS && near * f32(u32(1) << (g.levels - 1)) < end)
+    {
+        g.levels += 1;
+    }
+    let size = f32(grass_shaders.TILE) / land.GRASS_BLADES;
+    g.window = (u32(ceil(near / size)) * 2 + 2 + 7) / 8 * 8;
+    // What moves through it: until everything has risen, the map goes on.
+    choose_pushers(r, eye);
+    g.rest = select(g.pusher_count > 0, RISES_IN, max(g.rest - dt, 0.0));
+    g.push_now = g.pusher_count > 0 || g.lying;
+    let m = header.view.view_proj;
+    let down = f32x3(m[0].y, m[1].y, m[2].y);   // the picture's height over tan(half the angle)
+    var o = grass_shaders.Frame{
+        grid = r.terrain.field.grid,
+        eye = eye,
+        above = max(r.terrain.above, 0.0),
+        near = near,
+        distance = end,
+        fine = near * 0.6,
+        pixel = 2.0 / (max(length(down), 1.0e-3) * f32(max(r.height, 1))),
+        levels = g.levels,
+        window = g.window,
+        occlusion = u32(u1(r.graph_cfg.occlusion)),
+        wind = wind_way(r.lighting.wind_from),
+        speed = r.lighting.wind,
+        gusts = r.lighting.wind_gusts,
+        time = now,
+        before = select(g.timed && now >= g.time && now - g.time < 0.25, g.time, now),
+        pushed = u32(u1(g.push_now)),
+        ..
+    };
+    for (i in 0..u32(32)) { o.grass_of[i] = g.of[i]; }
+    for (i in 0..land.MAX_GRASSES)
+    {
+        o.grasses[i] = g.grasses[i];
+        o.grasses[i].height = clamp(g.grasses[i].height, 0.02, 2.0);
+    }
+    gpu.values(r.dev, grass_frame(r, s), grass_shaders.Frame)[0] = o;
+    if (g.push_now)
+    {
+        var p = grass_shaders.PushFrame{
+            eye = eye.xz,
+            last_eye = g.last_eye,
+            count = g.pusher_count,
+            // (from lying to nearly up in RISES_IN)
+            keep = exp(-dt * 4.6 / RISES_IN),
+            clear = u32(u1(g.push_fresh || !g.lying)),
+            ..
+        };
+        for (i in 0..g.pusher_count)
+        {
+            let v = g.pushers[i];
+            p.pushers[i] = { at = v.at, radius = v.radius, moved = moved_of(g, &g.pushers[i]), .. };
+        }
+        gpu.values(
+            r.dev,
+            gpu.range(
+                g.upload,
+                u64(s) * GRASS_SLOT + PUSH_FRAME_AT,
+                size_of(grass_shaders.PushFrame),
+            ),
+            grass_shaders.PushFrame,
+        )[0] = p;
+        g.push_fresh = false;
+        g.lying = g.pusher_count > 0 || g.rest > 0.0;
+    }
+    for (i in 0..g.pusher_count) { g.pushed_last[i] = g.pushers[i]; }
+    g.last_count = g.pusher_count;
+    g.pusher_count = 0;
+    g.time = now;
+    g.timed = true;
+    g.last_eye = eye.xz;
+}
+
+// Where the last blades stand. (Farther out, the ground's own levels would leave them in the air.)
+fn grass_end(r: *const Renderer) -> f32
+{
+    let q = &r.quality;
+    return min(
+        max(q.grass_distance, max(q.grass_near, 4.0)),
+        max(q.terrain_range, MIN_TERRAIN_RANGE) * r.terrain.field.grid.spacing * 0.7,
+    );
+}
+
+// The grass on the terrain's layer i as the ground's shaders have it (Frame.settings): there
+// whether or not blades are drawn, so the land keeps its color at every quality.
+fn grass_over_ground(r: *const Renderer, i: u32) -> u32
+{
+    let g = r.grass;
+    if (g.count == 0 || g.of[i] == 0) { return 0; }
+    let k = g.grasses[g.of[i] - 1];
+    let c = mean_color(k);
+    let hides = clamp(k.density * (0.55 + k.height), 0.0, 1.0) * 0.92;
+    let v = f32x4(sqrt(c.x), sqrt(c.y), sqrt(c.z), hides);
+    var bits: u32 = 0;
+    for (n in 0..u32(4)) { bits |= u32(clamp(v[n], 0.0, 1.0) * 255.0 + 0.5) << (n * 8); }
+    return bits;
+}
+
+spmd fn mean_color(g: uniform land.Grass) -> uniform f32x3
+{
+    return broadcast_first(land.grass_mean(g));
+}
+
+fn record_grass_make(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
+{
+    let dev = r.dev;
+    let g = r.grass;
+    let t = &r.terrain.t;
+    let frame_at = grass_frame(r, s);
+    let header = gpu.range(slot_range(r, s), 0, size_of(data.FrameHeader));
+    // (without occlusion culling nothing reads it)
+    let depth = select(r.graph_cfg.occlusion, r.occlusion.state, frame_at);
+    let compute = gpu.Stages{ compute_shader = 1, .. };
+    let any = gpu.Access{ storage_read = 1, storage_write = 1, .. };
+    let sync: [1]gpu.MemoryBarrier = [
+        { src_stages = compute, src_access = any, dst_stages = compute, dst_access = any },
+    ];
+    gpu.bind_pipeline(dev, cmd, g.clear);
+    var clear = gpu.push_constants(grass_shaders.clear_lists, g.lists);
+    gpu.push(dev, cmd, clear[..]);
+    gpu.dispatch(dev, cmd, 1, 1, 1);
+    if (g.push_now)
+    {
+        gpu.bind_pipeline(dev, cmd, g.push);
+        var push = gpu.push_constants(
+            grass_shaders.push_grass,
+            gpu.range(
+                g.upload,
+                u64(s) * GRASS_SLOT + PUSH_FRAME_AT,
+                size_of(grass_shaders.PushFrame),
+            ),
+            g.pushed,
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch(dev, cmd, grass_shaders.PUSH_SIDE * grass_shaders.PUSH_SIDE / 64, 1, 1);
+    }
+    gpu.barrier(dev, cmd, sync[..], []);
+    gpu.bind_pipeline(dev, cmd, g.select);
+    var pick = gpu.push_constants(
+        grass_shaders.select_tiles,
+        frame_at,
+        header,
+        t.bounds,
+        depth,
+        g.lists,
+    );
+    gpu.push(dev, cmd, pick[..]);
+    gpu.dispatch(dev, cmd, g.window * g.window / 64 * g.levels, 1, 1);
+    gpu.barrier(dev, cmd, sync[..], []);
+    gpu.bind_pipeline(dev, cmd, g.plan);
+    var plan = gpu.push_constants(grass_shaders.plan_blades, g.lists);
+    gpu.push(dev, cmd, plan[..]);
+    gpu.dispatch(dev, cmd, 1, 1, 1);
+    let args: [1]gpu.MemoryBarrier = [
+        {
+            src_stages = compute,
+            src_access = any,
+            dst_stages = { compute_shader = 1, draw_indirect = 1, .. },
+            dst_access = { storage_read = 1, storage_write = 1, indirect_read = 1, .. },
+        },
+    ];
+    gpu.barrier(dev, cmd, args[..], []);
+    gpu.bind_pipeline(dev, cmd, g.make);
+    var make = gpu.push_constants(
+        grass_shaders.make_blades,
+        frame_at,
+        header,
+        t.slots,
+        t.heights,
+        t.ground,
+        g.pushed,
+        depth,
+        g.lists,
+        g.blades,
+    );
+    gpu.push(dev, cmd, make[..]);
+    gpu.dispatch_indirect(dev, cmd, gpu.range(g.lists, offset_of(grass_shaders.Lists, tiles), 12));
+    gpu.barrier(dev, cmd, sync[..], []);
+    gpu.bind_pipeline(dev, cmd, g.end);
+    var end = gpu.push_constants(grass_shaders.end_lists, g.lists, grass_stats(r, s));
+    gpu.push(dev, cmd, end[..]);
+    gpu.dispatch(dev, cmd, 1, 1, 1);
+}
+
+fn grass_stats(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    return gpu.range(
+        r.stats_buffer,
+        u64(s) * STATS_SIZE + GRASS_STATS_AT,
+        size_of(grass_shaders.Counts),
+    );
+}
+
+fn record_grass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
+{
+    let g = r.grass;
+    let colors: [4]gpu.Attachment = [
+        { image = target(r, .albedo), load = .load, .. },
+        { image = target(r, .normal), load = .load, .. },
+        { image = target(r, .material), load = .load, .. },
+        { image = target(r, .velocity), load = .load, .. },
+    ];
+    gpu.begin_rendering(
+        r.dev,
+        cmd,
+        {
+            width = r.width,
+            height = r.height,
+            colors = colors[..],
+            depth = { image = target(r, .depth), load = .load, .. },
+            ..
+        },
+    );
+    gpu.set_viewport(r.dev, cmd, { width = f32(r.width), height = f32(r.height), .. });
+    gpu.set_scissor(r.dev, cmd, 0, 0, r.width, r.height);
+    gpu.bind_pipeline(r.dev, cmd, g.draw);
+    gpu.bind_index_buffer(r.dev, cmd, g.indices, .uint16);
+    let size = trunc(u32, size_of(data.DrawIndexed));
+    for (k in 0..u32(2))
+    {
+        var push = gpu.push_constants(
+            grass_shaders.grass_vs,
+            grass_frame(r, s),
+            gpu.range(slot_range(r, s), 0, size_of(data.FrameHeader)),
+            g.lists,
+            g.blades,
+            1 - k,
+        );
+        gpu.push(r.dev, cmd, push[..]);
+        gpu.draw_indexed_indirect(
+            r.dev,
+            cmd,
+            gpu.range(g.lists, u64(k * size), u64(size)),
+            1,
+            size,
+        );
+    }
+    gpu.end_rendering(r.dev, cmd);
+}

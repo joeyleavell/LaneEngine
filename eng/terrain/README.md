@@ -54,10 +54,18 @@ smooth though samples are 1 m apart.
 The CPU answers `layer_at` with the same function the GPU runs, from operations that give the
 same bits on both ([eng.procgen](../procgen/README.md)), so no copy of the result is kept for it.
 
+## Grass
+
+`grasses` of the file are up to 8 kinds of grass, each a name, a shape and colors (`data.Grass`,
+`land.grass_fields`), and a layer's `grass` names the one that grows on it. To thin it by hand, or
+grow another kind in one place, paint a layer with the same material and another grass: the brush,
+undo and files are the paint's, and no other map is stored. Blades exist only on the GPU, for a frame
+([how](../render/README.md#grass)); game code asks `layer_at` what grows somewhere.
+
 ## Files
 
 `valley.lterrain` is text a person or an agent can edit: extent, `shape` (seed, hills,
-mountains, cliffs, a level meadow), `layers`, and `ways` (paths, laid again whenever the land is
+mountains, cliffs, a level meadow), `layers`, `grasses`, and `ways` (paths, laid again whenever the land is
 shaped). Beside it, `valley.tiles/` holds `x_z.r16` and `x_z.paint` for tiles that were
 sculpted or painted by hand, and only for those: land made from numbers costs a kilobyte.
 
