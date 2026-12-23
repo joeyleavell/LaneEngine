@@ -410,21 +410,23 @@ camera; drawn all from the materials it costs about
 the same, with two of them a pixel where a pixel covers many samples. The default uses both.
 
 **Measured.** `outdoor.exe --bench`: 4 x 4 km at 1 m, six materials, a 40 s flight that begins at
-walking height; 1440p, RX 7900 XTX, median / 99th of 100 / worst frame in ms.
+walking height; 1440p, RX 7900 XTX, medians in ms.
 
-| | Low | Medium | High | Budget (High) |
+| | Low | Medium | High | Ultra |
 |---|---|---|---|---|
-| Geometry, materials, culling | 0.29 / 0.34 / 0.63 | 0.35 / 0.44 / 0.82 | 0.40 / 0.58 / 0.59 | 0.60 |
-| Looking down at the feet | 0.34 / 0.35 / 0.36 | 0.38 / 0.40 / 0.40 | 0.43 / 0.46 / 0.47 | 0.60 |
-| In the sun's cascades | 0.05 / 0.07 / 0.07 | 0.06 / 0.09 / 0.16 | 0.06 / 0.10 / 0.34 | 0.20 |
+| The flight: geometry, materials, culling | 0.29 | 0.32 | 0.35 | 0.35 |
+| Looking down at the feet | 0.35 | 0.35 | 0.34 | 0.33 |
+| From 400 m up, where nothing is hidden | 0.17 | 0.26 | 0.42 | 0.66 |
+| In the sun's cascades (budget 0.20) | 0.05 | 0.06 | 0.06 | 0.06 |
+| Occlusion culling, all of it | 0.05 | 0.03 | 0.03 | 0.03 |
 
-Ultra takes 0.45 / 0.73 / 0.74, and 0.65 from 400 m up: over the 0.60 of High's budget, by choice.
-The worst frames of Low and Medium come from the culling pass. The cascades' worst frame is over the
-budget in some runs and not in others (0.13 to 0.42), while 99 of 100 stay under 0.10; other passes
-have such frames in the same runs, and the cause was not found. A low sun raises the cascades to
-0.09 / 0.13 / 0.13. CPU time does not differ measurably from the same frame without the terrain. GPU
-memory: 50.7 MB of heights, materials and bounds, 11.8 MB far map, 8.9 MB lists and uploads; without
-a terrain, none, and no passes.
+The budget is 0.60 at High. In a run with nothing else on the GPU the flight's 99th frame of 100 took
+0.59 and its worst 0.63, just over. With other programs drawing, single frames of any pass take up to
+1 ms more. The cascades' worst was 0.10 to 0.42 in different runs, over its budget in some. A low sun
+raises them to 0.09. Leaving out what hills hide saves 0.07 of the flight's draw and 0.10 of the view
+at the feet, before the 0.03 it costs. CPU time does not differ measurably from the same frame without
+the terrain. GPU memory: 50.7 MB of heights, materials and bounds, 11.8 MB far map, 8.9 MB lists and
+uploads; without a terrain, none, and no passes.
 
 What was tried, at an earlier setting (160 samples of full detail): materials only 0.30, both 0.30,
 the far map only 0.11 but blurred underfoot. Drawing from a cached blend near the camera too would
