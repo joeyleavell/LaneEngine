@@ -965,6 +965,15 @@ rays skip it altogether.
 touches gets a voxel, so there are no holes. In the moving grids most triangles far smaller
 than a voxel are skipped (one of 4 or 16 is kept).
 
+**Terrain** (`shaders/voxels/ground.lane`, eng.terrain) is filled from its height samples, a
+column of voxels at a time, into the grids at rest: from its lowest to its highest place in the
+column's square, one voxel thick, so cliffs have no holes. A voxel's normal and place are those of
+the ground that passes through it, its color the materials' mean. Only the side out of the ground
+is filled: seen from below it is dark. Where the terrain changes, the bricks that hold it, before
+and after, are redone a frame later; a new look of a ground material redoes all bricks. At 1440p on
+the outdoor sample's flight, filling takes about 70 us (45 without the terrain), and 85 with a brush
+at work in every frame (medians).
+
 **Tracing** (`shaders/voxels/trace.lane`) walks the grids at rest either by *blocks*, plain
 voxels that skip empty blocks of 8, 4 and 2, or by *distances*, a 4-bit distance per voxel
 to the nearest filled one. Where nothing is within 8 voxels the distances go on in the

@@ -1,0 +1,201 @@
+// The terrain (eng.terrain) into the grids at rest: no triangles, a column of voxels at a time,
+// when a job begins (plan.lane). A column gets every voxel from the ground's lowest place over
+// its square to the highest. Neighbors share the places on their borders, so their voxels meet
+// and no ray gets between them, on a cliff neither. Only the side that looks out of the ground is
+// filled: seen from below it is dark.
+
+import eng.render.data;
+import eng.render.shaders.terrain as ground_shaders;
+import eng.terrain.data as land;
+
+struct GroundAt
+{
+    y: f32,       // over the terrain's origin
+    color: f32x3,
+    open: bool,   // a hole, or past the terrain's edge
+}
+
+// The triangle of the terrain at world samples (x, z), and the materials of its corners as they
+// look from afar.
+spmd fn ground_at(
+    g: uniform *const land.Grid,
+    slots: uniform []const u32,
+    heights: uniform []const u16,
+    ground: uniform []const u8,
+    layers: uniform []const ground_shaders.Layer,
+    x: varying f32,
+    z: varying f32,
+) -> varying GroundAt
+{
+    let wide = f32(g.samples.x);
+    let deep = f32(g.samples.y);
+    let px = clamp(x, 0.0, wide);
+    let pz = clamp(z, 0.0, deep);
+    let ix = i32(min(floor(px), wide - 1.0));
+    let iz = i32(min(floor(pz), deep - 1.0));
+    let fx = px - f32(ix);
+    let fz = pz - f32(iz);
+    let east = fx >= fz;
+    let a = land.sample_row(g, slots, ix, iz);
+    let b = land.sample_row(g, slots, ix + select(east, 1, 0), iz + select(east, 0, 1));
+    let c = land.sample_row(g, slots, ix + 1, iz + 1);
+    let share = f32x3(1.0 - max(fx, fz), abs(fx - fz), min(fx, fz));
+    let h = f32x3(
+        f32(u32(gather(heights, a))),
+        f32(u32(gather(heights, b))),
+        f32(u32(gather(heights, c))),
+    );
+    let la = u32(gather(ground, a)) & 31;
+    let lb = u32(gather(ground, b)) & 31;
+    let lc = u32(gather(ground, c)) & 31;
+    // (the root is stored: take_layers)
+    let ca = data.unpack_rgba8(gather(layers, la).mean).xyz;
+    let cb = data.unpack_rgba8(gather(layers, lb).mean).xyz;
+    let cc = data.unpack_rgba8(gather(layers, lc).mean).xyz;
+    return {
+        y = dot(h, share) * g.step,
+        color = ca * ca * share.x + cb * cb * share.y + cc * cc * share.z,
+        open = la == land.HOLE || lb == land.HOLE || lc == land.HOLE,
+    };
+}
+
+// As a triangle as large as a voxel's side: what is larger and lies on the ground wins.
+const GROUND_RANK: u32 = 7;
+const MOST: u32 = 4;      // steps along a square's side
+const THICK: f32 = 0.2;   // and a little: where it bends, neighbors still meet
+const PLACES: u32 = (MOST + 1) * (MOST + 1);
+
+// A workgroup per column of the job's bricks, a lane per column of voxels.
+pub kernel fill_ground(
+    frame: *const data.VoxelFrame,
+    work: *const data.VoxelWork,
+    grid: []u32,
+    g: *const land.Grid,
+    slots: []const u32,
+    heights: []const u16,
+    ground: []const u8,
+    layers: []const ground_shaders.Layer,
+) grid(1) group(64)
+{
+    group_shared var h: [64 * PLACES]f32;   // each lane's own, in voxels of the world
+    let job = work.job;
+    let wide = bitcast(u32, job.hi.x - job.lo.x);
+    let bx = job.lo.x + bitcast(i32, group_id.x % wide);
+    let bz = job.lo.z + bitcast(i32, group_id.x / wide);
+    let size = frame.still[job.level].size;
+    // the column among the world's voxels: the same place gives the same voxels, whatever window
+    let x = bx * 8 + bitcast(i32, local_id.x & 7);
+    let z = bz * 8 + bitcast(i32, local_id.x >> 3);
+    let per = size * g.inv_spacing;   // samples a voxel
+    let sx = (f32(x) * size - g.origin.x) * g.inv_spacing;
+    let sz = (f32(z) * size - g.origin.z) * g.inv_spacing;
+    let middle_x = sx + per * 0.5;
+    let middle_z = sz + per * 0.5;
+    let inside = middle_x >= 0.0
+        && middle_z >= 0.0
+        && middle_x <= f32(g.samples.x)
+        && middle_z <= f32(g.samples.y);
+    if (!any(inside)) { return; }
+
+    // the square's corners and places between them, a sample apart or less where that is few
+    let steps = u32(clamp(ceil(per), 2.0, f32(MOST)));
+    let row = steps + 1;
+    let gap = per / f32(steps);
+    let own = local_id.x * PLACES;
+    var least: varying f32 = 1.0e9;
+    var most: varying f32 = -1.0e9;
+    var color: varying f32x3 = f32x3(0.0);
+    var closed: varying f32 = 0.0;
+    for (j in 0..row)
+    {
+        for (i in 0..row)
+        {
+            let at = ground_at(
+                g,
+                slots,
+                heights,
+                ground,
+                layers,
+                sx + f32(i) * gap,
+                sz + f32(j) * gap,
+            );
+            let up = (g.origin.y + at.y) / size;
+            scatter(h, own + j * row + i, up);
+            least = min(least, up);
+            most = max(most, up);
+            // (a border's places are half this column's, a corner's a quarter)
+            let wx: uniform f32 = select(i == 0 || i == steps, 0.5, 1.0);
+            let wz: uniform f32 = select(j == 0 || j == steps, 0.5, 1.0);
+            let shut = select(at.open, 0.0, wx * wz);
+            color += at.color * shut;
+            closed += shut;
+        }
+    }
+    let on = inside && closed * 2.0 > f32(steps * steps);
+    if (!any(on)) { return; }
+    let packed_color = data.pack_voxel_color(color / max(closed, 1.0e-3), f32x3(0.0));
+    // (on a voxel's border the ground is the voxel below it, as in `put`)
+    let low = max(i32(floor(least - 0.01)), job.lo.y * 8);
+    let high = min(i32(floor(most - 0.01)), job.hi.y * 8 - 1);
+
+    let count = data.VOXEL_BRICKS * data.VOXEL_BRICKS * data.VOXEL_BRICKS;
+    let base = job.level * data.voxel_level_words(data.VOXEL_BRICKS, false);
+    var y = low;
+    while (on && y <= high)
+    {
+        let slot = slot_of(i32x3(bx, y >> 3, bz), data.VOXEL_BRICKS);
+        let state = gather(grid, base + slot);
+        if ((state & data.VOXEL_JOB) != 0)
+        {
+            // Of the ground in the square, what passes through this voxel: on a cliff the top, the
+            // wall and the foot are in one column, and each looks another way.
+            var out: varying f32x3 = f32x3(0.0);
+            var plane: varying f32 = 0.0;
+            for (j in 0..steps)
+            {
+                for (i in 0..steps)
+                {
+                    let a = gather(h, own + j * row + i);
+                    let b = gather(h, own + j * row + i + 1);
+                    let c = gather(h, own + (j + 1) * row + i);
+                    let d = gather(h, own + (j + 1) * row + i + 1);
+                    let bottom = min(min(a, b), min(c, d));
+                    let top = max(max(a, b), max(c, d));
+                    // the share of it at these heights (what is level is all at one)
+                    let share = (min(top + 0.01, f32(y) + 1.02) - max(bottom - 0.01, f32(y) - 0.02))
+                        / (top - bottom + 0.02);
+                    let slope = f32x2(b + d - a - c, c + d - a - b) * (0.5 * f32(steps));
+                    let n = f32x3(-slope.x, 1.0, -slope.y) * max(share, 0.0);
+                    let x_at = (f32(i) + 0.5) / f32(steps) - 0.5;
+                    let z_at = (f32(j) + 0.5) / f32(steps) - 0.5;
+                    let y_at = (a + b + c + d) * 0.25 - (f32(y) + 0.5);
+                    out += n;
+                    plane += n.x * x_at + n.y * y_at + n.z * z_at;
+                }
+            }
+            let long = max(length(out), 1.0e-9);
+            let normal = out / long;
+            let lean = abs(normal);
+            let along = plane / long;
+            // One voxel thick along the axis it faces most, as triangles are: what it only nicks
+            // the corner of would stand in the way of light rays (clear_of).
+            if (abs(along) <= 0.5 * max(lean.x, max(lean.y, lean.z)) + THICK)
+            {
+                let u = u32x3(bitcast(u32, x), bitcast(u32, y), bitcast(u32, z));
+                let voxel = (slot * 512 + voxel_in_brick(u)) * 2 + data.voxel_side(normal);
+                atomic_or(
+                    &grid[base + count * data.VOXEL_BITS_AT + slot * 16 + bit_word(u)],
+                    u32(1) << bit_shift(u),
+                );
+                atomic_max(
+                    &grid[base + count * data.VOXEL_SURFACE_AT + voxel],
+                    data.pack_voxel_surface(normal, along, GROUND_RANK),
+                );
+                atomic_max(&grid[base + count * data.VOXEL_COLOR_AT + voxel], packed_color);
+                let block = u32(1) << block_of(u);
+                if ((state & block) == 0) { atomic_or(&grid[base + slot], block); }
+            }
+        }
+        y += 1;
+    }
+}

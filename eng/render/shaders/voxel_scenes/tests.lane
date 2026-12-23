@@ -11,7 +11,10 @@ import eng.render.shapes;
 import eng.render.camera;
 import eng.render.shaders.common;
 import eng.render.shaders.screen_probes;
+import eng.render.shaders.terrain as ground_shaders;
 import eng.render.shaders.voxels;
+import eng.terrain;
+import eng.terrain.data as land;
 
 // A small scene and the passes in the order the renderer records them.
 struct Lab
@@ -36,8 +39,10 @@ struct Lab
     vertex_count: u32,
     index_count: u32,
     mesh_count: u32,
-    before: u32,   // rows last frame
-    held: bool,    // the windows stay where they are
+    before: u32,             // rows last frame
+    held: bool,              // the windows stay where they are
+    field: *terrain.Field,   // the ground, or null
+    layers: []ground_shaders.Layer,
 }
 
 fn lab(arena: *mem.Arena, levels: u32) -> Lab
@@ -66,6 +71,8 @@ fn lab(arena: *mem.Arena, levels: u32) -> Lab
     a.frame[0].budget = data.MAX_VOXEL_CLUSTERS;
     a.frame[0].distances = 1;
     a.frame[0].reset = 1;
+    a.frame[0].ground_lo = f32x3(1.0e9);
+    a.frame[0].ground_hi = f32x3(-1.0e9);
     let white = gpu.texture2d(f32x4, 1, 1);
     store(white, u32x2(0, 0), f32x4(1.0));
     let smp = gpu.sampler(.nearest, .repeat);
@@ -185,9 +192,9 @@ fn step(a: *Lab, eye: f32x3)
     {
         cpu.dispatch(&a.pool, voxels.clear, w.clear_args[0] * 64, w, a.still);
     }
-    if (w.list_args[0] > 0)
+    let n = w.list_args[0] * 256;
+    if (n > 0)
     {
-        let n = w.list_args[0] * 256;
         cpu.dispatch(
             &a.pool,
             voxels.count,
@@ -200,7 +207,14 @@ fn step(a: *Lab, eye: f32x3)
             a.counts,
             blocks_at,
         );
+    }
+    // (with no objects too: it says that the job is done)
+    if (w.scan_args[0] > 0)
+    {
         cpu.dispatch(&a.pool, voxels.scan, 256, f, w, &a.stats[0], a.counts, blocks_at);
+    }
+    if (n > 0)
+    {
         cpu.dispatch(
             &a.pool,
             voxels.emit,
@@ -212,6 +226,22 @@ fn step(a: *Lab, eye: f32x3)
             a.tracks,
             a.counts,
             blocks_at,
+        );
+    }
+    if (w.ground_args[0] > 0)
+    {
+        cpu.dispatch(
+            &a.pool,
+            voxels.fill_ground,
+            w.ground_args[0] * 64,
+            f,
+            w,
+            a.still,
+            &a.field.grid,
+            a.field.slots,
+            a.field.heights,
+            a.field.paint,
+            a.layers,
         );
     }
     fill(a, w, a.still, 0);
@@ -234,6 +264,8 @@ fn step(a: *Lab, eye: f32x3)
     );
     fill(a, v, a.moving, 1);
     f.reset = 0;
+    f.ground_lo = f32x3(1.0e9);
+    f.ground_hi = f32x3(-1.0e9);
     f.frame += 1;
 }
 
@@ -937,4 +969,129 @@ test "light bounces without end: a closed room that glows is as bright as it mus
     for (i in 0..4096) { mean += seen[i].x / 4096.0; }
     // each wall gives 1 and sends back half of what the others give: 1 / (1 - 0.5)
     expect(abs(mean - 2.0) < 0.06);
+}
+
+// Hills with a cliff across them, a square of another material and a hole; samples a meter apart.
+fn hills(a: *Lab, raise: f32)
+{
+    let made = mem.alloc(a.arena, terrain.Field, 1);
+    let f = &made[0];
+    made[0] = terrain.create(
+        a.arena,
+        { tiles = u32x2(1, 1), origin = f32x3(-128.0, -20.0, -128.0), range = 60.0, .. },
+    );
+    for (z in 0..u32(256))
+    {
+        for (x in 0..u32(256))
+        {
+            let at = f32x2(f32(x), f32(z)) - 128.0;
+            var y = sin(at.x * 0.35) * 1.5 + cos(at.y * 0.23 + at.x * 0.1) * 2.0;
+            if (at.x > 6.0) { y += 9.0; }
+            if (abs(at.x + 4.0) < 2.5 && abs(at.y) < 2.5) { y += raise; }
+            let row = terrain.row_of(f, x, z);
+            f.heights[row] = terrain.raw_of(f, y);
+            f.paint[row] = trunc(u8, u32(u1(at.y > 3.0)));
+            if (abs(at.x + 6.0) < 1.5 && abs(at.y + 8.0) < 1.5) { f.paint[row] = 31; }
+        }
+    }
+    a.field = f;
+    a.layers = mem.alloc(a.arena, ground_shaders.Layer, 32);
+    a.layers[0].mean = 0xFF0000FF;   // red, then green
+    a.layers[1].mean = 0xFF00FF00;
+    a.frame[0].ground = 1;
+}
+
+spmd fn upward(surface: uniform u32) -> uniform f32
+{
+    return broadcast_first(data.voxel_normal(surface).y);
+}
+
+// How far along a ray the ground is first over it; -1: nowhere before `reach`.
+fn under(f: *const terrain.Field, from: f32x3, d: f32x3, reach: f32) -> f32
+{
+    var t: f32 = 0.0;
+    while (t < reach)
+    {
+        t += 0.1;
+        let p = from + d * t;
+        if (p.y >= terrain.surface_at(f, p.x, p.z).y) { continue; }
+        var over = t - 0.1;
+        for (_ in 0..5)
+        {
+            let q = from + d * ((over + t) * 0.5);
+            let below = q.y < terrain.surface_at(f, q.x, q.z).y;
+            if (below) { t = (over + t) * 0.5; } else { over = (over + t) * 0.5; }
+        }
+        return t;
+    }
+    return -1.0;
+}
+
+test "the terrain is closed, where it is, and has its materials' colors"
+{
+    var arena = mem.arena_reserve(1 << 31);
+    defer mem.arena_release(&arena);
+    var a = lab(&arena, 2);
+    hills(&a, 0.0);
+    let eye = f32x3(0.3, 7.0, 0.4);
+    settle(&a, eye);
+    let n: u32 = 1024;
+    let rays = fan(&arena, eye, n, 60.0);
+    let blocks = look(&a, voxels.BLOCKS, rays);
+    let distances = look(&a, voxels.DISTANCES, rays);
+    var looked: u32 = 0;
+    var early: u32 = 0;
+    var other: u32 = 0;   // the walks may part at a voxel's very corner
+    for (i in 0..n)
+    {
+        let d = rays[i * 2 + 1].xyz;
+        if (d.y > -0.15) { continue; }
+        let t = under(a.field, eye, d, 22.0);
+        let p = eye + d * t;
+        // (what goes in by the hole ends somewhere under the ground, or nowhere)
+        if (t < 0.0 || (abs(p.x + 6.0) < 4.0 && abs(p.z + 8.0) < 4.0)) { continue; }
+        looked += 1;
+        let s = blocks[i];
+        expect(s.hit == 1 && distances[i].hit == 1);
+        other += u32(u1(distances[i].surface != s.surface));
+        let size = data.VOXEL_SIZE * f32(u32(1) << s.level);
+        // at a glance, a voxel's height is many along the ray
+        let steep = max(abs(dot(d, terrain.surface_at(a.field, p.x, p.z).normal)), 0.1);
+        // (passing close over a crest, it meets a voxel's edge)
+        if (abs(s.t - t) > size * 2.0 / steep + 0.05) { early += 1; continue; }
+        if (abs(p.z - 3.5) > 1.5 + size)
+        {
+            expect((s.color & 0xFFFF) == select(p.z > 3.5, u32(63 << 5), u32(31 << 11)));
+        }
+    }
+    expect(looked > 150 && early * 20 < looked && other * 50 < looked);
+    // from under it, it is there, and looks away
+    let up = look(&a, 1, ray(&arena, f32x3(0.3, -8.0, 0.4), f32x3(0.0, 1.0, 0.0)));
+    expect(up[0].hit == 1 && upward(up[0].surface) > 0.5);
+    // through the hole
+    let down = look(&a, 1, ray(&arena, f32x3(-6.0, 8.0, -8.0), f32x3(0.0, -1.0, 0.0)));
+    expect(down[0].hit == 0);
+}
+
+test "a change of the terrain redoes what it touches, and nothing else"
+{
+    var arena = mem.arena_reserve(1 << 31);
+    defer mem.arena_release(&arena);
+    var a = lab(&arena, 1);
+    var b = lab(&arena, 1);
+    hills(&a, 0.0);
+    hills(&b, 4.0);
+    let eye = f32x3(0.3, 5.0, 0.4);
+    settle(&a, eye);
+    settle(&b, eye);
+    step(&a, eye);
+    expect(a.stats[0].active == 0 && a.stats[0].waiting == 0);
+    for (i in 0..len(a.field.heights)) { a.field.heights[i] = b.field.heights[i]; }
+    a.frame[0].ground_lo = f32x3(-8.0, -1.0e9, -4.0);
+    a.frame[0].ground_hi = f32x3(0.0, 1.0e9, 4.0);
+    step(&a, eye);
+    // 6 or 7 bricks by 16 by 6 or 7, of 4096
+    expect(a.stats[0].active == 1 && a.stats[0].bricks < 1000);
+    settle(&a, eye);
+    same_scene(&a, &b, eye);
 }

@@ -7,7 +7,10 @@ import std.gpu;
 import std.mem;
 import eng.render.data;
 import eng.render.frame;
+import eng.render.shaders.terrain as ground_shaders;
 import eng.render.shaders.voxels;
+import eng.terrain;
+import eng.terrain.data as land;
 
 pub struct VoxelSettings
 {
@@ -44,12 +47,15 @@ struct VoxelScene
     stats: data.VoxelStats,            // the last finished frame's
     pipelines: [18]gpu.Pipeline,
     gather: Gather,                    // the screen probes (gather.lane)
+    ground: bool,                      // the last frame filled the terrain in
+    ground_late: bool,                 // and its materials are known only since
 }
 
 struct VoxelUpload
 {
     frame: data.VoxelFrame,
     sizes: [4096]u32,   // log2 of each texture's side, by its index in shaders
+    land: land.Grid,    // the terrain's
 }
 
 enum VoxelPass : u8
@@ -64,6 +70,7 @@ enum VoxelPass : u8
     emit,
     fill_triangles,
     fill_tiles,
+    fill_ground,
     finish,
     distances,
     clear_moving,
@@ -132,6 +139,12 @@ fn make_voxel_pipelines(r: *Renderer) -> bool
             .fill_tiles,
             gpu.spirv(voxels.fill_tiles),
             gpu.kernel_info(voxels.fill_tiles),
+        )
+        && make_voxel_pipeline(
+            r,
+            .fill_ground,
+            gpu.spirv(voxels.fill_ground),
+            gpu.kernel_info(voxels.fill_ground),
         )
         && make_voxel_pipeline(r, .finish, gpu.spirv(voxels.finish), gpu.kernel_info(voxels.finish))
         && make_voxel_pipeline(
@@ -388,6 +401,48 @@ fn warm_up(v: *VoxelScene, frame: u32)
     if (v.warm > 0 || filled || frame - v.began >= WARM_WAIT) { v.warm = min(v.warm + 1, WARM); }
 }
 
+// What of the terrain (terrain.lane) the grids are to redo. What the frame changes of it gets to
+// the GPU after the voxels are filled, so they take it a frame later: before write_terrain,
+// `changed` is still the last frame's.
+fn note_ground(r: *Renderer, up: *VoxelUpload)
+{
+    let v = r.voxels;
+    let f = &v.window;
+    let t = r.terrain;
+    let there = r.graph_cfg.terrain;
+    let far: f32 = 1.0e9;
+    f.ground_lo = f32x3(far);
+    f.ground_hi = f32x3(-far);
+    // A new terrain's materials come with this frame, like a new look of the old one's.
+    let known = there && (t.far_good || v.ground);
+    if (known != v.ground || (known && v.ground_late))
+    {
+        f.ground_lo = f32x3(-far);
+        f.ground_hi = f32x3(far);
+    }
+    else if (known && !terrain.empty(t.changed))
+    {
+        let g = &t.field.grid;
+        let c = t.changed;
+        // (the cells on both sides of a sample, and a voxel: ground on a border is in the one
+        // below)
+        f.ground_lo = f32x3(
+            g.origin.x + (f32(c.x0) - 1.0) * g.spacing,
+            t.changed_y.x - 0.1,
+            g.origin.z + (f32(c.z0) - 1.0) * g.spacing,
+        );
+        f.ground_hi = f32x3(
+            g.origin.x + f32(c.x1) * g.spacing,
+            t.changed_y.y,
+            g.origin.z + f32(c.z1) * g.spacing,
+        );
+    }
+    v.ground = known;
+    v.ground_late = there && !t.far_good;
+    f.ground = u32(u1(known));
+    if (there) { up.land = t.field.grid; }
+}
+
 // The frame's settings, written as it is recorded.
 fn write_voxels(r: *Renderer, s: u32, eye: f32x3)
 {
@@ -408,6 +463,7 @@ fn write_voxels(r: *Renderer, s: u32, eye: f32x3)
     f.warming = u32(u1(v.warm < WARM));
     f.light_every = select(v.warm < WARM, u32(1), max(v.kept.light_every, u32(1)));
     f.frame = trunc(u32, r.frame);
+    note_ground(r, up);
     up.frame = v.window;
     v.before = r.object_count;
     v.reset = false;
@@ -638,9 +694,46 @@ fn record_voxel_fill(
     voxel_barrier(r, cmd);
 }
 
+// The terrain, as a job begins.
+fn record_voxel_ground(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, b: *const VoxelTables)
+{
+    let g = &r.terrain.t;
+    // (as the last frame left it)
+    gpu.barrier(
+        r.dev,
+        cmd,
+        [
+            {
+                src_stages = { all_commands = 1, .. },
+                src_access = { memory_write = 1, .. },
+                dst_stages = { compute_shader = 1, .. },
+                dst_access = { storage_read = 1, .. },
+            },
+        ],
+        [],
+    );
+    let layers = offset_of(ground_shaders.Lists, layers);
+    voxel_bind(r, cmd, .fill_ground);
+    var push = gpu.push_constants(
+        voxels.fill_ground,
+        b.frame,
+        b.work,
+        b.still,
+        gpu.range(voxel_upload_range(r, s), offset_of(VoxelUpload, land), size_of(land.Grid)),
+        g.slots,
+        g.heights,
+        g.ground,
+        gpu.range(g.lists, layers, 32 * size_of(ground_shaders.Layer)),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch_indirect(r.dev, cmd, voxel_args(b.work, offset_of(data.VoxelWork, ground_args)));
+    // (the triangles add to the same voxels, with atomics: no barrier between)
+}
+
 fn record_voxel_still(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
 {
     let b = voxel_tables(r, s);
+    if (r.voxels.window.ground != 0) { record_voxel_ground(r, cmd, s, &b); }
     record_voxel_fill(r, cmd, &b, b.work, b.still, 0);
     voxel_bind(r, cmd, .finish);
     var push = gpu.push_constants(voxels.finish, b.work, b.still);
