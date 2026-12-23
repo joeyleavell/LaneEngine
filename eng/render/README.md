@@ -549,8 +549,8 @@ At Medium and Ultra every pass was disturbed on the flight, so its worst frames 
 On the CPU trees cannot be told from noise; ground, grass and trees together take about 0.14 ms a frame,
 over the 0.10 they were to stay under. GPU memory: 14.7 MB.
 
-**What it does not do yet.** Voxel GI, ray tracing, reflections beyond the screen and local lights' shadow maps
-have no trees. Only the sun shines through leaves. Far crowns are smooth lumps when a lens looks closely.
+**What it does not do yet.** Ray tracing and local lights' shadow maps have no trees; reflections beyond the
+screen only where voxels bring them. Only the sun shines through leaves. Far crowns are smooth lumps when a lens looks closely.
 
 ### Skinned meshes
 
@@ -1081,6 +1081,22 @@ is filled: seen from below it is dark. Where the terrain changes, the bricks tha
 and after, are redone a frame later; a new look of a ground material redoes all bricks. At 1440p on
 the outdoor sample's flight, filling takes about 70 us (45 without the terrain), and 85 with a brush
 at work in every frame (medians).
+
+**Trees and bushes** (`shaders/voxels/plants.lane`, eng.plants) are filled from their hulls as a job begins, at
+rest whatever the wind does. Three things keep a wood from being black inside:
+
+- **Gaps.** `Kind.gap`, worked out from the leaves when a model is imported, is the share of light that gets
+  between them through the whole crown. That share of the hull's voxels, by chance, is left out. Chance goes by
+  the voxel's place in the world, so nothing changes as the camera moves.
+- **Leaves let light on.** A leaf voxel says how much of the light on its other side comes out of this one
+  (`data.voxel_through`), so a crown in the sun glows from below in its own color. A ray that begins among
+  leaves is not stopped by them (`trace_off`).
+- **Crowded crowns share their leaves.** Trees grow into each other in a wood, each with the leaves of one that
+  stands alone. Each counts for less by how many share its place.
+
+What is narrower than a voxel is left out as often as it would leave the voxel empty, so far trunks do not
+become towers. `set_plants` compares the plants with those before, by squares of 32 m, and only the bricks around
+what changed are redone. Limits: 65,535 hulls in one level's box, no wind, no grass blades.
 
 **Tracing** (`shaders/voxels/trace.lane`) walks the grids at rest either by *blocks*, plain
 voxels that skip empty blocks of 8, 4 and 2, or by *distances*, a 4-bit distance per voxel
