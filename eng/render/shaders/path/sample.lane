@@ -1,0 +1,190 @@
+// eng.render.shaders.path: the path tracer (eng.render's path.lane; README.md in this directory).
+//
+// sample.lane   random numbers, and directions drawn from the lights and the surfaces
+// lists.lane    the scene's lights and glowing surfaces, listed for drawing from
+// trace.lane    a path per pixel, and the picture its sums make
+
+import eng.render.shaders.deferred;
+
+const PI: f32 = 3.14159265;
+
+// ---------------------------------------------------------------------------
+// Random numbers. Every pair of dimensions is a (0, 2)-sequence over the samples, shuffled and
+// scrambled by its own seed (Burley 2020, Practical Hash-based Owen Scrambling), the same for all
+// pixels. Each pixel shifts it, by blue noise, so that what error few samples leave is noise of the
+// finest grain. Any one pixel's numbers are evenly spread, so its mean is the integral.
+
+pub fn hash(x: u32) -> u32
+{
+    let a = x * 747796405 + 2891336453;
+    let b = ((a >> ((a >> 28) + 4)) ^ a) * 277803737;
+    return (b >> 22) ^ b;
+}
+
+pub spmd fn hash_of(x: varying u32) -> varying u32
+{
+    let a = x * 747796405 + 2891336453;
+    let b = ((a >> ((a >> 28) + 4)) ^ a) * 277803737;
+    return (b >> 22) ^ b;
+}
+
+fn mirrored(x: u32) -> u32
+{
+    var v = ((x >> 1) & 0x55555555) | ((x & 0x55555555) << 1);
+    v = ((v >> 2) & 0x33333333) | ((v & 0x33333333) << 2);
+    v = ((v >> 4) & 0x0F0F0F0F) | ((v & 0x0F0F0F0F) << 4);
+    v = ((v >> 8) & 0x00FF00FF) | ((v & 0x00FF00FF) << 8);
+    return (v >> 16) | (v << 16);
+}
+
+fn scramble(x: u32, seed: u32) -> u32
+{
+    var v = mirrored(x);
+    v ^= v * 0x3D20ADEA;
+    v += seed;
+    v *= (seed >> 16) | 1;
+    v ^= v * 0x05526C56;
+    v ^= v * 0x53A22864;
+    return mirrored(v);
+}
+
+// Point `index` of dimension pair `pair`, as 32-bit fractions.
+pub fn point(index: u32, pair: u32) -> u32x2
+{
+    let seed = hash(pair + 1);
+    let i = scramble(index, seed);
+    // the second Sobol dimension: Pascal's triangle over the bits
+    var y: u32 = 0;
+    var v: u32 = 0x80000000;
+    for (k in 0..u32(32))
+    {
+        if (((i >> k) & 1) != 0) { y ^= v; }
+        v ^= v >> 1;
+    }
+    return u32x2(scramble(mirrored(i), hash(seed)), scramble(y, hash(seed + 1)));
+}
+
+// A fraction of 32 bits in [0, 1).
+pub spmd fn unit(x: varying u32) -> varying f32 { return f32(x >> 8) * (1.0 / 16777216.0); }
+
+// ---------------------------------------------------------------------------
+// Directions
+
+// `d` from a frame whose z is n, into n's own (Duff et al. 2017).
+pub spmd fn around(n: varying f32x3, d: varying f32x3) -> varying f32x3
+{
+    let s = select(n.z >= 0.0, 1.0, -1.0);
+    let a = -1.0 / (s + n.z);
+    let b = n.x * n.y * a;
+    return f32x3(1.0 + s * n.x * n.x * a, s * b, -s * n.x) * d.x
+        + f32x3(b, s + n.y * n.y * a, -n.y) * d.y
+        + n * d.z;
+}
+
+// And back.
+spmd fn within(n: varying f32x3, d: varying f32x3) -> varying f32x3
+{
+    let s = select(n.z >= 0.0, 1.0, -1.0);
+    let a = -1.0 / (s + n.z);
+    let b = n.x * n.y * a;
+    return f32x3(
+        dot(f32x3(1.0 + s * n.x * n.x * a, s * b, -s * n.x), d),
+        dot(f32x3(b, s + n.y * n.y * a, -n.y), d),
+        dot(n, d),
+    );
+}
+
+pub spmd fn cosine(u: varying f32x2) -> varying f32x3
+{
+    let r = sqrt(u.x);
+    let phi = 2.0 * PI * u.y;
+    return f32x3(r * cos(phi), r * sin(phi), sqrt(max(1.0 - u.x, 0.0)));
+}
+
+// How a surface is sampled: its glossy lobe with this chance, else its diffuse one.
+pub spmd fn glossy_share(
+    n: varying f32x3,
+    v: varying f32x3,
+    base: varying f32x3,
+    metalness: varying f32,
+) -> varying f32
+{
+    let ndv = dot(n, v);
+    let m = 1.0 - clamp(ndv, 0.0, 1.0);
+    let m2 = m * m;
+    let f0 = f32x3(0.04) * (1.0 - metalness) + base * metalness;
+    let f = f0 + (f32x3(1.0) - f0) * (m2 * m2 * m);
+    let lum = f32x3(0.2126, 0.7152, 0.0722);
+    let s = dot(f, lum);
+    let d = dot((f32x3(1.0) - f) * base * (1.0 - metalness), lum);
+    // (seen from behind its shading normal, a surface has no lobe to draw from)
+    if (ndv <= 0.0) { return 0.0; }
+    return select(d <= 0.0, 1.0, clamp(s / max(s + d, 1.0e-6), 0.1, 0.9));
+}
+
+// A direction from the surface, toward which deferred.lobes sends light to v: from the normals of
+// GGX that v sees (Dupuy and Benyoub 2023), or by the cosine. `u.x` picks the lobe.
+pub spmd fn bounce(
+    n: varying f32x3,
+    v: varying f32x3,
+    roughness: varying f32,
+    glossy: varying f32,
+    pick: varying f32,
+    u: varying f32x2,
+) -> varying f32x3
+{
+    if (pick >= glossy) { return around(n, cosine(u)); }
+    let a = max(roughness * roughness, deferred.MIN_ALPHA);
+    let w = within(n, v);
+    let e = normalize(f32x3(w.x * a, w.y * a, w.z));
+    let phi = 2.0 * PI * u.x;
+    let z = (1.0 - u.y) * (1.0 + e.z) - e.z;
+    let r = sqrt(clamp(1.0 - z * z, 0.0, 1.0));
+    let c = f32x3(r * cos(phi), r * sin(phi), z) + e;
+    let h = normalize(f32x3(c.x * a, c.y * a, max(c.z, 1.0e-7)));
+    return around(n, normalize(h * (2.0 * dot(w, h)) - w));
+}
+
+// The density of `bounce` at l, per solid angle.
+pub spmd fn density(
+    n: varying f32x3,
+    v: varying f32x3,
+    l: varying f32x3,
+    roughness: varying f32,
+    glossy: varying f32,
+) -> varying f32
+{
+    let ndl = dot(n, l);
+    let ndv = clamp(dot(n, v), 1.0e-4, 1.0);
+    let ndh = clamp(dot(n, normalize(v + l)), 0.0, 1.0);
+    let a = max(roughness * roughness, deferred.MIN_ALPHA);
+    let a2 = a * a;
+    let t = ndh * ndh * (a2 - 1.0) + 1.0;
+    let d = a2 / (PI * t * t);
+    let lobe = d / (2.0 * (ndv + sqrt(a2 + (1.0 - a2) * ndv * ndv)));
+    return glossy * lobe + (1.0 - glossy) * max(ndl, 0.0) / PI;
+}
+
+// The sun is a disk of even brightness, `wide` the sine of its angle from middle to edge. Drawn
+// evenly over the disk as seen flat, each direction stands for all of its light.
+pub spmd fn toward_sun(sun: varying f32x3, wide: varying f32, u: varying f32x2) -> varying f32x3
+{
+    let r = wide * sqrt(u.x);
+    let phi = 2.0 * PI * u.y;
+    return around(sun, f32x3(r * cos(phi), r * sin(phi), sqrt(max(1.0 - r * r, 0.0))));
+}
+
+// Its density at l, which is 0 beside the sun.
+pub spmd fn sun_density(sun: varying f32x3, wide: varying f32, l: varying f32x3) -> varying f32
+{
+    let c = cross(sun, l);
+    let z = dot(sun, l);
+    return select(z > 0.0 && dot(c, c) < wide * wide, z / (PI * max(wide * wide, 1.0e-12)), 0.0);
+}
+
+// The share of a sample drawn with density `mine` that could as well have come from `other`
+// (Veach's balance heuristic: both shares together are 1).
+pub spmd fn share(mine: varying f32, other: varying f32) -> varying f32
+{
+    return mine / max(mine + other, 1.0e-30);
+}

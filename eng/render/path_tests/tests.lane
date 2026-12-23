@@ -1,0 +1,417 @@
+// The path tracer against known answers: what comes to a flat surface from a sky that is the same
+// all around, from the sun, lamps and a glowing panel, and what stays in a closed ball. Each answer
+// is worked out here, by adding up the same BRDF over the light, without a ray or a random number.
+// (Traces do not run in the interpreter: these need a GPU with ray queries.)
+
+import std.io;
+import std.mem;
+import eng.render;
+import eng.render.camera;
+import eng.render.data;
+import eng.render.shaders.deferred;
+import eng.render.shaders.path;
+import eng.render.shapes;
+
+const PI: f32 = 3.14159265;
+const SIDE: u32 = 64;   // pixels
+const STILL: f32x4 = f32x4(0.0, 0.0, 0.0, 1.0);
+
+struct Look
+{
+    base: f32x3,
+    rough: f32,
+    metal: f32,
+}
+
+// The light the surface y = 0 sends to v out of the direction l, for 1 from there.
+spmd fn sent(m: uniform Look, v: uniform f32x3, l: varying f32x3) -> varying f32x3
+{
+    let up: varying f32x3 = f32x3(0.0, 1.0, 0.0);
+    return deferred.brdf(up, v, l, m.base, max(m.rough, 0.04), m.metal);
+}
+
+// Out of a sky of 1 all around.
+spmd fn from_sky(m: uniform Look, v: uniform f32x3) -> uniform f32x3
+{
+    let across: u32 = 256;
+    var x: varying f32 = 0.0;
+    var y: varying f32 = 0.0;
+    var z: varying f32 = 0.0;
+    foreach (i in 0..across * across)
+    {
+        // steps of equal size over the hemisphere
+        let h = (f32(i / across) + 0.5) / f32(across);
+        let a = (f32(i % across) + 0.5) * (2.0 * PI / f32(across));
+        let r = sqrt(1.0 - h * h);
+        let c = sent(m, v, f32x3(r * cos(a), h, r * sin(a)));
+        x += c.x;
+        y += c.y;
+        z += c.z;
+    }
+    let part = 2.0 * PI / f32(across * across);
+    return f32x3(reduce_add(x), reduce_add(y), reduce_add(z)) * part;
+}
+
+// Out of the sun: 1 lux from a disk around `sun` whose edge is `wide` (a sine) from its middle.
+spmd fn from_sun(
+    m: uniform Look,
+    v: uniform f32x3,
+    sun: uniform f32x3,
+    wide: uniform f32,
+) -> uniform f32x3
+{
+    let side = normalize(cross(sun, f32x3(0.0, 0.0, 1.0)));
+    let other = cross(sun, side);
+    let across: u32 = 256;
+    var x: varying f32 = 0.0;
+    var y: varying f32 = 0.0;
+    var z: varying f32 = 0.0;
+    var w: varying f32 = 0.0;
+    foreach (i in 0..across * across)
+    {
+        let r = sqrt((f32(i / across) + 0.5) / f32(across)) * wide;
+        let a = (f32(i % across) + 0.5) * (2.0 * PI / f32(across));
+        let up = sqrt(1.0 - r * r);
+        let c = sent(m, v, sun * up + side * (r * cos(a)) + other * (r * sin(a)));
+        // (even over the disk seen flat: the same part of its solid angle is more of it by 1 / up)
+        x += c.x / up;
+        y += c.y / up;
+        z += c.z / up;
+        w += 1.0;
+    }
+    return f32x3(reduce_add(x), reduce_add(y), reduce_add(z)) / reduce_add(w);
+}
+
+// Out of a square panel of 1 nit, `half` to each side of `at`, that lies flat over the surface.
+spmd fn from_panel(
+    m: uniform Look,
+    v: uniform f32x3,
+    at: uniform f32x3,
+    half: uniform f32,
+) -> uniform f32x3
+{
+    let across: u32 = 256;
+    var x: varying f32 = 0.0;
+    var y: varying f32 = 0.0;
+    var z: varying f32 = 0.0;
+    foreach (i in 0..across * across)
+    {
+        let u = (f32(i % across) + 0.5) / f32(across) * 2.0 - 1.0;
+        let w = (f32(i / across) + 0.5) / f32(across) * 2.0 - 1.0;
+        let to: varying f32x3 = f32x3(at.x + u * half, at.y, at.z + w * half);
+        let d2 = dot(to, to);
+        let l = to / sqrt(d2);
+        let c = sent(m, v, l) * (l.y / d2);
+        x += c.x;
+        y += c.y;
+        z += c.z;
+    }
+    let part = 4.0 * half * half / f32(across * across);
+    return f32x3(reduce_add(x), reduce_add(y), reduce_add(z)) * part;
+}
+
+spmd fn from_lamps(
+    m: uniform Look,
+    v: uniform f32x3,
+    lamps: uniform []const data.Light,
+) -> uniform f32x3
+{
+    var x: varying f32 = 0.0;
+    var y: varying f32 = 0.0;
+    var z: varying f32 = 0.0;
+    foreach (i in 0..trunc(u32, len(lamps)))
+    {
+        let l = lamps[i];
+        let to = l.pos_radius.xyz;
+        let c = sent(m, v, normalize(to))
+            * data.unpack_rgb9e5(l.color)
+            * (deferred.falloff(l, to) * data.LIGHT_SCALE);
+        x += c.x;
+        y += c.y;
+        z += c.z;
+    }
+    return f32x3(reduce_add(x), reduce_add(y), reduce_add(z));
+}
+
+// Inside a ball that glows with 1 everywhere: a chord meets the ball at both ends under the same
+// angle, so what is seen depends on that angle alone, and settles as light goes round and round.
+// Straight at the wall.
+spmd fn in_ball(m: uniform Look) -> uniform f32x3
+{
+    let steps: u32 = 32;
+    let turns: u32 = 64;
+    var light: [32]f32x3 = undefined;
+    for (i in 0..steps) { light[i] = f32x3(1.0); }
+    for (round in 0..u32(40))
+    {
+        var next: [32]f32x3 = undefined;
+        for (i in 0..steps)
+        {
+            let h = (f32(i) + 0.5) / f32(steps);
+            let v = f32x3(sqrt(1.0 - h * h), h, 0.0);
+            var sum = f32x3(0.0);
+            for (j in 0..steps)
+            {
+                let up = (f32(j) + 0.5) / f32(steps);
+                let r = sqrt(1.0 - up * up);
+                var x: varying f32 = 0.0;
+                var y: varying f32 = 0.0;
+                var z: varying f32 = 0.0;
+                foreach (k in 0..turns)
+                {
+                    let a = (f32(k) + 0.5) * (2.0 * PI / f32(turns));
+                    let c = sent(m, v, f32x3(r * cos(a), up, r * sin(a)));
+                    x += c.x;
+                    y += c.y;
+                    z += c.z;
+                }
+                sum += f32x3(reduce_add(x), reduce_add(y), reduce_add(z)) * light[j];
+            }
+            next[i] = f32x3(1.0) + sum * (2.0 * PI / f32(steps * turns));
+        }
+        light = next;
+    }
+    // (the last two, on to the end)
+    return light[31] * 1.5 - light[30] * 0.5;
+}
+
+struct Stage
+{
+    r: *render.Renderer,
+    sums: []f32x4,
+    v: f32x3,      // to the camera
+    close: bool,   // the camera is in the ball
+    parts: u32,    // values a pixel
+    frames: u32,
+}
+
+fn shoot(s: *Stage) -> bool { return render.begin_frame(s.r) && finish(s); }
+
+// The mean over the picture (all of it sees one surface in one light) of value `part`.
+fn mean(s: *Stage, part: u32) -> f32x3
+{
+    // (the first frame is the one that notices what changed)
+    expect(shoot(s));
+    var frames: u32 = 0;
+    while (render.path_samples(s.r) < s.frames)
+    {
+        expect(shoot(s) && frames < s.frames + 60);
+        frames += 1;
+    }
+    expect(render.read_path(s.r, s.sums));
+    var sum = f32x3(0.0);
+    let n = SIDE * SIDE;
+    for (i in 0..n) { sum += s.sums[i * s.parts + part].xyz; }
+    return sum / f32(n);
+}
+
+fn check(name: []const u8, got: f32x3, want: f32x3, by: f32) -> bool
+{
+    let off = got - want;
+    let most = max(abs(off.x), max(abs(off.y), abs(off.z)));
+    let share = most / max(want.x, max(want.y, want.z));
+    io.print(
+        f"  {name}: {got.x:.5} {got.y:.5} {got.z:.5}, should be {want.x:.5} {want.y:.5} {want.z:.5}: off {share * 100.0:.2}%\n",
+    );
+    return share <= by;
+}
+
+fn row(at: f32x4, mesh: u32, material: u32) -> data.Object
+{
+    var o = data.Object{ pos_scale = at, rotation = data.pack_quat(STILL), _pad = 0, .. };
+    o.refs.mesh = trunc(u13, mesh);
+    o.refs.material = trunc(u12, material);
+    o.refs.visible = 1;
+    return o;
+}
+
+test "every kind of light comes to what it adds up to"
+{
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    let even = mem.alloc(&arena, f32x3, 16);
+    for (i in 0..len(even)) { even[i] = f32x3(1.0); }
+    let (made, ok) = render.create(
+        &arena,
+        {
+            width = SIDE,
+            height = SIDE,
+            lit = true,
+            timestamps = false,
+            environment = { side = 4, pixels = even },
+            ..
+        },
+    );
+    expect(ok);
+    var r = made;
+    defer render.destroy(&r);
+    if (!render.has_ray_queries(&r)) { io.print("no ray queries on this GPU\n"); return; }
+
+    // A floor of one square, and a ball to be in.
+    let up = data.pack_normal(f32x3(0.0, 1.0, 0.0));
+    var points: [4]f32x3 = [
+        f32x3(-1.0, 0.0, -1.0),
+        f32x3(-1.0, 0.0, 1.0),
+        f32x3(1.0, 0.0, 1.0),
+        f32x3(1.0, 0.0, -1.0),
+    ];
+    var attrs: [4]data.VertexAttr = undefined;
+    for (i in 0..4) { attrs[i] = { normal = up, uv = 0 }; }
+    var corners: [6]u32 = [0, 1, 2, 0, 2, 3];
+    let ball = shapes.sphere(&arena, 128, 256);
+    let (square, m1) = render.add_mesh(&r, points[..], attrs[..], corners[..]);
+    let (round, m2) = render.add_mesh(&r, ball.positions, ball.attrs, ball.indices);
+    let looks: [4]Look = [
+        { base = f32x3(0.8, 0.4, 0.2), rough = 1.0, metal = 0.0 },
+        { base = f32x3(0.6, 0.6, 0.6), rough = 0.4, metal = 0.0 },
+        { base = f32x3(1.0, 0.8, 0.4), rough = 0.2, metal = 1.0 },
+        { base = f32x3(0.2, 0.2, 0.2), rough = 0.6, metal = 0.4 },
+    ];
+    var materials: [6]data.Material = undefined;
+    for (i in 0..4)
+    {
+        materials[i] = data.material(f32x4(looks[i].base, 1.0), looks[i].rough, looks[i].metal);
+    }
+    materials[4] = data.material(f32x4(0.0, 0.0, 0.0, 1.0), 1.0, 1.0);   // the panel
+    materials[4].surface.emissive = data.pack_rgb9e5(f32x3(1.0));
+    materials[4].surface.intensity = 2.0;
+    materials[4].flags |= trunc(u16, data.TWO_SIDED);
+    materials[5] = data.material(f32x4(0.8, 0.4, 0.2, 1.0), 1.0, 0.0);   // the ball
+    materials[5].surface.emissive = data.pack_rgb9e5(f32x3(1.0));
+    materials[5].flags |= trunc(u16, data.TWO_SIDED);
+    let (first, m3) = render.add_materials(&r, materials[..]);
+    expect(m1 && m2 && m3);
+
+    let v = normalize(f32x3(0.5, 0.7, 0.2));
+    var s = Stage{
+        r = &r,
+        sums = mem.alloc(&arena, f32x4, u64(SIDE * SIDE * path.PART_COUNT)),
+        v = v,
+        close = false,
+        parts = path.PART_COUNT,
+        frames = 128,
+    };
+    let dark = render.Lighting{
+        environment_intensity = 0.0,
+        shadow_softness = 0.0,
+        bloom = 0.0,
+        ambient_intensity = 1.0,
+        ev100 = 3.0,   // (nothing may depend on it)
+        clouds = undefined,
+        ..
+    };
+    let sun = normalize(f32x3(-0.6, 0.8, -0.1));
+    let panel = f32x3(-1.5, 2.0, 0.3);
+
+    // Lamps: most small and near, some that reach far.
+    let lamps = mem.alloc(&arena, data.Light, 160);
+    for (i in 0..trunc(u32, len(lamps)))
+    {
+        let a = f32(i) * 2.399963;
+        let d = 0.5 + 5.0 * f32(i % 13) / 13.0;
+        let at = f32x3(cos(a) * d, 0.3 + f32(i % 7) * 0.4, sin(a) * d);
+        let tint = f32x3(1.0, 0.5 + 0.5 * f32(i % 3) / 2.0, 0.3 + 0.7 * f32(i % 5) / 4.0);
+        let reach = select(i % 20 == 7, 60.0, 8.0);
+        lamps[i] = data.point_light(at, reach, tint, 0.2 + f32(i % 11) * 0.3);
+        if (i % 4 == 1)
+        {
+            lamps[i] = data.spot_light(at, reach, -normalize(at), tint, 2.0, 0.3, 0.7);
+        }
+    }
+    let settings = render.PathTracing{
+        on = true,
+        bounces = 24,
+        middle = true,
+        parts = true,
+        spread = 0.0,
+        ..
+    };
+    render.set_path_tracing(&r, settings);
+    expect(render.begin_frame(&r));
+    let (floor, a1) = render.add_object(&r, row(f32x4(0.0, 0.0, 0.0, 100.0), square, first));
+    let (shine, a2) = render.add_object(&r, row(f32x4(panel, 0.5), square, first + 4));
+    let (inside, a3) = render.add_object(&r, row(f32x4(0.0, 0.0, 0.0, 10.0), round, first + 5));
+    expect(a1 && a2 && a3);
+    for (i in 0..trunc(u32, len(lamps))) { expect(render.set_light(&r, i, lamps[i])); }
+    render.set_sun(&r, sun, f32x3(1.0), 0.0);
+    render.set_lighting(&r, dark);
+    var good = true;
+    for (k in 0..u32(4))
+    {
+        let m = looks[k];
+        io.print(f"rough {m.rough:.1}, metal {m.metal:.1}\n");
+        if (k > 0) { expect(render.begin_frame(&r)); }
+        var hidden = row(f32x4(panel, 0.5), square, first + 4);
+        hidden.refs.visible = 0;
+        var away = row(f32x4(0.0, 0.0, 0.0, 10.0), round, first + 5);
+        away.refs.visible = 0;
+        expect(render.set_object(&r, floor, row(f32x4(0.0, 0.0, 0.0, 100.0), square, first + k)));
+        expect(render.set_object(&r, shine, hidden) && render.set_object(&r, inside, away));
+        expect(finish(&s));
+
+        var l = dark;
+        l.environment_intensity = 1.0;
+        render.set_lighting(&r, l);
+        good = check("sky", mean(&s, path.PART_ALL), from_sky(m, v), 0.01) && good;
+
+        render.set_lighting(&r, dark);
+        render.set_sun(&r, sun, f32x3(1.0, 0.9, 0.8), 3.0);
+        let point = from_sun(m, v, sun, 0.0) * f32x3(3.0, 2.7, 2.4);
+        good = check("sharp sun", mean(&s, path.PART_DIRECT), point, 0.002) && good;
+        l = dark;
+        l.shadow_softness = 0.1;
+        render.set_lighting(&r, l);
+        let wide = 0.1 / sqrt(1.01);
+        let disk = from_sun(m, v, sun, wide) * f32x3(3.0, 2.7, 2.4);
+        good = check("soft sun", mean(&s, path.PART_DIRECT), disk, 0.005) && good;
+        render.set_sun(&r, sun, f32x3(1.0), 0.0);
+        render.set_lighting(&r, dark);
+
+        render.set_light_count(&r, trunc(u32, len(lamps)));
+        let lit = from_lamps(m, v, lamps);
+        s.frames = 512;   // (most of them noise)
+        good = check("160 lamps", mean(&s, path.PART_DIRECT), lit, 0.007) && good;
+        s.frames = 128;
+        render.set_light_count(&r, 0);
+
+        expect(render.begin_frame(&r));
+        expect(render.set_object(&r, shine, row(f32x4(panel, 0.5), square, first + 4)));
+        expect(finish(&s));
+        good = check("panel", mean(&s, path.PART_ALL), from_panel(m, v, panel, 0.5) * 2.0, 0.01)
+            && good;
+    }
+
+    // In the ball, light goes round and round.
+    s.close = true;
+    s.v = f32x3(0.0, 1.0, 0.0);
+    expect(render.begin_frame(&r));
+    var off = row(f32x4(panel, 0.5), square, first + 4);
+    off.refs.visible = 0;
+    expect(render.set_object(&r, shine, off));
+    off = row(f32x4(0.0, 0.0, 0.0, 100.0), square, first);
+    off.refs.visible = 0;
+    expect(render.set_object(&r, floor, off));
+    expect(render.set_object(&r, inside, row(f32x4(0.0, 0.0, 0.0, 10.0), round, first + 5)));
+    expect(finish(&s));
+    good = check("in a glowing ball", mean(&s, path.PART_ALL), in_ball(looks[0]), 0.01) && good;
+    expect(good);
+}
+
+// The frame that was begun.
+fn finish(s: *Stage) -> bool
+{
+    let r = s.r;
+    let eye = s.v * select(s.close, 0.001, 6.0);
+    let to = select(s.close, f32x3(0.0, -10.0, 0.0), f32x3(0.0));
+    return render.end_frame(
+        r,
+        {
+            view_proj = camera.perspective(0.004, 1.0, 0.1)
+                * camera.look_at(eye, to, f32x3(0.0, 0.0, 1.0)),
+            camera_pos = f32x4(eye, 1.0),
+            size = u32x2(r.width, r.height),
+            frame = 0,
+            _pad = 0,
+        },
+    );
+}

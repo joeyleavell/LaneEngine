@@ -1,0 +1,836 @@
+// A path per pixel and frame: from the camera to a surface, from there on where its material sends
+// it, and at each surface a ray to a light. What it brings joins the mean of the frames before.
+//
+// Lights that a bounce can also run into (the sun, which is a disk, and glowing surfaces) are found
+// both ways, and each way is weighed by how likely it was to find them (multiple importance
+// sampling). Point and spot lights have no size, so only the ray to them finds them.
+//
+// Nothing is clamped: what the frames come to is the light that is there, for paths of up to
+// `bounces` turns.
+
+import std.gpu;
+import eng.render.data;
+import eng.render.shaders.cloud_shadow;
+import eng.render.shaders.common;
+import eng.render.shaders.deferred;
+import eng.render.shaders.rays;
+import eng.render.shaders.sky;
+
+pub const MAX_BOUNCES: u32 = 24;
+const PAIRS: u32 = 5;   // of random numbers, a surface
+pub const POINTS: u32 = 1 + (MAX_BOUNCES + 1) * PAIRS;
+
+// Settings.flags
+pub const JITTER: u32 = 1;       // through all of the pixel, not only its middle
+pub const PARTS: u32 = 2;        // keep the parts apart (Part), PARTS_COUNT values a pixel
+pub const ATMOSPHERE: u32 = 4;   // the sky is one
+pub const CLOUDS: u32 = 8;       // with clouds
+
+// Of a pixel with PARTS, in nits. The first is all there is without.
+pub const PART_ALL: u32 = 0;        // w: the mean of its brightness squared, for how sure it is
+pub const PART_DIRECT: u32 = 1;     // the sun and the lights; w: how open it is (as eng AO has it)
+pub const PART_DIFFUSE: u32 = 2;    // what else comes to it and leaves it evenly; w: the distance
+pub const PART_SPECULAR: u32 = 3;   // and what it reflects; w: what it is (KIND_..)
+pub const PART_COUNT: u32 = 4;
+
+pub const KIND_NOTHING: f32 = 0.0;   // the sky
+pub const KIND_SURFACE: f32 = 1.0;
+pub const KIND_UNLIT: f32 = 2.0;
+pub const KIND_CUSTOM: f32 = 3.0;    // its material's own shader is not run
+
+// The host writes it (eng.render's path.lane: SettingsRecord, the same bytes).
+pub struct Settings
+{
+    lighting: *const data.LightingHeader,
+    scene: *const rays.Tables,
+    sky: *const data.Sky,
+    clouds: *const data.Clouds,
+    lights: *const data.Light,
+    counts: *const Counts,
+    cells: *const u32,
+    slots: *const u32,   // CELL_LIGHTS a cell
+    wide: *const u32,
+    wide_powers: *const f32,
+    emitters: *const u32,
+    powers: *const f32,
+    sums: *f32x4,
+    env: u32,            // textures: the sky as the scene has it, all around
+    view: u32,           // and as the camera has it (ATMOSPHERE)
+    trans: u32,
+    cloud: u32,          // (CLOUDS)
+    stbn: u32,
+    smp: u32,
+    size: u32x2,
+    sample: u32,         // how many there are before this one
+    bounces: u32,
+    flags: u32,
+    spread: f32,         // how fast a bounced ray widens, for what textures it reads
+    points: [POINTS]u32x2,
+}
+
+spmd fn brightness(c: varying f32x3) -> varying f32
+{
+    return dot(c, f32x3(0.2126, 0.7152, 0.0722));
+}
+
+// The pixel's own numbers of pair `pair`. The first few are blue noise over the screen.
+spmd fn random(s: uniform *const Settings, p: varying u32x2, pair: uniform u32) -> varying f32x2
+{
+    let h = hash_of(p.x + p.y * 65536 + pair * 0x9E3779B9);
+    let g = hash_of(h);
+    var by = u32x2(h, g);
+    if (pair < 11)
+    {
+        let noise = bitcast(tex2d<f32>, s.stbn);
+        let x = (p.x + pair * 11) & 31;
+        let y = (p.y + pair * 19) & 31;
+        let a = load(noise, u32x2(x, ((pair * 2) & 31) * 32 + y));
+        let b = load(noise, u32x2(x, ((pair * 2 + 1) & 31) * 32 + y));
+        by = u32x2(
+            (u32(a * 255.0 + 0.5) << 24) + (h >> 8),
+            (u32(b * 255.0 + 0.5) << 24) + (g >> 8),
+        );
+    }
+    let at = s.points[pair];
+    return f32x2(unit(at.x + by.x), unit(at.y + by.y));
+}
+
+// The sky where the camera sees no surface, as shaders/sky and shaders/clouds draw it.
+spmd fn background(
+    s: uniform *const Settings,
+    pixel: varying f32x2,
+    toward: varying f32x3,
+) -> varying f32x3
+{
+    let l = s.lighting;
+    let smp = bitcast(sampler, s.smp);
+    let scale = length(toward);
+    let dir = toward / scale;
+    if ((s.flags & ATMOSPHERE) == 0)
+    {
+        return deferred.probe(bitcast(tex2d<f32x4>, s.env), smp, dir, 0.0) * l.post.z;
+    }
+    let turn = length(common.ray(l, pixel + f32x2(0.0, 1.0)) - toward) / scale;
+    var cloud = f32x4(0.0, 0.0, 0.0, 1.0);
+    if ((s.flags & CLOUDS) != 0)
+    {
+        let c = s.clouds;
+        let at = pixel / f32(c.maps.w) / f32x2(f32(c.size.x), f32(c.size.y));
+        cloud = sample_lod(bitcast(tex2d<f32x4>, s.cloud), smp, at, 0.0);
+    }
+    let sun = sky.disk(s.sky, bitcast(tex2d<f32x4>, s.trans), smp, dir, turn)
+        * (l.post.z * cloud.w);
+    return (sky.sky(s.sky, bitcast(tex2d<f32x4>, s.view), smp, dir) * cloud.w + cloud.xyz)
+        * l.post.z
+        + min(sun, f32x3(sky.DISK_MAX));
+}
+
+// The first of the running sums `sums` that is over `at`.
+spmd fn find(sums: uniform []const f32, count: uniform u32, at: varying f32) -> varying u32
+{
+    var low: varying u32 = 0;
+    var high: varying u32 = count - 1;
+    while (low < high)
+    {
+        let mid = (low + high) / 2;
+        if (gather(sums, mid) > at) { high = mid; } else { low = mid + 1; }
+    }
+    return low;
+}
+
+// A light to look toward.
+struct Lamp
+{
+    toward: f32x3,   // from the surface to it, all the way
+    sky: bool,       // it has no end
+    solid: bool,     // everything stands before it, not only what casts shadows
+    open: bool,      // nothing does: it casts no shadows
+    glow: bool,      // a glowing surface,
+    chance: f32,     // that was looked at with this one, per solid angle
+    light: f32x3,    // what comes from it, over the chance to look there; black: nothing to see
+}
+
+// How many lights a surface draws from its cell, and from the wide ones, to keep one of: the first
+// surface, which the camera sees, and those after it.
+const DRAWS: u32 = 8;
+const LATER_DRAWS: u32 = 3;
+const WIDE_DRAWS: u32 = 2;
+
+const DIM: f32 = 0.05;   // little, as exposed: a quarter of a mid grey
+
+// One light. Of a few drawn from the lists, by about how much each would give this surface if
+// nothing were in the way (resampled importance sampling, Talbot 2005). Beside them `sun`: it takes
+// part. The second is the sun's share of the choice, the third what is left for glow.
+spmd fn pick(
+    s: uniform *const Settings,
+    t: uniform rays.Tables,
+    at: varying rays.Surface,
+    v: varying f32x3,
+    sun: uniform bool,
+    disk: uniform f32,
+    u: varying f32x2,
+    w: varying f32x2,
+    // (a number of its own: the shares depend on the others, and by them ways to the sun are
+    // weighed)
+    spot: varying f32x2,
+) -> varying (Lamp, f32, f32)
+{
+    let l = s.lighting;
+    let lights = slice(s.lights, data.MAX_LIGHTS);
+    let counts = slice(s.counts, 2);
+    let n = at.look.normal;
+    var sum: varying f32 = 0.0;
+    var held: varying f32 = 0.0;
+    var row: varying u32 = 0xFFFFFFFF;     // none, or the sun
+    var pull = u.x;
+    var sunny: varying f32 = 0.0;
+    if (l.light_count > 0)
+    {
+        let near = select(sun, LATER_DRAWS, DRAWS);
+        let wide = select(counts[1].wide > 0, min(counts[1].wide, WIDE_DRAWS), u32(0));
+        let cell = cell_of(at.position);
+        for (i in 0..near + wide)
+        {
+            var k: varying u32 = 0xFFFFFFFF;
+            var many: varying f32 = 0.0;   // 1 over the chance to draw it, over the draws
+            if (i < near)
+            {
+                // (the draws share a number, spread evenly over the slots)
+                let f = w.x + f32(i) / f32(near);
+                let slot = min(u32((f - floor(f)) * f32(CELL_LIGHTS)), CELL_LIGHTS - 1);
+                let e = gather(slice(s.slots, CELLS * CELL_LIGHTS), cell * CELL_LIGHTS + slot);
+                if (gather(slice(s.cells, CELLS), cell) != 0)
+                {
+                    k = e & 0xFFFF;
+                    many = f32(CELL_LIGHTS) / (f32(e >> 16) * f32(near));
+                }
+            }
+            else
+            {
+                let f = w.y + f32(i - near) / f32(wide);
+                let powers = slice(s.wide_powers, data.MAX_LIGHTS);
+                let j = find(powers, counts[1].wide, (f - floor(f)) * counts[1].wide_power);
+                var below: varying f32 = 0.0;
+                if (j > 0) { below = gather(powers, j - 1); }
+                k = gather(slice(s.wide, data.MAX_LIGHTS), j);
+                many = counts[1].wide_power / (max(gather(powers, j) - below, 1.0e-30) * f32(wide));
+            }
+            if (k != 0xFFFFFFFF)
+            {
+                let lamp = gather(lights, k);
+                var score: varying f32 = 0.0;
+                if (sun)
+                {
+                    let to = lamp.pos_radius.xyz - at.position;
+                    let f = deferred.falloff(lamp, to);
+                    let ndl = max(dot(n, to) / max(length(to), 1.0e-6), 0.0);
+                    score = f * ndl * brightness(data.unpack_rgb9e5(lamp.color));
+                }
+                else
+                {
+                    score = deferred.light_estimate(
+                        lamp,
+                        at.position,
+                        {
+                            n = n,
+                            v = v,
+                            base = at.look.base_color,
+                            roughness = at.look.roughness,
+                            metalness = at.look.metalness,
+                        },
+                    );
+                }
+                let gain = score * many;
+                if (gain > 0.0)
+                {
+                    sum += gain;
+                    let q = gain / sum;
+                    let take = pull < q;
+                    pull = select(take, pull / q, (pull - q) / max(1.0 - q, 1.0e-12));
+                    if (take) { row = k; held = score; }
+                }
+            }
+        }
+    }
+    // What the kept one stands for, over how it was scored.
+    let stands = sum / max(held, 1.0e-30);
+    var local_share: varying f32 = select(sum > 0.0, 1.0, 0.0);
+    if (sun)
+    {
+        let ndl = max(dot(n, l.sun_dir.xyz) + disk, 0.0);
+        let light = ndl * brightness(l.sun_color.xyz);
+        let lamps = sum * l.exposure.y;
+        sunny = light / max(light + lamps, 1.0e-30);
+        if (light > 0.0) { local_share = lamps / (light + lamps); }
+        if (pull < sunny) { row = 0xFFFFFFFF; }
+    }
+    let glowing = counts[1].emitters > 0;
+    var glow: varying f32 = 0.0;
+    if (glowing) { glow = select(sunny + local_share > 0.0, 0.5, 1.0); }
+    var out = Lamp{ .. };
+    if (u.y < glow)
+    {
+        // a glowing object by its power, one of its triangles, and a place on that
+        let place = spot.x * counts[1].power;
+        let low = find(slice(s.powers, MAX_EMITTERS), counts[1].emitters, place);
+        let object = gather(slice(s.emitters, MAX_EMITTERS), low);
+        // (what is left of the number, where it fell between the two sums)
+        var below: varying f32 = 0.0;
+        if (low > 0) { below = gather(slice(s.powers, MAX_EMITTERS), low - 1); }
+        let power = max(gather(slice(s.powers, MAX_EMITTERS), low) - below, 1.0e-30);
+        let part = clamp((place - below) / power, 0.0, 0.999999);
+        let g = rays.glow(t, object, part, f32x2(u.y / glow, spot.y));
+        let to = g.position - at.position;
+        let d2 = dot(to, to);
+        let facing = abs(dot(g.face, to)) / max(sqrt(d2), 1.0e-20);
+        let chance = glow * (power / counts[1].power) / max(g.across * facing, 1.0e-30) * d2;
+        out.toward = to;
+        out.solid = true;
+        out.glow = true;
+        out.chance = chance;
+        out.light = select(
+            chance > 0.0 && facing > 0.0,
+            g.light * (l.exposure.x / max(chance, 1.0e-30)),
+            f32x3(0.0),
+        );
+    }
+    else if (sunny + local_share > 0.0)
+    {
+        if (row == 0xFFFFFFFF)
+        {
+            let chance = sunny * (1.0 - glow);
+            let dir = toward_sun(l.sun_dir.xyz, disk, spot);
+            out.toward = dir;
+            out.sky = true;
+            out.open = l.flags.shadows == 0;
+            out.light = l.sun_color.xyz
+                * (cloud_shadow.sun_left(l, at.position)
+                    / (chance * max(dot(dir, l.sun_dir.xyz), 0.5)));
+        }
+        else
+        {
+            let chance = local_share * (1.0 - glow);
+            let lamp = gather(lights, row);
+            let to = lamp.pos_radius.xyz - at.position;
+            out.toward = to;
+            out.open = lamp.info.shadows == 0;
+            out.light = data.unpack_rgb9e5(lamp.color)
+                * (deferred.falloff(lamp, to) * l.exposure.y * stands / chance);
+        }
+    }
+    return (out, sunny * (1.0 - glow), glow);
+}
+
+// The light that comes from a lamp, if nothing is in the way.
+spmd fn seen(t: uniform rays.Tables, at: varying rays.Surface, lamp: varying Lamp) -> varying f32x3
+{
+    let from = rays.leave(at.position, at.face);
+    var r = rays.toward(from, at.position + lamp.toward);
+    if (lamp.sky) { r.direction = lamp.toward; r.t_max = 1.0e30; }
+    if (lamp.solid) { r.mask = rays.SOLID; }
+    let light = lamp.light;
+    // (behind the surface it is dark, whatever a bent normal says)
+    var clear = max(light.x, max(light.y, light.z)) > 0.0
+        && dot(at.look.normal, lamp.toward) > 0.0
+        && dot(at.face, lamp.toward) > 0.0;
+    if (clear && !lamp.open) { clear = !rays.blocked(t, r); }
+    return select(clear, light, f32x3(0.0));
+}
+
+// A light picked, looked at and reflected toward v: by the even part of the surface, and by its
+// glossy one. `weigh`: how much of it the pixel gets.
+struct Lit
+{
+    even: f32x3,
+    glossy: f32x3,
+    glow: bool,       // it came from a glowing surface
+    sun_share: f32,   // of the choice of a light, for what the next ray runs into
+    glow_share: f32,
+}
+
+spmd fn lit_by_one(
+    s: uniform *const Settings,
+    t: uniform rays.Tables,
+    at: varying rays.Surface,
+    v: varying f32x3,
+    wo: varying f32,
+    sun: uniform bool,    // is among the lights
+    disk: uniform f32,
+    weigh: varying f32x3,
+    last: uniform bool,   // no ray goes on from here, which could find the sun or a glow too
+    p: varying u32x2,
+    pair: uniform u32,
+) -> varying Lit
+{
+    let l = s.lighting;
+    let n = at.look.normal;
+    let rough = at.look.roughness;
+    let spot = random(s, p, pair + 4);
+    var (lamp, sun_part, glow_part) = pick(
+        s,
+        t,
+        at,
+        v,
+        sun,
+        disk,
+        random(s, p, pair + 2),
+        random(s, p, pair + 3),
+        spot,
+    );
+    let to = lamp.toward / max(length(lamp.toward), 1.0e-20);
+    let f = deferred.lobes(n, v, to, at.look.base_color, rough, at.look.metalness);
+    if (lamp.sky)
+    {
+        if (disk > 0.0 && !last)
+        {
+            lamp.light *= share(
+                sun_density(l.sun_dir.xyz, disk, to) * sun_part,
+                density(n, v, to, rough, wo),
+            );
+        }
+    }
+    else if (lamp.glow)
+    {
+        if (!last) { lamp.light *= share(lamp.chance, density(n, v, to, rough, wo)); }
+    }
+    else
+    {
+        // Of the rays to lamps that would show little even with nothing in the way, only some are
+        // traced, and those count for the others.
+        let most = lamp.light * (f.diffuse + f.specular) * weigh * f.ndl;
+        let q = clamp(max(most.x, max(most.y, most.z)) / DIM, 0.1, 1.0);
+        lamp.light = select(spot.x < q, lamp.light / q, f32x3(0.0));
+    }
+    let light = seen(t, at, lamp) * f.ndl;
+    return {
+        even = f.diffuse * light,
+        glossy = f.specular * light,
+        glow = lamp.glow,
+        sun_share = sun_part,
+        glow_share = glow_part,
+    };
+}
+
+// Where a path goes from a surface.
+struct Turn
+{
+    dir: f32x3,
+    chance: f32,     // to go there, per solid angle
+    even: f32x3,     // what the surface sends on of what comes from there, by its two parts,
+    glossy: f32x3,   // over the chance
+    cosine: f32,     // and the cosine over it
+    on: bool,
+}
+
+spmd fn turn(
+    at: varying rays.Surface,
+    v: varying f32x3,
+    wo: varying f32,
+    pick: varying f32,
+    u: varying f32x2,
+) -> varying Turn
+{
+    let n = at.look.normal;
+    let rough = at.look.roughness;
+    let dir = bounce(n, v, rough, wo, pick, u);
+    let chance = density(n, v, dir, rough, wo);
+    let f = deferred.lobes(n, v, dir, at.look.base_color, rough, at.look.metalness);
+    let w = f.ndl / max(chance, 1.0e-30);
+    return {
+        dir = dir,
+        chance = chance,
+        even = f.diffuse * w,
+        glossy = f.specular * w,
+        cosine = w,
+        on = f.ndl > 0.0 && chance > 0.0 && dot(at.face, dir) > 0.0,
+    };
+}
+
+// Paths that bring little end early, and those that go on count for them: the chance to go on.
+spmd fn going_on(left: varying f32x3) -> varying f32
+{
+    return clamp(max(left.x, max(left.y, left.z)), 0.05, 1.0);
+}
+
+// A path that goes on from the first surface. Only those are kept, close together, so that the
+// GPU's lanes all have one to follow: more than half end at the first surface.
+pub struct Walk
+{
+    from: f32x3,
+    width: f32,
+    dir: f32x3,
+    chance: f32,
+    even: f32x3,   // Turn's, over the chance to go on
+    glow_share: f32,
+    glossy: f32x3,
+    cosine: f32,
+    pixel: u32,    // x, and y from bit 16 on
+    seen: f32,     // the brightness of what the first surface gave, in nits
+}
+
+// The walks of one band of the picture (BANDS), and the group count to follow them.
+pub struct Queue
+{
+    groups: u32,
+    one: u32x2,   // the group count's y and z
+    count: u32,
+}
+
+pub const BANDS: u32 = 4;   // one after the other, so that the walks of one are all there ever are
+
+pub kernel open_queues(queues: []Queue) grid(1) group(32)
+{
+    if (global_id.x < BANDS)
+    {
+        scatter(queues, global_id.x, { groups = 0, one = u32x2(1), count = 0 });
+    }
+}
+
+// The sun as a disk, as sharp as its shadows are asked to be (its sine). Without shadows nothing is
+// in its way, so only looking for it finds it.
+fn sun_disk(l: *const data.LightingHeader) -> f32
+{
+    let tan = l.sun_dir.w;
+    return select(l.flags.shadows == 1, tan / sqrt(1.0 + tan * tan), 0.0);
+}
+
+// The first surface, its light, and which way on. (A group is a tile of 8 x 8 pixels, whose rays go
+// much the same way.)
+pub kernel start_paths(
+    settings: *const Settings,
+    queue: *Queue,
+    walks: *Walk,
+    row: u32,   // of tiles, the band's first
+    capacity: u32,
+) grid(2) group(64, 1)
+{
+    let s = settings;
+    let i = local_id.x;
+    let p = u32x2(group_id.x, row + group_id.y) * 8 + u32x2(i & 7, i >> 3);
+    if (p.x < s.size.x && p.y < s.size.y)
+    {
+        let l = s.lighting;
+        let t = rays.tables(s.scene);
+        let disk = sun_disk(l);
+        var offset = f32x2(0.5);
+        if ((s.flags & JITTER) != 0) { offset = random(s, p, 0); }
+        let pixel = f32x2(f32(p.x), f32(p.y)) + offset;
+        let dir = common.ray(l, pixel);
+        let cone = length(common.ray(l, pixel + f32x2(1.0, 0.0)) - dir);   // a pixel, at depth 1
+
+        var shown = f32x3(0.0);   // what the surface is by itself
+        var direct = f32x3(0.0);
+        var even = f32x3(0.0);
+        var glossy = f32x3(0.0);
+        var far: varying f32 = 0.0;
+        var kind: varying f32 = KIND_NOTHING;
+        var walk = Walk{ .. };
+        var on = false;
+
+        var r = rays.ray(l.camera.xyz, dir, rays.SOLID);
+        r.t_min = l.camera.w;
+        let h = rays.closest(t, r);
+        if (!h.hit)
+        {
+            shown = background(s, pixel, dir);
+        }
+        else
+        {
+            let width = cone * h.distance;
+            let at = rays.surface(t, h, dir, width);
+            far = h.distance;
+            kind = select(at.custom, KIND_CUSTOM, KIND_SURFACE);
+            shown = at.look.emission * l.exposure.x;
+            if (at.look.unlit)
+            {
+                kind = KIND_UNLIT;
+                shown += at.look.base_color * l.exposure.w;
+            }
+            else
+            {
+                let v = -dir / length(dir);
+                let n = at.look.normal;
+                let base = at.look.base_color;
+                let rough = at.look.roughness;
+                let metal = at.look.metalness;
+                let wo = glossy_share(n, v, base, metal);
+                // the sun, by a ray of its own
+                let to = toward_sun(l.sun_dir.xyz, disk, random(s, p, 5));
+                let f = deferred.lobes(n, v, to, base, rough, metal);
+                var w: varying f32 = 1.0 / max(dot(to, l.sun_dir.xyz), 0.5);
+                if (disk > 0.0 && s.bounces > 0)
+                {
+                    w *= share(sun_density(l.sun_dir.xyz, disk, to), density(n, v, to, rough, wo));
+                }
+                let sun = Lamp{
+                    toward = to,
+                    sky = true,
+                    solid = false,
+                    open = l.flags.shadows == 0,
+                    glow = false,
+                    chance = 0.0,
+                    light = l.sun_color.xyz * (cloud_shadow.sun_left(l, at.position) * w),
+                };
+                direct = (f.diffuse + f.specular) * f.ndl * seen(t, at, sun);
+                let lit = lit_by_one(
+                    s,
+                    t,
+                    at,
+                    v,
+                    wo,
+                    false,
+                    disk,
+                    f32x3(1.0),
+                    s.bounces == 0,
+                    p,
+                    1,
+                );
+                if (lit.glow)
+                {
+                    even = lit.even;
+                    glossy = lit.glossy;
+                }
+                else
+                {
+                    direct += lit.even + lit.glossy;
+                }
+                if (s.bounces > 0)
+                {
+                    let which = random(s, p, 2);
+                    let next = turn(at, v, wo, which.x, random(s, p, 1));
+                    let q = going_on(next.even + next.glossy);
+                    on = next.on && which.y < q;
+                    walk = {
+                        from = rays.leave(at.position, at.face),
+                        width = width,
+                        dir = next.dir,
+                        chance = next.chance,
+                        even = next.even / q,
+                        glow_share = lit.glow_share,
+                        glossy = next.glossy / q,
+                        cosine = next.cosine / q,
+                        pixel = p.x | (p.y << 16),
+                        seen = 0.0,
+                    };
+                }
+            }
+        }
+
+        // In nits, so that a new exposure needs no new picture.
+        let by = 1.0 / l.exposure.x;
+        even *= by;
+        glossy *= by;
+        direct *= by;
+        let sum = shown * by + direct + even + glossy;
+        let y = brightness(sum);
+        let at = p.y * s.size.x + p.x;
+        if ((s.flags & PARTS) == 0)
+        {
+            join(s, at, f32x4(sum, y * y));
+        }
+        else
+        {
+            join(s, at * PART_COUNT, f32x4(sum, y * y));
+            join(s, at * PART_COUNT + PART_DIRECT, f32x4(direct, 0.0));
+            join(s, at * PART_COUNT + PART_DIFFUSE, f32x4(even, far));
+            join(s, at * PART_COUNT + PART_SPECULAR, f32x4(glossy, kind));
+        }
+        if (on)
+        {
+            walk.seen = select(y - y == 0.0, y, 0.0);
+            let slot = atomic_add(&queue.count, 1);
+            if ((slot & 63) == 0) { atomic_add(&queue.groups, 1); }
+            scatter(slice(walks, capacity), slot, walk);
+        }
+    }
+}
+
+// The rest of the paths that go on.
+pub kernel follow_paths(
+    settings: *const Settings,
+    queue: *const Queue,
+    walks: *const Walk,
+    capacity: u32,
+) grid(1) group(64)
+{
+    let s = settings;
+    if (global_id.x < queue.count)
+    {
+        let l = s.lighting;
+        let t = rays.tables(s.scene);
+        let env = bitcast(tex2d<f32x4>, s.env);
+        let smp = bitcast(sampler, s.smp);
+        let around = data.unpack_rgb9e5(l.ambient) * l.post.z;
+        let disk = sun_disk(l);
+        let sun_light = l.sun_color.xyz / (PI * max(disk * disk, 1.0e-12));
+
+        let walk = gather(slice(walks, capacity), global_id.x);
+        let p = u32x2(walk.pixel & 0xFFFF, walk.pixel >> 16);
+        let first = walk.even + walk.glossy;   // of what comes along the first bounce
+        var from = walk.from;
+        var dir = walk.dir;
+        var width = walk.width;
+        var chance = walk.chance;              // of this ray, per solid angle
+        var glow_share = walk.glow_share;      // of the last surface's draw of a light
+        var sun_share: varying f32 = 1.0;
+        var kept = f32x3(1.0);                 // of what comes along this ray, to the first bounce
+        var direct = f32x3(0.0);
+        var coming = f32x3(0.0);               // along the first bounce
+        var open: varying f32 = 0.0;
+        var on = true;
+        for (k in 1..min(s.bounces, MAX_BOUNCES) + 1)
+        {
+            if (!any(on)) { break; }
+            if (on)
+            {
+                let pair = 1 + k * PAIRS;
+                var r = rays.ray(from, dir, rays.SOLID);
+                r.flags.cull_back = 0;
+                let h = rays.closest(t, r);
+                if (k == 1)
+                {
+                    let near = select(
+                        h.hit,
+                        clamp((1.0 - h.distance / max(l.ao.x, 1.0e-6)) * 2.5, 0.0, 1.0),
+                        0.0,
+                    );
+                    open = walk.cosine / PI * (1.0 - near);
+                }
+                if (!h.hit)
+                {
+                    coming += kept * deferred.probe(env, smp, dir, 0.0) * around;
+                    let other = sun_density(l.sun_dir.xyz, disk, dir);
+                    if (disk > 0.0 && other > 0.0)
+                    {
+                        let sun = sun_light
+                            * (cloud_shadow.sun_left(l, from) * share(chance, other * sun_share));
+                        if (k == 1) { direct = first * sun; } else { coming += kept * sun; }
+                    }
+                    on = false;
+                }
+                else
+                {
+                    width += h.distance * s.spread;
+                    let at = rays.surface(t, h, dir, width);
+                    let v = -dir;
+                    var own = at.look.emission * l.exposure.x;
+                    if (at.look.unlit)
+                    {
+                        own += at.look.base_color * l.exposure.w;
+                        on = false;
+                    }
+                    if (max(own.x, max(own.y, own.z)) > 0.0)
+                    {
+                        var w: varying f32 = 1.0;
+                        if (glow_share > 0.0 && slice(s.counts, 2)[1].emitters > 0)
+                        {
+                            let o = gather(slice(t.objects, data.MAX_OBJECTS), at.object);
+                            let mesh = gather(slice(t.meshes, data.MESH_ROWS), u32(o.refs.mesh));
+                            let m = gather(slice(t.materials, data.MAX_MATERIALS), at.material);
+                            let power = emitter_power(o, mesh, m) / slice(s.counts, 2)[1].power;
+                            let across = at.area * f32(mesh.lod0.index_count / 3);
+                            let other = glow_share
+                                * power
+                                * h.distance
+                                * h.distance
+                                / max(across * abs(dot(at.face, v)), 1.0e-30);
+                            w = share(chance, other);
+                        }
+                        coming += kept * own * w;
+                    }
+                    if (on)
+                    {
+                        let wo = glossy_share(
+                            at.look.normal,
+                            v,
+                            at.look.base_color,
+                            at.look.metalness,
+                        );
+                        let lit = lit_by_one(
+                            s,
+                            t,
+                            at,
+                            v,
+                            wo,
+                            true,
+                            disk,
+                            kept * first,
+                            k >= s.bounces,
+                            p,
+                            pair,
+                        );
+                        coming += kept * (lit.even + lit.glossy);
+                        sun_share = lit.sun_share;
+                        glow_share = lit.glow_share;
+                        if (k < s.bounces)
+                        {
+                            let which = random(s, p, pair + 1);
+                            let next = turn(at, v, wo, which.x, random(s, p, pair));
+                            kept *= next.even + next.glossy;
+                            let q = going_on(kept * first);
+                            on = next.on && which.y < q;
+                            kept /= q;
+                            chance = next.chance;
+                            dir = next.dir;
+                            from = rays.leave(at.position, at.face);
+                        }
+                    }
+                }
+            }
+        }
+
+        let by = 1.0 / l.exposure.x;
+        let even = walk.even * coming * by;
+        let glossy = walk.glossy * coming * by;
+        direct *= by;
+        let sum = direct + even + glossy;
+        let y = brightness(sum);
+        let square = y * (y + 2.0 * walk.seen);   // what it adds to that of the first surface
+        let at = p.y * s.size.x + p.x;
+        if ((s.flags & PARTS) == 0)
+        {
+            add(s, at, f32x4(sum, square));
+        }
+        else
+        {
+            add(s, at * PART_COUNT, f32x4(sum, square));
+            add(s, at * PART_COUNT + PART_DIRECT, f32x4(direct, open));
+            add(s, at * PART_COUNT + PART_DIFFUSE, f32x4(even, 0.0));
+            add(s, at * PART_COUNT + PART_SPECULAR, f32x4(glossy, 0.0));
+        }
+    }
+}
+
+// More of the sample that `join` had.
+spmd fn add(s: uniform *const Settings, at: varying u32, now: varying f32x4)
+{
+    let sums = slice(s.sums, s.size.x * s.size.y * PART_COUNT);
+    let whole = now.x + now.y + now.z + now.w;
+    if (whole - whole == 0.0) { scatter(sums, at, gather(sums, at) + now / f32(s.sample + 1)); }
+}
+
+// The mean at `at` with one more. (A sum that is no number, of a triangle without area say, counts
+// as black.)
+spmd fn join(s: uniform *const Settings, at: varying u32, now: varying f32x4)
+{
+    let sums = slice(s.sums, s.size.x * s.size.y * PART_COUNT);
+    let whole = now.x + now.y + now.z + now.w;
+    let v = select(whole - whole == 0.0, now, f32x4(0.0));
+    var old = f32x4(0.0);
+    if (s.sample > 0) { old = gather(sums, at); }
+    scatter(sums, at, old + (v - old) / f32(s.sample + 1));
+}
+
+// The picture so far, as the lit image.
+pub kernel show_paths(settings: *const Settings, hdr: rwtex2d<f32x4>) grid(2) group(64, 1)
+{
+    let s = settings;
+    let p = u32x2(global_id.x, global_id.y);
+    if (p.x < s.size.x && p.y < s.size.y)
+    {
+        let stride = select((s.flags & PARTS) != 0, PART_COUNT, u32(1));
+        let sums = slice(s.sums, s.size.x * s.size.y * PART_COUNT);
+        let c = gather(sums, (p.y * s.size.x + p.x) * stride).xyz * s.lighting.exposure.x;
+        store(hdr, p, f32x4(min(max(c, f32x3(0.0)), f32x3(65024.0, 65024.0, 64512.0)), 1.0));
+    }
+}

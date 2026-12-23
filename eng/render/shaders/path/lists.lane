@@ -1,0 +1,298 @@
+// What light comes from, listed for a path's vertices to draw from. Made again whenever the picture
+// starts over.
+//
+// Point and spot lights: a grid of cells CELL wide that repeats, each with the rows of the lights
+// that reach into it. Its SLOTS are shared out among them, by about how much each gives there and
+// at least one each, so to draw a light is to read a slot. A light that reaches far, or that some
+// cell had no room for, is in the wide list instead, which every surface draws from too: no light
+// is ever left out.
+//
+// Glowing surfaces: objects whose material emits, by about how much light they give.
+
+import eng.render.data;
+
+pub const CELL: f32 = 4.0;   // meters
+pub const CELLS_X: u32 = 32;
+pub const CELLS_Y: u32 = 16;
+pub const CELLS: u32 = CELLS_X * CELLS_Y * CELLS_X;
+pub const CELL_LIGHTS: u32 = 64;
+const REACH: i32 = 8;        // cells across: a light that spans more is wide
+pub const MAX_EMITTERS: u32 = 4096;
+
+// counts[0] is what the kernels count in, counts[1] what paths read of the emitters.
+pub struct Counts
+{
+    wide: u32,
+    emitters: u32,
+    power: f32,        // of all the emitters
+    wide_power: f32,   // of all the wide lights
+}
+
+pub spmd fn cell_of(p: varying f32x3) -> varying u32
+{
+    let c = i32x3(i32(floor(p.x / CELL)), i32(floor(p.y / CELL)), i32(floor(p.z / CELL)));
+    return cell_at(c);
+}
+
+spmd fn cell_at(c: varying i32x3) -> varying u32
+{
+    let x = bitcast(u32, c.x) & (CELLS_X - 1);
+    let y = bitcast(u32, c.y) & (CELLS_Y - 1);
+    let z = bitcast(u32, c.z) & (CELLS_X - 1);
+    return (z * CELLS_Y + y) * CELLS_X + x;
+}
+
+pub kernel clear_lists(counts: []Counts, cells: []u32, wide: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < 2) { counts[i] = { .. }; }
+    if (i < CELLS) { cells[i] = 0; }
+    if (i < data.MAX_LIGHTS) { wide[i] = 0; }
+}
+
+// `is_wide`: a word per light row.
+pub kernel sort_lights(
+    lights: []const data.Light,
+    cells: []u32,
+    rows: []u32,
+    is_wide: []u32,
+    count: u32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < count)
+    {
+        let l = lights[i];
+        let r = l.pos_radius.w;
+        let p = l.pos_radius.xyz;
+        if (l.info.visible == 1 && l.color != 0 && r > 0.0)
+        {
+            let low = i32x3(
+                i32(floor((p.x - r) / CELL)),
+                i32(floor((p.y - r) / CELL)),
+                i32(floor((p.z - r) / CELL)),
+            );
+            let high = i32x3(
+                i32(floor((p.x + r) / CELL)),
+                i32(floor((p.y + r) / CELL)),
+                i32(floor((p.z + r) / CELL)),
+            );
+            let far = r > CELL * 1.0e6
+                || high.x - low.x >= REACH
+                || high.y - low.y >= REACH
+                || high.z - low.z >= REACH;
+            if (far)
+            {
+                is_wide[i] = 1;
+            }
+            else
+            {
+                let nx = bitcast(u32, high.x - low.x) + 1;
+                let ny = bitcast(u32, high.y - low.y) + 1;
+                let nz = bitcast(u32, high.z - low.z) + 1;
+                for (k in 0..nx * ny * nz)
+                {
+                    let at = low
+                        + i32x3(
+                            bitcast(i32, k % nx),
+                            bitcast(i32, k / nx % ny),
+                            bitcast(i32, k / (nx * ny)),
+                        );
+                    let c = cell_at(at);
+                    let n = atomic_add(&cells[c], 1);
+                    if (n < CELL_LIGHTS)
+                    {
+                        scatter(rows, c * CELL_LIGHTS + n, i);
+                    }
+                    else
+                    {
+                        is_wide[i] = 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+spmd fn strength(l: varying data.Light) -> varying f32
+{
+    return max(dot(data.unpack_rgb9e5(l.color), f32x3(0.2126, 0.7152, 0.0722)), 1.0e-12);
+}
+
+pub kernel list_wide(
+    lights: []const data.Light,
+    counts: []Counts,
+    is_wide: []const u32,
+    wide: []u32,
+    powers: []f32,
+    count: u32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < count)
+    {
+        if (is_wide[i] != 0)
+        {
+            let n = atomic_add(&counts[0].wide, 1);
+            scatter(wide, n, i);
+            scatter(powers, n, strength(lights[i]));
+        }
+    }
+}
+
+// How many cells from `a` to `b` around a grid of `side`, the short way.
+spmd fn across(a: varying u32, b: varying i32, side: uniform u32) -> varying f32
+{
+    let d = (a - bitcast(u32, b)) & (side - 1);
+    return select(d < side / 2, f32(d), f32(d) - f32(side));
+}
+
+// Cell i's slots: a light's row, and above bit 16 how many slots it has. 0: no lights.
+pub kernel share_slots(
+    lights: []const data.Light,
+    cells: []u32,
+    rows: []const u32,
+    is_wide: []const u32,
+    slots: []u32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < CELLS)
+    {
+        let n = min(cells[i], CELL_LIGHTS);
+        let at = u32x3(i & (CELLS_X - 1), i / CELLS_X & (CELLS_Y - 1), i / (CELLS_X * CELLS_Y));
+        var sum: varying f32 = 0.0;
+        var own: varying u32 = 0;   // not in the wide list
+        for (pass in 0..2)
+        {
+            var k: varying u32 = 0;
+            var so_far: varying f32 = 0.0;
+            var next: varying u32 = 0;
+            var seen: varying u32 = 0;
+            while (k < n)
+            {
+                let row = gather(rows, i * CELL_LIGHTS + k);
+                k += 1;
+                if (gather(is_wide, row) == 0)
+                {
+                    let l = gather(lights, row);
+                    let c = l.pos_radius.xyz / CELL - 0.5;
+                    let x = across(at.x, i32(round(c.x)), CELLS_X) + round(c.x) - c.x;
+                    let y = across(at.y, i32(round(c.y)), CELLS_Y) + round(c.y) - c.y;
+                    let z = across(at.z, i32(round(c.z)), CELLS_X) + round(c.z) - c.z;
+                    let w = strength(l) / (x * x + y * y + z * z + 0.2);
+                    if (pass == 0)
+                    {
+                        sum += w;
+                        own += 1;
+                    }
+                    else
+                    {
+                        so_far += w;
+                        seen += 1;
+                        let extra = min(
+                            u32(so_far / sum * f32(CELL_LIGHTS - own)),
+                            CELL_LIGHTS - own,
+                        );
+                        let to = select(seen == own, CELL_LIGHTS, seen + extra);
+                        let first = next;
+                        while (next < to)
+                        {
+                            scatter(slots, i * CELL_LIGHTS + next, row | ((to - first) << 16));
+                            next += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (own == 0) { scatter(slots, i * CELL_LIGHTS, u32(0)); }
+        cells[i] = own;
+    }
+}
+
+// How likely an object is drawn, before dividing by all of them (counts[1].power): 0 for one that
+// is not in the list. Whoever hits an object by chance asks the same.
+pub spmd fn emitter_power(
+    o: varying data.Object,
+    mesh: varying data.Mesh,
+    m: varying data.Material,
+) -> varying f32
+{
+    let flags = u32(m.flags);
+    // (what may have holes, and glass, is found by chance alone)
+    let listed = o.refs.visible == 1
+        && data.surface_slot_of(m) == 0
+        && m.params.alpha_cutoff == 0
+        && (flags & (data.TRANSPARENT | data.UNLIT)) == 0;
+    let glow = dot(
+        data.unpack_rgb9e5(m.surface.emissive) * m.surface.intensity,
+        f32x3(0.2126, 0.7152, 0.0722),
+    );
+    let r = mesh.bounds.w * o.pos_scale.w;
+    return select(listed, max(glow * r * r, 0.0), 0.0);
+}
+
+pub kernel find_emitters(
+    objects: []const data.Object,
+    meshes: []const data.Mesh,
+    materials: []const data.Material,
+    counts: []Counts,
+    rows: []u32,
+    powers: []f32,
+    count: u32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < count)
+    {
+        let o = objects[i];
+        let power = emitter_power(
+            o,
+            gather(meshes, u32(o.refs.mesh)),
+            gather(materials, u32(o.refs.material)),
+        );
+        if (power > 0.0)
+        {
+            let n = atomic_add(&counts[0].emitters, 1);
+            if (n < MAX_EMITTERS)
+            {
+                scatter(rows, n, i);
+                scatter(powers, n, power);
+            }
+        }
+    }
+}
+
+// The powers become running sums. Too many emitters
+// to list: none are, and all are found by chance.
+pub kernel sum_lists(counts: []Counts, powers: []f32, wide_powers: []f32) grid(1) group(64)
+{
+    if (local_id.x == 0)
+    {
+        let n = counts[0].emitters;
+        var listed: varying u32 = 0;
+        if (n <= MAX_EMITTERS) { listed = n; }
+        var sum: varying f32 = 0.0;
+        var i: varying u32 = 0;
+        while (i < listed)
+        {
+            sum += gather(powers, i);
+            scatter(powers, i, sum);
+            i += 1;
+        }
+        let wide = counts[0].wide;
+        var reach: varying f32 = 0.0;
+        var j: varying u32 = 0;
+        while (j < wide)
+        {
+            reach += gather(wide_powers, j);
+            scatter(wide_powers, j, reach);
+            j += 1;
+        }
+        scatter(
+            counts,
+            local_id.x + 1,
+            { wide = wide, emitters = listed, power = sum, wide_power = reach },
+        );
+    }
+}

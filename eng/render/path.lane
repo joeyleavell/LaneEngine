@@ -1,0 +1,623 @@
+// The path tracer (shaders/path; README.md there): the scene as light would show it, a path per
+// pixel and frame, which the frames after it add to until something moves. For seeing how far off
+// the real-time effects are. Off, which it is by default, it has no pass in the frame and no
+// memory.
+
+import std.gpu;
+import std.mem;
+import eng.render.data;
+import eng.render.frame;
+import eng.render.ray_scene;
+import eng.render.shaders.path;
+
+pub struct PathTracing
+{
+    on: bool = false,
+    samples: u32 = 0,       // a pixel gets no more than these (0: no end)
+    bounces: u32 = 8,       // off how many surfaces light may come, after the first; at most 24
+    middle: bool = false,   // only through the middle of each pixel, as the G-buffer is drawn
+    parts: bool = false,    // keep direct light, diffuse and specular apart (eng.render.truth)
+    // How much wider a ray is, a meter after a bounce, for which level of a texture it reads
+    // there. 0: all in full.
+    spread: f32 = 0.02,
+}
+
+// shaders/path's Settings, as the host writes it.
+struct SettingsRecord
+{
+    lighting: u64,
+    scene: u64,
+    sky: u64,
+    clouds: u64,
+    lights: u64,
+    counts: u64,
+    cells: u64,
+    slots: u64,
+    wide: u64,
+    wide_powers: u64,
+    emitters: u64,
+    powers: u64,
+    sums: u64,
+    env: u32,
+    view: u32,
+    trans: u32,
+    cloud: u32,
+    stbn: u32,
+    smp: u32,
+    size: u32x2,
+    sample: u32,
+    bounces: u32,
+    flags: u32,
+    spread: f32,
+    points: [path.POINTS]u32x2,
+}
+
+// The lists of lights (shaders/path/lists.lane), one after another in a buffer.
+struct Lists
+{
+    counts: [2]path.Counts,
+    cells: [path.CELLS]u32,
+    rows: [path.CELLS * path.CELL_LIGHTS]u32,
+    slots: [path.CELLS * path.CELL_LIGHTS]u32,
+    is_wide: [data.MAX_LIGHTS]u32,
+    wide: [data.MAX_LIGHTS]u32,
+    wide_powers: [data.MAX_LIGHTS]f32,
+    emitters: [path.MAX_EMITTERS]u32,
+    powers: [path.MAX_EMITTERS]f32,
+    queues: [path.BANDS]path.Queue,
+}
+
+// What a picture is of, beyond what the renderer is told of changes: another starts it over.
+struct Shot
+{
+    view_proj: f32x4x4,
+    camera: f32x3,
+    sun: f32x4,
+    sun_light: f32x3,
+    sky_light: f32,
+    ao_radius: f32,
+    ambient: u32,
+    lights: u32,
+    size: u32x2,
+    flags: u32,      // and the header's
+    settled: bool,   // the sky's light has come to rest
+    asked: PathTracing,
+}
+
+struct Path
+{
+    asked: PathTracing,
+    made: bool,
+    failed: bool,
+    fresh: bool,            // a picture starts with this frame
+    ready: bool,            // this frame's settings are written
+    count: u32,             // samples in the picture
+    shot: Shot,
+    kernels: [10]gpu.Pipeline,
+    lists: gpu.Buffer,
+    settings: gpu.Buffer,   // a slot each
+    sums: gpu.Buffer,
+    walks: gpu.Buffer,      // the paths of a band that go on (path.Walk)
+}
+
+const CLEAR: u32 = 0;
+const SORT: u32 = 1;
+const WIDE: u32 = 2;
+const FIND: u32 = 3;
+const SUM: u32 = 4;
+const TRACE: u32 = 5;
+const SHOW: u32 = 6;
+const SHARE: u32 = 7;
+const OPEN: u32 = 8;
+const FOLLOW: u32 = 9;
+
+fn create_path(r: *Renderer, arena: *mem.Arena)
+{
+    r.path = &mem.alloc(arena, Path, 1)[0];
+    slice(r.path, 1)[0] = { asked = { .. }, .. };
+}
+
+// Between frames. While it is on it takes the place of the lit frame's light: shadows, ambient
+// occlusion, bounced light and reflections are all its own. No fog, glass or particles.
+pub fn set_path_tracing(r: *Renderer, p: PathTracing) { r.path.asked = p; }
+
+pub fn path_tracing(r: *const Renderer) -> PathTracing { return r.path.asked; }
+
+// How many samples a pixel of the last frame has.
+pub fn path_samples(r: *const Renderer) -> u32
+{
+    return select(r.graph_cfg.path, r.path.count, u32(0));
+}
+
+// "", or why there is no picture though one was asked for.
+pub fn path_problem(r: *const Renderer) -> []const u8
+{
+    if (!r.path.asked.on) { return ""; }
+    if (r.path.failed) { return "the path tracer could not be made"; }
+    return ray_scene_problem(r);
+}
+
+// The GPU memory it holds now, in bytes, without the scene it traces (ray_scene_bytes).
+pub fn path_bytes(r: *const Renderer) -> u64
+{
+    if (!r.path.made) { return 0; }
+    return r.path.lists.size + r.path.settings.size + r.path.sums.size + r.path.walks.size;
+}
+
+fn wants_path(r: *const Renderer) -> bool { return r.path.asked.on && r.lit && !r.path.failed; }
+
+// The frame with the path tracer in it, where it is on.
+fn path_config(r: *Renderer, c: frame.Config) -> frame.Config
+{
+    let v = r.path;
+    if (!v.asked.on) { v.failed = false; }
+    if (!wants_path(r) || !c.lit || !c.rays || (!v.made && !make_path(r)))
+    {
+        if (v.made && wait(r, r.submitted)) { release_path(r); }
+        return c;
+    }
+    var cfg = c;
+    cfg.path = true;
+    cfg.shadows = false;
+    cfg.filtered = false;
+    cfg.contact = false;
+    cfg.shadow_occlusion = false;
+    cfg.local_shadows = false;
+    cfg.stochastic = false;
+    cfg.ao = false;
+    cfg.ssgi = false;
+    cfg.ssr = false;
+    cfg.ray_reflections = false;
+    cfg.voxel_light = false;
+    cfg.gather = false;
+    cfg.voxel_gi = false;
+    cfg.taa = false;
+    cfg.smaa = false;
+    cfg.fxaa = false;
+    cfg.fog = false;
+    cfg.oit = false;
+    cfg.particles = false;
+    cfg.particle_half = false;
+    cfg.dof = false;
+    cfg.motion_blur = false;
+    cfg.motion_fine = false;
+    cfg.post_lighting = 0;
+    return cfg;
+}
+
+fn release_path(r: *Renderer)
+{
+    let v = r.path;
+    for (k in 0..len(v.kernels)) { gpu.destroy_pipeline(r.dev, v.kernels[k]); }
+    gpu.destroy_buffer(r.dev, v.lists);
+    gpu.destroy_buffer(r.dev, v.settings);
+    if (v.sums.handle != 0) { gpu.destroy_buffer(r.dev, v.sums); }
+    if (v.walks.handle != 0) { gpu.destroy_buffer(r.dev, v.walks); }
+    v.sums = { .. };
+    v.walks = { .. };
+    v.made = false;
+}
+
+fn make_path(r: *Renderer) -> bool
+{
+    let v = r.path;
+    v.failed = true;
+    let codes = [
+        gpu.spirv(path.clear_lists),
+        gpu.spirv(path.sort_lights),
+        gpu.spirv(path.list_wide),
+        gpu.spirv(path.find_emitters),
+        gpu.spirv(path.sum_lists),
+        gpu.spirv(path.start_paths),
+        gpu.spirv(path.show_paths),
+        gpu.spirv(path.share_slots),
+        gpu.spirv(path.open_queues),
+        gpu.spirv(path.follow_paths),
+    ];
+    let infos = [
+        gpu.kernel_info(path.clear_lists),
+        gpu.kernel_info(path.sort_lights),
+        gpu.kernel_info(path.list_wide),
+        gpu.kernel_info(path.find_emitters),
+        gpu.kernel_info(path.sum_lists),
+        gpu.kernel_info(path.start_paths),
+        gpu.kernel_info(path.show_paths),
+        gpu.kernel_info(path.share_slots),
+        gpu.kernel_info(path.open_queues),
+        gpu.kernel_info(path.follow_paths),
+    ];
+    var done: u32 = 0;
+    for (k in 0..len(v.kernels))
+    {
+        let (p, e) = gpu.create_compute_pipeline(r.dev, { code = codes[k], info = infos[k], .. });
+        if (!ok(r.dev, e, "path tracer")) { break; }
+        v.kernels[k] = p;
+        done += 1;
+    }
+    var lists = gpu.Buffer{ .. };
+    var settings = gpu.Buffer{ .. };
+    if (done == len(v.kernels))
+    {
+        let (a, e1) = gpu.create_buffer(
+            r.dev,
+            {
+                size = size_of(Lists),
+                usage = { storage = 1, indirect = 1, .. },
+                name = "path: lights",
+                ..
+            },
+        );
+        let (b, e2) = gpu.create_buffer(
+            r.dev,
+            {
+                size = size_of(SettingsRecord) * u64(data.FRAMES),
+                usage = { storage = 1, .. },
+                memory = .upload,
+                name = "path: settings",
+                ..
+            },
+        );
+        lists = a;
+        settings = b;
+        v.failed = !ok(r.dev, e1, "path tracer") || !ok(r.dev, e2, "path tracer");
+    }
+    if (v.failed)
+    {
+        for (k in 0..done) { gpu.destroy_pipeline(r.dev, v.kernels[k]); }
+        if (lists.handle != 0) { gpu.destroy_buffer(r.dev, lists); }
+        if (settings.handle != 0) { gpu.destroy_buffer(r.dev, settings); }
+        return false;
+    }
+    v.lists = lists;
+    v.settings = settings;
+    v.sums = { .. };
+    v.walks = { .. };
+    v.shot = { asked = { .. }, .. };
+    v.count = 0;
+    v.made = true;
+    return true;
+}
+
+fn near_enough(a: f32, b: f32) -> bool { return abs(a - b) <= 1.0e-4 * max(abs(a), abs(b)); }
+
+fn same_shot(a: *const Shot, b: *const Shot) -> bool
+{
+    let m = a.view_proj;
+    let n = b.view_proj;
+    var same = true;
+    for (k in 0..4)
+    {
+        let e = f32x4(
+            select(k == 0, 1.0, 0.0),
+            select(k == 1, 1.0, 0.0),
+            select(k == 2, 1.0, 0.0),
+            select(k == 3, 1.0, 0.0),
+        );
+        let d = m * e - n * e;
+        same = same && dot(d, d) == 0.0;
+    }
+    let step = a.camera - b.camera;
+    let turn = a.sun - b.sun;
+    let x = a.asked;
+    let y = b.asked;
+    return same
+        && dot(step, step) == 0.0
+        && dot(turn, turn) == 0.0
+        && near_enough(a.sun_light.x, b.sun_light.x)
+        && near_enough(a.sun_light.y, b.sun_light.y)
+        && near_enough(a.sun_light.z, b.sun_light.z)
+        && near_enough(a.sky_light, b.sky_light)
+        && a.ao_radius == b.ao_radius
+        && a.ambient == b.ambient
+        && a.lights == b.lights
+        && a.size.x == b.size.x
+        && a.size.y == b.size.y
+        && a.flags == b.flags
+        && a.settled == b.settled
+        && x.bounces == y.bounces
+        && x.middle == y.middle
+        && x.parts == y.parts
+        && x.spread == y.spread;
+}
+
+// The frame's settings, once its lighting is written, and whether the picture starts over.
+fn write_path(r: *Renderer, up: *data.FrameUpload, view: data.View)
+{
+    let v = r.path;
+    let l = &up.lighting;
+    v.ready = false;
+    let each = select(v.asked.parts, u64(path.PART_COUNT), u64(1)) * 16;
+    let need = u64(r.width) * u64(r.height) * each;
+    if (v.sums.size != need)
+    {
+        if (!wait(r, r.submitted)) { return; }
+        if (v.sums.handle != 0) { gpu.destroy_buffer(r.dev, v.sums); }
+        let (b, e) = gpu.create_buffer(
+            r.dev,
+            { size = need, usage = { storage = 1, copy_src = 1, .. }, name = "path: sums", .. },
+        );
+        v.sums = b;
+        v.count = 0;
+        if (!ok(r.dev, e, "path tracer")) { v.sums = { .. }; v.failed = true; return; }
+    }
+    let room = u64((r.width + 7) / 8 * band_rows(r.height) * 64) * size_of(path.Walk);
+    if (v.walks.size != room)
+    {
+        if (!wait(r, r.submitted)) { return; }
+        if (v.walks.handle != 0) { gpu.destroy_buffer(r.dev, v.walks); }
+        let (b, e) = gpu.create_buffer(
+            r.dev,
+            { size = room, usage = { storage = 1, .. }, name = "path: walks", .. },
+        );
+        v.walks = b;
+        if (!ok(r.dev, e, "path tracer")) { v.walks = { .. }; v.failed = true; return; }
+    }
+    let by = 1.0 / max(l.exposure.x, 1.0e-30);
+    let shot = Shot{
+        view_proj = view.view_proj,
+        camera = view.camera_pos.xyz,
+        sun = l.sun_dir,
+        sun_light = l.sun_color.xyz * by,
+        sky_light = l.post.z * by,
+        ao_radius = r.lighting.ao_radius,
+        ambient = l.ambient,
+        lights = l.light_count,
+        size = u32x2(r.width, r.height),
+        flags = u32(l.flags.shadows)
+            | (u32(u1(r.graph_cfg.atmosphere)) << 1)
+            | (u32(u1(r.graph_cfg.clouds)) << 2),
+        settled = !r.graph_cfg.atmosphere || r.graph_cfg.clouds || r.sky.unsettled <= 0.0,
+        asked = v.asked,
+    };
+    let moved = r.pending > 0
+        || r.pending_materials > 0
+        || r.light_pending > 0
+        || r.skinning.jobs > 0
+        || r.skinning.attached > 0
+        || r.rays.scene.stats.top
+        || (r.graph_cfg.atmosphere && r.sky.changed);
+    if (moved || !same_shot(&shot, &v.shot)) { v.count = 0; }
+    v.shot = shot;
+    v.fresh = v.count == 0;
+
+    // (PARTS has the effect's own reach, though the effect is off)
+    l.ao.x = max(r.lighting.ao_radius, 0.0);
+    let s = slot(r);
+    let slot_up = slot_range(r, s);
+    let at = v.lists.address;
+    var flags = select(v.asked.middle, u32(0), path.JITTER);
+    flags |= select(v.asked.parts, path.PARTS, u32(0));
+    flags |= select(r.graph_cfg.atmosphere, path.ATMOSPHERE, u32(0));
+    flags |= select(r.graph_cfg.clouds, path.CLOUDS, u32(0));
+    let sky = r.graph_cfg.atmosphere;
+    var record = SettingsRecord{
+        lighting = slot_up.address + offset_of(data.FrameUpload, lighting),
+        scene = ray_tables(r).address,
+        sky = slot_up.address + offset_of(data.FrameUpload, sky),
+        clouds = slot_up.address + offset_of(data.FrameUpload, clouds),
+        lights = r.tables.lights.address,
+        counts = at + offset_of(Lists, counts),
+        cells = at + offset_of(Lists, cells),
+        slots = at + offset_of(Lists, slots),
+        wide = at + offset_of(Lists, wide),
+        wide_powers = at + offset_of(Lists, wide_powers),
+        emitters = at + offset_of(Lists, emitters),
+        powers = at + offset_of(Lists, powers),
+        sums = v.sums.address,
+        env = gpu.texture(probe_image(r)),
+        view = gpu.texture(select(sky, r.sky.view, r.white)),
+        trans = gpu.texture(select(sky, r.sky.trans, r.white)),
+        cloud = gpu.texture(
+            select(r.graph_cfg.clouds, r.clouds.kept[trunc(u32, r.frame & 1)], r.white),
+        ),
+        stbn = gpu.texture(r.stbn),
+        smp = r.linear_clamp,
+        size = u32x2(r.width, r.height),
+        sample = v.count,
+        bounces = min(v.asked.bounces, path.MAX_BOUNCES),
+        flags = flags,
+        spread = max(v.asked.spread, 0.0),
+        points = undefined,
+    };
+    for (k in 0..path.POINTS) { record.points[k] = path.point(v.count, k); }
+    let size = size_of(SettingsRecord);
+    gpu.values(r.dev, gpu.range(v.settings, u64(s) * size, size), SettingsRecord)[0] = record;
+    v.ready = true;
+}
+
+fn path_barrier(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    gpu.barrier(
+        r.dev,
+        cmd,
+        [
+            {
+                src_stages = { compute_shader = 1, .. },
+                src_access = { storage_read = 1, storage_write = 1, .. },
+                dst_stages = { compute_shader = 1, draw_indirect = 1, .. },
+                dst_access = { storage_read = 1, storage_write = 1, indirect_read = 1, .. },
+            },
+        ],
+        [],
+    );
+}
+
+fn list_part(r: *Renderer, at: u64, size: u64) -> gpu.Buffer
+{
+    return gpu.range(r.path.lists, at, size);
+}
+
+fn record_path_lists(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    let v = r.path;
+    let t = r.tables;
+    let counts = list_part(r, offset_of(Lists, counts), 2 * size_of(path.Counts));
+    let cells = list_part(r, offset_of(Lists, cells), u64(path.CELLS) * 4);
+    let rows = list_part(r, offset_of(Lists, rows), u64(path.CELLS) * u64(path.CELL_LIGHTS) * 4);
+    let is_wide = list_part(r, offset_of(Lists, is_wide), u64(data.MAX_LIGHTS) * 4);
+    let wide = list_part(r, offset_of(Lists, wide), u64(data.MAX_LIGHTS) * 4);
+    let wide_powers = list_part(r, offset_of(Lists, wide_powers), u64(data.MAX_LIGHTS) * 4);
+    let slots = list_part(r, offset_of(Lists, slots), u64(path.CELLS) * u64(path.CELL_LIGHTS) * 4);
+    let emitters = list_part(r, offset_of(Lists, emitters), u64(path.MAX_EMITTERS) * 4);
+    let powers = list_part(r, offset_of(Lists, powers), u64(path.MAX_EMITTERS) * 4);
+
+    gpu.bind_pipeline(r.dev, cmd, v.kernels[CLEAR]);
+    var clear = gpu.push_constants(path.clear_lists, counts, cells, is_wide);
+    gpu.push(r.dev, cmd, clear[..]);
+    gpu.dispatch(r.dev, cmd, (max(path.CELLS, data.MAX_LIGHTS) + 63) / 64, 1, 1);
+    path_barrier(r, cmd);
+    if (r.light_count > 0)
+    {
+        gpu.bind_pipeline(r.dev, cmd, v.kernels[SORT]);
+        var sort = gpu.push_constants(
+            path.sort_lights,
+            t.lights,
+            cells,
+            rows,
+            is_wide,
+            r.light_count,
+        );
+        gpu.push(r.dev, cmd, sort[..]);
+        gpu.dispatch(r.dev, cmd, (r.light_count + 63) / 64, 1, 1);
+    }
+    if (r.object_count > 0)
+    {
+        gpu.bind_pipeline(r.dev, cmd, v.kernels[FIND]);
+        var find = gpu.push_constants(
+            path.find_emitters,
+            t.objects,
+            t.meshes,
+            t.materials,
+            counts,
+            emitters,
+            powers,
+            r.object_count,
+        );
+        gpu.push(r.dev, cmd, find[..]);
+        gpu.dispatch(r.dev, cmd, (r.object_count + 63) / 64, 1, 1);
+    }
+    path_barrier(r, cmd);
+    if (r.light_count > 0)
+    {
+        gpu.bind_pipeline(r.dev, cmd, v.kernels[WIDE]);
+        var list = gpu.push_constants(
+            path.list_wide,
+            t.lights,
+            counts,
+            is_wide,
+            wide,
+            wide_powers,
+            r.light_count,
+        );
+        gpu.push(r.dev, cmd, list[..]);
+        gpu.dispatch(r.dev, cmd, (r.light_count + 63) / 64, 1, 1);
+        gpu.bind_pipeline(r.dev, cmd, v.kernels[SHARE]);
+        var share = gpu.push_constants(path.share_slots, t.lights, cells, rows, is_wide, slots);
+        gpu.push(r.dev, cmd, share[..]);
+        gpu.dispatch(r.dev, cmd, (path.CELLS + 63) / 64, 1, 1);
+        path_barrier(r, cmd);
+    }
+    gpu.bind_pipeline(r.dev, cmd, v.kernels[SUM]);
+    var sum = gpu.push_constants(path.sum_lists, counts, powers, wide_powers);
+    gpu.push(r.dev, cmd, sum[..]);
+    gpu.dispatch(r.dev, cmd, 1, 1, 1);
+    path_barrier(r, cmd);
+}
+
+// A sample for every pixel, a band of the picture after the other.
+fn record_walks(r: *Renderer, cmd: gpu.CommandBuffer, settings: gpu.Buffer)
+{
+    let v = r.path;
+    let queues = list_part(r, offset_of(Lists, queues), size_of(path.Queue) * u64(path.BANDS));
+    gpu.bind_pipeline(r.dev, cmd, v.kernels[OPEN]);
+    var open = gpu.push_constants(path.open_queues, queues);
+    gpu.push(r.dev, cmd, open[..]);
+    gpu.dispatch(r.dev, cmd, 1, 1, 1);
+    let across = (r.width + 7) / 8;
+    let down = (r.height + 7) / 8;
+    let rows = band_rows(r.height);
+    let capacity = across * rows * 64;
+    for (k in 0..path.BANDS)
+    {
+        let row = k * rows;
+        if (row >= down) { break; }
+        path_barrier(r, cmd);
+        let queue = gpu.range(queues, u64(k) * size_of(path.Queue), size_of(path.Queue));
+        gpu.bind_pipeline(r.dev, cmd, v.kernels[TRACE]);
+        var start = gpu.push_constants(path.start_paths, settings, queue, v.walks, row, capacity);
+        gpu.push(r.dev, cmd, start[..]);
+        gpu.dispatch(r.dev, cmd, across, min(rows, down - row), 1);
+        if (v.asked.bounces == 0) { continue; }
+        path_barrier(r, cmd);
+        gpu.bind_pipeline(r.dev, cmd, v.kernels[FOLLOW]);
+        var follow = gpu.push_constants(path.follow_paths, settings, queue, v.walks, capacity);
+        gpu.push(r.dev, cmd, follow[..]);
+        gpu.dispatch_indirect(r.dev, cmd, gpu.range(queue, 0, 12));
+    }
+    path_barrier(r, cmd);
+}
+
+// Rows of tiles in a band.
+fn band_rows(height: u32) -> u32 { return ((height + 7) / 8 + path.BANDS - 1) / path.BANDS; }
+
+fn record_path(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
+{
+    let v = r.path;
+    if (!v.ready) { return; }
+    let size = size_of(SettingsRecord);
+    let settings = gpu.range(v.settings, u64(s) * size, size);
+    path_barrier(r, cmd);   // the frame before wrote what this one adds to
+    if (v.fresh) { record_path_lists(r, cmd); }
+    if (v.asked.samples == 0 || v.count < v.asked.samples)
+    {
+        record_walks(r, cmd, settings);
+        v.count += 1;
+    }
+    gpu.bind_pipeline(r.dev, cmd, v.kernels[SHOW]);
+    var show = gpu.push_constants(
+        path.show_paths,
+        settings,
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .hdr))),
+    );
+    gpu.push(r.dev, cmd, show[..]);
+    gpu.dispatch(r.dev, cmd, (r.width + 63) / 64, r.height, 1);
+}
+
+test "the settings, as the shaders read them"
+{
+    static_assert(size_of(SettingsRecord) == size_of(path.Settings), "path.Settings");
+    static_assert(offset_of(SettingsRecord, sums) == offset_of(path.Settings, sums), "Settings");
+    static_assert(offset_of(SettingsRecord, size) == offset_of(path.Settings, size), "Settings");
+    static_assert(
+        offset_of(SettingsRecord, points) == offset_of(path.Settings, points),
+        "path.Settings",
+    );
+}
+
+// Copies the last frame's sums, in nits: a pixel's PART_COUNT values, or one without
+// PathTracing.parts (shaders/path). Waits for the GPU; for tools and tests.
+pub fn read_path(r: *Renderer, out: []f32x4) -> bool
+{
+    let v = r.path;
+    if (!v.made || v.sums.handle == 0 || !wait_idle(r)) { return false; }
+    let size = min(v.sums.size, len(out) * 16);
+    let (b, e) = gpu.create_buffer(
+        r.dev,
+        { size = size, usage = { copy_dst = 1, .. }, memory = .readback, name = "path: read", .. },
+    );
+    if (!ok(r.dev, e, "path tracer")) { return false; }
+    defer gpu.destroy_buffer(r.dev, b);
+    if (!begin_load(r)) { return false; }
+    gpu.copy_buffer(r.dev, r.load_cmd, gpu.range(v.sums, 0, size), b);
+    if (!end_load(r)) { return false; }
+    let from = gpu.values(r.dev, b, f32x4);
+    for (i in 0..len(from)) { out[i] = from[i]; }
+    return true;
+}
+
+// The running means themselves, for passes that read them (eng.render.compare); empty without.
+pub fn path_sums(r: *const Renderer) -> gpu.Buffer
+{
+    if (!r.path.made || !r.graph_cfg.path) { return { .. }; }
+    return r.path.sums;
+}
