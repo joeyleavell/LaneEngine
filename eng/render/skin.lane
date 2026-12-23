@@ -1,0 +1,358 @@
+// Light that spreads under skin (shaders/skin): made the first time a scene has a material with
+// it (data.scatter), and let go again when it has been off for a while.
+
+import std.gpu;
+import eng.render.data;
+import eng.render.frame;
+import eng.render.shaders.common;
+import eng.render.shaders.deferred;
+import eng.render.shaders.shadows;
+import eng.render.shaders.skin as under_skin;
+
+pub struct Skin
+{
+    worn: bool,               // a material of the scene has it
+    ready: bool,
+    failed: bool,
+    made: bool,               // the images and the lists
+    fresh: bool,              // those hold nothing yet
+    used: u64,                // the last frame that had it
+    settings: gpu.Buffer,
+    work: gpu.Buffer,
+    find: gpu.Pipeline,
+    light: [3]gpu.Pipeline,   // by the sun's shadow: filtered, hard, pcf
+    across: gpu.Pipeline,
+    down: gpu.Pipeline,
+}
+
+const SKIN_SLOT: u64 = 1024;   // Settings, then the taps
+const SKIN_TAPS: u64 = 256;
+const SKIN_KEPT: u64 = 300;    // frames its memory outlives its use
+
+fn make_skin_pipeline(r: *Renderer, code: []const u32, info: gpu.KernelInfo) -> gpu.Pipeline
+{
+    let (pipeline, e) = gpu.create_compute_pipeline(r.dev, { code = code, info = info, .. });
+    if (!ok(r.dev, e, "skin")) { r.skin.failed = true; }
+    return pipeline;
+}
+
+fn make_skin(r: *Renderer) -> bool
+{
+    static_assert(size_of(under_skin.Settings) <= SKIN_TAPS, "the taps lie past the settings");
+    static_assert(SKIN_TAPS + u64(under_skin.MAX_TAPS) * 16 <= SKIN_SLOT, "a slot holds every tap");
+    let k = &r.skin;
+    k.find = make_skin_pipeline(
+        r,
+        gpu.spirv(under_skin.skin_find),
+        gpu.kernel_info(under_skin.skin_find),
+    );
+    k.light[0] = make_skin_pipeline(
+        r,
+        gpu.spirv(deferred.skin_light_pcss),
+        gpu.kernel_info(deferred.skin_light_pcss),
+    );
+    k.light[1] = make_skin_pipeline(
+        r,
+        gpu.spirv(deferred.skin_light_hard),
+        gpu.kernel_info(deferred.skin_light_hard),
+    );
+    k.light[2] = make_skin_pipeline(
+        r,
+        gpu.spirv(deferred.skin_light_pcf),
+        gpu.kernel_info(deferred.skin_light_pcf),
+    );
+    k.across = make_skin_pipeline(
+        r,
+        gpu.spirv(under_skin.skin_across),
+        gpu.kernel_info(under_skin.skin_across),
+    );
+    k.down = make_skin_pipeline(
+        r,
+        gpu.spirv(under_skin.skin_down),
+        gpu.kernel_info(under_skin.skin_down),
+    );
+    let (settings, e) = gpu.create_buffer(
+        r.dev,
+        {
+            size = u64(data.FRAMES) * SKIN_SLOT,
+            usage = { storage = 1, .. },
+            memory = .upload,
+            name = "skin settings",
+            ..
+        },
+    );
+    if (!ok(r.dev, e, "skin settings")) { k.failed = true; }
+    k.settings = settings;
+    k.ready = !k.failed;
+    return k.ready;
+}
+
+fn make_skin_memory(r: *Renderer) -> bool
+{
+    let k = &r.skin;
+    let (work, e) = gpu.create_buffer(
+        r.dev,
+        {
+            size = u64(under_skin.work_words(u32x2(r.width, r.height))) * 4,
+            usage = { storage = 1, indirect = 1, copy_dst = 1, .. },
+            name = "skin tiles",
+            ..
+        },
+    );
+    if (!ok(r.dev, e, "skin tiles")) { k.failed = true; return false; }
+    let first = u32(bitcast(u8, frame.Res.skin_light));
+    for (i in first..first + 2)
+    {
+        let (image, ie) = gpu.create_image(
+            r.dev,
+            {
+                format = .rgba16_float,
+                usage = { sampled = 1, storage = 1, .. },
+                width = r.width,
+                height = r.height,
+                name = "skin light",
+                ..
+            },
+        );
+        if (!ok(r.dev, ie, "skin light"))
+        {
+            for (j in first..i) { gpu.destroy_image(r.dev, r.targets[j]); }
+            gpu.destroy_buffer(r.dev, work);
+            k.failed = true;
+            return false;
+        }
+        r.targets[i] = image;
+        r.image_layout[i] = .discard;
+    }
+    k.work = work;
+    k.made = true;
+    k.fresh = true;
+    return true;
+}
+
+// The memory, where no frame in flight has it.
+fn release_skin(r: *Renderer)
+{
+    let k = &r.skin;
+    if (!k.made) { return; }
+    let first = u32(bitcast(u8, frame.Res.skin_light));
+    for (i in first..first + 2)
+    {
+        gpu.destroy_image(r.dev, r.targets[i]);
+        r.image_layout[i] = .discard;
+    }
+    gpu.destroy_buffer(r.dev, k.work);
+    k.made = false;
+}
+
+// Whether this frame has it, with what it takes made.
+fn ensure_skin(r: *Renderer) -> bool
+{
+    let k = &r.skin;
+    let on = r.lit
+        && r.has_scene
+        && k.worn
+        && r.lighting.skin_taps > 0
+        && r.view_pass == null
+        && !k.failed;
+    if (on && (k.ready || make_skin(r)) && (k.made || make_skin_memory(r)))
+    {
+        k.used = r.frame;
+        return true;
+    }
+    if (k.made && r.frame > k.used + SKIN_KEPT) { release_skin(r); }
+    return false;
+}
+
+// The GPU memory it holds now, in bytes.
+pub fn skin_bytes(r: *const Renderer) -> u64
+{
+    if (!r.skin.made) { return 0; }
+    return r.skin.work.size + u64(r.width) * u64(r.height) * 16;
+}
+
+fn write_skin(r: *Renderer, view: data.View, near: f32)
+{
+    let profile = under_skin.PRODUCTION;
+    let n = r.lighting.skin_taps;
+    let at = gpu.range(r.skin.settings, u64(slot(r)) * SKIN_SLOT, SKIN_SLOT);
+    let taps = gpu.values(r.dev, gpu.range(at, SKIN_TAPS, u64(under_skin.MAX_TAPS) * 16), f32x4);
+    under_skin.make_taps(taps[0..n], &profile);
+    let settings = gpu.values(r.dev, gpu.range(at, 0, SKIN_TAPS), under_skin.Settings);
+    settings[0] = {
+        size = u32x2(r.width, r.height),
+        scale = common.view_rows(view.view_proj).fy * 0.5 * f32(r.height) * 0.001,
+        near = near,
+        taps = n,
+        noise_frame = trunc(u32, r.frame),
+        widest = taps[n - 1].w,
+        far = f32x4(profile.far, 0.0),
+        ..
+    };
+}
+
+fn skin_picture(r: *Renderer, res: frame.Res) -> tex2d<f32x4>
+{
+    return bitcast(tex2d<f32x4>, gpu.texture(target(r, res)));
+}
+
+fn skin_storage(r: *Renderer, res: frame.Res) -> rwtex2d<f32x4>
+{
+    return bitcast(rwtex2d<f32x4>, gpu.texture(target(r, res)));
+}
+
+fn record_skin(
+    r: *Renderer,
+    cmd: gpu.CommandBuffer,
+    s: u32,
+    step: frame.Pass,
+    lights_header: gpu.Buffer,
+)
+{
+    let dev = r.dev;
+    let k = &r.skin;
+    let settings = gpu.range(k.settings, u64(s) * SKIN_SLOT, SKIN_TAPS);
+    let taps = gpu.range(k.settings, u64(s) * SKIN_SLOT + SKIN_TAPS, u64(under_skin.MAX_TAPS) * 16);
+    let depth = bitcast(tex2d<f32>, gpu.texture(target(r, .depth)));
+    let stbn = bitcast(tex2d<f32>, gpu.texture(r.stbn));
+    let args = gpu.range(k.work, 0, 12);
+    if (step == .skin_find)
+    {
+        // (the last frame's dispatches read the arguments and the list)
+        let any = gpu.Stages{ compute_shader = 1, draw_indirect = 1, copy = 1, .. };
+        gpu.barrier(
+            dev,
+            cmd,
+            [
+                {
+                    src_stages = any,
+                    src_access = { storage_write = 1, .. },
+                    dst_stages = { copy = 1, .. },
+                    dst_access = { copy_write = 1, .. },
+                },
+            ],
+            [],
+        );
+        gpu.fill_buffer(dev, cmd, gpu.range(k.work, 0, 4), 0);
+        // (the images hold anything at all: every tile without skin is emptied)
+        if (k.fresh) { gpu.fill_buffer(dev, cmd, gpu.range(k.work, 4, k.work.size - 4), 1); }
+        k.fresh = false;
+        gpu.barrier(
+            dev,
+            cmd,
+            [
+                {
+                    src_stages = { copy = 1, .. },
+                    src_access = { copy_write = 1, .. },
+                    dst_stages = { compute_shader = 1, .. },
+                    dst_access = { storage_read = 1, storage_write = 1, .. },
+                },
+            ],
+            [],
+        );
+        gpu.bind_pipeline(dev, cmd, k.find);
+        var push = gpu.push_constants(
+            under_skin.skin_find,
+            settings,
+            skin_picture(r, .material),
+            depth,
+            k.work,
+            skin_storage(r, .skin_light),
+            skin_storage(r, .skin_soft),
+        );
+        gpu.push(dev, cmd, push[..]);
+        let grid = under_skin.tile_grid(u32x2(r.width, r.height));
+        gpu.dispatch(dev, cmd, grid.x, grid.y, 1);
+    }
+    if (step == .skin_light) { record_skin_light(r, cmd, lights_header, args); }
+    if (step == .skin_across)
+    {
+        gpu.bind_pipeline(dev, cmd, k.across);
+        var push = gpu.push_constants(
+            under_skin.skin_across,
+            settings,
+            taps,
+            k.work,
+            skin_picture(r, .material),
+            stbn,
+            skin_picture(r, .skin_light),
+            skin_storage(r, .skin_soft),
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch_indirect(dev, cmd, args);
+    }
+    if (step == .skin_down)
+    {
+        gpu.bind_pipeline(dev, cmd, k.down);
+        var push = gpu.push_constants(
+            under_skin.skin_down,
+            settings,
+            taps,
+            k.work,
+            skin_picture(r, .material),
+            stbn,
+            skin_picture(r, .albedo),
+            skin_picture(r, .skin_light),
+            skin_picture(r, .skin_soft),
+            skin_storage(r, .hdr),
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch_indirect(dev, cmd, args);
+    }
+}
+
+// (compose's own inputs, renderer.lane)
+fn record_skin_light(
+    r: *Renderer,
+    cmd: gpu.CommandBuffer,
+    lights_header: gpu.Buffer,
+    args: gpu.Buffer,
+)
+{
+    let dev = r.dev;
+    let t = &r.tables;
+    let up = slot_range(r, slot(r));
+    var local = gpu.range(r.scene, 0, size_of(data.LocalShadows));
+    var local_atlas = r.white;
+    if (r.graph_cfg.local_shadows)
+    {
+        local = local_part(r, 0, size_of(data.LocalShadows));
+        local_atlas = target(r, .local_atlas);
+    }
+    var way: u32 = 0;
+    var shadow = target(r, .shadow_mask);
+    if (r.graph_cfg.shadows && !r.graph_cfg.filtered)
+    {
+        way = select(r.lighting.sun_shadow_mode == .hard, u32(1), u32(2));
+        shadow = target(r, .shadow_map);
+    }
+    gpu.bind_pipeline(dev, cmd, r.skin.light[way]);
+    var push = gpu.push_constants(
+        deferred.skin_light_pcss,
+        lights_header,
+        t.lights,
+        t.cluster_counts,
+        t.cluster_lights,
+        skin_picture(r, .albedo),
+        bitcast(tex2d<f32x2>, gpu.texture(target(r, .normal))),
+        skin_picture(r, .material),
+        bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+        bitcast(tex2d<f32>, gpu.texture(shadow)),
+        gpu.range(
+            up,
+            offset_of(data.FrameUpload, cascades),
+            u64(data.CASCADES) * size_of(data.Cascade),
+        ),
+        bitcast(tex2d<f32>, gpu.texture(r.stbn)),
+        bitcast(tex2d<f32x2>, gpu.texture(target(r, .ao_history))),
+        bitcast(tex2d<f32x4>, gpu.texture(probe_image(r))),
+        bitcast(sampler, r.linear_clamp),
+        local,
+        bitcast(tex2d<f32>, gpu.texture(local_atlas)),
+        bitcast(sampler, r.shadow_cmp),
+        r.skin.work,
+        skin_storage(r, .skin_light),
+    );
+    gpu.push(dev, cmd, push[..]);
+    gpu.dispatch_indirect(dev, cmd, args);
+}

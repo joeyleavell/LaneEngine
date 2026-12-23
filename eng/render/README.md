@@ -37,6 +37,7 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one Lane m
 | `shaders/screen_probes` | The off-screen scene's light, gathered at a probe per 16 x 16 pixels | yes, tested |
 | `shaders/ao` | Ground-truth ambient occlusion in `gtao.lane`, its prefiltered depth levels in `depth.lane` and history accumulation in `temporal.lane` | yes, projection tested |
 | `shaders/aa` | Spatial and temporal anti-aliasing in `fxaa.lane`, `smaa.lane` and `taa.lane` | yes |
+| `shaders/skin` | Light that spreads under skin: the kernel in `skin.lane`, the passes in `blur.lane` (the light they spread is `shaders/deferred`'s `under.lane`) | yes, tested |
 | `shaders/dof` | Depth of field: circles and tiles, the gather, its history and the blend, in `dof.lane` | yes, taps tested |
 | `shaders/motion` | Motion blur: motion and tiles, the gather and the blend, in `motion_blur.lane` | yes, packing tested |
 | `shaders/post` | `bloom.lane` runs the reduction and reconstruction passes and calls `tonemap.lane` for display through the same pipeline | yes |
@@ -87,7 +88,7 @@ What each target holds, for the passes that read it (lighting). Formats are `ren
 |---|---|---|
 | `albedo` | `rgba8_unorm` | RGB: base color, **linear** (the factor × the base color map, which the GPU decodes from sRGB); A: perceptual roughness (glTF's, the factor × the map's) |
 | `normal` | `rg16_snorm` | the world-space shading normal (the normal map applied), octahedral (`data.fold_normal`; `data.unfold_normal` reads it) |
-| `material` | `rgba16_unorm` | R packs metalness (8 bits), material visibility (7) and unlit (1). GBA hold square-root encoded emission scaled by 1/256. |
+| `material` | `rgba16_unorm` | R packs metalness (8 bits), material visibility (7) and a bit that says the 8 are not a metalness: 0 is unlit, 1 to 127 a leaf, 128 to 255 skin. GBA hold square-root encoded emission scaled by 1/256. |
 | `depth` | `d32_float` | reverse-Z (1 near, 0 far: `camera.perspective`'s infinite far plane) |
 
 ## Materials and textures
@@ -208,6 +209,10 @@ reflect_shade   compute    the light on what those rays hit
 ssr_resolve     compute    four nearby hits and the radiance pyramid -> radiance, confidence and distance
 ssr_temporal    compute    reproject, reject and clip history -> filtered half-resolution reflections
 ssr_composite   compute    replace specular IBL and generate next frame's radiance pyramid
+skin_find       compute    a loaded material has skin: the 16x16 tiles with skin that is near enough, listed
+skin_light      compute    those tiles only: the light that goes into the skin, without its color
+skin_across     compute    those tiles only: that, spread along one axis
+skin_down       compute    and along the other -> what it changes, in the skin's color, into HDR
 water_take      compute    water is in view: the lit picture and its depth, copied (water_shrink: and at a quarter of the size)
 water           graphics   the surface -> HDR, depth and velocity, before the clouds, the sky and the fog
 hair_make       compute    hair is put on some head, before compose: strands, volumes, their light, the shadows they cast
@@ -646,6 +651,44 @@ shadow of its own; the body's is there. If a frame has more strands than there i
 
 Closer than that it does not grow: there is room for 196,608 strands and 1,048,576 points in a frame, 318 MB with all else at
 High. It is there as long as something has hair or fur.
+
+### Skin
+
+Light that enters skin comes out again a little beside where it went in, red farther than blue. So a shadow's edge
+on a face is soft and reddish, and small wrinkles are not as dark as in stone. This is the separable kernel of
+[Jimenez et al. 2015](https://graphics.unizar.es/papers/Separable-Subsurface-Scattering.pdf). Code: `skin.lane`,
+`shaders/skin/`, `shaders/deferred/under.lane`.
+
+**A material** has it with `data.scatter(&row, millimeters)`: "Scatter mm" in the editor, `scatter` in an `.lmat`, a
+material's `extras` with `"scatter"` in glTF (a custom property in Blender). It is how far red light gets (the standard deviation
+of its far part); green gets 0.3 and blue 0.05 times as far. The paper gives its profiles no unit, so the width is the artist's to
+choose: 1 to 4 for a face. Only opaque and cut out Standard Surface materials have it. Metalness does not count there. In the
+G-buffer the width stands where a metalness would, as with leaves, in steps of 0.1 mm up to 12.8.
+
+**The passes** run only for 16 x 16 tiles with skin whose blur is large enough to show. `skin_light` lights the skin once
+more, with everything compose uses, but keeps only the light that goes into the surface, before the
+surface's own color (and without its reflections). Two blurs spread that, one along each axis. The change alone is added to the
+picture, times the skin's color: painted detail and highlights stay sharp, and compose has no part in it.
+
+**The kernel** (`skin.lane`): a near and a far Gaussian for each color (the paper's "production" profile), with its taps
+where red light goes. A tap weighs what the profile holds up to its neighbours. What lies at another depth counts less, by a
+single factor; what is not skin does not count, and the skin at the middle stands in for both, so no light is lost. The
+taps near the middle turn by a random angle at each pixel.
+
+**Cost**: `Quality.skin_taps` along each axis: none at Low, 11, 17 at High, 25 at Ultra. `samples/hair --bald --bench --1440p`
+(RX 7900 XTX, 2560x1440, ms, the lowest tenth of 240 frames, the four passes together):
+
+| | Medium | High | Ultra |
+|---|---|---|---|
+| A head that fills the picture | 0.30 | 0.31 | 0.39 |
+| The same at 4K | | 0.69 | |
+| A head at the distance of a talk | | 0.12 | 0.14 |
+| No skin in view | | 0.06 | |
+
+Without a skin material loaded there are no passes and no memory. With one: 16 bytes a pixel.
+
+**What it does not do.** Light does not come through an ear from behind. The bounce light SSGI adds is not spread. The path tracer, custom
+surfaces and transparent ones have none.
 
 ### Water
 

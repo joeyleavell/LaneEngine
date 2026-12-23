@@ -1,0 +1,194 @@
+// The passes that spread light under the skin (skin.lane has the kernel, shaders/deferred's
+// under.lane the light). Only 16 x 16 tiles with skin in them cost anything: skin_find lists them.
+
+import eng.render.data;
+
+pub const TILE: u32 = 16;
+
+// The work buffer's words: dispatch_indirect's arguments, then the list of tiles (x | y << 16),
+// then a word for each tile of the screen: whether the light images hold anything there.
+pub const TILES_AT: u32 = 4;
+
+pub fn tile_grid(size: u32x2) -> u32x2 { return (size + (TILE - 1)) / TILE; }
+
+pub fn work_words(size: u32x2) -> u32
+{
+    let grid = tile_grid(size);
+    return TILES_AT + 2 * grid.x * grid.y;
+}
+
+// Below this many pixels the far red light goes, its blur does not show.
+const SMALLEST: f32 = 0.3;
+
+// The share of the kernel, from its middle, whose taps turn by a random angle (section 6 of the
+// paper: 0.1, and 0.3 for close-ups).
+const TURNED: f32 = 0.3;
+
+pub struct Settings
+{
+    size: u32x2,
+    // a millimeter's width in pixels, one meter away
+    scale: f32,
+    near: f32,     // the camera's near plane: view depth = near / depth
+    taps: u32,
+    noise_frame: u32,
+    widest: f32,   // the last tap's place, in scatter widths
+    _pad: u32,
+    far: f32x4,    // the kernel's far standard deviations, in scatter widths
+}
+
+// Keep the predicated image stores in their own SPIR-V function (as in SSR).
+spmd fn write_pixel(dst: uniform rwtex2d<f32x4>, p: varying u32x2, color: varying f32x4)
+{
+    store(dst, p, color);
+}
+
+pub kernel skin_find(
+    s: *const Settings,
+    material: tex2d<f32x4>,
+    depth: tex2d<f32>,
+    work: *u32,
+    light: rwtex2d<f32x4>,
+    soft: rwtex2d<f32x4>,
+) grid(2) group(256, 1)
+{
+    group_shared var found: [1]u32;
+    let tid = local_id.x;
+    if (tid == 0) { found[0] = 0; }
+    group_barrier();
+    let p = group_id.xy * TILE + u32x2(tid % TILE, tid / TILE);
+    let inside = p.x < s.size.x && p.y < s.size.y;
+    var here = false;
+    if (inside)
+    {
+        let width = data.skin(load(material, p));
+        here = width * s.scale * load(depth, p) > SMALLEST * s.near;
+    }
+    if (any(here) && lane_id == 0) { atomic_max(&found[0], u32(1), .group, .relaxed); }
+    group_barrier();
+    let grid = tile_grid_of(s.size);
+    let tiles = grid.x * grid.y;
+    let w = slice(work, u64(TILES_AT + 2 * tiles));
+    let mark = TILES_AT + tiles + group_id.y * grid.x + group_id.x;
+    let has = found[0] != 0;
+    let had = w[mark] != 0;
+    group_barrier();
+    // (the light of a frame before would spread into its neighbours)
+    if (!has && had && inside)
+    {
+        write_pixel(light, p, f32x4(0.0));
+        write_pixel(soft, p, f32x4(0.0));
+    }
+    if (tid == 0)
+    {
+        w[mark] = select(has, u32(1), u32(0));
+        if (has)
+        {
+            let index = atomic_add(&w[0], u32(1));
+            if (index < 65535) { scatter(w, TILES_AT + index, group_id.x | (group_id.y << 16)); }
+        }
+    }
+}
+
+spmd fn tile_grid_of(size: uniform u32x2) -> uniform u32x2 { return (size + (TILE - 1)) / TILE; }
+
+// The light around p along one axis of the screen (0: x), as far as it goes under the skin there.
+// What is not skin gives none, and what lies deeper or nearer gives less, by the difference in
+// depth as by a distance on the screen; the light at p stands in for it, so that none is lost.
+spmd fn spread(
+    axis: uniform u32,
+    s: uniform *const Settings,
+    taps: uniform *const f32x4,
+    material: uniform tex2d<f32x4>,
+    stbn: uniform tex2d<f32>,
+    light: uniform tex2d<f32x4>,
+    p: varying u32x2,
+) -> varying f32x4
+{
+    let here = load(light, p);
+    var sum = f32x3(0.0);
+    if (here.w > 0.0)
+    {
+        let width = data.skin(load(material, p));   // millimeters
+        let pixels = width * s.scale / here.w;
+        // In meters, 1 over twice each color's farthest spread, squared.
+        let reach = s.far.xyz * (width * 0.001);
+        let fall = f32x3(-0.5) / (reach * reach);
+        // Both passes turn a pixel's axes by the same angle.
+        let slice_row = (s.noise_frame & 31) * 32;
+        let angle = load(stbn, u32x2(p.x & 31, slice_row + (p.y & 31))) * 1.5707963;
+        let turned = select(
+            axis == 0,
+            f32x2(cos(angle), sin(angle)),
+            f32x2(-sin(angle), cos(angle)),
+        );
+        let straight = select(axis == 0, f32x2(1.0, 0.0), f32x2(0.0, 1.0));
+        let center = f32x2(f32(p.x), f32(p.y)) + 0.5;
+        let last = f32x2(f32(s.size.x), f32(s.size.y)) - 0.5;
+        let all = slice(taps, u64(MAX_TAPS));
+        for (i in 0..s.taps)
+        {
+            let tap = all[i];
+            let way = select(abs(tap.w) <= TURNED * s.widest, turned, straight);
+            let at = clamp(center + way * (tap.w * pixels), f32x2(0.5), last);
+            let there = load(light, u32x2(u32(at.x), u32(at.y)));
+            let deeper = there.w - here.w;
+            let near = select(there.w > 0.0, exp(fall * (deeper * deeper)), f32x3(0.0));
+            sum += tap.xyz * (here.xyz + near * (there.xyz - here.xyz));
+        }
+    }
+    return f32x4(sum, here.w);
+}
+
+spmd fn tile_pixel(work: uniform *const u32, group: uniform u32, tid: varying u32) -> varying u32x2
+{
+    let tile = slice(work, u64(TILES_AT) + 65536)[TILES_AT + group];
+    return u32x2((tile & 65535) * TILE + tid % TILE, (tile >> 16) * TILE + tid / TILE);
+}
+
+pub kernel skin_across(
+    s: *const Settings,
+    taps: *const f32x4,
+    work: *const u32,
+    material: tex2d<f32x4>,
+    stbn: tex2d<f32>,
+    light: tex2d<f32x4>,
+    soft: rwtex2d<f32x4>,
+) grid(1) group(256)
+{
+    let p = tile_pixel(work, group_id.x, local_id.x);
+    if (p.x < s.size.x && p.y < s.size.y)
+    {
+        write_pixel(soft, p, spread(0, s, taps, material, stbn, light, p));
+    }
+}
+
+// The second axis, and what that changes goes into the picture, in the skin's own color.
+pub kernel skin_down(
+    s: *const Settings,
+    taps: *const f32x4,
+    work: *const u32,
+    material: tex2d<f32x4>,
+    stbn: tex2d<f32>,
+    albedo: tex2d<f32x4>,
+    light: tex2d<f32x4>,
+    soft: tex2d<f32x4>,
+    hdr: rwtex2d<f32x4>,
+) grid(1) group(256)
+{
+    let p = tile_pixel(work, group_id.x, local_id.x);
+    if (p.x < s.size.x && p.y < s.size.y)
+    {
+        let there = spread(1, s, taps, material, stbn, soft, p);
+        if (there.w > 0.0)
+        {
+            let change = (there.xyz - load(light, p).xyz) * load(albedo, p).xyz;
+            let color = load(hdr, p).xyz + change;
+            write_pixel(
+                hdr,
+                p,
+                f32x4(min(max(color, f32x3(0.0)), f32x3(65024.0, 65024.0, 64512.0)), 1.0),
+            );
+        }
+    }
+}

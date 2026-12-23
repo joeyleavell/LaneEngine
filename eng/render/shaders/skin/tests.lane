@@ -1,4 +1,9 @@
-// The skin's kernel.
+// The skin's kernel, and its passes on the CPU.
+
+import std.cpu;
+import std.gpu;
+import std.mem;
+import eng.render.data;
 
 test "the taps keep all of the light, mirror each other and lie where red light goes"
 {
@@ -58,4 +63,181 @@ test "more taps blur a shadow's edge closer to the profile"
         last = worst;
     }
     expect(last < 0.05);
+}
+
+const WIDE: u32 = 64;
+const HIGH: u32 = 32;
+
+struct Scene
+{
+    s: *Settings,
+    taps: []f32x4,
+    work: []u32,
+    material: rwtex2d<f32x4>,
+    depth: rwtex2d<f32>,
+    stbn: rwtex2d<f32>,
+    albedo: rwtex2d<f32x4>,
+    light: rwtex2d<f32x4>,
+    soft: rwtex2d<f32x4>,
+    hdr: rwtex2d<f32x4>,
+}
+
+// Skin 2 m away but for the 16 columns on the right, its far red light 4 pixels wide.
+fn scene(arena: *mem.Arena) -> Scene
+{
+    let o = Scene{
+        s = &mem.alloc(arena, Settings, 1)[0],
+        taps = mem.alloc(arena, f32x4, MAX_TAPS),
+        work = mem.alloc(arena, u32, work_words(u32x2(WIDE, HIGH))),
+        material = gpu.texture2d(f32x4, WIDE, HIGH),
+        depth = gpu.texture2d(f32, WIDE, HIGH),
+        stbn = gpu.texture2d(f32, 32, 1024),
+        albedo = gpu.texture2d(f32x4, WIDE, HIGH),
+        light = gpu.texture2d(f32x4, WIDE, HIGH),
+        soft = gpu.texture2d(f32x4, WIDE, HIGH),
+        hdr = gpu.texture2d(f32x4, WIDE, HIGH),
+    };
+    let p = PRODUCTION;
+    make_taps(o.taps, &p);
+    slice(o.s, 1)[0] = {
+        size = u32x2(WIDE, HIGH),
+        scale = 4.0,                          // 2 mm wide: 4 pixels at 2 m
+        near = 0.1,
+        taps = MAX_TAPS,
+        widest = o.taps[MAX_TAPS - 1].w,
+        far = f32x4(p.far, 0.0),
+        ..
+    };
+    for (i in 0..len(o.work)) { o.work[i] = 1; }
+    o.work[0] = 0;
+    for (y in u32(0)..1024) { for (x in u32(0)..32) { store(o.stbn, u32x2(x, y), 0.0); } }
+    let skin_red = f32(data.NOT_METAL | data.SKIN | 19) / 65535.0;
+    for (y in u32(0)..HIGH)
+    {
+        for (x in u32(0)..WIDE)
+        {
+            let at = u32x2(x, y);
+            store(o.material, at, f32x4(select(x < 48, skin_red, 0.0), 0.0, 0.0, 0.0));
+            store(o.depth, at, 0.05);
+            store(o.albedo, at, f32x4(0.5, 0.5, 0.5, 1.0));
+            store(o.light, at, f32x4(9.0));   // (a frame before's)
+            store(o.soft, at, f32x4(9.0));
+        }
+    }
+    return o;
+}
+
+// `lit(x)`: light on the columns left of 24, at the skin's depth `deep` right of it.
+fn shine(o: *const Scene, dark: f32, deep: f32)
+{
+    for (y in u32(0)..HIGH)
+    {
+        for (x in u32(0)..WIDE)
+        {
+            let at = u32x2(x, y);
+            let e = select(x < 24, 1.0, dark);
+            if (x < 48)
+            {
+                store(o.light, at, f32x4(e, e, e, select(x < 24, 2.0, deep)));
+                store(o.hdr, at, f32x4(e * 0.5 + 0.25, e * 0.5 + 0.25, e * 0.5 + 0.25, 1.0));
+            }
+            else
+            {
+                store(o.hdr, at, f32x4(7.0, 7.0, 7.0, 1.0));
+            }
+        }
+    }
+}
+
+fn run(pool: *cpu.Pool, o: *const Scene)
+{
+    let n = o.work[0] * 256;
+    cpu.dispatch(
+        pool,
+        skin_across,
+        n,
+        o.s,
+        o.taps.ptr,
+        o.work.ptr,
+        o.material,
+        o.stbn,
+        o.light,
+        o.soft,
+    );
+    cpu.dispatch(
+        pool,
+        skin_down,
+        n,
+        o.s,
+        o.taps.ptr,
+        o.work.ptr,
+        o.material,
+        o.stbn,
+        o.albedo,
+        o.light,
+        o.soft,
+        o.hdr,
+    );
+}
+
+test "light spreads under skin only, reddest farthest, and none is lost"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    let o = scene(&arena);
+    cpu.dispatch(
+        &pool,
+        skin_find,
+        u32x2(4 * 256, 2),
+        o.s,
+        o.material,
+        o.depth,
+        o.work.ptr,
+        o.light,
+        o.soft,
+    );
+    // three of four columns of tiles have skin; the fourth is emptied, once
+    expect(o.work[0] == 6);
+    expect(load(o.light, u32x2(50, 9)).w == 0.0 && load(o.soft, u32x2(63, 31)).w == 0.0);
+    expect(load(o.light, u32x2(40, 9)).w == 9.0);
+    expect(o.work[TILES_AT + 8 + 3] == 0 && o.work[TILES_AT + 8 + 2] == 1);
+
+    // light everywhere alike stays as it is, at the skin's edge too
+    shine(&o, 1.0, 2.0);
+    run(&pool, &o);
+    for (x in u32(0)..48) { expect(abs(load(o.hdr, u32x2(x, 13)).x - 0.75) < 1.0e-3); }
+
+    // a shadow's edge: soft, red light goes farthest into the dark, and nothing is lost
+    shine(&o, 0.0, 2.0);
+    run(&pool, &o);
+    var sum: f32 = 0.0;
+    for (x in u32(0)..48) { sum += load(o.hdr, u32x2(x, 13)).x - 0.25; }
+    expect(abs(sum - 12.0) < 0.05);
+    let dark = load(o.hdr, u32x2(26, 13));
+    expect(dark.x > 0.3 && dark.x > dark.y + 0.02 && dark.y > dark.z);
+    expect(load(o.hdr, u32x2(2, 13)).x > 0.749);
+    expect(load(o.hdr, u32x2(50, 13)).x == 7.0);
+
+    // what lies 5 cm deeper is another thing: its edge stays sharp
+    shine(&o, 0.0, 2.05);
+    run(&pool, &o);
+    expect(abs(load(o.hdr, u32x2(24, 13)).x - 0.25) < 1.0e-3);
+    expect(abs(load(o.hdr, u32x2(23, 13)).x - 0.75) < 1.0e-3);
+
+    // farther away than its blur shows, it costs nothing
+    o.work[0] = 0;
+    for (y in u32(0)..HIGH) { for (x in u32(0)..WIDE) { store(o.depth, u32x2(x, y), 0.003); } }
+    cpu.dispatch(
+        &pool,
+        skin_find,
+        u32x2(4 * 256, 2),
+        o.s,
+        o.material,
+        o.depth,
+        o.work.ptr,
+        o.light,
+        o.soft,
+    );
+    expect(o.work[0] == 0);
 }
