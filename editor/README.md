@@ -337,6 +337,9 @@ duplicate or delete is one undo step.
   motor, and why a joint does nothing). `commands_joint.lane`: `set_component "joint"` for tools. The
   eye menu's Colliders draws hulls by their edges and joints too: lines to what each joins, a hinge's axle, red when it does
   nothing.
+- `panel_ragdoll.lane`: the Inspector's Ragdoll section (what it is made of, or why it has none).
+  `commands_ragdoll.lane`: `set_component "ragdoll"` for tools. The eye menu's Colliders draws its
+  parts in pink, except in Play.
 - `bones.lane`: the Inspector's Attachment section: Character puts the selected entity under a
   character, where it is; Bone puts it on one of its bones (the first time, at the bone itself).
   Tools: `set_parent` with `bone`.

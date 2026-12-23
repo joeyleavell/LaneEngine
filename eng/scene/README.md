@@ -242,6 +242,20 @@ scene.set_joint(&w, hinge, j);              // clamped; clear_joint takes it off
 - **Files.** `"joint": { "kind": "hinge", "to": "Frame", "low": -100, "high": 100 }`. Prefab
   overrides, snapshots, undo and duplicates treat it as they do a body.
 
+## Ragdolls
+
+A character that can fall as rigid bodies: `scene.set_ragdoll(&w, e, scene.Ragdoll{ .. })` on the entity
+its animator is on, or Add component, Ragdoll. The bodies are made from its skeleton
+([eng.ragdoll](../ragdoll/README.md)), so there is nothing to place.
+
+- **Fields:** `limp` (falls when Play starts; false: when the game says so), `mass`, `thickness`,
+  `looseness`, `strength` (these three times a person's), `stiffness` (how much of its strength brakes the
+  joints of one that is limp) and `friction`.
+- It needs a skeleton like a person's. The Inspector says when it finds none, and the eye menu's
+  Colliders draws the parts.
+- **Files.** `"ragdoll": { "limp": false, "mass": 110 }`. Prefab overrides, snapshots, undo and duplicates
+  treat it as they do a body.
+
 ## Sound emitters
 
 ```lane

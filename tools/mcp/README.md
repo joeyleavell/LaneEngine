@@ -143,6 +143,10 @@ in step.
   other entity's name; empty: the world), `low` and `high` (degrees about its Y axis; for distance
   metres, -1: as placed), `swing`, `speed` and `torque` (a hinge's motor), `collide`. `get_entity`
   gives its `problem` when it does nothing.
+- **Ragdolls:** the built-in component `"ragdoll"` on an entity with an animator lets that character
+  fall ([how](../../eng/scene/README.md#ragdolls)): fields `limp` (falls when Play starts), `mass`,
+  `thickness`, `looseness`, `strength`, `stiffness`, `friction`. `get_entity` gives its `problem` when
+  its skeleton is not a person's.
 - **Sound:** sound emitters are the built-in component `"sound"` of `set_component` and
   `remove_component`: fields `sound` (a `.wav` of the project, e.g.
   `assets/sounds/hum.wav`), `volume`, `pitch`, `loop`, `autoplay` (starts with Play),
