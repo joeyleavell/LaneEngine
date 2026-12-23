@@ -81,10 +81,26 @@ Where a brush set how many there are, the set's map holds for that tile in place
 `valley.tiles/x_z.NAME.density`. Single ones by hand are lines in `valley.placed`: `wood/oak 12.5 -7.25 90 1.2`
 (x, z, degrees, size). Both are written only when there are any.
 
+## Rivers and still water
+
+`water` of the file are up to 16 rivers and 16 bays, lakes or ponds ([eng.water](../water/README.md)):
+
+```json
+"water": {
+  "rivers": [{"name": "brook", "points": [[-240, 64, 60, 5], [-60, 62, 30, 7], [-56, 57, 30, 8]], "bed": 4}],
+  "still": [{"name": "bay", "level": 0, "outline": [[-900, 400], [900, 400], [900, 2000], [-900, 2000]]}]
+}
+```
+
+A river's bed is dug and painted again whenever the land is made from its numbers, as paths are. Tiles
+that were sculpted keep their heights, and get new beds dug into them; an old bed there stays until
+it is sculpted away. Trees do not grow in water; grass does, unless `bed` names a layer without any.
+`land.wet` is what to ask where water is.
+
 ## Files
 
 `valley.lterrain` is text a person or an agent can edit: extent, `shape` (seed, hills,
-mountains, cliffs, a level meadow), `layers`, `grasses`, `plants`, and `ways` (paths, laid again whenever the land is
+mountains, cliffs, a level meadow), `layers`, `grasses`, `plants`, `water`, and `ways` (paths, laid again whenever the land is
 shaped). Beside it, `valley.tiles/` holds `x_z.r16` and `x_z.paint` for tiles that were
 sculpted or painted by hand, and only for those: land made from numbers costs a kilobyte.
 
@@ -109,4 +125,4 @@ Rigid bodies rest on it, fall through its holes and wake when it is sculpted
 
 `lane test eng/terrain` (about 2 minutes) checks the collision against the same triangles in a
 plain level: rays, sweeps, overlaps, a walk up a slope and into a wall. `lane test
-eng/terrain/land` (some minutes) checks files, undo, ways, grass and trees.
+eng/terrain/land` (some minutes) checks files, undo, ways, grass, trees and water.

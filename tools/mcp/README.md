@@ -109,7 +109,10 @@ in step.
   `get_terrain`, whose `points` answer the ground's height, slope and material: place things with
   it. With `radius` they list the trees around them too. `raycast` hits the terrain and trunks
   (`"terrain": true, "plant": "wood/oak"`). A wood is one call: `set_terrain {"plants": [{"name", "spacing",
-  "on", "kinds": [{"model", "tints"}]}]}`. See
+  "on", "kinds": [{"model", "tints"}]}]}`. A stream is too:
+  `set_terrain {"rivers": [{"name": "brook", "bed": 4, "points": [[x, z, width], ...]}]}` lies on the ground and
+  digs its bed; with `[x, y, z, width]` you give the surface's height. `still` holds bays and ponds. `get_terrain`
+  with `points` tells the water's surface, depth and flow there. See
   [eng.terrain](../../eng/terrain/README.md).
 - **Collision:** `raycast` (a ray, or a sphere with `radius`, through the scene's
   colliders: entity, distance, point and normal, the first hit or `all` of them nearest

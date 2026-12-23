@@ -1,0 +1,53 @@
+# eng.water
+
+Rivers, streams, falls, bays and ponds on a terrain: what they are, the beds they dig, and what
+water there is at a place. [eng.terrain.land](../terrain/README.md#rivers-and-still-water) keeps them in the
+`.lterrain` file. Nothing draws them yet.
+
+```lane
+water.build(&arena, &desc, &field, 0.0);                // from rivers and outlines; again when they change
+let p = water.at_one(&w, time, place);                  // surface, depth, flow, slope, kind
+water.at_many(&w, time, places[..], points[..]);        // the same for many, to the bit
+if (water.near(&w, box_lo, box_hi)) { ... }             // cheap; false: no water in the box
+```
+
+## What one says
+
+A **river** is up to 64 points, each `x, y, z` of the surface and a width, going downstream; `y` never
+rises. A smooth line goes through them, so 10 to 30 m apart is enough, closer in bends. Two points
+close together with a drop between them are a **fall**. It digs its own bed and banks unless `dig` is
+false: for land that has them, or a quay of stone.
+
+**Still water** is a level and an outline of up to 128 points. Water is where the land is under the
+level, so the outline may reach under the shore, and the land draws the shoreline. It digs only
+when told to. With `deep` and without `dig`, that is the depth told in place of the land's: for a basin
+made of meshes.
+
+A river that ends in still water slows down before it.
+
+## Asking
+
+`at_many` only reads: no allocation, no lock, no scratch, so any number of threads may ask at once. A
+point's answer depends on the point, the time and the water, never on the points asked with it or on
+how many lanes the processor has, so a replay and a server get the same water. Where two waters lie
+over each other, the highest one answers. `time` is the simulation's; until there are waves it
+changes nothing.
+
+Depth is the land's height under the surface, looked up when asked: sculpting needs no call here.
+
+A grid finds the stretches of river near a point, and a 64 x 64 map of each outline tells most points
+inside or outside at once; only a cell that the outline cuts walks its edges.
+
+## Modules
+
+| File | |
+|---|---|
+| `water.lane` | `Desc` (rivers and stills as data) and `build`: the line, its slope and speed, the grid, the maps |
+| `query.lane` | `at_many`, `at_one`, `point_at` (in spmd code), `near` |
+| `search.lane` | The stretches of river near a point |
+| `lay.lane` | Digging beds and banks into a field, and painting them |
+
+## Tests
+
+`lane test eng/water` (half a minute): a river in its bed, over a fall and into a bay; many points at once
+against each alone; given depths; and one digest of every bit, the same at 4, 8, 16 and 64 lanes.
