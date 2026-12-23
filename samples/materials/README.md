@@ -4,7 +4,7 @@ The material system's sample library ([`eng/material`](../../eng/material/README
 [`docs/materials/PROPOSAL.md`](../../docs/materials/PROPOSAL.md)): a project whose one output is
 `build.dll("materials", "assets/shaders")`. The engine loads its working build and calls
 `lane_materials`, which registers seven volume materials and the fog injection stage that
-evaluates them.
+evaluates them, and two cloud materials with their kernels.
 
 | Definition | Case | What it shows |
 |---|---|---|
@@ -21,6 +21,11 @@ evaluates them.
 - [`volumes.lane`](assets/shaders/volumes.lane): the library's injection stage, the engine's
   steps (`eng.render.shaders.fog`) with a `switch` on each volume's case. The case is uniform
   (one volume at a time), so a volume runs only its own material's code.
+- [`clouds.lane`](assets/shaders/clouds.lane): two cloud materials, `rolls` (long parallel
+  clouds) and `thunderhead` (heaps that flicker from inside, and light the land through the
+  sky), and the two kernels that evaluate them. Open `scenes/clouds.lscene`, then Render
+  Settings > **Clouds**; or `lane-out\clouds\clouds.exe --shot x.ppm --kind cumulonimbus
+  --material thunderhead --sun -6,40 --ev 4 --view 1 --time 120.6`.
 - [`post.lane`](assets/shaders/post.lane): four post-process materials, each its own fragment
   stage: `haze` (after lighting: distance tints toward a color), `grade` (before tone mapping:
   exposure, contrast, saturation, tint), `vignette` and `fringe` (chromatic aberration), both

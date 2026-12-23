@@ -73,7 +73,9 @@ For the polished floor in Sponza itself, use `--polished --ssr` without `--showr
 ## Sky showcase
 
 Open [Sky](samples/sky/README.md): a lake valley under the physically based atmosphere,
-where turning the sun changes the sky, the haze, the ambient light and the reflections.
+where turning the sun changes the sky, the clouds, the haze, the ambient light and the
+reflections. `samples/clouds` takes pictures of every kind of cloud, times them and compares them
+with a slow reference ([Clouds](eng/render/README.md#clouds)).
 
 ## Showcase: Sponza at night
 

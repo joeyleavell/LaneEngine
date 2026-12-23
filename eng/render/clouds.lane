@@ -8,6 +8,7 @@
 
 import std.gpu;
 import std.str;
+import eng.material;
 import eng.render.data;
 import eng.render.shaders.clouds;
 import eng.render.shaders.sky;
@@ -43,6 +44,50 @@ pub struct CloudLayer
     detail: f32 = 1.0,        // how much its edges are cut up: 0 smooth
     wind: f32 = 8.0,          // meters a second
     wind_from: f32 = 250.0,   // degrees: 0 north (-z), 90 east (+x)
+    // A cloud material (eng.material) in place of the kind's own shapes: its definition's name
+    // (empty: none), its slot in the library (bind_cloud_materials; one the library does not
+    // have is not drawn) and the instance's parameters. The kind still has how it scatters.
+    material: u32 = 0,
+    material_name: [32]u8,
+    material_len: u32 = 0,
+    params: [24]u32,
+    params_known: bool = false,   // false: named only, its defaults once the library has it
+}
+
+pub fn cloud_material(y: *const CloudLayer) -> []const u8
+{
+    return y.material_name[0..y.material_len];
+}
+
+// Gives a layer definition `def`'s material with its defaults (null: none).
+pub fn use_cloud_material(y: *CloudLayer, def: *const material.Definition)
+{
+    y.material = 0;
+    y.material_len = 0;
+    for (k in 0..24) { y.params[k] = 0; }
+    y.params_known = def != null;
+    if (def == null) { return; }
+    let n = min(len(def.schema.name), u64(32));
+    for (k in 0..n) { y.material_name[k] = def.schema.name[k]; }
+    y.material_len = trunc(u32, n);
+    let i = material.instance(def);
+    y.material = i.slot;
+    y.params = i.params;
+}
+
+// The slots of the layers' materials in `lib` (null: none has one). Again after it reloads.
+pub fn bind_cloud_materials(layers: *[data.CLOUD_LAYERS]CloudLayer, lib: *const material.Library)
+{
+    for (k in 0..data.CLOUD_LAYERS)
+    {
+        let y = &layers[k];
+        y.material = 0;
+        if (y.material_len == 0 || lib == null) { continue; }
+        let def = material.definition(lib, .cloud, cloud_material(y));
+        if (def == null) { continue; }
+        y.material = def.slot;
+        if (!y.params_known) { use_cloud_material(y, def); }
+    }
 }
 
 pub fn same_cloud_layer(a: CloudLayer, b: CloudLayer) -> bool
@@ -55,23 +100,30 @@ pub fn same_cloud_layer(a: CloudLayer, b: CloudLayer) -> bool
         && a.size == b.size
         && a.detail == b.detail
         && a.wind == b.wind
-        && a.wind_from == b.wind_from;
+        && a.wind_from == b.wind_from
+        && str.equal(cloud_material(&a), cloud_material(&b))
+        && (a.material_len == 0 || same_words(a.params, b.params));
+}
+
+fn same_words(a: [24]u32, b: [24]u32) -> bool
+{
+    for (k in 0..24) { if (a[k] != b[k]) { return false; } }
+    return true;
 }
 
 // Every number in range.
 pub fn clamp_cloud_layer(y: CloudLayer) -> CloudLayer
 {
-    return {
-        kind = y.kind,
-        coverage = clamp(y.coverage, 0.0, 1.0),
-        density = clamp(y.density, 0.0, 20.0),
-        base = clamp(y.base, 0.0, 20000.0),
-        thickness = clamp(y.thickness, 20.0, 15000.0),
-        size = clamp(y.size, 0.1, 10.0),
-        detail = clamp(y.detail, 0.0, 2.0),
-        wind = clamp(y.wind, 0.0, 200.0),
-        wind_from = clamp(y.wind_from, -360.0, 360.0),
-    };
+    var o = y;
+    o.coverage = clamp(y.coverage, 0.0, 1.0);
+    o.density = clamp(y.density, 0.0, 20.0);
+    o.base = clamp(y.base, 0.0, 20000.0);
+    o.thickness = clamp(y.thickness, 20.0, 15000.0);
+    o.size = clamp(y.size, 0.1, 10.0);
+    o.detail = clamp(y.detail, 0.0, 2.0);
+    o.wind = clamp(y.wind, 0.0, 200.0);
+    o.wind_from = clamp(y.wind_from, -360.0, 360.0);
+    return o;
 }
 
 // Whole skies.
@@ -448,6 +500,10 @@ struct CloudState
     wrap: u32,
     kernels: [8]gpu.Pipeline,   // bake, shrink, volume, roof, shadow, ambient, march, resolve
     draw: gpu.Pipeline,
+    // A material library's march and light (set_cloud_stage), and each slot's case in them.
+    custom: [2]gpu.Pipeline,
+    cases: [16]u32,
+    changed: bool,   // since the light was made
 }
 
 fn cloud_image(
@@ -610,25 +666,67 @@ fn make_clouds(r: *Renderer) -> bool
     return true;
 }
 
-fn cloud_slabs(l: *const FrameLighting) -> u32
+// Whether a layer is drawn; its material's case in the library's kernels (0: the kind's own).
+fn cloud_drawn(y: *const CloudLayer, cases: *const [16]u32) -> (bool, u32)
 {
-    var n: u32 = 0;
-    for (k in 0..data.CLOUD_LAYERS)
-    {
-        let kind = l.clouds[k].kind;
-        if (kind != .none && !cloud_recipe(kind).sheet) { n += 1; }
-    }
-    return n;
+    let there = y.kind != .none && y.coverage > 0.0 && y.density > 0.0;
+    if (y.material_len == 0) { return (there, 0); }
+    let case_ = select(y.material < 16, cases[y.material & 15], u32(0));
+    return (there && case_ > 0, case_);
 }
 
-fn has_clouds(l: *const FrameLighting) -> bool
+// The layers drawn, and how many of them are marched.
+fn count_clouds(l: *const FrameLighting, cases: *const [16]u32) -> (u32, u32)
 {
+    var n: u32 = 0;
+    var slabs: u32 = 0;
     for (k in 0..data.CLOUD_LAYERS)
     {
         let y = &l.clouds[k];
-        if (y.kind != .none && y.coverage > 0.0 && y.density > 0.0) { return true; }
+        let (there, case_) = cloud_drawn(y, cases);
+        if (!there) { continue; }
+        n += 1;
+        if (case_ > 0 || !cloud_recipe(y.kind).sheet) { slabs += 1; }
     }
-    return false;
+    return (n, slabs);
+}
+
+// The cloud kernels of a material library (eng.material.cloud_kernels) in place of the ones
+// before, or none if it has no clouds (null: no library). False, keeping the ones before, when
+// they do not make pipelines.
+pub fn set_cloud_stage(r: *Renderer, lib: *const material.Library) -> bool
+{
+    let x = &r.clouds;
+    var made: [2]gpu.Pipeline = [{ handle = 0 }, { handle = 0 }];
+    let any_ = lib != null && len(lib.cloud_code[0]) > 0 && len(lib.cloud_code[1]) > 0;
+    if (any_)
+    {
+        for (k in 0..2)
+        {
+            let (p, e) = gpu.create_compute_pipeline(
+                r.dev,
+                { code = lib.cloud_code[k], info = lib.cloud_info[k], .. },
+            );
+            if (!ok(r.dev, e, "cloud material"))
+            {
+                if (k == 1) { gpu.destroy_pipeline(r.dev, made[0]); }
+                return false;
+            }
+            made[k] = p;
+        }
+        x.cases = material.cloud_cases(lib);
+    }
+    else
+    {
+        for (k in 0..16) { x.cases[k] = 0; }
+    }
+    for (k in 0..2)
+    {
+        retire_pipeline(r, x.custom[k]);
+        x.custom[k] = made[k];
+    }
+    x.changed = true;
+    return true;
 }
 
 // Whether this frame has clouds; what they need made, for its size and quality.
@@ -636,14 +734,15 @@ fn ensure_clouds(r: *Renderer) -> bool
 {
     let x = &r.clouds;
     let l = &r.lighting;
-    if (!l.allow_clouds || l.sky_mode != .atmosphere || !has_clouds(l) || x.failed)
+    let (count, deep) = count_clouds(l, &x.cases);
+    if (!l.allow_clouds || l.sky_mode != .atmosphere || count == 0 || x.failed)
     {
         x.valid = false;
         x.lit = false;
         return false;
     }
     if (!x.ready && !make_clouds(r)) { return false; }
-    let slabs = max(cloud_slabs(l), u32(1));
+    let slabs = max(deep, u32(1));
     if (slabs != x.slabs || l.cloud_light != x.side)
     {
         if (x.slabs > 0) { wait(r, r.submitted); gpu.destroy_image(r.dev, x.volume); }
@@ -720,7 +819,8 @@ fn step_clouds(r: *Renderer, l: *data.LightingHeader, camera: f32x3, seconds: f3
     for (k in u32(0)..data.CLOUD_LAYERS)
     {
         let y = &q.clouds[k];
-        if (y.kind == .none || y.coverage <= 0.0 || y.density <= 0.0) { continue; }
+        let (there, _) = cloud_drawn(y, &x.cases);
+        if (!there) { continue; }
         var i = n;
         while (i > 0 && q.clouds[order[i - 1]].base > y.base) { order[i] = order[i - 1]; i -= 1; }
         order[i] = k;
@@ -732,6 +832,8 @@ fn step_clouds(r: *Renderer, l: *data.LightingHeader, camera: f32x3, seconds: f3
         let k = order[i];
         let y = &q.clouds[k];
         let v = cloud_recipe(y.kind);
+        let (_, case_) = cloud_drawn(y, &x.cases);
+        let flat = v.sheet && case_ == 0;
         let side = data.CLOUD_TILE * clamp(y.size, 0.05, 20.0);
         let thick = max(y.thickness, 10.0);
         let a = y.wind_from * 0.01745329252;
@@ -749,7 +851,7 @@ fn step_clouds(r: *Renderer, l: *data.LightingHeader, camera: f32x3, seconds: f3
                 part(camera.x / side - x.drift[k].x + own),
                 part(camera.z / side - x.drift[k].y + own * 1.7),
                 1.0 / side,
-                select(v.sheet, f32(-1.0), f32(slab)),
+                select(flat, f32(-1.0), f32(slab)),
             ),
             span = f32x4(y.base, thick, v.extinction * y.density, 1.0 / thick),
             field = v.field,
@@ -757,20 +859,20 @@ fn step_clouds(r: *Renderer, l: *data.LightingHeader, camera: f32x3, seconds: f3
             carve = v.carve * f32x4(1.0, clamp(y.detail, 0.0, 4.0), 1.0, 1.0),
             rise = v.rise * f32x4(1.0, 1.0, 1.0 / side, 1.0),
             churn = f32x4(part(boil), part(-boil * 0.7), part(boil * 0.4), part(boil * 5.0)),
-            phase = v.phase,
-            step = f32x4(blow.x * dt, 0.0, blow.y * dt, 0.0),
-            material = u32x4(0),
-            params = undefined,
+            phase = f32x4(v.phase.x, v.phase.y, v.phase.z, y.density),
+            step = f32x4(blow.x * dt, 0.0, blow.y * dt, y.coverage),
+            material = u32x4(case_, 0, 0, 0),
+            params = y.params,
         };
-        for (j in 0..24) { c.layers[i].params[j] = 0; }
-        if (!v.sheet) { slab += 1; }
+        if (!flat) { slab += 1; }
     }
     x.clock = seconds;
     let eye = max(camera.y - q.sea_level, 0.0);
     let far = 60000.0;
     let pixel = length((l.inv_view_proj * f32x4(0.0, 2.0 / f32(r.height), 0.0, 0.0)).xyz);
     let turned = dot(x.now.sun.xyz, r.sun_toward) < 0.9997;
-    let other = !same_clouds(&c, &x.now, n);
+    let other = x.changed || !same_clouds(&c, &x.now, n);
+    x.changed = false;
     if (other) { x.valid = false; }   // (what was kept is of clouds that are gone)
     x.fresh = !x.lit || turned || other;
     let tiles = (x.side / 8) * (x.side / 8);
@@ -794,7 +896,12 @@ fn step_clouds(r: *Renderer, l: *data.LightingHeader, camera: f32x3, seconds: f3
         gpu.texture(x.noise[3]),
     );
     c.maps = u32x4(gpu.texture(x.volume), gpu.texture(r.stbn), x.wrap, x.scale);
-    c.more = u32x4(gpu.texture(x.roofs), 0, 0, 0);
+    c.more = u32x4(
+        gpu.texture(x.roofs),
+        bitcast(u32, seconds),
+        bitcast(u32, data.SKY_SCALE / max(brightest(r.sun_color), 1.0e-6)),
+        0,
+    );
     let band = tiles / LIGHT_FRAMES;
     let strip = places / PANORAMA_FRAMES;
     c.refresh = select(
@@ -824,6 +931,10 @@ fn same_clouds(a: *const data.Clouds, b: *const data.Clouds, n: u32) -> bool
             || !same4(x.form, y.form)
             || !same4(x.carve, y.carve)
             || !same4(x.rise, y.rise)
+            || !same4(x.phase, y.phase)
+            || x.step.w != y.step.w
+            || x.material.x != y.material.x
+            || (x.material.x != 0 && !same_words(x.params, y.params))
             || x.place.z != y.place.z)
         {
             return false;
@@ -911,10 +1022,20 @@ fn bake_clouds(r: *Renderer, cmd: gpu.CommandBuffer)
     }
 }
 
+// The march (0) or the light (1): the library's in a sky that has a material of it.
+fn cloud_kernel(x: *const CloudState, which: u32) -> gpu.Pipeline
+{
+    for (k in 0..x.now.count.x)
+    {
+        if (x.now.layers[k].material.x != 0) { return x.custom[which]; }
+    }
+    return x.kernels[select(which == 0, u32(6), u32(2))];
+}
+
 fn march_job(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer, job: clouds.Job, groups: u32x2)
 {
     let x = &r.clouds;
-    gpu.bind_pipeline(r.dev, cmd, x.kernels[6]);
+    gpu.bind_pipeline(r.dev, cmd, cloud_kernel(x, 0));
     var push = gpu.push_constants(
         clouds.march,
         cloud_part(up),
@@ -947,10 +1068,10 @@ fn record_cloud_light(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer)
         x.texels.size = 0;
     }
     let c = cloud_part(up);
+    let (_, slabs) = count_clouds(&r.lighting, &x.cases);
     let old = select(x.lit, gpu.Layout.read, gpu.Layout.discard);
-    let slabs = cloud_slabs(&r.lighting);
     sky_barrier(r, cmd, x.volume, old, .general);
-    gpu.bind_pipeline(r.dev, cmd, x.kernels[2]);
+    gpu.bind_pipeline(r.dev, cmd, cloud_kernel(x, 1));
     var a = gpu.push_constants(clouds.volume, c, bitcast(rwtex3d<f32x2>, gpu.texture(x.volume)));
     gpu.push(r.dev, cmd, a[..]);
     if (slabs > 0) { gpu.dispatch(r.dev, cmd, x.now.refresh.y, VOLUME_DEEP, slabs); }
@@ -1117,18 +1238,31 @@ test "whole skies are told apart, and one changed number makes them custom"
 
 test "clouds take a sky and a layer to be there, and quality can refuse them"
 {
+    var cases: [16]u32 = undefined;
+    for (k in 0..16) { cases[k] = 0; }
     var l = Lighting{ .. };
     let none = combine(l, quality_preset(.high));
-    expect(none.allow_clouds && !has_clouds(&none) && cloud_slabs(&none) == 0);
+    let (n0, _) = count_clouds(&none, &cases);
+    expect(none.allow_clouds && n0 == 0);
     l.clouds = cloud_sky(.layered);
     let some = combine(l, quality_preset(.high));
-    expect(has_clouds(&some) && cloud_slabs(&some) == 2);
+    let (n1, s1) = count_clouds(&some, &cases);
+    expect(n1 == 3 && s1 == 2);
     var q = quality_preset(.low);
     q.allow_clouds = false;
     expect(!combine(l, q).allow_clouds);
+    // a material makes a sheet deep; without the library's case for it, it is not drawn
+    l.clouds[2].material_len = 1;
+    l.clouds[2].material = 3;
+    let named = combine(l, quality_preset(.high));
+    let (n2, s2) = count_clouds(&named, &cases);
+    cases[3] = 7;
+    let (n3, s3) = count_clouds(&named, &cases);
+    expect(n2 == 2 && s2 == 2 && n3 == 3 && s3 == 3);
     l.clouds[0].coverage = 0.0;
     l.clouds[1].density = 0.0;
     l.clouds[2].kind = .none;
     let gone = combine(l, quality_preset(.high));
-    expect(!has_clouds(&gone));
+    let (n4, _) = count_clouds(&gone, &cases);
+    expect(n4 == 0);
 }

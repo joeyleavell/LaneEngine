@@ -1239,8 +1239,15 @@ volume, standing still), in levels of 255, fair sky at 1080p:
 | One frame after a cut | 4.4 | 2.9 | 1.9 |
 | From frame to frame, at rest | 0.08 | 0.08 | 0.07 |
 
+A layer can have a **cloud material** instead of its kind's shapes: a function in a project's
+library that returns density, color and light of its own, edited while the editor runs
+([eng.material](../material/README.md#libraries), `set_cloud_stage`). In the stratocumulus' place
+`rolls` of samples/materials costs 0.27, 0.28 and 0.30 ms at Low, Medium and High, against its
+0.29, 0.31 and 0.34; `thunderhead`, 8.5 km deep, 0.34, 0.39 and 0.45.
+
 Known limits: a layer's pattern repeats (33 km times its size), which shows from high up in small
-sizes. Flying through clouds works but is neither tuned nor measured. Shadows are as fine as the
+sizes, and near the horizon a deck's far side is a little grainy. For a few frames after a cut
+edges are blocky. Flying through clouds works but is neither tuned nor measured. Shadows are as fine as the
 map, 64 m times the size. A layer shades only what is under the lowest one, and the panorama is
 seen from the ground. The moon does not light clouds, since there is none.
 

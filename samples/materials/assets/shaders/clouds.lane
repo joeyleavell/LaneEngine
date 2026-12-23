@@ -1,0 +1,210 @@
+// The library's cloud materials, and the two kernels that evaluate them: the engine's own
+// (eng.render.shaders.clouds, march and volume) with a switch on each layer's case. A layer's
+// case is uniform, so a layer runs only its own material's code.
+
+import std.gpu;
+import eng.material;
+import eng.render.data;
+import eng.render.shaders.clouds;
+
+// --- Rolls: long parallel clouds across the sky, as behind a cold front --------
+
+pub struct Rolls
+{
+    @range(1.0, 24.0) @label("Rolls") @tooltip("Across the layer's 33 km") rolls: f32 = 9.0,
+    @range(0.0, 1.0) @label("Waviness") wave: f32 = 0.35,
+    @range(0.0, 1.0) @label("Raggedness") ragged: f32 = 0.5,
+    @color @label("Color") color: f32x3,
+}
+
+pub fn rolls_defaults() -> Rolls { return Rolls{ color = f32x3(1.0), .. }; }
+
+pub spmd fn rolls(
+    i: varying material.CloudInput,
+    p: uniform Rolls,
+    n: uniform material.CloudNoise,
+) -> varying material.CloudOutput
+{
+    // (a whole number of them, so the tile still repeats)
+    let w = sample_lod(n.weather, n.smp, i.place, max(i.lod - 6.0, 0.0));
+    let turn = i.place.y * round(p.rolls) + (w.x - 0.5) * p.wave;
+    let wide = 0.5 + 0.5 * cos(turn * 6.28318531);
+    // round: narrower above and below its middle
+    let h = i.height * 2.0 - 1.0;
+    let whole = wide - 1.0 + i.coverage + (w.y - 0.5) * 0.6 * p.ragged - h * h * 0.5;
+    var density = 0.0;
+    if (whole > 0.0)
+    {
+        let from = f32x3(i.place.x, i.place.y, i.altitude / i.side);
+        let s = sample_lod(n.shape, n.smp, from * 8.0, max(i.lod - 5.0, 0.0));
+        let d = sample_lod(n.detail, n.smp, from * 64.0, max(i.lod - 4.0, 0.0));
+        let cut = (1.0 - s.x) * 0.7 + (1.0 - d.x) * 0.25;
+        density = clamp((whole - cut * p.ragged) * 4.0, 0.0, 1.0);
+    }
+    return {
+        extinction = density * 0.06,
+        gap = max(-whole, 0.0),
+        albedo = p.color,
+        emission = f32x3(0.0),
+    };
+}
+
+// --- Thunderhead: heaps that flicker from inside -------------------------------
+
+pub struct Thunderhead
+{
+    @range(0.0, 1.0) @label("Raggedness") ragged: f32 = 0.6,
+    @range(0.0, 4.0) @label("Flashes a second") rate: f32 = 0.4,
+    @range(0.0, 200.0) @label("Flash brightness") @tooltip(
+        "Nits for each meter of cloud",
+    ) flash: f32 = 40.0,
+    @color @label("Flash color") color: f32x3,
+}
+
+const CELLS: f32 = 12.0;
+
+spmd fn chance(cell: varying f32x2, k: varying f32) -> varying f32
+{
+    let x = sin(cell.x * 12.9898 + cell.y * 78.233 + k * 37.719) * 4375.5453;
+    return x - floor(x);
+}
+
+pub fn thunderhead_defaults() -> Thunderhead
+{
+    return Thunderhead{ color = f32x3(0.62, 0.7, 1.0), .. };
+}
+
+pub spmd fn thunderhead(
+    i: varying material.CloudInput,
+    p: uniform Thunderhead,
+    n: uniform material.CloudNoise,
+) -> varying material.CloudOutput
+{
+    let w = sample_lod(n.weather, n.smp, i.place, max(i.lod - 6.0, 0.0));
+    let whole = (w.x - 1.0 + i.coverage) * 2.2 - i.height * i.height * 0.5;
+    var density = 0.0;
+    if (whole > 0.0)
+    {
+        let from = f32x3(i.place.x, i.place.y, i.altitude / i.side);
+        let s = sample_lod(n.shape, n.smp, from * 8.0, max(i.lod - 5.0, 0.0));
+        let d = sample_lod(n.detail, n.smp, from * 64.0, max(i.lod - 4.0, 0.0));
+        let base = clamp(i.height * 12.0, 0.0, 1.0) * clamp((1.0 - i.height) * 8.0, 0.0, 1.0);
+        density = clamp(
+            (whole * base - ((1.0 - s.x) * 0.8 + (1.0 - d.x) * 0.25) * p.ragged) * 3.0,
+            0.0,
+            1.0,
+        );
+    }
+    // Each cell of the tile has its own flashes, every one somewhere else in the cell: bright at
+    // once and gone in a third of a second. (Whole cells to a tile, so it still repeats.)
+    let q = (i.place - f32x2(floor(i.place.x), floor(i.place.y))) * CELLS;
+    let cell = f32x2(floor(q.x), floor(q.y));
+    let beat = i.time * p.rate + chance(cell, 0.0);
+    let k = floor(beat) % 512.0;
+    let since = (beat - floor(beat)) / max(p.rate, 0.001);
+    let at = f32x2(chance(cell, k + 1.0), chance(cell, k + 600.0)) * 0.6 + 0.2;
+    let near = (q - cell - at) * (i.side / (CELLS * 1200.0));
+    let light = exp(-dot(near, near)) * exp(-since * 9.0) * p.flash;
+    return {
+        extinction = density * 0.08,
+        gap = max(-whole, 0.0),
+        albedo = f32x3(1.0),
+        emission = p.color * (light * density),
+    };
+}
+
+// --- The kernels -----------------------------------------------------------------
+
+spmd fn cloud_at(
+    c: uniform *const data.Clouds,
+    k: uniform u32,
+    n: uniform material.CloudNoise,
+    i: varying material.CloudInput,
+) -> varying material.CloudOutput
+{
+    switch (c.layers[k].material.x)
+    {
+        case 1: { return clouds.custom(c, k, rolls(i, clouds.params(Rolls, c, k), n)); }
+        case 2:
+        {
+            return clouds.custom(c, k, thunderhead(i, clouds.params(Thunderhead, c, k), n));
+        }
+        default: { return clouds.standard(c.layers[k], n, i); }
+    }
+}
+
+// eng.render.shaders.clouds' `march`: its parameters and its groups.
+pub kernel cloud_march(
+    c: *const data.Clouds,
+    s: *const data.Sky,
+    l: *const data.LightingHeader,
+    sky_light: []const f32x4,
+    view: tex2d<f32x4>,
+    trans: tex2d<f32x4>,
+    smp: sampler,
+    job: clouds.Job,
+) grid(2) group(64, 1)
+{
+    let p = clouds.texel(c, job, u32x3(group_id.x, group_id.y, 0), local_id.x);
+    let n = clouds.noise(c);
+    var r = clouds.begin(c, s, l, job, p);
+    if (any(r.on))
+    {
+        for (k in u32(0)..c.count.x)
+        {
+            let y = c.layers[k];
+            if (y.place.w < 0.0)
+            {
+                r = clouds.cross(c, s, trans, smp, sky_light, y, n, r);
+            }
+            else
+            {
+                var m = clouds.enter(c, s, trans, smp, y, r);
+                var i: u32 = 0;
+                while (i < c.frame.w && any(m.go))
+                {
+                    if (m.go)
+                    {
+                        let sm = clouds.at(c, y, r, m);
+                        let o = cloud_at(c, k, n, sm.point);
+                        var near = 0.0;
+                        if (o.extinction > 0.0)
+                        {
+                            let to = clouds.toward(c, y, sm.point, clouds.NEAR_TAP * 0.5);
+                            near = cloud_at(c, k, n, to).extinction;
+                        }
+                        r = clouds.add(c, y, sky_light, r, m, sm, o, near);
+                        m = clouds.next(c, r, m, sm, o);
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+    let (seen, depth) = clouds.finish(c, s, l, sky_light, view, trans, smp, r);
+    clouds.emit(job, p, seen, depth);
+}
+
+// eng.render.shaders.clouds' `volume`: the light through each layer.
+pub kernel cloud_light(c: *const data.Clouds, dst: rwtex3d<f32x2>) grid(3) group(64, 1, 1)
+{
+    let texel = clouds.volume_texel(c, group_id, local_id.x);
+    let which = clouds.slab_layer(c, group_id.z);
+    let y = c.layers[which];
+    let n = clouds.noise(c);
+    let i = clouds.volume_point(c, y, texel);
+    var tau = f32x2(0.0);
+    let a = clouds.path(c, y, i, false);
+    for (k in u32(0)..clouds.TOWARD)
+    {
+        let (p, ds) = clouds.along(y, i, a, k, clouds.TOWARD);
+        tau.x += cloud_at(c, which, n, p).extinction * ds;
+    }
+    let b = clouds.path(c, y, i, true);
+    for (k in u32(0)..clouds.UPWARD)
+    {
+        let (p, ds) = clouds.along(y, i, b, k, clouds.UPWARD);
+        tau.y += cloud_at(c, which, n, p).extinction * ds;
+    }
+    clouds.keep_volume(c, dst, which, texel, i, tau);
+}

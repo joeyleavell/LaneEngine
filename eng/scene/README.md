@@ -108,6 +108,11 @@ Fog fields are optional. Missing `fog_density` defaults to zero (off).
 `fog_albedo` uses normalized sRGB channels like `ambient`. See
 [Volumetric fog](../render/README.md#volumetric-fog) for units and filtering.
 
+`clouds` is the name of a whole sky (`"fair"`, `"storm"`...) or a list of up to four layers,
+`{"kind": "cumulus", "coverage": 0.4, ...}`, whose missing members are what the kind usually has;
+files without it have none. A layer's `material` names a cloud material of the project's library,
+with its parameters as a fog volume's. See [Clouds](../render/README.md#clouds).
+
 ## Local fog volumes
 
 An entity can have a `fog` object alongside a mesh or light. The scene holds up

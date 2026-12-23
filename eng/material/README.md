@@ -17,8 +17,9 @@ and LOD); the 128-byte rows are for them, in Phase 4.
 | The Volume domain: `VolumeInput`, `VolumeOutput`, `Noise`, `perlin_worley`, `smoothstep` | `volume.lane` |
 | The Post Process domain: `Payload`, `payload`, `post_pixel` | `post.lane` |
 | The Surface domain: `SurfaceInput`, `SurfaceOutput`, `surface_defaults`, `sample_texture` | `surface.lane` |
+| The Cloud domain: `CloudInput`, `CloudOutput`, `CloudNoise` | `cloud.lane` |
 | The Particle domain: `Particle`, `ParticleInput`, `ShadeInput`, `ShadeOutput` | `particle.lane` |
-| Libraries: `Library`, `budgets`, `particle`, `particle_step`, `volume`, `volume_stage`, `definition`, `volume_cases`; instances (`instance`, `set_floats`); loading (`Loaded`, `load_current`, `load_library`, `load_entry`) | `library.lane` |
+| Libraries: `Library`, `budgets`, `particle`, `particle_step`, `volume`, `volume_stage`, `cloud`, `cloud_kernels`, `definition`, `volume_cases`, `cloud_cases`; instances (`instance`, `set_floats`); loading (`Loaded`, `load_current`, `load_library`, `load_entry`) | `library.lane` |
 
 ## Parameters
 
@@ -49,8 +50,8 @@ refuses anything else and says why (`Schema.why`).
 ## The registry
 
 Each domain has a fixed array of slots (`HARD`: 32 surface, 16 geometry programs, 16 volume,
-32 post, 32 particle). A project's `Budgets` say how many it may use (defaults 16, 8, 8, 16, 16). Slot 0 of each
-domain is the engine's: Standard Surface (opaque and masked, rigid), Standard Volume, Standard Particle; geometry
+32 post, 32 particle, 16 cloud). A project's `Budgets` say how many it may use (defaults 16, 8, 8, 16, 16, 8). Slot 0 of each
+domain is the engine's: Standard Surface (opaque and masked, rigid), Standard Volume, Standard Particle, the engine's kinds of cloud; geometry
 programs 0 and 1 are `rigid` and `rigid_masked`.
 
 - `register(&r, name, features)` gives a definition the slot it had (a reload: same slot,
@@ -60,15 +61,15 @@ programs 0 and 1 are `rigid` and `rigid_masked`.
 - `pipelines(&r)` is the proposal's formula for what the registered set costs:
   `Σ surface coverage modes + geometry programs × depth classes + volume injection (1, or 2
   with a custom volume) + post definitions + particle step and shade (2, or 4 with a custom
-  definition)`. `worst_case(budgets, editor)` is the same at full
-  budgets: 78 pipelines at the defaults in the editor, 150 at `HARD`, plus the engine's 41
+  definition) + cloud march and light (2, with a custom cloud)`. `worst_case(budgets, editor)` is the same at full
+  budgets: 80 pipelines at the defaults in the editor, 152 at `HARD`, plus the engine's 41
   (`ENGINE_PIPELINES`).
 
 ## Libraries
 
 A project's definitions are a material library: `build.dll("materials", "assets/shaders")` in
 its `project.lane`, whose root exports `@export pub fn lane_materials(lib: *material.Library)`.
-[`samples/materials`](../../samples/materials/README.md) is one, with seven volume materials.
+[`samples/materials`](../../samples/materials/README.md) is one, with seven volume and two cloud materials.
 
 ```lane
 @export pub fn lane_materials(lib: *material.Library)
@@ -90,6 +91,16 @@ its `project.lane`, whose root exports `@export pub fn lane_materials(lib: *mate
   ParticleInput, v: uniform T) -> varying Particle`, run after the built-in motion and look in the
   library's own step kernel ([eng.particles](../particles/README.md#custom-updates)). Its shade
   function is typed but not drawn yet ([design](../../docs/particles/DESIGN.md)).
+- **A cloud material** is the shape of a layer of the atmosphere's clouds: a parameter struct and
+  an `spmd fn (i: varying CloudInput, p: uniform T, n: uniform CloudNoise) -> varying
+  CloudOutput`, which returns the extinction, albedo and light of its own at a place in the
+  layer's tile. The library has two kernels, the engine's steps (`eng.render.shaders.clouds`,
+  `march` and `volume`) with a `switch` on each layer's case; `material.cloud(T, lib, name,
+  defaults, case)` and `material.cloud_kernels` register them, and hosts make them with
+  `render.set_cloud_stage`. The renderer keeps the light, the shadows, the air in front and the
+  accumulation. It runs at every step of every ray: compose the baked noise, compute none, and
+  repeat with `place` after 1. A layer names its material (`render.CloudLayer.material_name`) and
+  saves like a fog volume's.
 - **Instances** of volume materials are a slot and 96 parameter bytes on the CPU (`Instance`,
   a fog component's `material` and `params`), copied into the frame's fog volume records: at
   most 32 volumes a frame, so they need no GPU table and no update queue.
