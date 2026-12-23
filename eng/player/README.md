@@ -31,7 +31,7 @@ breach.exe --join LINK [--name Ann] [--net good|poor|terrible]
 - **Everyone needs the same build** of the game and the same scene; others are told so.
 - **On your own network** the link works as printed. Windows may ask whether to allow the program; nothing here changes the firewall.
 - **From the internet** put your public address in the link, and have your router forward the UDP port (27960) to this PC. There is no relay server.
-- **Anyone with the link can join.** The link stays the same from run to run. For a new one, move `%APPDATA%\LaneEngine\server.key` away. Give that file to nobody: whoever has it can pass for your server.
+- **Anyone with the link can join.** The link stays the same from run to run. For a new one, press New Join Link in the editor's Players menu, or move `%APPDATA%\LaneEngine\server.key` away; the old links then stop working. A server that is already running keeps its link until it is started again. Players can be kicked in the editor's Play, not yet on a `--server`. Give that file to nobody: whoever has it can pass for your server.
 
  `--join` with `--ticks N --patrol` plays without a window. `--net-lag`, `--net-jitter` (ms) and `--net-loss` (percent) make a line of your own. A player whose game ends, or who cannot join, is told why on screen and in the console. The editor can start such a window itself: Players > Open Another Window.
 

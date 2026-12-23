@@ -63,6 +63,7 @@ lane://203.0.113.5:27960/<43 characters>
 - **Every packet is sealed** with AES-256-GCM. Its number is the cipher's nonce, so `stamp` must never give a number twice with the same keys.
 - **A packet counts only once it opens.** One that was copied, altered or sent in someone's name changes nothing, not even its player's allowance. One that opens and still makes no sense ends that player's line.
 - **Lines within the process** (`tie_seat`) are not sealed, and such packets are never sent to a socket or taken from one.
+- **Throwing someone out:** `kick_seat` ends a player's line, tells them, and gives their address no seat until the next `make_server`. Everyone behind one router has the same address, so others there cannot join either; those who play already stay. On this PC nobody is kept out. An address is easy to change, so `change_key` is the way to keep someone out for good: links with the old key stop working.
 - **Cost on this PC:** 0.9 µs to seal a full packet, 0.8 ms for the server to let someone in. It does at most two of those a step.
 - **Against floods:** junk is thrown away at a glance, up to 4,096 packets a step besides the 512 worth working on. One address gets two seats at a time that nobody has played from yet, and one try with a wrong key a second. Nothing but the answer is sent to a client before it has shown to have the keys.
 - **Tests:** [tests_crypto.lane](tests_crypto.lane) has the published values of RFC 7748 and Noise; [tests_attack.lane](tests_attack.lane) has what an attacker can send.

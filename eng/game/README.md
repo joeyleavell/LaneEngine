@@ -105,6 +105,8 @@ With `session.online = make_online(arena)`, set before `begin`:
 |---|---|
 | `set_conditions` | The fake network on the players here, at any time. A perfect one is no line at all: the state arrives within the step |
 | `listen(port, network, key_file)` | Others may join over UDP, from this PC or with `network` from others; returns the join link. The server's key is the user's own, `%APPDATA%\LaneEngine\server.key` ([keys.lane](keys.lane)), unless a file is given. Call `attend` once a frame, paused or not |
+| `kick(seat)` | Throws out a player who joined from elsewhere. They read why, and their address cannot join until the next `begin` (on this PC it can). The game only sees them leave. This is for hosts: a game has no way to ask for it yet |
+| `new_link(key_file)` | While listening: a new server key, in the file too. Links given out before stop working, and who plays already goes on |
 | `join(link, name)` | This session plays on a server elsewhere. On this PC the address alone does. `standing` and `parted` say how it goes; run the clock with `clock_skew` |
 | `seat_state`, `line_stats` | Who sits where, their ping, loss, rates and late commands |
 | `finish` | At the end of Play: the others are told, and the port closes |

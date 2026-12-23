@@ -335,7 +335,7 @@ What differs from the text above:
 - **The key is not beside the game,** since a game's folder gets zipped and given away.
 - **A seated player cannot be pushed out** by another join from their address. A player whose program crashed can come back from the same address once the old seat has timed out, after 5 s.
 - **A join packet that someone copied** can hold a free seat for 5 s while its cookie is good (at most 20 s). Nobody can play on it, and nobody is told of it.
-- **A host cannot throw a player out,** and a new link means moving the key file away. Whoever has the link can fill the seats.
+- **Kicking and new links** came after the milestone: the editor's Players menu has Kick and New Join Link. A `--server` without a window has neither yet. Whoever has the link can still fill the seats.
 - **On one PC the address is enough,** because server and player share the user's key file.
 
 **Left out:** IPv6, names instead of addresses in links, matchmaking, accounts, a server browser, anti-cheat, relays, voice, text chat, and carrying a match over when the host leaves.
