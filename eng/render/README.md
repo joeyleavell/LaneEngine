@@ -628,6 +628,25 @@ of the sky. One pixel of four is looked into; the others take what it found if t
 
 Drawing is half of it, and grows with the pixels hair covers.
 
+**Fur** (`HairPiece.style = render.FUR`; `fur.lane`) is another way to grow the same strands; how they are drawn, lit and laid over the picture
+is as above. A lane for each triangle of the body (`sprout`) leaves out those that face away or are off the picture and says how many strands the others
+have; a lane for each strand (`coat`) puts its root on the triangle by a hash, so it stays there while the skin moves, takes the
+color of the body's texture there and bends the strand along the skin. A coat has no volumes: how much hair is above a point follows from
+its depth in the coat. Light comes back out of a coat as from skin of its color, so a body keeps its brightness when fur
+fades out with distance: strands grow fewer and thicker from about 28 pixels of length down, and a body smaller than 36 pixels is its mesh alone. Fur casts no
+shadow of its own; the body's is there. If a frame has more strands than there is room for, the whole coat is thinned in the next.
+
+**Its cost** (`samples/fur --bench --1440p`, measured as above):
+
+| | Low | High | Ultra |
+|---|---|---|---|
+| One fox that fills the picture from the side | 0.16 | 0.42 | 1.13 |
+| Its head and neck from close by | 0.24 | 0.62 | 0.99 |
+| Ten at 5 m | 0.12 | 0.22 | 0.47 |
+
+Closer than that it does not grow: there is room for 196,608 strands and 1,048,576 points in a frame, 318 MB with all else at
+High. It is there as long as something has hair or fur.
+
 ### Water
 
 `render.set_water(&r, &water, &desc)` draws a land's [water](../water/README.md); null takes it away with

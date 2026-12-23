@@ -352,7 +352,7 @@ duplicate or delete is one undo step.
   eye menu's Colliders draws hulls by their edges and joints too: lines to what each joins, a hinge's axle, red when it does
   nothing.
 - `hair.lane`, `panel_hair.lane`, `commands_hair.lane`: [strands of hair](../eng/hair/README.md) (`.hair.glb`): the viewport's, read again
-  when the file changes; the Inspector's Hair section; `set_component "hair"` for tools.
+  when the file changes; the Inspector's Hair section, for fur too; `set_component "hair"` for tools.
 - `panel_ragdoll.lane`: the Inspector's Ragdoll section (what it is made of, or why it has none).
   `commands_ragdoll.lane`: `set_component "ragdoll"` for tools. The eye menu's Colliders draws its
   parts in pink, except in Play.

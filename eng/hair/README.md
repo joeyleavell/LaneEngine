@@ -62,6 +62,36 @@ from three parts about the guide in the middle, and moves with it: draw the guid
 of them about one line. `braid_wide` is its width and `tuft` what hangs loose below its tie. Loose hair and several
 braids can be in one style.
 
+## Fur
+
+Fur is the same strands without a style: they grow from the skin itself, over a whole body, with its movement and in its color. Give
+an entity that has a mesh the Hair component as fur (Add Fur in the Inspector), or by hand:
+
+```
+var f = render.plain_fur(mesh_row);      // the body's mesh row: the skinned one, if it has a skeleton
+f.map = coat_texture;                    // bindless indices; without a color, the material's is taken
+render.put_hair(&r, { id = 1, style = render.FUR, look = data.fur_look(), object = row, around = ball, fur = f, .. });
+```
+
+`long` is the coat's length in meters, `density` its strands to a square meter, `lift` how much they stand up, `lock` how wide the locks are that
+`Look.clump` gathers, `way` where they lie toward (in the mesh's space). `Look.root` and `tip` are times the skin's color. Of the rest, what is
+about guides, braids and curls does nothing.
+
+**What a body needs.** UVs without overlaps, a color picture that looks like the finished coat (it is what is seen far
+off), and triangles of about even size, below 2 cm on a cat. What must stay bald and shiny, as eyes, is better a mesh of its own.
+
+**A coat map** is one more picture on the same UVs. Name it `..._coat.png`, so that it is read as data and not as a color:
+
+| channel | |
+|---|---|
+| R | length, 0..1 of the coat's |
+| G | density, 0..1 |
+| B, A | which way hair lies along the picture: B 0 left, 1 right; A 0 up, 1 down. Both one half: `way` holds |
+
+`tools/coat_map.py` makes one from a skinned `.glb` and a few rules by joint (short on the head and paws, long on the tail, lying away
+from the nose), and turns directions on the body into those of the picture. `samples/fur/coat.json` are the rules of the fox there; Blender's own Python
+has the numpy it needs. `samples/fur/make.py` makes the fox itself.
+
 ## Why guides and not a hair mesh
 
 Growing strands from layers of prisms (a *hair mesh*) would suit the same renderer, but its authors say it is

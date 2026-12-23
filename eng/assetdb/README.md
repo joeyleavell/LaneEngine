@@ -117,7 +117,7 @@ A file that appears for the first time, such as a texture converted after its ma
 
 **Texture usage.** A texture's usage is color, normal or data (glTF's metallic-roughness: roughness in G, metalness in B). It comes from its name, unless a sidecar file overrides it:
 - A stem ending in `_n`, `_nrm`, `_norm` or `_normal` is a normal map.
-- A stem ending in `_mr`, `_rm`, `_orm`, `_arm`, `_metalrough`, `_roughness`, `_ao` or `_occlusion` uses linear data.
+- A stem ending in `_mr`, `_rm`, `_orm`, `_arm`, `_metalrough`, `_roughness`, `_ao`, `_occlusion` or `_coat` uses linear data.
 - Anything else is color.
 - A sidecar `<texture>.ltex` holding `{ "usage": "color" | "normal" | "data" }` overrides the name, and the watcher watches it.
 
