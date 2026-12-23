@@ -1,0 +1,251 @@
+// Which plants each view draws, and how (common.lane).
+
+import eng.plants.data as plants;
+import eng.render.data;
+import eng.render.shaders.culling;
+import eng.render.shaders.grass as blades;
+import eng.render.shaders.occlusion;
+
+pub kernel clear_plants(views: *[VIEWS]View) grid(1) group(32)
+{
+    if (lane_id == 0)
+    {
+        for (v in 0..VIEWS)
+        {
+            for (i in 0..u32(4)) { views[v].clusters[i] = 1; views[v].pairs[i] = 1; }
+            views[v].clusters[0] = 0;
+            views[v].clusters[3] = 0;
+            views[v].pairs[0] = 0;
+            views[v].pairs[3] = 0;
+            // (a part's draws are followed by the next part's: those of no kind draw nothing)
+            for (b in 0..BUCKETS) { views[v].counts[b] = 0; views[v].draws[b * 5 + 1] = 0; }
+        }
+    }
+}
+
+// Whether a box is outside what a view sees. A cascade's casters may be nearer to the sun than it.
+spmd fn out_of(
+    v: uniform culling.Frustum,
+    view: uniform u32,
+    lo: varying f32x3,
+    hi: varying f32x3,
+) -> varying bool
+{
+    let mid = (lo + hi) * 0.5;
+    let half = (hi - lo) * 0.5;
+    return blades.outside(v.left, mid, half)
+        || blades.outside(v.right, mid, half)
+        || blades.outside(v.bottom, mid, half)
+        || blades.outside(v.top, mid, half)
+        || (view == 0 && blades.outside(v.near, mid, half));
+}
+
+// `header` is the view's own.
+pub kernel select_clusters(
+    f: *const Frame,
+    header: *const data.FrameHeader,
+    clusters: []const plants.Cluster,
+    depth: *const occlusion.State,
+    views: *[VIEWS]View,
+    chosen: []u32,
+    view: u32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= f.clusters) { return; }
+    let c = gather(clusters, i);
+    let v = culling.frustum_of(header.view.view_proj, header.view.size.y);
+    let to = max(max(c.lo - f.eye, f.eye - c.hi), f32x3(0.0));
+    var shown = dot(to, to) < f.distance * f.distance && !out_of(v, view, c.lo, c.hi);
+    if (view == 0 && f.occlusion == 1 && any(shown))
+    {
+        shown = shown && !blades.hidden(header, depth, c.lo, c.hi);
+    }
+    if (shown)
+    {
+        let at = atomic_add(&views[view].clusters[0], 1);
+        scatter(chosen, view * f.clusters + at, i);
+    }
+}
+
+// A group a cluster, a lane a plant.
+pub kernel list_plants(
+    f: *const Frame,
+    header: *const data.FrameHeader,
+    clusters: []const plants.Cluster,
+    all: []const plants.Plant,
+    kinds: []const plants.Kind,
+    depth: *const occlusion.State,
+    views: *[VIEWS]View,
+    chosen: []const u32,
+    listed: []u32,
+    view: u32,
+) grid(1) group(64)
+{
+    let c = gather(clusters, gather(chosen, view * f.clusters + group_id.x));
+    let i = local_id.x;
+    if (i >= c.count) { return; }
+    let p = gather(all, c.first + i);
+    let kind = min(p.look & 31, f.kinds - 1);
+    let k = gather(kinds, kind);
+    let size = size_there(f, p);
+    if (size <= 0.0) { return; }
+    let r = (k.reach + k.leaf * 2.0 + k.tall * 0.08) * size;
+    let lo = p.at - f32x3(r, 0.5 * size, r);
+    let hi = p.at + f32x3(r, (k.tall + k.leaf * 2.0) * size, r);
+    let v = culling.frustum_of(header.view.view_proj, header.view.size.y);
+    var shown = !out_of(v, view, lo, hi);
+    if (view == 0 && f.occlusion == 1 && any(shown))
+    {
+        shown = shown && !blades.hidden(header, depth, lo, hi);
+    }
+    if (!any(shown)) { return; }
+    let detail: uniform f32 = f.detail * select(view == 0, 1.0, f.shadow_detail);
+    let px = leaf_pixels(f, k, p.at, size, detail);
+    // (no shadow shows four leaflets, or a leaf inside)
+    let level = max(leaf_level(px), select(view == 0, u32(0), 1));
+    let bare = k.leaf_count == 0;
+    // The wood: the coarsest level that is a pixel off at most, or any where the crown hides it.
+    let unit = size * detail / (max(length(p.at - f.eye), 0.1) * f.pixel);
+    var wood: varying u32 = 0;
+    for (l in 1..plants.WOOD_LEVELS)
+    {
+        wood = select(
+            l < k.wood_levels && (k.wood[l].error * unit <= 1.0 || (!bare && level >= 2)),
+            l,
+            wood,
+        );
+    }
+    let has_wood = shown && k.wood_levels > 0 && level < 4;
+    let has_leaves = shown && !bare && level < 4;
+    let tall = select(bare, k.tall, k.extent.y) * unit;
+    let has_hull = shown
+        && tall > 1.0
+        && (view > 0 || hull_scale(px) > 0.0 || level == 4)
+        && !(bare && level < 4);
+    let hull = select(tall > 90.0, u32(0), select(tall > 16.0, u32(1), 2));
+    emit(views, listed, view, has_wood, c.first + i, WOOD + wood, kind);
+    emit(views, listed, view, has_leaves, c.first + i, LEAFLETS + min(level, 3), kind);
+    emit(views, listed, view, has_hull, c.first + i, HULL + hull, kind);
+}
+
+spmd fn emit(
+    views: uniform *[VIEWS]View,
+    listed: uniform []u32,
+    view: uniform u32,
+    on: varying bool,
+    plant: varying u32,
+    part: varying u32,
+    kind: varying u32,
+)
+{
+    if (on)
+    {
+        let at = atomic_add(&views[view].pairs[3], 1);
+        if (at < room_of(view))
+        {
+            scatter(listed, room_at(view) + at, pack_part(plant, part));
+            atomic_add(&views[view].counts[part * plants.MAX_KINDS + kind], 1);
+        }
+    }
+}
+
+// One lane walks the buckets there are; its list begins where those before it end.
+pub kernel plan_draws(
+    f: *const Frame,
+    kinds: []const plants.Kind,
+    views: *[VIEWS]View,
+    counts: *Counts,
+    view: u32,
+) grid(1) group(32)
+{
+    let me = lane_id == 0;
+    var start: uniform u32 = room_at(view);
+    var leafy: uniform u32 = 0;
+    var hulls: uniform u32 = 0;
+    var triangles: uniform u32 = 0;
+    for (part in 0..PARTS)
+    {
+        let before = triangles;
+        for (kind in 0..f.kinds)
+        {
+            let b = part * plants.MAX_KINDS + kind;
+            let n = views[view].counts[b];
+            let k = &kinds[kind];
+            var first: uniform u32 = 0;
+            var many: uniform u32 = 0;
+            if (part < LEAFLETS)
+            {
+                first = k.wood[part].first;
+                many = k.wood[part].count;
+            }
+            else if (part >= HULL)
+            {
+                first = k.hull[part - HULL].first;
+                many = k.hull[part - HULL].count;
+                hulls += n;
+            }
+            else
+            {
+                first = f.leaf_indices;
+                many = k.leaf_count * LEAF_INDICES;
+                if (part > LEAFLETS)
+                {
+                    first += f.most_leaves * LEAF_INDICES;
+                    many = thinned(k.outer, part - LEAVES) * 6;
+                }
+                leafy += n;
+            }
+            let d = b * 5;
+            if (me)
+            {
+                views[view].next[b] = start;
+                views[view].draws[d] = many;
+                views[view].draws[d + 1] = n;
+                views[view].draws[d + 2] = first;
+                views[view].draws[d + 3] = 0;
+                views[view].draws[d + 4] = start;
+            }
+            start += n;
+            triangles += n * (many / 3);
+        }
+        if (me && view == 0) { counts.by_part[part] = triangles - before; }
+    }
+    let pairs = views[view].pairs[3];
+    let clusters = views[view].clusters[0];
+    if (me)
+    {
+        views[view].pairs[0] = (min(pairs, room_of(view)) + 63) / 64;
+        counts.parts[view] = pairs;
+        counts.triangles[view] = triangles;
+        if (view == 0)
+        {
+            counts.clusters = clusters;
+            counts.leafy = leafy;
+            counts.hulls = hulls;
+        }
+    }
+}
+
+spmd fn thinned(n: uniform u32, level: uniform u32) -> uniform u32
+{
+    if (level == 0) { return n; }
+    return select(level == 1, (n + 2) / 3, (n + 8) / 9);
+}
+
+// A lane a listed part.
+pub kernel place_plants(
+    all: []const plants.Plant,
+    views: *[VIEWS]View,
+    listed: []const u32,
+    placed: []u32,
+    view: u32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= min(views[view].pairs[3], room_of(view))) { return; }
+    let v = gather(listed, room_at(view) + i);
+    let kind = gather(all, v & 0xFFFFF).look & 31;
+    let at = atomic_add(&views[view].next[(v >> 20) * plants.MAX_KINDS + kind], 1);
+    scatter(placed, at, v);
+}

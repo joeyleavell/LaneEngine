@@ -62,10 +62,29 @@ grow another kind in one place, paint a layer with the same material and another
 undo and files are the paint's, and no other map is stored. Blades exist only on the GPU, for a frame
 ([how](../render/README.md#grass)); game code asks `layer_at` what grows somewhere.
 
+## Trees and plants
+
+`plants` of the file are up to 8 sets ([eng.plants](../plants/README.md)): where they grow, by slope, height,
+patches and ground material, and which models, how many of each, how large and in what colors.
+
+```json
+{"name": "wood", "spacing": 5.5, "amount": 0.8, "slope": [0, 0.5], "on": [2],
+ "kinds": [{"model": "assets/plants/oak.glb", "bark": "assets/materials/bark.lmat", "share": 3,
+            "size": [0.75, 1.35], "tints": [[0.42, 0.29, 0.055], [0.31, 0.085, 0.025]]}]}
+```
+
+`on` names layers by number. A set that grows on one layer only follows it: paint forest floor, and the
+wood grows there; paint a path, and it makes way. `tints` are the colors a tree's leaves lie
+between, another for each tree. `solid` (default true): its trunk stands in the way.
+
+Where a brush set how many there are, the set's map holds for that tile in place of its rule:
+`valley.tiles/x_z.NAME.density`. Single ones by hand are lines in `valley.placed`: `wood/oak 12.5 -7.25 90 1.2`
+(x, z, degrees, size). Both are written only when there are any.
+
 ## Files
 
 `valley.lterrain` is text a person or an agent can edit: extent, `shape` (seed, hills,
-mountains, cliffs, a level meadow), `layers`, `grasses`, and `ways` (paths, laid again whenever the land is
+mountains, cliffs, a level meadow), `layers`, `grasses`, `plants`, and `ways` (paths, laid again whenever the land is
 shaped). Beside it, `valley.tiles/` holds `x_z.r16` and `x_z.paint` for tiles that were
 sculpted or painted by hand, and only for those: land made from numbers costs a kilobyte.
 
@@ -79,6 +98,10 @@ bounds and test the cells they reach. Hits name the triangle (`collision.is_grou
 `collision.triangle_of` gives its corners. A character walks on it like on any level. Holes are
 samples painted `HOLE`: no triangle touches them, drawn or solid.
 
+Trunks are part of it (`collision.Trunks`): a hit on one is ground too, `collision.is_trunk` tells, and
+`plant_of` says which plant. Navmeshes do not know them yet: agents plan through a trunk and
+slide around it.
+
 Rigid bodies rest on it, fall through its holes and wake when it is sculpted
 ([eng.physics](../physics/README.md#terrain)).
 
@@ -86,4 +109,4 @@ Rigid bodies rest on it, fall through its holes and wake when it is sculpted
 
 `lane test eng/terrain` (about 2 minutes) checks the collision against the same triangles in a
 plain level: rays, sweeps, overlaps, a walk up a slope and into a wall. `lane test
-eng/terrain/land` (about 90 s) checks files, undo and ways.
+eng/terrain/land` (some minutes) checks files, undo, ways, grass and trees.

@@ -1,0 +1,800 @@
+// Trees and bushes (eng.plants; shaders/plants says how they are drawn).
+//
+//     render.set_plant_kinds(&r, kinds[..]);   // their models: when those change
+//     render.set_plants(&r, &stand);           // where they stand: after each plants.pack
+//
+// The CPU sends a page of numbers a frame, whatever stands there. Without plants there are no
+// passes and no memory. The wind is the scene's (Lighting.wind).
+
+import std.gpu;
+import std.mem;
+import eng.plants;
+import eng.plants.data as plant_data;
+import eng.render.data;
+import eng.render.shaders.plants as plant_shaders;
+
+// How a kind looks: its shape (plants.shape_of), and what of it.
+pub struct PlantKind
+{
+    shape: *const plants.Shape,
+    material: u32,                    // of its wood: a row of the renderer's
+    bark: f32x3,                      // the wood's color from afar, linear
+    tints: [plant_data.TINTS]f32x3,   // of its leaves, linear: a plant lies between them
+    tint_count: u32,
+    through: f32 = 0.5,               // how much light comes through a leaf
+    give: f32 = 1.0,                  // how much the wind moves it
+}
+
+struct Plants
+{
+    kinds: u32,
+    count: u32,               // plants
+    clusters: u32,
+    leaf_indices: u32,        // where the leaves' begin in `indices`
+    most_leaves: u32,
+    drawn: bool,              // the pipelines and the lists are there
+    failed: bool,
+    pipelines: bool,
+    clear: gpu.Pipeline,
+    select: gpu.Pipeline,
+    list: gpu.Pipeline,
+    plan: gpu.Pipeline,
+    place: gpu.Pipeline,
+    draws: [3]gpu.Pipeline,   // wood, leaves, hulls
+    shadows: [3]gpu.Pipeline,
+    // (a buffer of size 0 is none)
+    kind_rows: gpu.Buffer,
+    wood: gpu.Buffer,
+    leaves: gpu.Buffer,
+    hulls: gpu.Buffer,
+    indices: gpu.Buffer,
+    all: gpu.Buffer,      // the plants
+    boxes: gpu.Buffer,    // their clusters
+    views: gpu.Buffer,
+    chosen: gpu.Buffer,   // clusters, by view
+    listed: gpu.Buffer,   // parts of plants, by view
+    placed: gpu.Buffer,   // the same in the order they are drawn
+    upload: gpu.Buffer,   // per frame slot
+    time: f32,            // the last frame's
+    timed: bool,
+}
+
+const PLANT_SLOT: u64 = 256;
+
+fn drop(r: *Renderer, b: *gpu.Buffer)
+{
+    let one = slice(b, 1);
+    if (b.size > 0) { gpu.destroy_buffer(r.dev, one[0]); }
+    one[0] = { .. };
+}
+
+// Makes sure `b` holds `size` bytes (it may keep a larger one).
+fn hold(r: *Renderer, b: *gpu.Buffer, size: u64, usage: gpu.BufferUsage, name: []const u8) -> bool
+{
+    if (b.size >= size) { return true; }
+    drop(r, b);
+    let (made, e) = gpu.create_buffer(r.dev, { size = size, usage = usage, name = name, .. });
+    if (!ok(r.dev, e, name)) { return false; }
+    slice(b, 1)[0] = made;
+    return true;
+}
+
+// The kinds that Plant.look names, by number; up to plants' MAX_KINDS. Between frames; what the
+// shapes hold is copied.
+pub fn set_plant_kinds(r: *Renderer, kinds: []const PlantKind) -> bool
+{
+    let g = r.plants;
+    let n = min(len(kinds), u64(plant_data.MAX_KINDS));
+    if (!wait(r, r.submitted)) { return false; }
+    g.failed = false;
+    g.kinds = 0;
+    if (n == 0) { release_plants(r); return true; }
+    var wood: u64 = 0;
+    var leaves: u64 = 0;
+    var hull: u64 = 0;
+    var corners: u64 = 0;
+    var most: u32 = 0;
+    for (i in 0..n)
+    {
+        let s = kinds[i].shape;
+        wood += len(s.wood);
+        leaves += len(s.leaves);
+        hull += len(s.hull);
+        corners += len(s.wood_indices) + len(s.hull_indices);
+        most = max(most, trunc(u32, len(s.leaves)));
+    }
+    let own = corners + u64(most) * u64(plant_shaders.LEAF_INDICES + 6);
+    let storage = gpu.BufferUsage{ storage = 1, copy_dst = 1, .. };
+    let index = gpu.BufferUsage{ index = 1, copy_dst = 1, .. };
+    drop(r, &g.kind_rows);
+    drop(r, &g.wood);
+    drop(r, &g.leaves);
+    drop(r, &g.hulls);
+    drop(r, &g.indices);
+    let fine = hold(r, &g.kind_rows, n * size_of(plant_data.Kind), storage, "plant kinds")
+        && hold(
+            r,
+            &g.wood,
+            max(wood, u64(1)) * size_of(plant_data.WoodVertex),
+            storage,
+            "plant wood",
+        )
+        && hold(
+            r,
+            &g.leaves,
+            max(leaves, u64(1)) * size_of(plant_data.Leaf),
+            storage,
+            "plant leaves",
+        )
+        && hold(
+            r,
+            &g.hulls,
+            max(hull, u64(1)) * size_of(plant_data.HullVertex),
+            storage,
+            "plant hulls",
+        )
+        && hold(r, &g.indices, max(own, u64(1)) * 4, index, "plant indices");
+    if (!fine) { release_plants(r); g.failed = true; return false; }
+    // One array of each thing; what a kind's ranges and indices count from moves with it.
+    var scratch = mem.arena_reserve(own * 4 + u64(n) * size_of(plant_data.Kind) + (u64(1) << 16));
+    defer mem.arena_release(&scratch);
+    let rows = mem.alloc(&scratch, plant_data.Kind, n);
+    let all = mem.alloc(&scratch, u32, own);
+    var at: u32 = 0;
+    var w: u32 = 0;
+    var l: u32 = 0;
+    var h: u32 = 0;
+    for (i in 0..n)
+    {
+        let s = kinds[i].shape;
+        var k = s.kind;
+        k.first_leaf = l;
+        for (v in 0..plant_data.WOOD_LEVELS) { k.wood[v].first += at; }
+        for (j in 0..len(s.wood_indices)) { all[at] = s.wood_indices[j] + w; at += 1; }
+        for (v in 0..plant_data.HULL_SHAPES) { k.hull[v].first += at; }
+        for (j in 0..len(s.hull_indices)) { all[at] = s.hull_indices[j] + h; at += 1; }
+        k.material = kinds[i].material;
+        k.bark = kinds[i].bark;
+        k.tint_count = clamp(kinds[i].tint_count, 1, plant_data.TINTS);
+        for (t in 0..plant_data.TINTS)
+        {
+            k.tints[t] = f32x4(kinds[i].tints[min(t, k.tint_count - 1)], 0.0);
+        }
+        k.through = clamp(kinds[i].through, 0.0, 1.0);
+        k.give = clamp(kinds[i].give, 0.0, 4.0);
+        rows[i] = k;
+        w += trunc(u32, len(s.wood));
+        l += trunc(u32, len(s.leaves));
+        h += trunc(u32, len(s.hull));
+    }
+    g.leaf_indices = at;
+    g.most_leaves = most;
+    plant_shaders.leaf_index_buffer(all[u64(at)..own], most);
+    var load = Loader{ at = 0, ok = begin_load(r) };
+    load_copy(r, &load, g.kind_rows, bytes_of(&rows[0], n * size_of(plant_data.Kind)));
+    if (own > 0) { load_copy(r, &load, g.indices, bytes_of(&all[0], own * 4)); }
+    var wv: u64 = 0;
+    var lv: u64 = 0;
+    var hv: u64 = 0;
+    for (i in 0..n)
+    {
+        let s = kinds[i].shape;
+        let wood_part = array_bytes(plant_data.WoodVertex, s.wood);
+        put_part(r, &load, g.wood, wv, wood_part);
+        wv += len(wood_part);
+        let leaves_part = array_bytes(plant_data.Leaf, s.leaves);
+        put_part(r, &load, g.leaves, lv, leaves_part);
+        lv += len(leaves_part);
+        let hull_part = array_bytes(plant_data.HullVertex, s.hull);
+        put_part(r, &load, g.hulls, hv, hull_part);
+        hv += len(hull_part);
+    }
+    if (!load.ok || !end_load(r)) { release_plants(r); g.failed = true; return false; }
+    g.kinds = trunc(u32, n);
+    return true;
+}
+
+fn array_bytes(comptime T: type, v: []const T) -> []const u8
+{
+    if (len(v) == 0) { return ""; }
+    return bytes_of(&v[0], len(v) * size_of(T));
+}
+
+fn put_part(r: *Renderer, l: *Loader, to: gpu.Buffer, at: u64, bytes: []const u8)
+{
+    if (len(bytes) == 0) { return; }
+    load_copy(r, l, gpu.range(to, at, len(bytes)), bytes);
+}
+
+// The plants of the frames from now on, or null for none. Between frames; copied.
+pub fn set_plants(r: *Renderer, stand: *const plants.Stand) -> bool
+{
+    let g = r.plants;
+    if (!wait(r, r.submitted)) { return false; }
+    g.count = 0;
+    g.clusters = 0;
+    if (stand == null || stand.count == 0)
+    {
+        drop(r, &g.all);
+        drop(r, &g.boxes);
+        release_plant_lists(r);
+        return true;
+    }
+    let storage = gpu.BufferUsage{ storage = 1, copy_dst = 1, .. };
+    let plant_bytes = u64(stand.count) * size_of(plant_data.Plant);
+    let box_bytes = u64(stand.cluster_count) * size_of(plant_data.Cluster);
+    let views = u64(plant_shaders.VIEWS);
+    // (with room to spare: painting adds a few at a time)
+    let more = g.all.size < plant_bytes || g.boxes.size < box_bytes;
+    let few = g.all.size > plant_bytes * 4;
+    if (more || few) { drop(r, &g.all); drop(r, &g.boxes); drop(r, &g.chosen); }
+    let boxes = box_bytes + select(more, box_bytes / 4, u64(0)) + 1024;
+    if (!hold(
+        r,
+        &g.all,
+        select(more || few, plant_bytes + plant_bytes / 4, plant_bytes),
+        storage,
+        "plants",
+    )
+        || !hold(r, &g.boxes, select(more || few, boxes, box_bytes), storage, "plant clusters")
+        || !hold(
+            r,
+            &g.chosen,
+            box_bytes / size_of(plant_data.Cluster) * views * 4,
+            { storage = 1, .. },
+            "plant clusters seen",
+        ))
+    {
+        g.failed = true;
+        return false;
+    }
+    var load = Loader{ at = 0, ok = begin_load(r) };
+    load_copy(r, &load, g.all, bytes_of(&stand.plants[0], plant_bytes));
+    load_copy(r, &load, g.boxes, bytes_of(&stand.clusters[0], box_bytes));
+    if (!load.ok || !end_load(r)) { g.failed = true; return false; }
+    g.count = stand.count;
+    g.clusters = stand.cluster_count;
+    return true;
+}
+
+// The GPU memory of the plants now, in bytes.
+pub fn plants_bytes(r: *const Renderer) -> u64
+{
+    let g = r.plants;
+    return g.kind_rows.size
+        + g.wood.size
+        + g.leaves.size
+        + g.hulls.size
+        + g.indices.size
+        + g.all.size
+        + g.boxes.size
+        + g.views.size
+        + g.chosen.size
+        + g.listed.size
+        + g.placed.size
+        + g.upload.size;
+}
+
+// The lists that frames make: nothing without plants, or with plants turned off.
+fn release_plant_lists(r: *Renderer)
+{
+    let g = r.plants;
+    if (!g.drawn) { return; }
+    if (!wait(r, r.submitted)) { return; }
+    drop(r, &g.views);
+    drop(r, &g.listed);
+    drop(r, &g.placed);
+    drop(r, &g.upload);
+    g.drawn = false;
+}
+
+fn release_plants(r: *Renderer)
+{
+    let g = r.plants;
+    if (!wait(r, r.submitted)) { return; }
+    release_plant_lists(r);
+    drop(r, &g.kind_rows);
+    drop(r, &g.wood);
+    drop(r, &g.leaves);
+    drop(r, &g.hulls);
+    drop(r, &g.indices);
+    drop(r, &g.all);
+    drop(r, &g.boxes);
+    drop(r, &g.chosen);
+    g.kinds = 0;
+    g.count = 0;
+    g.clusters = 0;
+}
+
+// Whether this frame has plants; makes what drawing them needs the first time.
+fn ensure_plants(r: *Renderer) -> bool
+{
+    let g = r.plants;
+    if (g.count == 0 || g.kinds == 0 || g.failed || !r.quality.allow_plants) { return false; }
+    if (g.drawn) { return true; }
+    let lists = gpu.BufferUsage{ storage = 1, indirect = 1, .. };
+    let storage = gpu.BufferUsage{ storage = 1, .. };
+    let listed = u64(plant_shaders.ALL_LISTED) * 4;
+    let (upload, e) = gpu.create_buffer(
+        r.dev,
+        {
+            size = PLANT_SLOT * u64(data.FRAMES),
+            usage = storage,
+            memory = .upload,
+            name = "plant upload",
+            ..
+        },
+    );
+    if (!ok(r.dev, e, "plant upload")) { g.failed = true; return false; }
+    g.upload = upload;
+    if (!make_plant_pipelines(r)
+        || !hold(
+            r,
+            &g.views,
+            size_of(plant_shaders.View) * u64(plant_shaders.VIEWS),
+            lists,
+            "plant draws",
+        )
+        || !hold(r, &g.listed, listed, storage, "plants listed")
+        || !hold(r, &g.placed, listed, storage, "plants placed"))
+    {
+        g.failed = true;
+        return false;
+    }
+    g.drawn = true;
+    g.timed = false;
+    return true;
+}
+
+fn plant_kernel(r: *Renderer, code: []const u32, info: gpu.KernelInfo) -> (gpu.Pipeline, bool)
+{
+    let (p, e) = gpu.create_compute_pipeline(r.dev, { code = code, info = info, .. });
+    return (p, ok(r.dev, e, "plants"));
+}
+
+fn plant_pipeline(
+    r: *Renderer,
+    vs: gpu.StageCode,
+    fs: gpu.StageCode,
+    shadow: bool,
+    cull: gpu.Cull,
+) -> (gpu.Pipeline, bool)
+{
+    let targets: [4]gpu.ColorTarget = [
+        { format = ALBEDO_FORMAT, .. },
+        { format = NORMAL_FORMAT, .. },
+        { format = MATERIAL_FORMAT, .. },
+        { format = gpu.Format.rg16_float, .. },
+    ];
+    let (p, e) = gpu.create_graphics_pipeline(
+        r.dev,
+        {
+            vs = vs,
+            fs = fs,
+            colors = targets[0..select(shadow, u64(0), 4)],
+            cull = cull,
+            depth_format = select(shadow, SHADOW_FORMAT, DEPTH_FORMAT),
+            depth_test = true,
+            depth_write = true,
+            depth_compare = .greater,
+            depth_clamp = shadow,
+            name = select(shadow, "plant shadow", "plants"),
+            ..
+        },
+    );
+    return (p, ok(r.dev, e, "plants"));
+}
+
+fn make_plant_pipelines(r: *Renderer) -> bool
+{
+    let g = r.plants;
+    if (g.pipelines) { return true; }
+    gpu.check_pipeline(plant_shaders.wood_vs, plant_shaders.wood_fs);
+    gpu.check_pipeline(plant_shaders.leaves_vs, plant_shaders.leaves_fs);
+    gpu.check_pipeline(plant_shaders.hull_vs, plant_shaders.hull_fs);
+    gpu.check_pipeline(plant_shaders.wood_shadow_vs, plant_shaders.wood_shadow_fs);
+    gpu.check_pipeline(plant_shaders.leaves_shadow_vs, plant_shaders.leaves_shadow_fs);
+    gpu.check_pipeline(plant_shaders.hull_shadow_vs, plant_shaders.hull_shadow_fs);
+    let (a, a1) = plant_kernel(
+        r,
+        gpu.spirv(plant_shaders.clear_plants),
+        gpu.kernel_info(plant_shaders.clear_plants),
+    );
+    let (b, b1) = plant_kernel(
+        r,
+        gpu.spirv(plant_shaders.select_clusters),
+        gpu.kernel_info(plant_shaders.select_clusters),
+    );
+    let (c, c1) = plant_kernel(
+        r,
+        gpu.spirv(plant_shaders.list_plants),
+        gpu.kernel_info(plant_shaders.list_plants),
+    );
+    let (d, d1) = plant_kernel(
+        r,
+        gpu.spirv(plant_shaders.plan_draws),
+        gpu.kernel_info(plant_shaders.plan_draws),
+    );
+    let (e, e1) = plant_kernel(
+        r,
+        gpu.spirv(plant_shaders.place_plants),
+        gpu.kernel_info(plant_shaders.place_plants),
+    );
+    if (!a1 || !b1 || !c1 || !d1 || !e1) { return false; }
+    g.clear = a;
+    g.select = b;
+    g.list = c;
+    g.plan = d;
+    g.place = e;
+    let vs: [6]gpu.StageCode = [
+        {
+            code = gpu.spirv(plant_shaders.wood_vs),
+            entry = gpu.stage_info(plant_shaders.wood_vs).name,
+        },
+        {
+            code = gpu.spirv(plant_shaders.leaves_vs),
+            entry = gpu.stage_info(plant_shaders.leaves_vs).name,
+        },
+        {
+            code = gpu.spirv(plant_shaders.hull_vs),
+            entry = gpu.stage_info(plant_shaders.hull_vs).name,
+        },
+        {
+            code = gpu.spirv(plant_shaders.wood_shadow_vs),
+            entry = gpu.stage_info(plant_shaders.wood_shadow_vs).name,
+        },
+        {
+            code = gpu.spirv(plant_shaders.leaves_shadow_vs),
+            entry = gpu.stage_info(plant_shaders.leaves_shadow_vs).name,
+        },
+        {
+            code = gpu.spirv(plant_shaders.hull_shadow_vs),
+            entry = gpu.stage_info(plant_shaders.hull_shadow_vs).name,
+        },
+    ];
+    let fs: [6]gpu.StageCode = [
+        {
+            code = gpu.spirv(plant_shaders.wood_fs),
+            entry = gpu.stage_info(plant_shaders.wood_fs).name,
+        },
+        {
+            code = gpu.spirv(plant_shaders.leaves_fs),
+            entry = gpu.stage_info(plant_shaders.leaves_fs).name,
+        },
+        {
+            code = gpu.spirv(plant_shaders.hull_fs),
+            entry = gpu.stage_info(plant_shaders.hull_fs).name,
+        },
+        {
+            code = gpu.spirv(plant_shaders.wood_shadow_fs),
+            entry = gpu.stage_info(plant_shaders.wood_shadow_fs).name,
+        },
+        {
+            code = gpu.spirv(plant_shaders.leaves_shadow_fs),
+            entry = gpu.stage_info(plant_shaders.leaves_shadow_fs).name,
+        },
+        {
+            code = gpu.spirv(plant_shaders.hull_shadow_fs),
+            entry = gpu.stage_info(plant_shaders.hull_shadow_fs).name,
+        },
+    ];
+    for (i in 0..u64(6))
+    {
+        let shadow = i >= 3;
+        // (the hull is closed, wood as good as: only leaves show their backs)
+        let cull = select(i % 3 == 1, gpu.Cull.none, gpu.Cull.back);
+        let (p, good) = plant_pipeline(r, vs[i], fs[i], shadow, cull);
+        if (!good) { return false; }
+        if (shadow)
+        {
+            g.shadows[i - 3] = p;
+        }
+        else
+        {
+            g.draws[i] = p;
+        }
+    }
+    g.pipelines = true;
+    return true;
+}
+
+fn plant_frame(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    return gpu.range(r.plants.upload, u64(s) * PLANT_SLOT, size_of(plant_shaders.Frame));
+}
+
+// Before a frame with plants is recorded.
+fn write_plants(r: *Renderer, s: u32)
+{
+    static_assert(size_of(plant_shaders.Frame) <= PLANT_SLOT, "the plants' slot");
+    let g = r.plants;
+    let header = &slot_upload(r, s).header;
+    let now = material_seconds(r);
+    let m = header.view.view_proj;
+    let down = f32x3(m[0].y, m[1].y, m[2].y);   // the picture's height over tan(half the angle)
+    gpu.values(r.dev, plant_frame(r, s), plant_shaders.Frame)[0] = {
+        eye = header.view.camera_pos.xyz,
+        pixel = 2.0 / (max(length(down), 1.0e-3) * f32(max(r.height, 1))),
+        wind = wind_way(r.lighting.wind_from),
+        speed = r.lighting.wind,
+        gusts = r.lighting.wind_gusts,
+        time = now,
+        before = select(g.timed && now >= g.time && now - g.time < 0.25, g.time, now),
+        detail = r.quality.plant_detail,
+        distance = r.quality.plant_distance,
+        clusters = g.clusters,
+        kinds = g.kinds,
+        occlusion = u32(u1(r.graph_cfg.occlusion)),
+        shadow_detail = r.quality.plant_shadow_detail,
+        leaf_indices = g.leaf_indices,
+        most_leaves = g.most_leaves,
+        ..
+    };
+    g.time = now;
+    g.timed = true;
+}
+
+fn plants_stats(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    return gpu.range(
+        r.stats_buffer,
+        u64(s) * STATS_SIZE + PLANTS_STATS_AT,
+        size_of(plant_shaders.Counts),
+    );
+}
+
+fn plant_header(r: *Renderer, s: u32, view: u32) -> gpu.Buffer
+{
+    if (view == 0) { return gpu.range(slot_range(r, s), 0, size_of(data.FrameHeader)); }
+    return shadow_header(slot_range(r, s), view - 1);
+}
+
+fn plant_view(r: *Renderer, view: u32, at: u64, size: u64) -> gpu.Buffer
+{
+    return gpu.range(r.plants.views, u64(view) * size_of(plant_shaders.View) + at, size);
+}
+
+fn record_plants_make(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
+{
+    let dev = r.dev;
+    let g = r.plants;
+    let frame_at = plant_frame(r, s);
+    // (without occlusion culling nothing reads it)
+    let depth = select(r.graph_cfg.occlusion, r.occlusion.state, frame_at);
+    let views = select(r.graph_cfg.shadows, plant_shaders.VIEWS, u32(1));
+    let compute = gpu.Stages{ compute_shader = 1, .. };
+    let any = gpu.Access{ storage_read = 1, storage_write = 1, .. };
+    let sync: [1]gpu.MemoryBarrier = [
+        {
+            src_stages = compute,
+            src_access = any,
+            dst_stages = { compute_shader = 1, draw_indirect = 1, .. },
+            dst_access = { storage_read = 1, storage_write = 1, indirect_read = 1, .. },
+        },
+    ];
+    gpu.bind_pipeline(dev, cmd, g.clear);
+    var clear = gpu.push_constants(plant_shaders.clear_plants, g.views);
+    gpu.push(dev, cmd, clear[..]);
+    gpu.dispatch(dev, cmd, 1, 1, 1);
+    gpu.barrier(dev, cmd, sync[..], []);
+    gpu.bind_pipeline(dev, cmd, g.select);
+    for (v in 0..views)
+    {
+        var pick = gpu.push_constants(
+            plant_shaders.select_clusters,
+            frame_at,
+            plant_header(r, s, v),
+            g.boxes,
+            depth,
+            g.views,
+            g.chosen,
+            v,
+        );
+        gpu.push(dev, cmd, pick[..]);
+        gpu.dispatch(dev, cmd, (g.clusters + 63) / 64, 1, 1);
+    }
+    gpu.barrier(dev, cmd, sync[..], []);
+    gpu.bind_pipeline(dev, cmd, g.list);
+    for (v in 0..views)
+    {
+        var list = gpu.push_constants(
+            plant_shaders.list_plants,
+            frame_at,
+            plant_header(r, s, v),
+            g.boxes,
+            g.all,
+            g.kind_rows,
+            depth,
+            g.views,
+            g.chosen,
+            g.listed,
+            v,
+        );
+        gpu.push(dev, cmd, list[..]);
+        gpu.dispatch_indirect(
+            dev,
+            cmd,
+            plant_view(r, v, offset_of(plant_shaders.View, clusters), 12),
+        );
+    }
+    gpu.barrier(dev, cmd, sync[..], []);
+    gpu.bind_pipeline(dev, cmd, g.plan);
+    for (v in 0..views)
+    {
+        var plan = gpu.push_constants(
+            plant_shaders.plan_draws,
+            frame_at,
+            g.kind_rows,
+            g.views,
+            plants_stats(r, s),
+            v,
+        );
+        gpu.push(dev, cmd, plan[..]);
+        gpu.dispatch(dev, cmd, 1, 1, 1);
+    }
+    gpu.barrier(dev, cmd, sync[..], []);
+    gpu.bind_pipeline(dev, cmd, g.place);
+    for (v in 0..views)
+    {
+        var place = gpu.push_constants(
+            plant_shaders.place_plants,
+            g.all,
+            g.views,
+            g.listed,
+            g.placed,
+            v,
+        );
+        gpu.push(dev, cmd, place[..]);
+        gpu.dispatch_indirect(dev, cmd, plant_view(r, v, offset_of(plant_shaders.View, pairs), 12));
+    }
+}
+
+// The draws of `parts` parts from `part` on, of a view.
+fn draw_plant_parts(r: *Renderer, cmd: gpu.CommandBuffer, view: u32, part: u32, parts: u32)
+{
+    let size = trunc(u32, size_of(data.DrawIndexed));
+    // (one call: the draws between the last kind of a part and the next part are empty)
+    let draws = (parts - 1) * plant_data.MAX_KINDS + r.plants.kinds;
+    gpu.draw_indexed_indirect(
+        r.dev,
+        cmd,
+        plant_view(
+            r,
+            view,
+            offset_of(plant_shaders.View, draws) + u64(part * plant_data.MAX_KINDS * size),
+            u64(draws * size),
+        ),
+        draws,
+        size,
+    );
+}
+
+fn draw_plants(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, view: u32)
+{
+    let g = r.plants;
+    let dev = r.dev;
+    let frame_at = plant_frame(r, s);
+    let header = plant_header(r, s, view);
+    let shadow = view > 0;
+    // The hulls first: nearby they are the dark inside of a crown, and hide the leaves behind it.
+    gpu.bind_pipeline(dev, cmd, select(shadow, g.shadows[2], g.draws[2]));
+    var hull = gpu.push_constants(
+        plant_shaders.hull_vs,
+        frame_at,
+        header,
+        g.all,
+        g.kind_rows,
+        g.placed,
+        g.hulls,
+    );
+    gpu.push(dev, cmd, hull[..]);
+    draw_plant_parts(r, cmd, view, plant_shaders.HULL, plant_data.HULL_SHAPES);
+    gpu.bind_pipeline(dev, cmd, select(shadow, g.shadows[1], g.draws[1]));
+    for (k in 0..u32(2))
+    {
+        var leaves = gpu.push_constants(
+            plant_shaders.leaves_vs,
+            frame_at,
+            header,
+            g.all,
+            g.kind_rows,
+            g.placed,
+            g.leaves,
+            1 - k,
+        );
+        gpu.push(dev, cmd, leaves[..]);
+        if (k == 0)
+        {
+            draw_plant_parts(r, cmd, view, plant_shaders.LEAFLETS, 1);
+        }
+        else
+        {
+            draw_plant_parts(r, cmd, view, plant_shaders.LEAVES, 3);
+        }
+    }
+    gpu.bind_pipeline(dev, cmd, select(shadow, g.shadows[0], g.draws[0]));
+    if (shadow)
+    {
+        var wood = gpu.push_constants(
+            plant_shaders.wood_shadow_vs,
+            frame_at,
+            header,
+            g.all,
+            g.kind_rows,
+            g.placed,
+            g.wood,
+        );
+        gpu.push(dev, cmd, wood[..]);
+    }
+    else
+    {
+        var wood = gpu.push_constants(
+            plant_shaders.wood_vs,
+            frame_at,
+            header,
+            g.all,
+            g.kind_rows,
+            g.placed,
+            g.wood,
+            r.tables.materials,
+        );
+        gpu.push(dev, cmd, wood[..]);
+    }
+    draw_plant_parts(r, cmd, view, plant_shaders.WOOD, plant_data.WOOD_LEVELS);
+}
+
+fn record_plants(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
+{
+    let colors: [4]gpu.Attachment = [
+        { image = target(r, .albedo), load = .load, .. },
+        { image = target(r, .normal), load = .load, .. },
+        { image = target(r, .material), load = .load, .. },
+        { image = target(r, .velocity), load = .load, .. },
+    ];
+    gpu.begin_rendering(
+        r.dev,
+        cmd,
+        {
+            width = r.width,
+            height = r.height,
+            colors = colors[..],
+            depth = { image = target(r, .depth), load = .load, .. },
+            ..
+        },
+    );
+    gpu.set_viewport(r.dev, cmd, { width = f32(r.width), height = f32(r.height), .. });
+    gpu.set_scissor(r.dev, cmd, 0, 0, r.width, r.height);
+    gpu.bind_index_buffer(r.dev, cmd, r.plants.indices, .uint32);
+    draw_plants(r, cmd, s, 0);
+    gpu.end_rendering(r.dev, cmd);
+}
+
+fn record_plants_shadow(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
+{
+    let side = r.shadow_size;
+    gpu.begin_rendering(
+        r.dev,
+        cmd,
+        {
+            width = side * 2,
+            height = side * 2,
+            colors = [],
+            depth = { image = target(r, .shadow_map), load = .load, .. },
+            ..
+        },
+    );
+    gpu.bind_index_buffer(r.dev, cmd, r.plants.indices, .uint32);
+    for (k in 0..data.CASCADES)
+    {
+        let x = (k % 2) * side;
+        let y = (k / 2) * side;
+        gpu.set_viewport(
+            r.dev,
+            cmd,
+            { x = f32(x), y = f32(y), width = f32(side), height = f32(side), .. },
+        );
+        gpu.set_scissor(r.dev, cmd, bitcast(i32, x), bitcast(i32, y), side, side);
+        draw_plants(r, cmd, s, k + 1);
+    }
+    gpu.end_rendering(r.dev, cmd);
+}

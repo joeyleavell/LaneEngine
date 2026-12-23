@@ -104,9 +104,12 @@ in step.
   one and has other components.
 - **Terrain:** `create_terrain` (a landscape from numbers: seed, hills, mountains, cliffs, a
   level meadow, paths as lists of points, materials with rules), `set_terrain` (change them),
-  `edit_terrain` (sculpt, paint, cut holes or lay a path, along points), `import_heightmap`, and
+  `edit_terrain` (sculpt, paint, cut holes or lay a path, along points; `grow` and `thin` its trees, or
+  `plant` single ones), `import_heightmap`, and
   `get_terrain`, whose `points` answer the ground's height, slope and material: place things with
-  it. `raycast` hits the terrain too (`"terrain": true`). See
+  it. With `radius` they list the trees around them too. `raycast` hits the terrain and trunks
+  (`"terrain": true, "plant": "wood/oak"`). A wood is one call: `set_terrain {"plants": [{"name", "spacing",
+  "on", "kinds": [{"model", "tints"}]}]}`. See
   [eng.terrain](../../eng/terrain/README.md).
 - **Collision:** `raycast` (a ray, or a sphere with `radius`, through the scene's
   colliders: entity, distance, point and normal, the first hit or `all` of them nearest

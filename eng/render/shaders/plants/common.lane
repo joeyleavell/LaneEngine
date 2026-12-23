@@ -1,0 +1,289 @@
+// eng.render.shaders.plants: drawing eng.plants' trees and bushes.
+//
+//   select_clusters  which clusters of plants a view sees
+//   list_plants      their plants: which parts of each are drawn, at which level
+//   plan_draws       how many of each part there are, and where their list begins
+//   place_plants     the lists, in order of part and kind
+//   wood_vs/fs, leaves_vs/fs, hull_vs/fs     into the G-buffer
+//   *_shadow_vs      into the sun's cascades
+//
+// Views: the camera's, then the cascades'. No plant is alpha tested and nothing fades by
+// dithering. What a level leaves out shrinks away while what stays grows (leaf_pixels, below), and
+// the hull inside the crown swells as leaves go: so all of it is opaque, and nothing pops.
+
+import eng.plants.data as plants;
+import eng.render.data;
+import eng.render.shaders.grass as blades;
+
+pub const VIEWS: u32 = 1 + data.CASCADES;
+
+pub const WOOD: u32 = 0;       // plants.WOOD_LEVELS of them
+pub const LEAFLETS: u32 = 3;   // each leaf as four leaflets
+pub const LEAVES: u32 = 4;     // each as one: all, a third, a ninth
+pub const HULL: u32 = 7;       // plants.HULL_SHAPES
+pub const PARTS: u32 = 10;
+pub const BUCKETS: u32 = PARTS * plants.MAX_KINDS;
+
+// What a view has room for: listed parts of plants. More are dropped (Counts.parts tells).
+pub fn room_of(view: u32) -> u32
+{
+    return u32(1) << select(view == 0, u32(18), select(view < 3, u32(16), 17));
+}
+
+// Where its lists begin.
+pub fn room_at(view: u32) -> u32
+{
+    let near: u32 = 1 << 18;
+    return select(view == 0, u32(0), near)
+        + select(view > 1, u32(1 << 16), 0)
+        + select(view > 2, u32(1 << 16), 0)
+        + select(view > 3, u32(1 << 17), 0);
+}
+
+pub const ALL_LISTED: u32 = (1 << 18) + (1 << 18) + (1 << 17);
+
+pub struct Frame
+{
+    eye: f32x3,
+    pixel: f32,           // world units a pixel covers, a unit away
+    wind: f32x2,          // which way it blows
+    speed: f32,
+    gusts: f32,
+    time: f32,
+    before: f32,          // the last frame's
+    detail: f32,          // over 1: levels reach further
+    distance: f32,        // where the last plants are
+    clusters: u32,
+    kinds: u32,
+    occlusion: u32,       // 1: this frame's depth so far is there to hide by
+    shadow_detail: f32,   // times detail, for the cascades
+    leaf_indices: u32,    // where the index buffer's leaves begin
+    most_leaves: u32,     // of a kind: that many are in it
+    _pad: u32x2,
+}
+
+// A view's lists; its counts of clusters and of parts begin at 0 each frame.
+pub struct View
+{
+    clusters: [4]u32,          // list_plants' dispatch, and how many
+    pairs: [4]u32,             // place_plants' dispatch, and how many parts are listed
+    counts: [BUCKETS]u32,
+    next: [BUCKETS]u32,
+    draws: [BUCKETS * 5]u32,   // data.DrawIndexed
+}
+
+// A frame's plants, for the CPU: the camera's, and what each view listed (over room_of: cut).
+pub struct Counts
+{
+    clusters: u32,
+    leafy: u32,            // plants with leaves of their own
+    hulls: u32,
+    parts: [VIEWS]u32,
+    triangles: [VIEWS]u32,
+    by_part: [PARTS]u32,   // the camera's triangles, by part
+}
+
+// A listed part of a plant: the plant's place, and which part.
+pub spmd fn pack_part(plant: varying u32, part: varying u32) -> varying u32
+{
+    return plant | (part << 20);
+}
+
+// ---------------------------------------------------------------------------
+// How a crown thins with distance, by how long a middling leaf is on the screen, in pixels.
+
+const STEP0: f32 = 20.0;   // under it a leaf is one sheet, not four, and none are inside
+const STEP1: f32 = 8.0;    // a third of those outside
+const STEP2: f32 = 4.0;    // a ninth
+const STEP3: f32 = 1.8;    // none: the hull alone
+
+// (a plant without leaves goes by its height, as if a leaf were a thirtieth of it)
+pub spmd fn leaf_pixels(
+    f: uniform *const Frame,
+    k: varying plants.Kind,
+    at: varying f32x3,
+    size: varying f32,
+    detail: uniform f32,
+) -> varying f32
+{
+    let leaf = select(k.leaf_count > 0, k.leaf_mean * 2.0, k.tall * 0.035);
+    return leaf * size * detail / (max(length(at - f.eye), 0.1) * f.pixel);
+}
+
+// 0 to 3, and 4 for no leaves.
+pub spmd fn leaf_level(px: varying f32) -> varying u32
+{
+    return select(px >= STEP0, u32(0), 1)
+        + select(px < STEP1, u32(1), 0)
+        + select(px < STEP2, u32(1), 0)
+        + select(px < STEP3, u32(1), 0);
+}
+
+// How large leaf `i` is there, of its own size: 0, gone.
+pub spmd fn leaf_scale(px: varying f32, i: varying u32, outer: varying u32) -> varying f32
+{
+    let r = f32(i) / max(f32(outer), 1.0);
+    // Each leaf has its own moment within the band before a step.
+    let own = 0.4 * (r * 61.7 - floor(r * 61.7));
+    let z = blades.smooth(own, own + 0.6, (STEP0 * 1.5 - px) / (STEP0 * 0.5));
+    let a = blades.smooth(own, own + 0.6, (STEP1 * 1.6 - px) / (STEP1 * 0.6));
+    let b = blades.smooth(own, own + 0.6, (STEP2 * 1.6 - px) / (STEP2 * 0.6));
+    let c = blades.smooth(own, own + 0.6, (STEP3 * 1.6 - px) / (STEP3 * 0.6));
+    var s: varying f32 = select(r < 1.0, 1.0, 1.0 - z);
+    // (they grow by less than would cover for the others: the hull does)
+    s *= select(r < 1.0 / 3.0, 1.0 + 0.35 * a, 1.0 - a);
+    s *= select(r < 1.0 / 9.0, 1.0 + 0.35 * b, 1.0 - b);
+    return s * (1.0 - c);
+}
+
+// How far the hull reaches, of the crown.
+pub spmd fn hull_scale(px: varying f32) -> varying f32
+{
+    return 0.62 * blades.smooth(0.0, 1.0, (STEP0 * 1.5 - px) / (STEP0 * 0.7))
+        + 0.26 * blades.smooth(0.0, 1.0, (STEP1 * 1.8 - px) / (STEP1 * 1.0))
+        + 0.10 * blades.smooth(0.0, 1.0, (STEP2 * 1.3 - px) / (STEP2 * 0.8));
+}
+
+// The same in a shadow map, where the plant is `px` for the camera. It stays under the leaves that
+// the camera sees, or a crown would lie in its own shadow; nearby it is the dark middle of one.
+pub spmd fn cast_scale(px: varying f32) -> varying f32
+{
+    return 0.86 * max(hull_scale(px), 0.48);
+}
+
+// A plant's size, less where the last of them end.
+pub spmd fn size_there(f: uniform *const Frame, p: varying plants.Plant) -> varying f32
+{
+    let look = bitcast(plants.Look, p.look);
+    let own = f32((p.look * 0x9E3779B1) >> 24) * (1.0 / 255.0);
+    let away = length(p.at - f.eye) / f.distance;
+    let last = 0.80 + 0.12 * own;
+    return f32(u32(look.size)) * plants.SIZE_STEP * (1.0 - blades.smooth(last, last + 0.08, away));
+}
+
+// ---------------------------------------------------------------------------
+// Where a point of a plant is
+
+pub struct Stance
+{
+    at: f32x3,
+    size: f32,
+    turn: f32x2,    // cosine and sine
+    push: f32x2,    // how far the wind bends its top over, of its height
+    push0: f32x2,   // the last frame's
+}
+
+// The wind on a plant as a whole: it leans, and sways slowly, the taller the slower.
+spmd fn push_at(
+    f: uniform *const Frame,
+    at: varying f32x3,
+    tall: varying f32,
+    give: varying f32,
+    time: uniform f32,
+) -> varying f32x2
+{
+    let strength: uniform f32 = clamp(f.speed / 14.0, 0.0, 1.5);
+    // Far away it is less than a pixel, and ends. By the plant's own size: whoever shares its
+    // group must not matter, that is another from frame to frame.
+    let pixels = tall / max(length(at - f.eye) * f.pixel, 1.0e-6);
+    let near = blades.smooth(12.0, 20.0, pixels);
+    if (!any(near > 0.0)) { return f32x2(0.0); }
+    let across: uniform f32x2 = f32x2(-f.wind.y, f.wind.x);
+    let u = dot(at.xz, f.wind) - time * f.speed * 1.3;
+    let gust = blades.value(f32x2(u * 0.035, dot(at.xz, across) * 0.02));
+    let pace = time * 4.2 / sqrt(max(tall, 0.5));
+    let phase = at.x * 0.37 + at.z * 0.23;
+    let on = near * strength * give * (0.35 + f.gusts * 1.1 * gust);
+    return f.wind * (on * (0.045 + 0.022 * sin(pace + phase)))
+        + across * (on * 0.018 * sin(pace * 0.81 + phase * 1.7));
+}
+
+pub spmd fn stance_of(
+    f: uniform *const Frame,
+    k: varying plants.Kind,
+    p: varying plants.Plant,
+    size: varying f32,
+) -> varying Stance
+{
+    let look = bitcast(plants.Look, p.look);
+    let a = f32(u32(look.turn)) * (6.2831853 / 256.0);
+    return {
+        at = p.at,
+        size = size,
+        turn = f32x2(cos(a), sin(a)),
+        push = push_at(f, p.at, k.tall * size, k.give, f.time),
+        push0 = push_at(f, p.at, k.tall * size, k.give, f.before),
+    };
+}
+
+pub spmd fn turned(s: varying Stance, v: varying f32x3) -> varying f32x3
+{
+    return f32x3(v.x * s.turn.x + v.z * s.turn.y, v.y, v.z * s.turn.x - v.x * s.turn.y);
+}
+
+// A point of the model, `add` further out in the world, bent over by the wind.
+pub spmd fn stood(
+    s: varying Stance,
+    push: varying f32x2,
+    tall: varying f32,
+    v: varying f32x3,
+    add: varying f32x3,
+) -> varying f32x3
+{
+    let p = turned(s, v) * s.size + add;
+    let h = max(v.y, 0.0) / max(tall, 1.0e-3);
+    let over = push * (h * h * tall * s.size);
+    // (as far down as it goes over, or it would grow)
+    let down = dot(over, over) * 0.5 / max(h * tall * s.size, 0.05);
+    return s.at + f32x3(p.x + over.x, p.y - down, p.z + over.y);
+}
+
+// The kind's tint for a plant, 0..1 between them.
+pub spmd fn tint_of(k: varying plants.Kind, t: varying f32) -> varying f32x3
+{
+    let last = max(k.tint_count, 1) - 1;
+    let x = clamp(t, 0.0, 1.0) * f32(last);
+    let i = min(u32(x), last);
+    let j = min(i + 1, last);
+    var a = k.tints[0];
+    var b = k.tints[0];
+    for (n in 1..plants.TINTS)
+    {
+        a = select(i == n, k.tints[n], a);
+        b = select(j == n, k.tints[n], b);
+    }
+    return (a + (b - a) * (x - floor(x))).xyz;
+}
+
+pub spmd fn unfold8(v: varying u32) -> varying f32x3
+{
+    let x = bitcast(i32, v << 24) >> 24;
+    let y = bitcast(i32, v << 16) >> 24;
+    return data.unfold_normal(f32x2(f32(x), f32(y)) * (1.0 / 127.0));
+}
+
+// The leaves' indices, for as many as a kind has: four sheets a leaf, of four corners each, then
+// one sheet a leaf.
+pub const LEAF_INDICES: u32 = 24;
+
+pub fn leaf_index_buffer(out: []u32, leaves: u32)
+{
+    var n: u32 = 0;
+    for (kind in 0..u32(2))
+    {
+        for (i in 0..leaves * select(kind == 0, u32(4), 1))
+        {
+            let a = i * 4;
+            let corners: [6]u32 = [a, a + 1, a + 2, a, a + 2, a + 3];
+            for (c in 0..u32(6)) { out[n] = corners[c]; n += 1; }
+        }
+    }
+}
+
+test "layouts"
+{
+    static_assert(size_of(Frame) % 16 == 0, "Frame");
+    static_assert(size_of(data.DrawIndexed) == 20, "draws");
+    expect(room_at(VIEWS - 1) + room_of(VIEWS - 1) == ALL_LISTED);
+    for (v in 1..VIEWS) { expect(room_at(v) == room_at(v - 1) + room_of(v - 1)); }
+}

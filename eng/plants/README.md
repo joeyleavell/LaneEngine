@@ -1,0 +1,60 @@
+# eng.plants
+
+Trees, bushes and other plants on a terrain, by the hundred thousand: what a model becomes when it is
+one of them, and where they stand. [eng.render](../render/README.md#trees-and-plants) draws them,
+[eng.terrain.land](../terrain/README.md#trees-and-plants) keeps their rules, maps and single ones in
+the terrain's file, `eng.collision` stops characters and bodies at their trunks.
+
+```lane
+let (shape, why) = plants.shape_of(&arena, &scratch, &asset);    // any imported tree or bush
+var stand = plants.stand(&arena, &field);
+plants.grow(&stand, &field, &pool, sets, singles, which_tiles);  // on the CPU, when something changed
+plants.pack(&stand, kinds);
+render.set_plants(&r, &stand);
+```
+
+## A plant is 16 bytes
+
+Where its foot is (three floats), and 32 bits of kind, turn, size and tint. No scene entity, no matrix.
+`Stand` keeps them by tile, then in clusters of 64 near each other with a box around them: what
+the GPU culls first. 361,665 plants with their clusters take 9.4 MB.
+
+## What a model becomes
+
+A model needs no preparation and no special materials. A mesh made of many small separate pieces, of
+four triangles or fewer each, is taken for leaves; all else is wood. From them come three things that are
+drawn as solid triangles:
+
+- **Wood**: the model's own trunk and branches, with the importer's LODs.
+- **Leaves**: 16 bytes each (place, two directions, size, how open it is to the sky). Those on the
+  outside of the crown come first, each part in an order of chance, so "a ninth of the leaves" is a
+  shorter count and not another list.
+- **A hull**: a closed surface around the crown, made by measuring how far its leaves reach at each
+  height and side. Three shapes, 9 x 10, 5 x 6 and 2 x 5 rings and sides.
+
+No leaf has a cut-out texture, so nothing is alpha-tested and nothing is drawn as a picture of a tree. A
+model whose leaves are cards with pictures of twigs shows as cards without the picture: use leaves that
+are geometry, as the [sample's recipes](../../samples/outdoor/assets/recipes/plants.lane) make them.
+
+A crown with more than 8,192 leaves is thinned to that. The trunk's radius and height, for collision, are
+measured from the wood a stride over the ground.
+
+## Where they stand
+
+A `Set` is a rule (slope, height, hollows, patches of noise, amount), the ground materials it grows on,
+and up to 8 kinds with their share and sizes. The land is cut into squares of `spacing` meters; each
+has one place in it by hash, and its plant if the rule's share there is larger than the place's number.
+So the same land has the same plants every time, on every machine, thread count and vector width, and
+nothing about them is saved.
+
+A tile's `map` (128 x 128 bytes: a cell is 2 x 2 samples) takes the rule's place where somebody painted.
+`Single` ones stand where they are put. `near` finds the plants around a point: for picking fruit, felling,
+or not placing a hut inside an oak.
+
+Only tiles that changed are grown again. All of a 4 x 4 km land, 256 tiles, takes 0.5 to 1.5 s when it
+opens; one tile takes a few milliseconds.
+
+## Tests
+
+`lane test eng/plants` (10 s): a made-up tree's wood, leaves, trunk and hull; the same plants at every
+lane count; slopes, ground materials, amounts and maps; clusters; `near` against all there are.

@@ -16,7 +16,8 @@ layout) and stages the result. Turn it on in a clone with `git config core.hooks
 ## Landscapes
 
 `samples/outdoor` is a 4 x 4 km valley with hills, cliffs, a meadow and a path, to walk through.
-[eng.terrain](eng/terrain/README.md) holds the land, for drawing, collision, the editor and tools.
+[eng.terrain](eng/terrain/README.md) holds the land, for drawing, collision, the editor and tools, and
+[eng.plants](eng/plants/README.md) the trees that stand on it.
 
 ## Sound
 

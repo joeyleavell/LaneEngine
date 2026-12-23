@@ -240,6 +240,10 @@ scene then stands on it: new entities and dropped assets land on the ground, and
   where the pointer drags in the view. `Esc` puts the brush away. A stroke is one undo step.
 - **Materials** lists up to 31 layers, each a material of the project with its rule: slopes and
   heights it likes, noise, and how much it wants its places against the others.
+- **Trees and plants** lists sets of models of the project with their rule: spacing, slopes, heights, patches,
+  the ground materials they grow on; each model with its share, sizes and leaf colors. The brush's
+  **Grow plants** and **Thin plants** paint how many stand where, **Put a plant** sets single ones with a
+  click, **Take plants** takes those away.
 - **Import** stretches a 16-bit gray PNG or a square `.r16`/`.raw` over the terrain.
 
 `Ctrl+S` saves the terrain with the scene, only the tiles that changed. Tools do the same with

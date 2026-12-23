@@ -1,16 +1,17 @@
 # Outdoor
 
 A valley of 4 x 4 km: hills, a level meadow, cliffs, mountains at its edge and a path through it,
-under the atmosphere and clouds, with grass that bends in the wind and under whoever walks through.
-It shows and measures [eng.terrain](../../eng/terrain/README.md) and the
-[grass](../../eng/render/README.md#grass). Trees come next.
+under the atmosphere and clouds, with grass that bends in the wind and under whoever walks through,
+and 360,000 trees and bushes: autumn woods, conifers up the mountains, dead trunks between them.
+It shows and measures [eng.terrain](../../eng/terrain/README.md), the
+[grass](../../eng/render/README.md#grass) and the [trees](../../eng/render/README.md#trees-and-plants).
 
 **Bake the materials first.** They are not in the repository (37 MB). From the repository's root:
 
     lane build --target outdoor
     lane-out\outdoor\outdoor.exe
 
-The first run bakes them from the `.lproc` files in `assets/materials`, then opens a window: hold
+The first run bakes them, and the trees, from the `.lproc` files in `assets/materials` and `assets/plants`, then opens a window: hold
 the right mouse button to look, WASD, E and Q to fly, Shift for speed, F to walk on the ground.
 
 **Walk through it.** `lane build` in this folder, then `lane-out\walk\walk.exe`, or open
@@ -24,7 +25,7 @@ Change them there, in the editor's Render Settings > Terrain, or with the editor
 ## Measuring
 
     outdoor.exe --bench                 a 40 s flight at walking height, up and back, at 1440p
-    outdoor.exe --shot out.ppm --view 1 one picture; views 0 to 5
+    outdoor.exe --shot out.ppm --view 1 one picture; views 0 to 9
     outdoor.exe --prove --size 640x360  is the depth the same with occlusion culling as without
 
 | Option | |
@@ -34,7 +35,7 @@ Change them there, in the editor's Render Settings > Terrain, or with the editor
 | `--wind M` | Meters a second, in place of the sample's 4 |
 | `--walkers N` | That many go in rings ahead of the camera, laying the grass down |
 | `--move M` | A shot's camera goes sideways, meters a second |
-| `--no-grass`, `--no-contact`, `--no-ao` | Without one thing |
+| `--no-plants`, `--no-grass`, `--no-contact`, `--no-ao` | Without one thing |
 | `--far near\|far\|both` | Materials only, far map only, or both (the default) |
 | `--range M`, `--far-from S` | Meters of full detail; samples a pixel from which the far map is taken |
 | `--none` | Without the terrain: what the rest of the frame costs |

@@ -1,0 +1,607 @@
+// Where plants stand: by rules, by a painted map, and one by one. All of it is worked out from
+// numbers, tile by tile of the terrain, and gives the same plants every time.
+//
+//     var s = plants.stand(&arena, &field);
+//     plants.grow(&s, &field, &pool, sets, singles, which);   // tiles whose ground or map changed
+//     plants.pack(&s, kinds);                          // then the lists the renderer takes
+//
+// A set of plants shares out its ground: one place to a square of `spacing`, somewhere in it. How
+// many of the places are taken is the map's say where a tile has one, and the rule's elsewhere.
+
+import std.cpu;
+import std.mem;
+import eng.plants.data;
+import eng.terrain;
+import eng.terrain.data as land;
+
+pub const MAX_SETS: u32 = 8;
+pub const SET_KINDS: u32 = 8;
+pub const MAP_SIDE: u32 = 128;   // of a tile's map: a cell is 2 x 2 samples
+pub const MAP_BYTES: u64 = 128 * 128;
+
+pub struct Member
+{
+    kind: u32,
+    share: f32 = 1.0,
+    size: f32x2,   // from, to: of the model
+}
+
+pub struct Set
+{
+    spacing: f32 = 6.0,
+    on: u32,           // the ground layers it grows on, a bit each; 0: any
+    rule: land.Rule,   // slope, height, hollow, noise and amount: the share of its places
+    members: [SET_KINDS]Member,
+    member_count: u32,
+    seed: u32,
+}
+
+// One plant put by hand.
+pub struct Single
+{
+    at: f32x2,   // world x and z
+    kind: u32,
+    turn: f32,   // of a full turn
+    size: f32 = 1.0,
+    tint: f32,   // under 0: by chance
+}
+
+struct TilePlants
+{
+    plants: []data.Plant,
+    count: u32,
+}
+
+pub struct Stand
+{
+    arena: *mem.Arena,
+    tiles: []TilePlants,
+    maps: [MAX_SETS][][]u8,   // by set, by tile: its map (len 0: none)
+    // packed: tile after tile
+    plants: []data.Plant,
+    count: u32,
+    clusters: []data.Cluster,
+    cluster_count: u32,
+    of_tile: []u32x2,   // by tile: its first cluster, and the one after its last
+    cut: u32,           // plants there was no room for
+    revision: u32,      // goes up with each pack
+}
+
+pub fn stand(arena: *mem.Arena, f: *const terrain.Field) -> Stand
+{
+    let n = u64(f.grid.tiles.x * f.grid.tiles.y);
+    var s = Stand{ arena = arena, .. };
+    s.tiles = mem.alloc(arena, TilePlants, n);
+    s.of_tile = mem.alloc(arena, u32x2, n);
+    for (t in 0..n) { s.tiles[t] = { .. }; s.of_tile[t] = u32x2(0); }
+    for (k in 0..MAX_SETS)
+    {
+        s.maps[k] = mem.alloc(arena, []u8, n);
+        for (t in 0..n) { s.maps[k][t] = s.maps[k][t][0..0]; }
+    }
+    return s;
+}
+
+fn mix(x: u32, z: u32, k: u32) -> u32
+{
+    var h = x * 0x9E3779B1 + z * 0x85EBCA77 + k * 0xC2B2AE3D;
+    h ^= h >> 15;
+    h *= 0x2C1B3C6D;
+    h ^= h >> 12;
+    h *= 0x297A2D39;
+    return h ^ (h >> 15);
+}
+
+// The same of each lane.
+spmd fn mixed(x: varying u32, z: varying u32, k: uniform u32) -> varying u32
+{
+    var h = x * 0x9E3779B1 + z * 0x85EBCA77 + k * 0xC2B2AE3D;
+    h ^= h >> 15;
+    h *= 0x2C1B3C6D;
+    h ^= h >> 12;
+    h *= 0x297A2D39;
+    return h ^ (h >> 15);
+}
+
+spmd fn units(h: varying u32) -> varying f32 { return f32(h & 0xFFFF) * (1.0 / 65536.0); }
+
+fn unit(h: u32) -> f32 { return f32(h & 0xFFFF) * (1.0 / 65536.0); }
+
+// Patches some 40 m across, 0..1: neighbours turn color together.
+fn drift(x: f32, z: f32, seed: u32) -> f32
+{
+    let px = x * 0.025 + 4096.0;
+    let pz = z * 0.025 + 4096.0;
+    let ix = u32(floor(px));
+    let iz = u32(floor(pz));
+    let fx = px - floor(px);
+    let fz = pz - floor(pz);
+    let u = fx * fx * (3.0 - 2.0 * fx);
+    let v = fz * fz * (3.0 - 2.0 * fz);
+    let a = unit(mix(ix, iz, seed)) * (1.0 - u) + unit(mix(ix + 1, iz, seed)) * u;
+    let b = unit(mix(ix, iz + 1, seed)) * (1.0 - u) + unit(mix(ix + 1, iz + 1, seed)) * u;
+    return a * (1.0 - v) + b * v;
+}
+
+fn tint_at(x: f32, z: f32, h: u32) -> f32
+{
+    return clamp((drift(x, z, 77) - 0.5) * 1.5 + 0.5 + (unit(h) - 0.5) * 0.7, 0.0, 1.0);
+}
+
+// What a rule makes of the ground at `p`, world units from the terrain's corner.
+struct There
+{
+    y: f32,
+    share: f32,   // of the places there: 0..1; 0 outside, in a hole, or on ground it is not for
+}
+
+const NOTHING: f32 = 1.0e30;
+
+// (the height is terrain.surface_at's)
+spmd fn there(
+    g: uniform *const land.Grid,
+    slots: uniform []const u32,
+    heights: uniform []const u16,
+    paint: uniform []const u8,
+    rules: uniform []const land.Rule,
+    set: uniform *const Set,
+    p: varying f32x2,
+) -> varying There
+{
+    let c = p * g.inv_spacing;
+    let ix = i32(clamp(floor(c.x), 0.0, f32(g.samples.x - 1)));
+    let iz = i32(clamp(floor(c.y), 0.0, f32(g.samples.y - 1)));
+    let fx = clamp(c.x - f32(ix), 0.0, 1.0);
+    let fz = clamp(c.y - f32(iz), 0.0, 1.0);
+    let east = fx >= fz;
+    let sx = select(east, ix + 1, ix);
+    let sz = select(east, iz, iz + 1);
+    let h00 = land.height(g, slots, heights, ix, iz);
+    let h11 = land.height(g, slots, heights, ix + 1, iz + 1);
+    let side = land.height(g, slots, heights, sx, sz);
+    let dx = select(east, side - h00, h11 - side);
+    let dz = select(east, h11 - side, side - h00);
+    let y = g.origin.y + h00 + dx * fx + dz * fz;
+    let open = is_hole(paint, land.sample_row(g, slots, ix, iz))
+        || is_hole(paint, land.sample_row(g, slots, ix + 1, iz + 1))
+        || is_hole(paint, land.sample_row(g, slots, sx, sz));
+    var hollow: varying f32 = 0.0;
+    if (set.rule.hollow != 0.0)
+    {
+        hollow = (land.height(g, slots, heights, ix - 4, iz)
+            + land.height(g, slots, heights, ix + 4, iz)
+            + land.height(g, slots, heights, ix, iz - 4)
+            + land.height(g, slots, heights, ix, iz + 4))
+            * 0.25
+            - h00;
+    }
+    let slope = sqrt(dx * dx + dz * dz) * g.inv_spacing;
+    let w = land.wanted(&set.rule, g.origin.xz + p, y, slope, hollow);
+    let share = select(open, 0.0, clamp(w, 0.0, 1.0));
+    return { y = y, share = share };
+}
+
+spmd fn is_hole(paint: uniform []const u8, at: varying u32) -> varying bool
+{
+    let v = u32(gather(paint, at));
+    return (v & 31) == land.HOLE && (v >> 5) >= 4;
+}
+
+// Whether the ground material there is one of `on`.
+spmd fn on_layer(
+    g: uniform *const land.Grid,
+    slots: uniform []const u32,
+    heights: uniform []const u16,
+    paint: uniform []const u8,
+    rules: uniform []const land.Rule,
+    on: uniform u32,
+    p: varying f32x2,
+) -> varying bool
+{
+    let ix = i32(clamp(p.x * g.inv_spacing + 0.5, 0.0, f32(g.samples.x - 1)));
+    let iz = i32(clamp(p.y * g.inv_spacing + 0.5, 0.0, f32(g.samples.y - 1)));
+    let own = u32(gather(paint, land.sample_row(g, slots, ix, iz)));
+    let n: uniform u32 = trunc(u32, len(rules));
+    let layer = land.ground_at(g, slots, heights, rules, n, ix, iz, own) & 31;
+    return ((on >> layer) & 1) != 0;
+}
+
+struct Squares
+{
+    x0: u32,
+    z0: u32,
+    w: u32,
+    h: u32,
+    step: f32,
+    seed: u32,
+}
+
+spmd fn plant_in(q: uniform *const Squares, x: varying u32, z: varying u32) -> varying f32x2
+{
+    let h = mixed(x, z, q.seed);
+    return f32x2(
+        (f32(x) + 0.15 + 0.7 * units(h)) * q.step,
+        (f32(z) + 0.15 + 0.7 * units(h >> 16)) * q.step,
+    );
+}
+
+// The height of the ground for each square whose plant the rule wants, else NOTHING.
+kernel try_places(
+    g: *const land.Grid,
+    slots: []const u32,
+    heights: []const u16,
+    paint: []const u8,
+    rules: []const land.Rule,
+    set: *const Set,
+    q: *const Squares,
+    out: []f32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= q.w * q.h) { return; }
+    let x = q.x0 + i % q.w;
+    let z = q.z0 + i / q.w;
+    let p = plant_in(q, x, z);
+    let t = there(g, slots, heights, paint, rules, set, p);
+    let taken = units(mixed(x, z, q.seed + 1000));
+    var y = select(taken < t.share, t.y, NOTHING);
+    if (set.on != 0 && any(y != NOTHING))
+    {
+        let fits = on_layer(g, slots, heights, paint, rules, set.on, p);
+        y = select(fits, y, NOTHING);
+    }
+    scatter(out, i, y);
+}
+
+kernel map_shares(
+    g: *const land.Grid,
+    slots: []const u32,
+    heights: []const u16,
+    paint: []const u8,
+    rules: []const land.Rule,
+    set: *const Set,
+    corner: f32x2,
+    cell: f32,
+    out: []u8,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= MAP_SIDE * MAP_SIDE) { return; }
+    let p = corner + (f32x2(f32(i % MAP_SIDE), f32(i / MAP_SIDE)) + 0.5) * cell;
+    var share = there(g, slots, heights, paint, rules, set, p).share;
+    if (set.on != 0 && any(share > 0.0))
+    {
+        share = select(on_layer(g, slots, heights, paint, rules, set.on, p), share, 0.0);
+    }
+    scatter(out, i, trunc(u8, u32(share * 255.0 + 0.5)));
+}
+
+// A map that says what the rule does: painting starts from it.
+pub fn map_of_rule(
+    s: *Stand,
+    f: *const terrain.Field,
+    pool: *cpu.Pool,
+    set: *const Set,
+    tile: u32,
+) -> []u8
+{
+    let map = mem.alloc(s.arena, u8, MAP_BYTES);
+    let g = &f.grid;
+    let side = f32(land.TILE) * g.spacing;
+    let corner = f32x2(f32(tile % g.tiles.x), f32(tile / g.tiles.x)) * side;
+    cpu.dispatch(
+        pool,
+        map_shares,
+        MAP_SIDE * MAP_SIDE,
+        &f.grid,
+        f.slots,
+        f.heights,
+        f.paint,
+        f.rules[0..u64(f.layer_count)],
+        set,
+        corner,
+        side / f32(MAP_SIDE),
+        map,
+    );
+    return map;
+}
+
+// The share of a map's places taken at `at`, tile cells from its first.
+fn map_at(map: []const u8, at: f32x2) -> f32
+{
+    let x = min(u32(max(at.x, 0.0)), MAP_SIDE - 1);
+    let z = min(u32(max(at.y, 0.0)), MAP_SIDE - 1);
+    return f32(map[z * MAP_SIDE + x]) * (1.0 / 255.0);
+}
+
+fn put(arena: *mem.Arena, t: *TilePlants, p: data.Plant)
+{
+    if (u64(t.count) == len(t.plants))
+    {
+        let more = mem.alloc(arena, data.Plant, max(len(t.plants) * 2, u64(256)));
+        for (i in 0..t.count) { more[i] = t.plants[i]; }
+        t.plants = more;
+    }
+    t.plants[t.count] = p;
+    t.count += 1;
+}
+
+// The plants of the tiles `which` says (one each), from scratch.
+pub fn grow(
+    s: *Stand,
+    f: *const terrain.Field,
+    pool: *cpu.Pool,
+    sets: []const Set,
+    singles: []const Single,
+    which: []const bool,
+)
+{
+    let g = &f.grid;
+    let side = f32(land.TILE) * g.spacing;
+    for (t in 0..len(s.tiles)) { if (which[t]) { s.tiles[t].count = 0; } }
+    for (k in 0..min(len(sets), u64(MAX_SETS)))
+    {
+        // By runs of tiles in a row.
+        for (tz in 0..g.tiles.y)
+        {
+            var tx: u32 = 0;
+            while (tx < g.tiles.x)
+            {
+                if (!which[tz * g.tiles.x + tx]) { tx += 1; continue; }
+                let from = tx;
+                while (tx < g.tiles.x && which[tz * g.tiles.x + tx]) { tx += 1; }
+                grow_run(s, f, pool, &sets[k], trunc(u32, k), tz, from, tx);
+            }
+        }
+    }
+    for (i in 0..len(singles))
+    {
+        let o = &singles[i];
+        let ground = terrain.surface_at(f, o.at.x, o.at.y);
+        if (!ground.inside) { continue; }
+        let q = (o.at - g.origin.xz) / side;
+        let tile = min(u32(q.y), g.tiles.y - 1) * g.tiles.x + min(u32(q.x), g.tiles.x - 1);
+        if (!which[tile]) { continue; }
+        let h = mix(bitcast(u32, o.at.x), bitcast(u32, o.at.y), 9);
+        let tint = select(o.tint < 0.0, tint_at(o.at.x, o.at.y, h), o.tint);
+        put(
+            s.arena,
+            &s.tiles[tile],
+            {
+                at = f32x3(o.at.x, ground.y, o.at.y),
+                look = data.look_of(o.kind, o.turn, o.size, tint),
+            },
+        );
+    }
+}
+
+fn grow_run(
+    s: *Stand,
+    f: *const terrain.Field,
+    pool: *cpu.Pool,
+    set: *const Set,
+    index: u32,
+    tz: u32,
+    from: u32,
+    to: u32,
+)
+{
+    let g = &f.grid;
+    let side = f32(land.TILE) * g.spacing;
+    var shares: f32 = 0.0;
+    for (m in 0..set.member_count) { shares += max(set.members[m].share, 0.0); }
+    if (shares <= 0.0) { return; }
+    var mapped = false;
+    for (tx in from..to) { mapped = mapped || len(s.maps[index][tz * g.tiles.x + tx]) > 0; }
+    let ruled = set.rule.amount > 0.0;
+    if (!mapped && !ruled) { return; }
+    let step = max(set.spacing, 0.5);
+    // The squares run over the whole terrain, so tiles meet without a seam: a tile has those whose
+    // plant stands on it.
+    var q = Squares{ step = step, seed = set.seed * 64 + index, .. };
+    q.x0 = u32(floor(f32(from) * side / step));
+    q.z0 = u32(floor(f32(tz) * side / step));
+    q.w = u32(floor(f32(to) * side / step)) + 1 - q.x0;
+    q.h = u32(floor(f32(tz + 1) * side / step)) + 1 - q.z0;
+    let n = u64(q.w) * u64(q.h);
+    var scratch = mem.arena_reserve(n * 4 + 4096);
+    defer mem.arena_release(&scratch);
+    let ys = mem.alloc(&scratch, f32, select(ruled, n, u64(0)));
+    if (ruled)
+    {
+        cpu.dispatch(
+            pool,
+            try_places,
+            q.w * q.h,
+            &f.grid,
+            f.slots,
+            f.heights,
+            f.paint,
+            f.rules[0..u64(f.layer_count)],
+            set,
+            &q,
+            ys,
+        );
+    }
+    for (i in 0..q.w * q.h)
+    {
+        // (most squares of a rule have nothing)
+        let y0 = select(ruled, ys[select(ruled, u64(i), 0)], NOTHING);
+        if (y0 == NOTHING && !mapped) { continue; }
+        let x = q.x0 + i % q.w;
+        let z = q.z0 + i / q.w;
+        let h = mix(x, z, q.seed);
+        let p = f32x2(
+            (f32(x) + 0.15 + 0.7 * unit(h)) * step,
+            (f32(z) + 0.15 + 0.7 * unit(h >> 16)) * step,
+        );
+        let tx = u32(p.x / side);
+        if (tx < from || tx >= to || u32(p.y / side) != tz) { continue; }
+        let tile = tz * g.tiles.x + tx;
+        let map = s.maps[index][tile];
+        let h1 = mix(x, z, q.seed + 1000);
+        let at = g.origin.xz + p;
+        var y = y0;
+        if (len(map) > 0)
+        {
+            let own = (p - f32x2(f32(tx), f32(tz)) * side) * (f32(MAP_SIDE) / side);
+            if (unit(h1) >= map_at(map, own)) { continue; }
+            let ground = terrain.surface_at(f, at.x, at.y);
+            if (!ground.inside) { continue; }
+            y = ground.y;
+        }
+        if (y == NOTHING) { continue; }
+        let h2 = mix(x, z, q.seed + 2000);
+        var pick = unit(h2) * shares;
+        var m: u32 = 0;
+        while (m + 1 < set.member_count && pick >= max(set.members[m].share, 0.0))
+        {
+            pick -= max(set.members[m].share, 0.0);
+            m += 1;
+        }
+        let of = &set.members[m];
+        // (more middling ones than small or large)
+        let t = (unit(h2 >> 16) + unit(h1 >> 16)) * 0.5;
+        put(
+            s.arena,
+            &s.tiles[tile],
+            {
+                at = f32x3(at.x, y, at.y),
+                look = data.look_of(
+                    of.kind,
+                    unit(h >> 5),
+                    of.size.x + (of.size.y - of.size.x) * t,
+                    tint_at(at.x, at.y, h1 >> 7),
+                ),
+            },
+        );
+    }
+}
+
+// Interleaves the low 5 bits of x and z.
+fn weave(x: u32, z: u32) -> u32
+{
+    var o: u32 = 0;
+    for (b in 0..u32(5)) { o |= ((x >> b) & 1) << (b * 2) | ((z >> b) & 1) << (b * 2 + 1); }
+    return o;
+}
+
+fn box_of(p: *const data.Plant, k: *const data.Kind) -> (f32x3, f32x3)
+{
+    let size = data.size_of_plant(p);
+    // (as far as the wind may bend it, and a leaf's swelling)
+    let r = (k.reach + k.leaf * 2.0 + k.tall * 0.08) * size;
+    let low = p.at - f32x3(r, 0.5 * size, r);
+    return (low, p.at + f32x3(r, (k.tall + k.leaf * 2.0) * size, r));
+}
+
+// Every tile's plants one after another, near ones together, and the clusters they are culled by.
+pub fn pack(s: *Stand, kinds: []const data.Kind)
+{
+    var total: u64 = 0;
+    for (t in 0..len(s.tiles)) { total += u64(s.tiles[t].count); }
+    let room = min(total, u64(data.MAX_PLANTS));
+    s.cut = trunc(u32, total - room);
+    if (len(s.plants) < room) { s.plants = mem.alloc(s.arena, data.Plant, room + room / 4 + 256); }
+    // (a cluster is cut short at a tile's end)
+    let most = room / u64(data.CLUSTER) + len(s.tiles);
+    if (len(s.clusters) < most)
+    {
+        s.clusters = mem.alloc(s.arena, data.Cluster, most + most / 4 + 16);
+    }
+    var n: u32 = 0;
+    var c: u32 = 0;
+    for (t in 0..len(s.tiles))
+    {
+        let from = s.tiles[t].plants[0..u64(min(s.tiles[t].count, trunc(u32, room) - n))];
+        let first = n;
+        s.of_tile[t] = u32x2(c, c);
+        if (len(from) == 0) { continue; }
+        // By squares of a thirty-second of the tile, along a curve that stays near itself.
+        var lo = f32x2(1.0e30);
+        var hi = f32x2(-1.0e30);
+        for (i in 0..len(from)) { lo = min(lo, from[i].at.xz); hi = max(hi, from[i].at.xz); }
+        let scale = 31.99 / max(max(hi.x - lo.x, hi.y - lo.y), 1.0e-3);
+        var starts: [1025]u32 = undefined;
+        for (i in 0..1025) { starts[i] = 0; }
+        for (i in 0..len(from))
+        {
+            let q = (from[i].at.xz - lo) * scale;
+            starts[weave(u32(q.x), u32(q.y)) + 1] += 1;
+        }
+        for (i in 1..1025) { starts[i] += starts[i - 1]; }
+        for (i in 0..len(from))
+        {
+            let q = (from[i].at.xz - lo) * scale;
+            let k = weave(u32(q.x), u32(q.y));
+            s.plants[first + starts[k]] = from[i];
+            starts[k] += 1;
+        }
+        n += trunc(u32, len(from));
+        var at = first;
+        while (at < n)
+        {
+            let count = min(n - at, data.CLUSTER);
+            var o = data.Cluster{
+                lo = f32x3(1.0e30),
+                first = at,
+                hi = f32x3(-1.0e30),
+                count = count,
+            };
+            for (i in at..at + count)
+            {
+                let p = &s.plants[i];
+                let (a, b) = box_of(
+                    p,
+                    &kinds[min(u64(u32(bitcast(data.Look, p.look).kind)), len(kinds) - 1)],
+                );
+                o.lo = min(o.lo, a);
+                o.hi = max(o.hi, b);
+            }
+            s.clusters[c] = o;
+            c += 1;
+            at += count;
+        }
+        s.of_tile[t].y = c;
+    }
+    s.count = n;
+    s.cluster_count = c;
+    s.revision += 1;
+}
+
+// The plants whose trunk stands within `reach` of `at`, as places in s.plants: how many.
+pub fn near(s: *const Stand, f: *const terrain.Field, at: f32x3, reach: f32, out: []u32) -> u32
+{
+    let g = &f.grid;
+    let inv = g.inv_spacing / f32(land.TILE);
+    let lo = f32x2(at.x - reach - g.origin.x, at.z - reach - g.origin.z) * inv;
+    let hi = f32x2(at.x + reach - g.origin.x, at.z + reach - g.origin.z) * inv;
+    if (hi.x < 0.0 || hi.y < 0.0 || s.count == 0) { return 0; }
+    var n: u32 = 0;
+    for (z in u32(max(lo.y, 0.0))..min(u32(hi.y) + 1, g.tiles.y))
+    {
+        for (x in u32(max(lo.x, 0.0))..min(u32(hi.x) + 1, g.tiles.x))
+        {
+            let of = s.of_tile[z * g.tiles.x + x];
+            for (c in of.x..of.y)
+            {
+                let k = &s.clusters[c];
+                if (at.x + reach < k.lo.x
+                    || at.z + reach < k.lo.z
+                    || at.x - reach > k.hi.x
+                    || at.z - reach > k.hi.z)
+                {
+                    continue;
+                }
+                for (i in k.first..k.first + k.count)
+                {
+                    let d = s.plants[i].at.xz - at.xz;
+                    if (dot(d, d) > reach * reach || u64(n) == len(out)) { continue; }
+                    out[n] = i;
+                    n += 1;
+                }
+            }
+        }
+    }
+    return n;
+}

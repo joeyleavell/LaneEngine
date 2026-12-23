@@ -76,6 +76,11 @@ same tests as if each had been added, at every lane count. A hit's `prim` then h
 `GROUND`: use `is_ground`, `owner_of` and `triangle_of`, not the level's arrays. The ground may
 change between queries; there is nothing to build again.
 
+**Trunks** (`trunks.lane`). `Ground.trunks` adds the trees that stand on it ([eng.plants](../plants/README.md)): each
+trunk a prism of six sides, worked out from its 16-byte plant when a query passes near, found by
+tile, then cluster, then plant. A hit has the bit `TRUNK` beside `GROUND`: `is_trunk` tells, `plant_of` says
+which, `ground_corners` and `ground_beyond` answer for it. Crowns and bushes stop nothing.
+
 `box_all` lists the ground's triangles in a box, for `eng.physics`; `box_prims` does not.
 `ground_corners` and `ground_beyond` give one triangle's corners and what is across its edges.
 

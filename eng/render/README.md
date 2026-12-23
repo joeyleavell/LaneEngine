@@ -181,6 +181,7 @@ occlusion x5    compute    plan, mid-frame farthest depths, retest and the secon
 gbuffer (late)  graphics   what the first pass left out by mistake
 terrain         graphics   a terrain is set (terrain_* passes): its patches chosen, drawn, the hidden ones tested again
 grass           both       something grows on it: the frame's blades made, then drawn
+plants          both       trees stand on it: listed for the camera and each cascade (plants_make), drawn (plants_draw, plants_shadow)
 depth_range     compute    per 64² tile, the nearest and farthest covered depth → stats (the split range)
 ao_depth        compute    depth → weighted linear AO depths and nearest reverse Z for SSR and SSGI in separate R32F images, and the farthest for the next frame's occlusion culling
 contact_shadow  compute    `Lighting.contact_shadows`: depth marched toward the sun -> R8 visibility
@@ -482,19 +483,74 @@ lies is 32 x 32 m around the camera and is only updated while something lies in 
 | | Low | Medium | High | Ultra |
 |---|---|---|---|---|
 | Budget | 0.35 | 0.65 | 1.00 | |
-| The flight | 0.09 | 0.14 | 0.27 | 0.34 |
-| A meadow to the horizon | 0.16 | 0.26 | 0.43 | 0.61 |
-| Looking down at the feet | 0.24 | 0.33 | 0.49 | 0.65 |
+| The flight | 0.03 | 0.06 | 0.10 | 0.16 |
+| A meadow to the horizon | 0.13 | 0.20 | 0.33 | 0.46 |
+| Looking down at the feet | 0.20 | 0.28 | 0.41 | 0.55 |
 | Blades in the meadow | 36,000 | 100,000 | 258,000 | 402,000 |
 
-Other programs were using the GPU, and passes that never vary jumped by milliseconds too, so the worst
-frames (2 to 6 ms) say nothing about grass; its own worst is not known. GPU memory: 20.5 MB. Eight
+The worst frame at High was 0.6; in a second run 1.2, where every pass took twice as long for a moment.
+(With trees in the scene, which hide some of it; the count of blades is from before the trees.) GPU
+memory: 20.5 MB. Eight
 things walking through it cost nothing measurable.
 
 **What it does not do yet.** Contact shadows cost more over it: 0.27 ms in the meadow.
 A still camera sees fine blades flicker by about 2 of 255 from frame to frame (0.3 without grass),
 because the temporal anti-aliasing blends only two frames. Lamps do not shine through leaves, only the
 sun does. Voxel GI, ray tracing and reflections beyond the screen have no blades.
+
+### Trees and plants
+
+`render.set_plant_kinds(&r, kinds)` and `render.set_plants(&r, &stand)` draw what stands on the terrain; none takes it
+away with its passes and memory. Code: `plants.lane`, `shaders/plants/`. The scene's terrain does this itself.
+What a model is made into and where plants stand: [eng.plants](../plants/README.md).
+
+**All of it is solid triangles.** No alpha test, no dithered fade, no pictures of trees. Leaves cost what
+grass costs, hidden ones are rejected early, and a wood looks right from above as well as from inside.
+
+**Distance.** One number decides: how long a middling leaf is on the screen, in pixels.
+
+| A leaf is | It is drawn as |
+|---|---|
+| over 20 pixels | every leaf, each four leaflets |
+| 8 to 20 | the outer leaves, a sheet each, over a hull in the crown's middle |
+| 4 to 8 | a third of them; the hull is larger |
+| 1.8 to 4 | a ninth |
+| less | the hull alone, in one of three shapes |
+
+Leaves go at their own moment, by shrinking, while those that stay grow and the hull swells to meet them,
+so there is no moment at which a tree changes. The hull is painted with leaves and lit by the same normals.
+
+**Made on the GPU, each frame.** Compute passes test clusters of 64 plants against each view, then each
+plant in them, against the depth pyramid of this same frame too, and write one list of parts for the
+camera and one for each sun cascade. 20 indirect calls show them, whatever grows. The CPU sends a
+constant buffer.
+
+**Shadows** come from hulls and wood, and leaves close by. In a shadow map a crown is a little smaller than the
+one the camera sees, or it would lie in its own shadow.
+
+**Light.** Leaves and hulls are marked as leaves in the G-buffer: the sun shines through them, and ambient
+occlusion found on the screen darkens them by 60% at most, since a leaf in front of a leaf is no wall.
+
+**Wind** leans the whole tree, swings its branches and flutters its leaves, in shadows and in motion vectors too.
+
+**Measured.** `outdoor.exe --bench`, 361,665 plants on 4 x 4 km, 1440p, RX 7900 XTX with nothing else drawing,
+ms: median (worst of 1200 frames on the flight, of 120 standing). Budget at High: 1.00 to draw, 0.50 for shadows.
+
+| Drawn into the G-buffer | Low | Medium | High | Ultra |
+|---|---|---|---|---|
+| The flight | 0.20 (0.43) | 0.31 | 0.38 (0.87) | 0.64 |
+| Forest edge, trees to the horizon | 0.30 (0.31) | 0.44 (0.46) | 0.58 (0.63) | 0.99 (1.01) |
+| Conifers on a slope | 0.35 (0.36) | 0.46 (0.51) | 0.60 (0.63) | 1.03 (1.06) |
+| In the wood | 0.42 (0.43) | 0.55 (0.57) | 0.67 (0.70) | 0.86 (0.89) |
+| From above, as over a table | 0.15 (0.16) | 0.22 (0.23) | 0.32 (0.33) | 0.58 (0.59) |
+
+Choosing them takes 0.02 to 0.07 more (worst 0.25), and the sun's cascades, at High, 0.03 to 0.23 (worst 0.45).
+At Medium and Ultra every pass was disturbed on the flight, so its worst frames there are not given.
+On the CPU trees cannot be told from noise; ground, grass and trees together take about 0.14 ms a frame,
+over the 0.10 they were to stay under. GPU memory: 14.7 MB.
+
+**What it does not do yet.** Voxel GI, ray tracing, reflections beyond the screen and local lights' shadow maps
+have no trees. Only the sun shines through leaves. Far crowns are smooth lumps when a lens looks closely.
 
 ### Skinned meshes
 
@@ -893,6 +949,7 @@ make targets again and wait for the GPU once, so it is not meant for every frame
 | Contact shadows, if the scene wants them | off | 28 pixels | 60 | 124 |
 | Terrain: full detail within, far map from | 160 samples, 0.2 samples a pixel | 256, 0.28 | 512, 0.35 | 768, 0.6 |
 | Grass: all blades within, last ones at | 9 m, 70 m | 15, 110 | 24, 180 | 30, 250 |
+| Trees: detail, the same in shadows, last ones at | 0.5, 0.25, 2 km | 0.75, 0.3, 3 | 1, 0.3, 4 | 1.5, 0.4, 6 |
 | Stochastic lights | off | off | off | off |
 | Depth of field, if the scene wants it: taps | 12 | 20 | 36 | 64 |
 | Particles: alive at most, size | 32,768, half | 65,536, half | 131,072, full | 262,144, full |
