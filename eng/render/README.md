@@ -132,6 +132,10 @@ radiance L and front fog (F, f), it composes `f L + (1 - T) F + T B`.
   possible tiles the resolve dispatch uses a full 2D grid with mask checks.
   The bucket stays resident until renderer teardown, so hiding every pane
   still leaves the count and classification passes.
+* A blended surface without transmission can be sheer cloth (`data.light_through`, "Light
+  through" in the editor, `KHR_materials_diffuse_transmission` in glTF): the sun and the
+  lamps behind it shine through as through a leaf (`deferred.sheer`), spread out and in its
+  color, strongest looking toward the light. The sky's light from behind is not added.
 * Transparent surfaces do not write opaque velocity or depth, cast shadows,
   receive local shadow maps, or refract. The transmission texture is retained
   on glTF model materials. Standalone `.lmat` files expose the factor.

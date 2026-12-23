@@ -117,10 +117,10 @@ The first three are the renderer's vertex and index streams byte for byte (`eng.
 | 8 | u16 | base_color_map | texture k + 1 in the textures section, 0: none (`baseColorTexture`) |
 | 10 | u16 | normal_map | the same (`normalTexture`) |
 | 12 | u16 | metal_rough_map | the same (`metallicRoughnessTexture`) |
-| 14 | u16 | flags | bit 0 double sided, bit 1 unlit, bit 7 alpha blend, bit 13 transmission |
+| 14 | u16 | flags | bit 0 double sided, bit 1 unlit, bit 7 alpha blend, bit 13 transmission, bit 14 light through (blended, without transmission) |
 | 16 | u16 x 2 | surface maps | emissive and occlusion, same indexing |
 | 20 | u32 | emissive | linear factor in RGB9E5 |
-| 24 | f32 x 3 | factors | emissive intensity, normal scale and occlusion strength. With transmission, the last word holds occlusion strength (low 8 bits), transmission factor (next 8 bits) and linear texture index (high 16 bits) |
+| 24 | f32 x 3 | factors | emissive intensity, normal scale and occlusion strength. With transmission, the last word holds occlusion strength (low 8 bits), transmission factor (next 8 bits) and linear texture index (high 16 bits). With light through, occlusion strength and that factor in the same bits |
 | 36 | 12 B x 5 | UV transforms | base, normal, metallic-roughness, emissive, occlusion. Each has half2 scale, half2 offset and f32 rotation in radians |
 
 A primitive without a material gets glTF's default (white, roughness 1, metallic 1, no maps), added as the last material.
@@ -221,7 +221,7 @@ encode   one dispatch for every block of every level of every texture, straight 
 - **BC7** (`bc/bc7.lane`), for base color: mode 6 (one subset, RGBA endpoints of 7 bits + a p-bit, 4-bit indices) for every block: endpoints from the block's principal axis (power iteration on the 4×4 covariance), quantized with the better p-bit, indices by projection checked against the neighboring index, then two least-squares refits kept when better. An opaque block whose mode 6 error is above 256 (squared, summed over its 16 texels) also tries **mode 1** (two subsets of RGB, 6 bits + a shared p-bit, 3-bit indices) over the 4 partitions closest, in Hamming distance, to the split of its texels by its principal axis, each subset fitted the same way, and keeps the better. The bitstream is checked against the GPU: an RX 7900 XTX decodes every block within 1 of the CPU decoder (`bc/decode.lane`).
 - **BC5** (`bc/bc5.lane`), for normal maps (X, Y) and metallic-roughness maps (roughness, metalness): each channel's endpoints at its extremes in the 8-value mode, indices by rounding, one least-squares refit kept when better.
 - An image that cannot be read (no `bufferView`: a `uri`; neither PNG nor JPEG; a bad header) is dropped: its materials use the renderer's default for that map. One that fails to decode is filled with the map's neutral value (white; a flat normal). Both are counted in `Stats` (`textures_dropped`, `textures_failed`, `texture_message`); conversion goes on.
-- Supports `KHR_texture_transform` per map, `KHR_materials_unlit`, `KHR_materials_emissive_strength`, normal scale, occlusion strength and `doubleSided`. Masked and opaque materials can each be single or double sided. A positive `KHR_materials_transmission.transmissionFactor` selects the forward path even for opaque coverage. Its optional texture uses the linear red channel at UV0, without a separate transform.
+- Supports `KHR_texture_transform` per map, `KHR_materials_unlit`, `KHR_materials_emissive_strength`, normal scale, occlusion strength and `doubleSided`. Masked and opaque materials can each be single or double sided. A positive `KHR_materials_transmission.transmissionFactor` selects the forward path even for opaque coverage. Its optional texture uses the linear red channel at UV0, without a separate transform. `KHR_materials_diffuse_transmission.diffuseTransmissionFactor` is read for `BLEND` materials without transmission, as light through sheer cloth; its color and textures are not.
 - `BLEND` uses base color alpha for coverage. All maps use `TEXCOORD_0`. Other requested UV sets are counted. Tangents are reconstructed in the G-buffer.
 
 ### How it runs

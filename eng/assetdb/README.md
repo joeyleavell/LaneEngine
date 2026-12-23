@@ -142,7 +142,7 @@ JSON, like `.lscene`, so materials diff in git. Every member may be left out:
 }
 ```
 
-Base and emission colors are linear factors multiplied by sRGB textures. Emissive intensity can exceed one. Normal scale changes tangent-space X and Y. Occlusion uses R, roughness G and metalness B. For packed ORM, give `occlusion` and `metal_rough` the same texture path. Set `alpha.mode` to `cutout` for a mask. Double sided works independently. Use `blend` for alpha coverage. Standard Surface also accepts a top-level `transmission` number from 0 to 1. This controls the transmitted fraction of dielectric light independently of coverage.
+Base and emission colors are linear factors multiplied by sRGB textures. Emissive intensity can exceed one. Normal scale changes tangent-space X and Y. Occlusion uses R, roughness G and metalness B. For packed ORM, give `occlusion` and `metal_rough` the same texture path. Set `alpha.mode` to `cutout` for a mask. Double sided works independently. Use `blend` for alpha coverage. Standard Surface also accepts a top-level `transmission` number from 0 to 1. This controls the transmitted fraction of dielectric light independently of coverage. For sheer cloth, a blended material without transmission takes `light_through` from 0 to 1: how much of the light behind it shines through.
 
 The shared UV transform applies scale, rotation in radians and offset in order. Any texture slot can override it with its own `uv` object. Imported materials preserve independent transforms in these overrides.
 
