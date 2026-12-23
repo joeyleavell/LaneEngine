@@ -5,7 +5,8 @@
 # Writes (all committed):
 #   assets/figure.glb       the figure of tools/assetc/make_character.py with the clips a character
 #                           needs to be steered: Idle, Walk, Run, Back, Left, Right, Jump, Fall,
-#                           Land, Wave, Aim, Aim up, Aim down, Reload and Strike (which goes 0.9 m ahead)
+#                           Land, Wave, Aim, Aim up, Aim down, Reload, Strike (which goes 0.9 m ahead)
+#                           and Up from the back and front, for who has fallen
 #   assets/brute.glb        someone built otherwise: short legs, long thick arms that hang at rest,
 #                           bones with other names and other axes, and no clips. It plays figure.glb's
 #   assets/step.wav, hit.wav   a foot down, and a strike that lands
@@ -209,6 +210,88 @@ def strike(u):
     return pose(t, (0, -0.10 * k, 0.9 * (0.62 * go + 0.38 * back)))
 
 
+def limb_to(turns, names, at, pole):
+    """`turns` with a limb of two bones (its upper, lower and end joint) bent so that its end is at `at`, from
+    the unmoved hips; the middle one toward `pole`."""
+    turn, place = turned(turns)
+    upper, lower, end = (mc.NAMES.index(n) for n in names)
+    r1, r2 = mc.sub(mc.PLACE[lower], mc.PLACE[upper]), mc.sub(mc.PLACE[end], mc.PLACE[lower])
+    l1, l2 = mc.length(r1), mc.length(r2)
+    way = mc.sub(at, place[names[0]])
+    d = max(min(mc.length(way), l1 + l2 - 0.0005), 0.05)
+    way = mc.unit(way)
+    k = (l1 * l1 + d * d - l2 * l2) / (2 * d)
+    out = mc.unit(mc.sub(pole, mc.mul(way, mc.dot(pole, way))))
+    middle = mc.add(mc.mul(way, k), mc.mul(out, math.sqrt(max(l1 * l1 - k * k, 0.0))))
+    a, b = arc(r1, middle), arc(r2, mc.sub(mc.mul(way, d), middle))
+    t = dict(turns)
+    t[names[0]] = qmul(mc.qconj(turn[mc.NAMES[mc.PARENT[upper]]]), a)
+    t[names[1]] = qmul(mc.qconj(a), b)
+    return t
+
+
+def rising(keys):
+    """A clip of someone getting up: at each key when, the hips' height and place ahead, how they lean, turns,
+    where each ankle is (height, ahead) and how its foot points down, the knees' way, and where the hands
+    are on the floor (aside, height, ahead), or None. The limbs are solved in between, so what is on the
+    floor stays on it."""
+    def mix(a, b, k): return a + (b - a) * k
+
+    def at(u):
+        for a, b in zip(keys, keys[1:]):
+            if u <= b['u'] + 1e-9:
+                break
+        k = smooth((u - a['u']) / (b['u'] - a['u']))
+        none = (0.0, 0.0, 0.0, 1.0)
+        names = set(a['turns']) | set(b['turns'])
+        t = {n: mc.slerp(a['turns'].get(n, none), b['turns'].get(n, none), k) for n in names}
+        t['Hips'] = axis(1, 0, 0, mix(a['lean'], b['lean'], k))
+        up, ahead = mix(a['hips'][0], b['hips'][0], k), mix(a['hips'][1], b['hips'][1], k)
+        moved = (0.0, up - 0.98, ahead)
+        held = [1.0 if key['hands'] else 0.0 for key in (a, b)]
+        hold = mix(held[0], held[1], k)
+        for i, (side, x) in enumerate((('Left', 1), ('Right', -1))):
+            p, q = a['feet'][i], b['feet'][i]
+            ankle = (0.10 * x, mix(p[0], q[0], k), mix(p[1], q[1], k))
+            pole = tuple(mix(m, n, k) for m, n in zip(a['knees'], b['knees']))
+            t = limb_to(t, (side + 'UpLeg', side + 'Leg', side + 'Foot'), mc.sub(ankle, moved), pole)
+            t[side + 'Foot'] = qmul(mc.qconj(turned(t)[0][side + 'Leg']), axis(1, 0, 0, mix(p[2], q[2], k)))
+            if hold > 0.0:
+                h, j = a['hands'] or b['hands'], b['hands'] or a['hands']
+                hand = (mix(h[0], j[0], k) * x, mix(h[1], j[1], k), mix(h[2], j[2], k))
+                free = {n: t.get(side + n, none) for n in ('Arm', 'ForeArm')}
+                t = limb_to(t, (side + 'Arm', side + 'ForeArm', side + 'Hand'), mc.sub(hand, moved), (x, 0.6, -0.4))
+                for n, f in free.items():
+                    t[side + n] = mc.slerp(f, t[side + n], hold)
+        return pose(t, moved)
+    return at
+
+
+def key(u, hips, lean, feet, knees=(0, 1, 1), hands=None, head=0, back=0, arms=(0, 9, 14)):
+    t = dict(down('Left', *arms), **down('Right', *arms))
+    t.update({'Head': axis(1, 0, 0, head), 'Spine': axis(1, 0, 0, back * 0.6), 'Spine1': axis(1, 0, 0, back * 0.4)})
+    return dict(u=u, hips=hips, lean=lean, feet=feet, knees=knees, hands=hands, turns=t)
+
+
+FLAT = (0.09, -0.01, 0)                            # an ankle of one who stands
+# On the back, the feet ahead: sits up on the hands, draws the feet in, comes over them, stands. The hips
+# begin 0.35 m behind where they end (parade.lane's BACK).
+UP_BACK = rising([
+    key(0.0, (0.125, -0.35), -88, [(0.09, 0.53, -65)] * 2, arms=(8, 26, 20)),
+    key(0.32, (0.14, -0.33), -26, [(0.09, 0.16, 0), (0.09, 0.24, 0)], hands=(0.30, 0.05, -0.52), back=34, head=8),
+    key(0.62, (0.40, -0.12), 26, [(0.09, 0.0, 0), (0.09, 0.03, 0)], back=38, head=-24, arms=(52, 16, 40)),
+    key(1.0, (0.98, 0.0), 0, [FLAT] * 2)])
+# On the front, the head ahead: pushes up onto hands and knees, brings one foot under, then the other.
+UP_FRONT = rising([
+    key(0.0, (0.125, 0.0), 88, [(0.10, -0.88, 140)] * 2, knees=(0, -1, 0.5), hands=(0.36, 0.05, 0.34), head=-8),
+    key(0.17, (0.30, -0.01), 85, [(0.09, -0.82, 138)] * 2, knees=(0, -1, 0.8), hands=(0.28, 0.05, 0.40), head=-26),
+    key(0.34, (0.54, -0.02), 80, [(0.09, -0.46, 135)] * 2, knees=(0, -1, 1), hands=(0.22, 0.06, 0.44), head=-34),
+    key(0.50, (0.54, -0.08), 66, [(0.17, -0.16, 25), (0.13, -0.46, 110)], knees=(0, -0.2, 1), hands=(0.22, 0.06, 0.40), head=-34),
+    key(0.64, (0.58, -0.12), 38, [FLAT, (0.16, -0.42, 60)], knees=(0, 0.2, 1), back=26, head=-28, arms=(56, 14, 24)),
+    key(0.80, (0.74, -0.06), 22, [FLAT, (0.15, -0.16, 25)], knees=(0, 0.2, 1), back=18, head=-16, arms=(26, 12, 20)),
+    key(1.0, (0.98, 0.0), 0, [FLAT] * 2, knees=(0, 0.2, 1))])
+
+
 CLIPS = [
     mc.CLIPS[0], mc.CLIPS[1], mc.CLIPS[2],
     ('Back', 1.0, lambda u: stride(1.0 - u, 19, (8, 44), 15, 16, -2, 0.010, 8)),
@@ -219,6 +302,7 @@ CLIPS = [
     ('Aim', 3.0, aim), ('Aim up', 0.1, aim_at(55)), ('Aim down', 0.1, aim_at(-55)),
     ('Reload', 1.6, reload),
     ('Strike', 0.8, strike),
+    ('Up from the back', 1.7, UP_BACK), ('Up from the front', 1.6, UP_FRONT),
 ]
 
 # ---------------------------------------------------------------- the brute
@@ -451,7 +535,9 @@ def write_scene(path, yard_bounds, wide, others):
 
     def character(name, place, shirt, components, big=False):
         more = {'files': [0]} if big else {}
-        e = add(name, place, components=components, animator={'machine': 2, 'speed': 1.0, 'loop': True, 'autoplay': True, **more})
+        # (the crowd falls; the game says when)
+        falls = {} if 'player' in components else {'ragdoll': {'limp': False, 'mass': 110 if big else 75}}
+        e = add(name, place, components=components, animator={'machine': 2, 'speed': 1.0, 'loop': True, 'autoplay': True, **more}, **falls)
         for i in range(4):
             if big:
                 add(BRUTE_COLORS[i][0], (0, 0, 0), e, mesh=brute_mesh + i, material=brute_material + i)
@@ -470,6 +556,9 @@ def write_scene(path, yard_bounds, wide, others):
         for i, (name, h, at, degrees, material) in enumerate(PIECES):
             add(name, at, yard, axis(1, 0, 0, degrees), mesh=4 + 4 + i, material=4 + material,
                 collider={'shape': 'box', 'center': [0.0, 0.0, 0.0], 'half': [round(c, 5) for c in h], 'trigger': False, 'layer': 0})
+        # Someone at each end of the platform, looking out over the edge.
+        for name, x, way in (('Post by the steep ramp', 4.85, 90), ('Post behind', 1.0, 180)):
+            add(name, (x, TOP, BACK - (1.5 if way == 90 else 2.7)), turn=axis(0, 1, 0, way), components={'post': {'every': 4.0}})
     character('Player', (0, 0, 43 if wide else 0), len(materials) - 1, {'player': {}})
     character('Crowd', (0, 0, 5) if not wide else (0, 0, 0), 1, {'crowd': {'count': others, 'reach': 40.0 if wide else 5.0}})
     character('Brutes', (0, 0, 5) if not wide else (0, 0, 0), 1, {'brutes': {'share': 0.33}}, True)
