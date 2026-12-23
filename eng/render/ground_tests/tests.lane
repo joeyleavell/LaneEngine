@@ -1,0 +1,452 @@
+// The terrain in the scene rays are traced through (ray_scene/ground.lane,
+// shaders/rays/ground.lane), on the GPU: rays against the height field they stand for, and a mirror
+// that shows ground which is out of view. On a GPU without ray queries there is nothing to test.
+
+import std.gpu;
+import std.io;
+import std.mem;
+import eng.render;
+import eng.render.camera;
+import eng.render.data;
+import eng.render.ray_tests.shaders;
+import eng.render.shaders.rays;
+import eng.render.shapes;
+import eng.terrain;
+import eng.terrain.data as land;
+
+const ROOM: u32 = 4096;
+const SIZE: u32 = 256;
+const SPREAD: f32 = 512.0;   // the terrain's side
+
+struct Bench
+{
+    r: *render.Renderer,
+    pipeline: gpu.Pipeline,
+    cmd: gpu.CommandBuffer,
+    timeline: gpu.Semaphore,
+    value: u64,
+    asks: gpu.Buffer,
+    answers: gpu.Buffer,
+    count: u32,
+}
+
+fn open(r: *render.Renderer) -> Bench
+{
+    let dev = r.dev;
+    let (pipeline, e1) = gpu.create_compute_pipeline(
+        dev,
+        { code = gpu.spirv(shaders.ask), info = gpu.kernel_info(shaders.ask), .. },
+    );
+    let (cmd, e2) = gpu.create_command_buffer(dev);
+    let (timeline, e3) = gpu.create_timeline(dev, 0);
+    let (asks, e4) = gpu.create_buffer(
+        dev,
+        {
+            size = u64(ROOM) * size_of(shaders.Ask),
+            usage = { storage = 1, .. },
+            memory = .upload,
+            ..
+        },
+    );
+    let (answers, e5) = gpu.create_buffer(
+        dev,
+        {
+            size = u64(ROOM) * size_of(shaders.Answer),
+            usage = { storage = 1, .. },
+            memory = .readback,
+            ..
+        },
+    );
+    expect(e1 == .ok && e2 == .ok && e3 == .ok && e4 == .ok && e5 == .ok);
+    return {
+        r = r,
+        pipeline = pipeline,
+        cmd = cmd,
+        timeline = timeline,
+        value = 0,
+        asks = asks,
+        answers = answers,
+        count = 0,
+    };
+}
+
+fn close(b: *Bench)
+{
+    let dev = b.r.dev;
+    gpu.destroy_buffer(dev, b.asks);
+    gpu.destroy_buffer(dev, b.answers);
+    gpu.destroy_semaphore(dev, b.timeline);
+    gpu.destroy_command_buffer(dev, b.cmd);
+    gpu.destroy_pipeline(dev, b.pipeline);
+}
+
+fn ask_for(b: *Bench, origin: f32x3, direction: f32x3, what: u32) -> u32
+{
+    let row = b.count;
+    gpu.values(b.r.dev, b.asks, shaders.Ask)[row] = {
+        origin = origin,
+        mask = select(what == shaders.BLOCKED, rays.SHADOW, rays.SOLID),
+        direction = direction,
+        what = what,
+    };
+    b.count += 1;
+    return row;
+}
+
+fn answer(b: *Bench) -> []const shaders.Answer
+{
+    let dev = b.r.dev;
+    expect(gpu.begin(dev, b.cmd, .once) == .ok);
+    gpu.bind_pipeline(dev, b.cmd, b.pipeline);
+    var push = gpu.push_constants(
+        shaders.ask,
+        render.ray_tables(b.r),
+        b.asks,
+        b.answers,
+        b.count,
+        0,
+        0,
+    );
+    gpu.push(dev, b.cmd, push[..]);
+    gpu.dispatch(dev, b.cmd, (b.count + 63) / 64, 1, 1);
+    gpu.barrier(
+        dev,
+        b.cmd,
+        [
+            {
+                src_stages = { compute_shader = 1, .. },
+                src_access = { storage_write = 1, .. },
+                dst_stages = { host = 1, .. },
+                dst_access = { host_read = 1, .. },
+            },
+        ],
+        [],
+    );
+    expect(gpu.end(dev, b.cmd) == .ok);
+    b.value += 1;
+    let signal: [1]gpu.Signal = [{ semaphore = b.timeline, value = b.value }];
+    expect(gpu.submit(dev, b.cmd, [], signal[..]) == .ok);
+    expect(gpu.wait(dev, b.timeline, b.value, 10000000000) == .ok);
+    let out = gpu.values(dev, b.answers, shaders.Answer)[0..u64(b.count)];
+    b.count = 0;
+    return out;
+}
+
+fn frame(r: *render.Renderer, eye: f32x3, at: f32x3, number: u32) -> bool
+{
+    if (!render.begin_frame(r)) { return false; }
+    return render.end_frame(
+        r,
+        {
+            view_proj = camera.perspective(0.9, 1.0, 0.1)
+                * camera.look_at(eye, at, f32x3(0.0, 0.0, 1.0)),
+            camera_pos = f32x4(eye, 1.0),
+            size = u32x2(SIZE, SIZE),
+            frame = number,
+            _pad = 0,
+        },
+    );
+}
+
+// Frames until rays meet all that they should. The most there may be: 200.
+fn settle(r: *render.Renderer, eye: f32x3, at: f32x3) -> u32
+{
+    // (the scene knows the last frame's camera and edits)
+    for (k in 0..u32(3)) { expect(frame(r, eye, at, k)); }
+    for (k in 0..u32(200))
+    {
+        expect(frame(r, eye, at, k) && render.wait_idle(r));
+        if (render.ray_scene_ready(r)) { return k; }
+    }
+    return 200;
+}
+
+// Hills of a few meters, and one of 60 m at (150, 0).
+fn hills(f: *terrain.Field)
+{
+    let n = f.grid.samples.x;
+    for (z in 0..n)
+    {
+        for (x in 0..n)
+        {
+            let p = f32x2(f32(x), f32(z)) + f.grid.origin.xz;
+            let d = p - f32x2(150.0, 0.0);
+            let y = 40.0
+                + sin(p.x * 0.05) * 4.0
+                + cos(p.y * 0.037 + p.x * 0.01) * 5.0
+                + 60.0 / (1.0 + dot(d, d) / 900.0);
+            f.heights[terrain.row_of(f, x, z)] = terrain.raw_of(f, y);
+        }
+    }
+    terrain.heights_changed(f, terrain.whole(f));
+}
+
+fn color(px: u32) -> f32x3
+{
+    return f32x3(f32((px >> 16) & 255), f32((px >> 8) & 255), f32(px & 255));
+}
+
+fn copy_of(arena: *mem.Arena, r: *render.Renderer) -> []const u32
+{
+    let px = render.lit_pixels(r);
+    let out = mem.alloc(arena, u32, len(px));
+    for (i in 0..len(px)) { out[i] = px[i]; }
+    return out;
+}
+
+// How far apart a picture and one seen from the mirror's other side (left is right) are, in steps
+// of 255: on average, and the share of pixels more than 16 off. What is within two pixels is right.
+fn apart(px: []const u32, mirrored: []const u32) -> f32x2
+{
+    var sum: f32 = 0.0;
+    var off: f32 = 0.0;
+    for (y in 0..SIZE)
+    {
+        for (x in 0..SIZE)
+        {
+            var lo = f32x3(255.0);
+            var hi = f32x3(0.0);
+            for (j in max(y, 2) - 2..min(y + 3, SIZE))
+            {
+                for (i in max(x, 2) - 2..min(x + 3, SIZE))
+                {
+                    let c = color(mirrored[j * SIZE + SIZE - 1 - i]);
+                    lo = min(lo, c);
+                    hi = max(hi, c);
+                }
+            }
+            let c = color(px[y * SIZE + x]);
+            let d = max(max(lo - c, c - hi), f32x3(0.0));
+            let most = max(d.x, max(d.y, d.z));
+            sum += most;
+            if (most > 16.0) { off += 1.0; }
+        }
+    }
+    let n = f32(SIZE * SIZE);
+    return f32x2(sum / n, off / n);
+}
+
+// Rays straight down over the terrain, against the field: near the camera exactly the ground, and
+// farther off no more than `far` away from it. Gives how many hit nothing.
+fn compare(b: *Bench, f: *const terrain.Field, eye: f32x3, near: f32, far: f32) -> u32
+{
+    var missed: u32 = 0;
+    var spot: [ROOM]f32x2 = undefined;
+    for (k in 0..u32(2048))
+    {
+        // (a low-discrepancy set over the terrain, and as many near the eye)
+        let u = f32x2(f32(k) * 0.754878, f32(k) * 0.569840);
+        let v = u - floor(u) - 0.5;
+        spot[k] = select(k % 2 == 0, v * (SPREAD - 2.0), eye.xz + v * 160.0);
+        ask_for(b, f32x3(spot[k].x, 180.0, spot[k].y), f32x3(0.0, -1.0, 0.0), shaders.CLOSEST);
+    }
+    let found = answer(b);
+    for (k in 0..u32(2048))
+    {
+        let s = terrain.surface_at(f, spot[k].x, spot[k].y);
+        let h = found[k];
+        if (!s.inside && h.hit == 0) { continue; }
+        if (h.hit == 0) { missed += 1; continue; }
+        let d = spot[k] - eye.xz;
+        let limit = select(length(d) < near, f32(0.002), far);
+        expect(abs(h.position.y - s.y) < limit && abs(180.0 - h.distance - s.y) < limit);
+        expect(h.object >= rays.FIRST_GROUND && h.front == 1 && h.face.y > 0.0);
+        if (length(d) < near) { expect(dot(h.face, s.normal) > 0.9999); }
+    }
+    return missed;
+}
+
+test "rays meet the ground that is there, and a mirror shows the ground out of view"
+{
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    let (made, ok) = render.create(
+        &arena,
+        { width = SIZE, height = SIZE, lit = true, readback = true, timestamps = false, .. },
+    );
+    expect(ok);
+    var r = made;
+    defer render.destroy(&r);
+    if (!render.has_ray_queries(&r)) { io.print("no ray queries on this GPU\n"); return; }
+    var b = open(&r);
+    defer close(&b);
+
+    let cube = shapes.cube(&arena);
+    let (box, m1) = render.add_mesh(&r, cube.positions, cube.attrs, cube.indices);
+    var look: [3]data.Material = undefined;
+    look[0] = data.material(f32x4(1.0, 1.0, 1.0, 1.0), 0.02, 1.0);   // the mirror
+    look[1] = data.material(f32x4(0.7, 0.3, 0.1, 1.0), 0.9, 0.0);    // the ground's
+    look[2] = data.material(f32x4(0.1, 0.4, 0.7, 1.0), 0.9, 0.0);
+    let (first, m2) = render.add_materials(&r, look[..]);
+    expect(m1 && m2);
+    // A ceiling: its underside, at y = 190, is the mirror. It shades nothing.
+    var ceiling = data.Object{
+        pos_scale = f32x4(0.0, 440.0, 0.0, 250.0),
+        rotation = data.pack_quat(f32x4(0.0, 0.0, 0.0, 1.0)),
+        _pad = 0,
+        ..
+    };
+    ceiling.refs.mesh = trunc(u13, box);
+    ceiling.refs.material = trunc(u12, first);
+    ceiling.refs.visible = 1;
+    ceiling.refs.no_shadow = 1;
+    let (at, added) = render.add_objects(&r, [ceiling]);
+    expect(added);
+
+    var l = render.Lighting{ .. };
+    l.environment_intensity = 0.0;
+    l.bloom = 0.0;
+    l.ao_strength = 0.0;
+    l.specular_gi = .screen;
+    var q = render.quality_preset(.high);
+    q.aa = .none;
+    render.set_quality(&r, q);
+    render.set_lighting(&r, l);
+    render.set_sun(&r, normalize(f32x3(0.5, 0.6, 0.2)), f32x3(1.0, 0.95, 0.9), 3.0);
+
+    // Without a terrain there is nothing of one.
+    let eye = f32x3(0.0, 60.0, 0.0);
+    let up = f32x3(4.0, 190.0, 6.0);
+    render.set_ray_scene(&r, { on = true, .. });
+    settle(&r, eye, up);
+    let bare_bytes = render.ray_scene_bytes(&r);
+    expect(render.ray_scene_stats(&r).ground == 0 && r.rays.scene.ground.buffer.size == 0);
+
+    let tiles = u32x2(2, 2);
+    var ground_arena = mem.arena_reserve(terrain.field_bytes(tiles));
+    defer mem.arena_release(&ground_arena);
+    var f = terrain.create(
+        &ground_arena,
+        {
+            tiles = tiles,
+            spacing = 1.0,
+            origin = f32x3(-SPREAD / 2.0, 0.0, -SPREAD / 2.0),
+            range = 256.0,
+        },
+    );
+    hills(&f);
+    // two materials, in stripes 24 wide
+    terrain.set_rules(
+        &f,
+        [{ amount = 1.0, slope = f32x2(0.0, 10.0), height = f32x2(-1000.0, 1000.0), .. }],
+    );
+    let layers: [2]render.GroundLayer = [
+        { material = first + 1, .. },
+        { material = first + 2, .. },
+    ];
+    for (z in 0..f.grid.samples.y)
+    {
+        for (x in 0..f.grid.samples.x)
+        {
+            let k = ((x + z / 2) / 24) & 1;
+            f.paint[terrain.row_of(&f, x, z)] = land.painted(k, 7);
+        }
+    }
+    terrain.paint_changed(&f, terrain.whole(&f));
+    expect(render.set_terrain(&r, &f, layers[..]));
+    let frames = settle(&r, eye, up);
+    let st = render.ray_scene_stats(&r);
+    io.print(
+        f"{st.ground} chunks after {frames} frames, {(render.ray_scene_bytes(&r) - bare_bytes) >> 10} KB more\n",
+    );
+    expect(frames < 100 && st.ground > 16);
+    expect(compare(&b, &f, eye, 80.0, 1.5) == 0);
+
+    // The hill shades what is behind it, and its skirts and coarse chunks let nothing through.
+    for (k in 0..u32(64))
+    {
+        let z = f32(k) * 0.4 - 12.8;
+        ask_for(&b, f32x3(70.0, 62.0, z), f32x3(160.0, 0.0, 0.0), shaders.BLOCKED);
+    }
+    let over = ask_for(&b, f32x3(70.0, 130.0, 0.0), f32x3(160.0, 0.0, 0.0), shaders.BLOCKED);
+    let dark = answer(&b);
+    for (k in 0..64) { expect(dark[k].hit == 1); }
+    expect(dark[over].hit == 0);
+
+    // From just under the ground that rays meet they start over it; from a cave they do not.
+    let far = f32x2(-215.0, 220.0);
+    ask_for(&b, f32x3(far.x, 180.0, far.y), f32x3(0.0, -1.0, 0.0), shaders.CLOSEST);
+    let top = answer(&b)[0].position.y;
+    ask_for(&b, f32x3(far.x, top - 0.7, far.y), f32x3(0.0), shaders.RAISED);
+    ask_for(&b, f32x3(far.x, top - 30.0, far.y), f32x3(0.0), shaders.RAISED);
+    ask_for(&b, f32x3(far.x, top + 1.0, far.y), f32x3(0.0), shaders.RAISED);
+    ask_for(&b, f32x3(5000.0, 1.0, 0.0), f32x3(0.0), shaders.RAISED);
+    let raised = answer(&b);
+    expect(raised[0].position.y > top && raised[0].position.y < top + 0.01);
+    expect(raised[1].position.y == top - 30.0 && raised[2].position.y == top + 1.0);
+    expect(raised[3].position.y == 1.0);
+
+    // Edited: a hill where the eye is, and a hole beside it.
+    let before = render.ray_scene_stats(&r).ground;
+    terrain.dab(&f, { kind = .raise, radius = 20.0, amount = 6.0, .. }, 10.0, 10.0);
+    for (z in 0..u32(6))
+    {
+        for (x in 0..u32(6))
+        {
+            f.paint[terrain.row_of(&f, 224 + x, 244 + z)] = land.painted(land.HOLE, 7);
+        }
+    }
+    terrain.paint_changed(&f, { x0 = 224, z0 = 244, x1 = 230, z1 = 250 });
+    let again = settle(&r, eye, up);
+    io.print(f"an edit is there after {again + 3} frames\n");
+    expect(again < 24 && render.ray_scene_stats(&r).ground == before);
+    expect(compare(&b, &f, eye, 80.0, 1.5) == 0);
+    ask_for(&b, f32x3(-29.5, 180.0, -9.5), f32x3(0.0, -1.0, 0.0), shaders.CLOSEST);   // in the hole
+    ask_for(&b, f32x3(-35.5, 180.0, -9.5), f32x3(0.0, -1.0, 0.0), shaders.CLOSEST);
+    let open = answer(&b);
+    expect(open[0].hit == 0 && open[1].hit == 1);
+
+    // The camera goes elsewhere: finest there, and what it left is freed.
+    let there = f32x3(-150.0, 60.0, 130.0);
+    settle(&r, there, there + f32x3(1.0, 20.0, 1.0));
+    expect(compare(&b, &f, there, 80.0, 1.5) == 0);
+    let bytes = render.ray_scene_bytes(&r);
+    settle(&r, eye, up);
+    settle(&r, there, there + f32x3(1.0, 20.0, 1.0));
+    expect(render.ray_scene_bytes(&r) == bytes);
+
+    // The mirror. Without rays it has none of the ground.
+    render.set_ray_scene(&r, { .. });
+    for (k in 0..u32(8)) { expect(frame(&r, eye, up, k)); }
+    expect(render.wait_idle(&r) && render.ray_scene_bytes(&r) == 0);
+    let bare = copy_of(&arena, &r);
+    l.specular_gi = .ray_traced;
+    render.set_lighting(&r, l);
+    for (k in 0..u32(96)) { expect(frame(&r, eye, up, k)); }
+    expect(render.wait_idle(&r) && r.graph_cfg.ray_reflections && render.ray_scene_ready(&r));
+    let mirror = copy_of(&arena, &r);
+    // The ground itself, from where the mirror has the camera.
+    l.specular_gi = .none;
+    render.set_lighting(&r, l);
+    ceiling.refs.visible = 0;
+    expect(render.begin_frame(&r) && render.set_object(&r, at, ceiling));
+    let over_eye = f32x3(eye.x, 380.0 - eye.y, eye.z);
+    let over_at = f32x3(up.x, 190.0, up.z);
+    let v = data.View{
+        view_proj = camera.perspective(0.9, 1.0, 0.1)
+            * camera.look_at(over_eye, over_at, f32x3(0.0, 0.0, 1.0)),
+        camera_pos = f32x4(over_eye, 1.0),
+        size = u32x2(SIZE, SIZE),
+        frame = 0,
+        _pad = 0,
+    };
+    expect(render.end_frame(&r, v));
+    for (k in 0..u32(8)) { expect(frame(&r, over_eye, over_at, k)); }
+    expect(render.wait_idle(&r));
+    let direct = copy_of(&arena, &r);
+    let without = apart(bare, direct);
+    let with = apart(mirror, direct);
+    io.print(f"apart: without rays {without.x:.2} {without.y:.4}, with {with.x:.2} {with.y:.4}\n");
+    // (a mirror takes some 4% of the light, of a mesh as of the ground)
+    expect(without.x > 100.0 && with.x < 1.6 && with.y < 0.005);
+
+    // The terrain taken away: the scene goes on without it.
+    render.set_ray_scene(&r, { on = true, .. });
+    settle(&r, eye, up);
+    expect(render.ray_scene_stats(&r).ground > 0);
+    expect(render.set_terrain(&r, null, []));
+    settle(&r, eye, up);
+    expect(render.ray_scene_stats(&r).ground == 0);
+    ask_for(&b, f32x3(0.0, 180.0, 0.0), f32x3(0.0, -1.0, 0.0), shaders.CLOSEST);
+    expect(answer(&b)[0].hit == 0);
+}

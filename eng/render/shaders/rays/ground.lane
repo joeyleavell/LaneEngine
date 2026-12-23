@@ -1,0 +1,544 @@
+// The terrain (eng.render's terrain.lane) in the scene rays are traced through.
+//
+// It has no meshes, so it gets some: chunks of SIDE x SIDE cells, one level of detail each, whose
+// corners are those of the ground that is drawn at that level (eng.terrain.data: smooth_height).
+// Around its edge a chunk has a skirt, down to `floor`: neighbours of different levels do not
+// quite meet, and rays would find sky in the gaps.
+//
+// Only the triangles' corners are kept, in the structures. What a hit is comes from the height
+// samples and the ground's materials, as in shaders/terrain.
+
+import std.gpu;
+import eng.material;
+import eng.render.data;
+import eng.render.shaders.terrain as land_shaders;
+import eng.terrain.data as land;
+
+pub const GROUND_SIDE: u32 = 32;                   // cells
+pub const GROUND_SHIFT: u32 = 5;
+const ROW: u32 = GROUND_SIDE + 1;
+const TOP: u32 = ROW * ROW;   // the vertices of the ground; then the skirt's lower ones
+const FLAT: u32 = GROUND_SIDE * GROUND_SIDE * 2;   // its triangles, then the skirt's
+pub const GROUND_VERTICES: u32 = TOP + 4 * ROW;
+pub const GROUND_TRIANGLES: u32 = FLAT + 4 * GROUND_SIDE * 2;
+pub const NO_GROUND: u32 = 255;   // in Tables.ground_levels: nothing is traced there
+
+// Hits have ids from here on: a row of Tables.chunks.
+pub const FIRST_GROUND: u32 = data.MAX_OBJECTS;
+
+// Whether a hit's id (Hit.id, Surface.object) is the terrain's, and so no row of the object table.
+pub spmd fn is_ground(id: varying u32) -> varying bool { return id >= FIRST_GROUND; }
+
+pub struct GroundChunk
+{
+    first: i32x2,    // its first sample
+    corner: f32x2,   // that one's world x and z
+    blas: gpu.BlasRef,
+    step: i32,       // samples from one of its corners to the next
+    _pad: u32,
+}
+
+// Where vertex v is in the chunk, in steps. (The skirt's lower ones: the edge over them.)
+spmd fn ground_place(v: varying u32) -> varying i32x2
+{
+    let s = (v - TOP) / ROW;
+    let i = (v - TOP) % ROW;
+    let last = select((s & 1) == 1, GROUND_SIDE, 0);
+    let edge = select(s < 2, u32x2(i, last), u32x2(last, i));
+    let p = select(v < TOP, u32x2(v % ROW, v / ROW), edge);
+    return i32x2(bitcast(i32, p.x), bitcast(i32, p.y));
+}
+
+// The vertices of triangle k. Fronts are up, and out of the skirt.
+spmd fn ground_corners(k: varying u32) -> varying u32x3
+{
+    let a = (k >> 1 >> GROUND_SHIFT) * ROW + ((k >> 1) & (GROUND_SIDE - 1));
+    let odd = (k & 1) == 1;
+    let flat = select(odd, u32x3(a, a + ROW, a + ROW + 1), u32x3(a, a + ROW + 1, a + 1));
+    let s = (k - FLAT) / (GROUND_SIDE * 2);
+    let i = ((k - FLAT) >> 1) & (GROUND_SIDE - 1);
+    // along the edge at the top, and under it
+    let low = TOP + s * ROW + i;
+    let high = select(
+        s < 2,
+        select(s == 1, GROUND_SIDE * ROW, 0) + i,
+        select(s == 3, GROUND_SIDE, 0) + i * ROW,
+    );
+    let next = select(s < 2, high + 1, high + ROW);
+    let out = select(odd, u32x3(high, low + 1, low), u32x3(high, next, low + 1));
+    let turned = s == 1 || s == 2;
+    return select(k < FLAT, flat, select(turned, u32x3(out.x, out.z, out.y), out));
+}
+
+// The sample a vertex has.
+spmd fn ground_sample(
+    g: uniform *const land.Grid,
+    first: varying i32x2,
+    step: varying i32,
+    v: varying u32,
+) -> varying i32x2
+{
+    let end = i32x2(bitcast(i32, g.samples.x), bitcast(i32, g.samples.y));
+    return min(first + ground_place(v) * step, end);
+}
+
+// From the chunk's corner; y over the grid's origin.
+spmd fn ground_point(
+    g: uniform *const land.Grid,
+    slots: uniform []const u32,
+    heights: uniform []const u16,
+    first: varying i32x2,
+    step: varying i32,
+    at: varying i32x2,
+) -> varying f32x3
+{
+    let off = at - first;
+    return f32x3(
+        f32(off.x) * g.spacing,
+        land.smooth_height(g, slots, heights, at.x, at.y, step >> 1),
+        f32(off.y) * g.spacing,
+    );
+}
+
+// Every chunk's triangles.
+pub kernel ground_indices(out: []u16) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < GROUND_TRIANGLES)
+    {
+        let v = ground_corners(i);
+        scatter(out, i * 3, trunc(u16, v.x));
+        scatter(out, i * 3 + 1, trunc(u16, v.y));
+        scatter(out, i * 3 + 2, trunc(u16, v.z));
+    }
+}
+
+// A chunk's vertices, for its build.
+pub kernel ground_points(
+    g: *const land.Grid,
+    slots: []const u32,
+    heights: []const u16,
+    ground: []const u8,
+    out: *f32x3,
+    first: i32x2,
+    step: i32,
+    floor: f32,   // the skirt's lower edge, over the grid's origin
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < GROUND_VERTICES)
+    {
+        let at = ground_sample(g, first, step, i);
+        var p = ground_point(g, slots, heights, first, step, at);
+        if (i >= TOP) { p.y = min(p.y, floor); }
+        // (a triangle with an x that is not a number is none: a hole, as ground_vs has it)
+        let b = u32(gather(ground, land.sample_row(g, slots, at.x, at.y)));
+        if ((b & 31) == land.HOLE) { p.x = bitcast(f32, u32(0x7FC00000)); }
+        slice(out, GROUND_VERTICES)[i] = p;
+    }
+}
+
+// The chunks' instances, after the objects'.
+pub kernel place_ground(
+    g: *const land.Grid,
+    chunks: *const GroundChunk,
+    records: *gpu.InstanceRecord,
+    first: u32,
+    count: u32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < count)
+    {
+        let c = slice(chunks, count)[i];
+        var flags = gpu.InstanceFlags{ .. };
+        flags.opaque = 1;
+        slice(records, first + count)[first + i] = gpu.instance_spmd(
+            {
+                transform = f32x4x3(
+                    f32x3(1.0, 0.0, 0.0),
+                    f32x3(0.0, 1.0, 0.0),
+                    f32x3(0.0, 0.0, 1.0),
+                    f32x3(c.corner.x, g.origin.y, c.corner.y),
+                ),
+                blas = c.blas,
+                id = FIRST_GROUND + i,
+                mask = SOLID | SHADOW,
+                flags = flags,
+            },
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading it
+
+spmd fn ground_slots(t: uniform Tables) -> uniform []const u32
+{
+    let g = &t.ground.grid;
+    return slice(t.ground_slots, g.tiles.x * g.tiles.y);
+}
+
+spmd fn ground_heights(t: uniform Tables) -> uniform []const u16
+{
+    let g = &t.ground.grid;
+    return slice(t.ground_heights, g.tiles.x * g.tiles.y * land.TILE_SAMPLES);
+}
+
+spmd fn ground_bytes(t: uniform Tables) -> uniform []const u8
+{
+    let g = &t.ground.grid;
+    return slice(t.ground_bytes, g.tiles.x * g.tiles.y * land.TILE_SAMPLES);
+}
+
+// `p`, raised out of the ground that rays meet, where that lies a little higher than what is
+// drawn: far from the camera it is the coarser of the two, and a ray from the drawn ground, or from
+// something that stands on it, would start inside. What lies deeper (a cave) stays where it is.
+pub spmd fn over_ground(t: uniform Tables, p: varying f32x3) -> varying f32x3
+{
+    if (t.chunk_count == 0) { return p; }
+    let g = &t.ground.grid;
+    let c = (p.xz - g.origin.xz) * g.inv_spacing;
+    let ends = f32x2(f32(g.samples.x), f32(g.samples.y));
+    let inside = min(c.x, c.y) >= 0.0 && c.x < ends.x && c.y < ends.y;
+    var y = p.y;
+    if (inside)
+    {
+        let wide = g.samples.x >> GROUND_SHIFT;
+        let cells = slice(t.ground_levels, wide * (g.samples.y >> GROUND_SHIFT));
+        let at = u32x2(u32(c.x), u32(c.y));
+        let level = u32(gather(cells, (at.y >> GROUND_SHIFT) * wide + (at.x >> GROUND_SHIFT)));
+        if (level != NO_GROUND)
+        {
+            let step = bitcast(i32, u32(1) << level);
+            let size = f32(step);
+            let q = c / size;
+            let cell = floor(q);
+            let o = q - cell;
+            let a = i32x2(i32(cell.x), i32(cell.y)) * step;
+            let east = o.x >= o.y;
+            let slots = ground_slots(t);
+            let heights = ground_heights(t);
+            let end = i32x2(bitcast(i32, g.samples.x), bitcast(i32, g.samples.y));
+            let b = min(a + select(east, i32x2(step, 0), i32x2(0, step)), end);
+            let d = min(a + step, end);
+            let ha = land.smooth_height(g, slots, heights, a.x, a.y, step >> 1);
+            let hb = land.smooth_height(g, slots, heights, b.x, b.y, step >> 1);
+            let hd = land.smooth_height(g, slots, heights, d.x, d.y, step >> 1);
+            let far = select(east, o.x, o.y);
+            let near = select(east, o.y, o.x);
+            let top = g.origin.y + ha * (1.0 - far) + hb * (far - near) + hd * near;
+            // (a level's cell: slopes over 45 degrees may be off by more, few are)
+            let most = select(level == 0, 0.05, size) * g.spacing;
+            let over = top + 0.002 + abs(top) * 1.0e-6;
+            if (p.y < over && p.y > top - most) { y = over; }
+        }
+    }
+    return f32x3(p.x, y, p.z);
+}
+
+// surface() where the hit is on the ground. `on`: the lanes that hit it.
+spmd fn ground_surface(
+    t: uniform Tables,
+    h: varying gpu.Hit,
+    dir: varying f32x3,
+    width: varying f32,
+    on: varying bool,
+) -> varying Surface
+{
+    let g = &t.ground.grid;
+    let slots = ground_slots(t);
+    let heights = ground_heights(t);
+    // (lanes that did not hit it read the first chunk)
+    let row = select(on, h.id - FIRST_GROUND, 0);
+    let k = select(on, h.triangle, 0);
+    let chunk = gather(slice(t.chunks, t.chunk_count), row);
+    let v = ground_corners(k);
+    let sa = ground_sample(g, chunk.first, chunk.step, v.x);
+    let sb = ground_sample(g, chunk.first, chunk.step, v.y);
+    let sc = ground_sample(g, chunk.first, chunk.step, v.z);
+    let a = ground_point(g, slots, heights, chunk.first, chunk.step, sa);
+    let b = ground_point(g, slots, heights, chunk.first, chunk.step, sb);
+    let c = ground_point(g, slots, heights, chunk.first, chunk.step, sc);
+    let y = h.barycentrics.x;
+    let z = h.barycentrics.y;
+    let x = 1.0 - y - z;
+    let at = a * x + b * y + c * z + f32x3(chunk.corner.x, g.origin.y, chunk.corner.y);
+    let slope = land.slope(g, slots, heights, sa.x, sa.y, chunk.step) * x
+        + land.slope(g, slots, heights, sb.x, sb.y, chunk.step) * y
+        + land.slope(g, slots, heights, sc.x, sc.y, chunk.step) * z;
+    let side = select(h.front, 1.0, -1.0);
+    let up = land.normal_of(slope);
+    let across = cross(b - a, c - a);
+    let area = length(across);
+    // A hit on the skirt is the edge over it: the gap is not there in truth.
+    let face = select(k < FLAT, across / max(area, 1.0e-30), up);
+    let foot = width / max(abs(dot(dir, face)), 0.05) / max(length(dir), 1.0e-20);
+    let coat = ground_coat(t, on, (at.xz - g.origin.xz) * g.inv_spacing, at.y, foot, width, up);
+    return {
+        position = at,
+        face = face * side,
+        normal = up * side,
+        look = {
+            base_color = coat.color,
+            opacity = 1.0,
+            normal = normalize(up + coat.bump) * side,
+            roughness = clamp(coat.rough, 0.03, 1.0),
+            metalness = coat.metal,
+            occlusion = coat.open,
+            emission = f32x3(0.0),
+            unlit = false,
+        },
+        object = h.id,
+        material = coat.material,
+        area = area * 0.5,
+        front = h.front,
+        custom = false,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Its material: ground_fs without the screen (whose derivatives a ray has not)
+
+struct RayCoat
+{
+    color: f32x3,
+    bump: f32x3,
+    rough: f32,
+    metal: f32,
+    open: f32,
+    height: f32,
+    material: u32,
+}
+
+// read() for a texture that no row of the material table names.
+spmd fn read_map(
+    t: uniform Tables,
+    on: varying bool,
+    map: varying u32,
+    own: varying u32,
+    uv: varying f32x2,
+    lod: varying f32,
+) -> varying f32x4
+{
+    var image: varying u32 = t.plain_texture;
+    var smp: varying u32 = t.plain_sampler;
+    if (on)
+    {
+        image = map;
+        smp = own;
+    }
+    return sample_lod(bitcast(tex2d<f32x4>, image), bitcast(sampler, smp), uv, lod);
+}
+
+// `coat` of shaders/terrain, where a texel is about `width` world units.
+spmd fn ray_coat(
+    t: uniform Tables,
+    on: varying bool,
+    layer: varying u32,
+    corner: varying i32x2,
+    plane: varying u32,
+    c: varying f32x2,
+    y: varying f32,
+    width: varying f32,
+) -> varying RayCoat
+{
+    let f = t.ground;
+    let l = gather(t.ground_lists.layers, min(layer, 31));
+    let base = f32x2(f32(corner.x), f32(corner.y));
+    let off = (c - base) * f.grid.spacing;
+    let h = land_shaders.mix_hash(corner.x, corner.y);
+    let chance = f32x3(f32(h & 1023), f32((h >> 10) & 1023), f32(h >> 20)) * (1.0 / 1024.0);
+    let angle = (chance.x * 2.0 - 1.0) * l.turn * 3.14159265;
+    let cs = cos(angle);
+    let sn = sin(angle);
+    let flat = plane == 0;
+    let p = f32x2(select(plane == 1, off.y, off.x), select(flat, off.y, -y));
+    let from = base * (f.grid.spacing * l.inv_size);
+    let held = f32x2(select(plane == 1, from.y, from.x), select(flat, from.y, 0.0));
+    let start = select(l.turn > 0.0, f32x2(chance.y, chance.z), held - floor(held));
+    let q = p * l.inv_size;
+    let uv = f32x2(q.x * cs - q.y * sn, q.x * sn + q.y * cs) + start;
+    let level = log(max(width * l.inv_size, 1.0e-9)) * 1.442695;
+    let color = read_map(t, on, l.base, l.smp, uv, level_of(t, trunc(u16, l.base), level));
+    let orm = read_map(t, on, l.orm, l.smp, uv, level_of(t, trunc(u16, l.orm), level));
+    let bent = read_map(t, on, l.normal, l.smp, uv, level_of(t, trunc(u16, l.normal), level));
+    let ts = bent.xy * 2.0 - 1.0;
+    let g = ts * (l.bump / sqrt(max(1.0 - dot(ts, ts), 0.04)));
+    let to = f32x2(g.x * cs - g.y * sn, -g.x * sn - g.y * cs);
+    let bump = select(
+        flat,
+        f32x3(to.x, 0.0, to.y),
+        select(plane == 1, f32x3(0.0, -to.y, to.x), f32x3(to.x, -to.y, 0.0)),
+    );
+    return {
+        color = color.xyz * data.unpack_rgba8(l.color).xyz,
+        bump = bump,
+        rough = orm.y * l.rough,
+        metal = orm.z * l.metal,
+        open = orm.x,
+        height = color.w * orm.x,
+        material = gather(f.materials, min(layer, 31)),
+    };
+}
+
+// The ground at cell coordinates c. `foot`: how long what the ray stands for is on it, and
+// `width`: how wide.
+spmd fn ground_coat(
+    t: uniform Tables,
+    on: varying bool,
+    at: varying f32x2,
+    y: varying f32,
+    foot: varying f32,
+    width: varying f32,
+    up: varying f32x3,
+) -> varying RayCoat
+{
+    let f = t.ground;
+    let g = &f.grid;
+    let slots = ground_slots(t);
+    let c = select(on, at, f32x2(0.0));
+    let from = land_shaders.bent(c);
+    let cell = floor(from);
+    let o = from - cell;
+    let a = i32x2(i32(cell.x), i32(cell.y));
+    let east = o.x >= o.y;
+    let b = a + select(east, i32x2(1, 0), i32x2(0, 1));
+    let d = a + i32x2(1, 1);
+    let bytes = ground_bytes(t);
+    let ga = u32(gather(bytes, land.sample_row(g, slots, a.x, a.y)));
+    let gb = u32(gather(bytes, land.sample_row(g, slots, b.x, b.y)));
+    let gd = u32(gather(bytes, land.sample_row(g, slots, d.x, d.y)));
+    let far = select(east, o.x, o.y);
+    let short = select(east, o.y, o.x);
+    let w = f32x3(1.0 - far, far - short, short)
+        * (f32x3(f32(ga >> 5), f32(gb >> 5), f32(gd >> 5)) + 1.0);
+    // The two samples that weigh most; the third takes from both what it weighs.
+    let no_a = w.x <= w.y && w.x <= w.z;
+    let no_d = !no_a && w.z < w.y;
+    let less = min(w.x, min(w.y, w.z));
+    let w1 = max(select(no_a, w.y, w.x) - less, 0.0);
+    let w2 = max(select(no_d, w.y, w.z) - less, 0.0);
+    let g1 = select(no_a, gb, ga);
+    let g2 = select(no_d, gb, gd);
+    let c1 = select(no_a, b, a);
+    let c2 = select(no_d, b, d);
+    let swap = w2 > w1;
+    let l1 = select(swap, g2, g1) & 31;
+    let l2 = select(swap, g1, g2) & 31;
+    let at1 = select(swap, c2, c1);
+    let at2 = select(swap, c1, c2);
+    let share = min(w1, w2) / max(w1 + w2, 1.0e-5);
+    let blend = clamp((share - 0.5) * f.contrast + 0.5, 0.0, 1.0);
+
+    // What the far map has instead, where the ray is wide (ground_fs: t).
+    let away = clamp(max(foot * 0.125, width) * g.inv_spacing / f.far_from - 1.0, 0.0, 1.0);
+    let near = on && away < 1.0;
+    var out: varying RayCoat = undefined;
+    out.color = f32x3(0.0);
+    out.bump = f32x3(0.0);
+    out.rough = 0.0;
+    out.metal = 0.0;
+    out.open = 1.0;
+    out.height = 0.0;
+    out.material = gather(f.materials, l1);
+    if (any(near))
+    {
+        let steep = up.y < 0.93;
+        let heights = ground_heights(t);
+        var plane1: varying u32 = 0;
+        var plane2: varying u32 = 0;
+        if (any(near && steep))
+        {
+            let p1 = land_shaders.plane_of(f, slots, heights, at1);
+            let p2 = land_shaders.plane_of(f, slots, heights, at2);
+            plane1 = select(steep, p1, 0);
+            plane2 = select(steep, p2, 0);
+        }
+        out = ray_coat(t, near, l1, at1, plane1, c, y, width);
+        let both = near && blend > 0.0;
+        if (any(both))
+        {
+            let m = ray_coat(t, both, l2, at2, plane2, c, y, width);
+            // The higher of the two shows, by a soft edge, as in near_ground.
+            let r1 = (1.0 - blend) + out.height * 0.75;
+            let r2 = blend + m.height * 0.75;
+            let top = max(r1, r2) - 0.25;
+            let k1 = max(r1 - top, 0.0);
+            let k2 = max(r2 - top, 0.0);
+            let k = select(both, k2 / (k1 + k2), 0.0);
+            out.color = out.color + (m.color - out.color) * k;
+            out.bump = out.bump + (m.bump - out.bump) * k;
+            out.rough = out.rough + (m.rough - out.rough) * k;
+            out.metal = out.metal + (m.metal - out.metal) * k;
+            out.open = out.open + (m.open - out.open) * k;
+        }
+    }
+    let wide = on && away > 0.0;
+    if (any(wide))
+    {
+        let m = far_coat(t, wide, c, width * g.inv_spacing);
+        let s = select(wide, away, 0.0);
+        out.color = out.color + (m.xyz * m.xyz - out.color) * s;
+        out.rough = out.rough + (m.w - out.rough) * s;
+        out.metal = out.metal * (1.0 - s);
+        out.bump = out.bump * (1.0 - s);
+        out.open = out.open + (1.0 - out.open) * s;
+    }
+    return out;
+}
+
+// far_ground, from one level of the far map.
+spmd fn far_coat(
+    t: uniform Tables,
+    on: varying bool,
+    c: varying f32x2,
+    wide: varying f32,
+) -> varying f32x4
+{
+    let f = t.ground;
+    let d = abs(c - (f.eye.xz - f.grid.origin.xz) * f.grid.inv_spacing);
+    let reach = max(d.x, d.y) * (1.0 / (f32(land_shaders.FAR_SIDE) * 0.5 - 40.0));
+    let fine = log(max(max(reach, wide), 1.0e-6)) * 1.442695 + 1.0;
+    let k = min(u32(clamp(fine, 0.0, 16.0)), f.far_levels - 1);
+    let uv = (c + 0.5) / (f32(land_shaders.FAR_SIDE) * f32(u32(1) << k));
+    return read_map(t, on, gather(f.far, k), f.far_smp, uv, 0.0);
+}
+
+test "a chunk's triangles: the ground faces up, the skirt out, and all corners are its own"
+{
+    static_assert(size_of(GroundChunk) == 32, "GroundChunk");
+    static_assert(GROUND_SIDE == u32(1) << GROUND_SHIFT, "GROUND_SHIFT");
+    static_assert(GROUND_VERTICES < 65536, "indices are u16");
+    var sum: f32 = 0.0;
+    for (k in 0..GROUND_TRIANGLES)
+    {
+        let v = one_triangle(k);
+        expect(max(v.x, max(v.y, v.z)) < GROUND_VERTICES);
+        let a = corner_of(v.x);
+        let n = cross(corner_of(v.y) - a, corner_of(v.z) - a);
+        if (k < FLAT)
+        {
+            expect(n.y == 1.0 && n.x == 0.0 && n.z == 0.0);
+            sum += n.y * 0.5;
+            continue;
+        }
+        // out of the chunk: away from its middle
+        let away = (a - f32x3(16.0, 0.0, 16.0)) * f32x3(1.0, 0.0, 1.0);
+        expect(n.y == 0.0 && dot(n, away) > 0.0 && abs(n.x) + abs(n.z) == 5.0);
+    }
+    expect(sum == f32(GROUND_SIDE * GROUND_SIDE));
+}
+
+fn corner_of(v: u32) -> f32x3
+{
+    let p = one_place(v);
+    return f32x3(f32(p.x), select(v < TOP, f32(0.0), f32(-5.0)), f32(p.y));
+}
+
+spmd fn one_triangle(k: uniform u32) -> uniform u32x3
+{
+    return broadcast_first(ground_corners(k));
+}
+
+spmd fn one_place(v: uniform u32) -> uniform i32x2 { return broadcast_first(ground_place(v)); }

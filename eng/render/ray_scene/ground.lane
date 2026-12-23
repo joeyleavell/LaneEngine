@@ -1,0 +1,653 @@
+// The terrain among the structures (shaders/rays/ground.lane has what a chunk of it is).
+//
+// A quadtree over the terrain, cut finer toward the camera: a node of level k is a chunk of
+// GROUND_SIDE cells a side, 2^k samples each. Chunks are built, compacted and freed like loaded
+// meshes, in the same batches and out of the same budget, after them. What rays meet changes only
+// to something whole: four finer chunks take a coarser one's place once all are there, and a chunk
+// whose ground was edited stays until the new one is.
+//
+// The renderer calls, once a frame between begin and plan: set_ground, or no_ground.
+
+import std.gpu;
+import std.mem;
+import eng.render.data;
+import eng.render.shaders.rays;
+import eng.terrain.data as land;
+
+pub const GROUND_CHUNKS: u32 = 1024;
+const GROUND_ROWS: u32 = data.MESH_ROWS;   // structures from here on are chunks
+const ROWS: u32 = data.MESH_ROWS + GROUND_CHUNKS;
+const NONE: u32 = 0xFFFFFFFF;
+const FIND: u32 = 4096;                    // of the table that finds chunks: a power of two
+const LEVEL_CELLS: u64 = 1 << 18;          // MAX_SIDE tiles a side, by GROUND_SIDE samples
+const CHUNK_BYTES: u64 = u64(GROUND_CHUNKS) * 32;
+const GROUND_SLOT: u64 = CHUNK_BYTES + LEVEL_CELLS;
+const INDEX_BYTES: u64 = u64(rays.GROUND_TRIANGLES) * 6;
+
+// Samples from x0, z0 up to x1, z1 (left out).
+pub struct Patch
+{
+    x0: u32,
+    z0: u32,
+    x1: u32,
+    z1: u32,
+}
+
+// The terrain, as this frame has it.
+pub struct GroundNow
+{
+    grid: land.Grid,
+    bounds: []const u32,   // land.bounds_start
+    frame: gpu.Buffer,     // shaders.terrain.Frame, the grid first
+    lists: gpu.Buffer,
+    slots: gpu.Buffer,
+    heights: gpu.Buffer,
+    ground: gpu.Buffer,
+    eye: f32x3,
+    above: f32,            // how high the eye is over the ground
+    range: f32,            // world units from it that level 0 is traced to
+    changed: Patch,        // since the last frame that was told
+}
+
+enum ChunkState : u8 { free, building, ready, dropped }
+
+struct Chunk
+{
+    node: Node,
+    state: ChunkState,
+    stale: bool,   // its ground was edited after its build began
+    wanted: bool,
+    shown: bool,
+}
+
+// A place in the quadtree: of level k's nodes, the one at x, z.
+struct Node
+{
+    x: u32,
+    z: u32,
+    level: u32,
+}
+
+struct Ground
+{
+    on: bool,
+    now: GroundNow,
+    top: u32,             // the root's level
+    chunks: []Chunk,      // structure GROUND_ROWS + i is chunk i's
+    find: []u32,          // the chunks that are ready, by node
+    wanted: []Node,
+    wanted_count: u32,
+    chosen: bool,         // `wanted` is for the eye at:
+    eye: f32x3,
+    shown: []u32,         // the chunks in the top level, in their order there
+    before: []u32,
+    shown_count: u32,
+    levels: []u8,         // rays.Tables.ground_levels
+    dirty: bool,          // something here changed: see to it (settle)
+    pending: u32,         // chunks to build yet
+    memory: u64,          // a chunk's structure as it is built, and its scratch memory
+    scratch: u64,
+    buffer: gpu.Buffer,   // the triangles; then per frame slot GROUND_SLOT
+    indices_made: bool,
+    version: u32,
+    written: [data.FRAMES]u32,
+    points: gpu.Pipeline,
+    place: gpu.Pipeline,
+    index: gpu.Pipeline,
+}
+
+fn create_ground(s: *Scene)
+{
+    let g = &s.ground;
+    g.chunks = mem.alloc(&s.arena, Chunk, u64(GROUND_CHUNKS));
+    g.find = mem.alloc(&s.arena, u32, u64(FIND));
+    g.wanted = mem.alloc(&s.arena, Node, u64(GROUND_CHUNKS));
+    g.shown = mem.alloc(&s.arena, u32, u64(GROUND_CHUNKS));
+    g.before = mem.alloc(&s.arena, u32, u64(GROUND_CHUNKS));
+    g.levels = mem.alloc(&s.arena, u8, LEVEL_CELLS);
+}
+
+// What it has on the GPU, with the first terrain. False: s.why.
+fn make_ground(s: *Scene) -> bool
+{
+    let g = &s.ground;
+    if (g.buffer.size > 0) { return true; }
+    let (points, e1) = gpu.create_compute_pipeline(
+        s.dev,
+        { code = gpu.spirv(rays.ground_points), info = gpu.kernel_info(rays.ground_points), .. },
+    );
+    let (place, e2) = gpu.create_compute_pipeline(
+        s.dev,
+        { code = gpu.spirv(rays.place_ground), info = gpu.kernel_info(rays.place_ground), .. },
+    );
+    let (index, e3) = gpu.create_compute_pipeline(
+        s.dev,
+        { code = gpu.spirv(rays.ground_indices), info = gpu.kernel_info(rays.ground_indices), .. },
+    );
+    g.points = points;
+    g.place = place;
+    g.index = index;
+    let (b, e4) = gpu.create_buffer(
+        s.dev,
+        {
+            size = rounded(INDEX_BYTES) + u64(data.FRAMES) * GROUND_SLOT,
+            usage = { storage = 1, accel_input = 1, .. },
+            memory = .upload,
+            name = "ray scene: ground",
+            ..
+        },
+    );
+    g.buffer = b;
+    if (stopped(s, e1) || stopped(s, e2) || stopped(s, e3) || stopped(s, e4)) { return false; }
+    let part: [1]gpu.Triangles = [ground_triangles(s)];
+    let z = gpu.blas_sizes(s.dev, { geometries = part[..], flags = STILL_FLAGS });
+    g.memory = z.memory;
+    g.scratch = z.build_scratch;
+    return true;
+}
+
+fn destroy_ground(s: *Scene)
+{
+    let g = &s.ground;
+    let all: [3]gpu.Pipeline = [g.points, g.place, g.index];
+    for (k in 0..3) { if (all[k].handle != 0) { gpu.destroy_pipeline(s.dev, all[k]); } }
+    drop_buffer(s, g.buffer);
+}
+
+fn ground_triangles(s: *const Scene) -> gpu.Triangles
+{
+    return {
+        positions = s.vertices,
+        vertices = rays.GROUND_VERTICES,
+        indices = gpu.range(s.ground.buffer, 0, INDEX_BYTES),
+        index_type = .uint16,
+        count = rays.GROUND_TRIANGLES,
+    };
+}
+
+fn is_chunk(row: u32) -> bool { return row >= GROUND_ROWS; }
+
+// ---------------------------------------------------------------------------
+// The renderer's calls
+
+// There is a terrain, and what of it changed.
+pub fn set_ground(s: *Scene, now: GroundNow)
+{
+    let g = &s.ground;
+    if (len(s.why) > 0 || !make_ground(s)) { return; }
+    let first = !g.on;
+    g.on = true;
+    g.now = now;
+    if (first)
+    {
+        g.top = 0;
+        while ((rays.GROUND_SIDE << g.top) < max(now.grid.samples.x, now.grid.samples.y))
+        {
+            g.top += 1;
+        }
+        g.chosen = false;
+    }
+    if (now.changed.x0 < now.changed.x1 && now.changed.z0 < now.changed.z1)
+    {
+        spoil(g, now.changed);
+    }
+    // (a few samples of its own: walking to and fro over a border builds nothing)
+    let off = now.eye - g.eye;
+    let still = max(now.range * 0.08, 2.0 * now.grid.spacing);
+    if (!g.chosen || dot(off, off) > still * still)
+    {
+        choose(g);
+        g.dirty = true;
+    }
+}
+
+// There is one, of which the next frame knows more: until then something is missing.
+pub fn ground_soon(s: *Scene) { if (!s.ground.on) { s.ground.pending = 1; } }
+
+// There is none (any more). The GPU may still read what there was; the terrain's own buffers are
+// the caller's to keep until it does not.
+pub fn no_ground(s: *Scene)
+{
+    let g = &s.ground;
+    g.pending = 0;
+    if (!g.on) { return; }
+    for (i in 0..GROUND_CHUNKS)
+    {
+        let c = &g.chunks[i];
+        if (c.state == .ready) { free_chunk(s, i); }
+        if (c.state == .building) { c.state = .dropped; }
+    }
+    g.on = false;
+    g.wanted_count = 0;
+    g.shown_count = 0;
+    g.chosen = false;
+    s.stats.ground = 0;
+    s.dirty = true;
+}
+
+// Every structure is gone, and the GPU done with all.
+fn forget_ground(s: *Scene)
+{
+    let g = &s.ground;
+    for (i in 0..len(g.chunks)) { g.chunks[i] = { .. }; }
+    g.on = false;
+    g.wanted_count = 0;
+    g.shown_count = 0;
+    g.pending = 0;
+    g.chosen = false;
+}
+
+fn free_chunk(s: *Scene, i: u32)
+{
+    let t = &s.structures[GROUND_ROWS + i];
+    retire(s, { blas = t.blas, place = t.place, .. });
+    s.stats.triangles -= u64(rays.GROUND_TRIANGLES);
+    slice(t, 1)[0] = { .. };
+    s.ground.chunks[i] = { .. };
+}
+
+// The ground of `p` is another now.
+fn spoil(g: *Ground, p: Patch)
+{
+    for (i in 0..GROUND_CHUNKS)
+    {
+        let c = &g.chunks[i];
+        if (c.state != .building && c.state != .ready) { continue; }
+        // (a corner has the samples up to half a step around it)
+        let step = u32(1) << c.node.level;
+        let size = rays.GROUND_SIDE * step;
+        let x = c.node.x * size;
+        let z = c.node.z * size;
+        if (p.x0 > x + size + step || p.x1 + step <= x) { continue; }
+        if (p.z0 > z + size + step || p.z1 + step <= z) { continue; }
+        c.stale = true;
+        g.dirty = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Which chunks there should be
+
+fn node_side(n: Node) -> u32 { return rays.GROUND_SIDE << n.level; }
+
+fn on_grid(g: *const Ground, n: Node) -> bool
+{
+    let size = node_side(n);
+    return n.x * size < g.now.grid.samples.x && n.z * size < g.now.grid.samples.y;
+}
+
+// Its distance from the eye, squared.
+fn away(g: *const Ground, n: Node) -> f32
+{
+    let grid = &g.now.grid;
+    let size = f32(node_side(n)) * grid.spacing;
+    let lo = grid.origin.xz + f32x2(f32(n.x), f32(n.z)) * size;
+    let d = max(max(lo - g.eye.xz, g.eye.xz - lo - size), f32x2(0.0));
+    return dot(d, d) + g.now.above * g.now.above;
+}
+
+fn splits(g: *const Ground, n: Node) -> bool
+{
+    if (n.level == 0) { return false; }
+    let reach = g.now.range * f32(u32(1) << (n.level - 1));
+    return away(g, n) < reach * reach;
+}
+
+fn child(n: Node, k: u32) -> Node
+{
+    return { x = n.x * 2 + (k & 1), z = n.z * 2 + (k >> 1), level = n.level - 1 };
+}
+
+fn choose(g: *Ground)
+{
+    g.eye = g.now.eye;
+    g.chosen = true;
+    g.wanted_count = 0;
+    want(g, { x = 0, z = 0, level = g.top });
+}
+
+fn want(g: *Ground, n: Node)
+{
+    if (!on_grid(g, n)) { return; }
+    // (room for the four, and for what is on its way out)
+    if (splits(g, n) && g.wanted_count < GROUND_CHUNKS / 2)
+    {
+        for (k in u32(0)..4) { want(g, child(n, k)); }
+        return;
+    }
+    g.wanted[g.wanted_count] = n;
+    g.wanted_count += 1;
+}
+
+fn same_node(a: Node, b: Node) -> bool { return a.x == b.x && a.z == b.z && a.level == b.level; }
+
+fn node_hash(n: Node) -> u32
+{
+    let h = (n.x * 0x9E3779B1) ^ (n.z * 0x85EBCA77) ^ (n.level * 0xC2B2AE35);
+    return (h ^ (h >> 15)) & (FIND - 1);
+}
+
+// The chunk that is there for a node, or NONE.
+fn chunk_at(g: *const Ground, n: Node) -> u32
+{
+    var h = node_hash(n);
+    while (g.find[h] != NONE)
+    {
+        if (same_node(g.chunks[g.find[h]].node, n)) { return g.find[h]; }
+        h = (h + 1) & (FIND - 1);
+    }
+    return NONE;
+}
+
+// ---------------------------------------------------------------------------
+// What is shown of what is there
+
+// Whether the chunks that are wanted under n are all there.
+fn covered(g: *const Ground, n: Node) -> bool
+{
+    if (!on_grid(g, n)) { return true; }
+    if (!splits(g, n)) { return chunk_at(g, n) != NONE; }
+    for (k in u32(0)..4) { if (!covered(g, child(n, k))) { return false; } }
+    return true;
+}
+
+fn show(g: *Ground, n: Node)
+{
+    if (!on_grid(g, n)) { return; }
+    let own = chunk_at(g, n);
+    if (splits(g, n))
+    {
+        if (own != NONE && !covered(g, n)) { show_chunk(g, own); return; }
+        for (k in u32(0)..4) { show(g, child(n, k)); }
+        return;
+    }
+    if (own != NONE) { show_chunk(g, own); return; }
+    show_finer(g, n);
+}
+
+// (the camera went away: the finer ones that were there)
+fn show_finer(g: *Ground, n: Node)
+{
+    if (n.level == 0) { return; }
+    for (k in u32(0)..4)
+    {
+        let c = child(n, k);
+        let own = chunk_at(g, c);
+        if (own != NONE) { show_chunk(g, own); } else { show_finer(g, c); }
+    }
+}
+
+fn show_chunk(g: *Ground, i: u32)
+{
+    g.chunks[i].shown = true;
+    g.shown[g.shown_count] = i;
+    g.shown_count += 1;
+}
+
+// After anything changed: what rays meet from now on, what can go, and what is to be built.
+fn settle(s: *Scene)
+{
+    let g = &s.ground;
+    if (!g.on || !g.dirty) { return; }
+    g.dirty = false;
+    for (h in 0..FIND) { g.find[h] = NONE; }
+    for (i in 0..GROUND_CHUNKS)
+    {
+        let c = &g.chunks[i];
+        c.wanted = false;
+        c.shown = false;
+        if (c.state != .ready) { continue; }
+        var h = node_hash(c.node);
+        while (g.find[h] != NONE) { h = (h + 1) & (FIND - 1); }
+        g.find[h] = i;
+    }
+    let old = g.shown_count;
+    for (i in 0..old) { g.before[i] = g.shown[i]; }
+    g.shown_count = 0;
+    show(g, { x = 0, z = 0, level = g.top });
+    g.pending = 0;
+    for (i in 0..g.wanted_count)
+    {
+        let at = chunk_at(g, g.wanted[i]);
+        if (at != NONE) { g.chunks[at].wanted = true; }
+        if (at == NONE || g.chunks[at].stale) { g.pending += 1; }
+    }
+    for (i in 0..GROUND_CHUNKS)
+    {
+        let c = &g.chunks[i];
+        if (c.state == .ready && !c.wanted && !c.shown) { free_chunk(s, i); }
+    }
+    s.stats.ground = g.shown_count;
+    var same = old == g.shown_count;
+    if (same)
+    {
+        for (i in 0..old) { if (g.before[i] != g.shown[i]) { same = false; break; } }
+    }
+    if (same) { return; }
+    g.version += 1;
+    s.dirty = true;
+    note_levels(g);
+}
+
+fn note_levels(g: *Ground)
+{
+    let wide = g.now.grid.samples.x >> rays.GROUND_SHIFT;
+    let deep = g.now.grid.samples.y >> rays.GROUND_SHIFT;
+    for (i in 0..wide * deep) { g.levels[i] = 255; }
+    for (i in 0..g.shown_count)
+    {
+        let n = g.chunks[g.shown[i]].node;
+        for (z in (n.z << n.level)..min((n.z + 1) << n.level, deep))
+        {
+            for (x in (n.x << n.level)..min((n.x + 1) << n.level, wide))
+            {
+                g.levels[z * wide + x] = trunc(u8, n.level);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Building them
+
+// Takes the next chunk to build: where rays meet no ground yet first, then edited ones, then finer
+// or coarser ones, the nearest of each. NONE: nothing to do, or no room.
+fn next_chunk(g: *Ground) -> u32
+{
+    var free: u32 = NONE;
+    for (i in 0..GROUND_CHUNKS) { if (g.chunks[i].state == .free) { free = i; break; } }
+    if (free == NONE || g.pending == 0) { return NONE; }
+    var best: u32 = NONE;
+    var least: f32 = 3.0e38;
+    for (i in 0..g.wanted_count)
+    {
+        let n = g.wanted[i];
+        let at = chunk_at(g, n);
+        if (at != NONE && !g.chunks[at].stale) { continue; }
+        if (under_way(g, n)) { continue; }
+        var late: f32 = 0.0;
+        if (at != NONE)
+        {
+            late = 1.0e18;
+        }
+        else if (ground_there(g, n))
+        {
+            late = 2.0e18;
+        }
+        let score = away(g, n) + late;
+        if (score < least) { least = score; best = i; }
+    }
+    if (best == NONE) { return NONE; }
+    g.chunks[free] = { node = g.wanted[best], state = .building, .. };
+    return free;
+}
+
+fn under_way(g: *const Ground, n: Node) -> bool
+{
+    for (i in 0..GROUND_CHUNKS)
+    {
+        let c = &g.chunks[i];
+        if (c.state == .building && same_node(c.node, n)) { return true; }
+    }
+    return false;
+}
+
+// Whether rays meet something at a node's middle already.
+fn ground_there(g: *const Ground, n: Node) -> bool
+{
+    let half = (u32(1) << n.level) >> 1;
+    let wide = g.now.grid.samples.x >> rays.GROUND_SHIFT;
+    let deep = g.now.grid.samples.y >> rays.GROUND_SHIFT;
+    let x = min((n.x << n.level) + half, wide - 1);
+    let z = min((n.z << n.level) + half, deep - 1);
+    return g.shown_count > 0 && g.levels[z * wide + x] != 255;
+}
+
+// Chunk i's structure is ready (shrink): it takes the place of the one its node had.
+fn chunk_ready(s: *Scene, i: u32)
+{
+    let g = &s.ground;
+    let n = g.chunks[i].node;
+    for (k in 0..GROUND_CHUNKS)
+    {
+        let c = &g.chunks[k];
+        if (k != i && c.state == .ready && same_node(c.node, n)) { free_chunk(s, k); }
+    }
+    g.chunks[i].state = .ready;
+    g.dirty = true;
+}
+
+// How low a chunk's skirt hangs, over the grid's origin: as low as the ground gets around it.
+fn floor_of(g: *const Ground, n: Node) -> f32
+{
+    let grid = &g.now.grid;
+    // (a node of `bounds` has PATCH cells a side, half of a chunk's; here the one twice as wide)
+    let k = min(n.level + 2, grid.levels - 1);
+    let shift = k - (n.level + 1);
+    let wide = land.nodes_at(grid, k);
+    let x = min((n.x * 2) >> shift, wide.x - 1);
+    let z = min((n.z * 2) >> shift, wide.y - 1);
+    let low = g.now.bounds[land.bounds_start(grid, k) + z * wide.x + x] & 0xFFFF;
+    return f32(low) * grid.step - grid.spacing;
+}
+
+fn record_points(s: *Scene, cmd: gpu.CommandBuffer, row: u32, out: gpu.Buffer)
+{
+    let g = &s.ground;
+    let n = g.chunks[row - GROUND_ROWS].node;
+    let size = node_side(n);
+    var push = gpu.push_constants(
+        rays.ground_points,
+        g.now.frame,
+        g.now.slots,
+        g.now.heights,
+        g.now.ground,
+        out,
+        i32x2(bitcast(i32, n.x * size), bitcast(i32, n.z * size)),
+        bitcast(i32, u32(1) << n.level),
+        floor_of(g, n),
+    );
+    gpu.push(s.dev, cmd, push[..]);
+    gpu.dispatch(s.dev, cmd, (rays.GROUND_VERTICES + 63) / 64, 1, 1);
+}
+
+// Once: the triangles that all chunks share.
+fn record_indices(s: *Scene, cmd: gpu.CommandBuffer)
+{
+    let g = &s.ground;
+    if (g.indices_made) { return; }
+    g.indices_made = true;
+    gpu.bind_pipeline(s.dev, cmd, g.index);
+    var push = gpu.push_constants(rays.ground_indices, gpu.range(g.buffer, 0, INDEX_BYTES));
+    gpu.push(s.dev, cmd, push[..]);
+    gpu.dispatch(s.dev, cmd, (rays.GROUND_TRIANGLES + 63) / 64, 1, 1);
+}
+
+// ---------------------------------------------------------------------------
+// The slot's tables
+
+fn ground_slot(s: *const Scene) -> gpu.Buffer
+{
+    let at = rounded(INDEX_BYTES) + s.frame % u64(data.FRAMES) * GROUND_SLOT;
+    return gpu.range(s.ground.buffer, at, GROUND_SLOT);
+}
+
+fn write_ground(s: *Scene, out: *TablesRecord)
+{
+    let g = &s.ground;
+    out.chunk_count = 0;
+    if (!g.on || g.shown_count == 0) { return; }
+    let slot = ground_slot(s);
+    let k = s.frame % u64(data.FRAMES);
+    if (g.written[k] != g.version)
+    {
+        g.written[k] = g.version;
+        let grid = &g.now.grid;
+        let rows = gpu.values(s.dev, gpu.range(slot, 0, CHUNK_BYTES), rays.GroundChunk);
+        for (i in 0..g.shown_count)
+        {
+            let row = g.shown[i];
+            let n = g.chunks[row].node;
+            let size = node_side(n);
+            rows[i] = {
+                first = i32x2(bitcast(i32, n.x * size), bitcast(i32, n.z * size)),
+                corner = grid.origin.xz + f32x2(f32(n.x * size), f32(n.z * size)) * grid.spacing,
+                blas = gpu.blas_ref(s.dev, s.structures[GROUND_ROWS + row].blas),
+                step = bitcast(i32, u32(1) << n.level),
+                _pad = 0,
+            };
+        }
+        let cells = (grid.samples.x >> rays.GROUND_SHIFT) * (grid.samples.y >> rays.GROUND_SHIFT);
+        let to = gpu.bytes(s.dev, gpu.range(slot, CHUNK_BYTES, LEVEL_CELLS));
+        for (i in 0..cells) { to[i] = g.levels[i]; }
+    }
+    out.chunk_count = g.shown_count;
+    out.ground = g.now.frame.address;
+    out.ground_lists = g.now.lists.address;
+    out.ground_slots = g.now.slots.address;
+    out.ground_heights = g.now.heights.address;
+    out.ground_bytes = g.now.ground.address;
+    out.chunks = slot.address;
+    out.ground_levels = slot.address + CHUNK_BYTES;
+}
+
+fn record_ground_instances(s: *Scene, cmd: gpu.CommandBuffer)
+{
+    let g = &s.ground;
+    gpu.bind_pipeline(s.dev, cmd, g.place);
+    var push = gpu.push_constants(
+        rays.place_ground,
+        g.now.frame,
+        gpu.range(ground_slot(s), 0, CHUNK_BYTES),
+        s.top.records,
+        s.rows,
+        g.shown_count,
+    );
+    gpu.push(s.dev, cmd, push[..]);
+    gpu.dispatch(s.dev, cmd, (g.shown_count + 63) / 64, 1, 1);
+}
+
+test "the quadtree: chunks cover the ground once, finest at the camera, and few change as it moves"
+{
+    var arena = mem.arena_reserve(8 << 20);
+    defer mem.arena_release(&arena);
+    var g = Ground{ .. };
+    g.wanted = mem.alloc(&arena, Node, u64(GROUND_CHUNKS));
+    g.now.grid = { spacing = 1.0, inv_spacing = 1.0, samples = u32x2(4096, 2048), .. };
+    g.now.range = 96.0;
+    g.top = 7;
+    g.now.eye = f32x3(1000.0, 0.0, 700.0);
+    choose(&g);
+    var area: u64 = 0;
+    var finest = false;
+    for (i in 0..g.wanted_count)
+    {
+        let n = g.wanted[i];
+        let size = node_side(n);
+        area += u64(size) * u64(size);
+        if (n.level == 0 && n.x == 1000 / 32 && n.z == 700 / 32) { finest = true; }
+        // near enough for its level
+        if (n.level > 0) { expect(away(&g, n) >= 96.0 * 96.0 * f32(u32(1) << (2 * n.level - 2))); }
+    }
+    expect(finest && area == 4096 * 2048 && g.wanted_count < 400);
+}

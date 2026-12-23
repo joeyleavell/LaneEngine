@@ -4,7 +4,8 @@
 // A loaded mesh's structure is built once from its finest LOD, a budget of triangles at a time, and
 // then compacted: frame n builds a batch, frame n + 2 knows how small each one gets and copies it
 // there, frame n + 4 gives the first copy's memory back. A mesh is in the scene from its small copy
-// on. A skinned mesh's is refitted in place to each new pose, and built anew now and then.
+// on. The terrain's chunks are built the same way, after the meshes (ground.lane). A skinned mesh's
+// is refitted in place to each new pose, and built anew now and then.
 //
 // The top level holds an instance per object row and is built anew in the frames something moved.
 
@@ -59,6 +60,15 @@ pub struct TablesRecord
     sizes: u64,
     plain_texture: u32,
     plain_sampler: u32,
+    ground: u64,
+    ground_lists: u64,
+    ground_slots: u64,
+    ground_heights: u64,
+    ground_bytes: u64,
+    chunks: u64,
+    ground_levels: u64,
+    chunk_count: u32,
+    _pad: u32,
 }
 
 struct Upload
@@ -71,7 +81,8 @@ struct Upload
 pub struct Stats
 {
     ready: u32,       // loaded meshes with a structure
-    waiting: u32,     // and without one yet
+    waiting: u32,     // and without one yet, and chunks of the terrain to be built
+    ground: u32,      // chunks of the terrain that rays meet
     moving: u32,      // skinned meshes with one
     triangles: u64,   // in all of them
     builds: u32,      // this frame's: meshes built, and
@@ -165,6 +176,7 @@ pub struct Scene
     dirty: bool,                 // the top level is out of date
     rows: u32,
     stats: Stats,
+    ground: Ground,
 }
 
 // ---------------------------------------------------------------------------
@@ -205,11 +217,12 @@ pub fn create(s: *Scene, dev: *gpu.Device, from: Sources) -> bool
     s.batch.sizes = sizes;
     s.arena = mem.arena_reserve(16 << 20);
     let rows = u64(data.MESH_ROWS);
-    s.structures = mem.alloc(&s.arena, Structure, rows);
+    s.structures = mem.alloc(&s.arena, Structure, u64(ROWS));
     s.refs = mem.alloc(&s.arena, gpu.BlasRef, rows);
-    s.pool.free.list = mem.alloc(&s.arena, Span, rows + u64(MAX_BLOCKS) + 1);
+    s.pool.free.list = mem.alloc(&s.arena, Span, u64(ROWS) + u64(MAX_BLOCKS) + 1);
     s.retired = mem.alloc(&s.arena, Retired, RETIRED);
-    s.work = mem.alloc(&s.arena, Work, rows);
+    s.work = mem.alloc(&s.arena, Work, u64(ROWS));
+    create_ground(s);
     s.version = 1;
     s.dirty = true;
     if (e1 != .ok || e2 != .ok || e3 != .ok || e4 != .ok)
@@ -222,7 +235,7 @@ pub fn create(s: *Scene, dev: *gpu.Device, from: Sources) -> bool
 }
 
 const SLOT: u64 = (size_of(Upload) + 255) / 256 * 256;
-const RETIRED: u64 = 2 * u64(data.MESH_ROWS) + 64;
+const RETIRED: u64 = 2 * u64(ROWS) + 64;
 
 // The GPU must be done with it.
 pub fn destroy(s: *Scene)
@@ -234,6 +247,7 @@ pub fn destroy(s: *Scene)
     if (s.place.handle != 0) { gpu.destroy_pipeline(dev, s.place); }
     if (s.batch.sizes.handle != 0) { gpu.destroy_compacted_sizes(dev, s.batch.sizes); }
     drop_buffer(s, s.upload);
+    destroy_ground(s);
     mem.arena_release(&s.arena);
     slice(s, 1)[0] = { dev = dev, why = "", .. };
 }
@@ -247,13 +261,14 @@ fn drop_buffer(s: *Scene, b: gpu.Buffer)
 pub fn forget(s: *Scene)
 {
     free_retired(s, 0xFFFFFFFFFFFFFFFF);
-    for (k in 0..data.MESH_ROWS)
+    for (k in 0..ROWS)
     {
         let t = &s.structures[k];
         if (t.state == .ready) { gpu.destroy_blas(s.dev, t.blas); }
         slice(t, 1)[0] = { .. };
-        s.refs[k] = { bits = 0 };
+        if (!is_chunk(k)) { s.refs[k] = { bits = 0 }; }
     }
+    forget_ground(s);
     let b = &s.batch;
     // (once they are copied, what was built is among the retired)
     if (b.step == .building)
@@ -326,7 +341,8 @@ pub fn bytes(s: *const Scene) -> u64
         + s.upload.size
         + s.batch.first.size
         + s.vertices.size
-        + s.scratch.size;
+        + s.scratch.size
+        + s.ground.buffer.size;
 }
 
 // ---------------------------------------------------------------------------
@@ -440,16 +456,22 @@ pub fn plan(s: *Scene, meshes: []const Geometry, rows: u32, changed: bool) -> bo
     let done = s.frame >= b.frame + u64(data.FRAMES);
     if (b.step == .building && done && !shrink(s)) { return false; }
     if (b.step == .copying && done && s.frame != b.frame) { b.step = .idle; b.count = 0; }
-    if (b.step == .idle && s.next < s.loaded && !start_batch(s, meshes)) { return false; }
+    settle(s);
+    let more = s.next < s.loaded || s.ground.pending > 0;
+    if (b.step == .idle && more && !start_batch(s, meshes)) { return false; }
     if (b.step == .idle && b.first.size > 0)
     {
         retire(s, { buffer = b.first, .. });
         b.first = { .. };
     }
-    if (!ensure_work(s) || !ensure_top(s, rows)) { return false; }
+    if (!ensure_work(s) || !ensure_top(s, rows + s.ground.shown_count)) { return false; }
     if (rows != s.rows || changed) { s.dirty = true; }
     s.rows = rows;
-    s.stats.waiting = s.loaded - s.next + select(b.step == .building, b.count, u32(0));
+    s.stats.waiting = s.loaded - s.next + s.ground.pending;
+    if (b.step == .building)
+    {
+        for (k in 0..b.count) { if (!is_chunk(b.rows[k])) { s.stats.waiting += 1; } }
+    }
     s.stats.top = s.dirty;
     return true;
 }
@@ -463,6 +485,14 @@ fn shrink(s: *Scene) -> bool
     for (k in 0..b.count)
     {
         let t = &s.structures[b.rows[k]];
+        let i = b.rows[k] - select(is_chunk(b.rows[k]), GROUND_ROWS, u32(0));
+        if (is_chunk(b.rows[k]) && s.ground.chunks[i].state == .dropped)
+        {
+            retire(s, { blas = b.built[k], .. });
+            slice(t, 1)[0] = { .. };
+            s.ground.chunks[i] = { .. };
+            continue;
+        }
         let (place, e1) = pool_take(s.dev, &s.pool, sizes[k]);
         if (stopped(s, e1)) { return false; }
         let (blas, e2) = gpu.create_blas(s.dev, pool_range(&s.pool, place));
@@ -470,10 +500,11 @@ fn shrink(s: *Scene) -> bool
         t.state = .ready;
         t.blas = blas;
         t.place = place;
-        point_at(s, b.rows[k], blas);
         retire(s, { blas = b.built[k], .. });
-        s.stats.ready += 1;
         s.stats.triangles += u64(t.geometry.triangles);
+        if (is_chunk(b.rows[k])) { chunk_ready(s, i); continue; }
+        point_at(s, b.rows[k], blas);
+        s.stats.ready += 1;
     }
     b.step = .copying;
     b.frame = s.frame;
@@ -481,7 +512,8 @@ fn shrink(s: *Scene) -> bool
     return true;
 }
 
-// Takes the next loaded meshes, as many as the frame's budget lets it.
+// Takes the next loaded meshes, as many as the frame's budget lets it, and then chunks of the
+// terrain.
 fn start_batch(s: *Scene, meshes: []const Geometry) -> bool
 {
     let b = &s.batch;
@@ -503,6 +535,23 @@ fn start_batch(s: *Scene, meshes: []const Geometry) -> bool
         b.count += 1;
         add_work(s, s.next, false);
         s.next += 1;
+    }
+    while (b.count < MAX_BATCH && (b.count == 0 || s.budget >= u64(rays.GROUND_TRIANGLES)))
+    {
+        let i = next_chunk(&s.ground);
+        if (i == NONE) { break; }
+        let row = GROUND_ROWS + i;
+        s.structures[row] = {
+            state = .building,
+            geometry = { triangles = rays.GROUND_TRIANGLES, vertices = rays.GROUND_VERTICES, .. },
+            build = s.ground.scratch,
+            ..
+        };
+        places[b.count] = { block = 0, at = size, size = s.ground.memory };
+        size += rounded(s.ground.memory);
+        b.rows[b.count] = row;
+        b.count += 1;
+        add_work(s, row, false);
     }
     if (b.count == 0) { return true; }
     if (b.first.size < size)
@@ -664,7 +713,7 @@ fn write_slot(s: *Scene) -> gpu.Buffer
 {
     let at = slot(s);
     let f = s.from;
-    gpu.values(s.dev, tables(s), TablesRecord)[0] = {
+    var record = TablesRecord{
         scene = gpu.scene(s.dev, s.top.tlas),
         objects = f.objects.address,
         meshes = f.meshes.address,
@@ -675,7 +724,10 @@ fn write_slot(s: *Scene) -> gpu.Buffer
         sizes = at.address + offset_of(Upload, sizes),
         plain_texture = f.plain_texture,
         plain_sampler = f.plain_sampler,
+        ..
     };
+    write_ground(s, &record);
+    gpu.values(s.dev, tables(s), TablesRecord)[0] = record;
     let blas = gpu.range(at, offset_of(Upload, blas), u64(data.MESH_ROWS) * size_of(gpu.BlasRef));
     let k = s.frame % u64(data.FRAMES);
     if (s.written[k] != s.version)
@@ -726,7 +778,9 @@ pub fn record(s: *Scene, cmd: gpu.CommandBuffer)
     {
         for (k in 0..b.count)
         {
-            gpu.compact_blas(s.dev, cmd, b.built[k], s.structures[b.rows[k]].blas);
+            // (a chunk may have gone before it was needed)
+            let to = s.structures[b.rows[k]].blas;
+            if (to.handle != 0) { gpu.compact_blas(s.dev, cmd, b.built[k], to); }
         }
         step_barrier(s, cmd);
     }
@@ -739,6 +793,7 @@ pub fn record(s: *Scene, cmd: gpu.CommandBuffer)
     }
     if (!s.dirty) { return; }
     s.dirty = false;
+    let grounds = s.ground.shown_count;
     if (s.rows > 0)
     {
         gpu.bind_pipeline(s.dev, cmd, s.place);
@@ -752,9 +807,11 @@ pub fn record(s: *Scene, cmd: gpu.CommandBuffer)
         );
         gpu.push(s.dev, cmd, push[..]);
         gpu.dispatch(s.dev, cmd, (s.rows + 63) / 64, 1, 1);
-        step_barrier(s, cmd);
     }
-    gpu.build_tlas(s.dev, cmd, s.top.tlas, s.top.records, s.rows, TOP_FLAGS, s.top.scratch);
+    if (grounds > 0) { record_ground_instances(s, cmd); }
+    let all = s.rows + grounds;
+    if (all > 0) { step_barrier(s, cmd); }
+    gpu.build_tlas(s.dev, cmd, s.top.tlas, s.top.records, all, TOP_FLAGS, s.top.scratch);
 }
 
 // As many builds from `from` on as the work memory holds at once. Gives the next.
@@ -765,27 +822,36 @@ fn record_builds(s: *Scene, cmd: gpu.CommandBuffer, from: u32) -> u32
     var vertices: u64 = 0;
     var used: u64 = 0;
     var to = from;
-    gpu.bind_pipeline(s.dev, cmd, s.decode);
+    var bound: u32 = 0;   // 1: decode, 2: the terrain's
     while (to < s.work_count)
     {
         let row = s.work[to].row;
         let g = s.structures[row].geometry;
         let n = scratch_of(s, s.work[to]);
         if (vertices + u64(g.vertices) > room || used + n > scratch.size) { break; }
+        let own = gpu.range(s.vertices, vertices * 12, u64(g.vertices) * 12);
+        vertices += u64(g.vertices);
+        used += n;
+        to += 1;
+        if (is_chunk(row))
+        {
+            record_indices(s, cmd);
+            if (bound != 2) { gpu.bind_pipeline(s.dev, cmd, s.ground.points); bound = 2; }
+            record_points(s, cmd, row, own);
+            continue;
+        }
+        if (bound != 1) { gpu.bind_pipeline(s.dev, cmd, s.decode); bound = 1; }
         var push = gpu.push_constants(
             rays.decode,
             s.from.positions,
             s.from.meshes,
-            gpu.range(s.vertices, vertices * 12, u64(g.vertices) * 12),
+            own,
             row,
             g.vertex,
             g.vertices,
         );
         gpu.push(s.dev, cmd, push[..]);
         gpu.dispatch(s.dev, cmd, (g.vertices + 63) / 64, 1, 1);
-        vertices += u64(g.vertices);
-        used += n;
-        to += 1;
     }
     expect(to > from);
     step_barrier(s, cmd);
@@ -796,10 +862,12 @@ fn record_builds(s: *Scene, cmd: gpu.CommandBuffer, from: u32) -> u32
         let w = s.work[k];
         let t = &s.structures[w.row];
         var part: [1]gpu.Triangles = [triangles_of(s, t.geometry)];
+        if (is_chunk(w.row)) { part[0] = ground_triangles(s); }
         part[0].positions = gpu.range(s.vertices, vertices * 12, u64(t.geometry.vertices) * 12);
         let n = scratch_of(s, w);
         let own = gpu.range(scratch, used, n);
-        let flags = select(w.row >= data.FIRST_SKINNED_MESH, MOVING_FLAGS, STILL_FLAGS);
+        let moves = w.row >= data.FIRST_SKINNED_MESH && !is_chunk(w.row);
+        let flags = select(moves, MOVING_FLAGS, STILL_FLAGS);
         let b = Build{ blas = t.blas, triangles = part[0], refit = w.refit, scratch = own };
         add_build(&s.together, s.dev, cmd, b, flags);
         vertices += u64(t.geometry.vertices);
@@ -816,6 +884,11 @@ test "layouts"
     static_assert(offset_of(TablesRecord, sizes) == offset_of(rays.Tables, sizes), "rays.Tables");
     static_assert(
         offset_of(TablesRecord, plain_sampler) == offset_of(rays.Tables, plain_sampler),
+        "rays.Tables",
+    );
+    static_assert(offset_of(TablesRecord, ground) == offset_of(rays.Tables, ground), "rays.Tables");
+    static_assert(
+        offset_of(TablesRecord, chunk_count) == offset_of(rays.Tables, chunk_count),
         "rays.Tables",
     );
 }
