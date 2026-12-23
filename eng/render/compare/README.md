@@ -42,6 +42,11 @@ Ambient occlusion has its own scale: how much of the surroundings within the eff
 sees, 0 to 1, against the same measured with rays. Light from glowing surfaces counts as bounce light
 and reflections, as in the engine.
 
+## Memory
+
+While a comparison is on it holds 112 bytes a pixel, and the path tracer 48 more than usual to keep the parts:
+394 + 297 MiB at 2560 x 1440, and the scene for ray queries. Off, all of it is freed.
+
 ## What to know when reading them
 
 - **Reflections of bounce light are only as good as `live.lane`'s copy of the passes.** An effect that
