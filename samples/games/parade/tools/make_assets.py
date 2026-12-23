@@ -7,7 +7,7 @@
 #                           needs to be steered: Idle, Walk, Run, Back, Left, Right, Jump, Fall,
 #                           Land, Wave, Aim, Aim up, Aim down, Reload and Strike (which goes 0.9 m ahead)
 #   assets/step.wav, hit.wav   a foot down, and a strike that lands
-#   assets/yard.glb         a checkered floor, steps, a ramp, a platform, curbs: a mesh each
+#   assets/yard.glb         a checkered floor, steps, a ramp, a platform, curbs, a gun: a mesh each
 #   scenes/parade.lscene    the yard, a player and a few others
 #   scenes/crowd.lscene     a wide floor, the player and a thousand
 import json, math, os, random, struct, sys, wave as wav
@@ -92,14 +92,81 @@ def land(u):
     return pose(merge(airborne(0.0), bend, smooth(u / 0.2)), hips)
 
 
+def cross(a, b): return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def turned(turns):
+    """Where `turns` take every joint: how it is turned from the T-pose, and its place."""
+    turn, place = {}, {}
+    for j, n in enumerate(mc.NAMES):
+        p = mc.JOINTS[j][1]
+        d = turns.get(n, (0.0, 0.0, 0.0, 1.0))
+        turn[n] = qmul(turn[p], d) if p else d
+        place[n] = mc.add(place[p], mc.qrot(turn[p], mc.sub(mc.PLACE[j], mc.PLACE[mc.PARENT[j]]))) if p else mc.PLACE[j]
+    return turn, place
+
+
+def arc(a, b):
+    """The shortest turn that takes direction a to b."""
+    a, b = mc.unit(a), mc.unit(b)
+    return mc.unit((*cross(a, b), 1.0 + mc.dot(a, b)))
+
+
+def arm_to(turns, side, hand, pole):
+    """`turns` with this arm bent so that its hand's joint is at `hand`, the elbow toward `pole`."""
+    turn, place = turned(turns)
+    s = place[side + 'Arm']
+    upper, lower = 0.28, 0.25                       # as JOINTS has them
+    way = mc.sub(hand, s)
+    d = min(mc.length(way), upper + lower - 0.001)
+    way = mc.unit(way)
+    k = (upper * upper + d * d - lower * lower) / (2 * d)
+    out = mc.unit(mc.sub(pole, mc.mul(way, mc.dot(pole, way))))
+    elbow = mc.add(s, mc.add(mc.mul(way, k), mc.mul(out, math.sqrt(max(upper * upper - k * k, 0.0)))))
+    rest = (1.0 if side == 'Left' else -1.0, 0.0, 0.0)
+    a = arc(rest, mc.sub(elbow, s))
+    b = arc(rest, mc.sub(mc.add(s, mc.mul(way, d)), elbow))
+    out = dict(turns)
+    out[side + 'Arm'] = qmul(mc.qconj(turn[side + 'Shoulder']), a)
+    out[side + 'ForeArm'] = qmul(mc.qconj(a), b)
+    return out
+
+
+# The left shoulder ahead, a long gun at the right one. The left hand is only near it: figure.lanim's
+# "Hold" puts it on the gun's Grip.
+STANCE = arm_to(arm_to(
+    {'Spine1': axis(0, 1, 0, -12), 'Spine2': axis(0, 1, 0, -16), 'Head': axis(0, 1, 0, 28)},
+    'Right', (-0.10, 1.31, 0.17), (-0.7, -1.0, 0.0)), 'Left', (0.04, 1.27, 0.40), (0.5, -1.0, 0.0))
+
+
 def aim_turns(pitch, breath=0.0):
-    """Both hands out ahead, held together, `pitch` degrees up."""
+    """The stance, the arms and what they hold `pitch` degrees up."""
+    t = dict(STANCE)
     up = axis(1, 0, 0, -pitch * 0.8 + breath)
-    return {
-        'Spine1': axis(1, 0, 0, -pitch * 0.1), 'Spine2': axis(1, 0, 0, -pitch * 0.1),
-        'Head': axis(1, 0, 0, -pitch * 0.55),
-        'LeftArm': qmul(up, axis(0, 1, 0, -98)), 'LeftForeArm': axis(0, 1, 0, -22),
-        'RightArm': qmul(up, axis(0, 1, 0, 94)), 'RightForeArm': axis(0, 1, 0, 20)}
+    for n in ('Spine1', 'Spine2'):
+        t[n] = qmul(axis(1, 0, 0, -pitch * 0.1), t[n])
+    t['Head'] = qmul(t['Head'], axis(1, 0, 0, -pitch * 0.55))
+    # (about the body's own side to side, whichever way the chest is turned)
+    chest = turned({n: STANCE[n] for n in ('Spine1', 'Spine2')})[0]['Spine2']
+    for n in ('LeftArm', 'RightArm'):
+        t[n] = qmul(qmul(qmul(mc.qconj(chest), up), chest), t[n])
+    return t
+
+
+def gun_in_hand():
+    """Where the gun is on the RightHand joint, so that it points ahead in the stance."""
+    turn, place = turned(STANCE)
+    hand = qmul(turn['RightHand'], mc.TURN[mc.NAMES.index('RightHand')])
+    fist = mc.qrot(turn['RightHand'], (-0.07, -0.01, 0.0))
+    back = mc.qconj(hand)
+    return mc.qrot(back, fist), back
+
+
+GRIP = (0.045, -0.045, 0.24)                       # the left wrist, from the gun's handle
+# The gun's boxes: half sizes and centres, from its handle, the barrel along z.
+GUN = [((0.018, 0.034, 0.19), (0.0, 0.055, 0.06)), ((0.009, 0.009, 0.15), (0.0, 0.065, 0.39)),
+       ((0.014, 0.045, 0.09), (0.0, 0.02, -0.21)), ((0.013, 0.05, 0.020), (0.0, -0.02, 0.0)),
+       ((0.022, 0.020, 0.085), (0.0, 0.025, 0.30))]
 
 
 def aim(u): return pose(aim_turns(0.0, 0.8 * math.sin(TAU * u)))
@@ -110,8 +177,8 @@ def reload(u):
     """The left hand goes to the hip and back while the right one tips."""
     away = smooth(u / 0.3) * (1 - smooth((u - 0.65) / 0.3))
     t = merge(aim_turns(0.0), down('Left', -12, 14, 62), away)
-    t['RightForeArm'] = qmul(axis(0, 1, 0, 20 + 34 * away), axis(1, 0, 0, -24 * away))
-    t['Head'] = axis(1, 0, 0, 16 * away)
+    t['RightForeArm'] = qmul(t['RightForeArm'], axis(0, 1, 0, 24 * away))
+    t['Head'] = qmul(t['Head'], axis(1, 0, 0, 16 * away))
     return pose(t)
 
 
@@ -176,9 +243,6 @@ def sound(path, seconds, pitch, dull, loud):
 
 FACES = [((1, 0, 0), (0, 1, 0)), ((-1, 0, 0), (0, 0, 1)), ((0, 1, 0), (0, 0, 1)),
          ((0, -1, 0), (1, 0, 0)), ((0, 0, 1), (1, 0, 0)), ((0, 0, -1), (0, 1, 0))]
-
-
-def cross(a, b): return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
 
 
 def box(half):
@@ -255,6 +319,13 @@ def write_yard(path):
             bounds.append(add('Floor %d %s' % (side, 'light' if odd else 'dark'), tiles(side, size, odd), odd))
     for name, half, _, _, material in PIECES:
         bounds.append(add(name, box(half), material))
+    pos, nrm, idx = [], [], []
+    for half, at in GUN:
+        p, n, i = box(half)
+        idx += [k + len(pos) for k in i]
+        pos += [mc.add(v, at) for v in p]
+        nrm += n
+    bounds.append(add('Gun', (pos, nrm, idx), 5))
     g.write(path, {'scene': 0, 'scenes': [{'nodes': list(range(len(nodes)))}], 'nodes': nodes, 'meshes': meshes,
                    'materials': [{'name': n, 'pbrMetallicRoughness': {'baseColorFactor': c, 'roughnessFactor': 0.9, 'metallicFactor': 0.0}}
                                  for n, c in YARD_COLORS]})
@@ -262,7 +333,7 @@ def write_yard(path):
 
 
 YARD_COLORS = [('Dark', [0.13, 0.15, 0.17, 1.0]), ('Light', [0.19, 0.21, 0.23, 1.0]), ('Steps', [0.45, 0.42, 0.36, 1.0]),
-               ('Platform', [0.33, 0.35, 0.36, 1.0]), ('Ramps', [0.50, 0.33, 0.17, 1.0])]
+               ('Platform', [0.33, 0.35, 0.36, 1.0]), ('Ramps', [0.50, 0.33, 0.17, 1.0]), ('Gun', [0.035, 0.037, 0.045, 1.0])]
 
 # ---------------------------------------------------------------- the scenes
 
@@ -294,6 +365,9 @@ def write_scene(path, yard_bounds, wide, others):
         e = add(name, place, components=components, animator={'machine': 2, 'speed': 1.0, 'loop': True, 'autoplay': True})
         for i in range(4):
             add(figure[i][0], (0, 0, 0), e, mesh=i, material=shirt if i == 1 else i)
+        at, turn = gun_in_hand()
+        gun = add('Gun', at, e, turn, bone='RightHand', mesh=len(meshes) - 1, material=4 + 5)
+        add('Grip', GRIP, gun)
 
     half = 45.0 if wide else 12.0
     floor = add('Floor', (0, 0, 0), collider={'shape': 'box', 'center': [0.0, -0.5, 0.0], 'half': [half, 0.5, half], 'trigger': False, 'layer': 0})
@@ -304,7 +378,7 @@ def write_scene(path, yard_bounds, wide, others):
         for i, (name, h, at, degrees, material) in enumerate(PIECES):
             add(name, at, yard, axis(1, 0, 0, degrees), mesh=4 + 4 + i, material=4 + material,
                 collider={'shape': 'box', 'center': [0.0, 0.0, 0.0], 'half': [round(c, 5) for c in h], 'trigger': False, 'layer': 0})
-    character('Player', (0, 0, 43 if wide else 0), 9, {'player': {}})
+    character('Player', (0, 0, 43 if wide else 0), len(materials) - 1, {'player': {}})
     character('Crowd', (0, 0, 5) if not wide else (0, 0, 0), 1, {'crowd': {'count': others, 'reach': 40.0 if wide else 5.0}})
     with open(path, 'w', encoding='utf-8', newline='\n') as f:
         doc = {'version': 1, 'environment': env}

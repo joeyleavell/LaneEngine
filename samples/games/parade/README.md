@@ -15,7 +15,7 @@ WASD walks, the left mouse button runs, the right one aims (it then walks sidewa
 
 **What the file tells the game.** Feet that come down are `step` events and make the footsteps; a strike's `hit` event is when it lands on whoever is nearest ahead. The strike also carries the character 0.8 m, by its clip (`root_motion`), through the same `move_character` as walking. Both are counted in the body's state, so they are part of a replay, and heard when a frame shows them.
 
-**On stairs** the legs do not know the steps yet: feet are not placed on what they stand on. `eng.collision` says "not grounded" for up to 0.15 s when the capsule rests on a step's edge, so the machine is told of a fall 0.2 s late (`GRACE`).
+**Limbs.** The file's `ik` puts feet on the stairs, ramps and curbs, turns the player's head where the camera looks (the others look at a player near them) and, while aiming, puts the left hand on the gun: the gun is on the RightHand bone, and its child `Grip` is where the hand goes. The aiming clip only brings the hand near. The Crowd's "Limbs within" is how far from the camera this is done.
 
 **Source and licence.** [tools/make_assets.py](tools/make_assets.py) generates the figure, the two sounds, its clips (with [make_character.py](../../../tools/assetc/make_character.py)), the yard and both scenes. Nothing comes from anyone else. They are part of LaneEngine and can go wherever it goes.
 
