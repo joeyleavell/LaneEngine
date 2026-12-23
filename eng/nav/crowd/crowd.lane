@@ -1,0 +1,571 @@
+// eng.nav.crowd: many who walk, each its own way, without running into each
+// other.
+//
+//     var c = crowd.make(&arena, &mesh, { agents = 1000, .. });
+//     let who = crowd.add(&c, { at = feet, speed = 3.0, .. });
+//     crowd.go_to(&c, who, goal);
+//     crowd.step(&c, dt, pool);          // each fixed step
+//     crowd.position_of(&c, who)         // where it is now
+//
+// A step's parts:
+//
+//   plan.lane    paths for those who need one, a bounded number in a step
+//   steer.lane   for each: which way (along its path, round the others), and
+//                the step itself
+//   gather.lane  a spot for each where many go to one place
+//   grid.lane    who is near whom, as everybody stood when the step began
+//
+// Each agent reads only how the others were at the start of the step and
+// writes only its own row, so the outcome is the same at every number of
+// threads and lanes. Nothing is allocated after `make`.
+//
+// An agent moves over the mesh by itself (`guided` = false), or tells only which way it would
+// go: a game's character controller moves it, and says where it got (`moved`).
+
+import std.cpu;
+import std.mem;
+import eng.nav;
+
+pub const BENDS: u32 = 6;   // corners an agent knows ahead
+
+pub struct Settings
+{
+    agents: u32 = 256,
+    movers: u32 = 64,    // others that agents go round: players, cars, crates that roll
+    paths: u32 = 48,     // searched in a step; the rest wait their turn
+    fields: u32 = 4,     // ways to one place that many share
+    share: u32 = 24,     // so many who need a way to one place share one
+    threads: u32 = 64,   // it can use at most
+    look: f32 = 1.4,     // seconds ahead that agents see each other coming
+}
+
+// Who.
+pub struct Agent
+{
+    row: u32,
+    born: u32,
+}
+
+pub const NOBODY: Agent = Agent{ row = 0xFFFFFFFF, born = 0 };
+
+pub enum Doing : u8
+{
+    idle,       // nothing asked
+    waiting,    // for a path
+    walking,
+    crossing,   // a jump, a drop, a ladder
+    arrived,
+    short,      // as near as one can get: the goal cannot be reached
+    lost,       // it is not on the mesh, or the goal is not
+}
+
+pub struct Desc
+{
+    at: f32x3,
+    radius: f32 = 0.35,
+    height: f32 = 1.8,
+    speed: f32 = 3.5,           // m/s
+    acceleration: f32 = 12.0,   // m/s2
+    priority: f32 = 0.5,        // 0..1: the lower gives way more
+    avoids: bool = true,        // goes round others (they go round it all the same)
+    guided: bool = false,       // something else moves it: see `moved`
+    owner: u32 = 0xFFFFFFFF,    // the caller's (an entity)
+}
+
+// An agent's row: all there is to know about it from one step to the next.
+pub struct Row
+{
+    used: bool,
+    guided: bool,
+    avoids: bool,
+    whole: bool,       // bends lead all the way
+    partial: bool,     // but not to the goal
+    ask: bool,         // it needs a path now
+    wants_spot: bool,
+    doing: Doing,
+    spot: u16,         // its own around `base`, from 1 (gather.lane); 0: none
+    count: u8,         // bends
+    next: u8,          // the one it goes to
+    born: u32,
+    owner: u32,
+    at: nav.Spot,
+    feet: f32,         // its height, smoothed over steps: for showing it
+    velocity: f32x3,
+    want: f32x3,       // the velocity asked of whoever moves it (guided)
+    fall: f32,         // up, m/s, and
+    stands: bool,      // whether it stands on something: its controller's (guided)
+    facing: f32x2,     // where it looks: x and z of a unit vector
+    radius: f32,
+    height: f32,
+    speed: f32,
+    acceleration: f32,
+    priority: f32,
+    pace: f32,         // of its speed, 0..1
+    near: f32,         // metres from the goal that are near enough
+    goal: nav.Spot,    // where it is to go; poly NONE: nowhere
+    aim: nav.Spot,     // and where its bends lead
+    base: f32x3,       // the middle of the place its spot is at
+    filter: nav.Filter,
+    bends: [6]nav.Bend,
+    asked: u32,        // when it last got a path
+    asked_spot: u32,   // and asked for a spot
+    seen: u32,         // the mesh its path is from (Nav.version)
+    stuck: f32,        // seconds it has got nowhere
+    nearest: f32,      // to its goal it has been, and for how long no nearer
+    no_nearer: f32,
+    // A crossing
+    t: f32,      // 0..1
+    time: f32,   // seconds it takes
+    from: f32x3,
+    to: f32x3,
+    jump: u32,
+}
+
+// What is not an agent but in the way, told anew before each step.
+pub struct Mover
+{
+    at: f32x3,   // its feet
+    velocity: f32x3,
+    radius: f32,
+    height: f32,
+}
+
+pub struct Crowd
+{
+    mesh: *nav.Nav,
+    settings: Settings,
+    rows: []Row,
+    high: u32,           // rows ever used
+    count: u32,          // agents
+    tick: u32,
+    cursor: u32,         // whose turn for a path it is
+    movers: []Mover,
+    mover_count: u32,
+    grid: Grid,
+    spots: Spots,
+    asking: u32,         // atomic: for a spot, in the last step
+    searches: []nav.Search,
+    fields: []nav.Field,
+    field_used: []u32,   // when
+    need: []u32,         // rows that get a path in this step
+    way: []u32,          // and the field for it
+    dt: f32,
+    next_item: u32,      // atomic
+    stats: Stats,
+}
+
+pub struct Stats
+{
+    paths: u32,     // found in the last step
+    shared: u32,    // of them, from a field
+    filled: u32,    // fields made
+    waiting: u32,   // agents whose turn did not come
+}
+
+pub fn make(arena: *mem.Arena, mesh: *nav.Nav, s: Settings) -> Crowd
+{
+    var c = Crowd{ mesh = mesh, settings = s, .. };
+    c.settings.agents = max(s.agents, 1);
+    c.settings.threads = clamp(s.threads, 1, 64);
+    let room = u64(c.settings.agents);
+    c.rows = mem.alloc(arena, Row, room);
+    for (i in 0..room) { c.rows[i] = Row{ .. }; }
+    c.movers = mem.alloc(arena, Mover, u64(s.movers));
+    c.grid = make_grid(arena, c.settings.agents + s.movers);
+    c.spots = make_spots(arena);
+    c.searches = mem.alloc(arena, nav.Search, u64(c.settings.threads));
+    for (i in 0..len(c.searches)) { c.searches[i] = nav.make_search(arena, mesh); }
+    c.fields = mem.alloc(arena, nav.Field, u64(s.fields));
+    c.field_used = mem.alloc(arena, u32, u64(s.fields));
+    for (i in 0..len(c.fields)) { c.fields[i] = nav.make_field(arena, mesh); c.field_used[i] = 0; }
+    c.need = mem.alloc(arena, u32, room);
+    c.way = mem.alloc(arena, u32, room);
+    return c;
+}
+
+// ---------------------------------------------------------------------------
+// Who there is
+
+pub fn add(c: *Crowd, d: Desc) -> Agent
+{
+    var i: u32 = 0;
+    while (i < c.high && c.rows[i].used) { i += 1; }
+    if (u64(i) >= len(c.rows)) { return NOBODY; }
+    let born = c.rows[i].born + 1;
+    let at = nav.locate(c.mesh, d.at, 1.5);
+    c.rows[i] = {
+        used = true,
+        guided = d.guided,
+        avoids = d.avoids,
+        doing = select(at.poly == nav.NONE, Doing.lost, Doing.idle),
+        born = born,
+        owner = d.owner,
+        at = at,
+        feet = at.at.y,
+        velocity = f32x3(0.0),
+        want = f32x3(0.0),
+        stands = true,
+        facing = f32x2(0.0, 1.0),
+        radius = max(d.radius, 0.05),
+        height = max(d.height, 0.1),
+        speed = max(d.speed, 0.0),
+        acceleration = max(d.acceleration, 0.1),
+        priority = clamp(d.priority, 0.0, 1.0),
+        pace = 1.0,
+        near = 0.1,
+        nearest = 1.0e9,
+        goal = nav.Spot{ at = at.at, poly = nav.NONE },
+        aim = nav.Spot{ at = at.at, poly = nav.NONE },
+        filter = nav.ANY,
+        jump = nav.NONE,
+        ..
+    };
+    c.high = max(c.high, i + 1);
+    c.count += 1;
+    return { row = i, born = born };
+}
+
+pub fn valid(c: *const Crowd, a: Agent) -> bool
+{
+    return a.row < c.high && c.rows[a.row].used && c.rows[a.row].born == a.born;
+}
+
+pub fn remove(c: *Crowd, a: Agent) -> bool
+{
+    if (!valid(c, a)) { return false; }
+    c.rows[a.row].used = false;
+    c.count -= 1;
+    return true;
+}
+
+// The row of an agent to read, or change: speed, pace, priority, filter.
+pub fn row_of(c: *Crowd, a: Agent) -> *Row
+{
+    if (!valid(c, a)) { return null; }
+    return &c.rows[a.row];
+}
+
+pub fn position_of(c: *const Crowd, a: Agent) -> f32x3
+{
+    if (!valid(c, a)) { return f32x3(0.0); }
+    let r = &c.rows[a.row];
+    return f32x3(r.at.at.x, r.feet, r.at.at.z);
+}
+
+// Its turn about Y as a quaternion, for a model that looks along +Z.
+pub fn rotation_of(c: *const Crowd, a: Agent) -> f32x4
+{
+    if (!valid(c, a)) { return f32x4(0.0, 0.0, 0.0, 1.0); }
+    let f = c.rows[a.row].facing;
+    if (f.y < -0.9999) { return f32x4(0.0, 1.0, 0.0, 0.0); }
+    return normalize(f32x4(0.0, f.x, 0.0, 1.0 + f.y));
+}
+
+pub fn set_speed(c: *Crowd, a: Agent, speed: f32)
+{
+    if (valid(c, a)) { c.rows[a.row].speed = max(speed, 0.0); }
+}
+
+pub fn velocity_of(c: *const Crowd, a: Agent) -> f32x3
+{
+    if (!valid(c, a)) { return f32x3(0.0); }
+    return c.rows[a.row].velocity;
+}
+
+// Metres a second ahead and to its right, of how it looks: what a walk cycle is chosen by.
+pub fn motion_of(c: *const Crowd, a: Agent) -> f32x2
+{
+    if (!valid(c, a)) { return f32x2(0.0); }
+    let r = &c.rows[a.row];
+    let v = r.velocity;
+    let f = r.facing;
+    return f32x2(v.x * f.x + v.z * f.y, v.z * f.x - v.x * f.y);
+}
+
+// Is it off the ground: a jump, a drop, a ladder?
+pub fn in_air(c: *const Crowd, a: Agent) -> bool
+{
+    if (!valid(c, a)) { return false; }
+    let r = &c.rows[a.row];
+    return r.doing == .crossing || (r.guided && !r.stands);
+}
+
+// How it crosses to where it lands, NONE: it does not.
+pub fn crossing_of(c: *const Crowd, a: Agent) -> u32
+{
+    if (!valid(c, a) || c.rows[a.row].doing != .crossing) { return nav.NONE; }
+    return c.rows[a.row].jump;
+}
+
+pub fn doing(c: *const Crowd, a: Agent) -> Doing
+{
+    if (!valid(c, a)) { return .idle; }
+    return c.rows[a.row].doing;
+}
+
+// ---------------------------------------------------------------------------
+// What they are to do
+
+// Sends it to the place on the mesh nearest to `goal`. Ask as often as you like: a goal that
+// moves a little (someone it follows) costs no new path. False: there is no mesh near there.
+pub fn go_to(c: *Crowd, a: Agent, goal: f32x3) -> bool
+{
+    if (!valid(c, a)) { return false; }
+    return go_to_spot(c, a, nav.locate(c.mesh, goal, 2.0));
+}
+
+fn forget_spot(r: *Row)
+{
+    r.spot = 0;
+    r.wants_spot = false;
+    r.asked_spot = 0;
+    r.nearest = 1.0e9;
+    r.no_nearer = 0.0;
+}
+
+pub fn go_to_spot(c: *Crowd, a: Agent, goal: nav.Spot) -> bool
+{
+    if (!valid(c, a) || goal.poly == nav.NONE) { return false; }
+    let r = &c.rows[a.row];
+    let far = length(goal.at - r.goal.at);
+    let new_ = r.goal.poly == nav.NONE || far > 0.01;
+    if (r.goal.poly == nav.NONE || far > 2.0) { forget_spot(r); }
+    r.nearest += far;
+    r.goal = goal;
+    if (!new_) { return true; }
+    // Whoever stands there already, stays.
+    let rests = r.doing == .arrived || r.doing == .short;
+    let left = length(goal.at - r.at.at);
+    if (rests && r.spot != 0 && far < 0.3 && left < r.near + 0.6) { return true; }
+    if (rests && left <= r.near + 0.05) { return true; }
+    r.stuck = 0.0;
+    if (r.doing == .walking || r.doing == .crossing) { return true; }   // plan.lane sees to it
+    r.ask = true;
+    r.doing = .waiting;
+    return true;
+}
+
+pub fn stop(c: *Crowd, a: Agent)
+{
+    if (!valid(c, a)) { return; }
+    let r = &c.rows[a.row];
+    r.goal.poly = nav.NONE;
+    r.ask = false;
+    forget_spot(r);
+    r.stuck = 0.0;
+    if (r.doing != .crossing) { r.doing = .idle; }
+    r.count = 0;
+    r.next = 0;
+}
+
+// Puts it somewhere at once.
+pub fn place(c: *Crowd, a: Agent, at: f32x3) -> bool
+{
+    if (!valid(c, a)) { return false; }
+    let r = &c.rows[a.row];
+    let s = nav.locate(c.mesh, at, 1.5);
+    if (s.poly == nav.NONE) { return false; }
+    r.at = s;
+    r.feet = s.at.y;
+    r.velocity = f32x3(0.0);
+    r.want = f32x3(0.0);
+    let going = r.goal.poly != nav.NONE;
+    r.doing = select(going, Doing.waiting, Doing.idle);
+    r.ask = going;
+    r.count = 0;
+    r.next = 0;
+    return true;
+}
+
+// Where a guided agent got to, and how fast: after its controller moved it with `want`.
+pub fn moved(c: *Crowd, a: Agent, at: f32x3, velocity: f32x3)
+{
+    if (!valid(c, a)) { return; }
+    let r = &c.rows[a.row];
+    r.velocity = velocity;
+    r.feet = at.y;
+    let s = nav.move_along(c.mesh, r.at, at, &r.filter);
+    if (r.doing != .crossing
+        && s.poly != nav.NONE
+        && length(s.at.xz - at.xz) < 0.05
+        && abs(s.at.y - at.y) < c.mesh.agent.step + 0.2)
+    {
+        r.at = s;
+        return;
+    }
+    // Pushed or fallen off it, or in the air.
+    let t = nav.locate(c.mesh, at, 1.0);
+    if (t.poly == nav.NONE) { r.at.at = at; return; }
+    r.at = { at = f32x3(at.x, t.at.y, at.z), poly = t.poly };
+    if (r.doing != .crossing && length(t.at - s.at) > 0.5) { r.ask = r.goal.poly != nav.NONE; }
+}
+
+// How far to move something round at `at` (a player) so that it stands in nobody.
+pub fn push_out(c: *const Crowd, at: f32x3, radius: f32, height: f32) -> f32x3
+{
+    var by = f32x3(0.0);
+    for (i in 0..c.high)
+    {
+        let r = &c.rows[i];
+        if (!r.used || r.at.at.y > at.y + height || r.at.at.y + r.height < at.y) { continue; }
+        let d = f32x3(at.x + by.x - r.at.at.x, 0.0, at.z + by.z - r.at.at.z);
+        let l = length(d);
+        let over = radius + r.radius - l;
+        if (over <= 0.0) { continue; }
+        by += select(l > 1.0e-4, d / max(l, 1.0e-4), f32x3(1.0, 0.0, 0.0)) * over;
+    }
+    return by;
+}
+
+// Before each step: what else is in the way. Returns false when there is no room.
+pub fn add_mover(c: *Crowd, m: Mover) -> bool
+{
+    if (u64(c.mover_count) >= len(c.movers)) { return false; }
+    c.movers[c.mover_count] = m;
+    c.mover_count += 1;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// The step
+
+const PART: u32 = 16;   // agents a thread takes at a time
+
+kernel plan_item(c: *Crowd, count: u32) grid(1) group(1024)
+{
+    if (subgroup_id != 0) { return; }
+    plan_some(c, group_id.x, count);
+}
+
+fn plan_some(c: *Crowd, worker: u32, count: u32)
+{
+    while (true)
+    {
+        let i = cpu.atomic_add(&c.next_item, 4, .relaxed);
+        if (i >= count) { return; }
+        for (k in i..min(i + 4, count)) { plan_one(c, worker, k); }
+    }
+}
+
+kernel walk_item(c: *Crowd) grid(1) group(1024)
+{
+    if (subgroup_id != 0) { return; }
+    walk_some(c);
+}
+
+fn walk_some(c: *Crowd)
+{
+    while (true)
+    {
+        let i = cpu.atomic_add(&c.next_item, PART, .relaxed);
+        if (i >= c.high) { return; }
+        for (k in i..min(i + PART, c.high))
+        {
+            if (c.rows[k].used) { walk(c, k); }
+        }
+    }
+}
+
+fn workers_for(c: *const Crowd, pool: *cpu.Pool, items: u32, each: u32) -> u32
+{
+    if (pool == null) { return 1; }
+    return clamp((items + each - 1) / each, 1, min(pool.threads, c.settings.threads));
+}
+
+// One fixed step. pool null: on this thread. Forgets the movers.
+pub fn step(c: *Crowd, dt: f32, pool: *cpu.Pool)
+{
+    if (c.count == 0 || !c.mesh.built) { c.mover_count = 0; return; }
+    c.dt = dt;
+    c.tick += 1;
+    let need = choose(c);
+    if (need > 0)
+    {
+        c.next_item = 0;
+        let w = workers_for(c, pool, need, 4);
+        if (w <= 1)
+        {
+            plan_some(c, 0, need);
+        }
+        else
+        {
+            cpu.dispatch(pool, plan_item, w * 1024, c, need);
+        }
+    }
+    hand_spots(c);
+    c.asking = 0;
+    sort_grid(c);
+    c.next_item = 0;
+    let w = workers_for(c, pool, c.count, PART * 2);
+    if (w <= 1) { walk_some(c); } else { cpu.dispatch(pool, walk_item, w * 1024, c); }
+    c.mover_count = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Going back in time
+
+const HEAD: u64 = 24;
+
+pub fn state_size(c: *const Crowd) -> u64 { return HEAD + u64(c.high) * size_of(Row); }
+
+// The bytes it takes; nothing is written when `out` is too small.
+pub fn save(c: *const Crowd, out: []u8) -> u64
+{
+    let size = state_size(c);
+    if (len(out) < size) { return size; }
+    let head: [6]u32 = [c.high, c.count, c.tick, c.cursor, trunc(u32, size_of(Row)), 0];
+    let h = slice(ptr_cast(u8, &head[0]), HEAD);
+    for (i in 0..HEAD) { out[i] = h[i]; }
+    if (c.high == 0) { return size; }
+    let rows = slice(ptr_cast(u8, &c.rows[0]), size - HEAD);
+    for (i in 0..len(rows)) { out[HEAD + i] = rows[i]; }
+    return size;
+}
+
+// The crowd as it was when saved; its mesh has to be put back too (nav.restore).
+pub fn restore(c: *Crowd, from: []const u8) -> bool
+{
+    if (len(from) < HEAD) { return false; }
+    var head: [6]u32 = undefined;
+    let h = slice(ptr_cast(u8, &head[0]), HEAD);
+    for (i in 0..HEAD) { h[i] = from[i]; }
+    let fits = u64(head[0]) <= len(c.rows) && u64(head[4]) == size_of(Row);
+    if (!fits || len(from) != HEAD + u64(head[0]) * size_of(Row)) { return false; }
+    for (i in head[0]..c.high) { c.rows[i] = Row{ .. }; }
+    c.high = head[0];
+    c.count = head[1];
+    c.tick = head[2];
+    c.cursor = head[3];
+    c.mover_count = 0;
+    c.asking = 1;
+    if (c.high > 0)
+    {
+        let rows = slice(ptr_cast(u8, &c.rows[0]), len(from) - HEAD);
+        for (i in 0..len(rows)) { rows[i] = from[HEAD + i]; }
+    }
+    // (a mesh put back has numbers of versions that were others')
+    for (i in 0..len(c.fields)) { c.fields[i].filled = false; }
+    return true;
+}
+
+fn mixed(h: u64, v: u32) -> u64
+{
+    var x = (h ^ u64(v)) * 0x9E3779B97F4A7C15;
+    x ^= x >> 29;
+    return x;
+}
+
+pub fn digest(c: *const Crowd) -> u64
+{
+    var h: u64 = u64(c.tick) + 1;
+    for (i in 0..c.high)
+    {
+        let r = &c.rows[i];
+        if (!r.used) { continue; }
+        h = mixed(mixed(h, i), u32(bitcast(u8, r.doing)) | u32(r.next) << 8 | u32(r.count) << 16);
+        h = mixed(mixed(h, bitcast(u32, r.at.at.x)), bitcast(u32, r.at.at.z));
+        h = mixed(mixed(h, bitcast(u32, r.velocity.x)), bitcast(u32, r.velocity.z));
+        h = mixed(mixed(h, bitcast(u32, r.at.at.y)), r.at.poly);
+    }
+    return h;
+}
