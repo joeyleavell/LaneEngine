@@ -33,7 +33,34 @@ struct Occlusion
     draws: gpu.Buffer,
     frozen: bool,   // the lists are the last ones built
     buckets: u32,   // and the draw buckets they were built for
+    shadows: ShadowOcclusion,
 }
+
+// The cascades' (Culling.shadow_occlusion), each a view of its own: made when a frame wants it.
+struct ShadowOcclusion
+{
+    ready: bool,
+    failed: bool,
+    views: [data.CASCADES]ShadowView,
+    asked: [data.FRAMES][data.CASCADES]bool,   // which had a guess, by frame slot
+    hidden: [data.CASCADES]u32,                // draws saved when last asked
+}
+
+struct ShadowView
+{
+    state: gpu.Buffer,
+    folded: bool,   // its pyramid has been made
+    drawn: gpu.Buffer,
+    blocks: gpu.Buffer,
+    offsets: gpu.Buffer,
+    count: gpu.Buffer,
+    draws: gpu.Buffer,
+}
+
+// A cascade's passes cost what some 200 draws do. One that hides fewer objects than this is
+// asked again only every SHADOW_PROBE frames.
+const SHADOW_WORTH: u32 = 256;
+const SHADOW_PROBE: u32 = 16;
 
 fn ensure_occlusion(r: *Renderer) -> bool
 {
@@ -156,12 +183,86 @@ fn culling_pass(p: frame.Pass, arg: u32) -> bool
     }
 }
 
-fn occlusion_stats(r: *Renderer, s: u32) -> gpu.Buffer
+fn ensure_shadow_occlusion(r: *Renderer) -> bool
+{
+    let o = &r.occlusion.shadows;
+    if (o.ready || o.failed) { return o.ready; }
+    o.failed = true;
+    let drawn_at = align_up(occlusion.state_bytes(u32x2(r.shadow_size, r.shadow_size)), 256);
+    let blocks_at = align_up(drawn_at + SHADOW_DRAWN, 256);
+    let offsets_at = align_up(blocks_at + SHADOW_BLOCKS, 256);
+    let count_at = align_up(offsets_at + SHADOW_OFFSETS, 256);
+    let draws_at = align_up(count_at + BUCKET_COUNTS, 256);
+    let stride = align_up(draws_at + SHADOW_DRAWS, 256);
+    let (b, e) = gpu.create_buffer(
+        r.dev,
+        {
+            size = stride * u64(data.CASCADES),
+            usage = { storage = 1, indirect = 1, .. },
+            memory = .device,
+            name = "shadow occlusion",
+            ..
+        },
+    );
+    if (!ok(r.dev, e, "shadow occlusion")) { return false; }
+    for (k in 0..data.CASCADES)
+    {
+        let at = u64(k) * stride;
+        o.views[k] = {
+            state = gpu.range(b, at, drawn_at),
+            folded = false,
+            drawn = gpu.range(b, at + drawn_at, SHADOW_DRAWN),
+            blocks = gpu.range(b, at + blocks_at, SHADOW_BLOCKS),
+            offsets = gpu.range(b, at + offsets_at, SHADOW_OFFSETS),
+            count = gpu.range(b, at + count_at, BUCKET_COUNTS),
+            draws = gpu.range(b, at + draws_at, SHADOW_DRAWS),
+        };
+    }
+    o.failed = false;
+    o.ready = true;
+    return true;
+}
+
+// Cascade k's flags for this frame's culling: whether it has a guess, and whether it makes one.
+fn shadow_flags(r: *Renderer, k: u32, flags: data.CullFlags) -> data.CullFlags
+{
+    let o = &r.occlusion.shadows;
+    var f = flags;
+    f.guess = 0;
+    f.refresh = 0;
+    o.asked[slot(r)][k] = false;
+    if (!r.graph_cfg.shadow_occlusion) { o.views[k].folded = false; return f; }
+    let turn = (trunc(u32, r.frame) + k * 4) % SHADOW_PROBE;
+    let worth = o.hidden[k] >= SHADOW_WORTH;
+    // (two frames to ask: one makes the depth, the next guesses by it)
+    let ask = worth || turn < 2;
+    f.guess = u1(ask && o.views[k].folded && (worth || turn == 1));
+    f.refresh = u1(ask);
+    o.asked[slot(r)][k] = f.guess == 1;
+    o.views[k].folded = o.views[k].folded || ask;
+    return f;
+}
+
+// What the slot's last frame hid from the sun; its late draws join the cascade's.
+fn read_shadow_occlusion(r: *Renderer, s: u32)
+{
+    let o = &r.occlusion.shadows;
+    let stats = gpu.values(r.dev, occlusion_stats(r, s, 1), data.OcclusionStats);
+    for (k in 0..data.CASCADES)
+    {
+        r.shadow_stats[k].draws += stats[k].late.draws;
+        if (!o.asked[s][k]) { continue; }
+        o.hidden[k] = stats[k].retested - min(stats[k].late.draws, stats[k].retested);
+    }
+}
+
+// The view's (at 0), or the cascades' (at 1: all of them).
+fn occlusion_stats(r: *Renderer, s: u32, at: u32) -> gpu.Buffer
 {
     return gpu.range(
         r.stats_buffer,
-        u64(s) * STATS_SIZE + OCCLUSION_STATS_AT,
-        size_of(data.OcclusionStats),
+        u64(s) * STATS_SIZE + OCCLUSION_STATS_AT + u64(at) * size_of(data.OcclusionStats),
+        size_of(data.OcclusionStats) * select(at == 0, u64(1), u64(data.CASCADES)),
     );
 }
 
@@ -237,7 +338,7 @@ fn record_occlusion(
                 header,
                 o.state,
                 o.count,
-                occlusion_stats(r, s),
+                occlusion_stats(r, s, 0),
             );
             gpu.push(dev, cmd, push[..]);
             gpu.dispatch(dev, cmd, 1, 1, 1);
@@ -251,6 +352,7 @@ fn record_occlusion(
                 header,
                 bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
                 o.state,
+                u32x2(0, 0),
             );
             gpu.push(dev, cmd, push[..]);
             if (arg == 0)
@@ -291,7 +393,7 @@ fn record_occlusion(
                 o.offsets,
                 o.count,
                 gpu.range(
-                    occlusion_stats(r, s),
+                    occlusion_stats(r, s, 0),
                     offset_of(data.OcclusionStats, late),
                     size_of(data.DrawStats),
                 ),
@@ -314,6 +416,130 @@ fn record_occlusion(
             gpu.dispatch_indirect(dev, cmd, rows);
         }
         default: {}
+    }
+}
+
+// The cascades': `first` is pass shadow_cull, else step `arg` of pass shadow_occlusion.
+fn record_shadow_occlusion(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, first: bool, arg: u32)
+{
+    let dev = r.dev;
+    let o = &r.occlusion;
+    let t = r.tables;
+    let up = slot_range(r, s);
+    let stats = occlusion_stats(r, s, 1);
+    for (k in 0..data.CASCADES)
+    {
+        let v = &o.shadows.views[k];
+        let header = shadow_header(up, k);
+        let (drawn, blocks, offsets, _, _) = shadow_tables(r, k);
+        let rows = gpu.range(v.state, offset_of(occlusion.State, rows), 12);
+        let mine = gpu.range(
+            stats,
+            u64(k) * size_of(data.OcclusionStats),
+            size_of(data.OcclusionStats),
+        );
+        if (first)
+        {
+            if (k == 0) { gpu.bind_pipeline(dev, cmd, o.first); }
+            var push = gpu.push_constants(
+                occlusion.first,
+                header,
+                t.meshes,
+                t.objects,
+                t.materials,
+                r.mesh_boxes,
+                drawn,
+                blocks,
+                offsets,
+                v.state,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, culling.CULL_BLOCKS, 1, 1);
+        }
+        else if (arg == 0)
+        {
+            if (k == 0) { gpu.bind_pipeline(dev, cmd, o.plan); }
+            var push = gpu.push_constants(occlusion.plan, header, v.state, v.count, mine);
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, 1, 1, 1);
+        }
+        else if (arg == 1)
+        {
+            if (k == 0) { gpu.bind_pipeline(dev, cmd, o.far_depth); }
+            var push = gpu.push_constants(
+                occlusion.far_depth,
+                header,
+                bitcast(tex2d<f32>, gpu.texture(target(r, .shadow_map))),
+                v.state,
+                u32x2(k % 2, k / 2) * r.shadow_size,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch_indirect(dev, cmd, gpu.range(v.state, 0, 12));
+        }
+        else if (arg == 2)
+        {
+            if (k == 0) { gpu.bind_pipeline(dev, cmd, o.retest); }
+            var push = gpu.push_constants(
+                occlusion.retest,
+                header,
+                t.objects,
+                r.mesh_boxes,
+                drawn,
+                v.drawn,
+                v.blocks,
+                v.offsets,
+                v.state,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch_indirect(dev, cmd, rows);
+        }
+        else if (arg == 3)
+        {
+            if (k == 0) { gpu.bind_pipeline(dev, cmd, r.scan); }
+            var push = gpu.push_constants(
+                culling.scan_blocks,
+                header,
+                v.blocks,
+                v.offsets,
+                v.count,
+                gpu.range(mine, offset_of(data.OcclusionStats, late), size_of(data.DrawStats)),
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch_indirect(
+                dev,
+                cmd,
+                gpu.range(v.state, offset_of(occlusion.State, one), 12),
+            );
+        }
+        else
+        {
+            if (k == 0) { gpu.bind_pipeline(dev, cmd, r.build); }
+            var push = gpu.push_constants(
+                culling.build_draws,
+                header,
+                t.meshes,
+                v.drawn,
+                v.offsets,
+                v.draws,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch_indirect(dev, cmd, rows);
+        }
+    }
+    if (first || arg != 1) { return; }
+    // the levels past a tile
+    compute_barrier(r, cmd);
+    gpu.bind_pipeline(dev, cmd, o.far_top);
+    for (k in 0..data.CASCADES)
+    {
+        let state = o.shadows.views[k].state;
+        var push = gpu.push_constants(
+            occlusion.far_top,
+            u32x2(r.shadow_size, r.shadow_size),
+            state,
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch_indirect(dev, cmd, gpu.range(state, offset_of(occlusion.State, top), 12));
     }
 }
 
