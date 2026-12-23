@@ -37,6 +37,7 @@ import eng.render.shaders.shadows;
 import eng.render.shaders.local_shadows;
 import eng.render.cascades;
 import eng.render.camera;
+import eng.render.ray_scene;
 import eng.draw2d;
 import eng.asset;
 
@@ -307,6 +308,8 @@ pub struct ViewInputs
     voxels: gpu.Buffer,
     voxels_moving: gpu.Buffer,
     has_voxels: bool,
+    rays: gpu.Buffer,          // *const rays.Tables (ViewPass.rays), when has_rays
+    has_rays: bool,
     voxel_light: gpu.Buffer,   // the light on them (ViewPass.voxel_light), when has_voxel_light
     has_voxel_light: bool,
     probes: gpu.Buffer,        // the screen probes (ViewPass.gather), when has_probes
@@ -338,6 +341,7 @@ pub struct ViewPass
     voxel_light: bool,                                                       // and lit
     gather: bool,   // and gathered by the screen probes (gather.lane)
     gi: bool,   // the lit frame's bounce light and reflections run on under it
+    rays: bool = false,   // the scene for ray queries is kept for it (rays.lane)
 }
 
 pub enum ToneMap : u8 { aces, reinhard, }
@@ -554,6 +558,7 @@ pub struct Renderer
     oit: Transparency,
     sprites: *Sprites,                      // particles (sprites.lane; out of line as surf is)
     voxels: *VoxelScene,   // the off-screen scene (voxels.lane; out of line as surf is)
+    rays: *Rays,   // the scene for ray queries (rays.lane; out of line as surf is)
     gbuffer_masked: gpu.Pipeline,           // the masked bucket's draw (data.BUCKET_MASKED)
     // the view's buckets and the surface materials' pipelines (surface_materials.lane;
     // out of line: Renderer is a value the x86 back end must still carry)
@@ -1284,6 +1289,8 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                 renderer = r,
                 ..
             };
+            inputs.has_rays = r.graph_cfg.rays;
+            if (r.graph_cfg.rays) { inputs.rays = ray_tables(r); }
             if (r.graph_cfg.voxels)
             {
                 inputs.voxel_frame = voxel_frame_range(r, s);
@@ -1423,6 +1430,7 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
         case .particles_back: { record_sprites(r, cmd, up, true); }
         case .particles_front: { record_sprites(r, cmd, up, false); }
         case .particle_blend: { record_particle_blend(r, cmd); }
+        case .ray_scene: { ray_scene.record(&r.rays.scene, cmd); }
         case .voxel_plan: { record_voxel_plan(r, cmd, s); }
         case .voxel_still: { record_voxel_still(r, cmd, s); }
         case .voxel_distance: { record_voxel_distance(r, cmd, s); }
@@ -2274,6 +2282,7 @@ fn update_graph(r: *Renderer)
         oit = glass,
         particles = lit && ensure_sprites(r, half, glass),
         particle_half = half && r.sprites.system != null,
+        rays = ensure_rays(r),
         voxels = voxels_on,
         voxel_distances = voxels_on && r.voxels.kept.distances,
         contact = lit
@@ -2330,6 +2339,7 @@ fn update_graph(r: *Renderer)
     // every screenshot would show, and leave, a frame with no history), or the voxels.
     var but = r.graph_cfg;
     but.capture = cfg.capture;
+    but.rays = cfg.rays;
     but.voxels = cfg.voxels;
     but.voxel_distances = cfg.voxel_distances;
     but.voxel_light = cfg.voxel_light;
@@ -2536,7 +2546,7 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     let presenting = desc.hwnd != null;
     let (dev, made) = gpu.create_device(
         arena,
-        { validation = desc.validation, swapchain = presenting, .. },
+        { validation = desc.validation, swapchain = presenting, max_accels = MAX_ACCELS, .. },
     );
     var r = Renderer{
         dev = dev,
@@ -2589,7 +2599,14 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         dev,
         {
             size = SCENE.size,
-            usage = { storage = 1, index = 1, indirect = 1, copy_dst = 1, .. },
+            usage = {
+                storage = 1,
+                index = 1,
+                indirect = 1,
+                copy_dst = 1,
+                accel_input = u1(gpu.properties(dev).ray_queries),   // indices (rays.lane)
+                ..
+            },
             name = "scene",
             ..
         },
@@ -2846,6 +2863,7 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     r.sprites = &mem.alloc(arena, Sprites, 1)[0];
     r.voxels = &mem.alloc(arena, VoxelScene, 1)[0];
     slice(r.voxels, 1)[0] = VoxelScene{ asked = { .. }, kept = { .. }, .. };
+    create_rays(&r, arena);
     reset_view_buckets(&r);
     if (r.lit)
     {
@@ -3793,6 +3811,12 @@ pub fn add_mesh_lods(
     if (!end_load(r)) { return (0, false); }
 
     let id = r.mesh_count;
+    r.rays.meshes[id] = {
+        first_index = data.lods(&mesh)[0].first_index,
+        triangles = data.lods(&mesh)[0].index_count / 3,
+        vertex = r.vertex_count,
+        vertices = vertices,
+    };
     r.mesh_count += 1;
     r.vertex_count += vertices;
     r.index_count += count;
@@ -3831,6 +3855,7 @@ pub fn add_objects(r: *Renderer, objects: []const data.Object) -> (u32, bool)
     }
     r.local_reset = true;
     reset_voxels(r);
+    r.rays.changed = true;
     r.object_count += trunc(u32, n);
     return (first, true);
 }
@@ -4005,6 +4030,12 @@ pub fn add_asset(r: *Renderer, a: *const asset.Asset) -> (u32, u32, bool)
             };
         }
         out[m] = row;
+        r.rays.meshes[u64(r.mesh_count) + m] = {
+            first_index = row.lod0.first_index,
+            triangles = row.lod0.index_count / 3,
+            vertex = r.vertex_count + src.vertex_offset,
+            vertices = src.vertex_count,
+        };
     }
     if (rows > 0)
     {
@@ -4080,6 +4111,7 @@ pub fn clear_scene(r: *Renderer) -> bool
     // (view buckets stay: rows written by others, an asset database's, keep theirs)
     r.local_reset = true;
     reset_voxels(r);
+    forget_rays(r);
     r.object_count = 0;
     r.occlusion.frozen = false;
     r.culling.freeze = false;

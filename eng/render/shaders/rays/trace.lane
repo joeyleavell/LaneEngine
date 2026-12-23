@@ -1,0 +1,331 @@
+// Tracing. A kernel or stage takes the scene as one address (render.ray_tables):
+//
+//     pub kernel mirror(scene: *const rays.Tables, ..) grid(1) group(64)
+//     {
+//         let t = rays.tables(scene);
+//         let h = rays.closest(t, rays.ray(from, dir, rays.SOLID));
+//         if (h.hit)
+//         {
+//             let s = rays.surface(t, h, dir, width);
+//             let dark = rays.blocked(t, rays.toward(rays.leave(s.position, s.face), lamp));
+//         }
+//     }
+//
+// Lanes wait for the slowest ray of their gang, so rule out what you can before a trace.
+
+import std.gpu;
+import eng.render.data;
+import eng.render.shaders.deferred;
+import eng.material;
+
+// Where the scene is. The host writes it (eng.render.ray_scene: TablesRecord, the same bytes).
+pub struct Tables
+{
+    scene: accel,
+    objects: *const data.Object,
+    meshes: *const data.Mesh,
+    materials: *const data.Material,
+    positions: *const u32x2,
+    attrs: *const data.VertexAttr,
+    indices: *const u16,
+    sizes: *const u32,    // log2 of each texture's side, by its index
+    plain_texture: u32,   // a white texture and a sampler, for lanes that have none (read)
+    plain_sampler: u32,
+}
+
+pub spmd fn tables(scene: uniform *const Tables) -> uniform Tables { return slice(scene, 1)[0]; }
+
+// A ray without end that meets what `mask` says. Back faces of one-sided surfaces let it through,
+// as in the G-buffer; for rays that light travels along, clear flags.cull_back: there a surface is
+// in the way from both sides, as in the shadow maps.
+pub spmd fn ray(origin: varying f32x3, dir: varying f32x3, mask: uniform u32) -> varying gpu.Ray
+{
+    var r = gpu.Ray{ origin = origin, direction = dir, mask = mask, .. };
+    r.flags.cull_back = 1;
+    return r;
+}
+
+// The ray from `origin` to a point light at `to`, for `blocked`: up to it and not into it.
+pub spmd fn toward(origin: varying f32x3, to: varying f32x3) -> varying gpu.Ray
+{
+    return { origin = origin, direction = to - origin, t_max = 0.9999, mask = SHADOW, .. };
+}
+
+// Where rays leave a surface from: off it by a little more than its place can be wrong by, on the
+// side `face` points to (Waechter and Binder, Ray Tracing Gems 6).
+pub spmd fn leave(p: varying f32x3, face: varying f32x3) -> varying f32x3
+{
+    return f32x3(off(p.x, face.x), off(p.y, face.y), off(p.z, face.z));
+}
+
+spmd fn off(p: varying f32, n: varying f32) -> varying f32
+{
+    let by = i32(256.0 * n);
+    let ulps = bitcast(f32, bitcast(i32, p) + select(p < 0.0, -by, by));
+    return select(abs(p) < 1.0 / 32.0, p + n / 65536.0, ulps);
+}
+
+// The three vertices of a hit's triangle, in the streams.
+spmd fn corners(t: uniform Tables, h: varying gpu.Hit, m: varying data.Mesh) -> varying u32x3
+{
+    let list = slice(t.indices, data.MAX_INDICES);
+    let at = m.lod0.first_index + h.triangle * 3;
+    let first = u32(m.info.vertex_offset);
+    return u32x3(
+        first + u32(gather(list, at)),
+        first + u32(gather(list, at + 1)),
+        first + u32(gather(list, at + 2)),
+    );
+}
+
+const VERTICES: u32 = data.MAX_VERTICES + data.MAX_SKINNED_VERTICES;
+
+spmd fn attr(t: uniform Tables, v: varying u32) -> varying data.VertexAttr
+{
+    return gather(slice(t.attrs, VERTICES), v);
+}
+
+// A material's texture where `on`. Lane reads textures in every lane of a gang, on or off, and a
+// handle that is none (an off lane's is undefined) makes the GPU fault: those read a texture that
+// is always there. (Loads from memory are left out of lanes that are off.)
+spmd fn read(
+    t: uniform Tables,
+    on: varying bool,
+    map: varying u16,
+    m: varying data.Material,
+    uv: varying f32x2,
+    lod: varying f32,
+) -> varying f32x4
+{
+    var image: varying u32 = t.plain_texture;
+    var smp: varying u32 = t.plain_sampler;
+    if (on)
+    {
+        image = u32(map);
+        smp = u32(m.params.sampler);
+    }
+    return sample_lod(bitcast(tex2d<f32x4>, image), bitcast(sampler, smp), uv, lod);
+}
+
+// Whether a candidate on an alpha-tested surface is there or in one of its holes.
+spmd fn there(t: uniform Tables, h: varying gpu.Hit) -> varying bool
+{
+    let o = gather(slice(t.objects, data.MAX_OBJECTS), h.id);
+    let v = corners(t, h, gather(slice(t.meshes, data.MESH_ROWS), u32(o.refs.mesh)));
+    let a = data.unpack_half2(attr(t, v.x).uv);
+    let b = data.unpack_half2(attr(t, v.y).uv);
+    let c = data.unpack_half2(attr(t, v.z).uv);
+    let uv = a + (b - a) * h.barycentrics.x + (c - a) * h.barycentrics.y;
+    let m = gather(slice(t.materials, data.MAX_MATERIALS), u32(o.refs.material));
+    let custom = data.surface_slot_of(m) != 0;
+    let alpha = data.unpack_rgba8(m.base_color).w
+        * read(
+            t,
+            h.hit,
+            m.base_color_map,
+            m,
+            select(custom, uv, data.mapped_uv(m.surface.base_uv, uv)),
+            0.0,
+        ).w;
+    return alpha * 255.0 >= f32(u32(m.params.alpha_cutoff));
+}
+
+// The closest hit.
+pub spmd fn closest(t: uniform Tables, r: varying gpu.Ray) -> varying gpu.Hit
+{
+    let q = gpu.ray_query(t.scene, r);
+    while (gpu.proceed(q)) { if (there(t, gpu.candidate(q))) { gpu.accept(q); } }
+    return gpu.committed(q);
+}
+
+// Whether anything is in the way.
+pub spmd fn blocked(t: uniform Tables, r: varying gpu.Ray) -> varying bool
+{
+    var any_hit = r;
+    any_hit.flags.first_hit = 1;
+    let q = gpu.ray_query(t.scene, any_hit);
+    while (gpu.proceed(q)) { if (there(t, gpu.candidate(q))) { gpu.accept(q); } }
+    return gpu.committed(q).hit;
+}
+
+// What a ray found. Both normals and `look.normal` are on the side the ray came from.
+pub struct Surface
+{
+    position: f32x3,   // world, from the triangle (closer to it than origin + t * direction)
+    face: f32x3,                    // the triangle's own normal, unit
+    normal: f32x3,                  // from its vertices, unit
+    look: material.SurfaceOutput,   // as the G-buffer has it, before it is packed
+    object: u32,                    // rows
+    material: u32,
+    front: bool,
+    // The material is a library's own (eng.material): `look` is only its base color factor and map,
+    // roughness and metalness.
+    custom: bool,
+}
+
+// The surface at a hit of a ray along `dir`. Textures are read where a texel is about `width`
+// across, a length in the world: what the ray stands for there (its cone's width; 0: full size).
+pub spmd fn surface(
+    t: uniform Tables,
+    h: varying gpu.Hit,
+    dir: varying f32x3,
+    width: varying f32,
+) -> varying Surface
+{
+    let o = gather(slice(t.objects, data.MAX_OBJECTS), h.id);
+    let mesh = gather(slice(t.meshes, data.MESH_ROWS), u32(o.refs.mesh));
+    let v = corners(t, h, mesh);
+    let points = slice(t.positions, VERTICES);
+    let a = data.object_to_world(o, data.decode_position(gather(points, v.x), mesh.bounds));
+    let b = data.object_to_world(o, data.decode_position(gather(points, v.y), mesh.bounds));
+    let c = data.object_to_world(o, data.decode_position(gather(points, v.z), mesh.bounds));
+    let va = attr(t, v.x);
+    let vb = attr(t, v.y);
+    let vc = attr(t, v.z);
+    let y = h.barycentrics.x;
+    let z = h.barycentrics.y;
+    let x = 1.0 - y - z;
+    let side = select(h.front, 1.0, -1.0);
+    let across = cross(b - a, c - a);
+    let area = max(length(across), 1.0e-30);
+    let face = across * (side / area);
+    let smooth = data.unpack_normal(va.normal) * x
+        + data.unpack_normal(vb.normal) * y
+        + data.unpack_normal(vc.normal) * z;
+    let n = normalize(data.rotate(data.unpack_quat(o.rotation), smooth)) * side;
+    let ua = data.unpack_half2(va.uv);
+    let ub = data.unpack_half2(vb.uv);
+    let uc = data.unpack_half2(vc.uv);
+    let m = gather(slice(t.materials, data.MAX_MATERIALS), u32(o.refs.material));
+    return {
+        position = a * x + b * y + c * z,
+        face = face,
+        normal = n,
+        look = look_of(
+            t,
+            h.hit,
+            m,
+            ua * x + ub * y + uc * z,
+            n,
+            face,
+            b - a,
+            c - a,
+            ub - ua,
+            uc - ua,
+            width / max(abs(dot(dir, face)), 0.05) / max(length(dir), 1.0e-20),
+            area,
+        ),
+        object = h.id,
+        material = u32(o.refs.material),
+        front = h.front,
+        custom = data.surface_slot_of(m) != 0,
+    };
+}
+
+// The level of a texture where a texel is as large as the ray: `level` for one a texel wide.
+spmd fn level_of(t: uniform Tables, map: varying u16, level: varying f32) -> varying f32
+{
+    return max(level + f32(gather(slice(t.sizes, TEXTURES), u32(map) & (TEXTURES - 1))), 0.0);
+}
+
+pub const TEXTURES: u32 = 4096;   // Tables.sizes
+
+spmd fn look_of(
+    t: uniform Tables,
+    hit: varying bool,
+    m: varying data.Material,
+    uv: varying f32x2,
+    n: varying f32x3,
+    face: varying f32x3,
+    e1: varying f32x3,                                             // two of the triangle's sides,
+    e2: varying f32x3,
+    d1: varying f32x2,   // and how the UV changes along them
+    d2: varying f32x2,
+    width: varying f32,                                            // on the surface
+    area: varying f32,                                             // twice the triangle's
+) -> varying material.SurfaceOutput
+{
+    let grow = abs(d1.x * d2.y - d1.y * d2.x) / area;              // UV area per area
+    let level = log(max(width * sqrt(grow), 1.0e-9)) * 1.442695;   // log2
+    if (any(data.surface_slot_of(m) != 0))
+    {
+        // (its row holds its own parameters where Standard's maps are)
+        if (data.surface_slot_of(m) != 0)
+        {
+            let base = data.unpack_rgba8(m.base_color)
+                * read(t, hit, m.base_color_map, m, uv, level_of(t, m.base_color_map, level));
+            return {
+                base_color = base.xyz,
+                opacity = base.w,
+                normal = n,
+                roughness = f32(u32(m.params.roughness)) / 255.0,
+                metalness = f32(u32(m.params.metalness)) / 255.0,
+                occlusion = 1.0,
+                emission = f32x3(0.0),
+                unlit = (u32(m.flags) & data.UNLIT) != 0,
+            };
+        }
+    }
+    let s = m.surface;
+    let on = hit && data.surface_slot_of(m) == 0;   // (the custom ones that returned above are off)
+    let maps = deferred.MapSamples{
+        base = read(
+            t,
+            on,
+            m.base_color_map,
+            m,
+            data.mapped_uv(s.base_uv, uv),
+            level_of(t, m.base_color_map, level),
+        ),
+        emission = read(
+            t,
+            on,
+            s.emissive_map,
+            m,
+            data.mapped_uv(s.emissive_uv, uv),
+            level_of(t, s.emissive_map, level),
+        ).xyz,
+        occlusion = read(
+            t,
+            on,
+            s.occlusion_map,
+            m,
+            data.mapped_uv(s.ao_uv, uv),
+            level_of(t, s.occlusion_map, level),
+        ).x,
+        rough_metal = read(
+            t,
+            on,
+            m.metal_rough_map,
+            m,
+            data.mapped_uv(s.mr_uv, uv),
+            level_of(t, m.metal_rough_map, level),
+        ).yz,
+    };
+    let ts = read(
+        t,
+        on,
+        m.normal_map,
+        m,
+        data.mapped_uv(s.normal_uv, uv),
+        level_of(t, m.normal_map, level),
+    ).xy;
+    // The normal map's frame, as the G-buffer has it from a step right and a step down the screen:
+    // those two go around the normal clockwise, seen from in front, so the sides here must too.
+    let turned = dot(cross(e1, e2), face) > 0.0;
+    let zero = f32x2(0.0);
+    let u1 = data.mapped_uv(s.normal_uv, d1) - data.mapped_uv(s.normal_uv, zero);
+    let u2 = data.mapped_uv(s.normal_uv, d2) - data.mapped_uv(s.normal_uv, zero);
+    let bumped = deferred.perturb(
+        n,
+        f32x3(0.0),
+        zero,
+        ts,
+        s.normal_scale,
+        select(turned, e2, e1),
+        select(turned, e1, e2),
+        select(turned, u2, u1),
+        select(turned, u1, u2),
+    );
+    return deferred.standard_values(m, maps, bumped);
+}

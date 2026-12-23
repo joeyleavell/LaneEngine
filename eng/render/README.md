@@ -30,6 +30,7 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one Lane m
 | `shaders/clustered` | `light_cull.lane` compacts visible lights and `clusters.lane` assigns them to clusters. `common.lane` maps pixels and depths to clusters | yes, tested |
 | `shaders/ssr` | Shared Hi-Z tracing, stochastic reflections, diffuse GI and HDR filtering | yes, coordinates tested |
 | `shaders/voxels` | The off-screen scene: finding what changed, filling the grids, the distances, and `trace.lane`, the rays through them; its tests that need whole scenes are in `shaders/voxel_scenes` | yes, tested; the scenes on the CPU |
+| `ray_scene`, `shaders/rays` | The scene for ray queries, only while something asks for it: acceleration structures of the loaded and skinned meshes and of the object table, and what a shader needs to trace them and read a hit's surface ([README](ray_scene/README.md)). Its tests are in `ray_tests` | yes, tested on the GPU |
 | `shaders/screen_probes` | The off-screen scene's light, gathered at a probe per 16 x 16 pixels | yes, tested |
 | `shaders/ao` | Ground-truth ambient occlusion in `gtao.lane`, its prefiltered depth levels in `depth.lane` and history accumulation in `temporal.lane` | yes, projection tested |
 | `shaders/aa` | Spatial and temporal anti-aliasing in `fxaa.lane`, `smaa.lane` and `taa.lane` | yes |
@@ -1098,6 +1099,12 @@ environment's light.
 | 50 characters of 8,700 triangles | 267 | 887 + 18 + 270 | 400 | 445 |
 
 Filling the voxels comes on top. This is the first version that looks right, not a fast one.
+
+### The scene for ray queries
+
+For effects that trace rays on ray tracing hardware. It is off, with no pass and no GPU memory, until
+`set_ray_scene` or a view of it asks; `ray_scene/README.md` has how to trace it, what it costs and
+what it leaves out.
 
 ### Stochastic screen-space reflections
 

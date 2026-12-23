@@ -1,0 +1,154 @@
+// The renderer's side of the scene for ray queries (eng.render.ray_scene; README.md there): who
+// asks for it, and what it is told each frame. Off, which it is by default, it has no pass in the
+// frame and no memory; where the GPU has no ray queries it stays off, and ray_scene_problem says
+// so.
+
+import std.gpu;
+import std.io;
+import std.mem;
+import eng.render.data;
+import eng.render.frame;
+import eng.render.ray_scene;
+
+pub struct RaySettings
+{
+    on: bool = false,
+    // Triangles of new meshes (and of skinned ones built anew) a frame builds, at most: about
+    // 0.3 ms and 9 ns each on an RX 7900 XTX, so up to 1.5 ms. A larger mesh is built alone.
+    budget: u32 = 1 << 17,
+}
+
+const MAX_ACCELS: u32 = data.MESH_ROWS + 1024;   // a structure a mesh, and batches being built
+
+struct Rays
+{
+    asked: RaySettings,
+    scene: ray_scene.Scene,
+    made: bool,
+    failed: bool,
+    why: []const u8,
+    changed: bool,                     // rows were loaded since the last frame
+    meshes: []ray_scene.Geometry,      // by loaded mesh row: kept whether it is on or not
+    sizes_version: [data.FRAMES]u32,   // of the texture sizes in each slot (VoxelScene's)
+}
+
+fn create_rays(r: *Renderer, arena: *mem.Arena)
+{
+    r.rays = &mem.alloc(arena, Rays, 1)[0];
+    slice(r.rays, 1)[0] = { asked = { .. }, why = "", .. };
+    r.rays.meshes = mem.alloc(arena, ray_scene.Geometry, u64(data.MAX_MESHES));
+}
+
+// Between frames. Its memory comes with the next end_frame that needs it and goes with the first
+// that does not. Effects that trace rays ask by themselves; this is for tools.
+pub fn set_ray_scene(r: *Renderer, s: RaySettings) { r.rays.asked = s; }
+
+// "", or why there is no scene to trace rays through though something asked for one.
+pub fn ray_scene_problem(r: *const Renderer) -> []const u8 { return r.rays.why; }
+
+pub fn has_ray_queries(r: *const Renderer) -> bool { return gpu.properties(r.dev).ray_queries; }
+
+// What the last recorded frame did to it, and what is in it.
+pub fn ray_scene_stats(r: *const Renderer) -> ray_scene.Stats { return r.rays.scene.stats; }
+
+// The GPU memory it holds now, in bytes.
+pub fn ray_scene_bytes(r: *const Renderer) -> u64
+{
+    if (!r.rays.made) { return 0; }
+    return ray_scene.bytes(&r.rays.scene);
+}
+
+// Every loaded mesh is in it. While they are built, rays miss the ones that are not.
+pub fn ray_scene_ready(r: *const Renderer) -> bool
+{
+    return r.graph_cfg.rays && r.rays.scene.stats.waiting == 0;
+}
+
+// The frame's scene, for a pass that traces: its `*const rays.Tables` parameter. The pass reads
+// frame.Res.rays (graph.Use compute_trace or fragment_trace) and needs Config.rays.
+pub fn ray_tables(r: *Renderer) -> gpu.Buffer { return ray_scene.tables(&r.rays.scene); }
+
+// Whether this frame has one: made, given back, and told what the frame changes.
+fn ensure_rays(r: *Renderer) -> bool
+{
+    let v = r.rays;
+    let asked = v.asked.on || (r.view_pass != null && r.view_pass.rays);
+    if (!asked || !r.has_scene)
+    {
+        if (v.made && wait(r, r.submitted)) { ray_scene.destroy(&v.scene); v.made = false; }
+        v.failed = false;   // (the next to ask tries again)
+        v.why = "";
+        return false;
+    }
+    if (v.failed) { return false; }
+    if (!v.made)
+    {
+        let t = r.tables;
+        v.made = ray_scene.create(
+            &v.scene,
+            r.dev,
+            {
+                objects = t.objects,
+                meshes = t.meshes,
+                materials = t.materials,
+                positions = t.positions,
+                attrs = t.attrs,
+                indices = t.indices,
+                plain_texture = gpu.texture(r.white),
+                plain_sampler = r.samplers[0],
+            },
+        );
+        if (!v.made) { return ray_failure(r); }
+        for (k in 0..data.FRAMES) { v.sizes_version[k] = 0xFFFFFFFF; }
+        v.changed = true;
+    }
+    let s = &v.scene;
+    ray_scene.begin(s, r.frame, max(v.asked.budget, 1));
+    if (v.sizes_version[slot(r)] != r.voxels.sizes_version)
+    {
+        v.sizes_version[slot(r)] = r.voxels.sizes_version;
+        note_sizes(r, ray_scene.texture_sizes(s));
+    }
+    move_skinned(r);
+    let changed = v.changed
+        || r.pending > 0
+        || r.pending_materials > 0
+        || r.skinning.jobs > 0
+        || r.skinning.attached > 0;
+    v.changed = false;
+    if (ray_scene.plan(s, v.meshes[0..r.mesh_count], r.object_count, changed)) { return true; }
+    return ray_failure(r);
+}
+
+fn ray_failure(r: *Renderer) -> bool
+{
+    let v = r.rays;
+    v.why = v.scene.why;
+    io.print(f"render: no scene to trace rays through: {v.why}\n");
+    if (v.made && wait(r, r.submitted)) { ray_scene.destroy(&v.scene); v.made = false; }
+    v.failed = true;
+    return false;
+}
+
+// (after end_skinning, which leaves the meshes this frame moved in `before`)
+fn move_skinned(r: *Renderer)
+{
+    let k = &r.skinning;
+    let s = &r.rays.scene;
+    for (i in 0..k.used)
+    {
+        let m = &k.meshes[i];
+        let row = data.FIRST_SKINNED_MESH + i;
+        if (!m.live || m.frame == 0) { ray_scene.drop(s, row); continue; }
+        var g = r.rays.meshes[m.source];
+        g.vertex = m.vertex;
+        // m.frame: the last it was moved in, + 1
+        ray_scene.move(s, row, g, m.frame == r.frame + 1);
+    }
+}
+
+// The scene is emptied (clear_scene, which waited for the GPU).
+fn forget_rays(r: *Renderer)
+{
+    if (r.rays.made) { ray_scene.forget(&r.rays.scene); }
+}

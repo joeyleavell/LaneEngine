@@ -50,14 +50,17 @@ module, with its pipeline, from `shaders/views.lane`.
 | `.reflections` | reflections as they are added to the frame |
 | `.reflection_source` | green: found on the screen; red: the screen probes' light; blue: the sky |
 | `.culling` | surfaces by the LOD they are drawn with (gray 0, green 1, yellow 2, orange 3), and the boxes of what is not drawn, seen through everything: red, hidden by others; blue, over no pixel; gray, out of view (seen with `Culling.freeze`); magenta, drawn after all by the second pass |
+| `.ray_color`, `.ray_normals` | the scene for ray queries (`render/rays.lane`) by a ray per pixel: base color and emission; its mapped normals |
+| `.ray_error` | heat map of how far that ray's hit is from the pixel's surface (white at 1% of its distance); green: another color; magenta: no hit where something was drawn; blue: a hit where nothing was |
 
-The five bounce light modes and the probe places show the lit frame's own light: under them SSGI, SSR and the
+The five of bounce light and reflections (`.gi_light` to `.reflection_source`) and the probe places show the lit frame's own light: under them SSGI, SSR and the
 probes run on as the scene's settings have them (`ViewPass.gi`; the other modes leave them out).
 Without TAA the frame is not jittered, so what jitter alone does to their history is not seen.
 `Views.keep` holds the probes as they were when it was set, each on the pixel it had, to fly about
 among them.
 
-The voxel modes build the off-screen scene while one is shown, and free it after.
+The voxel modes build the off-screen scene while one is shown, and free it after; the ray modes the
+scene for ray queries (without ray queries on the GPU they show the lit frame).
 `Views.method` picks how they trace: `.blocks` or `.distances`. Their two pipelines are
 made the first time one is shown.
 

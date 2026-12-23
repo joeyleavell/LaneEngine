@@ -1,0 +1,547 @@
+// The scene for ray queries, end to end: objects a renderer has, asked about by rays on the GPU,
+// and every answer compared with one worked out on the CPU. On a GPU without ray queries the tests
+// check only that it says so. (Traces do not run in the interpreter: these need the real device.)
+
+import std.gpu;
+import std.io;
+import std.mem;
+import eng.render;
+import eng.render.camera;
+import eng.render.data;
+import eng.render.shaders.rays;
+import eng.render.shapes;
+import eng.render.ray_tests.shaders;
+
+struct Bench
+{
+    r: *render.Renderer,
+    arena: *mem.Arena,
+    pipeline: gpu.Pipeline,
+    cmd: gpu.CommandBuffer,
+    timeline: gpu.Semaphore,
+    value: u64,
+    asks: gpu.Buffer,
+    answers: gpu.Buffer,
+    count: u32,
+}
+
+const ROOM: u32 = 4096;   // rays at once
+
+fn open(r: *render.Renderer, arena: *mem.Arena) -> Bench
+{
+    let dev = r.dev;
+    let (pipeline, e1) = gpu.create_compute_pipeline(
+        dev,
+        { code = gpu.spirv(shaders.ask), info = gpu.kernel_info(shaders.ask), .. },
+    );
+    let (cmd, e3) = gpu.create_command_buffer(dev);
+    let (timeline, e4) = gpu.create_timeline(dev, 0);
+    let (asks, e5) = gpu.create_buffer(
+        dev,
+        {
+            size = u64(ROOM) * size_of(shaders.Ask),
+            usage = { storage = 1, .. },
+            memory = .upload,
+            ..
+        },
+    );
+    let (answers, e6) = gpu.create_buffer(
+        dev,
+        {
+            size = u64(ROOM) * size_of(shaders.Answer),
+            usage = { storage = 1, .. },
+            memory = .readback,
+            ..
+        },
+    );
+    expect(e1 == .ok && e3 == .ok && e4 == .ok && e5 == .ok && e6 == .ok);
+    return {
+        r = r,
+        arena = arena,
+        pipeline = pipeline,
+        cmd = cmd,
+        timeline = timeline,
+        value = 0,
+        asks = asks,
+        answers = answers,
+        count = 0,
+    };
+}
+
+fn close(b: *Bench)
+{
+    let dev = b.r.dev;
+    gpu.destroy_buffer(dev, b.asks);
+    gpu.destroy_buffer(dev, b.answers);
+    gpu.destroy_semaphore(dev, b.timeline);
+    gpu.destroy_command_buffer(dev, b.cmd);
+    gpu.destroy_pipeline(dev, b.pipeline);
+}
+
+fn frame(r: *render.Renderer) -> bool
+{
+    if (!render.begin_frame(r)) { return false; }
+    let eye = f32x3(0.0, 2.0, 12.0);
+    let ok = render.end_frame(
+        r,
+        {
+            view_proj = camera.perspective(0.9, 1.0, 0.1)
+                * camera.look_at(eye, f32x3(0.0), f32x3(0.0, 1.0, 0.0)),
+            camera_pos = f32x4(eye, 1.0),
+            size = u32x2(r.width, r.height),
+            frame = 0,
+            _pad = 0,
+        },
+    );
+    return ok && render.wait_idle(r);
+}
+
+fn ask_for(b: *Bench, origin: f32x3, direction: f32x3, mask: u32, what: u32) -> u32
+{
+    let row = b.count;
+    gpu.values(b.r.dev, b.asks, shaders.Ask)[row] = {
+        origin = origin,
+        mask = mask,
+        direction = direction,
+        what = what,
+    };
+    b.count += 1;
+    return row;
+}
+
+// Answers what was asked for since the last time, of the scene in the last frame.
+fn answer(b: *Bench, both: bool) -> []const shaders.Answer
+{
+    let dev = b.r.dev;
+    expect(gpu.begin(dev, b.cmd, .once) == .ok);
+    gpu.bind_pipeline(dev, b.cmd, b.pipeline);
+    var push = gpu.push_constants(
+        shaders.ask,
+        render.ray_tables(b.r),
+        b.asks,
+        b.answers,
+        b.count,
+        u32(u1(both)),
+        0,
+    );
+    gpu.push(dev, b.cmd, push[..]);
+    gpu.dispatch(dev, b.cmd, (b.count + 63) / 64, 1, 1);
+    gpu.barrier(
+        dev,
+        b.cmd,
+        [
+            {
+                src_stages = { compute_shader = 1, .. },
+                src_access = { storage_write = 1, .. },
+                dst_stages = { host = 1, .. },
+                dst_access = { host_read = 1, .. },
+            },
+        ],
+        [],
+    );
+    expect(gpu.end(dev, b.cmd) == .ok);
+    b.value += 1;
+    let signal: [1]gpu.Signal = [{ semaphore = b.timeline, value = b.value }];
+    expect(gpu.submit(dev, b.cmd, [], signal[..]) == .ok);
+    expect(gpu.wait(dev, b.timeline, b.value, 10000000000) == .ok);
+    let out = gpu.values(dev, b.answers, shaders.Answer)[0..u64(b.count)];
+    b.count = 0;
+    return out;
+}
+
+fn object(at: f32x4, q: f32x4, mesh: u32, material: u32) -> data.Object
+{
+    var o = data.Object{ pos_scale = at, rotation = data.pack_quat(q), _pad = 0, .. };
+    o.refs.mesh = trunc(u13, mesh);
+    o.refs.material = trunc(u12, material);
+    o.refs.visible = 1;
+    return o;
+}
+
+fn rotated(q: f32x4, v: f32x3) -> f32x3
+{
+    let t = cross(q.xyz, v) * 2.0;
+    return v + t * q.w + cross(q.xyz, t);
+}
+
+const STILL: f32x4 = f32x4(0.0, 0.0, 0.0, 1.0);
+
+// A 2 x 2 texture, only its first texel there: the quarter of a face's UV near zero.
+fn corner_texture(b: *Bench) -> gpu.Image
+{
+    let dev = b.r.dev;
+    let (img, e1) = gpu.create_image(
+        dev,
+        {
+            format = .rgba8_unorm,
+            usage = { sampled = 1, copy_dst = 1, .. },
+            width = 2,
+            height = 2,
+            ..
+        },
+    );
+    let (staging, e2) = gpu.create_buffer(
+        dev,
+        { size = 16, usage = { copy_src = 1, .. }, memory = .upload, .. },
+    );
+    expect(e1 == .ok && e2 == .ok);
+    defer gpu.destroy_buffer(dev, staging);
+    let texels = gpu.values(dev, staging, u32);
+    texels[0] = 0xFFFFFFFF;
+    for (i in 1..4) { texels[i] = 0x00FFFFFF; }
+    let copy = gpu.Stages{ copy = 1, .. };
+    expect(gpu.begin(dev, b.cmd, .once) == .ok);
+    gpu.barrier(
+        dev,
+        b.cmd,
+        [],
+        [
+            {
+                image = img,
+                dst_stages = copy,
+                dst_access = { copy_write = 1, .. },
+                old_layout = .discard,
+                new_layout = .copy_dst,
+                ..
+            },
+        ],
+    );
+    gpu.copy_buffer_to_image(dev, b.cmd, staging, img, { .. });
+    gpu.barrier(
+        dev,
+        b.cmd,
+        [],
+        [
+            {
+                image = img,
+                src_stages = copy,
+                src_access = { copy_write = 1, .. },
+                dst_stages = { all_commands = 1, .. },
+                dst_access = { sampled_read = 1, .. },
+                old_layout = .copy_dst,
+                new_layout = .read,
+                ..
+            },
+        ],
+    );
+    expect(gpu.end(dev, b.cmd) == .ok);
+    b.value += 1;
+    let signal: [1]gpu.Signal = [{ semaphore = b.timeline, value = b.value }];
+    expect(gpu.submit(dev, b.cmd, [], signal[..]) == .ok);
+    expect(gpu.wait(dev, b.timeline, b.value, 10000000000) == .ok);
+    return img;
+}
+
+fn near(a: f32x3, b: f32x3, by: f32) -> bool { return length(a - b) <= by; }
+
+fn ready(r: *render.Renderer) -> bool
+{
+    for (k in 0..u32(16))
+    {
+        expect(frame(r));
+        if (render.ray_scene_ready(r)) { return true; }
+    }
+    return false;
+}
+
+// (one test: a renderer takes seconds to make)
+test "rays find what the renderer has, as it has it"
+{
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    let (made, ok) = render.create(
+        &arena,
+        { width = 64, height = 64, lit = true, timestamps = false, .. },
+    );
+    expect(ok);
+    var r = made;
+    defer render.destroy(&r);
+    if (!render.has_ray_queries(&r))
+    {
+        render.set_ray_scene(&r, { on = true, .. });
+        let cube = shapes.cube(&arena);
+        let (_, _) = render.add_mesh(&r, cube.positions, cube.attrs, cube.indices);
+        expect(frame(&r) && !render.ray_scene_ready(&r) && len(render.ray_scene_problem(&r)) > 0);
+        io.print("no ray queries on this GPU: nothing traced\n");
+        return;
+    }
+    var b = open(&r, &arena);
+    defer close(&b);
+
+    let cube = shapes.cube(&arena);
+    let ball = shapes.sphere(&arena, 32, 64);
+    let (cube_mesh, m1) = render.add_mesh(&r, cube.positions, cube.attrs, cube.indices);
+    let (ball_mesh, m2) = render.add_mesh(&r, ball.positions, ball.attrs, ball.indices);
+    let image = corner_texture(&b);
+    defer gpu.destroy_image(r.dev, image);
+    let (point, e) = gpu.create_sampler(r.dev, { mag = .nearest, min = .nearest, .. });
+    expect(e == .ok);
+    defer gpu.destroy_sampler(r.dev, point);
+    var look: [5]data.Material = undefined;
+    look[0] = data.material(f32x4(1.0, 0.0, 0.0, 1.0), 0.5, 0.0);
+    look[1] = data.material(f32x4(0.0, 1.0, 0.0, 1.0), 0.5, 0.0);
+    look[2] = data.material(f32x4(1.0, 1.0, 1.0, 1.0), 0.5, 0.0);   // holes
+    look[2].params.alpha_cutoff = 128;
+    look[2].params.sampler = trunc(u8, gpu.sampler_index(point));
+    look[2].base_color_map = trunc(u16, gpu.texture(image));
+    look[3] = look[0];
+    look[3].flags |= trunc(u16, data.TWO_SIDED);
+    look[4] = look[0];                                              // glass
+    look[4].flags |= trunc(u16, data.BLEND);
+    let (red, m3) = render.add_materials(&r, look[..]);
+    expect(m1 && m2 && m3);
+    let green = red + 1;
+    let holes = red + 2;
+    let both_sides = red + 3;
+    let glass = red + 4;
+
+    // Off: no pass and no memory.
+    let turned = normalize(f32x4(0.2, -0.5, 0.3, 0.7));
+    var rows: [8]data.Object = undefined;
+    rows[0] = object(f32x4(0.0, 0.0, 0.0, 1.0), STILL, ball_mesh, red);
+    rows[1] = object(f32x4(5.0, 1.0, -2.0, 1.5), turned, cube_mesh, green);
+    rows[2] = object(f32x4(-5.0, 0.0, 0.0, 1.0), STILL, cube_mesh, holes);
+    rows[3] = object(f32x4(0.0, 6.0, 0.0, 1.0), STILL, cube_mesh, both_sides);
+    rows[4] = object(f32x4(0.0, -6.0, 0.0, 1.0), STILL, cube_mesh, glass);
+    rows[5] = object(f32x4(10.0, 0.0, 0.0, 1.0), STILL, cube_mesh, red);    // casts no shadow
+    rows[5].refs.no_shadow = 1;
+    rows[6] = object(f32x4(-10.0, 0.0, 0.0, 1.0), STILL, cube_mesh, red);   // hidden
+    rows[6].refs.visible = 0;
+    rows[7] = object(f32x4(0.0, 0.0, -30.0, 2.0), turned, ball_mesh, green);
+    let (first, added) = render.add_objects(&r, rows[..]);
+    expect(added);
+    expect(frame(&r) && !r.graph_cfg.rays && render.ray_scene_bytes(&r) == 0);
+
+    render.set_ray_scene(&r, { on = true, .. });
+    expect(ready(&r) && len(render.ray_scene_problem(&r)) == 0);
+    let done = render.ray_scene_stats(&r);
+    expect(done.ready == 2 && done.moving == 0);
+    expect(done.triangles == (len(cube.indices) + len(ball.indices)) / 3);
+
+    // The ball, from all around, against the sphere it stands for. 64 slices: its facets are up to
+    // 1 - cos(pi / 64) = 0.0012 deep, and 0.005 with both ways round.
+    for (k in 0..u32(256))
+    {
+        let z = 1.0 - (f32(k) + 0.5) / 128.0;
+        let a = f32(k) * 2.399963;
+        let s = sqrt(1.0 - z * z);
+        let n = f32x3(s * cos(a), z, s * sin(a));
+        ask_for(&b, n * 2.5, -n * 0.5, rays.SOLID, shaders.CLOSEST);
+    }
+    let balls = answer(&b, false);
+    for (k in 0..len(balls))
+    {
+        let h = balls[k];
+        let n = gpu.values(r.dev, b.asks, shaders.Ask)[k].origin / 2.5;
+        expect(h.hit == 1 && h.object == first && h.material == red && h.front == 1);
+        // (in lengths of the direction, 0.5)
+        expect(h.distance >= 2.999 && h.distance < 3.013);
+        expect(near(h.position, n, 0.007) && dot(h.face, n) > 0.995 && dot(h.normal, n) > 0.9995);
+        expect(near(h.color, f32x3(1.0, 0.0, 0.0), 0.001) && near(h.look, h.normal, 0.001));
+        // the point is the ray's, too
+        expect(near(h.position, n * 2.5 - n * 0.5 * h.distance, 1.0e-4));
+    }
+
+    // The turned cube: its faces are where its rotation puts them.
+    let ways: [6]f32x3 = [
+        f32x3(1.0, 0.0, 0.0),
+        f32x3(-1.0, 0.0, 0.0),
+        f32x3(0.0, 1.0, 0.0),
+        f32x3(0.0, -1.0, 0.0),
+        f32x3(0.0, 0.0, 1.0),
+        f32x3(0.0, 0.0, -1.0),
+    ];
+    for (k in 0..6)
+    {
+        let n = rotated(turned, ways[k]);
+        ask_for(&b, rows[1].pos_scale.xyz + n * 2.5, -n, rays.SOLID, shaders.CLOSEST);
+    }
+    let faces = answer(&b, false);
+    for (k in 0..6)
+    {
+        let h = faces[k];
+        let n = rotated(turned, ways[k]);
+        expect(h.hit == 1 && h.object == first + 1 && h.front == 1);
+        expect(abs(h.distance - 1.0) < 0.001 && dot(h.face, n) > 0.9999);
+        expect(dot(h.normal, n) > 0.9999 && near(h.color, f32x3(0.0, 1.0, 0.0), 0.001));
+    }
+
+    // Masks, sides and holes.
+    let down = f32x3(0.0, 0.0, -1.0);
+    let front = f32x3(0.0, 0.0, 4.0);
+    let left = rows[2].pos_scale.xyz + front;
+    // (the face toward +z: its UV grows with +x and +y; a texel is 1 wide)
+    let there = ask_for(&b, left + f32x3(-0.5, -0.5, 0.0), down, rays.SOLID, shaders.CLOSEST);
+    let hole = ask_for(&b, left + f32x3(0.5, 0.5, 0.0), down, rays.SOLID, shaders.CLOSEST);
+    let there_dark = ask_for(
+        &b,
+        left + f32x3(-0.5, -0.5, 0.0),
+        down * 3.5,
+        rays.SHADOW,
+        shaders.BLOCKED,
+    );
+    let hole_light = ask_for(
+        &b,
+        left + f32x3(0.5, 0.5, 0.0),
+        down * 3.5,
+        rays.SHADOW,
+        shaders.BLOCKED,
+    );
+    let in_one = ask_for(&b, rows[5].pos_scale.xyz, down, rays.SOLID, shaders.CLOSEST);
+    let in_both = ask_for(&b, rows[3].pos_scale.xyz, down, rays.SOLID, shaders.CLOSEST);
+    let glass_at = rows[4].pos_scale.xyz + front;
+    let past_glass = ask_for(&b, glass_at, down, rays.SOLID, shaders.CLOSEST);
+    let at_glass = ask_for(&b, glass_at, down, rays.EVERYTHING, shaders.CLOSEST);
+    let bare = rows[5].pos_scale.xyz + front;
+    let seen = ask_for(&b, bare, down, rays.SOLID, shaders.CLOSEST);
+    let no_shadow = ask_for(&b, bare, down * 8.0, rays.SHADOW, shaders.BLOCKED);
+    let hidden = ask_for(&b, rows[6].pos_scale.xyz + front, down, rays.EVERYTHING, shaders.CLOSEST);
+    let short = ask_for(&b, front, down * 2.9, rays.SHADOW, shaders.BLOCKED);
+    let long = ask_for(&b, front, down * 3.1, rays.SHADOW, shaders.BLOCKED);
+    let from_inside = ask_for(&b, f32x3(0.0), down * 8.0, rays.SHADOW, shaders.BLOCKED);
+    let up = ask_for(&b, f32x3(0.0, 100.0, 0.0), -down.zxy, rays.EVERYTHING, shaders.CLOSEST);
+    let a = answer(&b, false);
+    expect(a[there].hit == 1 && a[there].object == first + 2);
+    expect(a[hole].object != first + 2 || a[hole].distance > 4.0);   // (the far side, or past it)
+    expect(a[there_dark].hit == 1 && a[hole_light].hit == 0);
+    expect(a[in_one].hit == 0);   // the back of a one-sided surface: through it
+    expect(a[in_both].hit == 1 && a[in_both].object == first + 3 && a[in_both].front == 0);
+    expect(near(a[in_both].face, f32x3(0.0, 0.0, 1.0), 0.001));      // toward the ray
+    expect(near(a[in_both].normal, f32x3(0.0, 0.0, 1.0), 0.02));
+    expect(a[past_glass].hit == 0 && a[at_glass].hit == 1 && a[at_glass].object == first + 4);
+    expect(a[seen].hit == 1 && a[seen].object == first + 5 && a[no_shadow].hit == 0);
+    expect(a[hidden].hit == 0 && a[up].hit == 0);
+    expect(a[short].hit == 0 && a[long].hit == 1);
+    expect(a[from_inside].hit == 1);   // light does not get out: a surface shadows from both sides
+
+    // Back faces when a ray asks for them.
+    ask_for(&b, rows[5].pos_scale.xyz, down, rays.SOLID, shaders.CLOSEST);
+    let inner = answer(&b, true);
+    expect(inner[0].hit == 1 && inner[0].front == 0 && inner[0].face.z > 0.999);
+
+    // Rays of one gang that go through no hole, one or several, and rays that meet nothing: those
+    // done first must read nothing while the others go on.
+    for (k in 0..u32(2048))
+    {
+        let x = f32(k * 7 % 64) / 64.0 * 2.4 - 1.2;
+        let y = f32(k / 64) / 32.0 * 2.4 - 1.2;
+        let from = rows[2].pos_scale.xyz
+            + select(k % 3 == 0, f32x3(20.0, 40.0, 0.0), f32x3(x, y, 4.0));
+        ask_for(&b, from, down, rays.SOLID, shaders.CLOSEST);
+    }
+    let mixed = answer(&b, true);
+    for (k in 0..u32(2048))
+    {
+        let x = f32(k * 7 % 64) / 64.0 * 2.4 - 1.2;
+        let y = f32(k / 64) / 32.0 * 2.4 - 1.2;
+        let edge = abs(abs(x) - 1.0) < 0.01
+            || abs(abs(y) - 1.0) < 0.01
+            || abs(x) < 0.01
+            || abs(y) < 0.01;
+        if (edge) { continue; }
+        let solid = k % 3 != 0 && x > -1.0 && x < 0.0 && y > -1.0 && y < 0.0;
+        if (solid)
+        {
+            expect(mixed[k].hit == 1 && abs(mixed[k].distance - 3.0) < 0.001);
+        }
+        else
+        {
+            expect(mixed[k].hit == 0 || mixed[k].distance > 4.9);
+        }
+    }
+
+    // Nothing changed: nothing built. Then a move, which is there in its own frame.
+    expect(frame(&r) && !render.ray_scene_stats(&r).top && render.ray_scene_stats(&r).builds == 0);
+    expect(render.begin_frame(&r));
+    rows[0].pos_scale = f32x4(0.0, 0.0, 20.0, 1.0);
+    expect(render.set_object(&r, first, rows[0]));
+    let eye = f32x3(0.0, 2.0, 12.0);
+    let view = data.View{
+        view_proj = camera.perspective(0.9, 1.0, 0.1)
+            * camera.look_at(eye, f32x3(0.0), f32x3(0.0, 1.0, 0.0)),
+        camera_pos = f32x4(eye, 1.0),
+        size = u32x2(r.width, r.height),
+        frame = 0,
+        _pad = 0,
+    };
+    expect(render.end_frame(&r, view) && render.wait_idle(&r));
+    expect(render.ray_scene_stats(&r).top);
+    ask_for(&b, f32x3(0.0, 0.0, 25.0), down, rays.SOLID, shaders.CLOSEST);
+    let moved = answer(&b, false);
+    expect(moved[0].hit == 1 && moved[0].object == first && abs(moved[0].distance - 4.0) < 0.01);
+
+    // Meshes that come later, more than one frame's budget: in the scene once they are built.
+    render.set_ray_scene(&r, { on = true, budget = 3000 });
+    for (k in 0..u32(5))
+    {
+        let (m, ok1) = render.add_mesh(&r, ball.positions, ball.attrs, ball.indices);
+        let o = [object(f32x4(0.0, 0.0, 40.0 + 4.0 * f32(k), 1.0), STILL, m, green)];
+        let (_, ok2) = render.add_objects(&r, o[..]);
+        expect(ok1 && ok2);
+    }
+    expect(frame(&r) && !render.ray_scene_ready(&r));
+    expect(render.ray_scene_stats(&r).waiting == 5 && render.ray_scene_stats(&r).builds == 1);
+    ask_for(&b, f32x3(0.0, 3.0, 40.0), f32x3(0.0, -1.0, 0.0), rays.SOLID, shaders.CLOSEST);
+    expect(answer(&b, false)[0].hit == 0);
+    for (_ in 0..u32(24)) { expect(frame(&r)); }
+    expect(render.ray_scene_ready(&r) && render.ray_scene_stats(&r).ready == 7);
+    for (k in 0..u32(5))
+    {
+        ask_for(
+            &b,
+            f32x3(0.0, 3.0, 40.0 + 4.0 * f32(k)),
+            f32x3(0.0, -1.0, 0.0),
+            rays.SOLID,
+            shaders.CLOSEST,
+        );
+    }
+    let late = answer(&b, false);
+    for (k in 0..u32(5))
+    {
+        expect(late[k].hit == 1 && late[k].object == first + 8 + k);
+        expect(abs(late[k].distance - 2.0) < 0.01);
+    }
+
+    // More rows than the top level had room for.
+    let many = mem.alloc(&arena, data.Object, 3000);
+    for (k in 0..3000)
+    {
+        many[k] = object(
+            f32x4(f32(k % 60) * 3.0, 300.0, f32(k / 60) * 3.0, 1.0),
+            STILL,
+            cube_mesh,
+            red,
+        );
+    }
+    let (far, ok3) = render.add_objects(&r, many);
+    expect(ok3 && frame(&r));
+    ask_for(
+        &b,
+        many[2999].pos_scale.xyz + f32x3(0.0, 3.0, 0.0),
+        f32x3(0.0, -1.0, 0.0),
+        rays.SOLID,
+        shaders.CLOSEST,
+    );
+    let last = answer(&b, false);
+    expect(last[0].hit == 1 && last[0].object == far + 2999);
+
+    // Emptied and filled again while it is on; then off, which gives everything back.
+    expect(render.clear_scene(&r));
+    let (again, ok4) = render.add_mesh(&r, cube.positions, cube.attrs, cube.indices);
+    let (blue, ok5) = render.add_materials(&r, look[0..1]);
+    let one = [object(f32x4(0.0, 0.0, 0.0, 1.0), STILL, again, blue)];
+    let (row, ok6) = render.add_objects(&r, one[..]);
+    expect(ok4 && ok5 && ok6 && ready(&r) && render.ray_scene_stats(&r).ready == 1);
+    ask_for(&b, front, down, rays.SOLID, shaders.CLOSEST);
+    ask_for(&b, f32x3(5.0, 1.0, 4.0), down, rays.SOLID, shaders.CLOSEST);
+    let fresh = answer(&b, false);
+    expect(fresh[0].hit == 1 && fresh[0].object == row && fresh[1].hit == 0);
+    expect(render.ray_scene_bytes(&r) > 0);
+    render.set_ray_scene(&r, { .. });
+    expect(frame(&r) && !r.graph_cfg.rays && render.ray_scene_bytes(&r) == 0);
+    // and on again
+    render.set_ray_scene(&r, { on = true, .. });
+    expect(ready(&r));
+    ask_for(&b, front, down, rays.SOLID, shaders.CLOSEST);
+    expect(answer(&b, false)[0].hit == 1);
+}

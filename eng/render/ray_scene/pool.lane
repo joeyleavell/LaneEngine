@@ -1,0 +1,164 @@
+// eng.render.ray_scene: the scene for ray queries (std.gpu, Lane's spec 9.5). See README.md.
+//
+// pool.lane       memory for structures: ranges of a few large buffers
+// ray_scene.lane  the structures themselves, and what each frame does to them
+
+import std.gpu;
+import std.mem;
+
+pub const MAX_BLOCKS: u32 = 64;
+const FIRST_BLOCK: u64 = 16 << 20;   // bytes; each next one is twice as large
+const LARGEST_BLOCK: u64 = 256 << 20;
+
+struct Span
+{
+    block: u32,
+    at: u64,
+    size: u64,
+}
+
+// The free ranges, by block and place; no two of them touch.
+struct Spans
+{
+    list: []Span,
+    count: u32,
+}
+
+fn rounded(size: u64) -> u64
+{
+    return (size + gpu.ACCEL_ALIGN - 1) / gpu.ACCEL_ALIGN * gpu.ACCEL_ALIGN;
+}
+
+// The first free range that is large enough, or false.
+fn take(s: *Spans, size: u64) -> (Span, bool)
+{
+    let n = rounded(size);
+    for (i in 0..s.count)
+    {
+        let f = &s.list[i];
+        if (f.size < n) { continue; }
+        let got = Span{ block = f.block, at = f.at, size = n };
+        f.at += n;
+        f.size -= n;
+        if (f.size == 0)
+        {
+            s.count -= 1;
+            for (k in i..s.count) { s.list[k] = s.list[k + 1]; }
+        }
+        return (got, true);
+    }
+    return ({ .. }, false);
+}
+
+// Gives a range back, joined with the free ones beside it.
+fn give(s: *Spans, r: Span)
+{
+    if (r.size == 0) { return; }
+    var i: u32 = 0;
+    while (i < s.count
+        && (s.list[i].block < r.block || (s.list[i].block == r.block && s.list[i].at < r.at)))
+    {
+        i += 1;
+    }
+    let low = i > 0
+        && s.list[i - 1].block == r.block
+        && s.list[i - 1].at + s.list[i - 1].size == r.at;
+    let high = i < s.count && s.list[i].block == r.block && r.at + r.size == s.list[i].at;
+    if (low)
+    {
+        s.list[i - 1].size += r.size;
+        if (high)
+        {
+            s.list[i - 1].size += s.list[i].size;
+            s.count -= 1;
+            for (k in i..s.count) { s.list[k] = s.list[k + 1]; }
+        }
+        return;
+    }
+    if (high)
+    {
+        s.list[i].at = r.at;
+        s.list[i].size += r.size;
+        return;
+    }
+    expect(u64(s.count) < len(s.list));
+    var k = s.count;
+    while (k > i)
+    {
+        s.list[k] = s.list[k - 1];
+        k -= 1;
+    }
+    s.list[i] = r;
+    s.count += 1;
+}
+
+struct Pool
+{
+    blocks: [MAX_BLOCKS]gpu.Buffer,
+    block_count: u32,
+    free: Spans,
+    bytes: u64,   // of the blocks
+}
+
+// Memory for a structure of `size` bytes, from a new block when no range has room.
+fn pool_take(dev: *gpu.Device, p: *Pool, size: u64) -> (Span, gpu.Error)
+{
+    let (found, ok) = take(&p.free, size);
+    if (ok) { return (found, .ok); }
+    if (p.block_count == MAX_BLOCKS) { return ({ .. }, .out_of_memory); }
+    let bytes = max(min(FIRST_BLOCK << min(p.block_count, 8), LARGEST_BLOCK), rounded(size));
+    let (b, e) = gpu.create_buffer(
+        dev,
+        { size = bytes, usage = { accel = 1, .. }, name = "ray scene: meshes", .. },
+    );
+    if (e != .ok) { return ({ .. }, e); }
+    p.blocks[p.block_count] = b;
+    give(&p.free, { block = p.block_count, at = 0, size = bytes });
+    p.block_count += 1;
+    p.bytes += bytes;
+    let (span, _) = take(&p.free, size);
+    return (span, .ok);
+}
+
+fn pool_range(p: *const Pool, s: Span) -> gpu.Buffer
+{
+    return gpu.range(p.blocks[s.block], s.at, s.size);
+}
+
+fn pool_destroy(dev: *gpu.Device, p: *Pool)
+{
+    for (i in 0..p.block_count) { gpu.destroy_buffer(dev, p.blocks[i]); }
+    p.block_count = 0;
+    p.free.count = 0;
+    p.bytes = 0;
+}
+
+test "ranges are given out in order, and join again whatever order they come back in"
+{
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    var s = Spans{ list = mem.alloc(&arena, Span, 16), count = 0 };
+    give(&s, { block = 0, at = 0, size = 4096 });
+    give(&s, { block = 1, at = 0, size = 8192 });
+    var got: [4]Span = undefined;
+    for (k in 0..u32(4))
+    {
+        let (r, ok) = take(&s, 1000);   // 1024 with the rounding
+        expect(ok && r.size == 1024 && r.block == 0 && r.at == u64(k) * 1024);
+        got[k] = r;
+    }
+    let (next, more) = take(&s, 8192);
+    expect(more && next.block == 1 && next.at == 0 && s.count == 0);
+    let (_, none) = take(&s, 1);
+    expect(!none);
+    give(&s, got[2]);
+    give(&s, got[0]);
+    expect(s.count == 2 && s.list[0].at == 0 && s.list[1].at == 2048);
+    let (_, wide) = take(&s, 2048);
+    expect(!wide);
+    give(&s, next);
+    give(&s, got[1]);
+    expect(s.count == 2 && s.list[0].size == 3072 && s.list[1].block == 1);
+    give(&s, got[3]);
+    expect(s.count == 2 && s.list[0].size == 4096 && s.list[1].size == 8192);
+}
