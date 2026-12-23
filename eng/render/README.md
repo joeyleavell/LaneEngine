@@ -1247,7 +1247,8 @@ library that returns density, color and light of its own, edited while the edito
 
 Known limits: a layer's pattern repeats (33 km times its size), which shows from high up in small
 sizes, and near the horizon a deck's far side is a little grainy. For a few frames after a cut
-edges are blocky. Flying through clouds works but is neither tuned nor measured. Shadows are as fine as the
+edges are blocky, and where a ridge only just reaches a deck's base a pale line a few pixels long
+can show on it. Flying through clouds works but is neither tuned nor measured. Shadows are as fine as the
 map, 64 m times the size. A layer shades only what is under the lowest one, and the panorama is
 seen from the ground. The moon does not light clouds, since there is none.
 
