@@ -1268,9 +1268,14 @@ off by default, and off it costs nothing: no pass, no memory. It needs a GPU wit
   holds each ray's light and how far it went; a hit on something that moved or is skinned is marked as
   moving, as the screen's are. The composite does not dim what rays found by ambient occlusion.
 
+- **Smooth where half size shows.** A sharp ray starts anywhere in its block of 2x2 pixels, so the edges
+  in a mirror are averaged and not stairs. What is lit by voxels in a sharp reflection reads them over a
+  disc a few voxels wide, or their cells would show. Rough surfaces share four more neighbours in the
+  resolve, and a lobe's outer tenth is left out, which would be white specks around lamps.
+
 What it does not do: hits have base color, roughness, metalness and emission, no normal maps, and
 library materials only their constant values; glass, sprites, clouds and fog are not in reflections of
-what is off screen; metal in a reflection has the voxels' or the environment's own reflection past the
+what is off screen; the terrain is not in the scene rays trace, so ground out of view shows the sky; metal in a reflection has the voxels' or the environment's own reflection past the
 last bounce. `reflect_tests` compares a mirror's picture with the same things seen directly.
 
 For a stationary stability check, run
