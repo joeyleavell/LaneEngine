@@ -207,6 +207,10 @@ Joints (ours / Jolt):
 
 - **Not equal terms:** Jolt's cross-platform determinism is off (its default, and faster); ours
   is always on. Jolt was compiled by MSVC, as its Windows builds usually are; Clang may do better.
+- **Terrain** (`terrain_3k`, 3,000 bodies rolling over hills; Jolt's side is its height field) is
+  not in the table: every run so far had other programs on more than half the processor. Best medians then: ours 14.9 ms
+  on one thread and 2.7 on 12, Jolt's 17.1 and 3.8. Mean depth 0.7 mm against 6.8; 0 bodies
+  through the ground against 3.
 - **Jolt is faster with hulls on one thread:** 1.2 times in a pile, 1.5 times in Sponza
   (`sponza_hulls`), by the median. That misses the aim of at most 1.25 times. Its slow steps are slower than ours
   (95th percentile 43 ms against 26 in Sponza), and on all threads ours is faster in both.
