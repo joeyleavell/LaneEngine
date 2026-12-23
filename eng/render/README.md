@@ -30,6 +30,7 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one Lane m
 | `shaders/clustered` | `light_cull.lane` compacts visible lights and `clusters.lane` assigns them to clusters. `common.lane` maps pixels and depths to clusters | yes, tested |
 | `shaders/ssr` | Shared Hi-Z tracing, stochastic reflections, diffuse GI and HDR filtering | yes, coordinates tested |
 | `shaders/voxels` | The off-screen scene: finding what changed, filling the grids, the distances, and `trace.lane`, the rays through them; its tests that need whole scenes are in `shaders/voxel_scenes` | yes, tested; the scenes on the CPU |
+| `reflect_tests` | Ray-traced reflections against the same things seen directly | yes, on the GPU |
 | `ray_scene`, `shaders/rays` | The scene for ray queries, only while something asks for it: acceleration structures of the loaded and skinned meshes and of the object table, and what a shader needs to trace them and read a hit's surface ([README](ray_scene/README.md)). Its tests are in `ray_tests` | yes, tested on the GPU |
 | `shaders/screen_probes` | The off-screen scene's light, gathered at a probe per 16 x 16 pixels | yes, tested |
 | `shaders/ao` | Ground-truth ambient occlusion in `gtao.lane`, its prefiltered depth levels in `depth.lane` and history accumulation in `temporal.lane` | yes, projection tested |
@@ -193,6 +194,8 @@ gi_trace        compute    one diffuse ray per 3x3 pixels, plus receiver normal 
 gi_temporal     compute    bilateral filter and temporally accumulate incoming radiance and coverage
 gi_composite    compute    joint bilateral upsample and replace the covered part of diffuse IBL
 ssr_trace       compute    one visible GGX reflection ray per 2x2 pixels through Hi-Z
+reflect_rays    compute    specular_gi ray_traced: a ray for each block ssr_trace did not answer
+reflect_shade   compute    the light on what those rays hit
 ssr_resolve     compute    four nearby hits and the radiance pyramid -> radiance, confidence and distance
 ssr_temporal    compute    reproject, reject and clip history -> filtered half-resolution reflections
 ssr_composite   compute    replace specular IBL and generate next frame's radiance pyramid
@@ -830,6 +833,7 @@ make targets again and wait for the GPU once, so it is not meant for every frame
 | Ambient occlusion | off | on | on | on |
 | Global illumination, if the scene wants it | off | off | on | on |
 | Reflections, if the scene wants them | off | on | on | on, traces run to the end |
+| Ray-traced reflections, if the scene wants them: rays a frame, up to roughness | off (nor screen space) | 196,608, 0.3 | 393,216, 0.45 | 1,048,576, 0.6, two shadow rays |
 | Contact shadows, if the scene wants them | off | 28 pixels | 60 | 124 |
 | Terrain: full detail within, far map from | 160 samples, 0.2 samples a pixel | 256, 0.28 | 512, 0.35 | 768, 0.6 |
 | Stochastic lights | off | off | off | off |
@@ -1234,6 +1238,40 @@ HDR, budget about 87 MiB at 1080p or 341 MiB at 4K before driver alignment.
   using deferred lighting's specular factor. It writes HDR and builds the next frame's RGBA16F radiance atlas
   in one dispatch with one thread per output pixel in a 16×16 tile. The first
   reduction uses luminance weights, followed by box averages through level 4. Feedback excludes fog, bloom and tone mapping.
+
+### Ray-traced reflections
+
+`Lighting.specular_gi = .ray_traced` is screen space with rays for what it misses (`reflections.lane`,
+`shaders/ssr/reflect.lane`): a mirror shows what is behind the camera, a metal room its own walls. It is
+off by default, and off it costs nothing: no pass, no memory. It needs a GPU with ray queries, and
+`Quality.allow_ray_reflections`; without either it is `.screen`. It keeps the scene for ray queries
+(`ray_scene/README.md`), whose memory and time come on top.
+
+- **Only what the screen does not answer.** A block whose march hits is done. One that the march is
+  half sure of (the fade at the screen's edge) is the screen's in half of the frames and a ray's in the
+  other half, by blue noise, so the two meet in a dither the filters even out and not in a line. Blocks
+  rougher than `Quality.reflection_roughness` trace none, and over the last 0.1 before it fewer and
+  fewer do. `Quality.reflection_rays` is the most a frame starts; past it blocks take turns, and one
+  without its turn keeps its history or takes its neighbours'.
+- **The same ray.** It has the direction the march had (`lobe_of`) and leaves the drawn surface by as
+  much as that can be off the finest mesh, which is what rays meet: `Culling.lod_error_px` at that
+  distance, outward and toward the eye, where nothing is in the way. If it ends at a place that is on
+  the screen after all, the block becomes a hit of the screen's: that light is exact.
+- **Hits are lit** (`reflect_shade`) with emission, the sun and the lamps, one ray for the sun's shadow
+  and `Quality.reflection_lamps` for those of the lamps (picked by how much light they give; lamps
+  without shadows are all added). Past 24 lamps the hits look them up in nested grids around the camera
+  (`reflect_lamps`). The light from all around is the voxels' with `diffuse_gi` `.voxel`, and else the
+  environment's, which does not know walls. A mirror in a mirror is followed `Quality.reflection_bounces`
+  times.
+- **The filters are screen space's**, as kernels of their own (`resolve_rays`, `temporal_rays`,
+  `composite_rays`: the same code with `comptime` branches, so `.screen` is unchanged). `ssr_rays`
+  holds each ray's light and how far it went; a hit on something that moved or is skinned is marked as
+  moving, as the screen's are. The composite does not dim what rays found by ambient occlusion.
+
+What it does not do: hits have base color, roughness, metalness and emission, no normal maps, and
+library materials only their constant values; glass, sprites, clouds and fog are not in reflections of
+what is off screen; metal in a reflection has the voxels' or the environment's own reflection past the
+last bounce. `reflect_tests` compares a mirror's picture with the same things seen directly.
 
 For a stationary stability check, run
 `lane-out/sponza/sponza.exe --showroom --noise --view 0 --frames 32`.

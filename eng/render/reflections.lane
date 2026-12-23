@@ -1,0 +1,417 @@
+// Ray-traced reflections (Lighting.specular_gi .ray_traced, shaders/ssr/reflect.lane): what the
+// screen-space ones (ssr.lane) miss is asked of the scene for ray queries (rays.lane). They keep
+// that pass's images, history and filters, and add two passes of their own, an image and a buffer:
+// made the first time a scene asks for them, and given back with the first frame that does not.
+
+import std.gpu;
+import eng.render.data;
+import eng.render.frame;
+import eng.render.ray_scene;
+import eng.render.shaders.common;
+import eng.render.shaders.ssr;
+
+struct Reflections
+{
+    ready: bool,           // the pipelines
+    failed: bool,
+    made: bool,            // the image and the buffers
+    rays: u32,             // those have room for
+    work: gpu.Buffer,      // the frame's lists (ssr.reflect_words)
+    frames: gpu.Buffer,    // host-written: an ssr.ReflectFrame per slot
+    begin: gpu.Pipeline,
+    lamps: gpu.Pipeline,
+    trace: gpu.Pipeline,   // ssr.lane's passes, for their rays
+    shoot: gpu.Pipeline,
+    shade: gpu.Pipeline,
+    resolve: gpu.Pipeline,
+    temporal: gpu.Pipeline,
+    composite: gpu.Pipeline,
+}
+
+const REFLECT_SLOT: u64 = 256;
+const LAMP_CELL: f32 = 4.0;   // the smallest cells' side; each level's are four times the last's
+
+fn make_reflect_pipeline(r: *Renderer, code: []const u32, info: gpu.KernelInfo) -> gpu.Pipeline
+{
+    let (pipeline, e) = gpu.create_compute_pipeline(r.dev, { code = code, info = info, .. });
+    if (!ok(r.dev, e, "ray-traced reflections")) { r.reflect.failed = true; }
+    return pipeline;
+}
+
+fn make_reflect_pipelines(r: *Renderer) -> bool
+{
+    let k = &r.reflect;
+    k.begin = make_reflect_pipeline(
+        r,
+        gpu.spirv(ssr.reflect_begin),
+        gpu.kernel_info(ssr.reflect_begin),
+    );
+    k.lamps = make_reflect_pipeline(
+        r,
+        gpu.spirv(ssr.reflect_lamps),
+        gpu.kernel_info(ssr.reflect_lamps),
+    );
+    k.trace = make_reflect_pipeline(r, gpu.spirv(ssr.trace_rays), gpu.kernel_info(ssr.trace_rays));
+    k.shoot = make_reflect_pipeline(
+        r,
+        gpu.spirv(ssr.reflect_rays),
+        gpu.kernel_info(ssr.reflect_rays),
+    );
+    k.shade = make_reflect_pipeline(
+        r,
+        gpu.spirv(ssr.reflect_shade),
+        gpu.kernel_info(ssr.reflect_shade),
+    );
+    k.resolve = make_reflect_pipeline(
+        r,
+        gpu.spirv(ssr.resolve_rays),
+        gpu.kernel_info(ssr.resolve_rays),
+    );
+    k.temporal = make_reflect_pipeline(
+        r,
+        gpu.spirv(ssr.temporal_rays),
+        gpu.kernel_info(ssr.temporal_rays),
+    );
+    k.composite = make_reflect_pipeline(
+        r,
+        gpu.spirv(ssr.composite_rays),
+        gpu.kernel_info(ssr.composite_rays),
+    );
+    k.ready = !k.failed;
+    return k.ready;
+}
+
+fn make_reflect_memory(r: *Renderer) -> bool
+{
+    static_assert(size_of(ssr.ReflectFrame) <= REFLECT_SLOT, "a slot holds it");
+    let k = &r.reflect;
+    let rays = r.lighting.reflection_rays;
+    let (work, e1) = gpu.create_buffer(
+        r.dev,
+        {
+            size = u64(ssr.reflect_words(rays)) * 4,
+            usage = { storage = 1, indirect = 1, copy_dst = 1, .. },
+            name = "reflection rays",
+            ..
+        },
+    );
+    if (!ok(r.dev, e1, "reflection rays")) { return false; }
+    let (frames, e2) = gpu.create_buffer(
+        r.dev,
+        {
+            size = u64(data.FRAMES) * REFLECT_SLOT,
+            usage = { storage = 1, .. },
+            memory = .upload,
+            name = "reflection settings",
+            ..
+        },
+    );
+    if (!ok(r.dev, e2, "reflection settings")) { gpu.destroy_buffer(r.dev, work); return false; }
+    let (image, e3) = gpu.create_image(
+        r.dev,
+        {
+            format = .rgba16_float,
+            usage = { sampled = 1, storage = 1, .. },
+            width = (r.width + 1) / 2,
+            height = (r.height + 1) / 2,
+            name = "reflection rays",
+            ..
+        },
+    );
+    if (!ok(r.dev, e3, "reflection rays"))
+    {
+        gpu.destroy_buffer(r.dev, work);
+        gpu.destroy_buffer(r.dev, frames);
+        return false;
+    }
+    let at = u32(bitcast(u8, frame.Res.ssr_rays));
+    r.targets[at] = image;
+    r.image_layout[at] = .discard;
+    k.work = work;
+    k.frames = frames;
+    k.rays = rays;
+    k.made = true;
+    return true;
+}
+
+// The memory, where no frame in flight has it.
+fn release_reflections(r: *Renderer)
+{
+    let k = &r.reflect;
+    if (!k.made) { return; }
+    let at = u32(bitcast(u8, frame.Res.ssr_rays));
+    gpu.destroy_image(r.dev, r.targets[at]);
+    r.image_layout[at] = .discard;
+    gpu.destroy_buffer(r.dev, k.work);
+    gpu.destroy_buffer(r.dev, k.frames);
+    k.made = false;
+}
+
+// Whether the scene wants them of this frame (rays.lane keeps the scene for ray queries then).
+fn wants_reflection_rays(r: *Renderer) -> bool
+{
+    return r.lit
+        && r.has_scene
+        && r.lighting.ssr
+        && r.lighting.ray_reflections
+        && bounces(r)
+        && has_ray_queries(r)
+        && !r.reflect.failed;
+}
+
+// Whether this frame has them, with what they take made. `rays`: it has the scene for them.
+fn ensure_reflections(r: *Renderer, rays: bool) -> bool
+{
+    let k = &r.reflect;
+    if (!rays || !wants_reflection_rays(r))
+    {
+        if (k.made && wait(r, r.submitted)) { release_reflections(r); }
+        return false;
+    }
+    // Rays pass through meshes that are not in the scene yet: the first frames go without, or
+    // rooms would flash with sky. Once on they stay, and what is loaded later appears in them.
+    if (!r.graph_cfg.ray_reflections && r.rays.scene.stats.waiting > 0) { return false; }
+    if (!k.ready && !make_reflect_pipelines(r)) { return false; }
+    if (k.made && k.rays != r.lighting.reflection_rays && wait(r, r.submitted))
+    {
+        release_reflections(r);
+    }
+    if (!k.made && !make_reflect_memory(r)) { k.failed = true; return false; }
+    return true;
+}
+
+// The GPU memory they hold now, in bytes, beside the scene's own (ray_scene_bytes).
+pub fn reflection_bytes(r: *const Renderer) -> u64
+{
+    if (!r.reflect.made) { return 0; }
+    return r.reflect.work.size
+        + r.reflect.frames.size
+        + u64((r.width + 1) / 2) * u64((r.height + 1) / 2) * 8;
+}
+
+fn reflect_frame(r: *Renderer) -> gpu.Buffer
+{
+    return gpu.range(r.reflect.frames, u64(slot(r)) * REFLECT_SLOT, REFLECT_SLOT);
+}
+
+fn write_reflections(r: *Renderer, view: data.View)
+{
+    let l = &r.lighting;
+    let pixel = 2.0 / max(f32(r.height) * common.view_rows(view.view_proj).fy, 1.0e-6);
+    let lod = select(r.culling.lod, r.culling.lod_error_px, 0.0);
+    var f = ssr.ReflectFrame{
+        max_rays = r.reflect.rays,
+        rough_from = max(l.reflection_roughness - 0.1, 0.0),
+        rough_to = l.reflection_roughness,
+        pixel = pixel,
+        slack = pixel * (lod + 0.25),
+        lamps = l.reflection_lamps,
+        listed = select(r.light_count > ssr.LAMPS_UNLISTED, u32(1), u32(0)),
+        voxels = select(r.graph_cfg.voxel_gi, u32(1), u32(0)),
+        bounces = l.reflection_bounces,
+        voxel_from = select(r.graph_cfg.voxels, r.voxels.window.finest, u32(0)),
+        turn = f32(r.frame / 32 % 1024) * 0.618034,
+        ..
+    };
+    var side = LAMP_CELL;
+    for (k in 0..ssr.LAMP_LEVELS)
+    {
+        // (on the cells' own corners, so that a moving camera changes no cell)
+        let middle = floor(view.camera_pos.xyz / side + 0.5) * side;
+        f.cells[k] = f32x4(middle - side * f32(ssr.LAMP_SIDE / 2), side);
+        side *= 4.0;
+    }
+    gpu.values(r.dev, reflect_frame(r), ssr.ReflectFrame)[0] = f;
+}
+
+// What one dispatch wrote, for the next: as data and as its arguments.
+fn reflect_barrier(r: *Renderer, cmd: gpu.CommandBuffer, from: gpu.Stages, wrote: gpu.Access)
+{
+    gpu.barrier(
+        r.dev,
+        cmd,
+        [
+            {
+                src_stages = from,
+                src_access = wrote,
+                dst_stages = { compute_shader = 1, draw_indirect = 1, copy = 1, .. },
+                dst_access = {
+                    storage_read = 1,
+                    storage_write = 1,
+                    indirect_read = 1,
+                    copy_write = 1,
+                    ..
+                },
+            },
+        ],
+        [],
+    );
+}
+
+fn reflect_depth(r: *Renderer) -> tex2d<f32>
+{
+    return bitcast(tex2d<f32>, gpu.texture(target(r, .depth)));
+}
+
+// Pass ssr_trace, with rays: the lists emptied, the lamps by place, then the screen's trace.
+fn record_reflect_trace(
+    r: *Renderer,
+    cmd: gpu.CommandBuffer,
+    lights: gpu.Buffer,
+    header: gpu.Buffer,
+)
+{
+    let k = &r.reflect;
+    let dev = r.dev;
+    let compute = gpu.Stages{ compute_shader = 1, .. };
+    let listed = r.light_count > ssr.LAMPS_UNLISTED;
+    // (the last frame's dispatches read the arguments and the lists)
+    reflect_barrier(
+        r,
+        cmd,
+        { compute_shader = 1, draw_indirect = 1, .. },
+        { storage_write = 1, .. },
+    );
+    if (listed)
+    {
+        let lists = gpu.range(k.work, u64(ssr.LAMPS_AT) * 4, u64(ssr.RAYS_AT - ssr.LAMPS_AT) * 4);
+        gpu.fill_buffer(dev, cmd, lists, 0);
+        reflect_barrier(r, cmd, { copy = 1, .. }, { copy_write = 1, .. });
+        gpu.bind_pipeline(dev, cmd, k.lamps);
+        var push = gpu.push_constants(
+            ssr.reflect_lamps,
+            reflect_frame(r),
+            r.tables.lights,
+            k.work,
+            r.light_count,
+            trunc(u32, r.frame),
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch(dev, cmd, (r.light_count + 63) / 64, 1, 1);
+    }
+    gpu.bind_pipeline(dev, cmd, k.begin);
+    var clear = gpu.push_constants(ssr.reflect_begin, k.work);
+    gpu.push(dev, cmd, clear[..]);
+    gpu.dispatch(dev, cmd, 1, 1, 1);
+    reflect_barrier(r, cmd, compute, { storage_write = 1, .. });
+    gpu.bind_pipeline(dev, cmd, k.trace);
+    var push = gpu.push_constants(
+        ssr.trace_rays,
+        lights,
+        header,
+        reflect_frame(r),
+        k.work,
+        reflect_depth(r),
+        bitcast(tex2d<f32x2>, gpu.texture(target(r, .normal))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .albedo))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .material))),
+        bitcast(tex2d<f32>, gpu.texture(target(r, .hiz))),
+        bitcast(tex2d<f32>, gpu.texture(r.stbn)),
+        ssr_control(r),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .ssr_hits))),
+    );
+    gpu.push(dev, cmd, push[..]);
+    gpu.dispatch(dev, cmd, (r.width + 15) / 16, (r.height + 15) / 16, 1);
+}
+
+fn record_reflect_rays(r: *Renderer, cmd: gpu.CommandBuffer, lights: gpu.Buffer, header: gpu.Buffer)
+{
+    let k = &r.reflect;
+    let dev = r.dev;
+    reflect_barrier(r, cmd, { compute_shader = 1, .. }, { storage_write = 1, .. });
+    gpu.bind_pipeline(dev, cmd, k.shoot);
+    var push = gpu.push_constants(
+        ssr.reflect_rays,
+        ray_tables(r),
+        lights,
+        header,
+        reflect_frame(r),
+        k.work,
+        reflect_depth(r),
+        bitcast(tex2d<f32x2>, gpu.texture(target(r, .normal))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .albedo))),
+        bitcast(tex2d<f32x4>, gpu.texture(probe_image(r))),
+        bitcast(tex2d<f32>, gpu.texture(r.stbn)),
+        bitcast(sampler, r.linear_clamp),
+        ssr_control(r),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .ssr_hits))),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .ssr_rays))),
+    );
+    gpu.push(dev, cmd, push[..]);
+    gpu.dispatch_indirect(dev, cmd, gpu.range(k.work, u64(ssr.RAYS_ARGS) * 4, 12));
+}
+
+fn record_reflect_shade(
+    r: *Renderer,
+    cmd: gpu.CommandBuffer,
+    lights: gpu.Buffer,
+    header: gpu.Buffer,
+)
+{
+    let k = &r.reflect;
+    let dev = r.dev;
+    reflect_barrier(r, cmd, { compute_shader = 1, .. }, { storage_write = 1, .. });
+    // Without the voxels the shader does not read these: any buffer will do.
+    var grids = lights;
+    var still = lights;
+    var moving = lights;
+    var kept = lights;
+    if (r.graph_cfg.voxel_gi)
+    {
+        grids = voxel_frame_range(r, slot(r));
+        still = voxel_grid(r, false);
+        moving = voxel_grid(r, true);
+        kept = r.voxels.light;
+    }
+    gpu.bind_pipeline(dev, cmd, k.shade);
+    var push = gpu.push_constants(
+        ssr.reflect_shade,
+        ray_tables(r),
+        lights,
+        header,
+        reflect_frame(r),
+        k.work,
+        r.tables.lights,
+        grids,
+        still,
+        moving,
+        kept,
+        reflect_depth(r),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .albedo))),
+        bitcast(tex2d<f32x4>, gpu.texture(probe_image(r))),
+        bitcast(tex2d<f32>, gpu.texture(r.stbn)),
+        bitcast(sampler, r.linear_clamp),
+        ssr_control(r),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .ssr_hits))),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .ssr_rays))),
+    );
+    gpu.push(dev, cmd, push[..]);
+    gpu.dispatch_indirect(dev, cmd, gpu.range(k.work, u64(ssr.HITS_ARGS) * 4, 12));
+}
+
+fn record_reflect_resolve(r: *Renderer, cmd: gpu.CommandBuffer, lights: gpu.Buffer)
+{
+    gpu.bind_pipeline(r.dev, cmd, r.reflect.resolve);
+    var push = gpu.push_constants(
+        ssr.resolve_rays,
+        lights,
+        reflect_depth(r),
+        bitcast(tex2d<f32x2>, gpu.texture(target(r, .normal))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .albedo))),
+        bitcast(tex2d<f32x2>, gpu.texture(target(r, .velocity))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .ssr_hits))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .ssr_rays))),
+        bitcast(
+            tex2d<f32x4>,
+            gpu.texture(target(r, select(r.graph_cfg.ssgi, frame.Res.gi_lit, frame.Res.ssr_scene))),
+        ),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .radiance_previous))),
+        bitcast(tex2d<f32>, gpu.texture(r.stbn)),
+        bitcast(sampler, r.linear_clamp),
+        ssr_control(r),
+        bitcast(rwtex2d<f32>, gpu.texture(target(r, .ssr_length))),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .ssr_raw))),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, (r.width + 15) / 16, (r.height + 15) / 16, 1);
+}

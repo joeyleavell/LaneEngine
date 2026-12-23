@@ -13,8 +13,8 @@ lane build --target sponza
 
 The sample animates the sphere named **Travelling copper** across the gap between
 the rows every eight seconds. The editor shows its authored pose. Press **P** to
-pause object motion, **1–6** to hold a camera, **Space** to fly, **R** to toggle
-SSR, **C** to switch radiance sources, and **F1** for pass timings.
+pause object motion, **1–6** to hold a camera, **Space** to fly, **R** to go
+through no reflections, screen space and ray traced, **C** to switch radiance sources, and **F1** for pass timings.
 
 | Key | Shot index | What to inspect |
 | --- | --- | --- |
@@ -36,9 +36,25 @@ hit visible geometry, so the mirrors also expose missing off-screen detail.
 .\lane-out\sponza\sponza.exe --showroom --view 0 --shot gallery.ppm
 ```
 
+## The mirror room
+
+`scenes/mirrors.lscene` is made for ray-traced reflections (Render Settings >
+Global Illumination > Specular method > **Ray Traced**; it needs a GPU with ray
+queries). The mirrors, the chrome ball and the metal wall show the mosaic, the
+neon rings and the columns behind the camera, which screen space cannot. Open it
+in the editor, or in the viewer, where **R** goes through the three methods:
+
+```powershell
+.\lane-out\sponza\sponza.exe --showroom --scene scenes/mirrors.lscene
+```
+
+`--rt`, `--ssr` and `--no-ssr` pick a method for any scene of the viewer, in
+`--bench` and `--shot` too: `--showroom --rt` is the gallery with rays.
+
 The viewer reads the scene's SSR settings unless overridden. Add `--4k` for
 3840x2160 or `--ssr-lanes 0` to disable the occupancy cutoff.
 
 [build_gallery.py](build_gallery.py) uses only Python's standard library.
-Running it overwrites both the shared GLB and the editable scene. Save custom
+Running it overwrites both the shared GLB and the editable scene; with
+`--mirrors` it writes the mirror room instead. Save custom
 variations under a different name before regenerating.

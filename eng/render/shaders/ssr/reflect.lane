@@ -1,0 +1,993 @@
+// Ray-traced reflections (Lighting.specular_gi .ray_traced; eng.render's reflections.lane): rays
+// through the scene (shaders/rays) for the blocks whose reflection is not on the screen. Four
+// steps, the first and the last as without them, but for their variants with `rays`:
+//
+//   trace_rays      the screen-space trace; a block it does not answer goes on a list
+//   reflect_rays    a ray for each on the list. It may still end on the screen (behind what stopped
+//                   the march, or under its thickness): then it is a hit of the screen's like any
+//                   other. Past everything it brings the sky; the rest go on a second list
+//   reflect_shade   what those hit, lit: the sun and the lamps with rays for their shadows,
+//                   emission, and the light from all around
+//   resolve_rays, temporal_rays, composite_rays
+//
+// ssr_hits holds either kind, by its w: over 0, the screen's (a pixel, the ray's pdf, how sure);
+// RAY, a ray's (its direction, its pdf; ssr_rays has the light it found and how far it went);
+// NOTHING, a block with no ray in this frame, which says nothing; 0, what no one looks for: the
+// environment's.
+
+import std.gpu;
+import eng.render.data;
+import eng.render.shaders.cloud_shadow;
+import eng.render.shaders.common;
+import eng.render.shaders.deferred;
+import eng.render.shaders.rays;
+import eng.render.shaders.voxels;
+
+const RAY: f32 = -1.0;
+const NOTHING: f32 = -2.0;
+const SKY_FAR: f32 = 2000.0;   // how far away the sky's reflection is taken to be
+
+// What the host says of a frame's rays.
+pub struct ReflectFrame
+{
+    max_rays: u32,   // in a frame; more wait for their turn
+    // rougher surfaces than `rough_to` trace none, those smoother than `rough_from` always
+    rough_from: f32,
+    rough_to: f32,
+    pixel: f32,                  // how wide a pixel is, at a distance of 1
+    slack: f32,                  // how far off a drawn surface can be from the finest one, there
+    lamps: u32,                  // how many of the lamps with shadows a hit asks about
+    listed: u32,   // 1: lamps are looked up by place (reflect_lamps); 0: a hit looks at all
+    voxels: u32,   // 1: the voxels have the light from around, as the frame's diffuse does
+    bounces: u32,                // what a reflected mirror shows is looked for this many times
+    voxel_from: u32,             // the finest voxels that are lit
+    turn: f32,                   // shifts the noise, whose frames repeat after 32
+    _pad: u32,
+    cells: [LAMP_LEVELS]f32x4,   // xyz: where a level's cells begin; w: a cell's side
+}
+
+// The work buffer's words: two of dispatch_indirect's arguments, the counts, then the lists.
+pub const RAYS_ARGS: u32 = 0;
+pub const HITS_ARGS: u32 = 4;
+const RAY_COUNT: u32 = 8;
+const HIT_COUNT: u32 = 9;
+const WANTED: u32 = 10;        // blocks that wanted a ray in this frame,
+const WANTED_LAST: u32 = 11;   // and in the last
+pub const LAMPS_AT: u32 = 16;
+pub const RAYS_AT: u32 = LAMPS_AT + LAMP_LEVELS * LAMP_CELLS * LAMP_ROOM;
+const HIT_WORDS: u32 = 5;
+
+pub fn reflect_words(max_rays: u32) -> u32 { return RAYS_AT + max_rays * (1 + HIT_WORDS); }
+
+// Lamps by place: nested cubes of cells around the camera, each with how many reach it and up to
+// LAMP_ROOM - 1 of them.
+pub const LAMP_LEVELS: u32 = 3;
+pub const LAMP_SIDE: u32 = 16;
+const LAMP_CELLS: u32 = LAMP_SIDE * LAMP_SIDE * LAMP_SIDE;
+const LAMP_ROOM: u32 = 32;
+pub const LAMPS_UNLISTED: u32 = 24;   // as many are looked at without lists
+
+// The ray a block reflects along in this frame. It leaves from anywhere in the block, not always
+// from the middle of its pixel: over the frames edges in mirrors are smooth.
+struct Lobe
+{
+    at: f32x2,     // where on the screen, in pixels
+    away: f32x3,   // from the eye to there, 1 deep
+    z: f32,        // how deep that is
+    n: f32x3,
+    dir: f32x3,
+    pdf: f32,
+}
+
+spmd fn lobe_of(
+    l: uniform *const data.LightingHeader,
+    b: varying u32x2,
+    p: varying u32x2,
+    d: varying f32,
+    rough: varying f32,
+    normal: uniform tex2d<f32x2>,
+    stbn: uniform tex2d<f32>,
+    control: uniform u32,
+) -> varying Lobe
+{
+    let n = data.unfold_normal(load(normal, p));
+    // Along the surface's plane, where it is not seen too much from the side.
+    let shift = f32x2(noise(stbn, control, b, 17, 9), noise(stbn, control, b, 6, 27)) * 1.5 - 0.75;
+    let still = common.ray(l, center(p));
+    let moved = common.ray(l, center(p) + shift);
+    let scale = dot(still, n) / min(dot(moved, n), -1.0e-6);
+    let flat = abs(scale - 1.0) < 0.02;
+    let away = select(flat, moved, still);
+    let v = -normalize(away);
+    // (without the last tenth of the lobe, its long thin tail: what bright thing a ray finds there
+    // stays as a speck)
+    let u = noise(stbn, control, b, 0, 0) * 0.9;
+    let w = noise(stbn, control, b, 13, 19);
+    let a = rough * rough;
+    let m = select(rough <= 0.05, n, sample_ggx(n, v, a, u, w));
+    let nv = max(dot(n, v), 0.001);
+    return {
+        at = center(p) + select(flat, shift, f32x2(0.0)),
+        away = away,
+        z = l.camera.w / d * select(flat, scale, 1.0),
+        n = n,
+        dir = m * (2.0 * dot(m, v)) - v,
+        pdf = min(
+            distribution(dot(n, m), a) / (2.0 * (nv + sqrt(a * a + (1.0 - a * a) * nv * nv))),
+            65000.0,
+        ),
+    };
+}
+
+spmd fn noise(
+    stbn: uniform tex2d<f32>,
+    control: uniform u32,
+    b: varying u32x2,
+    x: uniform u32,
+    y: uniform u32,
+) -> varying f32
+{
+    return load(stbn, u32x2((b.x + x) & 31, (control & 31) * 32 + ((b.y + y) & 31)));
+}
+
+spmd fn pack_block(b: varying u32x2) -> varying u32 { return b.x | (b.y << 16); }
+spmd fn unpack_block(w: varying u32) -> varying u32x2 { return u32x2(w & 0xFFFF, w >> 16); }
+
+// The share of the blocks this rough that rays answer for.
+spmd fn ray_share(f: uniform *const ReflectFrame, rough: varying f32) -> varying f32
+{
+    return clamp((f.rough_to - rough) / max(f.rough_to - f.rough_from, 1.0e-4), 0.0, 1.0);
+}
+
+// `ray_delta` from where the ray leaves.
+spmd fn step_of(
+    l: uniform *const data.LightingHeader,
+    h: uniform *const data.FrameHeader,
+    ray: varying Lobe,
+) -> varying f32x3
+{
+    let to = h.view.view_proj * f32x4(ray.dir, 0.0);
+    let size = f32x2(f32(l.size.x), f32(l.size.y));
+    let xy = to.xy * (size * 0.5) - (ray.at - l.jitter.xy - size * 0.5) * to.w;
+    return f32x3(xy, -l.camera.w / ray.z * to.w) / max(max(abs(xy.x), abs(xy.y)), 1.0e-5);
+}
+
+// Before a frame's trace: empty lists.
+pub kernel reflect_begin(work: *u32) grid(1) group(32)
+{
+    let w = slice(work, 16);
+    if (global_id.x == 0)
+    {
+        let wanted = w[WANTED];
+        w[WANTED_LAST] = wanted;
+        for (i in 0..WANTED + 1) { w[i] = 0; }
+        w[RAYS_ARGS + 1] = 1;
+        w[RAYS_ARGS + 2] = 1;
+        w[HITS_ARGS + 1] = 1;
+        w[HITS_ARGS + 2] = 1;
+    }
+}
+
+// Each lamp into the cells it reaches (their counts were cleared). Where more reach a cell than it
+// has room for it keeps some of them by chance, and they stand for the rest.
+pub kernel reflect_lamps(
+    frame: *const ReflectFrame,
+    lights: *const data.Light,
+    work: *u32,
+    count: u32,
+    seed: u32,
+) grid(1) group(64)
+{
+    let row = global_id.x;
+    if (row < count)
+    {
+        let lamp = slice(lights, count)[row];
+        if (lamp.info.visible == 1 && lamp.pos_radius.w > 0.0)
+        {
+            let cells = slice(work, RAYS_AT);
+            for (level in 0..LAMP_LEVELS)
+            {
+                let g = frame.cells[level];
+                let side = f32(LAMP_SIDE);
+                let at = (lamp.pos_radius.xyz - g.xyz) / g.w;
+                let r = lamp.pos_radius.w / g.w;
+                let lo = clamp(floor(at - r), f32x3(0.0), f32x3(side));
+                let hi = clamp(floor(at + r) + 1.0, f32x3(0.0), f32x3(side));
+                var z = lo.z;
+                while (z < hi.z)
+                {
+                    var y = lo.y;
+                    while (y < hi.y)
+                    {
+                        var x = lo.x;
+                        while (x < hi.x)
+                        {
+                            let c = f32x3(x, y, z);
+                            let off = at - clamp(at, c, c + 1.0);
+                            if (dot(off, off) < r * r)
+                            {
+                                let cell = level * LAMP_CELLS
+                                    + (u32(z) * LAMP_SIDE + u32(y)) * LAMP_SIDE
+                                    + u32(x);
+                                let base = LAMPS_AT + cell * LAMP_ROOM;
+                                let k = atomic_add(&cells[base], u32(1));
+                                var to = k;
+                                if (k >= LAMP_ROOM - 1) { to = mix3(row, cell, seed) % (k + 1); }
+                                if (to < LAMP_ROOM - 1) { scatter(cells, base + 1 + to, row); }
+                            }
+                            x += 1.0;
+                        }
+                        y += 1.0;
+                    }
+                    z += 1.0;
+                }
+            }
+        }
+    }
+}
+
+spmd fn mix3(a: varying u32, b: varying u32, c: varying u32) -> varying u32
+{
+    var h = a * 0x9E3779B1 ^ b * 0x85EBCA77 ^ c * 0xC2B2AE3D;
+    h = (h ^ (h >> 15)) * 0x2C1B3C6D;
+    h = (h ^ (h >> 12)) * 0x297A2D39;
+    return h ^ (h >> 15);
+}
+
+// The screen-space trace (`trace`), and a list of the blocks it does not answer. What it is only
+// half sure of it answers for half of the blocks: the edge of what the screen has is a dither that
+// the filters even out, not a line.
+pub kernel trace_rays(
+    l: *const data.LightingHeader,
+    h: *const data.FrameHeader,
+    frame: *const ReflectFrame,
+    work: *u32,
+    depth: tex2d<f32>,
+    normal: tex2d<f32x2>,
+    albedo: tex2d<f32x4>,
+    material: tex2d<f32x4>,
+    hiz: tex2d<f32>,
+    stbn: tex2d<f32>,
+    control: u32,
+    ssr_hits: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let b = u32x2(group_id.x, group_id.y) * 8 + u32x2(local_id.x & 7, local_id.x >> 3);
+    if (b.x * 2 >= l.size.x || b.y * 2 >= l.size.y) { return; }
+    let p = block_pixel(b, l.size);
+    let d = load(depth, p);
+    let rough = max(load(albedo, p).w, 0.04);
+    var result = f32x4(0.0);
+    var want = false;
+    var turn = 0.0;
+    let active = d > 0.0 && rough < 0.6 && load(material, p).x < 0.5;
+    if (any(active))
+    {
+        if (active)
+        {
+            let ray = lobe_of(l, b, p, d, rough, normal, stbn, control);
+            let whole = noise(stbn, control, b, 7, 23) < ray_share(frame, rough);
+            if (dot(ray.n, ray.dir) > 0.0)
+            {
+                let hit = march(
+                    l,
+                    depth,
+                    hiz,
+                    normal,
+                    f32x3(ray.at, l.camera.w / ray.z),
+                    step_of(l, h, ray),
+                    ray.dir,
+                    rough,
+                    control,
+                );
+                let hp = u32x2(u32(max(0.0, hit.x)), u32(max(0.0, hit.y)));
+                var sure = hit.z;
+                if (whole)
+                {
+                    let chance = noise(stbn, control, b, 29, 5);
+                    want = chance >= sure;
+                    turn = (chance - sure) / max(1.0 - sure, 1.0e-4);
+                    sure = select(want, NOTHING, 1.0);
+                }
+                result = f32x4(pack_pixel(hp.x), pack_pixel(hp.y), ray.pdf, sure);
+            }
+            else if (whole)
+            {
+                result.w = NOTHING;   // (into the surface, which gives such a ray no weight)
+            }
+        }
+    }
+    if (any(want))
+    {
+        let w = slice(work, RAYS_AT + frame.max_rays);
+        // Past the most a frame may trace, each block has its turn in some of the frames.
+        let share = f32(frame.max_rays) * 0.98 / max(f32(w[WANTED_LAST]), 1.0);
+        if (want)
+        {
+            atomic_add(&w[WANTED], u32(1));
+            if (turn < share)
+            {
+                let i = atomic_add(&w[RAY_COUNT], u32(1));
+                if (i < frame.max_rays)
+                {
+                    scatter(w, RAYS_AT + i, pack_block(b));
+                    atomic_max(&w[RAYS_ARGS], i / 64 + 1);
+                }
+            }
+        }
+    }
+    write_color(ssr_hits, b, result);
+}
+
+// The side of the drawn surface the eye is on: from the depths around the pixel, or, where those
+// are other surfaces', its shading normal.
+spmd fn face_at(
+    l: uniform *const data.LightingHeader,
+    p: varying u32x2,
+    d: varying f32,
+    at: varying f32x3,
+    n: varying f32x3,
+    depth: uniform tex2d<f32>,
+) -> varying f32x3
+{
+    let last = l.size - 1;
+    let left = u32x2(max(p.x, 1) - 1, p.y);
+    let right = u32x2(min(p.x + 1, last.x), p.y);
+    let up = u32x2(p.x, max(p.y, 1) - 1);
+    let down = u32x2(p.x, min(p.y + 1, last.y));
+    let dl = load(depth, left);
+    let dr = load(depth, right);
+    let du = load(depth, up);
+    let dd = load(depth, down);
+    let use_l = p.x > 0 && (p.x == last.x || abs(dl - d) < abs(dr - d));
+    let use_u = p.y > 0 && (p.y == last.y || abs(du - d) < abs(dd - d));
+    let qx = select(use_l, left, right);
+    let qy = select(use_u, up, down);
+    let dx = max(select(use_l, dl, dr), 1.0e-12);
+    let dy = max(select(use_u, du, dd), 1.0e-12);
+    let ex = common.ray(l, center(qx)) * (l.camera.w / dx) - at;
+    let ey = common.ray(l, center(qy)) * (l.camera.w / dy) - at;
+    let g = cross(ex, ey);
+    let size = length(g);
+    let face = g * (select(dot(g, at) > 0.0, -1.0, 1.0) / max(size, 1.0e-30));
+    return select(size > 1.0e-20 && dot(face, n) > 0.4, face, n);
+}
+
+pub kernel reflect_rays(
+    scene: *const rays.Tables,
+    l: *const data.LightingHeader,
+    h: *const data.FrameHeader,
+    frame: *const ReflectFrame,
+    work: *u32,
+    depth: tex2d<f32>,
+    normal: tex2d<f32x2>,
+    albedo: tex2d<f32x4>,
+    env: tex2d<f32x4>,
+    stbn: tex2d<f32>,
+    smp: sampler,
+    control: u32,
+    ssr_hits: rwtex2d<f32x4>,
+    ssr_rays: rwtex2d<f32x4>,
+) grid(1) group(64)
+{
+    let w = slice(work, reflect_length(frame.max_rays));
+    let i = global_id.x;
+    if (i < min(w[RAY_COUNT], frame.max_rays))
+    {
+        let b = unpack_block(gather(w, RAYS_AT + i));
+        let p = block_pixel(b, l.size);
+        let d = max(load(depth, p), 1.0e-12);
+        let rough = max(load(albedo, p).w, 0.04);
+        let ray = lobe_of(l, b, p, d, rough, normal, stbn, control);
+        let z = ray.z;
+        let at = ray.away * z;
+        let middle = common.ray(l, center(p)) * (l.camera.w / d);
+        let face = face_at(l, p, d, middle, ray.n, depth);
+        // A normal map or a coarse mesh's smooth normal can send a ray into its own surface.
+        let dir = normalize(ray.dir + face * max(0.01 - dot(ray.dir, face), 0.0));
+        // Rays meet the finest mesh, but what is drawn may be a coarser one, up to `slack` off it:
+        // they start that far out, and as far toward the eye, where nothing can be in the way.
+        let out = z * frame.slack;
+        let from = rays.leave(l.camera.xyz + at + face * out - normalize(ray.away) * out, face);
+        let t = rays.tables(scene);
+        let hit = rays.closest(t, rays.ray(from, dir, rays.SOLID));
+        var found = f32x4(data.fold_normal(dir), ray.pdf, RAY);
+        var light = f32x4(0.0);
+        var off = false;
+        if (hit.hit)
+        {
+            let to = from + dir * hit.distance;
+            let seen = on_screen(l, h, to, dir, depth, normal);
+            // (as sure at the screen's edge as the march is)
+            off = seen.z <= noise(stbn, control, b, 3, 11);
+            if (!off)
+            {
+                let q = pixel_at(seen.xy, l.size);
+                found = f32x4(pack_pixel(q.x), pack_pixel(q.y), ray.pdf, 1.0);
+            }
+        }
+        else
+        {
+            light = f32x4(sky_light(l, env, smp, dir, rough * 2.0), SKY_FAR);
+        }
+        if (off)
+        {
+            let k = atomic_add(&w[HIT_COUNT], u32(1));
+            let to = RAYS_AT + frame.max_rays + k * HIT_WORDS;
+            let y = u32(round(clamp(hit.barycentrics.x, 0.0, 1.0) * 65535.0));
+            let x = u32(round(clamp(hit.barycentrics.y, 0.0, 1.0) * 65535.0));
+            scatter(w, to, pack_block(b));
+            scatter(w, to + 1, hit.id | select(hit.front, u32(0x80000000), u32(0)));
+            scatter(w, to + 2, hit.triangle);
+            scatter(w, to + 3, y | (x << 16));
+            scatter(w, to + 4, bitcast(u32, hit.distance));
+            atomic_max(&w[HITS_ARGS], k / 64 + 1);
+        }
+        write_color(ssr_hits, b, found);
+        write_color(ssr_rays, b, light);
+    }
+}
+
+spmd fn reflect_length(max_rays: uniform u32) -> uniform u32
+{
+    return RAYS_AT + max_rays * (1 + HIT_WORDS);
+}
+
+// The environment, as what is lit has it.
+spmd fn sky_light(
+    l: uniform *const data.LightingHeader,
+    env: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    dir: varying f32x3,
+    lod: varying f32,
+) -> varying f32x3
+{
+    return deferred.probe(env, smp, dir, lod) * data.unpack_rgb9e5(l.ambient) * l.post.z;
+}
+
+// The pixel that shows a place a ray along `dir` came to, and how sure it is that it does.
+spmd fn on_screen(
+    l: uniform *const data.LightingHeader,
+    h: uniform *const data.FrameHeader,
+    to: varying f32x3,
+    dir: varying f32x3,
+    depth: uniform tex2d<f32>,
+    normal: uniform tex2d<f32x2>,
+) -> varying f32x3
+{
+    let clip = h.view.view_proj * f32x4(to, 1.0);
+    let size = f32x2(f32(l.size.x), f32(l.size.y));
+    let at = (clip.xy / max(clip.w, 1.0e-6) * 0.5 + 0.5) * size + l.jitter.xy;
+    let q = pixel_at(clamp(at, f32x2(0.0), size), l.size);
+    let z = l.camera.w / max(load(depth, q), 1.0e-12);
+    let facing = -dot(data.unfold_normal(load(normal, q)), dir);
+    let border = min(at, size - at) / size;
+    let sure = clamp(min(border.x, border.y) * 20.0, 0.0, 1.0)
+        * clamp(facing * 8.0, 0.0, 1.0)
+        * clamp(2.0 - abs(z - clip.w) / (0.01 + clip.w * 0.004), 0.0, 1.0);
+    return f32x3(at, select(clip.w > l.camera.w, sure, 0.0));
+}
+
+// The light a hit sends back along its ray.
+pub kernel reflect_shade(
+    scene: *const rays.Tables,
+    l: *const data.LightingHeader,
+    h: *const data.FrameHeader,
+    frame: *const ReflectFrame,
+    work: *u32,
+    lights: *const data.Light,
+    grids: *const data.VoxelFrame,              // these four with ReflectFrame.voxels
+    still: *const u32,
+    moving: *const u32,
+    kept: *const u32,
+    depth: tex2d<f32>,
+    albedo: tex2d<f32x4>,
+    env: tex2d<f32x4>,
+    stbn: tex2d<f32>,
+    smp: sampler,
+    control: u32,
+    ssr_hits: tex2d<f32x4>,
+    ssr_rays: rwtex2d<f32x4>,
+) grid(1) group(64)
+{
+    let w = slice(work, reflect_length(frame.max_rays));
+    let i = global_id.x;
+    if (i < min(w[HIT_COUNT], frame.max_rays))
+    {
+        let at = RAYS_AT + frame.max_rays + i * HIT_WORDS;
+        let b = unpack_block(gather(w, at));
+        let who = gather(w, at + 1);
+        let bary = gather(w, at + 3);
+        var hit: varying gpu.Hit = undefined;   // (what rays.surface reads of one)
+        hit.hit = true;
+        hit.front = (who >> 31) != 0;
+        hit.id = who & 0x7FFFFFFF;
+        hit.triangle = gather(w, at + 2);
+        hit.barycentrics = f32x2(f32(bary & 0xFFFF), f32(bary >> 16)) / 65535.0;
+        let p = block_pixel(b, l.size);
+        let rough = max(load(albedo, p).w, 0.04);
+        let z = l.camera.w / max(load(depth, p), 1.0e-12);
+        var dir = data.unfold_normal(load(ssr_hits, b).xy);
+        let t = rays.tables(scene);
+        let far = bitcast(f32, gather(w, at + 4));
+        let alpha = rough * rough;
+        var wide = (z + far) * frame.pixel + far * alpha * 0.5;
+        var sum = f32x3(0.0);
+        var left = f32x3(1.0);
+        var broad = max(alpha * 2.5, 0.01);
+        var going = true;
+        var bounce: u32 = 0;
+        var moved = false;
+        // Mostly once: a mirror in the mirror sends a ray on (ReflectFrame.bounces).
+        while (going)
+        {
+            let s = rays.surface(t, hit, dir, wide);
+            let last = bounce >= frame.bounces;
+            if (bounce == 0) { moved = moves(t, h, s.object, s.position); }
+            let r = light_of(
+                t,
+                l,
+                frame,
+                w,
+                slice(lights, data.MAX_LIGHTS),
+                grids,
+                slice(still, STILL_WORDS),
+                slice(moving, data.VOXEL_MOVING_WORDS),
+                slice(kept, data.VOXEL_LIGHT_WORDS),
+                env,
+                smp,
+                s,
+                dir,
+                broad,
+                last,
+                roll(frame, stbn, control, b, bounce),
+            );
+            sum += left * r.light;
+            left *= r.on;
+            going = !last && max(r.on.x, max(r.on.y, r.on.z)) > 0.1;
+            if (going)
+            {
+                bounce += 1;
+                let n = s.look.normal;
+                var next = dir - n * (2.0 * dot(n, dir));
+                next = normalize(next + s.face * max(0.01 - dot(next, s.face), 0.0));
+                let on = rays.closest(
+                    t,
+                    rays.ray(rays.leave(s.position, s.face), next, rays.SOLID),
+                );
+                wide += on.distance * (frame.pixel + 0.02);
+                broad += s.look.roughness * s.look.roughness * 2.5;
+                dir = next;
+                hit = on;
+                if (!on.hit)
+                {
+                    sum += left * sky_light(l, env, smp, next, sqrt(broad) * 4.0);
+                    going = false;
+                }
+            }
+        }
+        sum = min(max(sum, f32x3(0.0)), f32x3(60000.0));
+        write_color(ssr_rays, b, f32x4(sum, select(moved, -far, far)));
+    }
+}
+
+const STILL_WORDS: u32 = data.VOXEL_LEVELS * data.voxel_level_words(data.VOXEL_BRICKS, false);
+
+// Whether what is there was somewhere else in the last frame (as gbuffer_vs has it).
+spmd fn moves(
+    t: uniform rays.Tables,
+    h: uniform *const data.FrameHeader,
+    row: varying u32,
+    place: varying f32x3,
+) -> varying bool
+{
+    let rows = slice(t.objects, data.MAX_OBJECTS + data.MAX_UPDATES + data.MAX_ATTACHED);
+    let o = gather(rows, row);
+    if (u32(o.refs.mesh) >= data.FIRST_SKINNED_MESH) { return true; }
+    var out = false;
+    let attached = o._pad > data.MAX_UPDATES && o._pad <= data.MAX_UPDATES + h.attach_count;
+    if (attached || (o._pad > 0 && o._pad <= h.update_count))
+    {
+        let old = gather(rows, h.object_count + o._pad - 1);
+        let q = data.unpack_quat(o.rotation);
+        let local = data.rotate(f32x4(-q.xyz, q.w), place - o.pos_scale.xyz)
+            / max(o.pos_scale.w, 1.0e-6);
+        let step = data.object_to_world(old, local) - place;
+        out = old._pad == row && dot(step, step) > 1.0e-6;
+    }
+    return out;
+}
+
+struct Sent
+{
+    light: f32x3,
+    on: f32x3,   // how much of what comes along the mirrored direction is still to be added
+}
+
+spmd fn light_of(
+    t: uniform rays.Tables,
+    l: uniform *const data.LightingHeader,
+    frame: uniform *const ReflectFrame,
+    work: uniform []const u32,
+    lights: uniform []const data.Light,
+    grids: uniform *const data.VoxelFrame,
+    still: uniform []const u32,
+    moving: uniform []const u32,
+    kept: uniform []const u32,
+    env: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    s: varying rays.Surface,
+    dir: varying f32x3,
+    broad: varying f32,   // how rough, squared, what it is seen in is
+    last: varying bool,
+    dice: varying Dice,
+) -> varying Sent
+{
+    let look = s.look;
+    let v = -dir;
+    if (look.unlit)
+    {
+        return {
+            light = look.base_color * l.exposure.w + look.emission * l.exposure.x,
+            on = f32x3(0.0),
+        };
+    }
+    let n = look.normal;
+    // A highlight much smaller than what the reflection sees at once would only flicker in it.
+    let rough = min(sqrt(look.roughness * look.roughness + broad), 1.0);
+    let base = look.base_color;
+    let metal = look.metalness;
+    let from = rays.leave(s.position, s.face);
+    var sum = f32x3(0.0);
+
+    // The sun, from somewhere on its disk.
+    let turn = 6.2831853 * dice.sun.x;
+    let wide = l.sun_dir.w * sqrt(dice.sun.y);
+    let sun = l.sun_dir.xyz;
+    let side = normalize(
+        cross(select(abs(sun.y) < 0.9, f32x3(0.0, 1.0, 0.0), f32x3(1.0, 0.0, 0.0)), sun),
+    );
+    let to_sun = normalize(sun + (side * cos(turn) + cross(sun, side) * sin(turn)) * wide);
+    var day = deferred.brdf(n, v, sun, base, rough, metal) * l.sun_color.xyz;
+    if (dot(s.face, sun) <= 0.0) { day = f32x3(0.0); }
+    let bright = max(day.x, max(day.y, day.z)) > 1.0e-5;
+    if (any(bright))
+    {
+        if (bright)
+        {
+            day *= cloud_shadow.sun_left(l, s.position);
+            if (l.flags.shadows == 1)
+            {
+                var ray = gpu.Ray{ origin = from, direction = to_sun, mask = rays.SHADOW, .. };
+                if (rays.blocked(t, ray)) { day = f32x3(0.0); }
+            }
+            sum += day;
+        }
+    }
+    sum += lamps_on(t, l, frame, work, lights, s, from, v, n, base, rough, metal, dice);
+
+    // What comes from all around.
+    let nv = max(dot(n, v), 0.0);
+    let mirror = n * (2.0 * dot(n, v)) - v;
+    let shine = deferred.specular_factor(nv, base, rough, metal, look.occlusion, l.ao_shape);
+    let pale = base * (1.0 - metal) * look.occlusion;
+    // (smooth metal has a ray of its own for what it mirrors, where one is left)
+    let onward = !last && metal > 0.5 && look.roughness < 0.35;
+    var light = f32x3(0.0);
+    var glow = f32x3(0.0);
+    if (frame.voxels == 0)
+    {
+        light = sky_light(l, env, smp, n, 5.0);
+        glow = sky_light(l, env, smp, mirror, rough * 4.0);
+    }
+    else
+    {
+        let a = around(l, frame, grids, still, moving, kept, env, smp, s.position, s.face, n, dice);
+        light = a;
+        glow = a;
+        let trace = metal > 0.5 && !onward;
+        if (any(trace))
+        {
+            if (trace)
+            {
+                glow = by_voxels(
+                    l,
+                    grids,
+                    still,
+                    moving,
+                    kept,
+                    env,
+                    smp,
+                    s.position,
+                    s.face,
+                    mirror,
+                    rough * 4.0,
+                );
+            }
+        }
+    }
+    sum += light * pale + select(onward, f32x3(0.0), glow * shine);
+    // (what is small and very bright is found by few rays, and shows as specks and not as light)
+    sum = select(broad > 0.01, voxels.bounded(sum, 1.0), sum);
+    return { light = sum + look.emission * l.exposure.x, on = select(onward, shine, f32x3(0.0)) };
+}
+
+// A hit's random numbers, evenly spread over the screen and over the frames.
+struct Dice
+{
+    sun: f32x2,
+    lamp: f32x2,
+    shift: f32x3,
+    way: f32x2,
+}
+
+spmd fn roll(
+    f: uniform *const ReflectFrame,
+    stbn: uniform tex2d<f32>,
+    control: uniform u32,
+    b: varying u32x2,
+    bounce: varying u32,
+) -> varying Dice
+{
+    let t = f.turn + f32(bounce) * 0.381966;
+    return {
+        sun = wrapped(f32x3(noise(stbn, control, b, 5, 14), noise(stbn, control, b, 22, 3), 0.0)
+            + t).xy,
+        lamp = wrapped(f32x3(noise(stbn, control, b, 11, 30), noise(stbn, control, b, 27, 18), 0.0)
+            + t).xy,
+        shift = wrapped(
+            f32x3(
+                noise(stbn, control, b, 2, 21),
+                noise(stbn, control, b, 19, 1),
+                noise(stbn, control, b, 9, 12),
+            )
+                + t,
+        ),
+        way = wrapped(f32x3(noise(stbn, control, b, 30, 25), noise(stbn, control, b, 15, 7), 0.0)
+            + t).xy,
+    };
+}
+
+spmd fn wrapped(v: varying f32x3) -> varying f32x3 { return v - floor(v); }
+
+// The lamps that reach a hit: all of those without shadows, and of the others
+// ReflectFrame.lamps, picked by how much they give, with a ray each.
+spmd fn lamps_on(
+    t: uniform rays.Tables,
+    l: uniform *const data.LightingHeader,
+    frame: uniform *const ReflectFrame,
+    work: uniform []const u32,
+    lights: uniform []const data.Light,
+    s: varying rays.Surface,
+    from: varying f32x3,
+    v: varying f32x3,
+    n: varying f32x3,
+    base: varying f32x3,
+    rough: varying f32,
+    metal: varying f32,
+    dice: varying Dice,
+) -> varying f32x3
+{
+    var count: varying u32 = l.light_count;
+    var list: varying u32 = 0;
+    var stand = 1.0;   // how many each stands for
+    if (frame.listed == 1)
+    {
+        count = 0;
+        var found = false;
+        for (level in 0..LAMP_LEVELS)
+        {
+            let g = frame.cells[level];
+            let c = (s.position - g.xyz) / g.w;
+            let side = f32(LAMP_SIDE);
+            if (!found && min(c.x, min(c.y, c.z)) >= 0.0 && max(c.x, max(c.y, c.z)) < side)
+            {
+                found = true;
+                list = LAMPS_AT
+                    + (level * LAMP_CELLS
+                        + (u32(c.z) * LAMP_SIDE + u32(c.y)) * LAMP_SIDE
+                        + u32(c.x))
+                        * LAMP_ROOM;
+            }
+        }
+        if (found)
+        {
+            let reach = gather(work, list);
+            count = min(reach, LAMP_ROOM - 1);
+            stand = f32(reach) / f32(max(count, 1));
+        }
+    }
+    var sum = f32x3(0.0);
+    var total = 0.0;
+    var pick = u32x2(0xFFFFFFFF);
+    var lit_a = f32x3(0.0);
+    var lit_b = f32x3(0.0);
+    var u = f32x2(dice.lamp.x * 0.5, 0.5 + dice.lamp.y * 0.5);
+    if (frame.lamps < 2) { u.x *= 2.0; }
+    var j: varying u32 = 0;
+    while (j < count)
+    {
+        var row = j;
+        if (frame.listed == 1) { row = gather(work, list + 1 + j); }
+        j += 1;
+        let lamp = gather(lights, row);
+        if (lamp.info.visible == 0) { continue; }
+        let to = lamp.pos_radius.xyz - s.position;
+        let f = deferred.falloff(lamp, to);
+        if (f <= 0.0 || dot(s.face, to) <= 0.0) { continue; }
+        let c = deferred.brdf(n, v, normalize(to), base, rough, metal)
+            * data.unpack_rgb9e5(lamp.color)
+            * (f * l.exposure.y * stand);
+        let w = max(c.x, max(c.y, c.z));
+        if (w <= 0.0) { continue; }
+        if (lamp.info.shadows == 0 || l.flags.local_shadows == 0) { sum += c; continue; }
+        total += w;
+        let share = w / total;
+        if (u.x < share)
+        {
+            pick.x = row;
+            lit_a = c / w;
+            u.x /= share;
+        }
+        else
+        {
+            u.x = (u.x - share) / max(1.0 - share, 1.0e-6);
+        }
+        if (u.y < share)
+        {
+            pick.y = row;
+            lit_b = c / w;
+            u.y /= share;
+        }
+        else
+        {
+            u.y = (u.y - share) / max(1.0 - share, 1.0e-6);
+        }
+    }
+    for (k in 0..min(frame.lamps, u32(2)))
+    {
+        let row = select(k == 0, pick.x, pick.y);
+        let same = frame.lamps >= 2 && pick.x == pick.y;
+        let lit = select(k == 0, lit_a, lit_b)
+            * (total * select(frame.lamps < 2 || same, 1.0, 0.5));
+        let ask = row != 0xFFFFFFFF && !(k == 1 && same) && max(lit.x, max(lit.y, lit.z)) > 1.0e-5;
+        if (any(ask))
+        {
+            if (ask)
+            {
+                let lamp = gather(lights, row);
+                if (!rays.blocked(t, rays.toward(from, lamp.pos_radius.xyz))) { sum += lit; }
+            }
+        }
+    }
+    return sum;
+}
+
+// ---------------------------------------------------------------------------
+// The light from around a hit, as the voxels keep it (shaders/voxels/light.lane), exposed and over
+// pi: what a white surface there sends back, beside the sun and the lamps.
+
+spmd fn around(
+    l: uniform *const data.LightingHeader,
+    frame: uniform *const ReflectFrame,
+    grids: uniform *const data.VoxelFrame,
+    still: uniform []const u32,
+    moving: uniform []const u32,
+    kept: uniform []const u32,
+    env: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    place: varying f32x3,
+    face: varying f32x3,
+    n: varying f32x3,
+    dice: varying Dice,
+) -> varying f32x3
+{
+    let bricks = data.VOXEL_BRICKS;
+    let all = bricks * bricks * bricks;
+    let which = data.voxel_side(face);
+    var sum = f32x4(0.0);
+    // Four places about it, along the surface up to WIDE voxels off, and up to half a one off any
+    // way: over a few frames that has no blocks, and evens out the voxels' own noise.
+    let shift = dice.shift * 0.5;
+    let up = select(abs(face.y) < 0.9, f32x3(0.0, 1.0, 0.0), f32x3(1.0, 0.0, 0.0));
+    let side = normalize(cross(up, face));
+    let angle = 6.2831853 * dice.way.x;
+    let reach = WIDE * sqrt(dice.way.y);
+    let one = (side * cos(angle) + cross(face, side) * sin(angle)) * reach;
+    let other = cross(face, one) * 0.6;
+    var level: varying u32 = frame.voxel_from;
+    while (sum.w <= 0.0 && level < grids.levels)
+    {
+        let g = gather(grids.still, level);
+        let base = level * data.voxel_level_words(bricks, false);
+        for (k in u32(0)..4)
+        {
+            // (a tetrahedron's corners, so that every axis has both of its sides)
+            let corner = f32x3(f32(k & 1), f32(k >> 1), f32((k ^ (k >> 1)) & 1)) * 0.5;
+            let off = select((k & 1) == 0, one, other) * select(k < 2, 1.0, -1.0);
+            let c = (place + face * (g.size * 0.05)) / g.size + corner + shift - 0.5 + off;
+            let cell = i32x3(i32(floor(c.x)), i32(floor(c.y)), i32(floor(c.z)));
+            let brick = i32x3(cell.x >> 3, cell.y >> 3, cell.z >> 3);
+            let to = brick - g.origin;
+            if (min(to.x, min(to.y, to.z)) < 0 || max(to.x, max(to.y, to.z)) >= 16) { continue; }
+            let slot = voxels.slot_of(brick, bricks);
+            let state = gather(still, base + slot);
+            if ((state & (data.VOXEL_READY | data.VOXEL_UNLIT)) != data.VOXEL_READY) { continue; }
+            let v = voxels.voxel_in_brick(bitcast(u32x3, cell) & 7);
+            let words = base + all * data.VOXEL_SURFACE_AT + slot * 1024 + v * 2;
+            let look = gather(still, words + which);
+            if (look == 0 || dot(data.voxel_normal(look), face) < 0.5) { continue; }
+            let light = data.voxel_light_at(false, level, slot * 512 + v, which)
+                + data.VOXEL_LIGHT_SIDES;
+            sum += f32x4(data.unpack_rgb9e5(gather(kept, light)), 1.0);
+        }
+        level += 1;
+    }
+    var out = sum.xyz * (l.exposure.x * data.LIGHT_SCALE / 3.14159265 / max(sum.w, 1.0));
+    // What moves, and what no voxel is filled for yet: one ray through the voxels, any way.
+    let none_there = sum.w <= 0.0;
+    if (any(none_there))
+    {
+        if (none_there)
+        {
+            let z = 1.0 - 2.0 * dice.way.x;
+            let a = 6.2831853 * dice.way.y;
+            let q = sqrt(max(1.0 - z * z, 0.0));
+            let way = normalize(n * 1.001 + f32x3(q * cos(a), q * sin(a), z));
+            // (rarely needed, so what it brings must not stand out)
+            out = voxels.bounded(
+                by_voxels(
+                    l,
+                    grids,
+                    still,
+                    moving,
+                    kept,
+                    env,
+                    smp,
+                    place,
+                    face,
+                    way,
+                    voxels.SKY_LOD,
+                ),
+                8.0,
+            );
+        }
+    }
+    return out;
+}
+
+const WIDE: f32 = 2.5;
+
+// What a ray through the voxels brings, exposed.
+spmd fn by_voxels(
+    l: uniform *const data.LightingHeader,
+    grids: uniform *const data.VoxelFrame,
+    still: uniform []const u32,
+    moving: uniform []const u32,
+    kept: uniform []const u32,
+    env: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    place: varying f32x3,
+    face: varying f32x3,
+    dir: varying f32x3,
+    lod: varying f32,
+) -> varying f32x3
+{
+    let size = voxels.size_at(grids, place);
+    let h = voxels.trace_off(
+        grids,
+        still,
+        moving,
+        voxels.DISTANCES,
+        size * 2.5,
+        place + face * (size * voxels.clear_of(face)),
+        dir,
+        200.0,
+    );
+    if (h.buried) { return f32x3(0.0); }
+    if (h.hit)
+    {
+        return voxels.bounded(voxels.radiance(kept, h, dir), l.exposure.x) * l.exposure.x;
+    }
+    return select(h.unknown, f32x3(0.0), sky_light(l, env, smp, dir, lod));
+}

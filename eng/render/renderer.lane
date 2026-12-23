@@ -330,6 +330,8 @@ pub struct ViewInputs
     has_ssgi: bool,
     ssr_history: gpu.Image,   // reflections; w: how much of each was found, when has_ssr
     has_ssr: bool,
+    ssr_hits: gpu.Image,      // what answered each block (shaders/ssr/reflect.lane), when
+    has_ray_hits: bool,
     sky: gpu.Image,           // the environment's probe (deferred.probe), and its sampler
     smooth: u32,
     target: gpu.Image,
@@ -374,6 +376,9 @@ pub enum SpecularGi : u8
 {
     none,
     screen,   // what is on the screen (ssr.lane), where Quality.allow_ssr
+    // That, and rays through the scene for what it misses (reflections.lane), where
+    // Quality.allow_ray_reflections and the GPU has ray queries: otherwise screen.
+    ray_traced,
 }
 
 // How the scene looks: what its file keeps and its artist sets; change it between frames with
@@ -713,6 +718,7 @@ pub struct Renderer
     ssr_resolve: gpu.Pipeline,
     ssr_temporal: gpu.Pipeline,
     ssr_composite: gpu.Pipeline,
+    reflect: Reflections,            // reflections.lane
     fog_valid: bool,
     fog_made: u32x3,                 // the froxel grid the fog targets were made for (fog_grid)
     fog_distance: f32,
@@ -1299,6 +1305,8 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                 gi_geometry = view_target(r, r.graph_cfg.ssgi, .gi_geometry),
                 has_ssgi = r.graph_cfg.ssgi,
                 ssr_history = view_target(r, r.graph_cfg.ssr, .ssr_history),
+                ssr_hits = view_target(r, r.graph_cfg.ray_reflections, .ssr_hits),
+                has_ray_hits = r.graph_cfg.ray_reflections,
                 has_ssr = r.graph_cfg.ssr,
                 sky = probe_image(r),
                 smooth = r.linear_clamp,
@@ -1549,8 +1557,30 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
         case .gi_trace: { record_gi_trace(r, cmd, s, lights_header, header); }
         case .gi_temporal: { record_gi_temporal(r, cmd, lights_header); }
         case .gi_composite: { record_gi_composite(r, cmd, lights_header); }
-        case .ssr_trace: { record_ssr_trace(r, cmd, lights_header, header); }
-        case .ssr_resolve: { record_ssr_resolve(r, cmd, lights_header); }
+        case .ssr_trace:
+        {
+            if (r.graph_cfg.ray_reflections)
+            {
+                record_reflect_trace(r, cmd, lights_header, header);
+            }
+            else
+            {
+                record_ssr_trace(r, cmd, lights_header, header);
+            }
+        }
+        case .reflect_rays: { record_reflect_rays(r, cmd, lights_header, header); }
+        case .reflect_shade: { record_reflect_shade(r, cmd, lights_header, header); }
+        case .ssr_resolve:
+        {
+            if (r.graph_cfg.ray_reflections)
+            {
+                record_reflect_resolve(r, cmd, lights_header);
+            }
+            else
+            {
+                record_ssr_resolve(r, cmd, lights_header);
+            }
+        }
         case .ssr_temporal: { record_ssr_temporal(r, cmd, lights_header); }
         case .ssr_composite: { record_ssr_composite(r, cmd, lights_header); }
         case .ao_depth:
@@ -2278,6 +2308,8 @@ fn update_graph(r: *Renderer)
         && voxels_on
         && bounces(r)
         && (r.voxels.reset || r.voxels.warm < WARM);
+    let ssr_on = lit && l.ssr && bounces(r) && !r.ssr_failed && (r.ssr_ready || make_ssr(r));
+    let rays_on = ensure_rays(r);
     let cfg = frame.Config{
         has_scene = r.has_scene,
         lit = lit,
@@ -2302,11 +2334,12 @@ fn update_graph(r: *Renderer)
             && !r.gi_failed
             && (r.gi_ready || make_gi(r))
             && (!warming || r.graph_cfg.ssgi),
-        ssr = lit && l.ssr && bounces(r) && !r.ssr_failed && (r.ssr_ready || make_ssr(r)),
+        ssr = ssr_on,
+        ray_reflections = ensure_reflections(r, rays_on && ssr_on),
         oit = glass,
         particles = lit && ensure_sprites(r, half, glass),
         particle_half = half && r.sprites.system != null,
-        rays = ensure_rays(r),
+        rays = rays_on,
         voxels = voxels_on,
         voxel_distances = voxels_on && r.voxels.kept.distances,
         contact = lit
@@ -2367,6 +2400,7 @@ fn update_graph(r: *Renderer)
     var but = r.graph_cfg;
     but.capture = cfg.capture;
     but.rays = cfg.rays;
+    but.ray_reflections = cfg.ray_reflections;
     but.voxels = cfg.voxels;
     but.voxel_distances = cfg.voxel_distances;
     but.voxel_light = cfg.voxel_light;
@@ -2379,6 +2413,7 @@ fn update_graph(r: *Renderer)
     let keep = r.graph_gen != 0 && frame.same(cfg, but);
     // (beside the probes SSGI gathers something else: ssgi.lane)
     if (cfg.voxel_gi != r.graph_cfg.voxel_gi) { r.gi_valid = false; }
+    if (cfg.ray_reflections != r.graph_cfg.ray_reflections) { r.ssr_valid = false; }
     slice(r.graph, 1)[0] = frame.build(cfg);
     r.graph_cfg = cfg;
     r.tables.cluster_lights = gpu.range(
@@ -3712,6 +3747,7 @@ pub fn resize(r: *Renderer) -> bool
     release_sprites(r);
     release_dof(r);
     release_motion(r);
+    release_reflections(r);
     if (!make_swapchain(r) || !make_targets(r)) { return false; }
     camera_cut(r);   // the frames in flight covered another size
     return true;
@@ -4548,6 +4584,7 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
     let (exposure, rescale) = step_exposure(r, lens);
     if (r.graph_cfg.dof) { write_dof(r, view, lens, shape.near, rescale); }
     let moved_for = step_motion(r);
+    if (r.graph_cfg.ray_reflections) { write_reflections(r, view); }
     if (r.graph_cfg.motion_blur) { write_motion(r, view, lens, jitter, moved_for); }
     var sun_light = r.sun_color;
     var sky_level = max(l.environment_intensity, 0.0);

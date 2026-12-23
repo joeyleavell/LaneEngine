@@ -1,4 +1,7 @@
-"""Regenerate the editable reflection gallery and its shared geometry (Python 3)."""
+"""Regenerate the editable reflection gallery and its shared geometry (Python 3).
+
+--mirrors writes the mirror room (scenes/mirrors.lscene) instead, --glass the transparency sample.
+"""
 import json
 import sys
 from math import cos, sin, pi, sqrt
@@ -7,6 +10,7 @@ from struct import pack
 
 ROOT = Path(__file__).resolve().parent
 glass = "--glass" in sys.argv
+mirrors = "--mirrors" in sys.argv
 layers = int(sys.argv[2]) if glass and len(sys.argv)>2 else None
 if glass:
     ROOT = ROOT.parent / "transparency"
@@ -16,8 +20,8 @@ if glass:
     project = json.loads(Path(__file__).with_name("Reflections.lproject").read_text())
     project["name"] = "Transparency"
     (ROOT / "Transparency.lproject").write_text(json.dumps(project,indent=2)+"\n")
-MODEL = "assets/gallery.glb"
-SCENE = "scenes/gallery.lscene"
+MODEL = "assets/mirrors.glb" if mirrors else "assets/gallery.glb"
+SCENE = "scenes/mirrors.lscene" if mirrors else "scenes/gallery.lscene"
 for path in (MODEL, SCENE):
     (ROOT / path).parent.mkdir(exist_ok=True)
 
@@ -153,73 +157,145 @@ for i in range(8):
     for j in range(9):
         panel(f"Obsidian {i+1}.{j+1}", tile, (1.993, 0.03, 1.993), (2*i-7, -0.015, 2*j-5), room)
 
-# Open front for the editor's orbit camera. The two recessed side mirrors
-# face one another. Thin rails, fins and light slits stress Hi-Z boundaries.
-panel("Backdrop", stone, (16, 7.2, 0.25), (0, 3.6, -5.8), room)
-for i in range(-18, 19):
-    panel(f"Flute {i+19}", steel, (0.12, 7, 0.16), (i*0.42, 3.5, -5.57), room)
-for side, tint, lamp, paint in [(-1, warm, amber, red), (1, cool, ice, blue)]:
-    bay = node("West | Amber" if side < 0 else "East | Ice", room)
-    x = 7.85*side
-    panel("Lacquer", paint, (0.25, 6.8, 9), (x, 3.4, -1.25), bay)
-    panel("Mirror", mirror, (0.08, 4.55, 5.4), (x*0.98, 2.69, -1.55), bay)
-    for y in (0.35, 5.03):
-        panel("Mirror trim", brass, (0.15, 0.08, 5.6), (x*0.975, y, -1.55), bay)
-    for j in range(5):
-        xx = side*(3.35+0.82*j)
-        panel("Wall blade", paint, (0.72, 5.7, 0.42), (xx, 2.85, -5.22), bay)
-        panel("Light slit", lamp, (0.05, 5.2, 0.09), (xx-0.29*side, 2.85, -4.985), bay)
-    for z in (-4.65, 1.45, 2.9):
-        panel("Pier", steel, (0.43, 6.8, 0.4), (side*7.43, 3.4, z), bay)
-        panel("Uplight", lamp, (0.08, 6.1, 0.08), (side*7.2, 3.25, z+0.18), bay)
-        light("Wall wash", (side*6.85, 2.7, z-0.3), tint, 7, 5)
-    for j in range(3):
-        z = 4.15+1.36*j
-        panel("Return", stone, (0.22, 6.6, 1.32), (x, 3.3, z), bay)
-        panel("Return light", lamp, (0.06, 5.95, 0.045), (x-side*0.12, 3.3, z-0.59), bay)
-    for j in range(13):
-        panel("Baluster", brass, (0.032, 0.88, 0.032), (side*6.63, 0.44, -3.5+j*0.43), bay)
-    panel("Handrail", brass, (0.075, 0.06, 5.3), (side*6.63, 0.89, -0.92), bay)
-    for j in range(4):
-        panel("Aisle guide", lamp, (0.026, 0.01, 2.8), (side*6.1, 0.006, j*3-1), bay)
-    light("Rim", (side*3.85, 3.4, -3.7), tint, 19, 8, True)
-    light("Softbox", (side*4.3, 4.4, 3.7), tint, 26, 10, True)
-    light("Rail wash", (side*5.2, 1.15, 0.4), tint, 3, 4)
-for z in (-4, -2, 0, 2):
-    panel("Truss", steel, (15.3, 0.28, 0.52), (0, 6.55, z), room)
-    panel("Light bar", white, (12.9, 0.035, 0.16), (0, 6.39, z), room)
+def gallery():
+    # Open front for the editor's orbit camera. The two recessed side mirrors
+    # face one another. Thin rails, fins and light slits stress Hi-Z boundaries.
+    panel("Backdrop", stone, (16, 7.2, 0.25), (0, 3.6, -5.8), room)
+    for i in range(-18, 19):
+        panel(f"Flute {i+19}", steel, (0.12, 7, 0.16), (i*0.42, 3.5, -5.57), room)
+    for side, tint, lamp, paint in [(-1, warm, amber, red), (1, cool, ice, blue)]:
+        bay = node("West | Amber" if side < 0 else "East | Ice", room)
+        x = 7.85*side
+        panel("Lacquer", paint, (0.25, 6.8, 9), (x, 3.4, -1.25), bay)
+        panel("Mirror", mirror, (0.08, 4.55, 5.4), (x*0.98, 2.69, -1.55), bay)
+        for y in (0.35, 5.03):
+            panel("Mirror trim", brass, (0.15, 0.08, 5.6), (x*0.975, y, -1.55), bay)
+        for j in range(5):
+            xx = side*(3.35+0.82*j)
+            panel("Wall blade", paint, (0.72, 5.7, 0.42), (xx, 2.85, -5.22), bay)
+            panel("Light slit", lamp, (0.05, 5.2, 0.09), (xx-0.29*side, 2.85, -4.985), bay)
+        for z in (-4.65, 1.45, 2.9):
+            panel("Pier", steel, (0.43, 6.8, 0.4), (side*7.43, 3.4, z), bay)
+            panel("Uplight", lamp, (0.08, 6.1, 0.08), (side*7.2, 3.25, z+0.18), bay)
+            light("Wall wash", (side*6.85, 2.7, z-0.3), tint, 7, 5)
+        for j in range(3):
+            z = 4.15+1.36*j
+            panel("Return", stone, (0.22, 6.6, 1.32), (x, 3.3, z), bay)
+            panel("Return light", lamp, (0.06, 5.95, 0.045), (x-side*0.12, 3.3, z-0.59), bay)
+        for j in range(13):
+            panel("Baluster", brass, (0.032, 0.88, 0.032), (side*6.63, 0.44, -3.5+j*0.43), bay)
+        panel("Handrail", brass, (0.075, 0.06, 5.3), (side*6.63, 0.89, -0.92), bay)
+        for j in range(4):
+            panel("Aisle guide", lamp, (0.026, 0.01, 2.8), (side*6.1, 0.006, j*3-1), bay)
+        light("Rim", (side*3.85, 3.4, -3.7), tint, 19, 8, True)
+        light("Softbox", (side*4.3, 4.4, 3.7), tint, 26, 10, True)
+        light("Rail wash", (side*5.2, 1.15, 0.4), tint, 3, 4)
+    for z in (-4, -2, 0, 2):
+        panel("Truss", steel, (15.3, 0.28, 0.52), (0, 6.55, z), room)
+        panel("Light bar", white, (12.9, 0.035, 0.16), (0, 6.39, z), room)
 
-# Floating concentric luminous tubes behind the central specimen.
-for radius, thickness, mat in [(2.29, 0.034, white), (2.47, 0.015, amber)]:
-    ring = lathe([(radius+thickness*cos(pi*i/6), thickness*sin(pi*i/6),
-                   cos(pi*i/6), sin(pi*i/6)) for i in range(13)], 144,
-                 materials[mat]["model_material"])
-    place("Halo", ring, mat, (0, 3.02, -4.78), stage, rot=(sqrt(0.5), 0, 0, sqrt(0.5)))
-light("Halo wash", (0, 3.3, -4.15), [1, 0.72, 0.36], 10, 6)
-light("Key", (-1, 5.1, 0.65), [1, 0.94, 0.82], 36, 11, True)
-light("Fill", (0, 2.6, 6.2), [0.76, 0.87, 1], 14, 9)
+    # Floating concentric luminous tubes behind the central specimen.
+    for radius, thickness, mat in [(2.29, 0.034, white), (2.47, 0.015, amber)]:
+        ring = lathe([(radius+thickness*cos(pi*i/6), thickness*sin(pi*i/6),
+                       cos(pi*i/6), sin(pi*i/6)) for i in range(13)], 144,
+                     materials[mat]["model_material"])
+        place("Halo", ring, mat, (0, 3.02, -4.78), stage, rot=(sqrt(0.5), 0, 0, sqrt(0.5)))
+    light("Halo wash", (0, 3.3, -4.15), [1, 0.72, 0.36], 10, 6)
+    light("Key", (-1, 5.1, 0.65), [1, 0.94, 0.82], 36, 11, True)
+    light("Fill", (0, 2.6, 6.2), [0.76, 0.87, 1], 14, 9)
 
-plinth = drum(1.1, 0.88, 0.045)
-trim = drum(1.115, 0.055, 0.012)
-for x, mat, scale in [(-4.95, ivory, 0.74), (-2.75, copper, 0.95), (0, gold, 1.27),
-                      (2.75, mirror, 0.95), (4.95, blue, 0.74)]:
-    group = node(materials[mat]["name"], stage, (x, 0, -2.32))
-    place("Plinth", plinth, steel, (0, 0.44*scale, 0), group, scale)
-    for y in (0.09, 0.79):
-        place("Inlay", trim, brass, (0, y*scale, 0), group, scale)
-    place("Specimen", sphere, mat, (0, 1.88*scale, 0), group, scale)
+    plinth = drum(1.1, 0.88, 0.045)
+    trim = drum(1.115, 0.055, 0.012)
+    for x, mat, scale in [(-4.95, ivory, 0.74), (-2.75, copper, 0.95), (0, gold, 1.27),
+                          (2.75, mirror, 0.95), (4.95, blue, 0.74)]:
+        group = node(materials[mat]["name"], stage, (x, 0, -2.32))
+        place("Plinth", plinth, steel, (0, 0.44*scale, 0), group, scale)
+        for y in (0.09, 0.79):
+            place("Inlay", trim, brass, (0, y*scale, 0), group, scale)
+        place("Specimen", sphere, mat, (0, 1.88*scale, 0), group, scale)
 
-base = drum(0.46, 0.18, 0.022)
-band = drum(0.463, 0.018, 0.003)
-for i in range(0 if glass and layers is None else 11):
-    roughness = i/20
-    name = f"Chrome {roughness:.2f}"
-    mat = material(name, [0.89, 0.92, 0.96], roughness, 1)
-    group = node(name, sweep, ((i-5)*1.07, 0, 2.12))
-    place("Chrome", sphere, mat, (0, 0.595, 0), group, 0.415)
-    place("Stand", base, steel, (0, 0.09, 0), group)
-    place("Edge", band, brass, (0, 0.14, 0), group)
+    base = drum(0.46, 0.18, 0.022)
+    band = drum(0.463, 0.018, 0.003)
+    for i in range(0 if glass and layers is None else 11):
+        roughness = i/20
+        name = f"Chrome {roughness:.2f}"
+        mat = material(name, [0.89, 0.92, 0.96], roughness, 1)
+        group = node(name, sweep, ((i-5)*1.07, 0, 2.12))
+        place("Chrome", sphere, mat, (0, 0.595, 0), group, 0.415)
+        place("Stand", base, steel, (0, 0.09, 0), group)
+        place("Edge", band, brass, (0, 0.14, 0), group)
 
+
+
+def mirror_room():
+    # What the mirrors show is mostly behind the camera, so the screen does not have it: a wall of
+    # colors and neon at the back, columns, and lamps whose shadows fall there too.
+    front = node("Mirror wall", room)
+    panel("Backdrop", stone, (16, 6.6, 0.25), (0, 3.3, -5.9), front)
+    for i in range(3):
+        x = (i-1)*4.9
+        panel("Mirror", mirror, (4.6, 5.0, 0.08), (x, 2.85, -5.7), front)
+        for y in (0.3, 5.4):
+            panel("Mirror trim", brass, (4.7, 0.08, 0.14), (x, y, -5.68), front)
+    for i in range(4):
+        panel("Mirror post", brass, (0.12, 5.2, 0.16), ((i-1.5)*4.9, 2.85, -5.67), front)
+
+    west = node("West | Metals", room)
+    panel("West wall", stone, (0.25, 6.6, 19), (-8, 3.3, 3.5), west)
+    for i, rough in enumerate((0.05, 0.12, 0.2, 0.3, 0.4)):
+        steel_sheet = material(f"Sheet {rough:.2f}", [0.78, 0.8, 0.83], rough, 1)
+        panel(f"Sheet {rough:.2f}", steel_sheet, (0.1, 4.4, 3.0), (-7.82, 2.7, -3.6+3.4*i), west)
+    east = node("East | Paint", room)
+    panel("East wall", blue, (0.25, 6.6, 19), (8, 3.3, 3.5), east)
+    for i, (rgb, glow) in enumerate([([0.9, 0.16, 0.1], 0), ([0.95, 0.62, 0.1], 0),
+                                     ([0.12, 0.55, 0.3], 0), ([0.6, 0.2, 0.75], 0)]):
+        paint = material(f"Canvas {i+1}", rgb, 0.7, 0, glow)
+        panel("Frame", brass, (0.08, 2.5, 2.7), (7.84, 2.8, -3+4.1*i), east)
+        panel(f"Canvas {i+1}", paint, (0.1, 2.3, 2.5), (7.82, 2.8, -3+4.1*i), east)
+
+    back = node("Back wall", room)
+    panel("Back wall", stone, (16, 6.6, 0.25), (0, 3.3, 13), back)
+    hues = [[0.85, 0.12, 0.08], [0.95, 0.5, 0.06], [0.92, 0.83, 0.2], [0.15, 0.6, 0.25],
+            [0.08, 0.45, 0.65], [0.15, 0.18, 0.7], [0.5, 0.15, 0.65], [0.85, 0.25, 0.45]]
+    tiles = [material(f"Mosaic {i+1}", rgb, 0.6) for i, rgb in enumerate(hues)]
+    for i in range(12):
+        for j in range(4):
+            panel("Mosaic", tiles[(i*3+j*5) % 8], (1.1, 1.1, 0.1),
+                  ((i-5.5)*1.24, 0.95+1.24*j, 12.82), back)
+    for x, lamp in ((-4.4, amber), (4.4, ice)):
+        ring = lathe([(1.2+0.05*cos(pi*i/6), 0.05*sin(pi*i/6), cos(pi*i/6), sin(pi*i/6))
+                      for i in range(13)], 96, materials[lamp]["model_material"])
+        place("Neon ring", ring, lamp, (x, 2.8, 12.4), back, rot=(sqrt(0.5), 0, 0, sqrt(0.5)))
+
+    panel("Ceiling", ivory, (16, 0.2, 19), (0, 6.7, 3.5), room)
+    for z in (-3, 2, 7, 11):
+        panel("Light bar", white, (9, 0.05, 0.3), (0, 6.55, z), room)
+        light("Bar", (0, 5.9, z), [1, 0.92, 0.8], 30, 12, z in (2, 7))
+    light("Amber", (-4.4, 2.8, 11.2), warm, 16, 8, True)
+    light("Ice", (4.4, 2.8, 11.2), cool, 16, 8, True)
+
+    pillar = drum(0.42, 6.4, 0.05)
+    for i, z in enumerate((3.6, 6.6, 9.6)):
+        place("Column", pillar, red, (-5.6, 3.2, z), stage)
+        place("Column", pillar, ivory, (5.6, 3.2, z), stage)
+    plinth = drum(1.1, 0.5, 0.045)
+    place("Plinth", plinth, steel, (0, 0.25, -1.6), stage)
+    place("Great chrome", sphere, mirror, (0, 1.95, -1.6), stage, 1.45)
+    for x, mat in ((-4.6, gold), (-2.9, copper), (2.9, brass), (4.6, mirror)):
+        place("Plinth", plinth, steel, (x, 0.2, -2.6), stage, 0.62)
+        place("Specimen", sphere, mat, (x, 0.95, -2.6), stage, 0.62)
+    base = drum(0.46, 0.18, 0.022)
+    for i in range(9):
+        rough = i*0.05
+        mat = material(f"Chrome {rough:.2f}", [0.89, 0.92, 0.96], rough, 1)
+        place(f"Chrome {rough:.2f}", sphere, mat, ((i-4)*1.1, 0.595, 2.12), sweep, 0.415)
+        place("Stand", base, steel, ((i-4)*1.1, 0.09, 2.12), sweep)
+
+
+if mirrors:
+    mirror_room()
+else:
+    gallery()
 place("Travelling copper", sphere, copper, (0, 0.42, 0.25), -1, 0.42)
 
 if glass:
@@ -274,8 +350,14 @@ environment = dict(ssr=True, ssr_current=False, ssr_min_lanes=4,
                    ambient_intensity=0.65, ambient=[0.76, 0.84, 1], sky=[0.012, 0.019, 0.035],
                    exposure=1.1, bloom=0.075, ao=True, ao_radius=0.65, ao_strength=1,
                    aa="smaa", taa=True, temporal_ao=True)
-if glass:
+if glass or mirrors:
     del environment["local_shadow_budget"]
+if mirrors:
+    for key in ("ssr", "ssr_current", "ssr_min_lanes", "local_shadow_max", "aa", "taa",
+                "temporal_ao", "ao"):
+        del environment[key]
+    environment.update(diffuse_gi="voxel", specular_gi="ray_traced", exposure=0.9,
+                       environment_intensity=0.1)
 assets = [dict(kind="file", path=MODEL, bounds=[0, 0, 0, 12.1])]
 scene = dict(version=1, environment=environment, assets=assets, materials=materials,
              meshes=meshes, entities=entities)

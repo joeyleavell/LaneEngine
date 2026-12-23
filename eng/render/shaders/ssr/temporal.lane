@@ -54,6 +54,7 @@ spmd fn update_history(
 // restart the rim from one ray every few frames. It takes the reflective
 // neighbours' rays instead, and keeps what it had. Such pixels never show it.
 spmd fn beside(
+    comptime traced: bool,
     l: uniform *const data.LightingHeader,
     b: varying u32x2,
     depth: uniform tex2d<f32>,
@@ -76,8 +77,10 @@ spmd fn beside(
         let speed = load(velocity, q);
         fastest = max(fastest, dot(speed, speed));
         let reflects = load(albedo, q).w < 0.6 && load(depth, q) > 0.0;
-        let weight = select(reflects, 1.0, 0.0);
-        sum += load(raw, tap) * weight;
+        var weight = select(reflects, 1.0, 0.0);
+        let c = load(raw, tap);
+        comptime if (traced) { weight = select(c.w < 0.0, 0.0, weight); }
+        sum += c * weight;
         total += weight;
     }
     if (total <= 0.0) { return { color = f32x4(0.0), age = 0.0 }; }
@@ -168,7 +171,10 @@ spmd fn image_distance(
 
 // Virtual-image reprojection follows parallax on static glossy surfaces.
 // Test the reflector at the candidate, not the virtual object's depth.
+// `traced`: a block may have had no ray in this frame (w under 0): what its neighbours found
+// stands in for its own, and with none of them it stays as it was.
 spmd fn accumulate(
+    comptime traced: bool,
     l: uniform *const data.LightingHeader,
     p: varying u32x2,
     d: varying f32,
@@ -184,13 +190,14 @@ spmd fn accumulate(
     previous: uniform tex2d<f32x4>,
     geometry: uniform tex2d<f32x4>,
     radiance: uniform tex2d<f32x4>,
+    lengths: uniform tex2d<f32>,
     smp: uniform sampler,
     step: uniform f32x3,
     control: uniform u32,
 ) -> varying History
 {
     if (d <= 0.0 || rough >= 0.6) { return { color = f32x4(0.0), age = 0.0 }; }
-    let dist = abs(signed_distance);
+    var dist = abs(signed_distance);
     // Adjacent taps are independent rays on the half-resolution grid.
     let cell = p / 2;
     let extent = (l.size + 1) / 2;
@@ -215,6 +222,10 @@ spmd fn accumulate(
     let ay = cross(n, ax);
     var turn = f32x2(0.0);
     var span = f32x2(0.0);
+    var silent = false;
+    var heaviest = 0.0;
+    var near_by = 0.0;
+    comptime if (traced) { silent = center_value.w < 0.0; }
     for (i in u32(0)..9)
     {
         let tap = min(max(cell + u32x2(i % 3, i / 3), u32x2(1)) - 1, extent - 1);
@@ -243,15 +254,24 @@ spmd fn accumulate(
         turn += f32x2(dot(nq - n, ax) * px, dot(nq - n, ay) * py) * same;
         span += f32x2(px * px, py * py) * same;
         let spatial = 1.0 / (1.0 + dot(delta, delta) * (1.0 - 0.8 * strength));
-        let weight = spatial
+        var weight = spatial
             * clamp(1.0 - edge, 0.0, 1.0)
             * highlight_weight(c.xyz, strength * 0.125);
+        comptime if (traced)
+        {
+            if (c.w < 0.0) { weight = 0.0; }
+            if (silent && weight > heaviest) { heaviest = weight; near_by = load(lengths, tap); }
+        }
         mean += c * weight;
         square += c * c * weight;
         total += weight;
     }
     mean /= max(total, 0.000001);
-    let current = center_value + (mean - center_value) * strength;
+    var current = center_value + (mean - center_value) * strength;
+    comptime if (traced)
+    {
+        if (silent) { current = mean; dist = abs(near_by); }
+    }
     let still = fastest < STILL;
     if ((control & 32) == 0) { return { color = current, age = select(still, 1.0, -1.0) }; }
     let size = f32x2(f32(l.size.x), f32(l.size.y));
@@ -325,6 +345,13 @@ spmd fn accumulate(
     if (age <= 0.0) { return { color = current, age = select(still, 1.0, -1.0) }; }
     // w is a confidence
     let history = sharp_history(previous, smp, old, extent) * f32x4(f32x3(l.exposure.z), 1.0);
+    comptime if (traced)
+    {
+        if (silent && (total <= 0.0 || (rejection < 0.05 && signed_distance >= 0.0)))
+        {
+            return { color = history, age = select(still, age, -age) };
+        }
+    }
     let sigma = sqrt(max(square / max(total, 0.000001) - mean * mean, f32x4(0.0)));
     let next = update_history(current, history, age, movement, rejection, mean, sigma);
     return { color = next.color, age = select(still, next.age, -next.age) };
@@ -357,6 +384,7 @@ pub kernel temporal(
     if (rough < 0.6 && load(depth, p) > 0.0)
     {
         result = accumulate(
+            false,
             l,
             p,
             load(depth, p),
@@ -372,6 +400,7 @@ pub kernel temporal(
             ssr_previous,
             ssr_old_geometry,
             radiance_previous,
+            ssr_length,
             smp,
             step,
             control,
@@ -380,6 +409,76 @@ pub kernel temporal(
     else
     {
         result = beside(
+            false,
+            l,
+            b,
+            depth,
+            albedo,
+            velocity,
+            ssr_raw,
+            ssr_previous,
+            ssr_old_geometry,
+            control,
+        );
+    }
+    write_color(ssr_history, b, result.color);
+    write_color(ssr_geometry, b, f32x4(encoded, rough, result.age));
+}
+
+// With blocks that may have had no ray.
+pub kernel temporal_rays(
+    l: *const data.LightingHeader,
+    depth: tex2d<f32>,
+    normal: tex2d<f32x2>,
+    albedo: tex2d<f32x4>,
+    velocity: tex2d<f32x2>,
+    ssr_length: tex2d<f32>,
+    ssr_raw: tex2d<f32x4>,
+    ssr_previous: tex2d<f32x4>,
+    ssr_old_geometry: tex2d<f32x4>,
+    radiance_previous: tex2d<f32x4>,
+    smp: sampler,
+    control: u32,
+    ssr_history: rwtex2d<f32x4>,
+    ssr_geometry: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let b = u32x2(group_id.x, group_id.y) * 8 + u32x2(local_id.x & 7, local_id.x >> 3);
+    if (b.x * 2 >= l.size.x || b.y * 2 >= l.size.y) { return; }
+    let p = block_pixel(b, l.size);
+    let step = eye_step(l);
+    let encoded = load(normal, p);
+    let rough = load(albedo, p).w;
+    var result = History{ color = f32x4(0.0), age = 0.0 };
+    if (rough < 0.6 && load(depth, p) > 0.0)
+    {
+        result = accumulate(
+            true,
+            l,
+            p,
+            load(depth, p),
+            data.unfold_normal(encoded),
+            rough,
+            load(velocity, p),
+            load(ssr_length, b),
+            depth,
+            normal,
+            albedo,
+            velocity,
+            ssr_raw,
+            ssr_previous,
+            ssr_old_geometry,
+            radiance_previous,
+            ssr_length,
+            smp,
+            step,
+            control,
+        );
+    }
+    else
+    {
+        result = beside(
+            true,
             l,
             b,
             depth,

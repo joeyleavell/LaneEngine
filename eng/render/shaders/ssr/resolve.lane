@@ -63,13 +63,35 @@ spmd fn filter_strength(rough: varying f32) -> varying f32
     return clamp((rough - 0.045) * 15.0, 0.0, 1.0);
 }
 
+// How much a ray along `wi` of density `pdf` counts in a lobe.
+spmd fn lobe_ratio(
+    n: varying f32x3,
+    v: varying f32x3,
+    wi: varying f32x3,
+    alpha: varying f32,
+    pdf: varying f32,
+) -> varying f32
+{
+    let nl = dot(n, wi);
+    let g = nl / (nl + sqrt(alpha * alpha + (1.0 - alpha * alpha) * nl * nl));
+    return select(
+        nl > 0.0,
+        min(32.0, distribution(dot(n, normalize(v + wi)), alpha) * g / max(pdf, 0.0001)),
+        0.0,
+    );
+}
+
 struct Reflection
 {
     color: f32x4,
     distance: f32,
 }
 
+// `traced`: ssr_hits has rays' hits too, whose light is in `found` (reflect.lane). Those are lit by
+// few shadow rays where the screen's are a filtered picture, so rough surfaces ask four more
+// blocks, further off, by `turn` other ones each frame.
 spmd fn resolve_pixel(
+    comptime traced: bool,
     l: uniform *const data.LightingHeader,
     p: varying u32x2,
     depth: uniform tex2d<f32>,
@@ -77,10 +99,12 @@ spmd fn resolve_pixel(
     albedo: uniform tex2d<f32x4>,
     velocity: uniform tex2d<f32x2>,
     hits: uniform tex2d<f32x4>,
+    found: uniform tex2d<f32x4>,
     scene: uniform tex2d<f32x4>,
     previous: uniform tex2d<f32x4>,
     smp: uniform sampler,
     control: uniform u32,
+    turn: varying f32,
 ) -> varying Reflection
 {
     let d = load(depth, p);
@@ -96,11 +120,28 @@ spmd fn resolve_pixel(
     var support = 0.0;
     var valid = 0.0;
     var moving = 0.0;
+    var silent = false;   // traced: a block that has no ray in this frame was left out
     // Four half-rate neighbours around this pixel. Re-evaluate each ray's
     // specular lobe here and normalize by the generating pixel's GGX PDF.
-    for (i in u32(0)..4)
+    let gloss = filter_strength(rough);
+    let way = f32x2(cos(turn * 6.2831853), sin(turn * 6.2831853));
+    for (i in u32(0)..select(traced, u32(8), u32(4)))
     {
-        let q = min((max(p, u32x2(1)) - 1) / 2 + u32x2(i & 1, i >> 1), (l.size - 1) / 2);
+        var q = min((max(p, u32x2(1)) - 1) / 2 + u32x2(i & 1, (i >> 1) & 1), (l.size - 1) / 2);
+        comptime if (traced)
+        {
+            if (i >= 4)
+            {
+                if (gloss <= 0.0) { continue; }
+                // a cross, turned, its arms 2 and 3 blocks long
+                let arm = select((i & 1) == 0, way, f32x2(-way.y, way.x))
+                    * select(i < 6, 1.0, -1.0)
+                    * (2.0 + f32(i & 1));
+                let to = floor(f32x2(f32(p.x / 2), f32(p.y / 2)) + arm + 0.5);
+                let last = (l.size - 1) / 2;
+                q = u32x2(u32(clamp(to.x, 0.0, f32(last.x))), u32(clamp(to.y, 0.0, f32(last.y))));
+            }
+        }
         let from = block_pixel(q, l.size);
         let similarity = dot(n, data.unfold_normal(load(normal, from)));
         let dz = abs(load(depth, from) - d);
@@ -109,10 +150,39 @@ spmd fn resolve_pixel(
             continue;
         }
         let offset = center(from) - center(p);
-        let spatial = max(0.0, 1.0 - dot(offset, offset) * 0.09)
+        var spatial = max(0.0, 1.0 - dot(offset, offset) * 0.09)
             * clamp((similarity - 0.93) * 14.0, 0.0, 1.0);
-        support += spatial;
+        comptime if (traced)
+        {
+            if (i >= 4) { spatial = 0.5 * gloss * clamp((similarity - 0.93) * 14.0, 0.0, 1.0); }
+        }
         let hit = load(hits, q);
+        comptime if (traced)
+        {
+            if (hit.w <= NOTHING) { silent = true; continue; }
+            if (hit.w < 0.0)
+            {
+                // A ray's: what it hit, seen from this pixel.
+                let light = load(found, q);
+                let far = max(abs(light.w), 0.0001);
+                let start = common.ray(l, center(from)) * (l.camera.w / load(depth, from));
+                let diff = start + data.unfold_normal(hit.xy) * far - origin;
+                let dist = max(length(diff), 0.0001);
+                let w = spatial
+                    * lobe_ratio(n, v, diff / dist, alpha, hit.z)
+                    * sqrt(highlight_weight(light.xyz, 0.25 * filter_strength(rough)));
+                support += spatial;
+                if (w > 0.0)
+                {
+                    sum += f32x4(light.xyz, 1.0 / dist) * w;
+                    total += w;
+                    if (light.w < 0.0) { moving += w; }
+                    valid += spatial;
+                }
+                continue;
+            }
+        }
+        support += spatial;
         if (hit.w <= 0.0) { continue; }
         let hp = min(u32x2(unpack_pixel(hit.x), unpack_pixel(hit.y)), l.size - 1);
         let hd = load(depth, hp);
@@ -132,7 +202,14 @@ spmd fn resolve_pixel(
         let clip = common.previous_clip(l, center(hp), hd);
         let rgb = source(l, hp, clip.w, footprint, velocity_hit, scene, previous, smp, control);
         let w = brdf * sqrt(highlight_weight(rgb, 0.25 * filter_strength(rough)));
-        sum += f32x4(rgb, dist) * w;
+        comptime if (traced)
+        {
+            sum += f32x4(rgb, 1.0 / dist) * w;
+        }
+        else
+        {
+            sum += f32x4(rgb, dist) * w;
+        }
         total += w;
         // Only independently moving hits need aggressive history rejection.
         let size = f32x2(f32(l.size.x), f32(l.size.y));
@@ -143,8 +220,15 @@ spmd fn resolve_pixel(
         if (dot(residual, residual) > 0.0625) { moving += w; }
         valid += spatial * hit.w;
     }
-    if (total <= 1.0e-7) { return { color = f32x4(0.0), distance = 0.0 }; }
-    let result = sum / total;
+    if (total <= 1.0e-7)
+    {
+        // (nothing asked: w -1, which the accumulation leaves out)
+        let blank = traced && silent && support <= 0.001;
+        return { color = f32x4(f32x3(0.0), select(blank, -1.0, 0.0)), distance = 0.0 };
+    }
+    var result = sum / total;
+    // (distances by their inverse: beside the sky's, a near one would not count)
+    comptime if (traced) { result.w = 1.0 / max(result.w, 1.0e-6); }
     let confidence = clamp(valid / max(support, 0.001), 0.0, 1.0);
     // Premultiply before any filtering. The sign of length flags moving
     // reflected content even if the reflector itself has zero velocity.
@@ -174,6 +258,7 @@ pub kernel resolve(
     if (any(load(depth, p) > 0.0 && load(albedo, p).w < 0.6))
     {
         r = resolve_pixel(
+            false,
             l,
             p,
             depth,
@@ -181,10 +266,57 @@ pub kernel resolve(
             albedo,
             velocity,
             ssr_hits,
+            ssr_hits,
             ssr_scene,
             radiance_previous,
             smp,
             control,
+            0.0,
+        );
+    }
+    write_length(ssr_length, b, r.distance);
+    write_color(ssr_raw, b, r.color);
+}
+
+// With rays' hits.
+pub kernel resolve_rays(
+    l: *const data.LightingHeader,
+    depth: tex2d<f32>,
+    normal: tex2d<f32x2>,
+    albedo: tex2d<f32x4>,
+    velocity: tex2d<f32x2>,
+    ssr_hits: tex2d<f32x4>,
+    ssr_rays: tex2d<f32x4>,
+    ssr_scene: tex2d<f32x4>,
+    radiance_previous: tex2d<f32x4>,
+    stbn: tex2d<f32>,
+    smp: sampler,
+    control: u32,
+    ssr_length: rwtex2d<f32>,
+    ssr_raw: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let b = u32x2(group_id.x, group_id.y) * 8 + u32x2(local_id.x & 7, local_id.x >> 3);
+    if (b.x * 2 >= l.size.x || b.y * 2 >= l.size.y) { return; }
+    let p = block_pixel(b, l.size);
+    var r = Reflection{ color = f32x4(0.0), distance = 0.0 };
+    if (any(load(depth, p) > 0.0 && load(albedo, p).w < 0.6))
+    {
+        r = resolve_pixel(
+            true,
+            l,
+            p,
+            depth,
+            normal,
+            albedo,
+            velocity,
+            ssr_hits,
+            ssr_rays,
+            ssr_scene,
+            radiance_previous,
+            smp,
+            control,
+            noise(stbn, control, b, 8, 16),
         );
     }
     write_length(ssr_length, b, r.distance);
