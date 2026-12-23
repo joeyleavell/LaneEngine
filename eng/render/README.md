@@ -374,6 +374,12 @@ A machine asked for its [events and travel](../anim/README.md#events-and-moving-
 1.35 for the plain machine in the same runs, on a machine half busy with other work) and nothing on the
 GPU. One that is not asked pays nothing.
 
+Characters whose machine has [limbs](../anim/README.md#limbs-feet-on-the-ground-a-hand-on-a-gun-a-look), in one run
+beside the plain machine (machine partly busy; CPU 1.47, GPU 0.068): 1,000 with feet on uneven
+ground, 3 goals each, CPU 6.5 and GPU 0.097; with a look and a hand too, 6 goals, CPU 7.1 and GPU 0.115. The CPU's
+part is ankles and rays, and a game asks for it near the camera only (`LimbWork.far`). `render.bend_pose(r, pose,
+goals)` gives a pose goals; one without them costs what it did.
+
 ```lane
 let (id, ok) = render.add_skinned(&r, mesh);                 // load time or in a frame: a mesh row to draw with
 render.use_library(&r, &lib);                                // each frame: what the clips' library got since

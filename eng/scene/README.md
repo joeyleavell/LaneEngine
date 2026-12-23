@@ -268,6 +268,20 @@ scene.set_animator(&w, character, a);
   `pose`. `machine_notes` says which clips and bones it names that the character does not have.
   A component that runs its machine moves the entity in Play by states with `"root_motion": true`
   (the animator's own `root_motion` is for `clip`), and `last_event` says which event it passed last.
+- **Limbs** (`limb.lane`). A machine's [`"ik"`](../anim/README.md#limbs-feet-on-the-ground-a-hand-on-a-gun-a-look)
+  puts feet on the ground, hands on things and turns heads. A game calls it last in `pose`, when
+  its characters are where they are drawn:
+
+  ~~~lane
+  scene.set_limb_target(w, e, s.look, point);   // s.look = anim.limb_of(rig, "Look"); or name an entity in the file
+  let work = scene.LimbWork{ level = &s.level, dt = f.seconds, eye = eye, far = 30.0, .. };
+  scene.settle_limbs(w, &work);
+  ~~~
+
+  `far` leaves distant characters to their clips: feet cost about 5 us each on the CPU, two ankles
+  and four rays. Bones that a game asks for, and things on them, are where the limbs take them.
+  Characters that no game drives get theirs from the host (`authoring.stand`), on the scene's colliders
+  as they were when Play began.
 - **Root motion.** With `root_motion` on, a clip that goes somewhere (a walk not made "in place", a
   turn) is shown in place, and `advance_animators` moves the entity by what was taken out, so its
   feet land where the clip has them and a loop goes on from where it got to
@@ -420,6 +434,7 @@ first, then parented).
 - `collider.lane`: `Collider`, `set_collider`/`clear_collider`/`collider_of`, `place_collider`.
 - `body.lane`: `RigidBody`, `set_body`/`clear_body`/`body_of`.
 - `machine.lane`: `add_machine_asset`, `load_machine`, `find_rig`, `set_machine`, `machine_notes`.
+- `limb.lane`: `settle_limbs`, `set_limb_target`, `clear_limb_target`, `limb_shown`.
 - `emitter.lane`: `Emitter`, `set_emitter`/`clear_emitter`/`emitter_of`, `add_effect_asset`, `effect_path`.
 - `sound.lane`: `SoundEmitter`, `set_sound`/`clear_sound`/`sound_of`, `add_sound_asset`, `sound_path`.
 - `light.lane`: `Light`, `Environment`, `set_light`/`clear_light`/`light_of`, `active_sun`, the light sync, `apply_environment`.

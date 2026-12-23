@@ -234,6 +234,10 @@ Footsteps, the moment a strike lands and a roll that moves the character are in 
 ([events](../anim/README.md#events-and-moving-by-the-clip)): `anim.step_told` says in the step what
 its clips passed and how far they went.
 
+So are feet on stairs and slopes, a hand kept on a weapon and a head that looks at something: name the
+limbs in the file's `"ik"` and call `scene.settle_limbs` at the end of `pose`
+([limbs](../scene/README.md#animators)).
+
 A clip that goes somewhere (a walk not made "in place") can move the character, so its feet do not
 slide whatever its speed. Turn on **Root motion** in its animator, and step it with
 `anim.advance_moving`, which says how far the clips took it, in its own space:

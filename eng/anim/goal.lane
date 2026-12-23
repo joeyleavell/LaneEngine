@@ -1,0 +1,306 @@
+// Goals: what a pose is bent to after its clips have made it. A foot that stands on a step, a hand
+// that holds what the other one carries, a head that looks at something.
+//
+// They go with the pose, a few rows a character, and are taken in order, each on what the ones
+// before it left:
+//
+//   shift   a joint, with all below it, is moved: hips that sink to let a foot reach down
+//   reach   two bones bend and turn so that the joint at their end gets somewhere
+//   aim     a joint turns so that another one's forward points somewhere
+//
+// apply_goals is the GPU's (eng/render/shaders/skinning/pose.lane) and the CPU's: one function, so
+// a hand is where it is drawn for whoever asks. It works on finished joints: a goal turns three of
+// them, and what hangs from each goes along.
+
+pub const MAX_GOALS: u32 = 16;   // of a character
+
+pub const GOAL_SHIFT: u32 = 0;
+pub const GOAL_REACH: u32 = 1;
+pub const GOAL_AIM: u32 = 2;
+
+// 80 bytes. All in the model's space, but for what is said to be in a joint's.
+pub struct Goal
+{
+    turn: f32x4,   // reach: a rotation, as `turning` says
+    at: f32x3,     // where to; shift: how far
+    weight: f32,   // 0 to 1
+    // reach: the way the middle joint points when the limb is straight; aim: `tip`'s forward, in
+    // the joint's own space
+    pole: f32x3,
+    limit: f32,   // aim: the cosine of half the angle it turns by at most
+    root: u32,    // the joint that is moved, or turned; a reach: the upper bone's
+    mid: u32,     // reach: the knee or the elbow
+    tip: u32,     // reach: the ankle or the wrist; aim: whose forward it is
+    base: u32,    // reach: `at` and a TURN_TO are in this joint's space; NONE: the model's
+    kind: u32,
+    turning: u32,
+    _pad: u32x2,
+}
+
+pub const TURN_ALONG: u32 = 0;   // the end goes along with the lower bone
+pub const TURN_BY: u32 = 1;      // it keeps the clip's rotation, turned by `turn`
+pub const TURN_TO: u32 = 2;      // its rotation is `turn`
+
+pub fn pack_goals(first: u32, count: u32) -> u32 { return first << 6 | count; }
+
+// The rows of a rotation.
+struct Turn
+{
+    x: f32x3,
+    y: f32x3,
+    z: f32x3,
+}
+
+spmd fn rotate3(m: varying Turn, v: varying f32x3) -> varying f32x3
+{
+    return f32x3(dot(m.x, v), dot(m.y, v), dot(m.z, v));
+}
+
+spmd fn unit3(v: varying f32x3) -> varying f32x3
+{
+    return v * (1.0 / sqrt(max(dot(v, v), 1.0e-30)));
+}
+
+spmd fn turn_of(q: varying f32x4) -> varying Turn
+{
+    return {
+        x = f32x3(
+            1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+            2.0 * (q.x * q.y - q.z * q.w),
+            2.0 * (q.x * q.z + q.y * q.w),
+        ),
+        y = f32x3(
+            2.0 * (q.x * q.y + q.z * q.w),
+            1.0 - 2.0 * (q.x * q.x + q.z * q.z),
+            2.0 * (q.y * q.z - q.x * q.w),
+        ),
+        z = f32x3(
+            2.0 * (q.x * q.z - q.y * q.w),
+            2.0 * (q.y * q.z + q.x * q.w),
+            1.0 - 2.0 * (q.x * q.x + q.y * q.y),
+        ),
+    };
+}
+
+// The shortest way from direction a to b.
+spmd fn arc(a: varying f32x3, b: varying f32x3) -> varying f32x4
+{
+    let w = 1.0 + dot(a, b);
+    // (opposite: any axis across)
+    let across = select(abs(a.x) < 0.7, f32x3(0.0, -a.z, a.y), f32x3(a.z, 0.0, -a.x));
+    return unit(select(w > 1.0e-5, f32x4(cross(a, b), w), f32x4(across, 0.0)));
+}
+
+// The rotation that takes direction a, with n across it, to direction b with m across.
+spmd fn frame_to_frame(
+    a: varying f32x3,
+    n: varying f32x3,
+    b: varying f32x3,
+    m: varying f32x3,
+) -> varying Turn
+{
+    let n0 = unit3(n - a * dot(a, n));
+    let n1 = unit3(m - b * dot(b, m));
+    let c0 = cross(a, n0);
+    let c1 = cross(b, n1);
+    return {
+        x = a * b.x + n0 * n1.x + c0 * c1.x,
+        y = a * b.y + n0 * n1.y + c0 * c1.y,
+        z = a * b.z + n0 * n1.z + c0 * c1.z,
+    };
+}
+
+// a, some of the way to b.
+spmd fn part_way(a: varying Turn, b: varying Turn, k: varying f32) -> varying Turn
+{
+    let x = unit3(a.x + (b.x - a.x) * k);
+    let y0 = a.y + (b.y - a.y) * k;
+    let y = unit3(y0 - x * dot(x, y0));
+    return { x = x, y = y, z = cross(x, y) };
+}
+
+spmd fn row_unit(a: varying f32x4, b: varying f32x4, c: varying f32x4) -> varying Turn
+{
+    // (a joint's columns are its axes, by its scale)
+    let x = unit3(f32x3(a.x, b.x, c.x));
+    let y = unit3(f32x3(a.y, b.y, c.y));
+    let z = unit3(f32x3(a.z, b.z, c.z));
+    return { x = f32x3(x.x, y.x, z.x), y = f32x3(x.y, y.y, z.y), z = f32x3(x.z, y.z, z.z) };
+}
+
+spmd fn place_at(rows: uniform []const f32x4, at: varying u32) -> varying f32x3
+{
+    return f32x3(gather(rows, at).w, gather(rows, at + 1).w, gather(rows, at + 2).w);
+}
+
+// Bends a character's finished joints, 3 rows each from `at` on, to the goals `list` says
+// (pack_goals).
+pub spmd fn apply_goals(
+    rows: uniform []f32x4,
+    at: varying u32,
+    joints: uniform []const Joint,
+    first_joint: varying u32,
+    count: varying u32,
+    goals: uniform []const Goal,
+    list: varying u32,
+)
+{
+    for (i in 0..list & 63)
+    {
+        let g = gather(goals, (list >> 6) + i);
+        let a = place_at(rows, at + g.root * 3);
+        let none: varying Turn = {
+            x = f32x3(1.0, 0.0, 0.0),
+            y = f32x3(0.0, 1.0, 0.0),
+            z = f32x3(0.0, 0.0, 1.0),
+        };
+        // What is done to the root, the middle and the end: turned about `from`, put at `to`.
+        var turn0 = none;
+        var turn1 = none;
+        var turn2 = none;
+        var to0 = a;
+        var from1 = a;
+        var to1 = a;
+        var from2 = a;
+        var to2 = a;
+        var mid = g.root;
+        var tip = g.root;
+        if (g.kind == GOAL_SHIFT)
+        {
+            to0 = a + g.at * g.weight;
+        }
+        else if (g.kind == GOAL_AIM)
+        {
+            let t = at + g.tip * 3;
+            let eye = place_at(rows, t);
+            let own = row_unit(gather(rows, t), gather(rows, t + 1), gather(rows, t + 2));
+            var q = arc(unit3(rotate3(own, g.pole)), unit3(g.at - eye));
+            if (q.w < g.limit)
+            {
+                q = f32x4(unit3(q.xyz) * sqrt(max(1.0 - g.limit * g.limit, 0.0)), g.limit);
+            }
+            let whole = f32x4(0.0, 0.0, 0.0, 1.0);
+            turn0 = turn_of(unit(whole + (q - whole) * g.weight));
+        }
+        else
+        {
+            mid = g.mid;
+            tip = g.tip;
+            let b = place_at(rows, at + mid * 3);
+            let t = at + tip * 3;
+            let c = place_at(rows, t);
+            var want = g.at;
+            var facing = turn_of(g.turn);
+            if (g.base != NONE)
+            {
+                let r = at + g.base * 3;
+                let r0 = gather(rows, r);
+                let r1 = gather(rows, r + 1);
+                let r2 = gather(rows, r + 2);
+                let p = f32x4(g.at, 1.0);
+                want = f32x3(dot(r0, p), dot(r1, p), dot(r2, p));
+                let o = row_unit(r0, r1, r2);
+                let f = facing;
+                facing = {
+                    x = f.x * o.x.x + f.y * o.x.y + f.z * o.x.z,
+                    y = f.x * o.y.x + f.y * o.y.y + f.z * o.y.z,
+                    z = f.x * o.z.x + f.y * o.z.y + f.z * o.z.z,
+                };
+            }
+            want = c + (want - c) * g.weight;
+            let upper = sqrt(dot(b - a, b - a));
+            let lower = sqrt(dot(c - b, c - b));
+            let was = sqrt(dot(c - a, c - a));
+            let e0 = unit3(c - a);
+            let way = want - a;
+            // As far as it goes: not quite straight, or as straight as the clip has it.
+            let far = sqrt(dot(way, way));
+            let d = clamp(
+                far,
+                abs(upper - lower) * 1.01 + 1.0e-6,
+                max((upper + lower) * 0.999, was),
+            );
+            let e1 = select(far > 1.0e-6, unit3(way), e0);
+            // Which way it bends: as it did, and where it was all but straight, to the pole.
+            let bent = (b - a) - e0 * dot(b - a, e0);
+            let hint = g.pole - e0 * dot(g.pole, e0);
+            let side = unit3(bent + hint * (0.02 * upper));
+            let swing = turn_of(arc(e0, e1));
+            let side1 = rotate3(swing, side);
+            let x = (upper * upper + d * d - lower * lower) / (2.0 * d);
+            let y = sqrt(max(upper * upper - x * x, 0.0));
+            let b1 = a + e1 * x + side1 * y;
+            let c1 = a + e1 * d;
+            let n0 = cross(e0, side);
+            let n1 = cross(e1, side1);
+            turn0 = frame_to_frame(unit3(b - a), n0, unit3(b1 - a), n1);
+            turn1 = frame_to_frame(unit3(c - b), n0, unit3(c1 - b1), n1);
+            from1 = b;
+            to1 = b1;
+            from2 = c;
+            to2 = c1;
+            turn2 = turn1;
+            if (g.turning == TURN_BY)
+            {
+                turn2 = part_way(turn1, facing, g.weight);
+            }
+            else if (g.turning == TURN_TO)
+            {
+                let o = row_unit(gather(rows, t), gather(rows, t + 1), gather(rows, t + 2));
+                // facing * inverse(o)
+                let whole: varying Turn = {
+                    x = f32x3(dot(facing.x, o.x), dot(facing.x, o.y), dot(facing.x, o.z)),
+                    y = f32x3(dot(facing.y, o.x), dot(facing.y, o.y), dot(facing.y, o.z)),
+                    z = f32x3(dot(facing.z, o.x), dot(facing.z, o.y), dot(facing.z, o.z)),
+                };
+                turn2 = part_way(turn1, whole, g.weight);
+            }
+        }
+        for (j in g.root..count)
+        {
+            // The nearest of the three above it (or it). A parent is an earlier joint.
+            var k = j;
+            while (k != NONE && k > g.root && k != mid && k != tip)
+            {
+                k = gather(joints, first_joint + k).parent;
+            }
+            if (k == NONE || k < g.root) { continue; }
+            var m = turn0;
+            var from = a;
+            var to = to0;
+            if (k == mid && k != g.root) { m = turn1; from = from1; to = to1; }
+            if (k == tip && k != g.root) { m = turn2; from = from2; to = to2; }
+            let r = at + j * 3;
+            let r0 = gather(rows, r);
+            let r1 = gather(rows, r + 1);
+            let r2 = gather(rows, r + 2);
+            let off = to - rotate3(m, from);
+            scatter(rows, r, below(f32x4(m.x, off.x), r0, r1, r2));
+            scatter(rows, r + 1, below(f32x4(m.y, off.y), r0, r1, r2));
+            scatter(rows, r + 2, below(f32x4(m.z, off.z), r0, r1, r2));
+        }
+    }
+}
+
+// Bends characters of model m that pose_models or pose_samples posed: character i's joints are
+// out[i * joints ..], its goals lists[i].
+pub fn bend_models(l: *const Library, m: u32, goals: []const Goal, lists: []const u32, out: []Mat)
+{
+    bend_many(l.joints, l.models[m].first_joint, l.models[m].joints, goals, lists, out);
+}
+
+spmd fn bend_many(
+    joints: uniform []const Joint,
+    first: uniform u32,
+    count: uniform u32,
+    goals: uniform []const Goal,
+    lists: uniform []const u32,
+    out: uniform []Mat,
+)
+{
+    let rows = slice(ptr_cast(f32x4, out.ptr), len(out) * 3);
+    foreach (i in 0..trunc(u32, len(lists)))
+    {
+        apply_goals(rows, i * count * 3, joints, first, count, goals, lists[i]);
+    }
+}

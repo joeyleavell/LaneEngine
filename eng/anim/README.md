@@ -33,6 +33,8 @@ let box = anim.palette(&lib, skin, joints, rows);            // 3x4 matrices to 
 | `graph.lane` | `Graph`, `Machine`: a state machine, the character that is in it, `step`, `mix_of`, `pack_machine` |
 | `told.lane` | `step_told`'s `Told`: the events a step passed, how far its clips carried the character |
 | `graph_file.lane` | `read_graph`: the `.lanim` file |
+| `goal.lane` | `Goal`, `apply_goals`: a finished pose bent so that a foot, a hand or a head gets somewhere, the GPU's and the CPU's |
+| `limb.lane` | the `.lanim`'s `"ik"`: which goals, eased from frame to frame |
 | `additive.lane` | clips to add (`additive`), and masks |
 | `pose.lane` | `sample_of`; `pose_models`, `palette` (the CPU's) |
 | `joint.lane` | `joint_job`, `pose_joints`: single joints on the CPU, a lane each, sampling only the joints above them |
@@ -236,6 +238,40 @@ facing = facing * told.travel.turn;
 - **It is no state.** A client that takes a step again is told the same again: a sound or a spark should
   be counted in the game's state and made when it is shown, as Parade's are.
 
+### Limbs: feet on the ground, a hand on a gun, a look
+
+After the layers, the pose can be bent to the world. The file names what (up to 8 limbs, taken in
+its order, so a hand can hold what a turned chest moved):
+
+```json
+"ik": {
+  "Feet": { "feet": ["LeftFoot", "RightFoot"], "hips": "Hips", "reach": 0.45, "weight": "grounded" },
+  "Look": { "look": "Head", "with": { "Neck": 0.35 }, "limit": 75, "not_in": ["Reload"] },
+  "Hold": { "hand": "LeftHand", "to": "Grip", "weight": "aim", "not_in": ["Reload"] }
+}
+```
+
+- **Feet** stand on what is under them, up to `reach` metres up or down (0.5), the sole along the
+  slope while the foot is near the ground. The hips sink so that the lower foot reaches.
+- **A hand** goes to an entity named `to`: one of the character's own first (a grip on the gun that is
+  on the other hand's bone), then one in the scene that no other character carries; or where the game
+  says. `"turn": true` takes its rotation too.
+- **A look** turns a head to an entity or a point, never more than `limit` degrees (70) from ahead.
+  `with` gives other bones a share of the turn.
+- **`weight`** is 0 to 1 or a value; **`not_in`** lists states in which the limb lets go. Weights and
+  places are eased, so a limb never snaps.
+
+Knees bend ahead and elbows down and back; the model faces +z. Games call
+[`scene.settle_limbs`](../scene/README.md#animators), which finds the ground and the entities. It is how
+a frame looks, not game state: nothing of it is packed or replayed.
+
+**The GPU does the bending.** A limb becomes one or a few `Goal`s that go with the pose, and the pose
+shader calls `apply_goals` on the finished joints. For 1,000 characters of 23 joints the goals add 0.015
+to 0.05 ms there (1 to 6 each). On the CPU the same function takes 0.8 to 4.5 ms, and it would need
+every joint posed (1.6 ms) and every palette made and sent (3.1 ms) for characters the GPU poses in
+0.04 (`samples/character --goals`). The CPU works out only the ankles, for the rays, and joints a game asks for
+(`bent_joint`); tests hold the two to the same answer. `render.bend_pose` takes goals of your own.
+
 ## Root motion
 
 A clip that ends somewhere else than it starts moves the hips away from the character, and back
@@ -273,5 +309,5 @@ tight box by about a limb's thickness.
 
 ## Not here
 
-IK, morph targets, ragdolls and retargeting between skeletons of
+Morph targets, ragdolls and retargeting between skeletons of
 different proportions.

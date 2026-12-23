@@ -1,0 +1,441 @@
+// eng.scene: characters' limbs in the world: feet on the ground under them, hands on what they
+// hold, heads that look at something (eng.anim's limb.lane, the "ik" of a .lanim).
+//
+//     scene.set_machine(w, e, &s.machine, back);        // pose: who plays what, where they are
+//     scene.set_limb_target(w, e, s.look, point);       // where there is no entity to look at
+//     let work = scene.LimbWork{ level = &s.level, dt = f.dt, .. };
+//     scene.settle_limbs(w, &work);
+//
+// Only the ankles of characters with feet are worked out on the CPU, for the rays. What comes of it
+// is a few goals (anim.Goal) that go to the GPU with the pose, which bends it there.
+//
+// It is how a frame looks, eased by the frame's time: no game state, and no part of a replay.
+
+import std.bits;
+import std.str;
+import eng.anim;
+import eng.collision;
+import eng.world;
+
+pub struct LimbWork
+{
+    level: *const collision.Level,   // null: no ground, feet go by their clips
+    dt: f32,
+    eye: f32x3,                      // characters further than `far` from it are left alone
+    far: f32 = 1.0e9,
+    // the characters whose component plays (a host's), instead of those a game drives
+    undriven: bool = false,
+    layers: u32 = collision.BLOCKING,
+}
+
+pub struct LimbStats
+{
+    characters: u32,
+    rays: u32,
+    goals: u32,
+}
+
+// Gives limb `limb` (anim.limb_of) of e a place in the world to go to, until it gets another or
+// clear_limb_target. Its file's "to" counts where it has none.
+pub fn set_limb_target(w: *World, e: Entity, limb: u32, at: f32x3) -> bool
+{
+    if (machine_of(w, e) == null || limb >= anim.MAX_LIMBS) { return false; }
+    let q = &w.rigs.mixed[w.rigs.mixed_at[e.index]];
+    q.wants[limb] = at;
+    q.wanted |= 1 << limb;
+    return true;
+}
+
+pub fn clear_limb_target(w: *World, e: Entity, limb: u32)
+{
+    if (machine_of(w, e) == null || limb >= anim.MAX_LIMBS) { return; }
+    w.rigs.mixed[w.rigs.mixed_at[e.index]].wanted &= ~(1 << limb);
+}
+
+// How much limb `limb` of e's character shows, 0 to 1.
+pub fn limb_shown(w: *const World, e: Entity, limb: u32) -> f32
+{
+    if (!has_animator_of(w, e) || w.rigs == null || limb >= anim.MAX_LIMBS) { return 0.0; }
+    let i = w.rigs.mixed_at[e.index];
+    if (i == NONE || !w.rigs.mixed[i].machined) { return 0.0; }
+    return w.rigs.mixed[i].limbs.weights[limb];
+}
+
+// Whether a character has feet that look for ground: of those a game drives, or of the others.
+pub fn needs_ground(w: *World, undriven: bool) -> bool
+{
+    let g = w.rigs;
+    if (g == null) { return false; }
+    refresh_actors(w);
+    for (i in 0..g.actor_count)
+    {
+        let slot = g.actors[i].slot;
+        let r = g.rig_at[slot];
+        if (r == NONE || bits.get(&g.driven, slot) == undriven) { continue; }
+        let k = g.rigs[r].rig.graph;
+        for (n in 0..k.limb_count)
+        {
+            if (k.limbs[n].live && k.limbs[n].kind == .feet) { return true; }
+        }
+    }
+    return false;
+}
+
+// Entity `name`: under the character first, then in the scene, but not what others carry.
+fn limb_entity(w: *const World, slot: u32, name: []const u8) -> Entity
+{
+    var s = next_under(w, slot, slot);
+    while (s != NONE)
+    {
+        let e = entity_at(w, s);
+        if (str.equal(name_of(w, e), name)) { return e; }
+        s = next_under(w, s, slot);
+    }
+    var e = first_root(w);
+    while (is_valid(e))
+    {
+        if (str.equal(name_of(w, e), name) && !is_valid(character_above(w, e))) { return e; }
+        e = next_in_tree(w, e);
+    }
+    return NO_ENTITY;
+}
+
+// Where `to` is for the character of actor `a`: on one of its bones, or in its model's space.
+fn target_at(
+    w: *World,
+    a: *const Actor,
+    to: Entity,
+    model: anim.Mat,
+    back: anim.Mat,
+) -> anim.LimbTarget
+{
+    let g = w.rigs;
+    // Up to a bone of this character, if it is on one.
+    var t = IDENTITY_TRANSFORM;
+    var q = u32(to.index);
+    while (q != NONE && q != a.slot)
+    {
+        let e = entity_at(w, q);
+        t = world.compose(world.local_of(&w.core, e), t);
+        let i = g.follow_at[q];
+        if (is_follow(w, i, e) && g.follows[i].slot == a.slot)
+        {
+            // Its offsets are the character's size, a joint's space may be another (centimetres).
+            let f = &g.follows[i];
+            let holder = under(w, parent_slot(w, q), NONE).scale;
+            let unit = holder / max(anim.largest_scale(model) * f.rest, 1.0e-12);
+            return { has = true, at = t.position * unit, turn = t.rotation, base = f.joint };
+        }
+        q = parent_slot(w, q);
+    }
+    let there = under(w, u32(to.index), NONE);
+    return target_in(back, there.position, there.rotation);
+}
+
+fn target_in(back: anim.Mat, at: f32x3, turn: f32x4) -> anim.LimbTarget
+{
+    return {
+        has = true,
+        at = anim.transform(back, at),
+        turn = anim.normalize_quat(quat_mul(anim.rotation_of(back), turn)),
+        base = NONE,
+    };
+}
+
+// Feet, hands and looks of this frame, for characters whose machines are set and that stand where
+// they are drawn. Once a frame, last in a game's pose.
+pub fn settle_limbs(w: *World, o: *const LimbWork) -> LimbStats
+{
+    var stats = LimbStats{ .. };
+    let g = w.rigs;
+    if (g == null) { return stats; }
+    refresh_actors(w);
+    // The ankles of all of them, together: `next` counts them again below.
+    var jobs: u32 = 0;
+    for (pass in 0..2)
+    {
+        var next: u32 = 0;
+        for (i in 0..g.actor_count)
+        {
+            let a = &g.actors[i];
+            let r = g.rig_at[a.slot];
+            let at = g.mixed_at[a.slot];
+            if (r == NONE || at == NONE || !g.mixed[at].machined) { continue; }
+            if (g.rigs[r].rig.graph.limbs_used == 0) { drop_goals(g, at); continue; }
+            if (bits.get(&g.driven, a.slot) == o.undriven) { continue; }
+            let rig = g.rigs[r].rig;
+            let q = &g.mixed[at];
+            let mesh = under(w, a.mesh, NONE);
+            let off = mesh.position - o.eye;
+            if (!bits.get(&w.world_visible, a.slot) || dot(off, off) > o.far * o.far)
+            {
+                drop_goals(g, at);
+                q.limbs = { .. };
+                continue;
+            }
+            if (pass == 0)
+            {
+                ready_rows(w, a.slot, a.model);
+                if (o.level == null) { continue; }
+                for (k in 0..rig.graph.limb_count)
+                {
+                    let k1 = &rig.graph.limbs[k];
+                    if (!k1.live || k1.kind != .feet || !rig.limbs[k].ok) { continue; }
+                    for (f in 0..k1.count)
+                    {
+                        if (u64(jobs) == len(g.jobs)) { continue; }
+                        g.jobs[jobs] = {
+                            sample = sample_of_mixed(g, at),
+                            first_joint = g.lib.models[a.model].first_joint,
+                            joint = rig.limbs[k].tip[f],
+                        };
+                        g.job_of[jobs] = i << 5 | k << 2 | f;
+                        jobs += 1;
+                    }
+                }
+                continue;
+            }
+            next += settle_one(w, o, a, at, rig, next, jobs, &stats);
+        }
+        if (pass == 0 && jobs > 0)
+        {
+            anim.pose_joints_of(&g.lib, g.rows, g.jobs[0..jobs], g.job_out[0..jobs]);
+            var n: u32 = 0;
+            while (n < jobs)
+            {
+                cast_feet(w, o, n, min(n + FEET_AT_ONCE, jobs));
+                n += FEET_AT_ONCE;
+            }
+            stats.rays = jobs * 2;
+        }
+    }
+    return stats;
+}
+
+fn drop_goals(g: *Rigs, at: u32)
+{
+    let q = &g.mixed[at];
+    if (q.goal_count == 0) { return; }
+    q.goal_count = 0;
+    g.stamp += 1;
+    q.stamp = g.stamp;
+}
+
+// The goals of one character, whose feet are those of Rigs.jobs from `first`. Returns how many.
+fn settle_one(
+    w: *World,
+    o: *const LimbWork,
+    a: *const Actor,
+    at: u32,
+    rig: *const anim.Rig,
+    first: u32,
+    jobs: u32,
+    stats: *LimbStats,
+) -> u32
+{
+    let g = w.rigs;
+    let q = &g.mixed[at];
+    let s = &q.limbs;
+    // The model's space in the world, and back.
+    let model = model_space(w, a);
+    let back = anim.inverse(model);
+    let metre = anim.largest_scale(back);
+    let origin = anim.translation_of(model);
+    // (moved elsewhere at once: nothing to ease from)
+    let jump = origin - q.stood;
+    if (dot(jump, jump) > 1.0) { s.begun = false; }
+    q.stood = origin;
+    var goals: [16]anim.Goal = undefined;
+    var n: u32 = 0;
+    var used: u32 = 0;
+    for (x in 0..rig.graph.limbs_used)
+    {
+        let i = rig.graph.limb_order[x];
+        let k = &rig.graph.limbs[i];
+        let b = &rig.limbs[i];
+        if (!b.ok || n + k.count + 1 > anim.MAX_GOALS) { continue; }
+        if (k.kind == .feet)
+        {
+            if (o.level == null || first + used + k.count > jobs) { continue; }
+            let weight = anim.limb_weight(rig, &q.machine, i, s, true, o.dt);
+            var ground: [4]anim.Ground = undefined;
+            for (f in 0..k.count)
+            {
+                ground[f] = g.grounds[first + used + f];
+                ground[f].height *= metre;
+                let n1 = anim.transform(back, origin + ground[f].normal);
+                ground[f].normal = n1 / max(sqrt(dot(n1, n1)), 1.0e-12);
+            }
+            let up = anim.transform(back, origin + f32x3(0.0, 1.0, 0.0));
+            n += anim.feet_goals(
+                k,
+                b,
+                s,
+                weight,
+                g.job_out[first + used..first + used + k.count],
+                ground[0..k.count],
+                up / max(sqrt(dot(up, up)), 1.0e-12),
+                metre,
+                o.dt,
+                goals[n..],
+            );
+            used += k.count;
+            continue;
+        }
+        var t = anim.LimbTarget{ .. };
+        if ((q.wanted >> i & 1) != 0)
+        {
+            t = target_in(back, q.wants[i], f32x4(0.0, 0.0, 0.0, 1.0));
+        }
+        else if (k.to.len > 0)
+        {
+            var e = q.found[i];
+            if (!is_valid(e) || !is_alive(w, e) || !str.equal(name_of(w, e), anim.name_text(&k.to)))
+            {
+                // (one that is not there is looked for again only when the scene's lists change)
+                e = NO_ENTITY;
+                if (q.looked[i] != g.listed) { e = limb_entity(w, a.slot, anim.name_text(&k.to)); }
+                q.looked[i] = g.listed;
+                q.found[i] = e;
+            }
+            if (is_valid(e)) { t = target_at(w, a, e, model, back); }
+        }
+        let weight = anim.limb_weight(rig, &q.machine, i, s, t.has, o.dt);
+        if (k.kind == .hand)
+        {
+            n += anim.hand_goal(k, b, weight, &t, goals[n..]);
+        }
+        else
+        {
+            n += anim.look_goals(k, b, s, i, weight, &t, o.dt, goals[n..]);
+        }
+    }
+    s.begun = true;
+    stats.characters += 1;
+    stats.goals += n;
+    if (!anim.same_goals(goals[0..n], q.goals[0..q.goal_count]))
+    {
+        for (i in 0..n) { q.goals[i] = goals[i]; }
+        q.goal_count = n;
+        g.stamp += 1;
+        q.stamp = g.stamp;
+    }
+    return used;
+}
+
+// The model's space of actor `a` in the world.
+fn model_space(w: *const World, a: *const Actor) -> anim.Mat
+{
+    let mesh = under(w, a.mesh, NONE);
+    let m = anim.from_trs(mesh.position, mesh.rotation, f32x3(mesh.scale));
+    let to_mesh = w.rigs.lib.skins[a.skin].to_mesh;
+    if (anim.is_identity(to_mesh)) { return m; }
+    return anim.mul(m, { r = to_mesh });
+}
+
+const FEET_AT_ONCE: u32 = 32;
+
+// The ground for feet from..to of Rigs.jobs: under the ankle or under the ball, whichever holds the
+// foot higher. (On a stair's edge it stands by the ball.) Heights and normals are the world's.
+// Two rays a foot, all of them in one batch: several times cheaper than one by one.
+fn cast_feet(w: *World, o: *const LimbWork, from: u32, to: u32)
+{
+    let g = w.rigs;
+    var at: [64]f32x3 = undefined;
+    var x: [64]f32 = undefined;
+    var y: [64]f32 = undefined;
+    var z: [64]f32 = undefined;
+    var still: [64]f32 = undefined;
+    var down: [64]f32 = undefined;
+    var t: [64]f32 = undefined;
+    var prim: [64]u32 = undefined;
+    var nx: [64]f32 = undefined;
+    var ny: [64]f32 = undefined;
+    var nz: [64]f32 = undefined;
+    var who = NONE;
+    var model = anim.identity();
+    var floor: f32 = 0.0;
+    for (i in from..to)
+    {
+        let of = g.job_of[i];
+        let a = &g.actors[of >> 5];
+        if (who != of >> 5)
+        {
+            who = of >> 5;
+            model = model_space(w, a);
+            floor = anim.translation_of(model).y;
+        }
+        let rig = g.rigs[g.rig_at[a.slot]].rig;
+        let limb = of >> 2 & 7;
+        let reach = rig.graph.limbs[limb].reach;
+        let ankle = g.job_out[i];
+        let n = (i - from) * 2;
+        at[n] = anim.transform(model, anim.translation_of(ankle));
+        at[n + 1] = anim.transform(model, anim.transform(ankle, rig.limbs[limb].toe[of & 3]));
+        for (k in n..n + 2)
+        {
+            x[k] = at[k].x;
+            y[k] = floor + reach;
+            z[k] = at[k].z;
+            down[k] = -2.0 * reach;
+            still[k] = 0.0;
+        }
+        g.grounds[i] = { normal = f32x3(0.0, 1.0, 0.0), .. };
+    }
+    let n = u64(to - from) * 2;
+    collision.nearest_batch(
+        o.level,
+        {
+            count = to * 2 - from * 2,
+            x = x[0..n],
+            y = y[0..n],
+            z = z[0..n],
+            dx = still[0..n],
+            dy = down[0..n],
+            dz = still[0..n],
+        },
+        collision.ray_shape(),
+        1.0,
+        o.layers,
+        { t = t[0..n], prim = prim[0..n], nx = nx[0..n], ny = ny[0..n], nz = nz[0..n] },
+    );
+    for (k in 0..(to - from) * 2)
+    {
+        if (prim[k] == collision.NONE || ny[k] < 0.5) { continue; }
+        let out = &g.grounds[from + k / 2];
+        // The ball's ground, followed to under the ankle.
+        let d = at[k & 62] - at[k];
+        let over = down[k] * -0.5;   // the reach
+        let up = over + down[k] * t[k] - (nx[k] * d.x + nz[k] * d.z) / ny[k];
+        if (!out.hit || up > out.height + 1.0e-4)
+        {
+            slice(out, 1)[0] = { hit = true, height = up, normal = f32x3(nx[k], ny[k], nz[k]) };
+        }
+    }
+}
+
+// Joint `joint` of the character in slot s, which has goals (and whose rows are
+// ready), as they leave it.
+fn joint_with_goals(w: *const World, s: u32, model: u32, joint: u32) -> anim.Mat
+{
+    let g = w.rigs;
+    let i = g.mixed_at[s];
+    let q = &g.mixed[i];
+    let sample = sample_of_mixed(g, i);
+    return anim.bent_joint(
+        &g.lib,
+        model,
+        &sample,
+        g.rows,
+        q.goals[0..q.goal_count],
+        joint,
+        g.bend_work,
+        g.bend_all,
+    );
+}
+
+fn has_goals(g: *const Rigs, s: u32) -> bool
+{
+    let i = g.mixed_at[s];
+    return i != NONE && g.mixed[i].goal_count > 0;
+}

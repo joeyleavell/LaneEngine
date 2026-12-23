@@ -160,6 +160,9 @@ tool commands do this per call ([tools/mcp](../../tools/mcp/README.md)). Collide
 a built-in scene component, not a reflected one; [eng/scene](../scene/README.md#colliders)
 says why.
 
+`footing.lane`: `stand` keeps such a level for the feet of characters that no game drives (hosts call
+it once a frame), made only when a scene has one, and again when its colliders changed.
+
 ## Determinism
 
 The tree, the grid and every answer are functions of the inputs and their order, not of

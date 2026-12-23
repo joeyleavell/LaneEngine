@@ -10,7 +10,8 @@ lane-out\character\character.exe --count 1000                     a crowd
 lane-out\character\character.exe --shot out.ppm --frames 60       60 moving frames, the last one saved
 lane-out\character\character.exe --bench [--still]                0, 1, 100 and 1,000 characters
 lane-out\character\character.exe --stress                         thousands, with a skeleton each
-lane-out\character\character.exe --mixes                          1,000 that blend up to five clips each
+lane-out\character\character.exe --mixes                          1,000 that blend up to five clips each, run state machines, and stand on uneven ground
+lane-out\character\character.exe --goals                          bending poses, on the CPU and on the GPU
 ```
 
 The results are in [eng.render's README](../../eng/render/README.md#skinned-meshes).
