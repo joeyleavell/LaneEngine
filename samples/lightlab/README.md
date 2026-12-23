@@ -23,6 +23,9 @@ Settings, **Camera**, try the f-stop, **Pick focus** on a sphere, **Aperture bla
 **Depth of field** checkbox. Put the camera low and about a meter from the red sphere, which it keeps
 in focus. How finely it samples is in the Quality menu. `samples/lens` measures it against the truth.
 
+Motion blur is on in it too: turn or fly the camera, then change **Shutter 1/s** or **Shutter angle**
+under Camera. A slower shutter blurs more.
+
 ## The viewer
 
 Build the shared viewer from the engine root. **R** toggles reflections,

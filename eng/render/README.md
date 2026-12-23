@@ -35,6 +35,7 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one Lane m
 | `shaders/ao` | Ground-truth ambient occlusion in `gtao.lane`, its prefiltered depth levels in `depth.lane` and history accumulation in `temporal.lane` | yes, projection tested |
 | `shaders/aa` | Spatial and temporal anti-aliasing in `fxaa.lane`, `smaa.lane` and `taa.lane` | yes |
 | `shaders/dof` | Depth of field: circles and tiles, the gather, its history and the blend, in `dof.lane` | yes, taps tested |
+| `shaders/motion` | Motion blur: motion and tiles, the gather and the blend, in `motion_blur.lane` | yes, packing tested |
 | `shaders/post` | `bloom.lane` runs the reduction and reconstruction passes and calls `tonemap.lane` for display through the same pipeline | yes |
 | `shaders/shadows` | Cascade rendering in `depth.lane`, split range in `depth_range.lane` and hard, PCF and PCSS sampling in `sampling.lane` | yes, `depth_range` tested |
 | `shaders/local_shadows` | Point and spot light shadows in one atlas: `select.lane` (tile sizes and packing), `schedule.lane` (cache and budget), `cull.lane` (objects against scheduled tiles), `depth.lane` (one render pass, clip distances per tile) and `sampling.lane` (PCF in compose) | yes, select, faces and cull tested |
@@ -204,6 +205,11 @@ dof_reach       compute    the largest circle in front that reaches each tile
 dof_gather      compute    what is in front of the focus and what is behind, blurred
 dof_settle      compute    both into their history
 dof_blend       graphics   over HDR
+motion_setup    compute    `Lighting.motion_blur`: velocity and depth -> how things move while the shutter is open, tiles
+motion_reach    compute    the fastest motion that reaches each tile
+motion_gather   compute    the blur at half size
+motion_even     compute    unless Quality.motion_half: the blur of tiles that move as one, at full size
+motion_blend    graphics   over HDR
 bloom_down x5   graphics   HDR -> half through 1/32 resolution
 bloom_up x4     graphics   tent reconstruction with detail from each finer level
 tonemap         graphics   HDR and bloom -> perceptual sRGB SDR
@@ -1506,6 +1512,86 @@ The images take 55 MB at 1440p and 124 MB at 4K.
 - Things out of the picture do not blur into it, so the edge bands of near objects differ.
 - After the focus jumps, small bright lamps are noisy for a few frames. A camera cut starts a new history.
 - A layer is in front relative to the largest circle nearby. Two near things at different distances share a layer.
+
+### Motion blur
+
+`motion_blur.lane` and `shaders/motion`. `Lighting.motion_blur` turns it on for a scene (default off).
+The lens's `shutter` says how long things blur for, in seconds, so they blur as much at 30 frames a second
+as at 240. `shutter_angle` in degrees of the frame (180 is film's) takes its place where it is not 0, and
+then blurs less at higher frame rates. `max_motion` (0.06 of the view's height, at most 0.1) is the longest
+blur. `camera_motion_blur` false leaves the camera's own motion out, and `camera_motion` (0 to 1) says how
+much of it counts. What the camera follows stays sharp either way. `Quality.motion_taps` is what it may
+cost, and `motion_half` keeps all of it at half size. With the scene or the quality off there is no pass, no
+image (they go 300 frames after the last use) and no shader work.
+
+`frame_time` tells the renderer how much time the scene moved by for the next frame; the editor and
+`eng.player` call it. Without it, frames shown go by the clock and frames rendered to memory as 1/60 s.
+
+**The passes** follow Jorge Jimenez, [Next Generation Post Processing in Call of Duty: Advanced
+Warfare](https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/)
+(2014) and McGuire et al., *A Reconstruction Filter for Plausible Motion Blur* (2012). The shutter opens
+around the frame: half of the blur is before it and half after.
+
+1. `motion_setup`: from the velocity and the depth, how things move while the shutter is open and how far
+   they are, in 32 bits at half size, and each 32 x 32 pixel tile's fastest. The velocity buffer has moved
+   objects, skinned meshes and the camera. The sky is not in it and gets the camera's motion here.
+2. `motion_reach`: per tile, the fastest motion that reaches it, along its line, and how much motions differ.
+3. `motion_gather`, half size: half of the taps look along the fastest motion for what passes *in
+   front* of the pixel (at least 0.3% nearer, and moving another way), each by its own motion. The
+   other half go along the pixel's own motion, for its surface and what that uncovers, which is
+   guessed from what is seen closest beside it. So what stands still behind or before something fast
+   is sharp. Tiles where nothing moves cost next to nothing.
+4. `motion_even`, full size, at High and Ultra: tiles whose motions are within a quarter of each other (a
+   camera that turns) take a plain average, and keep their full sharpness across the motion.
+5. `motion_blend`: over the full-size image, averaging the taps' noise over five pixels along the motion.
+
+**Where in the frame**: after depth of field, before HDR post materials, the meter, bloom and tone mapping.
+Lamps then draw bright streaks, and SMAA T2x sees the blurred image. A camera cut has no blur.
+
+**Against the truth.** `samples/lens --motion --compare` averages the frame at 128 moments while a
+1/60 s shutter is open. Mean error of 255 at 1080p:
+
+| View | Low (8 taps, half) | Medium (12, half) | High (16) |
+|---|---|---|---|
+| 0: things that move, a still camera | 0.32 | 0.31 | 0.32 |
+| 1: the camera turns, 92 degrees a second | 1.95 | 1.88 | 0.96 |
+| 2: it flies ahead at 14 m/s | 3.71 | 3.56 | 3.52 |
+| 3: it follows a ball at 6 m/s, past wires a meter away | 6.23 | 5.95 | 5.76 |
+| 4: it and the things move | 2.79 | 2.51 | 2.37 |
+
+Views 2 and 3 have things that blur further than the longest blur allows, which is part of their error.
+At 30, 60, 120 and 240 frames a second views 0 and 4 come out the same (0.32 and 2.36 to 2.38). With
+depth of field too, against 512 moments and points of the lens: 1.89 and 4.64.
+
+Noise while everything keeps moving alike: a pixel changes by 0.77 of 255 a frame in view 1 at High, 1.36 at
+Low. What stands still does not change at all.
+
+**Cost**, `samples/lens --motion --bench`, RX 7900 XTX, median of 200 frames, ms:
+
+| | Low | Medium | High | Ultra |
+|---|---|---|---|---|
+| 1440p, nothing moves | 0.05 | 0.05 | 0.07 | 0.07 |
+| 1440p, a few things move (view 0) | 0.06 | 0.06 | 0.08 | 0.09 |
+| 1440p, worst of the views | 0.15 | 0.17 | 0.26 | 0.37 |
+| the same with the longest blur at its limit | 0.17 | 0.19 | 0.26 | 0.37 |
+| 4K, view 0 | 0.14 | 0.14 | 0.18 | 0.20 |
+| 4K, worst, the longest blur at its limit | 0.40 | 0.46 | 0.67 | 0.95 |
+| Budget, 1440p worst case | 0.12 | | 0.30 | |
+
+**Low misses its budget** by 0.03 ms, 0.05 at the limit. Of its 0.15, 0.08 does not depend on the taps:
+the motion and its tiles (0.03) and the blend (0.05). The images take 41 MB at 1440p and 91 MB at 4K, or
+11 and 25 with `motion_half`.
+
+**Known artifacts**
+
+- Shadows and reflections of moving things do not blur, nor does light that moves over a still surface.
+- Glass, particles and fog take the motion of the opaque surface behind them.
+- What a fast thing uncovers is guessed from beside it: a lamp next to a fast wire can show twice.
+- Paths are straight lines: a bar that turns 24 degrees while the shutter is open is visibly too straight.
+- Things out of the picture do not blur into it.
+- What a game moves only on its fixed steps, and does not draw in between, blurs in some frames and not
+  in others where frames come faster than steps (Arena's shots).
+- Bright lamps among other motion are grainy at Low.
 
 ### Inline sun shadow benchmark
 

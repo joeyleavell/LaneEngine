@@ -1,0 +1,363 @@
+// Motion blur (shaders/motion): made the first time a scene asks for it, and let go again when it
+// has been off for a while.
+//
+// The shutter is open around the frame, half of its time before and half after: the frame stays
+// where it is and blurs both ways. How long it is open is in seconds (Lighting.shutter), so what
+// moves is as blurred at 30 frames a second as at 240, or an angle of the frame
+// (Lighting.shutter_angle), as film cameras have it.
+
+import std.gpu;
+import std.time;
+import eng.render.camera;
+import eng.render.data;
+import eng.render.frame;
+import eng.render.shaders.motion;
+
+pub struct MotionBlur
+{
+    ready: bool,
+    failed: bool,
+    valid: bool,    // the last frame was of this view
+    used: u64,      // the last frame that had it
+    clock: u64,
+    seconds: f32,   // what frame_time said of the next frame; 0: nothing
+    settings: gpu.Buffer,
+    setup: gpu.Pipeline,
+    reach: gpu.Pipeline,
+    gather: gpu.Pipeline,
+    even: gpu.Pipeline,
+    blend: gpu.Pipeline,
+    images: bool,
+    fine: bool,     // with the full-size one
+}
+
+const MOTION_SLOT: u64 = 256;
+const MOTION_KEPT: u64 = 300;   // frames its images outlive their use
+const MOST_FRAMES: f32 = 8.0;   // motion is taken to go on as it did for no longer than this
+
+// How much time the scene moved by for the next frame, where the caller knows it: what
+// moved is blurred by that. Without it frames shown go by the clock, and frames rendered to
+// memory as 60 a second.
+pub fn frame_time(r: *Renderer, seconds: f32) { r.blur.seconds = max(seconds, 0.0); }
+
+// Half of the time the shutter is open, in frames of `seconds`: `angle` in degrees of the
+// frame, or without one `shutter` in seconds.
+pub fn half_open(shutter: f32, angle: f32, seconds: f32) -> f32
+{
+    var frames = shutter / max(seconds, 1.0e-5);
+    if (angle > 0.0) { frames = angle / 360.0; }
+    return 0.5 * min(frames, MOST_FRAMES);
+}
+
+fn make_motion_pipeline(r: *Renderer, code: []const u32, info: gpu.KernelInfo) -> gpu.Pipeline
+{
+    let (pipeline, e) = gpu.create_compute_pipeline(r.dev, { code = code, info = info, .. });
+    if (!ok(r.dev, e, "motion blur")) { r.blur.failed = true; }
+    return pipeline;
+}
+
+fn make_motion(r: *Renderer) -> bool
+{
+    static_assert(size_of(motion.Settings) <= MOTION_SLOT, "a slot holds the settings");
+    let b = &r.blur;
+    b.setup = make_motion_pipeline(
+        r,
+        gpu.spirv(motion.motion_setup),
+        gpu.kernel_info(motion.motion_setup),
+    );
+    b.reach = make_motion_pipeline(
+        r,
+        gpu.spirv(motion.motion_reach),
+        gpu.kernel_info(motion.motion_reach),
+    );
+    b.gather = make_motion_pipeline(
+        r,
+        gpu.spirv(motion.motion_gather),
+        gpu.kernel_info(motion.motion_gather),
+    );
+    b.even = make_motion_pipeline(
+        r,
+        gpu.spirv(motion.motion_even),
+        gpu.kernel_info(motion.motion_even),
+    );
+    gpu.check_pipeline(motion.motion_blend_vs, motion.motion_blend_fs);
+    let over: [1]gpu.ColorTarget = [
+        {
+            format = r.hdr_format,
+            blend = true,
+            src_color = .one,
+            dst_color = .one_minus_src_alpha,
+            ..
+        },
+    ];
+    let (blend, e1) = gpu.create_graphics_pipeline(
+        r.dev,
+        {
+            vs = {
+                code = gpu.spirv(motion.motion_blend_vs),
+                entry = gpu.stage_info(motion.motion_blend_vs).name,
+            },
+            fs = {
+                code = gpu.spirv(motion.motion_blend_fs),
+                entry = gpu.stage_info(motion.motion_blend_fs).name,
+            },
+            colors = over[..],
+            cull = .none,
+            name = "motion blur",
+            ..
+        },
+    );
+    let (settings, e2) = gpu.create_buffer(
+        r.dev,
+        {
+            size = u64(data.FRAMES) * MOTION_SLOT,
+            usage = { storage = 1, .. },
+            memory = .upload,
+            name = "motion blur",
+            ..
+        },
+    );
+    if (!ok(r.dev, e1, "motion blur") || !ok(r.dev, e2, "motion blur")) { b.failed = true; }
+    b.blend = blend;
+    b.settings = settings;
+    b.ready = !b.failed;
+    return b.ready;
+}
+
+fn motion_tiles(r: *const Renderer) -> u32x2
+{
+    return (u32x2(r.width, r.height) + (motion.TILE - 1)) / motion.TILE;
+}
+
+// The last of its images is the one at full size.
+fn motion_last(fine: bool) -> u32
+{
+    return u32(bitcast(u8, select(fine, frame.Res.motion_even, frame.Res.motion_blur)));
+}
+
+fn make_motion_images(r: *Renderer) -> bool
+{
+    let first = u32(bitcast(u8, frame.Res.motion_map));
+    let fine = !r.lighting.motion_half;
+    for (i in first..motion_last(fine) + 1)
+    {
+        var size = (u32x2(r.width, r.height) + 1) / 2;
+        var format = gpu.Format.rgba16_float;
+        let id = bitcast(frame.Res, trunc(u8, i));
+        if (id == .motion_map) { format = .r32_uint; }
+        if (id == .motion_tiles || id == .motion_reach) { size = motion_tiles(r); }
+        if (id == .motion_even) { size = u32x2(r.width, r.height); }
+        let (image, e) = gpu.create_image(
+            r.dev,
+            {
+                format = format,
+                usage = { sampled = 1, storage = 1, .. },
+                width = size.x,
+                height = size.y,
+                name = "motion blur",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "motion blur"))
+        {
+            for (j in first..i) { gpu.destroy_image(r.dev, r.targets[j]); }
+            r.blur.failed = true;
+            return false;
+        }
+        r.targets[i] = image;
+        r.image_layout[i] = .discard;
+    }
+    r.blur.images = true;
+    r.blur.fine = fine;
+    return true;
+}
+
+// Its images, where no frame in flight has them.
+fn release_motion(r: *Renderer)
+{
+    if (!r.blur.images) { return; }
+    let first = u32(bitcast(u8, frame.Res.motion_map));
+    for (i in first..motion_last(r.blur.fine) + 1)
+    {
+        gpu.destroy_image(r.dev, r.targets[i]);
+        r.image_layout[i] = .discard;
+    }
+    r.blur.images = false;
+}
+
+// Whether this frame has motion blur, with what it takes made.
+fn ensure_motion(r: *Renderer) -> bool
+{
+    let b = &r.blur;
+    let on = r.lit
+        && r.has_scene
+        && r.lighting.motion_blur
+        && r.lighting.motion_largest > 0.0
+        && r.view_pass == null
+        && !b.failed;
+    if (on && b.images && b.fine == r.lighting.motion_half && wait_idle(r)) { release_motion(r); }
+    if (on && (b.ready || make_motion(r)) && (b.images || make_motion_images(r)))
+    {
+        b.used = r.frame;
+        return true;
+    }
+    if (b.images && r.frame > b.used + MOTION_KEPT) { release_motion(r); }
+    return false;
+}
+
+// The time since the last frame, every frame (motion blur or not).
+fn step_motion(r: *Renderer) -> f32
+{
+    let b = &r.blur;
+    let now = time.now_ns();
+    var seconds: f32 = 1.0 / 60.0;
+    if (r.presenting) { seconds = min(f32(f64(now - b.clock) * 1.0e-9), 0.1); }
+    if (b.seconds > 0.0) { seconds = b.seconds; }
+    b.clock = now;
+    b.seconds = 0.0;
+    return seconds;
+}
+
+fn write_motion(r: *Renderer, view: data.View, lens: Lens, jitter: f32x2, seconds: f32)
+{
+    let l = &r.lighting;
+    let eye = view.camera_pos.xyz;
+    // Both cameras from this one's eye, where the numbers are small.
+    let from_eye = f32x4x4(
+        f32x4(1.0, 0.0, 0.0, 0.0),
+        f32x4(0.0, 1.0, 0.0, 0.0),
+        f32x4(0.0, 0.0, 1.0, 0.0),
+        f32x4(eye, 1.0),
+    );
+    var rect = r.viewport;
+    if (rect.z <= rect.x || rect.w <= rect.y)
+    {
+        rect = f32x4(0.0, 0.0, f32(r.width), f32(r.height));
+    }
+    var open = half_open(lens.shutter, l.shutter_angle, seconds);
+    if (!r.blur.valid) { open = 0.0; }
+    gpu.values(r.dev, motion_settings(r, slot(r)), motion.Settings)[0] = {
+        reproject = (r.prev_view_proj * from_eye) * camera.inverse(view.view_proj * from_eye),
+        view = rect,
+        jitter = jitter,
+        size = u32x2(r.width, r.height),
+        tiles = motion_tiles(r),
+        open = open,
+        camera = l.camera_motion,
+        largest = clamp(0.5 * l.motion_largest * (rect.w - rect.y), 1.0, 200.0),
+        taps = l.motion_taps,
+        fine = select(r.blur.fine, u32(1), u32(0)),
+        noise_frame = trunc(u32, r.frame),
+    };
+}
+
+fn motion_settings(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    return gpu.range(r.blur.settings, u64(s) * MOTION_SLOT, MOTION_SLOT);
+}
+
+fn record_motion(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, step: frame.Pass)
+{
+    let dev = r.dev;
+    let settings = motion_settings(r, s);
+    let tiles = motion_tiles(r);
+    let smp = bitcast(sampler, r.linear_clamp);
+    let reach = bitcast(tex2d<f32x4>, gpu.texture(target(r, .motion_reach)));
+    if (step == .motion_setup)
+    {
+        gpu.bind_pipeline(dev, cmd, r.blur.setup);
+        var push = gpu.push_constants(
+            motion.motion_setup,
+            settings,
+            bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+            bitcast(tex2d<f32x2>, gpu.texture(target(r, .velocity))),
+            bitcast(rwtex2d<u32>, gpu.texture(target(r, .motion_map))),
+            bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .motion_tiles))),
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch(dev, cmd, tiles.x, tiles.y, 1);
+    }
+    if (step == .motion_reach)
+    {
+        gpu.bind_pipeline(dev, cmd, r.blur.reach);
+        var push = gpu.push_constants(
+            motion.motion_reach,
+            settings,
+            bitcast(tex2d<f32x4>, gpu.texture(target(r, .motion_tiles))),
+            bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .motion_reach))),
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch(dev, cmd, (tiles.x + 7) / 8, (tiles.y + 7) / 8, 1);
+    }
+    if (step == .motion_gather)
+    {
+        gpu.bind_pipeline(dev, cmd, r.blur.gather);
+        var push = gpu.push_constants(
+            motion.motion_gather,
+            settings,
+            bitcast(tex2d<f32x4>, gpu.texture(target(r, .hdr))),
+            bitcast(tex2d<u32>, gpu.texture(target(r, .motion_map))),
+            reach,
+            bitcast(tex2d<f32>, gpu.texture(r.stbn)),
+            smp,
+            bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .motion_blur))),
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch(dev, cmd, (r.width + 15) / 16, (r.height + 15) / 16, 1);
+    }
+    if (step == .motion_even)
+    {
+        gpu.bind_pipeline(dev, cmd, r.blur.even);
+        var push = gpu.push_constants(
+            motion.motion_even,
+            settings,
+            bitcast(tex2d<f32x4>, gpu.texture(target(r, .hdr))),
+            bitcast(tex2d<u32>, gpu.texture(target(r, .motion_map))),
+            reach,
+            bitcast(tex2d<f32>, gpu.texture(r.stbn)),
+            smp,
+            bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .motion_even))),
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch(dev, cmd, (r.width + 7) / 8, (r.height + 7) / 8, 1);
+    }
+    if (step == .motion_blend)
+    {
+        let colors: [1]gpu.Attachment = [{ image = target(r, .hdr), load = .load, .. }];
+        gpu.begin_rendering(
+            dev,
+            cmd,
+            { width = r.width, height = r.height, colors = colors[..], .. },
+        );
+        gpu.set_viewport(dev, cmd, { width = f32(r.width), height = f32(r.height), .. });
+        gpu.set_scissor(dev, cmd, 0, 0, r.width, r.height);
+        gpu.bind_pipeline(dev, cmd, r.blur.blend);
+        // (without a full-size image nothing reads one)
+        let even = select(r.blur.fine, frame.Res.motion_even, frame.Res.motion_blur);
+        var push = gpu.push_constants(
+            motion.motion_blend_vs,
+            settings,
+            bitcast(tex2d<u32>, gpu.texture(target(r, .motion_map))),
+            reach,
+            bitcast(tex2d<f32x4>, gpu.texture(target(r, .motion_blur))),
+            bitcast(tex2d<f32x4>, gpu.texture(target(r, even))),
+            smp,
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.draw(dev, cmd, 3, 1, 0, 0);
+        gpu.end_rendering(dev, cmd);
+    }
+}
+
+test "the shutter's time is the same at every frame rate, its angle is not"
+{
+    // something that crosses 1200 pixels a second, 1/60 s open: 10 pixels either way
+    for (rate in 1..9)
+    {
+        let seconds = 1.0 / (30.0 * f32(rate));
+        let moved = 1200.0 * seconds;
+        expect(abs(moved * half_open(1.0 / 60.0, 0.0, seconds) - 10.0) < 0.001);
+        expect(abs(moved * half_open(1.0 / 60.0, 180.0, seconds) - moved * 0.25) < 0.001);
+    }
+    expect(half_open(30.0, 0.0, 0.01) == 0.5 * MOST_FRAMES);
+}

@@ -1,0 +1,415 @@
+// Motion blur (eng.render's motion_blur.lane), after Jimenez, "Next Generation Post Processing
+// in Call of Duty: Advanced Warfare" (2014) and McGuire et al., "A Reconstruction Filter for
+// Plausible Motion Blur" (2012): the screen in tiles, each with the largest motion that reaches
+// it, and taps along that. What passes in front of a pixel is kept apart from what the pixel
+// itself sees, each along its own motion, so what stands still behind something fast is sharp.
+//
+//   motion_setup    (compute, half size) how things move while the shutter is open, and how far
+//                   they are, in 32 bits, and the fastest of each 16 x 16 of those
+//   motion_reach    (compute, a texel per tile) the fastest that reaches a tile
+//   motion_gather   (compute, half size) the blur
+//   motion_even     (compute, full size, where the quality says so) the blur of tiles that move
+//                   as one, which stay as sharp across their motion as they were
+//   motion_blend_fs (graphics) over the lit image
+//
+// A motion here is half of the way across the screen while the shutter is open, in pixels: the
+// frame is the middle of that time.
+
+import std.gpu;
+import eng.render.data;
+import eng.render.shaders.common;
+
+pub const TILE: u32 = 32;     // a tile's side, in pixels
+pub const MAX_TAPS: u32 = 32;
+pub const LEAST: f32 = 0.5;   // pixels: less than this either way is sharp
+
+// Host-written, per frame.
+pub struct Settings
+{
+    reproject: f32x4x4,   // where on the last frame's screen what is here now was (clip space)
+    view: f32x4,          // the view's rectangle in pixels: x0, y0, x1, y1
+    jitter: f32x2,        // the frame's, in pixels
+    size: u32x2,          // the frame, in pixels
+    tiles: u32x2,
+    open: f32,            // half of the frames' time the shutter is open for, in frames
+    camera: f32,          // how much of the camera's own motion counts, 0 to 1
+    largest: f32,         // pixels: the longest motion
+    taps: u32,
+    fine: u32,            // tiles that move as one are blurred at full size
+    noise_frame: u32,
+}
+
+const OCTAVE: f32 = 256.0;   // the steps of distance that make it twice as far
+
+// A motion in 1023 steps either way and a distance in steps of a quarter of a percent.
+spmd fn pack(m: varying f32x2, depth: varying f32, largest: uniform f32) -> varying u32
+{
+    let s = floor(m * (511.0 / largest) + 512.5);
+    // reverse Z: near / distance
+    let far = select(
+        depth > 0.0,
+        clamp(log(max(depth, 1.0e-30)) * (-1.442695 * OCTAVE), 0.0, 4094.0),
+        4095.0,
+    );
+    return u32(s.x) | (u32(s.y) << 10) | (u32(far) << 20);
+}
+
+spmd fn motion_of(v: varying u32, largest: uniform f32) -> varying f32x2
+{
+    return (f32x2(f32(v & 1023), f32((v >> 10) & 1023)) - 512.0) * (largest / 511.0);
+}
+
+spmd fn distance_of(v: varying u32) -> varying f32 { return f32(v >> 20); }
+
+spmd fn part(x: varying f32) -> varying f32 { return x - floor(x); }
+
+// One workgroup a tile.
+pub kernel motion_setup(
+    s: *const Settings,
+    depth: tex2d<f32>,
+    velocity: tex2d<f32x2>,
+    map: rwtex2d<u32>,
+    tiles: rwtex2d<f32x4>,
+) grid(2) group(256, 1)
+{
+    group_shared var all: [256]u32;
+    group_shared var ends: [64]u32;   // per gang: the fastest, then how far from it others are
+
+    let id = local_id.x;
+    let texel = u32x2(group_id.x, group_id.y) * (TILE / 2) + u32x2(id & 15, id >> 4);
+    // (each of its four pixels in turn, for a texel in four)
+    let p = texel * 2 + u32x2(texel.y & 1, texel.x & 1);
+    let at = f32x2(f32(p.x), f32(p.y)) + 0.5;
+    let inside = p.x < s.size.x
+        && p.y < s.size.y
+        && at.x > s.view.x
+        && at.y > s.view.y
+        && at.x < s.view.z
+        && at.y < s.view.w;
+    let q = min(p, s.size - 1);
+    let d = load(depth, q);
+    var whole = load(velocity, q);
+    if (d <= 0.0 || s.camera < 1.0)
+    {
+        // the camera's part: where what stands still here would have been
+        let size = f32x2(f32(s.size.x), f32(s.size.y));
+        let still = at - s.jitter;
+        let was = s.reproject * f32x4(still / size * 2.0 - 1.0, d, 1.0);
+        let turned = select(
+            was.w > 0.0,
+            (was.xy / max(was.w, 1.0e-20) * 0.5 + 0.5) * size - still,
+            f32x2(0.0),
+        );
+        let seen = select(d > 0.0, whole, turned);
+        let less = seen - turned * (1.0 - s.camera);
+        // What the camera follows stands still on the screen and stays sharp: nothing blurs
+        // more than it moves there.
+        let limit = length(seen) / max(length(less), 1.0e-6);
+        whole = less * min(limit, 1.0);
+    }
+    // (a surface with no last place on the screen has a motion no frame has)
+    let known = abs(whole.x) < 32000.0 && abs(whole.y) < 32000.0;
+    var m = select(inside && known, whole * -s.open, f32x2(0.0));
+    let long = length(m);
+    m = m * min(s.largest / max(long, 1.0e-6), 1.0);
+    let v = pack(m, select(inside, d, 0.0), s.largest);
+    let texels = (s.size + 1) / 2;
+    if (texel.x < texels.x && texel.y < texels.y) { store(map, texel, v); }
+    scatter(all, id, v);
+
+    // positive floats order as their bits do; the low eight name the pixel
+    let key = (bitcast(u32, dot(m, m)) & ~u32(255)) | id;
+    let mine = reduce_max(key);
+    if (lane_id == 0) { ends[subgroup_id] = mine; }
+    group_barrier();
+    var best = ends[0];
+    for (g in u32(1)..256 / lane_count) { best = max(best, ends[g]); }
+    let most = motion_of(all[best & 255], s.largest);
+    let apart = reduce_max(select(inside, length(m - most), 0.0));
+    group_barrier();
+    if (lane_id == 0) { ends[subgroup_id] = bitcast(u32, apart); }
+    group_barrier();
+    if (id == 0)
+    {
+        var a = ends[0];
+        for (g in u32(1)..256 / lane_count) { a = max(a, ends[g]); }
+        store(tiles, u32x2(group_id.x, group_id.y), f32x4(most, bitcast(f32, a), 0.0));
+    }
+}
+
+// Each tile: the fastest motion that reaches it (xy), and how far from that any motion is that
+// its taps may find (z).
+pub kernel motion_reach(
+    s: *const Settings,
+    tiles: tex2d<f32x4>,
+    dst: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let t = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    if (t.x < s.tiles.x && t.y < s.tiles.y)
+    {
+        let own = load(tiles, t);
+        var best = own.xy;
+        var fastest = dot(best, best);
+        let side = f32(TILE);
+        let r = i32(ceil(s.largest / side));
+        let last = bitcast(i32x2, s.tiles) - 1;
+        let here = bitcast(i32x2, t);
+        for (y in -r..r + 1)
+        {
+            for (x in -r..r + 1)
+            {
+                let q = here + i32x2(x, y);
+                let there = q.x >= 0 && q.y >= 0 && q.x <= last.x && q.y <= last.y;
+                let m = load(tiles, bitcast(u32x2, clamp(q, i32x2(0, 0), last))).xy;
+                let d = f32x2(f32(x), f32(y)) * side;
+                let long = dot(m, m);
+                // a tile's square, moved along that and back, meets this one
+                let meets = abs(d.x) < abs(m.x) + side
+                    && abs(d.y) < abs(m.y) + side
+                    && abs(d.x * m.y - d.y * m.x) < side * (abs(m.x) + abs(m.y));
+                if (there && meets && long > fastest)
+                {
+                    best = m;
+                    fastest = long;
+                }
+            }
+        }
+        var apart = 0.0;
+        for (y in -r..r + 1)
+        {
+            for (x in -r..r + 1)
+            {
+                let q = bitcast(u32x2, clamp(here + i32x2(x, y), i32x2(0, 0), last));
+                let o = load(tiles, q);
+                let near = abs(f32(x)) * side < abs(best.x) + side
+                    && abs(f32(y)) * side < abs(best.y) + side;
+                if (near) { apart = max(apart, length(o.xy - best) + o.z); }
+            }
+        }
+        store(dst, t, f32x4(best, apart, 0.0));
+    }
+}
+
+const ALIKE: f32 = 0.25;
+
+// All of a tile's pixels move so nearly alike that a plain average does.
+spmd fn alike(around: uniform f32x4) -> uniform bool
+{
+    return around.z < ALIKE * length(around.xy);
+}
+
+spmd fn alike_at(around: varying f32x4) -> varying bool
+{
+    return around.z < ALIKE * length(around.xy);
+}
+
+// How much something at distance a is in front of something at b: not at all at 0.3% nearer, all
+// of it at 1.1% (a shot a hand above the ground, seen from 25 meters).
+spmd fn before(a: varying f32, b: varying f32) -> varying f32
+{
+    return clamp((b - a - 1.0) * (1.0 / 3.0), 0.0, 1.0);
+}
+
+// Whether something moves another way than what moves by b: a floor that slopes toward the camera
+// is nearer in front of the pixel too, but goes along with it.
+spmd fn apart(a: varying f32x2, b: varying f32x2) -> varying f32
+{
+    return clamp(length(a - b) * 4.0 / max(length(b), LEAST) - 1.0, 0.0, 1.0);
+}
+
+pub kernel motion_gather(
+    s: *const Settings,
+    hdr: tex2d<f32x4>,
+    map: tex2d<u32>,
+    reach: tex2d<f32x4>,
+    stbn: tex2d<f32>,
+    smp: sampler,
+    dst: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let group = u32x2(group_id.x, group_id.y);
+    let h = group * 8 + u32x2(local_id.x & 7, local_id.x >> 3);
+    let around = load(reach, min(group * 16 / TILE, s.tiles - 1));
+    var result = f32x4(0.0);
+    let even = alike(around);
+    if (dot(around.xy, around.xy) > LEAST * LEAST && !(even && s.fine == 1))
+    {
+        let size = f32x2(f32(s.size.x), f32(s.size.y));
+        // (the middle of four pixels, so that a tap reads all of them)
+        let p = f32x2(f32(h.x), f32(h.y)) * 2.0 + 1.0;
+        let low = s.view.xy + 0.5;
+        let high = s.view.zw - 0.5;
+        let row = (s.noise_frame & 31) * 32;
+        let noise = load(stbn, u32x2(h.x & 31, row + (h.y & 31)));
+        let own = load(map, h);
+        let motion = motion_of(own, s.largest);
+        let long = length(motion);
+        let blurred = clamp((long - LEAST) * 2.0, 0.0, 1.0);
+        if (even)
+        {
+            let each = 2.0 / f32(s.taps);
+            var sum = f32x3(0.0);
+            for (i in 0..s.taps)
+            {
+                let q = clamp(p + motion * ((f32(i) + noise) * each - 1.0), low, high);
+                sum += sample_lod(hdr, smp, q / size, 0.0).xyz;
+            }
+            result = f32x4(sum * (blurred / f32(s.taps)), blurred);
+        }
+        else
+        {
+            let half = s.taps / 2;
+            let each = 2.0 / f32(half);
+            let far = distance_of(own);
+            // What passes in front: a tap's share of the time, by its own motion.
+            let speed = length(around.xy);
+            let along = around.xy / speed;
+            var front = f32x4(0.0);
+            for (i in 0..half)
+            {
+                // (closer together near the pixel, where slower things reach it from)
+                let u = (f32(i) + noise) * each - 1.0;
+                let t = u * (0.3 + 0.7 * abs(u));
+                let q = clamp(p + around.xy * t, low, high);
+                let xy = u32x2(u32(q.x), u32(q.y));
+                let v = load(map, xy / 2);
+                let its = motion_of(v, s.largest);
+                let way = abs(dot(its, along));
+                let w = before(distance_of(v), far)
+                    * apart(its, motion)
+                    * clamp(way - speed * abs(t) + 0.5, 0.0, 1.0)
+                    * (speed / max(way, LEAST))
+                    * (0.3 + 1.4 * abs(u));
+                front += f32x4(load(hdr, xy).xyz, 1.0) * w;
+            }
+            front = front / f32(half);
+            front = front / max(front.w, 1.0);
+            // The pixel's own surface along its own motion, and what that uncovers; not what is
+            // in front of it. What it uncovers is best guessed by what is seen right beside it.
+            var mine = f32x4(0.0);
+            var under = f32x4(0.0);
+            var uncovered = 0.0;
+            if (blurred > 0.0)
+            {
+                let other = part(noise + 0.5);
+                for (i in 0..half)
+                {
+                    let t = (f32(i) + other) * each - 1.0;
+                    let q = clamp(p + motion * t, low, high);
+                    let xy = u32x2(u32(q.x), u32(q.y));
+                    let v = load(map, xy / 2);
+                    let there = distance_of(v);
+                    let differs = apart(motion_of(v, s.largest), motion);
+                    let w = 1.0 - before(there, far) * differs;
+                    let b = before(far, there) * differs;
+                    let away = abs(t) * long * 0.125;
+                    let c = f32x4(load(hdr, xy).xyz, 1.0);
+                    mine += c * (w - b);
+                    under += c * (b / (0.25 + away * away));
+                    uncovered += b;
+                }
+            }
+            mine += f32x4(under.xyz / max(under.w, 1.0e-4), 1.0) * uncovered;
+            let shown = select(mine.w > 0.01, blurred, 0.0) * (1.0 - front.w);
+            result = f32x4(front.xyz + mine.xyz * (shown / max(mine.w, 0.01)), front.w + shown);
+        }
+    }
+    store(dst, h, result);
+}
+
+pub kernel motion_even(
+    s: *const Settings,
+    hdr: tex2d<f32x4>,
+    map: tex2d<u32>,
+    reach: tex2d<f32x4>,
+    stbn: tex2d<f32>,
+    smp: sampler,
+    dst: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let group = u32x2(group_id.x, group_id.y);
+    let h = group * 8 + u32x2(local_id.x & 7, local_id.x >> 3);
+    let around = load(reach, group * 8 / TILE);
+    if (dot(around.xy, around.xy) > LEAST * LEAST && alike(around))
+    {
+        let size = f32x2(f32(s.size.x), f32(s.size.y));
+        let p = f32x2(f32(h.x), f32(h.y)) + 0.5;
+        let low = s.view.xy + 0.5;
+        let high = s.view.zw - 0.5;
+        let row = (s.noise_frame & 31) * 32;
+        let noise = load(stbn, u32x2(h.x & 31, row + (h.y & 31)));
+        let motion = motion_of(load(map, h / 2), s.largest);
+        let blurred = clamp((length(motion) - LEAST) * 2.0, 0.0, 1.0);
+        let each = 2.0 / f32(s.taps);
+        var sum = f32x3(0.0);
+        for (i in 0..s.taps)
+        {
+            let q = clamp(p + motion * ((f32(i) + noise) * each - 1.0), low, high);
+            sum += sample_lod(hdr, smp, q / size, 0.0).xyz;
+        }
+        store(dst, h, f32x4(sum * (blurred / f32(s.taps)), blurred));
+    }
+}
+
+pub vertex motion_blend_vs(
+    s: *const Settings,
+    map: tex2d<u32>,
+    reach: tex2d<f32x4>,
+    blur: tex2d<f32x4>,
+    even: tex2d<f32x4>,
+    smp: sampler,
+) -> common.FullscreenVaryings
+{
+    return { clip = common.triangle(vertex_id) };
+}
+
+// Blended with one, one_minus_src_alpha.
+pub fragment motion_blend_fs(
+    s: *const Settings,
+    map: tex2d<u32>,
+    reach: tex2d<f32x4>,
+    blur: tex2d<f32x4>,
+    even: tex2d<f32x4>,
+    smp: sampler,
+    input: common.FullscreenVaryings,
+) -> common.FullscreenTargets
+{
+    let p = u32x2(u32(input.clip.x), u32(input.clip.y));
+    let around = load(reach, p / TILE);
+    if (dot(around.xy, around.xy) <= LEAST * LEAST) { discard; }
+    let own = motion_of(load(map, p / 2), s.largest);
+    if (s.fine == 1 && alike_at(around))
+    {
+        // The taps' noise, averaged over five pixels along the motion
+        let size = 1.0 / f32x2(f32(s.size.x), f32(s.size.y));
+        let by = own * min(1.5 / max(length(own), LEAST), 0.1875);
+        let ahead = sample_lod(even, smp, (input.clip.xy + by) * size, 0.0);
+        let behind = sample_lod(even, smp, (input.clip.xy - by) * size, 0.0);
+        return { color = load(even, p) * 0.2 + (ahead + behind) * 0.4 };
+    }
+    let texels = (s.size + 1) / 2;
+    let scale = 0.5 / f32x2(f32(texels.x), f32(texels.y));
+    var color = sample_lod(blur, smp, input.clip.xy * scale, 0.0);
+    if (color.w > 0.0)
+    {
+        // The taps' noise, averaged a little way along the motion, among pixels that blur alike:
+        // beside what moves, what stands still has less of the blur in it.
+        let way = select(dot(own, own) > LEAST * LEAST, own, around.xy);
+        let long = length(way);
+        let by = way / long * min(long * 0.125, 2.0);
+        let much = color.w;
+        var weight = 1.0;
+        for (i in 0..4)
+        {
+            let k = f32(i) - 1.5;
+            let q = input.clip.xy + by * (k + select(k > 0.0, 0.5, -0.5));
+            let c = sample_lod(blur, smp, q * scale, 0.0);
+            let w = 1.0 - clamp(abs(c.w - much) * 3.0 - 0.75, 0.0, 1.0);
+            color += c * w;
+            weight += w;
+        }
+        color = color / weight;
+    }
+    return { color = color };
+}
