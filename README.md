@@ -53,6 +53,7 @@ coarse for; `samples/grass` is a dense field to judge and time them with.
 [Rigid bodies](eng/physics/README.md): add a collider and a rigid body to an entity and press Play. Thousands
 of boxes, spheres and capsules stack, tumble and sleep, with the same result at every
 thread count. [Tumble](samples/games/tumble/README.md) is the sample; the README has the times against Jolt Physics.
+Characters fall as [ragdolls](eng/ragdoll/README.md), made from their skeletons: [Parade](samples/games/parade/README.md) shows them.
 
 ## Navigation
 

@@ -1,0 +1,639 @@
+// eng.ragdoll: a character's bodies, from the pose it plays and back into it.
+//
+//     off  --fall-->  limp  --rise-->  rising  -->  off
+//     off  --flinch-->  flinching  -->  off,  or --fall--> limp
+//
+// A Ragdoll is plain numbers: keep it in the game's state, copy it, hash it. Its bodies are in the
+// physics world, whose save and restore bring them back under the same handles.
+
+import eng.anim;
+import eng.collision;
+import eng.physics;
+
+pub enum Phase : u8
+{
+    off,         // no bodies: the character plays its clips
+    limp,        // all of it falls
+    flinching,   // some parts are pulled along by its pose; the others are its pose
+    rising,      // no bodies: from how it lay into its clips
+}
+
+pub struct Spot
+{
+    position: f32x3,
+    rotation: f32x4,
+}
+
+pub struct Ragdoll
+{
+    phase: Phase,
+    loose: u32,                  // parts that move by forces, by bit
+    bodies: [16]physics.Body,
+    joints: [16]physics.Joint,   // to the part above
+    before: [16]Spot,            // the bodies, a step ago
+    riders: [16]f32x4,           // the joints between, in their part's, as it began
+    kept: [16]Spot,              // rising: the parts' joints, in the model's space (metres)
+    weight: f32,                 // of all this over the clips
+    weight_before: f32,
+    left: f32,                   // flinching: seconds until it fades
+    fade: f32,                   // seconds that takes
+}
+
+// Who a ragdoll's bodies are for others.
+pub struct Who
+{
+    group: u32 = 1,          // another for each character
+    owner: u32 = 0,
+    layers: u32 = collision.SOLID,
+    mask: u32 = 0xFFFFFFFF,
+    friction: f32 = 0.7,
+    stiffness: f32 = 0.03,   // limp: the part of its muscles that brakes its joints
+}
+
+// A character's pose in the world: its joints in the model's space (eng.anim), and that space.
+pub struct Pose
+{
+    joints: []const anim.Mat,
+    root: anim.Mat,
+}
+
+pub fn active(r: *const Ragdoll) -> bool { return r.phase != .off; }
+
+// The model's space in the world, for an entity that stands at `position`, turned and scaled so;
+// `place`: the model's in the entity's (scene.skeleton_of).
+pub fn root_at(position: f32x3, rotation: f32x4, scale: f32, place: anim.Mat) -> anim.Mat
+{
+    return anim.mul(anim.from_trs(position, rotation, f32x3(scale)), place);
+}
+
+// Joint j of a pose, in the world.
+fn joint_spot(p: *const Pose, j: u32) -> Spot
+{
+    let m = anim.mul(p.root, p.joints[j]);
+    return { position = anim.translation_of(m), rotation = anim.rotation_of(m) };
+}
+
+fn body_spot(p: *const Part, j: Spot) -> Spot
+{
+    return {
+        position = j.position + physics.turn(j.rotation, p.offset),
+        rotation = anim.normalize_quat(physics.quat_mul(j.rotation, p.turn)),
+    };
+}
+
+// Where part i's body is in a pose, for who draws it.
+pub fn body_in(f: *const Form, i: u32, p: *const Pose) -> Spot
+{
+    return body_spot(&f.parts[i], joint_spot(p, f.parts[i].joint));
+}
+
+// And back: where a part's joint is when its body is there.
+fn joint_under(p: *const Part, b: Spot) -> Spot
+{
+    let q = anim.normalize_quat(physics.quat_mul(b.rotation, physics.conjugate(p.turn)));
+    return { position = b.position - physics.turn(q, p.offset), rotation = q };
+}
+
+fn spot_of(w: *const physics.World, b: physics.Body) -> Spot
+{
+    return { position = physics.position_of(w, b), rotation = physics.rotation_of(w, b) };
+}
+
+// The turn from one rotation to another, as an axis times its angle (for small ones).
+fn turned(from: f32x4, to: f32x4) -> f32x3
+{
+    let d = physics.quat_mul(to, physics.conjugate(from));
+    return d.xyz * select(d.w < 0.0, -2.0, 2.0);
+}
+
+// How fast a hit may make the part it lands on, on its own (m/s).
+const HIT_SPEED: f32 = 8.0;
+
+// ---------------------------------------------------------------------------
+// Falling
+
+// The character lets go: every part a body where `now` has it, as fast as it moved there from
+// `before`, `dt` seconds ago (the same twice: at rest). One that flinches falls from where its
+// bodies are. False: the world has no room, and nothing has changed.
+pub fn fall(
+    w: *physics.World,
+    f: *const Form,
+    r: *Ragdoll,
+    before: *const Pose,
+    now: *const Pose,
+    dt: f32,
+    who: *const Who,
+) -> bool
+{
+    if (r.phase == .limp) { return true; }
+    return start(w, f, r, before, now, dt, who, (u32(1) << f.count) - 1, .limp);
+}
+
+// Only the parts of `loose` (parts_under) are let go, and pulled along by the pose (follow, each
+// step): an arm that is hit while its owner walks on. After `seconds` they fade back into it.
+pub fn flinch(
+    w: *physics.World,
+    f: *const Form,
+    r: *Ragdoll,
+    before: *const Pose,
+    now: *const Pose,
+    dt: f32,
+    who: *const Who,
+    loose: u32,
+    seconds: f32,
+) -> bool
+{
+    if (r.phase == .limp || r.phase == .rising) { return false; }
+    let some = loose & ((u32(1) << f.count) - 2);   // (never the pelvis)
+    if (some == 0) { return false; }
+    if (r.phase == .flinching && (some & ~r.loose) == 0)
+    {
+        // Hit again: as it is, for longer.
+        r.left = max(r.left, seconds);
+        r.weight = 1.0;
+        return true;
+    }
+    let all = select(r.phase == .flinching, r.loose | some, some);
+    if (!start(w, f, r, before, now, dt, who, all, .flinching)) { return false; }
+    r.left = seconds;
+    return true;
+}
+
+fn start(
+    w: *physics.World,
+    f: *const Form,
+    r: *Ragdoll,
+    before: *const Pose,
+    now: *const Pose,
+    dt: f32,
+    who: *const Who,
+    loose: u32,
+    phase: Phase,
+) -> bool
+{
+    var at: [16]Spot = undefined;
+    var velocity: [16]f32x3 = undefined;
+    var spin: [16]f32x3 = undefined;
+    let ih = select(dt > 0.0, 1.0 / max(dt, 1.0e-6), 0.0);
+    let had = r.phase == .flinching;
+    for (i in 0..f.count)
+    {
+        let p = &f.parts[i];
+        if (had && (r.loose >> i & 1) != 0)
+        {
+            at[i] = spot_of(w, r.bodies[i]);
+            velocity[i] = physics.velocity_of(w, r.bodies[i]);
+            spin[i] = physics.spin_of(w, r.bodies[i]);
+            continue;
+        }
+        at[i] = body_spot(p, joint_spot(now, p.joint));
+        let was = body_spot(p, joint_spot(before, p.joint));
+        velocity[i] = (at[i].position - was.position) * ih;
+        spin[i] = turned(was.rotation, at[i].rotation) * ih;
+    }
+    var made: [16]physics.Body = undefined;
+    for (i in 0..f.count)
+    {
+        let p = &f.parts[i];
+        let free = (loose >> i & 1) != 0;
+        made[i] = physics.add_body(
+            w,
+            {
+                motion = select(free, physics.Motion.dynamic, physics.Motion.kinematic),
+                shape = p.shape,
+                position = at[i].position,
+                rotation = at[i].rotation,
+                velocity = velocity[i],
+                spin = spin[i],
+                mass = p.mass,
+                friction = who.friction,
+                angular_damping = 0.3,
+                layers = who.layers,
+                mask = who.mask,
+                group = who.group,
+                part = i,
+                avoid = p.avoid,
+                owner = who.owner,
+                ..
+            },
+        );
+        if (physics.same(made[i], physics.NO_BODY))
+        {
+            for (k in 0..i) { physics.remove_body(w, made[k]); }
+            return false;
+        }
+    }
+    drop_bodies(w, f, r);
+    for (i in 0..f.count)
+    {
+        r.bodies[i] = made[i];
+        r.before[i] = at[i];
+        r.joints[i] = physics.NO_JOINT;
+    }
+    for (i in 1..f.count)
+    {
+        if ((loose >> i & 1) != 0) { r.joints[i] = hang_part(w, f, r, i, at[..]); }
+        if ((loose >> i & 1) != 0 && phase == .limp)
+        {
+            // Not a rag: joints that turn a little hard.
+            let rest = f32x4(0.0, 0.0, 0.0, 1.0);
+            physics.drive(w, r.joints[i], rest, 0.0, f.parts[i].strength * who.stiffness);
+        }
+    }
+    for (k in 0..f.rider_count)
+    {
+        let d = &f.riders[k];
+        let top = joint_spot(now, f.parts[d.part].joint).rotation;
+        let q = joint_spot(now, d.joint).rotation;
+        if (!had)
+        {
+            r.riders[k] = anim.normalize_quat(physics.quat_mul(physics.conjugate(top), q));
+        }
+    }
+    r.phase = phase;
+    r.loose = loose;
+    r.weight = 1.0;
+    r.weight_before = 1.0;
+    r.left = 0.0;
+    r.fade = 0.25;
+    return true;
+}
+
+// Part i on the one above it. A pose may be outside of what the joint allows: then it may be there.
+fn hang_part(
+    w: *physics.World,
+    f: *const Form,
+    r: *const Ragdoll,
+    i: u32,
+    at: []const Spot,
+) -> physics.Joint
+{
+    let p = &f.parts[i];
+    let q = &f.parts[p.parent];
+    let own = joint_under(p, at[i]);
+    let above = joint_under(q, at[p.parent]);
+    var d = physics.point(r.bodies[i], r.bodies[p.parent], own.position);
+    d.axle = physics.turn(own.rotation, p.axle);
+    // (between the bodies, for the form has it between the joints)
+    d.turned = physics.quat_mul(physics.conjugate(q.turn), physics.quat_mul(p.middle, p.turn));
+    let straight = physics.turn(physics.quat_mul(above.rotation, p.middle), p.axle);
+    let c = clamp(dot(straight, d.axle), -1.0, 1.0);
+    let s = cross(straight, d.axle);
+    let lean = angle(sqrt(dot(s, s)), c);
+    d.swing = min(max(p.swing, lean + 0.03), physics.HALF_TURN);
+    d.low = p.low;
+    d.high = p.high;
+    let j = physics.add_joint(w, d);
+    let twist = physics.joint_position(w, j);
+    if (twist < p.low || twist > p.high)
+    {
+        physics.set_limits(w, j, min(p.low, twist - 0.03), max(p.high, twist + 0.03));
+    }
+    return j;
+}
+
+// The angle, 0 to a half turn, of sine s (not negative) and cosine c, the same on every machine.
+fn angle(s: f32, c: f32) -> f32
+{
+    var x = s / max(c + sqrt(c * c + s * s), 1.0e-7);
+    x = x / (1.0 + sqrt(1.0 + x * x));
+    x = x / (1.0 + sqrt(1.0 + x * x));
+    let q = x * x;
+    return 8.0 * x * (1.0 - q * (1.0 / 3.0 - q * (0.2 - q * (1.0 / 7.0 - q / 9.0))));
+}
+
+fn drop_bodies(w: *physics.World, f: *const Form, r: *Ragdoll)
+{
+    if (r.phase != .limp && r.phase != .flinching) { return; }
+    // (their joints go with them)
+    for (i in 0..f.count) { physics.remove_body(w, r.bodies[i]); }
+}
+
+// Back to its clips at once.
+pub fn stop(w: *physics.World, f: *const Form, r: *Ragdoll)
+{
+    drop_bodies(w, f, r);
+    r.phase = .off;
+    r.loose = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Every step, before the world's
+
+// Counts the time: call it for every ragdoll that is active, before physics.step.
+pub fn advance(w: *physics.World, f: *const Form, r: *Ragdoll, dt: f32)
+{
+    if (r.phase == .off) { return; }
+    r.weight_before = r.weight;
+    if (r.phase != .rising)
+    {
+        for (i in 0..f.count)
+        {
+            // (one that sleeps has been there for long)
+            if (physics.is_awake(w, r.bodies[i])) { r.before[i] = spot_of(w, r.bodies[i]); }
+        }
+    }
+    if (r.phase == .limp) { return; }
+    if (r.phase == .flinching && r.left > 0.0) { r.left -= dt; return; }
+    r.weight -= dt / max(r.fade, 1.0e-3);
+    if (r.weight <= 0.0) { stop(w, f, r); }
+}
+
+// The muscles: parts that are not loose go where `now` has them, the loose ones are pulled along.
+// `strength` 0 to 1 of the form's. For one that is limp too, that tries to hold a pose as it falls.
+// `before` is the pose a step ago: what moves is led, so that it does not lag.
+pub fn follow(
+    w: *physics.World,
+    f: *const Form,
+    r: *Ragdoll,
+    before: *const Pose,
+    now: *const Pose,
+    dt: f32,
+    strength: f32,
+)
+{
+    if (r.phase != .limp && r.phase != .flinching) { return; }
+    const RATE: f32 = 20.0;
+    var turn: [16]f32x4 = undefined;
+    var was: [16]f32x4 = undefined;
+    for (i in 0..f.count)
+    {
+        let p = &f.parts[i];
+        let at = body_spot(p, joint_spot(now, p.joint));
+        turn[i] = at.rotation;
+        was[i] = body_spot(p, joint_spot(before, p.joint)).rotation;
+        if ((r.loose >> i & 1) == 0)
+        {
+            physics.move_to(w, r.bodies[i], at.position, at.rotation, dt);
+            continue;
+        }
+        if (p.parent == NONE) { continue; }
+        let to = physics.quat_mul(physics.conjugate(turn[p.parent]), turn[i]);
+        let from = physics.quat_mul(physics.conjugate(was[p.parent]), was[i]);
+        // Where it is going to be by the time the muscle has got there.
+        let lead = turned(from, to) * (0.5 / (RATE * max(dt, 1.0e-6)));
+        let ahead = physics.quat_mul(anim.normalize_quat(f32x4(lead, 1.0)), to);
+        physics.drive(w, r.joints[i], ahead, RATE, p.strength * strength);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Getting up
+
+// How it lies.
+pub struct Lying
+{
+    at: f32x3,       // the middle of its pelvis
+    toward: f32x3,   // from its pelvis to its head, level, of length 1
+    face_up: bool,   // on its back
+    speed: f32,      // of the fastest part, m/s
+    asleep: bool,
+}
+
+pub fn lying(w: *const physics.World, f: *const Form, r: *const Ragdoll) -> Lying
+{
+    var l = Lying{ .. };
+    if (r.phase != .limp) { return l; }
+    let hips = joint_under(&f.parts[0], spot_of(w, r.bodies[0]));
+    l.at = physics.position_of(w, r.bodies[0]);
+    let up = physics.turn(hips.rotation, f.up);
+    let ahead = physics.turn(hips.rotation, f.ahead);
+    l.toward = unit(
+        f32x3(up.x, 0.0, up.z),
+        unit(f32x3(-ahead.x, 0.0, -ahead.z), f32x3(0.0, 0.0, 1.0)),
+    );
+    l.face_up = ahead.y > 0.0;
+    l.asleep = true;
+    var most: f32 = 0.0;
+    for (i in 0..f.count)
+    {
+        let v = physics.velocity_of(w, r.bodies[i]);
+        most = max(most, dot(v, v));
+        l.asleep = l.asleep && !physics.is_awake(w, r.bodies[i]);
+    }
+    l.speed = sqrt(most);
+    return l;
+}
+
+// It gets up: its bodies go, and from how they lay it fades in `seconds` into what its character
+// plays from now on, standing at `root` (root_at): give that a clip that begins on its back or its
+// front, as lying says.
+pub fn rise(w: *physics.World, f: *const Form, r: *Ragdoll, root: anim.Mat, seconds: f32)
+{
+    if (r.phase != .limp) { return; }
+    for (i in 0..f.count)
+    {
+        r.kept[i] = in_root(f, root, joint_under(&f.parts[i], spot_of(w, r.bodies[i])));
+    }
+    drop_bodies(w, f, r);
+    r.phase = .rising;
+    r.weight = 1.0;
+    r.weight_before = 1.0;
+    r.fade = seconds;
+}
+
+// A place in the world, in the model's space, in metres.
+fn in_root(f: *const Form, root: anim.Mat, s: Spot) -> Spot
+{
+    let q = physics.conjugate(anim.rotation_of(root));
+    return {
+        position = physics.turn(q, s.position - anim.translation_of(root)),
+        rotation = anim.normalize_quat(physics.quat_mul(q, s.rotation)),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// To the character
+
+// The rows that hold the character's joints (scene.set_held) between the last two steps, for one
+// whose model's space is `root` in the world now: how many, 0 when it is off.
+pub fn rows(
+    w: *const physics.World,
+    f: *const Form,
+    r: *const Ragdoll,
+    root: anim.Mat,
+    alpha: f32,
+    out: []anim.Held,
+) -> u32
+{
+    if (r.phase == .off) { return 0; }
+    var at: [16]Spot = undefined;
+    for (i in 0..f.count)
+    {
+        if (r.phase == .rising) { at[i] = r.kept[i]; continue; }
+        let a = r.before[i];
+        let b = spot_of(w, r.bodies[i]);
+        let s = Spot{
+            position = a.position + (b.position - a.position) * alpha,
+            rotation = anim.nlerp(a.rotation, b.rotation, alpha),
+        };
+        at[i] = in_root(f, root, joint_under(&f.parts[i], s));
+    }
+    let weight = r.weight_before + (r.weight - r.weight_before) * alpha;
+    let loose = select(r.phase == .rising, 0xFFFFFFFF, r.loose);
+    return write_rows(f, at[..], r.riders[..], loose, weight, out);
+}
+
+fn write_rows(
+    f: *const Form,
+    at: []const Spot,
+    riders: []const f32x4,
+    loose: u32,
+    weight: f32,
+    out: []anim.Held,
+) -> u32
+{
+    var n: u32 = 0;
+    for (k in 0..f.count + f.rider_count)
+    {
+        let code = f.order[k];
+        if (u64(n) == len(out)) { break; }
+        if (code < MAX_PARTS)
+        {
+            if ((loose >> code & 1) == 0) { continue; }
+            let p = &f.parts[code];
+            out[n] = {
+                turn = at[code].rotation,
+                at = at[code].position / f.scale,
+                weight = weight,
+                joint = p.joint,
+                moves = select(p.parent == NONE, u32(1), u32(0)),
+                ..
+            };
+            n += 1;
+            continue;
+        }
+        let d = &f.riders[code - MAX_PARTS];
+        if ((loose >> d.part & 1) == 0) { continue; }
+        let q = physics.quat_mul(at[d.part].rotation, riders[code - MAX_PARTS]);
+        out[n] = { turn = anim.normalize_quat(q), weight = weight, joint = d.joint, .. };
+        n += 1;
+    }
+    return n;
+}
+
+// Which part a body is: for what a ray or a contact met. NONE: none of this one's.
+pub fn part_at(f: *const Form, r: *const Ragdoll, b: physics.Body) -> u32
+{
+    if (r.phase != .limp && r.phase != .flinching) { return NONE; }
+    for (i in 0..f.count)
+    {
+        if (physics.same(r.bodies[i], b)) { return i; }
+    }
+    return NONE;
+}
+
+// The part whose body in `now` is nearest to a point: for a hit on one that has no bodies yet.
+pub fn nearest_part(f: *const Form, now: *const Pose, point: f32x3) -> u32
+{
+    var best: u32 = 0;
+    var least: f32 = 1.0e30;
+    for (i in 0..f.count)
+    {
+        let p = &f.parts[i];
+        let far = away(p, body_spot(p, joint_spot(now, p.joint)), point);
+        if (far < least) { least = far; best = i; }
+    }
+    return best;
+}
+
+// The same for one that has.
+pub fn nearest_body(w: *const physics.World, f: *const Form, r: *const Ragdoll, point: f32x3) -> u32
+{
+    var best: u32 = 0;
+    var least: f32 = 1.0e30;
+    for (i in 0..f.count)
+    {
+        let far = away(&f.parts[i], spot_of(w, r.bodies[i]), point);
+        if (far < least) { least = far; best = i; }
+    }
+    return best;
+}
+
+// How far a point is from a part's surface, about.
+fn away(p: *const Part, s: Spot, point: f32x3) -> f32
+{
+    let q = physics.unturn(s.rotation, point - s.position);
+    return length(q - clamp(q, -p.shape.half, p.shape.half)) - p.shape.radius;
+}
+
+// Which part a ray meets first, in `now` or, for one that has fallen, where its bodies are, and how
+// far along (NONE: none): for shots. `dir` has length 1. Parts are as round as they are thick,
+// and `slack` metres more: the shapes leave gaps that the skin does not, as between the thighs.
+pub fn part_on_ray(
+    w: *const physics.World,
+    f: *const Form,
+    r: *const Ragdoll,
+    now: *const Pose,
+    from: f32x3,
+    dir: f32x3,
+    slack: f32,
+) -> (u32, f32)
+{
+    var best: u32 = NONE;
+    var least: f32 = 1.0e30;
+    for (i in 0..f.count)
+    {
+        let p = &f.parts[i];
+        var s = body_spot(p, joint_spot(now, p.joint));
+        if (r.phase == .limp) { s = spot_of(w, r.bodies[i]); }
+        // A segment along its longest side.
+        let h = p.shape.half;
+        var along = f32x3(0.0, 1.0, 0.0);
+        if (h.x > max(h.y, h.z)) { along = f32x3(1.0, 0.0, 0.0); }
+        if (h.z > max(h.x, h.y)) { along = f32x3(0.0, 0.0, 1.0); }
+        let long = max(h.x, max(h.y, h.z));
+        let thin = min(h.x, min(h.y, h.z)) + p.shape.radius + slack;
+        let u = physics.turn(s.rotation, along);
+        let half = max(long - select(p.shape.radius > 0.0, f32(0.0), thin), 0.0);
+        // The closest points of the two lines.
+        let d = from - s.position;
+        let b = dot(dir, u);
+        let k = 1.0 - b * b;
+        let on = select(k > 1.0e-5, (dot(d, u) - b * dot(d, dir)) / max(k, 1.0e-5), 0.0);
+        let q = s.position + u * clamp(on, -half, half);
+        let t = dot(q - from, dir);
+        let off = from + dir * t - q;
+        if (t > 0.0 && t < least && dot(off, off) < thin * thin) { least = t; best = i; }
+    }
+    return (best, least);
+}
+
+// Pushes the character at a point of the world, in kg m/s, by a part. Once it has bodies. A forearm
+// can't take what fells a person: past HIT_SPEED the rest goes to the part above, and so on to the
+// pelvis, and what is still left to the whole body. (Of one that flinches, only what is loose.)
+pub fn hit(w: *physics.World, f: *const Form, r: *Ragdoll, part: u32, impulse: f32x3, point: f32x3)
+{
+    if (r.phase != .limp && r.phase != .flinching || part >= f.count) { return; }
+    let whole = length(impulse);
+    if (whole <= 0.0) { return; }
+    let to = impulse * (1.0 / whole);
+    var left = whole;
+    var i = part;
+    for (_ in 0..f.count)
+    {
+        if ((r.loose >> i & 1) == 0) { break; }
+        let give = min(left, f.parts[i].mass * HIT_SPEED);
+        // At the part itself, however wide the point is of it: the first where it is met, the rest
+        // through their middles.
+        var at = physics.position_of(w, r.bodies[i]);
+        if (i == part)
+        {
+            let s = spot_of(w, r.bodies[i]);
+            let half = f.parts[i].shape.half;
+            let q = physics.unturn(s.rotation, point - s.position);
+            at = s.position + physics.turn(s.rotation, clamp(q, -half, half));
+        }
+        physics.push(w, r.bodies[i], to * give, at);
+        left -= give;
+        if (left <= 0.0 || i == 0) { break; }
+        i = f.parts[i].parent;
+    }
+    if (left <= 0.0 || r.phase != .limp) { return; }
+    var all: f32 = 0.0;
+    for (k in 0..f.count) { all += f.parts[k].mass; }
+    for (k in 0..f.count)
+    {
+        physics.push_centre(w, r.bodies[k], to * (left * f.parts[k].mass / all));
+    }
+}

@@ -54,6 +54,23 @@ kinematic bodies, characters (`walk`), pushes, `stage.step`, events.
 `game.Support` ([eng/game/support.lane](../game/support.lane)) is what the host lends: worker
 threads and the models that mesh colliders need.
 
+**Characters that fall.** An entity with a [Ragdoll](../scene/README.md#ragdolls) has a doll in the stage
+([stage/doll.lane](stage/doll.lane), on [eng.ragdoll](../ragdoll/README.md)):
+
+```lane
+let d = stage.doll_of(&s.stage, entity);
+stage.figure_of(&s.stage, d, rig, &machine, dt, was_at, was_turned, &before);   // its pose a step ago
+stage.figure_of(&s.stage, d, rig, &machine, 0.0, at, turned, &now);             // and now
+stage.let_fall(&s.stage, d, &before, &now, dt);
+stage.hit_doll(&s.stage, d, &now, impulse, point);                              // kg m/s
+let l = stage.lying(&s.stage, d);                                               // later: where, which way up
+stage.get_up(&s.stage, d, feet, facing, 0.45);                                  // fades into the clips
+```
+
+`stage.flinch` lets only an arm, a leg or the upper body go; while it lasts the game calls `stage.follow`
+each step. Characters a game copies get a doll each with `add_doll` and `bind_doll`, for which
+`Options.characters` leaves room (and `falling`: how many can be down at once). `stage.pose` draws them all.
+
 A project without a game needs none of it: its bodies move in Play and in the player by
 themselves ([eng/game/bodies.lane](../game/bodies.lane)).
 [Tumble](../../samples/games/tumble/README.md) is a game with all of it.
@@ -111,6 +128,12 @@ if (physics.joint_force(&w, j) > 5000.0) { physics.remove_joint(&w, j); }   // i
 | `rod`, `rope` | Two points keep their distance, or get no farther apart |
 | Read | `joint_position` (the angle, or the distance), `joint_force` (newtons) |
 
+- **A point joint can hold a pose:** `drive(w, j, to, rate, torque)` turns one body to a rotation in the
+  other with at most that torque; `rate` 0 brakes only. The limits count from the pose the bodies are
+  in, or from the one `JointDesc.turned` names.
+- **Bodies of one `group`** (a character's parts) leave alone those named in `avoid`, by bit.
+- **No push is faster than bodies go:** `push`, `twist` and the like stop at 500 m/s and 47 rad/s, which is as fast
+  as a step's joints can follow.
 - The two bodies leave each other alone unless `collide` is set. One that is removed takes its joints
   with it, and touching one wakes what hangs on it.
 - A joint takes a colour from the contacts' colouring and is solved in blocks of 8 of its kind ahead
@@ -243,9 +266,7 @@ Joints (ours / Jolt):
 
 ## What comes next fits here
 
-**Ragdolls and vehicles.** Ragdolls are capsules, point joints with limits and hinges (the benchmark
-has 300 of them); what is missing is making one from a character's skeleton and handing the pose
-over. Vehicles are casts and `add_force`, or joints with motors.
+**Vehicles** are casts and `add_force`, or joints with motors.
 
 **Networking.** The server steps the world and is right; a client steps only what it touches
 ([the design](../../docs/networking/DESIGN.md)).
