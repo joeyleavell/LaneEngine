@@ -599,15 +599,25 @@ count and does not flicker. A strand has its white highlight, its colored one an
 that met n strands on the way goes on colored n times and spread wider (after Zinke 2008): light hair glows, black hair
 does not.
 
-**Seen strands.** One that is wholly behind the head, off the picture or behind five others' worth of hair is neither lit
-nor drawn.
+**Seen strands.** One that is wholly behind the head, off the picture or behind the worth of three or four others is neither lit
+nor drawn. The outer ones are drawn first, so the depth test hides most of the rest.
 
 **Drawing.** Strips into `hair_samples` samples a pixel, against the picture's depth, resolved and laid over it. No strand is
 sorted or blended.
 
 **Shadows** (`veil.lane`): each pixel's rays to the sun and to two lamps march the volumes, and compose takes that from the
 light (`LightingHeader.contact.w`). So a fringe shades a brow and a head's shadow on the wall has its hair. Skin near hair sees less
-of the sky.
+of the sky. One pixel of four is looked into; the others take what it found if they are of the same surface.
+
+**Cost** (`samples/hair --bench --1440p`; RX 7900 XTX, 2560x1440, ms, the lowest tenth of 240 frames, all of the hair's passes):
+
+| | Low | High | Ultra |
+|---|---|---|---|
+| One head, long hair, front view | 0.40 | 0.99 | 2.24 |
+| Its face from close by | 0.53 | 1.36 | 2.61 |
+| Five heads at a table | 0.51 | 0.96 | |
+
+Drawing is half of it, and grows with the pixels hair covers.
 
 ### Water
 
