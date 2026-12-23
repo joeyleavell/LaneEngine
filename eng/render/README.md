@@ -415,13 +415,15 @@ walking height; 1440p, RX 7900 XTX, median / 99th of 100 / worst frame in ms.
 |---|---|---|---|---|
 | Geometry, materials, culling | 0.29 / 0.34 / 0.63 | 0.35 / 0.44 / 0.82 | 0.40 / 0.58 / 0.59 | 0.60 |
 | Looking down at the feet | 0.34 / 0.35 / 0.36 | 0.38 / 0.40 / 0.40 | 0.43 / 0.46 / 0.47 | 0.60 |
-| In the sun's cascades | 0.05 / 0.07 / 0.07 | 0.06 / 0.09 / 0.16 | 0.06 / 0.10 / 0.14 | 0.20 |
+| In the sun's cascades | 0.05 / 0.07 / 0.07 | 0.06 / 0.09 / 0.16 | 0.06 / 0.10 / 0.34 | 0.20 |
 
 Ultra takes 0.45 / 0.73 / 0.74, and 0.65 from 400 m up: over the 0.60 of High's budget, by choice.
-The worst frames of Low and Medium are one frame each, in the culling pass. A low sun raises the
-cascades to 0.09 (worst 0.13). CPU time does not differ measurably from the same frame without the
-terrain. GPU memory: 50.7 MB of heights, materials and bounds, 11.8 MB far map, 8.9 MB lists and
-uploads; without a terrain, none, and no passes.
+The worst frames of Low and Medium come from the culling pass. The cascades' worst frame is over the
+budget in some runs and not in others (0.13 to 0.42), while 99 of 100 stay under 0.10; other passes
+have such frames in the same runs, and the cause was not found. A low sun raises the cascades to
+0.09 / 0.13 / 0.13. CPU time does not differ measurably from the same frame without the terrain. GPU
+memory: 50.7 MB of heights, materials and bounds, 11.8 MB far map, 8.9 MB lists and uploads; without
+a terrain, none, and no passes.
 
 What was tried, at an earlier setting (160 samples of full detail): materials only 0.30, both 0.30,
 the far map only 0.11 but blurred underfoot. Drawing from a cached blend near the camera too would
