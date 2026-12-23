@@ -99,8 +99,8 @@ bounds and test the cells they reach. Hits name the triangle (`collision.is_grou
 samples painted `HOLE`: no triangle touches them, drawn or solid.
 
 Trunks are part of it (`collision.Trunks`): a hit on one is ground too, `collision.is_trunk` tells, and
-`plant_of` says which plant. Navmeshes do not know them yet: agents plan through a trunk and
-slide around it.
+`plant_of` says which plant. [Navmeshes](../nav/README.md) have a hole
+around each, and are made anew where trees change in the editor.
 
 Rigid bodies rest on it, fall through its holes and wake when it is sculpted
 ([eng.physics](../physics/README.md#terrain)).

@@ -40,8 +40,8 @@ alone, so tiles are made on any thread and in any order, and `build_from` takes 
 nothing changed from an older mesh.
 
 1. `source.lane`: a `Source` hands over the triangles in a box, a batch at a time. A
-   `collision.Level` is one; [eng.terrain](../terrain/README.md)'s heights (`land_source`) are
-   another; anything else with triangles needs one function.
+   `collision.Level` is one; [eng.terrain](../terrain/README.md)'s heights and its trees' trunks
+   (`land_source`) are another; anything else with triangles needs one function.
 2. `voxel.lane`: the triangles, eight at a time, into the height spans of each cell, sorted and
    joined into solid columns: their tops with enough room above are floors.
 3. `field.lane`: which floors join (a step), how far each is from a wall or a ledge, the kind of
