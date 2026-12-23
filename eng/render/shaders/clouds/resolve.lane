@@ -1,0 +1,182 @@
+// The march over frames. Each marches one texel of every 2 x 2 of the image kept, a little
+// further along each ray than the last; the rest come from the frames before, where the
+// clouds were then: by the camera, by their distance and by the wind.
+
+import std.gpu;
+import eng.render.data;
+import eng.render.shaders.common;
+
+// Clouds are soft: a history this many deviations from what is there now is another cloud's.
+const LOOSE: f32 = 2.2;
+
+struct Now
+{
+    here: f32x4,   // the march's light at this texel, from those around it
+    mean: f32x4,
+    wide: f32x4,   // and their deviation
+    depth: f32,
+    near: f32,     // how much of `here` was marched on this very texel
+    any: bool,     // whether any was marched
+}
+
+spmd fn around(
+    c: uniform *const data.Clouds,
+    seen: uniform tex2d<f32x4>,
+    depth: uniform tex2d<f32>,
+    p: varying u32x2,
+) -> varying Now
+{
+    // where p is among the marched texels
+    let at = (f32x2(f32(p.x), f32(p.y)) - f32x2(f32(c.frame.x), f32(c.frame.y))) * 0.5;
+    let mid = i32x2(i32(floor(at.x + 0.5)), i32(floor(at.y + 0.5)));
+    let last = i32x2(bitcast(i32, c.size.z) - 1, bitcast(i32, c.size.w) - 1);
+    // Texels that are all land have what is in front of it, others what is in the sky: apart.
+    let own = clamp(mid, i32x2(0, 0), last);
+    let land = load(depth, u32x2(bitcast(u32, own.x), bitcast(u32, own.y))) >= LAND;
+    var sum = f32x4(0.0);
+    var mean = f32x4(0.0);
+    var square = f32x4(0.0);
+    var far = 0.0;
+    var weight = 0.0;
+    var count = 0.0;
+    var near = 0.0;
+    for (k in 0..9)
+    {
+        let q = clamp(mid + i32x2(k % 3 - 1, k / 3 - 1), i32x2(0, 0), last);
+        let u = u32x2(bitcast(u32, q.x), bitcast(u32, q.y));
+        let d = load(depth, u);
+        let off = f32x2(f32(q.x), f32(q.y)) - at;
+        let r2 = dot(off, off);
+        if (d > 0.0 && (d >= LAND) == land)
+        {
+            let v = load(seen, u);
+            let w = exp(-r2 * 4.5);
+            sum += v * w;
+            far += select(land, d - LAND, d) * w;
+            weight += w;
+            mean += v;
+            square += v * v;
+            count += 1.0;
+            near = max(near, select(r2 < 0.01, 1.0, 0.0));
+        }
+    }
+    let n = max(count, 1.0);
+    let m = mean / n;
+    let v = max(square / n - m * m, f32x4(0.0));
+    return {
+        here = sum / max(weight, 1.0e-6),
+        mean = m,
+        wide = f32x4(sqrt(v.x), sqrt(v.y), sqrt(v.z), sqrt(v.w)),
+        depth = far / max(weight, 1.0e-6),
+        near = near,
+        any = count > 0.0,
+    };
+}
+
+// The layer at an altitude moved so far since the last frame.
+spmd fn moved(c: uniform *const data.Clouds, altitude: varying f32) -> varying f32x3
+{
+    var by = c.layers[0].step.xyz;
+    for (k in u32(1)..data.CLOUD_LAYERS)
+    {
+        if (k < c.count.x)
+        {
+            let y = c.layers[k];
+            by = select(altitude > y.span.x - 20.0, y.step.xyz, by);
+        }
+    }
+    return by;
+}
+
+// History between texels, sharper than bilinear so a moving camera does not blur it (the
+// B-spline-like Catmull-Rom in five reads).
+spmd fn sharp(
+    t: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    uv: varying f32x2,
+    size: uniform f32x2,
+) -> varying f32x4
+{
+    let at = uv * size;
+    let mid = f32x2(floor(at.x - 0.5), floor(at.y - 0.5)) + 0.5;
+    let f = at - mid;
+    let w0 = f * (f32x2(-0.5) + f * (f32x2(1.0) - f * 0.5));
+    let w1 = f32x2(1.0) + f * f * (f * 1.5 - 2.5);
+    let w2 = f * (f32x2(0.5) + f * (f32x2(2.0) - f * 1.5));
+    let w3 = f * f * (f * 0.5 - 0.5);
+    let w12 = w1 + w2;
+    let a = (mid - 1.0) / size;
+    let b = (mid + w2 / w12) / size;
+    let d = (mid + 2.0) / size;
+    let k0 = w12.x * w0.y;
+    let k1 = w0.x * w12.y;
+    let k2 = w12.x * w12.y;
+    let k3 = w3.x * w12.y;
+    let k4 = w12.x * w3.y;
+    let sum = sample_lod(t, smp, f32x2(b.x, a.y), 0.0) * k0
+        + sample_lod(t, smp, f32x2(a.x, b.y), 0.0) * k1
+        + sample_lod(t, smp, b, 0.0) * k2
+        + sample_lod(t, smp, f32x2(d.x, b.y), 0.0) * k3
+        + sample_lod(t, smp, f32x2(b.x, d.y), 0.0) * k4;
+    return sum / (k0 + k1 + k2 + k3 + k4);
+}
+
+pub kernel resolve(
+    c: *const data.Clouds,
+    l: *const data.LightingHeader,
+    seen: tex2d<f32x4>,
+    depth: tex2d<f32>,
+    last: tex2d<f32x4>,
+    last_age: tex2d<f32x2>,   // the distance, and how many frames are in it (0: none)
+    smp: sampler,
+    out: rwtex2d<f32x4>,
+    out_age: rwtex2d<f32x2>,
+) grid(2) group(64, 1)
+{
+    let p = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    let n = around(c, seen, depth, p);
+    var v = f32x4(0.0, 0.0, 0.0, 1.0);
+    var age = f32x2(-1.0, 0.0);
+    if (n.any)
+    {
+        v = n.here;
+        age = f32x2(n.depth, 1.0);
+        let size = f32x2(f32(c.size.x), f32(c.size.y));
+        let pixel = (f32x2(f32(p.x), f32(p.y)) + 0.5) * f32(c.maps.w);
+        let dir = normalize(common.ray(l, pixel + l.jitter.xy));
+        let altitude = altitude_at(c.eye, dir.y, n.depth);
+        let was = l.camera.xyz + dir * n.depth - moved(c, altitude);
+        let clip = l.prev_view_proj * f32x4(was, 1.0);
+        // (the last pixels may be short of a whole texel: uv by the texels' own grid)
+        let grid = f32x2(f32(l.size.x), f32(l.size.y)) / f32(c.maps.w) / size;
+        let uv = (clip.xy / max(clip.w, 1.0e-6) * 0.5 + 0.5) * grid;
+        let most = c.march.w;
+        if (most > 0.0 && clip.w > 0.0 && uv.x > 0.0 && uv.y > 0.0 && uv.x < 1.0 && uv.y < 1.0)
+        {
+            let old = load(last_age, u32x2(u32(uv.x * size.x), u32(uv.y * size.y)));
+            if (old.y > 0.5)
+            {
+                let h = max(sharp(last, smp, uv, size), f32x4(0.0));
+                let give = n.wide * LOOSE + abs(n.mean) * 0.02 + 0.002;
+                let held = clamp(h, n.mean - give, n.mean + give);
+                // how far the history had to be moved, in the room it had
+                let off = abs(h - held);
+                let odd = clamp(
+                    max(
+                        off.w * 4.0,
+                        (off.x + off.y + off.z) / max(n.mean.x + n.mean.y + n.mean.z, 0.01),
+                    ),
+                    0.0,
+                    1.0,
+                );
+                let years = min(old.y, most) * (1.0 - 0.7 * odd);
+                // a texel marched in this frame counts whole, one between them for less
+                let k = max((0.35 + 0.65 * n.near) / (years + 1.0), 0.0);
+                v = held + (n.here - held) * min(k, 1.0);
+                age.y = min(years + 1.0, most);
+            }
+        }
+    }
+    store(out, p, v);
+    store(out_age, p, age);
+}

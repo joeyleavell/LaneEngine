@@ -1,0 +1,499 @@
+// The march: from the camera, or from the ground up for the panorama the sky's probe takes its
+// clouds from. The engine's own kernel, and a material library's, are made of the same steps:
+//
+//   begin     the ray, and whether any pixel it stands for can see a cloud
+//   enter     a layer: where the ray is in it, and the light that falls on it there
+//   at        the next sample
+//   toward    a point a little toward the sun, for the shadow its own surroundings throw on it
+//   add       the sample's light, and on to the next
+//   finish    the air in front
+
+import std.gpu;
+import eng.material;
+import eng.render.data;
+import eng.render.shaders.common;
+import eng.render.shaders.cloud_shadow;
+import eng.render.shaders.sky;
+
+const PI: f32 = 3.14159265;
+const SHEETS_FARTHER: f32 = 4.0;   // high cloud is seen from far, and costs one step
+const LAND: f32 = 1.0e7;           // on the distance of a texel that is all land
+const NEAR_TAP: f32 = 70.0;        // meters toward the sun
+
+pub struct Ray
+{
+    on: bool,
+    land: bool,      // every pixel it stands for is land: it ends there
+    dir: f32x3,
+    far: f32,        // where it ends: the ground, or as far as clouds are drawn
+    noise: f32,
+    sin_step: f32,   // log2 of the meters a texel covers per meter of distance
+    seen: f32x4,     // scattered light, and what is left of the light behind
+    depth: f32x2,    // distance, weighted by how much each part covers; the weights
+    first: f32,      // where the first layer begins
+    phases: f32x3,   // of the sun's light: straight, bent a little, and bent a lot
+}
+
+pub struct Inside
+{
+    go: bool,
+    t: f32,
+    end: f32,
+    sun_low: f32x3,   // the sun's light at the layer's base, and at its top
+    sun_high: f32x3,
+}
+
+pub struct Sample
+{
+    point: material.CloudInput,
+    ds: f32,
+}
+
+// Clouds thin out toward the end of what is drawn: 0 there.
+spmd fn near_end(t: varying f32, far: uniform f32, part: uniform f32) -> varying f32
+{
+    return clamp((far - t) / (far * part), 0.0, 1.0);
+}
+
+// What the march is for (Clouds and one of these).
+pub struct Job
+{
+    panorama: u32,   // 1: `size` texels of an octahedral map, some of its tiles a frame
+    size: u32,
+    depth: u32,      // the depth buffer
+    pad: u32,
+    out: u32,        // where light and transmittance go, and the distance
+    out_depth: u32,
+}
+
+spmd fn hg(g: varying f32, c: varying f32) -> varying f32
+{
+    let q = max(1.0 + g * g - 2.0 * g * c, 1.0e-4);
+    return 0.07957747 * (1.0 - g * g) / (q * sqrt(q));
+}
+
+spmd fn lobes(f: uniform f32x4, bend: uniform f32, c: varying f32) -> varying f32
+{
+    let a = hg(f.x * bend, c);
+    return a + (hg(f.y * bend, c) - a) * f.z;
+}
+
+// The pixel in the middle of march texel p.
+spmd fn middle(c: uniform *const data.Clouds, p: varying u32x2) -> varying f32x2
+{
+    let at = p * 2 + c.frame.xy;
+    return (f32x2(f32(at.x), f32(at.y)) + 0.5) * f32(c.maps.w);
+}
+
+// Whether a cloud may show in any pixel near march texel p: the sky, or land behind a layer.
+// And how far the farthest of that land is; past everything where there is sky.
+spmd fn open_sky(
+    c: uniform *const data.Clouds,
+    l: uniform *const data.LightingHeader,
+    depth: uniform tex2d<f32>,
+    p: varying u32x2,
+) -> varying (bool, f32)
+{
+    let size = f32x2(f32(l.size.x), f32(l.size.y));
+    let wide = f32(c.maps.w) * 2.0;
+    let from = f32x2(f32(p.x), f32(p.y)) * wide - wide * 0.5;
+    let y = c.layers[0];
+    let low = y.span.x - c.eye.x;
+    let step = wide * 0.5;
+    var hit = false;
+    var far = 0.0;
+    for (j in 0..4)
+    {
+        for (i in 0..4)
+        {
+            let at = clamp(from + f32x2(f32(i) + 0.5, f32(j) + 0.5) * step, f32x2(1.0), size - 1.0);
+            let g = gather4(depth, bitcast(sampler, c.maps.z), at / size, 0);
+            let least = min(min(g.x, g.y), min(g.z, g.w));
+            let ray = common.ray(l, at);
+            let away = l.camera.w / max(least, 1.0e-9);
+            hit = hit || least <= 0.0 || ray.y * away > low;
+            far = max(far, select(least <= 0.0, 1.0e9, length(ray) * away));
+        }
+    }
+    return (hit, far);
+}
+
+// Tile k of side / 8 squared, in an order without neighbours after each other.
+spmd fn shuffled(k: varying u32, side: uniform u32) -> varying u32x2
+{
+    let n = side / 8;
+    let i = (k * 1597 + 11) % (n * n);   // (1597 is prime, n a power of two)
+    return u32x2(i % n, i / n);
+}
+
+pub spmd fn begin(
+    c: uniform *const data.Clouds,
+    s: uniform *const data.Sky,
+    l: uniform *const data.LightingHeader,
+    job: uniform Job,
+    p: varying u32x2,
+) -> varying Ray
+{
+    var dir = f32x3(0.0, 1.0, 0.0);
+    var on = true;
+    var land = 1.0e9;
+    if (job.panorama == 1)
+    {
+        let q = (f32x2(f32(p.x), f32(p.y)) + 0.5) * (2.0 / f32(job.size)) - 1.0;
+        dir = data.unfold_normal(q);
+        on = dir.y > -0.02;
+    }
+    else
+    {
+        dir = normalize(common.ray(l, middle(c, p) + l.jitter.xy));
+        let (open, far) = open_sky(c, l, bitcast(tex2d<f32>, job.depth), p);
+        on = open;
+        land = far;
+    }
+    let row = ((c.frame.z & 31) * 32) + (p.y & 31);
+    let noise = load(bitcast(tex2d<f32>, c.maps.y), u32x2(p.x & 31, row));
+    let toward = dot(dir, c.sun.xyz);
+    let y = c.layers[0];
+    let ground = select(dir.y < 0.0, reach(c.eye, dir.y, min(0.0, c.eye.x - 1.0)), 1.0e9);
+    return {
+        on = on,
+        land = land < 1.0e9,
+        dir = dir,
+        far = min(min(ground, land), c.eye.z * SHEETS_FARTHER),
+        noise = noise,
+        sin_step = log(select(job.panorama == 1, 0.012, c.march.z)) * 1.442695,
+        seen = f32x4(0.0, 0.0, 0.0, 1.0),
+        depth = f32x2(0.0),
+        first = min(reach(c.eye, dir.y, y.span.x), c.eye.z * SHEETS_FARTHER),
+        phases = f32x3(
+            lobes(y.phase, 1.0, toward),
+            lobes(y.phase, 0.55, toward) * 0.55,
+            lobes(y.phase, 0.2, toward) * 1.0,
+        ),
+    };
+}
+
+// The sun's light on a point t along the ray, at an altitude (meters).
+spmd fn sun_at(
+    c: uniform *const data.Clouds,
+    s: uniform *const data.Sky,
+    trans: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    r: varying Ray,
+    t: varying f32,
+    altitude: uniform f32,
+) -> varying f32x3
+{
+    let g = s.ground.w;
+    let mu = ((g + c.eye.x * 0.001) * s.sun.y + t * 0.001 * dot(r.dir, s.sun.xyz))
+        / (g + altitude * 0.001);
+    return sky.sunlight(s, trans, smp, altitude * 0.001, clamp(mu, -1.0, 1.0)) * s.sun_color.xyz;
+}
+
+spmd fn stride(
+    c: uniform *const data.Clouds,
+    y: uniform data.CloudLayer,
+    t: varying f32,
+) -> varying f32
+{
+    return max(min(c.sun.w, y.span.y * 0.12), t * c.march.x);
+}
+
+pub spmd fn enter(
+    c: uniform *const data.Clouds,
+    s: uniform *const data.Sky,
+    trans: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    y: uniform data.CloudLayer,
+    r: varying Ray,
+) -> varying Inside
+{
+    let a = reach(c.eye, r.dir.y, y.span.x);
+    let b = reach(c.eye, r.dir.y, y.span.x + y.span.y);
+    let in_it = c.eye.x > y.span.x && c.eye.x < y.span.x + y.span.y;
+    let from = select(in_it, 0.0, min(a, b));
+    let to = min(select(in_it, min(a, b), max(a, b)), min(r.far, c.eye.z));
+    let mid = min(from + (to - from) * 0.3, r.far);
+    return {
+        go = r.on && from < to && r.seen.w > c.march.y,
+        t = from + r.noise * stride(c, y, from),
+        end = to,
+        sun_low = sun_at(c, s, trans, smp, r, mid, y.span.x),
+        sun_high = sun_at(c, s, trans, smp, r, mid, y.span.x + y.span.y),
+    };
+}
+
+pub spmd fn at(
+    c: uniform *const data.Clouds,
+    y: uniform data.CloudLayer,
+    time: uniform f32,
+    r: varying Ray,
+    m: varying Inside,
+) -> varying Sample
+{
+    let altitude = altitude_at(c.eye, r.dir.y, m.t);
+    return {
+        point = {
+            place = y.place.xy + r.dir.xz * (m.t * y.place.z),
+            height = clamp((altitude - y.span.x) * y.span.w, 0.0, 1.0),
+            altitude = altitude,
+            lod = r.sin_step + log(max(m.t, 1.0)) * 1.442695,
+            side = 1.0 / y.place.z,
+            time = time,
+        },
+        ds = stride(c, y, m.t),
+    };
+}
+
+pub spmd fn toward(
+    c: uniform *const data.Clouds,
+    y: uniform data.CloudLayer,
+    i: varying material.CloudInput,
+    far: uniform f32,
+) -> varying material.CloudInput
+{
+    var o = i;
+    o.place += c.sun.xz * (far * y.place.z);
+    o.altitude += c.sun.y * far;
+    o.height = clamp((o.altitude - y.span.x) * y.span.w, 0.0, 1.0);
+    return o;
+}
+
+// The light a sample sends to the eye per unit it scatters. The sun once scattered, bent a
+// few times (a wider lobe that reaches deeper), and lost its way (even, and fading slowly, as
+// diffusion has it); the sky from above and the ground from below, by how deep the cloud is.
+spmd fn glow(
+    y: uniform data.CloudLayer,
+    r: varying Ray,
+    m: varying Inside,
+    sky_light: uniform []const f32x4,
+    height: varying f32,
+    tau: varying f32x2,
+    solid: varying f32,
+) -> varying f32x3
+{
+    let sun = m.sun_low + (m.sun_high - m.sun_low) * height;
+    let lit = r.phases.x * exp(-tau.x)
+        + r.phases.y * exp(-tau.x * 0.35)
+        + r.phases.z * (2.45 * (0.45 + 0.55 * solid)) / (1.0 + 0.13 * tau.x);
+    let below = y.span.z * y.span.y * height * 0.5;
+    return sun * lit
+        + sky_light[0].xyz * (0.95 / (1.0 + 0.09 * tau.y))
+        + sky_light[1].xyz * (0.5 / (1.0 + 0.12 * below));
+}
+
+// `near`: the extinction at toward().
+pub spmd fn add(
+    c: uniform *const data.Clouds,
+    y: uniform data.CloudLayer,
+    sky_light: uniform []const f32x4,
+    r: varying Ray,
+    m: varying Inside,
+    p: varying Sample,
+    o: varying material.CloudOutput,
+    near: varying f32,
+) -> varying Ray
+{
+    var out = r;
+    let extinction = o.extinction * near_end(m.t, c.eye.z, c.eye.w);
+    if (extinction > 0.0)
+    {
+        let up = toward(c, y, p.point, NEAR_TAP);
+        var tau = through(c, y, up.place, up.height);
+        tau.x += (near * 0.7 + o.extinction * 0.3) * NEAR_TAP;
+        let light = o.albedo
+            * glow(y, r, m, sky_light, p.point.height, tau, min(o.extinction * 40.0, 1.0));
+        let kept = exp(-extinction * p.ds);
+        let share = r.seen.w * (1.0 - kept);
+        let rgb = r.seen.xyz + (light + o.emission / o.extinction) * share;
+        out.seen = f32x4(rgb, r.seen.w * kept);
+        out.depth += f32x2(m.t, 1.0) * share;
+    }
+    return out;
+}
+
+pub spmd fn next(
+    c: uniform *const data.Clouds,
+    r: varying Ray,
+    m: varying Inside,
+    p: varying Sample,
+    o: varying material.CloudOutput,
+) -> varying Inside
+{
+    var out = m;
+    out.t += p.ds * min(1.0 + o.gap * 5.0, 5.0);
+    out.go = out.t < m.end && r.seen.w > c.march.y;
+    return out;
+}
+
+// A sheet, whole.
+pub spmd fn cross(
+    c: uniform *const data.Clouds,
+    s: uniform *const data.Sky,
+    trans: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    sky_light: uniform []const f32x4,
+    y: uniform data.CloudLayer,
+    n: uniform material.CloudNoise,
+    r: varying Ray,
+) -> varying Ray
+{
+    var out = r;
+    let t = reach(c.eye, r.dir.y, y.span.x);
+    if (r.on && t < r.far && r.seen.w > c.march.y)
+    {
+        let place = y.place.xy + r.dir.xz * (t * y.place.z);
+        let lod = r.sin_step + log(max(t, 1.0)) * 1.442695;
+        // (the ray's slope where it meets the sheet; seen from the side, longer footprints)
+        let slope = max(abs(r.dir.y + 2.0 * t * (1.0 - r.dir.y * r.dir.y) * c.eye.y), 0.03);
+        let deep = sheet(y, n, place, lod - log(slope) * 0.72)
+            * near_end(t, c.eye.z * SHEETS_FARTHER, c.eye.w);
+        let along = deep / max(slope, 0.12);
+        let sun = sun_at(c, s, trans, smp, r, t, y.span.x);
+        // what the sun's light came through: half of it here, and what stands in its way
+        let back = sheet(y, n, place + c.sun.xz * (y.span.y * y.place.z), lod);
+        let tau = (deep * 0.35 + back * 0.65) * 0.7 / max(abs(c.sun.y), 0.15);
+        let m = Inside{ go = true, t = t, end = t, sun_low = sun, sun_high = sun };
+        let light = glow(y, r, m, sky_light, 0.5, f32x2(tau, deep * 0.5), min(deep, 1.0));
+        let kept = exp(-along);
+        let share = r.seen.w * (1.0 - kept);
+        out.seen = f32x4(r.seen.xyz + light * share, r.seen.w * kept);
+        out.depth += f32x2(t, 1.0) * share;
+    }
+    return out;
+}
+
+const AIR_STEPS: u32 = 5;
+
+// The air from the camera to a distance: what it leaves of the light behind it, and how much of
+// the light it scatters is still there under the clouds (w): the shafts between them.
+spmd fn haze(
+    s: uniform *const data.Sky,
+    l: uniform *const data.LightingHeader,
+    r: varying Ray,
+    t: varying f32,
+) -> varying f32x4
+{
+    var sum = f32x3(0.0);
+    var lit = 0.0;
+    var all = 0.0;
+    let km = t * 0.001;
+    for (i in 0..AIR_STEPS)
+    {
+        let at = km * (f32(i) + r.noise) / f32(AIR_STEPS);
+        let e = sky.extinction_at(s, sky.altitude(s, s.sun_color.w, r.dir.y, at));
+        // (what is nearer hides what is farther)
+        let w = e.z * exp(-sum.z * km / f32(AIR_STEPS));
+        sum += e;
+        lit += w
+            * cloud_shadow.in_air(cloud_shadow.sun_left(l, l.camera.xyz + r.dir * (at * 1000.0)));
+        all += w;
+    }
+    return f32x4(sky.fade(sum, km / f32(AIR_STEPS)), lit / max(all, 1.0e-12));
+}
+
+// The light the clouds and the air in front of them add to the sky behind, and what they leave
+// of it: sky * w + xyz. Far clouds go into the haze.
+pub spmd fn finish(
+    c: uniform *const data.Clouds,
+    s: uniform *const data.Sky,
+    l: uniform *const data.LightingHeader,
+    sky_light: uniform []const f32x4,
+    view: uniform tex2d<f32x4>,
+    trans: uniform tex2d<f32x4>,
+    smp: uniform sampler,
+    r: varying Ray,
+) -> varying (f32x4, f32)
+{
+    let kept = clamp((r.seen.w - c.march.y) / (1.0 - c.march.y), 0.0, 1.0);
+    let t = select(r.depth.y > 0.001, r.depth.x / max(r.depth.y, 0.001), r.first);
+    if (!r.land && r.dir.y < 0.0 && r.far < c.eye.z * SHEETS_FARTHER && r.depth.y <= 0.001)
+    {
+        // the ground below the horizon, in the clouds' shadow
+        return (f32x4(0.0, 0.0, 0.0, cloud_shadow.in_air(sky_light[0].w)), t);
+    }
+    let behind = sky.sky(s, view, smp, r.dir);
+    let all = sky.to_the_end(s, trans, smp, r.dir.y);
+    let air = haze(s, l, r, t);
+    // the sky's light, by how much of the air that makes it is in front of the cloud
+    let front = clamp((f32x3(1.0) - air.xyz) / max(f32x3(1.0) - all, f32x3(1.0e-4)), 0.0, 1.0);
+    let light = r.seen.xyz * air.xyz + behind * front * ((1.0 - kept) * air.w);
+    // (the air in front of land has had its shadows: sky.aerial)
+    let left = select(r.land, kept, kept * (1.0 - front.y * (1.0 - air.w)));
+    return (f32x4(light, left), select(r.on, t + select(r.land, LAND, 0.0), -1.0));
+}
+
+pub spmd fn emit(job: uniform Job, p: varying u32x2, seen: varying f32x4, depth: varying f32)
+{
+    store(bitcast(rwtex2d<f32x4>, job.out), p, seen);
+    if (job.panorama == 0) { store(bitcast(rwtex2d<f32>, job.out_depth), p, depth); }
+}
+
+pub spmd fn texel(
+    c: uniform *const data.Clouds,
+    job: uniform Job,
+    group: uniform u32x3,
+    local: varying u32,
+) -> varying u32x2
+{
+    let in_tile = u32x2(local & 7, local >> 3);
+    if (job.panorama == 1)
+    {
+        return shuffled(c.refresh.z + group.x, job.size) * 8 + in_tile;
+    }
+    return group.xy * 8 + in_tile;
+}
+
+pub kernel march(
+    c: *const data.Clouds,
+    s: *const data.Sky,
+    l: *const data.LightingHeader,
+    sky_light: []const f32x4,
+    view: tex2d<f32x4>,
+    trans: tex2d<f32x4>,
+    smp: sampler,
+    job: Job,
+) grid(2) group(64, 1)
+{
+    let p = texel(c, job, u32x3(group_id.x, group_id.y, 0), local_id.x);
+    let n = noise(c);
+    var r = begin(c, s, l, job, p);
+    if (any(r.on))
+    {
+        for (k in u32(0)..c.count.x)
+        {
+            let y = c.layers[k];
+            if (y.place.w < 0.0)
+            {
+                r = cross(c, s, trans, smp, sky_light, y, n, r);
+            }
+            else
+            {
+                var m = enter(c, s, trans, smp, y, r);
+                var i: u32 = 0;
+                while (i < c.frame.w && any(m.go))
+                {
+                    if (m.go)
+                    {
+                        let sm = at(c, y, 0.0, r, m);
+                        let o = standard(y, n, sm.point);
+                        var near = 0.0;
+                        if (o.extinction > 0.0)
+                        {
+                            near = standard(
+                                y,
+                                n,
+                                toward(c, y, sm.point, NEAR_TAP * 0.5),
+                            ).extinction;
+                        }
+                        r = add(c, y, sky_light, r, m, sm, o, near);
+                        m = next(c, r, m, sm, o);
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+    let (seen, depth) = finish(c, s, l, sky_light, view, trans, smp, r);
+    emit(job, p, seen, depth);
+}

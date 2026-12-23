@@ -307,7 +307,7 @@ environment = dict(
     sun_toward=[round(v, 6) for v in (cos(azimuth) * cos(elevation), sin(elevation),
                                       sin(azimuth) * cos(elevation))],
     exposure_mode="auto", auto_min_ev=1, auto_max_ev=15.5, exposure_compensation=0.3,
-    air_mie=1.5, sea_level=WATER - 400,
+    air_mie=1.5, sea_level=WATER - 400, clouds="fair",
     fog_density=0.0035, fog_height=WATER, fog_falloff=0.09, fog_distance=900, fog_anisotropy=0.6,
     shadow_distance=260, shadow_softness=0.0047, local_shadows=True)
 

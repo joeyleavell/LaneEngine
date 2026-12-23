@@ -1161,7 +1161,8 @@ the atmosphere. Rayleigh scattering, Mie scattering and ozone are Earth's, times
   Glass and particles apply the air at their own depth, then the fog.
 
 Distance haze has no shadows: a mountain does not darken the air behind it. The froxel fog does
-have them, up close. Space views, the moon, stars and clouds are not done.
+have them, up close. Under clouds it
+has theirs. Space views, the moon and stars are not done.
 
 On an RX 7900 XTX (`--project samples/sky/Sky.lproject`, median ms):
 
@@ -1173,6 +1174,75 @@ On an RX 7900 XTX (`--project samples/sky/Sky.lproject`, median ms):
 | Composition | 0.072 | 0.072 | 0.162 |
 
 A change of the air itself adds 0.03 ms for the tables.
+
+### Clouds
+
+`Lighting.clouds` is up to four layers of cloud in the atmosphere's sky (`clouds.lane`,
+`shaders/clouds`). `cloud_sky(.fair)` and the others (`broken`, `overcast`, `rain`, `storm`,
+`high`, `mackerel`, `layered`) fill all four; `cloud_layer(.cumulus)` is one layer as its kind
+usually is, for each of the eleven kinds from stratus to cirrus. A layer has its cover, density,
+base, thickness, size, detail and wind. Without layers, with an environment image for a sky, or
+with `Quality.allow_clouds` off, there are no passes, images or pipelines.
+
+```text
+var l = render.Lighting{ sky_mode = .atmosphere, .. };
+l.clouds = render.cloud_sky(.fair);
+render.set_lighting(r, l);
+```
+
+- **Baked noise, put together.** Nothing is computed at a sample: the first frame bakes four
+  tiling textures on the GPU (`noise.lane`; weather 512^2, shapes 128^3, detail 32^3, sheets
+  1024^2, 2.8 ms once), and a kind is weights over them. The weather map alone says most of a sky
+  is empty, and how far the next cloud is. Heaps and decks are marched; thin high cloud
+  (altocumulus, altostratus, cirrus, cirrostratus, cirrocumulus) is a sheet of three reads.
+- **Light.** A layer repeats after 33 km times its size, so a volume over one tile (512 x 512 x
+  16 to a deep layer, 256 below High) holds the optical depth toward the sun and straight up
+  everywhere, the layers above included; 1/32 of it is made again each frame. A sample then needs
+  one read of it, and one more density toward the sun. The sun is scattered in three lobes: once,
+  a few times, and as diffusion has it for thick cloud. The sky lights it from above, and the
+  lit ground and low sky from below. All in the atmosphere's units and colors.
+- **March** (`cloud_march`): one texel of every 2 x 2 of an image of half the frame's size (a third
+  at Low), offset by blue noise. Rays end at land where a texel is all land, and otherwise go on
+  past its edge, so the land's outline never shows in the clouds.
+- **Accumulation** (`cloud_resolve`): reprojected by the clouds' distance, the camera and the wind,
+  held within what is there now. After a cut or a change of weather it starts over.
+- **Haze and fog.** The air in front of a cloud is taken from the sky's own light, so it is counted
+  once; the froxel fog lies over it all. Land that reaches the clouds goes into them.
+- **Shadows** (`shaders/cloud_shadow`, `sun_left`): one 512 x 512 map of what the clouds leave of
+  the sun, read by surfaces, glass, particles, voxels, the distance haze and the froxel fog, which
+  gives shafts through the gaps.
+- **Sky light.** The probe sees the clouds in a 128 x 128 panorama, a sixteenth of it new each
+  frame. With clouds the probe's update is spread over four frames.
+
+GPU time all of it adds on an RX 7900 XTX at 1440p, ms (`samples/clouds --bench`, median of 200
+frames against the same frame with clouds off):
+
+| Sky and view | Low | Medium | High | Ultra |
+| --- | --- | --- | --- | --- |
+| Fair, half sky | 0.23 | 0.31 | 0.36 | 0.43 |
+| Layered (two deep layers), half sky | 0.32 | 0.36 | 0.42 | 0.50 |
+| Broken, straight up | 0.22 | 0.38 | 0.40 | 0.48 |
+| Storm, mostly sky | 0.30 | 0.42 | 0.47 | 0.61 |
+
+The worst frames are 0.3 to 0.6 ms over the median, as they are without clouds. A change of the
+layers makes the light whole in one frame: 0.8 ms at High. Memory at 1440p: 17 MB of noise, 25 MB
+of images (11 at Low) and 8.4 MB of light for each deep layer (2.1 below High), so 51 MB for a
+fair sky at High.
+
+Against a reference of the same clouds (`--compare`: six-meter steps, every pixel, a finer light
+volume, standing still), in levels of 255, fair sky at 1080p:
+
+| Mean error | Low | Medium | High |
+| --- | --- | --- | --- |
+| At rest in the wind | 3.5 | 2.4 | 1.4 |
+| Turning 120 degrees a second | 3.2 | 2.0 | 1.6 |
+| One frame after a cut | 4.4 | 2.9 | 1.9 |
+| From frame to frame, at rest | 0.08 | 0.08 | 0.07 |
+
+Known limits: a layer's pattern repeats (33 km times its size), which shows from high up in small
+sizes. Flying through clouds works but is neither tuned nor measured. Shadows are as fine as the
+map, 64 m times the size. A layer shades only what is under the lowest one, and the panorama is
+seen from the ground. The moon does not light clouds, since there is none.
 
 ### Environment and post-processing
 

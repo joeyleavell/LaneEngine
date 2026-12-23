@@ -1,0 +1,237 @@
+// The clouds' noise, baked once on the GPU: every shape is a sum of these, so the march
+// evaluates none. All repeat in every direction. RGBA8, a u32 a texel.
+//
+//   weather  512^2   where there is cloud: R heaps, G sheets, B cells, A how tall
+//   shape    128^3   what cuts them: R big billows, G and B smaller ones, A soft lumps
+//   detail   32^3    the edges: R billows, G wisps, B both finer, A unused
+//   sheets   1024^2  thin high cloud: R streaks, G ripples and cells, B a soft veil, A gaps
+
+pub const WEATHER: u32 = 512;
+pub const SHAPE: u32 = 128;
+pub const DETAIL: u32 = 32;
+pub const SHEETS: u32 = 1024;
+
+const LAYER_SEED: u32 = 0x1B56C4E9;
+
+spmd fn mix_bits(v: varying u32) -> varying u32
+{
+    var h = v;
+    h = (h ^ (h >> 16)) * 0x7FEB352D;
+    h = (h ^ (h >> 15)) * 0x846CA68B;
+    return h ^ (h >> 16);
+}
+
+// A cell's three random numbers. Cells wrap after `n`.
+spmd fn cell3(c: varying i32x3, n: uniform i32, seed: uniform u32) -> varying f32x3
+{
+    let x = bitcast(u32, (c.x % n + n) % n);
+    let y = bitcast(u32, (c.y % n + n) % n);
+    let z = bitcast(u32, (c.z % n + n) % n);
+    let h = mix_bits(x + (y << 10) + (z << 20) + seed * LAYER_SEED + 1);
+    return (f32x3(f32(h & 1023), f32((h >> 10) & 1023), f32((h >> 20) & 1023)) + 0.5) / 1024.0;
+}
+
+// Gradient noise of n cells to the tile, about -0.7 to 0.7.
+pub spmd fn perlin(p: varying f32x3, n: uniform i32, seed: uniform u32) -> varying f32
+{
+    let q = p * f32(n);
+    let low = f32x3(floor(q.x), floor(q.y), floor(q.z));
+    let t = q - low;
+    let s = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let c = i32x3(i32(low.x), i32(low.y), i32(low.z));
+    var sum = 0.0;
+    for (i in 0..8)
+    {
+        let o = i32x3(i & 1, (i >> 1) & 1, i >> 2);
+        let g = cell3(c + o, n, seed) - 0.5;
+        let grad = g / max(length(g), 1.0e-4);
+        let w = select(o.x == 1, s.x, 1.0 - s.x)
+            * select(o.y == 1, s.y, 1.0 - s.y)
+            * select(o.z == 1, s.z, 1.0 - s.z);
+        sum += w * dot(grad, t - f32x3(f32(o.x), f32(o.y), f32(o.z)));
+    }
+    return sum;
+}
+
+// One at the middle of a cell's point and falling away from it: billows.
+pub spmd fn billow(p: varying f32x3, n: uniform i32, seed: uniform u32) -> varying f32
+{
+    let q = p * f32(n);
+    let low = f32x3(floor(q.x), floor(q.y), floor(q.z));
+    let c = i32x3(i32(low.x), i32(low.y), i32(low.z));
+    var best = 4.0;
+    for (i in 0..27)
+    {
+        let o = i32x3(i % 3 - 1, (i / 3) % 3 - 1, i / 9 - 1);
+        let d = low + f32x3(f32(o.x), f32(o.y), f32(o.z)) + cell3(c + o, n, seed) - q;
+        best = min(best, dot(d, d));
+    }
+    return clamp(1.0 - best, 0.0, 1.0);
+}
+
+// The same in the plane, by the distance to the nearest two points: x billows, y walls
+// between cells (0 on a wall).
+pub spmd fn cells(p: varying f32x2, n: uniform i32, seed: uniform u32) -> varying f32x2
+{
+    let q = p * f32(n);
+    let low = f32x2(floor(q.x), floor(q.y));
+    let c = i32x2(i32(low.x), i32(low.y));
+    var a = 4.0;
+    var b = 4.0;
+    for (i in 0..25)
+    {
+        let o = i32x2(i % 5 - 2, i / 5 - 2);
+        let r = cell3(i32x3(c.x + o.x, c.y + o.y, 0), n, seed);
+        let d = low + f32x2(f32(o.x), f32(o.y)) + r.xy - q;
+        let e = dot(d, d);
+        b = select(e < a, a, min(b, e));
+        a = min(a, e);
+    }
+    return f32x2(clamp(1.0 - a, 0.0, 1.0), clamp(sqrt(b) - sqrt(a), 0.0, 1.0));
+}
+
+pub spmd fn flat_perlin(p: varying f32x2, n: uniform i32, seed: uniform u32) -> varying f32
+{
+    return perlin(f32x3(p.x, p.y, 0.37 / f32(n)), n, seed);
+}
+
+// Where v is among values spread as a bell around `middle`: 0..1, each part as common as any
+// other. So a coverage of a third covers about a third.
+spmd fn evenly(v: varying f32, middle: uniform f32, wide: uniform f32) -> varying f32
+{
+    return 1.0 / (1.0 + exp((middle - v) * (1.702 / wide)));
+}
+
+spmd fn stretch(v: varying f32, lo: uniform f32, hi: uniform f32) -> varying f32
+{
+    return clamp((v - lo) / (hi - lo), 0.0, 1.0);
+}
+
+pub spmd fn weather_at(p: varying f32x2) -> varying f32x4
+{
+    // (bent a little first: straight noise shows its grid)
+    let bend = f32x2(flat_perlin(p, 11, 1), flat_perlin(p, 11, 2)) * 0.022
+        + f32x2(flat_perlin(p, 37, 3), flat_perlin(p, 37, 4)) * 0.005;
+    let q = p + bend;
+    let wide = flat_perlin(q, 3, 5) + 0.6 * flat_perlin(q, 7, 6);
+    let a = cells(q, 13, 7);
+    let b = cells(q, 29, 8);
+    let heaps = 0.62 * a.x + 0.42 * b.x + 0.55 * wide + 0.16 * flat_perlin(q, 61, 9);
+    let sheets = wide + 0.55 * flat_perlin(q, 15, 10) + 0.3 * flat_perlin(q, 31, 11);
+    let c = cells(p + bend * 0.6, 27, 12);
+    let closed = c.y * 1.1 + 0.28 * wide + 0.12 * flat_perlin(q, 71, 13);
+    let tall = 0.55 * a.x + 0.7 * (flat_perlin(q, 9, 14) + 0.5) + 0.25 * b.x;
+    return f32x4(
+        evenly(heaps, 0.82, 0.19),
+        evenly(sheets, 0.032, 0.235),
+        evenly(closed, 0.32, 0.22),
+        evenly(tall, 0.97, 0.2),
+    );
+}
+
+pub spmd fn shape_at(p: varying f32x3) -> varying f32x4
+{
+    let soft = perlin(p, 4, 20) + 0.5 * perlin(p, 8, 21) + 0.25 * perlin(p, 16, 22);
+    let w4 = billow(p, 5, 23);
+    let w8 = billow(p, 10, 24);
+    let w16 = billow(p, 20, 25);
+    let w32 = billow(p, 40, 26);
+    let big = 0.62 * w4 + 0.28 * w8 + 0.1 * w16;
+    return f32x4(
+        stretch(big + 0.35 * soft, 0.28, 1.0),
+        stretch(0.62 * w8 + 0.27 * w16 + 0.11 * w32, 0.32, 0.95),
+        stretch(0.68 * w16 + 0.32 * w32, 0.32, 0.95),
+        stretch(soft, -0.62, 0.62),
+    );
+}
+
+pub spmd fn detail_at(p: varying f32x3) -> varying f32x4
+{
+    let a = billow(p, 3, 30);
+    let b = billow(p, 6, 31);
+    let c = billow(p, 12, 32);
+    let bend = f32x3(perlin(p, 3, 33), perlin(p, 3, 34), perlin(p, 3, 35)) * 0.16;
+    let wisp = 1.0 - abs(perlin(p + bend, 4, 36)) * 2.4 - abs(perlin(p + bend, 8, 37)) * 1.1;
+    return f32x4(
+        stretch(0.6 * a + 0.28 * b + 0.12 * c, 0.3, 0.95),
+        stretch(wisp, -0.1, 1.0),
+        stretch(0.6 * b + 0.4 * c, 0.3, 0.95),
+        1.0,
+    );
+}
+
+pub spmd fn sheets_at(p: varying f32x2) -> varying f32x4
+{
+    // streaks: noise drawn out along x, more in some places, in hooked tufts
+    let bend = f32x2(flat_perlin(p, 3, 40), flat_perlin(p, 5, 41)) * f32x2(0.03, 0.07)
+        + f32x2(0.0, flat_perlin(p, 13, 42) * 0.012);
+    let q = p + bend;
+    let where = flat_perlin(q, 4, 43) + 0.5 * flat_perlin(q, 9, 44);
+    var thread = 0.0;
+    var weight = 0.5;
+    for (k in 0..5)
+    {
+        let n = i32(6) << k;
+        // (n cells across by 6 n: still whole numbers of them, so it still repeats)
+        let r = perlin(f32x3(q.x, q.y * 6.0, 0.13 * f32(k + 1)), n, bitcast(u32, 45 + k));
+        thread += (0.5 - abs(r) * 1.35) * weight;
+        weight *= 0.62;
+    }
+    let streaks = stretch(0.95 * thread + 1.05 * where, -0.05, 1.15);
+    // ripples: small cells in rows, in patches
+    let patch = flat_perlin(q, 5, 50) + 0.5 * flat_perlin(q, 11, 51);
+    let grain = cells(q + f32x2(flat_perlin(q, 23, 52), 0.0) * 0.012, 88, 53);
+    let small = cells(q, 170, 54);
+    let rows = cos((q.x + flat_perlin(p, 6, 57) * 0.05) * (2.0 * PI * 46.0));
+    let puffs = 0.62 * grain.x + 0.3 * small.x + 0.08 * rows;
+    let ripples = stretch(puffs + 0.75 * patch, 0.3, 1.2);
+    let veil = flat_perlin(q, 3, 55) + 0.5 * flat_perlin(q, 6, 56) + 0.35 * thread;
+    return f32x4(streaks, ripples, stretch(veil, -0.45, 0.85), evenly(patch, 0.0, 0.24));
+}
+
+spmd fn rgba8(v: varying f32x4) -> varying u32
+{
+    let c = clamp(v, f32x4(0.0), f32x4(1.0)) * 255.0 + 0.5;
+    return u32(c.x) | (u32(c.y) << 8) | (u32(c.z) << 16) | (u32(c.w) << 24);
+}
+
+spmd fn unpack8(v: varying u32) -> varying f32x4
+{
+    return f32x4(f32(v & 255), f32((v >> 8) & 255), f32((v >> 16) & 255), f32(v >> 24)) / 255.0;
+}
+
+pub enum Noise : u32 { weather, shape, detail, sheets }
+
+// `side` texels a side, from texel `first` on.
+pub kernel bake(out: []u32, what: u32, side: u32, first: u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    let at = first + i;
+    let p = (f32x3(f32(at % side), f32((at / side) % side), f32(at / (side * side))) + 0.5)
+        / f32(side);
+    var v = f32x4(0.0);
+    if (what == 0) { v = weather_at(p.xy); }
+    if (what == 1) { v = shape_at(p); }
+    if (what == 2) { v = detail_at(p); }
+    if (what == 3) { v = sheets_at(p.xy); }
+    scatter(out, i, rgba8(v));
+}
+
+// A smaller level: each texel the mean of those it covers in the one before. `from` and
+// `side` are that level's, `deep` its slices.
+pub kernel shrink(texels: []u32, from: u32, side: u32, deep: u32, first: u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    let half = side / 2;
+    let x = (i % half) * 2;
+    let y = (i / half % half) * 2;
+    let z = (i / (half * half)) * 2;
+    var sum = f32x4(0.0);
+    let layers = min(deep, u32(2));
+    for (k in u32(0)..layers * 4)
+    {
+        let row = (y + ((k >> 1) & 1)) * side + (z + (k >> 2)) * side * side;
+        sum += unpack8(gather(texels, from + row + x + (k & 1)));
+    }
+    scatter(texels, first + i, rgba8(sum / f32(layers * 4)));
+}

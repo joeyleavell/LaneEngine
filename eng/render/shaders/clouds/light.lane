@@ -1,0 +1,262 @@
+// The light through the clouds, and to them:
+//
+//   ambient  the clear sky above and the lit ground below, as the clouds' ambient light
+//   volume   for one repeating tile of each layer, how much cloud is toward the sun and
+//            straight up from everywhere in it, the layers above included. A few of its
+//            columns a frame, in an order that hides which
+//   roof     the floor of each layer, for the layers under it
+//   shadow   what is left of the sun's light under all of them (shaders/cloud_shadow)
+//
+// The march would otherwise look toward the sun at each of its samples.
+
+import std.gpu;
+import eng.material;
+import eng.render.data;
+import eng.render.shaders.sky;
+
+const TOWARD: u32 = 7;   // samples toward the sun
+const UPWARD: u32 = 3;
+const LONGEST: f32 = 9000.0;
+
+pub const SHADOW: u32 = 512;
+pub const ROOF: u32 = 256;
+// The sun's light in a cloud is scattered forward most of all, and arrives almost as straight:
+// the share of the optical depth that takes light away (1 less the square of the phase's g).
+const KEPT_STRAIGHT: f32 = 0.28;
+
+pub kernel ambient(
+    s: *const data.Sky,
+    view: tex2d<f32x4>,
+    trans: tex2d<f32x4>,
+    smp: sampler,
+    under: tex2d<f32>,                              // the shadow map: how much of the ground is lit
+    out: []f32x4,
+) grid(1) group(64)
+{
+    group_shared var parts: [16]f32x3;
+    let d = sky.spread(local_id.x, 128);            // (the upper half of them)
+    let c = sky.sky(s, view, smp, d);
+    let sum = reduce_add(c);
+    if (lane_id == 0) { parts[subgroup_id] = sum; }
+    group_barrier();
+    if (local_id.x == 0)
+    {
+        var up = f32x3(0.0);
+        for (k in 0..64 / lane_count) { up += parts[k]; }
+        up = up / 64.0;
+        var lit = 0.0;
+        for (k in u32(0)..16)
+        {
+            lit += load(under, u32x2((k & 3) * 128 + 64, (k >> 2) * 128 + 64)) / 16.0;
+        }
+        let sun = sky.sunlight(s, trans, smp, 0.0, s.sun.y) * s.sun_color.xyz;
+        let ground = s.ground.xyz * (sun * (max(s.sun.y, 0.0) * lit / PI) + up * (0.4 + 0.6 * lit));
+        scatter(out, local_id.x, f32x4(up, lit));   // (and how much of the ground is lit)
+        // (and the sky low around them, which a cloud's base sees as well)
+        scatter(out, local_id.x + 1, f32x4(ground + up * 0.45, 1.0));
+    }
+}
+
+// Which texel of a slab this is: tile group.x of this frame's, slice group.y, slab group.z.
+pub spmd fn volume_texel(
+    c: uniform *const data.Clouds,
+    group: uniform u32x3,
+    local: varying u32,
+) -> varying u32x3
+{
+    let xy = shuffled(c.refresh.x + group.x, c.count.z) * 8 + u32x2(local & 7, local >> 3);
+    return u32x3(xy.x, xy.y, group.z * c.count.w + group.y);
+}
+
+// The layer whose slab k is.
+pub spmd fn slab_layer(c: uniform *const data.Clouds, k: uniform u32) -> uniform u32
+{
+    var which: u32 = 0;
+    for (i in u32(0)..data.CLOUD_LAYERS)
+    {
+        if (i < c.count.x && c.layers[i].place.w == f32(k)) { which = i; }
+    }
+    return which;
+}
+
+pub spmd fn volume_point(
+    c: uniform *const data.Clouds,
+    y: uniform data.CloudLayer,
+    texel: varying u32x3,
+    time: uniform f32,
+) -> varying material.CloudInput
+{
+    let h = (f32(texel.z % c.count.w) + 0.5) / f32(c.count.w);
+    return {
+        place = (f32x2(f32(texel.x), f32(texel.y)) + 0.5) / f32(c.count.z),
+        height = h,
+        altitude = y.span.x + h * y.span.y,
+        lod = 5.8,
+        side = 1.0 / y.place.z,
+        time = time,
+    };
+}
+
+pub struct Path
+{
+    dir: f32x3,
+    far: f32,
+}
+
+// Out of the layer, toward the sun (or down, for a sun below the horizon) or straight up.
+pub spmd fn path(
+    c: uniform *const data.Clouds,
+    y: uniform data.CloudLayer,
+    i: varying material.CloudInput,
+    upward: uniform bool,
+) -> varying Path
+{
+    let d = select(upward, f32x3(0.0, 1.0, 0.0), c.sun.xyz);
+    let part = select(d.y >= 0.0, 1.0 - i.height, i.height);
+    return { dir = d, far = min(part * y.span.y / max(abs(d.y), 0.01), LONGEST) };
+}
+
+// Sample k of n: closer together near the start. Its point, and how long a stretch it is for.
+pub spmd fn along(
+    y: uniform data.CloudLayer,
+    i: varying material.CloudInput,
+    w: varying Path,
+    k: uniform u32,
+    n: uniform u32,
+) -> varying (material.CloudInput, f32)
+{
+    let a = f32(k) / f32(n);
+    let b = f32(k + 1) / f32(n);
+    let from = w.far * a * a;
+    let to = w.far * b * b;
+    let t = (from + to) * 0.5;
+    var o = i;
+    o.place += w.dir.xz * (t * y.place.z);
+    o.altitude += w.dir.y * t;
+    o.height = clamp((o.altitude - y.span.x) * y.span.w, 0.0, 1.0);
+    return (o, to - from);
+}
+
+// The optical depth of the layers above layer `which`, along the way w out of it.
+spmd fn above(
+    c: uniform *const data.Clouds,
+    n: uniform material.CloudNoise,
+    which: uniform u32,
+    i: varying material.CloudInput,
+    w: varying Path,
+    upward: uniform bool,
+) -> varying f32
+{
+    if (w.dir.y <= 0.0) { return 0.0; }
+    let y = c.layers[which];
+    // from the camera, where the tile's nearest repeat is
+    let r = i.place - y.place.xy + 0.5;
+    let rel = (r - f32x2(floor(r.x), floor(r.y)) - 0.5) * (1.0 / y.place.z);
+    var sum = 0.0;
+    var open = 1.0;   // 0 past a slab: it has what is above it
+    for (k in u32(1)..data.CLOUD_LAYERS)
+    {
+        if (k > which && k < c.count.x)
+        {
+            let o = c.layers[k];
+            let t = (o.span.x - i.altitude) / max(w.dir.y, 0.05);
+            let place = o.place.xy + (rel + w.dir.xz * t) * o.place.z;
+            if (o.place.w < 0.0)
+            {
+                sum += open * sheet(o, n, place, 6.0) / max(w.dir.y, 0.15);
+            }
+            else
+            {
+                let v = sample_lod(
+                    bitcast(tex3d<f32x2>, c.more.x),
+                    bitcast(sampler, c.maps.z),
+                    f32x3(place.x, place.y, (o.place.w + 0.5) / f32(data.CLOUD_LAYERS)),
+                    0.0,
+                );
+                let tau = v * v * SLAB_TAU;
+                sum += open * select(upward, tau.y, tau.x);
+                open = 0.0;
+            }
+        }
+    }
+    return sum;
+}
+
+pub spmd fn keep_volume(
+    c: uniform *const data.Clouds,
+    dst: uniform rwtex3d<f32x2>,
+    which: uniform u32,
+    texel: varying u32x3,
+    i: varying material.CloudInput,
+    tau: varying f32x2,
+)
+{
+    let n = noise(c);
+    let y = c.layers[which];
+    let all = tau
+        + f32x2(
+            above(c, n, which, i, path(c, y, i, false), false),
+            above(c, n, which, i, path(c, y, i, true), true),
+        );
+    let v = clamp(all / SLAB_TAU, f32x2(0.0), f32x2(1.0));
+    store(dst, texel, f32x2(sqrt(v.x), sqrt(v.y)));
+}
+
+pub kernel volume(c: *const data.Clouds, dst: rwtex3d<f32x2>) grid(3) group(64, 1, 1)
+{
+    let texel = volume_texel(c, group_id, local_id.x);
+    let which = slab_layer(c, group_id.z);
+    let y = c.layers[which];
+    let n = noise(c);
+    let i = volume_point(c, y, texel, 0.0);
+    var tau = f32x2(0.0);
+    let a = path(c, y, i, false);
+    for (k in u32(0)..TOWARD)
+    {
+        let (p, ds) = along(y, i, a, k, TOWARD);
+        tau.x += standard(y, n, p).extinction * ds;
+    }
+    let b = path(c, y, i, true);
+    for (k in u32(0)..UPWARD)
+    {
+        let (p, ds) = along(y, i, b, k, UPWARD);
+        tau.y += standard(y, n, p).extinction * ds;
+    }
+    keep_volume(c, dst, which, texel, i, tau);
+}
+
+// Each slab's floor by itself: what the slabs under it have above them. (They cannot read the
+// volume while they write it.)
+pub kernel roof(c: *const data.Clouds, dst: rwtex3d<f32x2>) grid(3) group(64, 1, 1)
+{
+    let p = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    let y = c.layers[slab_layer(c, group_id.z)];
+    let tau = through(c, y, (f32x2(f32(p.x), f32(p.y)) + 0.5) / f32(ROOF), 0.0) / SLAB_TAU;
+    store(dst, u32x3(p.x, p.y, group_id.z), f32x2(sqrt(tau.x), sqrt(tau.y)));
+}
+
+pub kernel shadow(c: *const data.Clouds, dst: rwtex2d<f32>, first: u32) grid(2) group(64, 1)
+{
+    let p = u32x2(group_id.x, group_id.y + first) * 8 + u32x2(local_id.x & 7, local_id.x >> 3);
+    let n = noise(c);
+    let y = c.layers[0];
+    let i = material.CloudInput{
+        place = (f32x2(f32(p.x), f32(p.y)) + 0.5) / f32(SHADOW),
+        height = 0.0,
+        altitude = y.span.x,
+        lod = 6.0,
+        side = 1.0 / y.place.z,
+        time = 0.0,
+    };
+    let w = path(c, y, i, false);
+    var tau = 0.0;
+    if (y.place.w < 0.0)
+    {
+        tau = sheet(y, n, i.place, 6.0) / max(abs(c.sun.y), 0.15) + above(c, n, 0, i, w, false);
+    }
+    else
+    {
+        tau = through(c, y, i.place, 0.0).x;
+    }
+    store(dst, p, exp(-tau * KEPT_STRAIGHT));
+}

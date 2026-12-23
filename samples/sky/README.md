@@ -11,6 +11,10 @@ direction in the environment's **Sky** section.
 | 0 to 2° | Orange along the horizon, and the last light on the peaks |
 | -5° | Dusk: ozone's purple, and the lanterns take over |
 
+Its sky is fair weather cumulus under a little cirrus. Pick another in Render Settings >
+**Clouds** > Weather, or change a layer's kind, cover and wind there. The clouds shade the
+valley, the haze and the mist, and the spheres and the lake reflect them.
+
 The row of metal spheres goes from mirror to matte, and the last is chalk: all of
 their ambient light and reflections come from the sky and follow the sun. The mist
 over the lake is the froxel fog, which lies on top of the distance haze.
