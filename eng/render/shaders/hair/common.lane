@@ -1,0 +1,238 @@
+// eng.render.shaders.hair: hair as strands, each grown on the GPU for the frame it is drawn in,
+// between a few guide curves (eng.hair).
+//
+//   sway     moves the guides: they follow the head, swing, and keep out of the body (sway.lane)
+//   plan     how many strands each head of hair gets, and which lamps matter to it
+//   grow     a lane a strand: its points, and how much hair lies in each voxel (grow.lane)
+//   settle   the voxels as an image,
+//   dim      and from it how much hair is between each voxel and the sun, the lamps, the sky and
+//            the eye (volume.lane)
+//   seek     a lane a strand: whether any of it is seen, past the head and the hair before it
+//   light    a lane a point: the light it sends to the camera (light.lane)
+//   hair_vs  strips along the points into a multisampled image (draw.lane)
+//   lay      that image over the lit picture, its depth and its motion (lay.lane)
+//
+// **Light by the point.** What a strand looks like changes slowly along it and quickly across it,
+// and a pixel sees several. So light is worked out at the strands' points and only drawn at the
+// pixels: it costs the same at any resolution and sample count, and does not flicker.
+//
+// **Fewer strands far away.** The strands are in an order of chance. As a head gets smaller the
+// last of them grow thin and vanish while the others grow wider, so nothing pops.
+
+import eng.hair.data as styles;
+import eng.render.data;
+
+pub const MAX_HAIRS: u32 = 16;          // in a frame
+pub const MAX_STRANDS: u32 = 1 << 17;   // of all together
+pub const MAX_POINTS: u32 = 3 << 19;
+pub const MAX_BODIES: u32 = 8;          // capsules that a head of hair keeps out of
+pub const KEYS: u32 = 2;                // lamps whose light is dimmed by the hair on its way
+pub const SIDE: u32 = 48;               // voxels along a side
+pub const VOXELS: u32 = SIDE * SIDE * SIDE;
+pub const DENSE: f32 = 64.0;            // a voxel's count for one meter^-1 of hair
+
+// Points along a strand, by kind: each has every other point of the one before.
+pub const KINDS: u32 = 3;
+pub const BATCH: u32 = 32;   // strands an instance
+
+pub struct Capsule
+{
+    a: f32x4,   // an end, in the world; w: the radius
+    b: f32x4,
+}
+
+// A head of hair, from the CPU.
+pub struct Hair
+{
+    look: styles.Look,
+    object: u32,        // the row of the object table it is on
+    slot: u32,          // its place in the state and the volumes
+    first_root: u32,
+    roots: u32,
+    first_guide: u32,   // in guides
+    guides: u32,
+    reset: u32,         // 1: it was not there the last frame, or jumped
+    body_count: u32,
+    head: f32x4,        // a ball it keeps out of, in its own space
+    lo: f32x3,          // the box of its voxels, in its own space
+    longest: f32,       // guide
+    hi: f32x3,
+    cover: f32,         // the hair's extinction for its thickness (Frame.fiber)
+    bodies: [MAX_BODIES]Capsule,
+}
+
+pub struct Frame
+{
+    count: u32,
+    steps: u32,     // of the guides' movement
+    step: f32,      // seconds each
+    seconds: f32,   // since the last frame
+    wind: f32x2,    // the way it blows (unit), world x and z
+    speed: f32,
+    gusts: f32,
+    time: f32,
+    full: f32,      // the size on the screen, in pixels, from which on all strands are drawn
+    fine: f32,      // how far a strip may lie from its strand, pixels
+    most: f32,      // strands of a head, at most, of what its style has
+    thin: f32,      // pixels: no strand is drawn thinner
+    pixel: f32,     // a pixel's height at distance 1
+    keys: u32,      // lamps at most
+    _pad: u32,
+    dense: u32,     // textures: how much hair,
+    dim: u32,       // how much of it is between here and the sun, two lamps and the eye,
+    open: u32,      // which way the sky is (xyz), and how much of it is free (w)
+    _pad2: u32,
+    hairs: [MAX_HAIRS]Hair,
+}
+
+// A guide's point as it moves.
+pub struct Bead
+{
+    now: f32x3,
+    old: f32x3,    // a step ago
+    last: f32x3,   // a frame ago
+}
+
+// A head of hair as `plan` found it.
+pub struct Row
+{
+    at: f32x4,           // the object's place and scale
+    turn: f32x4,
+    was_at: f32x4,       // the frame before
+    was_turn: f32x4,
+    first: u32,          // its points
+    strands: u32,        // that are drawn
+    points: u32,         // of each
+    kind: u32,
+    count: f32,          // strands wanted: the last of them are on their way out
+    wide: f32,           // how much wider they are for the ones left out
+    morph: f32,          // 0..1: how far the odd points have slid between the even ones
+    size: f32,           // of the head of hair on the screen, pixels
+    keys: u32x2,         // the lamps' rows, or NONE
+    first_strand: u32,   // its place in the list of those seen
+    _pad: u32,
+}
+
+pub const NONE: u32 = 0xFFFFFFFF;
+
+pub struct Point
+{
+    at: f32x3,
+    light: u32,   // rgb9e5, what it sends to the camera, exposed
+}
+
+pub struct Lists
+{
+    rows: [MAX_HAIRS]Row,
+    grow: [MAX_HAIRS]u32x3,      // dispatches: a lane a strand
+    light: [MAX_HAIRS]u32x3,     // a lane a point of a strand that is seen
+    volume: [MAX_HAIRS]u32x3,    // a lane a voxel
+    draws: [MAX_HAIRS * 5]u32,   // data.DrawIndexed
+    seen: [MAX_HAIRS]u32,        // strands
+}
+
+// What a frame drew, for the CPU.
+pub struct Counts
+{
+    hairs: u32,
+    strands: u32,
+    points: u32,
+    seen: u32,   // of the strands
+}
+
+pub fn points_of(kind: u32) -> u32 { return (u32(32) >> kind) + 1; }
+
+pub fn indices_of(kind: u32) -> u32 { return (points_of(kind) - 1) * 6 * BATCH; }
+
+// Where a kind's indices begin in the one index buffer.
+pub fn first_index(kind: u32) -> u32
+{
+    var at: u32 = 0;
+    for (k in 0..kind) { at += indices_of(k); }
+    return at;
+}
+
+// The strips' indices, for a batch of each kind: a vertex is the strand in the batch times twice
+// its points, the point times two, and the side.
+pub fn strip_indices(out: []u16)
+{
+    var n: u64 = 0;
+    for (kind in 0..KINDS)
+    {
+        let p = points_of(kind);
+        for (s in 0..BATCH)
+        {
+            for (k in 0..p - 1)
+            {
+                let a = (s * p + k) * 2;
+                let corners: [6]u32 = [a, a + 1, a + 2, a + 1, a + 3, a + 2];
+                for (c in 0..u64(6)) { out[n] = trunc(u16, corners[c]); n += 1; }
+            }
+        }
+    }
+}
+
+pub spmd fn hash(x: varying u32) -> varying u32
+{
+    var h = x * 0x9E3779B1;
+    h ^= h >> 15;
+    h *= 0x85EBCA77;
+    h ^= h >> 13;
+    h *= 0xC2B2AE3D;
+    return h ^ (h >> 16);
+}
+
+pub spmd fn unit(bits: varying u32) -> varying f32 { return f32(bits & 0xFFFF) * (1.0 / 65536.0); }
+
+pub spmd fn smooth(a: varying f32, b: varying f32, x: varying f32) -> varying f32
+{
+    let t = clamp((x - a) / max(b - a, 1.0e-6), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// v turned back by the unit quaternion q.
+pub spmd fn unrotate(q: varying f32x4, v: varying f32x3) -> varying f32x3
+{
+    return data.rotate(f32x4(-q.xyz, q.w), v);
+}
+
+pub spmd fn into_world(r: uniform *const Row, p: varying f32x3) -> varying f32x3
+{
+    return r.at.xyz + data.rotate(r.turn, p * r.at.w);
+}
+
+pub spmd fn into_local(r: uniform *const Row, p: varying f32x3) -> varying f32x3
+{
+    return unrotate(r.turn, p - r.at.xyz) / max(r.at.w, 1.0e-6);
+}
+
+// A place in a head of hair's box, 0..1, in the images that have the boxes one over the other.
+pub spmd fn volume_uv(h: uniform *const Hair, p: varying f32x3) -> varying f32x3
+{
+    let half: uniform f32 = 0.5 / f32(SIDE);
+    let q = clamp((p - h.lo) / (h.hi - h.lo), f32x3(half), f32x3(1.0 - half));
+    return f32x3(q.x, q.y, (q.z + f32(h.slot)) / f32(MAX_HAIRS));
+}
+
+pub spmd fn in_box(h: uniform *const Hair, p: varying f32x3) -> varying bool
+{
+    let a = p - h.lo;
+    let b = h.hi - p;
+    return min(min(min(a.x, a.y), a.z), min(min(b.x, b.y), b.z)) >= 0.0;
+}
+
+test "layouts"
+{
+    static_assert(size_of(Frame) % 16 == 0, "Frame");
+    static_assert(size_of(Hair) % 16 == 0, "Hair");
+    static_assert(size_of(Row) == 112, "Row");
+    static_assert(size_of(Point) == 16, "Point");
+    static_assert(size_of(data.DrawIndexed) == 20, "draws");
+}
+
+test "each kind of strip has half the points of the one before, and its indices stay in 16 bits"
+{
+    expect(points_of(0) == 33 && points_of(1) == 17 && points_of(2) == 9);
+    expect(BATCH * points_of(0) * 2 <= 65536);
+    expect(first_index(1) == indices_of(0) && first_index(2) == indices_of(0) + indices_of(1));
+}

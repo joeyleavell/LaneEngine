@@ -210,6 +210,9 @@ ssr_temporal    compute    reproject, reject and clip history -> filtered half-r
 ssr_composite   compute    replace specular IBL and generate next frame's radiance pyramid
 water_take      compute    water is in view: the lit picture and its depth, copied (water_shrink: and at a quarter of the size)
 water           graphics   the surface -> HDR, depth and velocity, before the clouds, the sky and the fog
+hair_make       compute    hair is put on some head, before compose: strands, volumes, their light, the shadows they cast
+hair_draw       graphics   after the sky: the strands, into samples of their own, resolved
+hair_lay        graphics   that over HDR; its depth and velocity where it covers most of a pixel
 particle_depth  compute    Quality.particle_half: the nearest of 2x2 depths
 particle_pane   graphics   with glass: its nearest depth as a depth buffer of the sprites' size
 particles_back  graphics   the sprites behind the nearest pane -> HDR, before the glass (oit_* passes)
@@ -558,6 +561,36 @@ over the 0.10 they were to stay under. GPU memory: 14.7 MB.
 
 **What it does not do yet.** Ray tracing and local lights' shadow maps have no trees; reflections beyond the
 screen only where voxels bring them. Only the sun shines through leaves. Far crowns are smooth lumps when a lens looks closely.
+
+### Hair
+
+`render.set_hair_styles(&r, styles)` and each frame `render.put_hair(&r, piece)` put strands on a head
+([eng.hair](../hair/README.md) has what a style is). Code: `hair.lane`, `shaders/hair/`. The piece names a row of the object
+table, so the head may hang on a bone: the CPU does not need to know where it is. Without hair there are no
+passes and no memory.
+
+**Strands.** The GPU moves the guides, then grows every strand between them (`grow.lane`): it follows three guides,
+gathers toward its lock, curls and strays. The strands are in an order of chance, so the first tenth of them is hair as
+well: far away the last ones grow thin and vanish while the others grow wider.
+
+**Volumes.** Each head of hair has 48 x 48 x 48 voxels that turn with it. A voxel holds the area its strands
+cast shadows with over its volume; along a ray that adds up to the number of strands met. From it come, for each voxel, the strands
+before the sun, the two lamps that matter most, the eye and the sky.
+
+**Light** (`light.lane`) is worked out at the strands' points, not at pixels. It costs the same at every resolution and sample
+count and does not flicker. A strand has its white highlight, its colored one and the light through it (Karis 2016). Light
+that met n strands on the way goes on colored n times and spread wider (after Zinke 2008): light hair glows, black hair
+does not.
+
+**Seen strands.** One that is wholly behind the head, off the picture or behind five others' worth of hair is neither lit
+nor drawn.
+
+**Drawing.** Strips into `hair_samples` samples a pixel, against the picture's depth, resolved and laid over it. No strand is
+sorted or blended.
+
+**Shadows** (`veil.lane`): each pixel's rays to the sun and to two lamps march the volumes, and compose takes that from the
+light (`LightingHeader.contact.w`). So a fringe shades a brow and a head's shadow on the wall has its hair. Skin near hair sees less
+of the sky.
 
 ### Water
 

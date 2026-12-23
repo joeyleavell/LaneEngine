@@ -1,0 +1,529 @@
+// eng.hair: a hairstyle, from a scalp and a few guide curves to the strands the GPU grows
+// (README.md).
+//
+//     let (style, why) = hair.read_glb(&arena, &scratch, file, 24000);   // why: "" when it is good
+//     render.set_hair_styles(&r, styles[..]);
+//
+// The scalp is a mesh; the guides are lines that begin on it (in a glTF file: a mesh of edges, or a
+// curve made into one). A strand grows anywhere on the scalp, between the guides around it. What
+// it looks like beyond that is a few numbers (data.Look), which the GPU applies as it grows it.
+
+import std.mem;
+import eng.asset.gltf;
+import eng.hair.data;
+import eng.render.data as gpu_data;
+
+pub struct Style
+{
+    roots: []data.Root,
+    guides: []data.GuidePoint,   // data.GUIDE_POINTS each
+    guide_count: u32,
+    // a ball about the scalp: the head, as far as the hair knows it
+    head: f32x4,
+    // a box that holds the guides
+    lo: f32x3,
+    hi: f32x3,
+    longest: f32,   // guide, meters
+}
+
+// What a style is made from.
+pub struct Groom
+{
+    positions: []f32x3,   // the scalp's
+    indices: []u32,
+    points: []f32x3,      // the guides', one after the other, from the root on
+    starts: []u32,        // where each begins in `points`; one more at the end
+}
+
+const NEIGHBORS: u32 = 3;   // guides that a strand lies between
+
+fn hash(x: u32) -> u32
+{
+    var h = x * 0x9E3779B1;
+    h ^= h >> 15;
+    h *= 0x85EBCA77;
+    h ^= h >> 13;
+    h *= 0xC2B2AE3D;
+    return h ^ (h >> 16);
+}
+
+// The nth of a row of points that fill the unit square evenly, wherever one stops (R2, Roberts
+// 2018).
+fn even(n: u32) -> f32x2
+{
+    // (in whole numbers, or the late ones would lose their last digits)
+    let x = 0x80000000 + n * 3242174889;
+    let y = 0x80000000 + n * 2447445414;
+    return f32x2(f32(x >> 8), f32(y >> 8)) * (1.0 / 16777216.0);
+}
+
+// Points along a guide as far apart as each other, from its own.
+fn resample(from: []const f32x3, out: []data.GuidePoint) -> f32
+{
+    var whole: f32 = 0.0;
+    for (i in 1..len(from)) { whole += length(from[i] - from[i - 1]); }
+    var k: u64 = 1;
+    var before: f32 = 0.0;   // the length up to point k - 1
+    var step = length(from[1] - from[0]);
+    for (i in 0..data.GUIDE_POINTS)
+    {
+        let want = whole * f32(i) / f32(data.GUIDE_POINTS - 1);
+        while (k + 1 < len(from) && before + step < want)
+        {
+            before += step;
+            k += 1;
+            step = length(from[k] - from[k - 1]);
+        }
+        let t = clamp((want - before) / max(step, 1.0e-9), 0.0, 1.0);
+        out[i] = { at = from[k - 1] + (from[k] - from[k - 1]) * t, along = want };
+    }
+    return whole;
+}
+
+// The ball that lies closest to the points (least squares; Coope 1993): its middle and radius.
+fn ball_of(p: []const f32x3) -> f32x4
+{
+    var mid = f64x3(0.0);
+    for (i in 0..len(p)) { mid += f64x3(f64(p[i].x), f64(p[i].y), f64(p[i].z)); }
+    mid = mid / f64(len(p));
+    // normal equations of 2 c . q + w = q . q, for q from the middle
+    var a: [4][5]f64 = undefined;
+    for (i in 0..u64(4)) { for (j in 0..u64(5)) { a[i][j] = 0.0; } }
+    for (i in 0..len(p))
+    {
+        let q = f64x3(f64(p[i].x), f64(p[i].y), f64(p[i].z)) - mid;
+        let row: [5]f64 = [2.0 * q.x, 2.0 * q.y, 2.0 * q.z, 1.0, dot(q, q)];
+        for (r in 0..u64(4)) { for (c in 0..u64(5)) { a[r][c] += row[r] * row[c]; } }
+    }
+    for (i in 0..u64(4))
+    {
+        a[i][i] += 1.0e-9;   // (a flat scalp has no ball)
+        var best = i;
+        for (r in i + 1..u64(4)) { if (abs(a[r][i]) > abs(a[best][i])) { best = r; } }
+        for (c in 0..u64(5)) { let t = a[i][c]; a[i][c] = a[best][c]; a[best][c] = t; }
+        for (r in 0..u64(4))
+        {
+            if (r == i) { continue; }
+            let f = a[r][i] / a[i][i];
+            for (c in 0..u64(5)) { a[r][c] -= f * a[i][c]; }
+        }
+    }
+    let c = f64x3(a[0][4] / a[0][0], a[1][4] / a[1][1], a[2][4] / a[2][2]);
+    let w = a[3][4] / a[3][3];
+    let at = mid + c;
+    return f32x4(f32(at.x), f32(at.y), f32(at.z), f32(sqrt(max(w + dot(c, c), 0.0))));
+}
+
+// Which way guide g leaves the head, over its first third.
+fn way_of(guides: []const data.GuidePoint, g: u32) -> f32x3
+{
+    let first = u64(g * data.GUIDE_POINTS);
+    let v = guides[first + u64(data.GUIDE_POINTS / 3)].at - guides[first].at;
+    return v / max(length(v), 1.0e-6);
+}
+
+// The guides a strand at `p` lies between, the nearest first, and how much of each. A guide that
+// goes another way than the nearest is left out: that is where the hair is parted.
+fn neighbors(
+    guides: []const data.GuidePoint,
+    count: u32,
+    p: f32x3,
+    ids: *[NEIGHBORS]u32,
+    share: *[NEIGHBORS]f32,
+)
+{
+    var near: [NEIGHBORS]f32 = [1.0e30, 1.0e30, 1.0e30];
+    for (i in 0..NEIGHBORS) { ids[i] = 0; }
+    for (g in 0..count)
+    {
+        let v = guides[u64(g * data.GUIDE_POINTS)].at - p;
+        let d = dot(v, v);
+        if (d >= near[2]) { continue; }
+        var k: u32 = 2;
+        while (k > 0 && near[k - 1] > d)
+        {
+            near[k] = near[k - 1];
+            ids[k] = ids[k - 1];
+            k -= 1;
+        }
+        near[k] = d;
+        ids[k] = g;
+    }
+    let first = way_of(guides, ids[0]);
+    var sum: f32 = 0.0;
+    for (i in 0..NEIGHBORS)
+    {
+        share[i] = 1.0 / (near[i] + 1.0e-6);
+        if (i > 0)
+        {
+            let along = dot(first, way_of(guides, ids[i]));
+            share[i] *= clamp((along - 0.35) * 2.5, 0.0, 1.0);
+        }
+        if (near[i] > 1.0e29) { ids[i] = ids[0]; share[i] = 0.0; }
+        sum += share[i];
+    }
+    for (i in 0..NEIGHBORS) { share[i] /= sum; }
+}
+
+// `strands`: how many grow at most. `lock`: how far apart the middles of locks are, meters.
+pub fn style_of(
+    arena: *mem.Arena,
+    scratch: *mem.Arena,
+    g: *const Groom,
+    strands: u32,
+    lock: f32,
+) -> (Style, []const u8)
+{
+    var s = Style{ .. };
+    if (len(g.indices) < 3) { return (s, "there is no scalp: a mesh with faces"); }
+    if (len(g.starts) < 2) { return (s, "there are no guides: a mesh of edges, or curves"); }
+    let count = trunc(u32, len(g.starts) - 1);
+    if (count > data.MAX_GUIDES) { return (s, "there are more than 1024 guides"); }
+    let n = min(strands, data.MAX_ROOTS);
+    if (n == 0) { return (s, "it has no strands"); }
+    s.guide_count = count;
+    s.guides = mem.alloc(arena, data.GuidePoint, u64(count * data.GUIDE_POINTS));
+    s.lo = f32x3(1.0e30);
+    s.hi = f32x3(-1.0e30);
+    for (i in 0..u64(count))
+    {
+        let from = g.points[u64(g.starts[i])..u64(g.starts[i + 1])];
+        if (len(from) < 2) { return (s, "a guide has fewer than two points"); }
+        let to = s.guides[i * u64(data.GUIDE_POINTS)..][0..u64(data.GUIDE_POINTS)];
+        s.longest = max(s.longest, resample(from, to));
+        for (k in 0..len(to)) { s.lo = min(s.lo, to[k].at); s.hi = max(s.hi, to[k].at); }
+    }
+
+    // Faces by the area up to them, to pick one by chance.
+    let faces = len(g.indices) / 3;
+    let upto = mem.alloc(scratch, f32, faces);
+    let used = mem.alloc(scratch, bool, len(g.positions));
+    for (i in 0..len(used)) { used[i] = false; }
+    var area: f32 = 0.0;
+    for (f in 0..faces)
+    {
+        for (k in 0..u64(3))
+        {
+            if (u64(g.indices[f * 3 + k]) >= len(g.positions)) { return (s, "a broken scalp"); }
+            used[g.indices[f * 3 + k]] = true;
+        }
+        let a = g.positions[g.indices[f * 3]];
+        let b = g.positions[g.indices[f * 3 + 1]];
+        let c = g.positions[g.indices[f * 3 + 2]];
+        area += length(cross(b - a, c - a));
+        upto[f] = area;
+    }
+    if (!(area > 0.0)) { return (s, "the scalp has no area"); }
+    var kept: u64 = 0;
+    let shell = mem.alloc(scratch, f32x3, len(g.positions));
+    for (i in 0..len(used)) { if (used[i]) { shell[kept] = g.positions[i]; kept += 1; } }
+    s.head = ball_of(shell[0..kept]);
+
+    s.roots = mem.alloc(arena, data.Root, u64(n));
+    for (i in 0..n)
+    {
+        // Three even numbers a strand: the face by area, and the place on it.
+        let u = even(i);
+        let want = u.x * area;
+        var lo: u64 = 0;
+        var hi = faces - 1;
+        while (lo < hi)
+        {
+            let mid = (lo + hi) / 2;
+            if (upto[mid] > want) { hi = mid; } else { lo = mid + 1; }
+        }
+        let below = select(lo > 0, upto[max(lo, u64(1)) - 1], 0.0);
+        // (what is left of the first number says how far across its face)
+        let r = sqrt(clamp((want - below) / max(upto[lo] - below, 1.0e-12), 0.0, 1.0));
+        let a = g.positions[g.indices[lo * 3]];
+        let b = g.positions[g.indices[lo * 3 + 1]];
+        let c = g.positions[g.indices[lo * 3 + 2]];
+        let at = a * (1.0 - r) + b * (r * (1.0 - u.y)) + c * (r * u.y);
+        var ids: [NEIGHBORS]u32 = undefined;
+        var share: [NEIGHBORS]f32 = undefined;
+        neighbors(s.guides, count, at, &ids, &share);
+        let w0 = u32(share[0] * 255.0 + 0.5);
+        let w1 = min(u32(share[1] * 255.0 + 0.5), 255 - w0);
+        s.roots[i] = {
+            at = at,
+            normal = gpu_data.pack_normal(normalize(cross(b - a, c - a))),
+            guides = u32x2(ids[0] | (ids[1] << 16), ids[2] | (w0 << 16) | (w1 << 24)),
+            clump = i,
+            chance = hash(i * 2 + 1),
+        };
+    }
+    gather_locks(scratch, &s, area * 0.5, lock);
+    return (s, "");
+}
+
+// Each root's lock: the nearest of the first few, which lie evenly, that goes the same way.
+fn gather_locks(scratch: *mem.Arena, s: *Style, area: f32, lock: f32)
+{
+    let n = trunc(u32, len(s.roots));
+    let wide = max(lock, 0.002);
+    let locks = clamp(u32(area / (wide * wide)), 1, n);
+    let ways = mem.alloc(scratch, f32x3, u64(s.guide_count));
+    for (g in 0..s.guide_count) { ways[g] = way_of(s.guides, g); }
+    for (i in locks..n)
+    {
+        let p = s.roots[i].at;
+        let way = ways[s.roots[i].guides.x & 0xFFFF];
+        var best: f32 = 1.0e30;
+        var to = i;
+        for (k in 0..locks)
+        {
+            let v = s.roots[k].at - p;
+            // (so that no lock reaches across a parting)
+            let turn = 1.0 - dot(way, ways[s.roots[k].guides.x & 0xFFFF]);
+            let d = dot(v, v) + max(turn - 0.4, 0.0) * 0.01;
+            if (d < best) { best = d; to = k; }
+        }
+        s.roots[i].clump = to;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// From a glTF file
+
+// The world matrix of each node.
+fn worlds(scratch: *mem.Arena, g: *const gltf.Gltf) -> []f32x4x4
+{
+    let n = len(g.nodes);
+    let out = mem.alloc(scratch, f32x4x4, n);
+    let parent = mem.alloc(scratch, u32, n);
+    for (i in 0..n) { parent[i] = gltf.NONE; }
+    for (i in 0..n)
+    {
+        for (k in 0..g.nodes[i].child_count)
+        {
+            parent[g.children[g.nodes[i].first_child + k]] = trunc(u32, i);
+        }
+    }
+    for (i in 0..n)
+    {
+        var m = g.nodes[i].local;
+        var up = parent[i];
+        var deep: u64 = 0;
+        while (up != gltf.NONE && deep < n)
+        {
+            m = g.nodes[up].local * m;
+            up = parent[up];
+            deep += 1;
+        }
+        out[i] = m;
+    }
+    return out;
+}
+
+fn place(m: f32x4x4, p: f32x3) -> f32x3 { return (m * f32x4(p, 1.0)).xyz; }
+
+const LINES: u32 = 1;
+const LINE_STRIP: u32 = 3;
+const TRIANGLES: u32 = 4;
+
+// The scalp (all faces) and the guides (all lines) of a .glb file, in its scene's space.
+pub fn groom_of(arena: *mem.Arena, glb: []const u8) -> (Groom, []const u8)
+{
+    var out = Groom{ .. };
+    let (made, e) = gltf.read(arena, glb);
+    if (!e.ok) { return (out, e.message); }
+    let g = &made;
+    let m = worlds(arena, g);
+    var faces: u64 = 0;
+    var corners: u64 = 0;
+    var line_points: u64 = 0;
+    for (pass in 0..u32(2))
+    {
+        // (first how much there is, then all of it)
+        if (pass == 1)
+        {
+            out.positions = mem.alloc(arena, f32x3, corners);
+            out.indices = mem.alloc(arena, u32, faces);
+            // (a line of a list may be a guide of its own: two points)
+            out.points = mem.alloc(arena, f32x3, line_points * 2);
+            out.starts = mem.alloc(arena, u32, line_points + 2);
+            faces = 0;
+            corners = 0;
+            line_points = 0;
+        }
+        var points: u64 = 0;
+        var starts: u64 = 0;
+        for (i in 0..len(g.nodes))
+        {
+            let node = &g.nodes[i];
+            if (node.mesh == gltf.NONE || u64(node.mesh) >= len(g.meshes)) { continue; }
+            let mesh = &g.meshes[node.mesh];
+            for (k in 0..mesh.primitive_count)
+            {
+                let p = &g.primitives[mesh.first_primitive + k];
+                let faced = p.mode == TRIANGLES;
+                if (p.position == gltf.NONE) { continue; }
+                if (!faced && p.mode != LINES && p.mode != LINE_STRIP) { continue; }
+                let (at, bad) = gltf.stream(g, p.position, 3, "positions are not three numbers");
+                if (!bad.ok) { return (out, bad.message); }
+                var order = gltf.Stream{ .. };
+                var n = at.count;
+                if (p.indices != gltf.NONE)
+                {
+                    let (o, worse) = gltf.stream(g, p.indices, 1, "indices are not one number");
+                    if (!worse.ok) { return (out, worse.message); }
+                    order = o;
+                    n = o.count;
+                }
+                if (pass == 0)
+                {
+                    if (faced)
+                    {
+                        corners += u64(at.count);
+                        faces += u64(n / 3 * 3);
+                    }
+                    else
+                    {
+                        line_points += u64(max(at.count, n));
+                    }
+                    continue;
+                }
+                let own = mem.alloc(arena, f32x3, u64(at.count));
+                for (v in 0..at.count)
+                {
+                    own[v] = place(
+                        m[i],
+                        f32x3(
+                            gltf.value(g, &at, v, 0),
+                            gltf.value(g, &at, v, 1),
+                            gltf.value(g, &at, v, 2),
+                        ),
+                    );
+                }
+                let ids = mem.alloc(arena, u32, u64(n));
+                for (v in 0..n)
+                {
+                    ids[v] = v;
+                    if (p.indices != gltf.NONE) { ids[v] = u32(gltf.value(g, &order, v, 0)); }
+                    if (ids[v] >= at.count) { return (out, "an index past the last point"); }
+                }
+                if (faced)
+                {
+                    let base = trunc(u32, corners);
+                    for (v in 0..u64(at.count)) { out.positions[corners + v] = own[v]; }
+                    for (v in 0..u64(n / 3 * 3)) { out.indices[faces + v] = base + ids[v]; }
+                    corners += u64(at.count);
+                    faces += u64(n / 3 * 3);
+                }
+                else if (p.mode == LINE_STRIP)
+                {
+                    out.starts[starts] = trunc(u32, points);
+                    starts += 1;
+                    for (v in 0..n) { out.points[points] = own[ids[v]]; points += 1; }
+                }
+                else
+                {
+                    chain(arena, own, ids, &out, &points, &starts);
+                }
+            }
+        }
+        if (pass == 1)
+        {
+            out.starts[starts] = trunc(u32, points);
+            out.points = out.points[0..points];
+            out.starts = out.starts[0..starts + 1];
+        }
+    }
+    from_the_scalp(&out);
+    return (out, "");
+}
+
+// Pairs of points into lines: each goes on while a point has just one more neighbor.
+fn chain(
+    arena: *mem.Arena,
+    own: []const f32x3,
+    pairs: []const u32,
+    out: *Groom,
+    points: *u64,
+    starts: *u64,
+)
+{
+    let n = len(own);
+    let next = mem.alloc(arena, u32x2, n);
+    let done = mem.alloc(arena, bool, n);
+    for (i in 0..n) { next[i] = u32x2(gltf.NONE); done[i] = false; }
+    for (i in 0..len(pairs) / 2)
+    {
+        let a = pairs[i * 2];
+        let b = pairs[i * 2 + 1];
+        if (a == b) { continue; }
+        for (side in 0..u32(2))
+        {
+            let from = select(side == 0, a, b);
+            let to = select(side == 0, b, a);
+            if (next[from].x == gltf.NONE)
+            {
+                next[from].x = to;
+            }
+            else if (next[from].y == gltf.NONE)
+            {
+                next[from].y = to;
+            }
+        }
+    }
+    let p = slice(points, 1);
+    let s = slice(starts, 1);
+    for (i in 0..n)
+    {
+        // an end: one neighbor
+        if (done[i] || next[i].x == gltf.NONE || next[i].y != gltf.NONE) { continue; }
+        out.starts[s[0]] = trunc(u32, p[0]);
+        s[0] += 1;
+        var at = trunc(u32, i);
+        var before = gltf.NONE;
+        while (at != gltf.NONE && !done[at])
+        {
+            done[at] = true;
+            out.points[p[0]] = own[at];
+            p[0] += 1;
+            let to = select(next[at].x != before, next[at].x, next[at].y);
+            before = at;
+            at = to;
+        }
+    }
+}
+
+// Turns each guide around whose end is nearer to the scalp than its beginning.
+fn from_the_scalp(g: *Groom)
+{
+    if (len(g.positions) == 0 || len(g.starts) < 2) { return; }
+    for (i in 0..len(g.starts) - 1)
+    {
+        let p = g.points[u64(g.starts[i])..u64(g.starts[i + 1])];
+        if (len(p) < 2) { continue; }
+        var a: f32 = 1.0e30;
+        var b: f32 = 1.0e30;
+        for (v in 0..len(g.positions))
+        {
+            let x = g.positions[v] - p[0];
+            let y = g.positions[v] - p[len(p) - 1];
+            a = min(a, dot(x, x));
+            b = min(b, dot(y, y));
+        }
+        if (a <= b) { continue; }
+        for (k in 0..len(p) / 2)
+        {
+            let t = p[k];
+            p[k] = p[len(p) - 1 - k];
+            p[len(p) - 1 - k] = t;
+        }
+    }
+}
+
+pub fn read_glb(
+    arena: *mem.Arena,
+    scratch: *mem.Arena,
+    glb: []const u8,
+    strands: u32,
+    lock: f32,
+) -> (Style, []const u8)
+{
+    let (g, why) = groom_of(scratch, glb);
+    if (len(why) > 0) { return ({ .. }, why); }
+    return style_of(arena, scratch, &g, strands, lock);
+}

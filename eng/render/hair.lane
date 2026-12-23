@@ -1,0 +1,1202 @@
+// Hair (shaders/hair says how it is grown, lit and drawn; eng.hair has what a style is).
+//
+//     render.set_hair_styles(&r, styles[..]);       // between frames; none: no hair
+//     render.put_hair(&r, { id = 7, style = 0, look = look, object = row, around = ball, .. });
+//
+// put_hair is for the next frame, so each frame it is there. The object is any row of the object
+// table that moves with the head: one on a bone (attach) will do. The CPU sends a page of numbers.
+// With no hair there are no passes and no memory; the images of the size of the picture are there
+// from when hair is first in view.
+
+import std.gpu;
+import std.mem;
+import eng.hair;
+import eng.hair.data as styles;
+import eng.render.data;
+import eng.render.frame;
+import eng.render.shaders.hair as hair_shaders;
+
+pub const MAX_HAIRS: u32 = hair_shaders.MAX_HAIRS;   // the nearest of them, if there are more
+pub const MAX_HAIR_STYLES: u32 = 32;
+
+// Hair on a head in the next frame.
+pub struct HairPiece
+{
+    id: u32,   // the same from frame to frame: its movement goes on
+    style: u32,                                              // of set_hair_styles
+    look: styles.Look,
+    object: u32,   // the row of the object table that it is on
+    around: f32x4,   // a ball in the world that it stays in, about; radius 0: not known
+    bodies: [hair_shaders.MAX_BODIES]hair_shaders.Capsule,   // what it keeps out of, in the world
+    body_count: u32,
+}
+
+struct HairStyle
+{
+    first_root: u32,
+    roots: u32,
+    first_guide: u32,
+    guides: u32,
+    head: f32x4,
+    lo: f32x3,
+    hi: f32x3,
+    longest: f32,
+}
+
+struct HairSlot
+{
+    id: u32,
+    used: bool,
+    style: u32,
+    seen: u64,   // the last frame it was in
+}
+
+struct Hairs
+{
+    kinds: [MAX_HAIR_STYLES]HairStyle,
+    kind_count: u32,
+    pieces: [64]HairPiece,    // for the next frame
+    piece_count: u32,
+    slots: [MAX_HAIRS]HairSlot,
+    count: u32,               // in this frame
+    placed: [MAX_HAIRS]u32,   // their slots
+    guides_of: [MAX_HAIRS]u32,
+    in_view: bool,            // some may be
+    area: u32x4,              // of the picture they are in: x, y, width, height
+    moves: bool,              // time went on
+    time: f32,
+    timed: bool,
+    made: bool,
+    failed: bool,
+    pipelines: bool,
+    images: bool,
+    samples: u32,             // of the images and the pipelines
+    fresh: bool,              // the volumes hold nothing yet
+    roots: gpu.Buffer,
+    guides: gpu.Buffer,
+    beads: gpu.Buffer,
+    points: gpu.Buffer,
+    shown: gpu.Buffer,        // which strands are seen
+    voxels: gpu.Buffer,
+    lists: gpu.Buffer,
+    indices: gpu.Buffer,
+    upload: gpu.Buffer,
+    volumes: [3]gpu.Image,    // how much hair; how much toward the light; the sky
+    many: [3]gpu.Image,       // samples: light, what goes with it, depth
+    one: [2]gpu.Image,        // light and what goes with it
+    shade: gpu.Image,         // what it takes of the light of all else (veil.lane)
+    sway: gpu.Pipeline,
+    plan: gpu.Pipeline,
+    grow: gpu.Pipeline,
+    settle: gpu.Pipeline,
+    wipe: gpu.Pipeline,
+    dim: gpu.Pipeline,
+    seek: gpu.Pipeline,
+    tally: gpu.Pipeline,
+    light: gpu.Pipeline,
+    veil: gpu.Pipeline,
+    behind: gpu.Pipeline,
+    draw: gpu.Pipeline,
+    lay: gpu.Pipeline,
+    mark: gpu.Pipeline,
+    smp: u32,
+}
+
+const HAIR_SLOT: u64 = 16384;
+const HAIR_LIGHT = gpu.Format.b10g11r11_float;
+const HAIR_MORE = gpu.Format.rg16_float;
+
+// The styles that put_hair names, by place. Between frames; copied. False: no room, or lost.
+pub fn set_hair_styles(r: *Renderer, list: []const hair.Style) -> bool
+{
+    let g = r.hairs;
+    if (!wait(r, r.submitted)) { return false; }
+    g.kind_count = 0;
+    g.failed = false;
+    for (i in 0..MAX_HAIRS) { g.slots[i].used = false; }
+    if (len(list) == 0) { release_hair(r); return true; }
+    if (len(list) > u64(MAX_HAIR_STYLES)) { return false; }
+    var roots: u64 = 0;
+    var guides: u64 = 0;
+    for (i in 0..len(list)) { roots += len(list[i].roots); guides += u64(list[i].guide_count); }
+    let storage = gpu.BufferUsage{ storage = 1, copy_dst = 1, .. };
+    let guide = size_of(styles.GuidePoint) * u64(styles.GUIDE_POINTS);
+    if (!hold(r, &g.roots, roots * size_of(styles.Root), storage, "hair roots")
+        || !hold(r, &g.guides, guides * guide, storage, "hair guides"))
+    {
+        return false;
+    }
+    var load = Loader{ at = 0, ok = begin_load(r) };
+    var a: u32 = 0;
+    var b: u32 = 0;
+    for (i in 0..len(list))
+    {
+        let s = &list[i];
+        let n = trunc(u32, len(s.roots));
+        put_part(
+            r,
+            &load,
+            g.roots,
+            u64(a) * size_of(styles.Root),
+            array_bytes(styles.Root, s.roots),
+        );
+        put_part(r, &load, g.guides, u64(b) * guide, array_bytes(styles.GuidePoint, s.guides));
+        g.kinds[i] = {
+            first_root = a,
+            roots = n,
+            first_guide = b,
+            guides = s.guide_count,
+            head = s.head,
+            lo = s.lo,
+            hi = s.hi,
+            longest = s.longest,
+        };
+        a += n;
+        b += s.guide_count;
+    }
+    if (!load.ok || !end_load(r)) { return false; }
+    g.kind_count = trunc(u32, len(list));
+    return true;
+}
+
+// Hair for the next frame.
+pub fn put_hair(r: *Renderer, p: HairPiece)
+{
+    let g = r.hairs;
+    if (p.style >= g.kind_count || u64(g.piece_count) == len(g.pieces)) { return; }
+    g.pieces[g.piece_count] = p;
+    g.piece_count += 1;
+}
+
+// The GPU memory of the hair now, in bytes.
+pub fn hair_bytes(r: *const Renderer) -> u64
+{
+    let g = r.hairs;
+    var all = g.roots.size + g.guides.size;
+    if (g.made)
+    {
+        all += g.beads.size + g.points.size + g.voxels.size + g.lists.size + g.indices.size;
+        all += g.upload.size;
+        all += u64(hair_shaders.VOXELS) * u64(MAX_HAIRS) * (2 + 8 + 8);
+    }
+    if (g.images)
+    {
+        all += u64(r.width) * u64(r.height) * (u64(g.samples) * (4 + 4 + 4) + 4 + 4 + 8);
+    }
+    return all;
+}
+
+// Whether this frame has hair; makes what it needs.
+fn ensure_hair(r: *Renderer) -> bool
+{
+    let g = r.hairs;
+    if (g.piece_count == 0 || g.failed || !r.quality.allow_hair || r.graph_cfg.path)
+    {
+        return false;
+    }
+    let samples = hair_samples(r);
+    if (g.made && g.images && g.samples == samples) { return true; }
+    g.failed = true;
+    if (g.samples != samples && (g.images || g.pipelines))
+    {
+        if (!wait(r, r.submitted)) { return false; }
+        release_hair_images(r);
+        drop_hair_draw(r);
+    }
+    g.samples = samples;
+    if (!make_hair_pipelines(r)) { return false; }
+    if (!g.made && !make_hair_buffers(r)) { return false; }
+    if (!g.images && !make_hair_images(r)) { return false; }
+    g.failed = false;
+    return true;
+}
+
+fn hair_samples(r: *const Renderer) -> u32
+{
+    let n = r.quality.hair_samples;
+    return select(n >= 8, u32(8), select(n >= 4, u32(4), select(n >= 2, u32(2), 1)));
+}
+
+fn drop_hair_draw(r: *Renderer)
+{
+    let g = r.hairs;
+    if (!g.pipelines) { return; }
+    gpu.destroy_pipeline(r.dev, g.draw);
+    gpu.destroy_pipeline(r.dev, g.behind);
+    g.draw = { .. };
+    g.behind = { .. };
+    g.pipelines = false;
+}
+
+fn release_hair_images(r: *Renderer)
+{
+    let g = r.hairs;
+    if (!g.images) { return; }
+    for (i in 0..u32(3)) { gpu.destroy_image(r.dev, g.many[i]); }
+    for (i in 0..u32(2)) { gpu.destroy_image(r.dev, g.one[i]); }
+    gpu.destroy_image(r.dev, g.shade);
+    g.images = false;
+}
+
+fn release_hair(r: *Renderer)
+{
+    let g = r.hairs;
+    if (!g.made && !g.images && g.roots.size == 0) { return; }
+    if (!wait(r, r.submitted)) { return; }
+    release_hair_images(r);
+    if (g.kind_count == 0) { drop(r, &g.roots); drop(r, &g.guides); }
+    if (!g.made) { return; }
+    drop(r, &g.beads);
+    drop(r, &g.points);
+    drop(r, &g.shown);
+    drop(r, &g.voxels);
+    drop(r, &g.lists);
+    drop(r, &g.indices);
+    drop(r, &g.upload);
+    for (i in 0..u32(3)) { gpu.destroy_image(r.dev, g.volumes[i]); }
+    for (i in 0..MAX_HAIRS) { g.slots[i].used = false; }
+    g.made = false;
+}
+
+fn hair_kernel(r: *Renderer, code: []const u32, info: gpu.KernelInfo) -> (gpu.Pipeline, bool)
+{
+    let (p, e) = gpu.create_compute_pipeline(r.dev, { code = code, info = info, .. });
+    return (p, ok(r.dev, e, "hair"));
+}
+
+fn make_hair_pipelines(r: *Renderer) -> bool
+{
+    let g = r.hairs;
+    if (g.pipelines) { return true; }
+    if (g.sway.handle == 0)
+    {
+        gpu.check_pipeline(hair_shaders.hair_vs, hair_shaders.hair_fs);
+        gpu.check_pipeline(hair_shaders.behind_vs, hair_shaders.behind_fs);
+        gpu.check_pipeline(hair_shaders.lay_vs, hair_shaders.lay_fs);
+        gpu.check_pipeline(hair_shaders.lay_vs, hair_shaders.mark_fs);
+        let (a, a1) = hair_kernel(
+            r,
+            gpu.spirv(hair_shaders.sway),
+            gpu.kernel_info(hair_shaders.sway),
+        );
+        let (b, b1) = hair_kernel(
+            r,
+            gpu.spirv(hair_shaders.plan),
+            gpu.kernel_info(hair_shaders.plan),
+        );
+        let (c, c1) = hair_kernel(
+            r,
+            gpu.spirv(hair_shaders.grow),
+            gpu.kernel_info(hair_shaders.grow),
+        );
+        let (d, d1) = hair_kernel(
+            r,
+            gpu.spirv(hair_shaders.settle),
+            gpu.kernel_info(hair_shaders.settle),
+        );
+        let (e, e1) = hair_kernel(
+            r,
+            gpu.spirv(hair_shaders.dim),
+            gpu.kernel_info(hair_shaders.dim),
+        );
+        let (f, f1) = hair_kernel(
+            r,
+            gpu.spirv(hair_shaders.light),
+            gpu.kernel_info(hair_shaders.light),
+        );
+        let (h, h1) = hair_kernel(
+            r,
+            gpu.spirv(hair_shaders.wipe),
+            gpu.kernel_info(hair_shaders.wipe),
+        );
+        let (i, i1) = hair_kernel(
+            r,
+            gpu.spirv(hair_shaders.seek),
+            gpu.kernel_info(hair_shaders.seek),
+        );
+        let (j, j1) = hair_kernel(
+            r,
+            gpu.spirv(hair_shaders.tally),
+            gpu.kernel_info(hair_shaders.tally),
+        );
+        let (k, k1) = hair_kernel(
+            r,
+            gpu.spirv(hair_shaders.veil),
+            gpu.kernel_info(hair_shaders.veil),
+        );
+        let (smp, s1) = gpu.create_sampler(
+            r.dev,
+            { wrap_u = .clamp, wrap_v = .clamp, wrap_w = .clamp, .. },
+        );
+        if (!a1
+            || !b1
+            || !c1
+            || !d1
+            || !e1
+            || !f1
+            || !h1
+            || !i1
+            || !j1
+            || !k1
+            || !ok(r.dev, s1, "hair"))
+        {
+            return false;
+        }
+        let over: [1]gpu.ColorTarget = [
+            { format = r.hdr_format, blend = true, src_color = .one, .. },
+        ];
+        let moved: [1]gpu.ColorTarget = [{ format = gpu.Format.rg16_float, .. }];
+        let vs = gpu.StageCode{
+            code = gpu.spirv(hair_shaders.lay_vs),
+            entry = gpu.stage_info(hair_shaders.lay_vs).name,
+        };
+        let (lay, l1) = gpu.create_graphics_pipeline(
+            r.dev,
+            {
+                vs = vs,
+                fs = {
+                    code = gpu.spirv(hair_shaders.lay_fs),
+                    entry = gpu.stage_info(hair_shaders.lay_fs).name,
+                },
+                colors = over[..],
+                cull = .none,
+                name = "hair over the picture",
+                ..
+            },
+        );
+        let (mark, m1) = gpu.create_graphics_pipeline(
+            r.dev,
+            {
+                vs = vs,
+                fs = {
+                    code = gpu.spirv(hair_shaders.mark_fs),
+                    entry = gpu.stage_info(hair_shaders.mark_fs).name,
+                },
+                colors = moved[..],
+                cull = .none,
+                depth_format = DEPTH_FORMAT,
+                depth_test = true,
+                depth_write = true,
+                depth_compare = .greater,
+                name = "hair's depth",
+                ..
+            },
+        );
+        if (!ok(r.dev, l1, "hair") || !ok(r.dev, m1, "hair")) { return false; }
+        g.sway = a;
+        g.plan = b;
+        g.grow = c;
+        g.settle = d;
+        g.dim = e;
+        g.light = f;
+        g.wipe = h;
+        g.seek = i;
+        g.tally = j;
+        g.veil = k;
+        g.lay = lay;
+        g.mark = mark;
+        g.smp = gpu.sampler_index(smp);
+    }
+    let targets: [2]gpu.ColorTarget = [{ format = HAIR_LIGHT, .. }, { format = HAIR_MORE, .. }];
+    let (draw, d2) = gpu.create_graphics_pipeline(
+        r.dev,
+        {
+            vs = {
+                code = gpu.spirv(hair_shaders.hair_vs),
+                entry = gpu.stage_info(hair_shaders.hair_vs).name,
+            },
+            fs = {
+                code = gpu.spirv(hair_shaders.hair_fs),
+                entry = gpu.stage_info(hair_shaders.hair_fs).name,
+            },
+            colors = targets[..],
+            cull = .none,
+            depth_format = DEPTH_FORMAT,
+            depth_test = true,
+            depth_write = true,
+            depth_compare = .greater,
+            samples = g.samples,
+            name = "hair",
+            ..
+        },
+    );
+    let (behind, b2) = gpu.create_graphics_pipeline(
+        r.dev,
+        {
+            vs = {
+                code = gpu.spirv(hair_shaders.behind_vs),
+                entry = gpu.stage_info(hair_shaders.behind_vs).name,
+            },
+            fs = {
+                code = gpu.spirv(hair_shaders.behind_fs),
+                entry = gpu.stage_info(hair_shaders.behind_fs).name,
+            },
+            colors = targets[..],
+            cull = .none,
+            depth_format = DEPTH_FORMAT,
+            depth_test = true,
+            depth_write = true,
+            depth_compare = .always,
+            samples = g.samples,
+            name = "behind the hair",
+            ..
+        },
+    );
+    if (!ok(r.dev, d2, "hair") || !ok(r.dev, b2, "hair")) { return false; }
+    g.draw = draw;
+    g.behind = behind;
+    g.pipelines = true;
+    return true;
+}
+
+fn make_hair_buffers(r: *Renderer) -> bool
+{
+    let g = r.hairs;
+    let storage = gpu.BufferUsage{ storage = 1, .. };
+    let beads = u64(MAX_HAIRS) * u64(styles.MAX_GUIDES) * u64(styles.GUIDE_POINTS);
+    var indices: u64 = 0;
+    for (k in 0..hair_shaders.KINDS) { indices += u64(hair_shaders.indices_of(k)); }
+    if (!hold(r, &g.beads, beads * size_of(hair_shaders.Bead), storage, "hair guides now")
+        || !hold(
+            r,
+            &g.points,
+            u64(hair_shaders.MAX_POINTS) * size_of(hair_shaders.Point),
+            storage,
+            "hair points",
+        )
+        || !hold(r, &g.shown, u64(hair_shaders.MAX_STRANDS) * 4, storage, "hair seen")
+        || !hold(
+            r,
+            &g.voxels,
+            u64(MAX_HAIRS) * u64(hair_shaders.VOXELS) * 4,
+            storage,
+            "hair voxels",
+        )
+        || !hold(
+            r,
+            &g.lists,
+            size_of(hair_shaders.Lists),
+            { storage = 1, indirect = 1, .. },
+            "hair lists",
+        ))
+    {
+        return false;
+    }
+    let (strip, e1) = gpu.create_buffer(
+        r.dev,
+        {
+            size = indices * 2,
+            usage = { index = 1, .. },
+            memory = .upload,
+            name = "hair strips",
+            ..
+        },
+    );
+    let (upload, e2) = gpu.create_buffer(
+        r.dev,
+        {
+            size = HAIR_SLOT * u64(data.FRAMES),
+            usage = storage,
+            memory = .upload,
+            name = "hair upload",
+            ..
+        },
+    );
+    if (!ok(r.dev, e1, "hair") || !ok(r.dev, e2, "hair")) { return false; }
+    hair_shaders.strip_indices(gpu.values(r.dev, strip, u16)[0..indices]);
+    g.indices = strip;
+    g.upload = upload;
+    let side = hair_shaders.SIDE;
+    for (k in 0..u32(3))
+    {
+        let (image, made) = cloud_image(
+            r,
+            select(k == 0, gpu.Format.r16_float, gpu.Format.rgba16_float),
+            u32x3(side, side, side * MAX_HAIRS),
+            1,
+            true,
+            "hair volume",
+        );
+        if (!made) { return false; }
+        g.volumes[k] = image;
+    }
+    g.fresh = true;
+    g.timed = false;
+    g.made = true;
+    return true;
+}
+
+fn make_hair_images(r: *Renderer) -> bool
+{
+    let g = r.hairs;
+    let formats: [5]gpu.Format = [HAIR_LIGHT, HAIR_MORE, DEPTH_FORMAT, HAIR_LIGHT, HAIR_MORE];
+    for (k in 0..u32(5))
+    {
+        let many = k < 3;
+        let (image, e) = gpu.create_image(
+            r.dev,
+            {
+                format = formats[k],
+                usage = {
+                    color_target = u1(k != 2),
+                    depth_target = u1(k == 2),
+                    sampled = u1(!many),
+                    ..
+                },
+                width = r.width,
+                height = r.height,
+                samples = select(many, g.samples, 1),
+                name = "hair",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "hair"))
+        {
+            for (i in 0..k)
+            {
+                gpu.destroy_image(r.dev, select(i < 3, g.many[i % 3], g.one[(i + 1) % 2]));
+            }
+            return false;
+        }
+        if (many) { g.many[k] = image; } else { g.one[k - 3] = image; }
+    }
+    let (shade, e) = gpu.create_image(
+        r.dev,
+        {
+            format = .rg32_uint,
+            usage = { sampled = 1, storage = 1, .. },
+            width = r.width,
+            height = r.height,
+            name = "hair shadows",
+            ..
+        },
+    );
+    if (!ok(r.dev, e, "hair"))
+    {
+        for (i in 0..u32(3)) { gpu.destroy_image(r.dev, g.many[i]); }
+        for (i in 0..u32(2)) { gpu.destroy_image(r.dev, g.one[i]); }
+        return false;
+    }
+    g.shade = shade;
+    g.images = true;
+    return true;
+}
+
+fn hair_frame(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    return gpu.range(r.hairs.upload, u64(s) * HAIR_SLOT, size_of(hair_shaders.Frame));
+}
+
+// The place of `id` in the state, and whether it goes on from the last frame.
+fn hair_slot(r: *Renderer, id: u32, style: u32) -> (u32, bool)
+{
+    let g = r.hairs;
+    var spare: u32 = 0;
+    var oldest: u64 = 0xFFFFFFFFFFFFFFFF;
+    for (i in 0..MAX_HAIRS)
+    {
+        let s = &g.slots[i];
+        if (s.used && s.id == id)
+        {
+            let on = s.style == style && s.seen + 1 >= r.frame;
+            s.style = style;
+            s.seen = r.frame;
+            return (i, on);
+        }
+        // (none in this frame is taken from: there are as many slots as there are in a frame)
+        let age = select(s.used, s.seen + 1, u64(0));
+        if (age < oldest) { oldest = age; spare = i; }
+    }
+    g.slots[spare] = { id = id, used = true, style = style, seen = r.frame };
+    return (spare, false);
+}
+
+// The part of the picture a ball may be in: x0, y0, x1, y1, 0..1 from the top left. False: none.
+fn ball_area(m: f32x4x4, ball: f32x4) -> (f32x4, bool)
+{
+    let whole = f32x4(0.0, 0.0, 1.0, 1.0);
+    if (ball.w <= 0.0) { return (whole, true); }
+    var lo = f32x2(2.0);
+    var hi = f32x2(-2.0);
+    var behind: u32 = 0;
+    for (k in 0..u32(8))
+    {
+        let c = m
+            * f32x4(
+                ball.x + select((k & 1) != 0, ball.w, -ball.w),
+                ball.y + select((k & 2) != 0, ball.w, -ball.w),
+                ball.z + select((k & 4) != 0, ball.w, -ball.w),
+                1.0,
+            );
+        if (c.w < 0.02) { behind += 1; continue; }
+        let p = f32x2(c.x, c.y) / c.w * 0.5 + 0.5;
+        lo = min(lo, p);
+        hi = max(hi, p);
+    }
+    if (behind == 8) { return (whole, false); }
+    if (behind > 0) { return (whole, true); }
+    lo = clamp(lo, f32x2(0.0), f32x2(1.0));
+    hi = clamp(hi, f32x2(0.0), f32x2(1.0));
+    return (f32x4(lo, hi), hi.x > lo.x && hi.y > lo.y);
+}
+
+// Before a frame with hair is recorded.
+fn write_hair(r: *Renderer, s: u32)
+{
+    static_assert(size_of(hair_shaders.Frame) <= HAIR_SLOT, "the hair's slot");
+    let g = r.hairs;
+    let q = &r.quality;
+    let header = &slot_upload(r, s).header;
+    let m = header.view.view_proj;
+    let eye = header.view.camera_pos.xyz;
+    let now = material_seconds(r);
+    if (!g.timed || now < g.time) { g.time = now; }
+    let dt = min(now - g.time, 0.05);
+    let steps = min(u32(ceil(dt * 120.0 - 0.01)), u32(6));
+    // Those that may be seen, the nearest first.
+    var order: [64]u32 = undefined;
+    var far: [64]f32 = undefined;
+    var n: u32 = 0;
+    var area = f32x4(1.0, 1.0, 0.0, 0.0);
+    for (i in 0..g.piece_count)
+    {
+        let p = &g.pieces[i];
+        let (part, seen) = ball_area(m, p.around);
+        if (!seen) { continue; }
+        area = f32x4(min(area.xy, part.xy), max(area.zw, part.zw));
+        let d = select(p.around.w > 0.0, length(p.around.xyz - eye), 0.0);
+        var at = n;
+        while (at > 0 && far[at - 1] > d)
+        {
+            far[at] = far[at - 1];
+            order[at] = order[at - 1];
+            at -= 1;
+        }
+        far[at] = d;
+        order[at] = i;
+        n += 1;
+    }
+    g.count = min(n, MAX_HAIRS);
+    g.in_view = g.count > 0;
+    slot_upload(r, s).lighting.contact.w = select(g.in_view, gpu.texture(g.shade), 0);
+    g.moves = steps > 0;
+    let size = f32x2(f32(r.width), f32(r.height));
+    let x0 = u32(area.x * size.x) / 8 * 8;
+    let y0 = u32(area.y * size.y) / 8 * 8;
+    let x1 = min((u32(area.z * size.x) + 16) / 8 * 8, r.width);
+    let y1 = min((u32(area.w * size.y) + 16) / 8 * 8, r.height);
+    g.area = u32x4(x0, y0, max(x1, x0 + 1) - x0, max(y1, y0 + 1) - y0);
+    if (!g.in_view) { g.piece_count = 0; g.time = now; g.timed = true; return; }
+
+    let down = f32x3(m[0].y, m[1].y, m[2].y);   // the picture's height over tan(half the angle)
+    var o = hair_shaders.Frame{
+        count = g.count,
+        steps = max(steps, 1),
+        step = dt / f32(max(steps, 1)),
+        seconds = dt,
+        wind = wind_way(r.lighting.wind_from),
+        speed = r.lighting.wind,
+        gusts = r.lighting.wind_gusts,
+        time = now,
+        full = max(q.hair_full, 50.0),
+        fine = select(g.samples >= 8, 0.5, select(g.samples >= 4, 1.0, 2.0)),
+        most = clamp(q.hair_strands, 0.02, 1.0),
+        thin = select(g.samples >= 8, 0.3, select(g.samples >= 4, 0.45, 0.7)),
+        pixel = 2.0 / (max(length(down), 1.0e-3) * f32(max(r.height, 1))),
+        keys = min(q.hair_lamps, hair_shaders.KEYS),
+        dense = gpu.texture(g.volumes[0]),
+        dim = gpu.texture(g.volumes[1]),
+        open = gpu.texture(g.volumes[2]),
+        ..
+    };
+    for (i in 0..g.count)
+    {
+        let p = &g.pieces[order[i]];
+        let k = &g.kinds[p.style];
+        let (slot_at, on) = hair_slot(r, p.id, p.style);
+        g.placed[i] = slot_at;
+        g.guides_of[i] = k.guides;
+        // Room for what curls, strays and swings out of the style's own box.
+        let more = f32x3(0.015 + p.look.curl + p.look.frizz * 2.0 + k.longest * 0.12);
+        o.hairs[i] = {
+            look = p.look,
+            object = p.object,
+            slot = slot_at,
+            first_root = k.first_root,
+            roots = k.roots,
+            first_guide = k.first_guide,
+            guides = k.guides,
+            reset = u32(u1(!on)),
+            body_count = min(p.body_count, hair_shaders.MAX_BODIES),
+            head = k.head,
+            lo = k.lo - more,
+            longest = k.longest,
+            hi = k.hi + more,
+            cover = 0.785,
+            bodies = p.bodies,
+        };
+    }
+    gpu.values(r.dev, hair_frame(r, s), hair_shaders.Frame)[0] = o;
+    g.piece_count = 0;
+    g.time = now;
+    g.timed = true;
+}
+
+fn hair_stats(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    return gpu.range(
+        r.stats_buffer,
+        u64(s) * STATS_SIZE + HAIR_STATS_AT,
+        size_of(hair_shaders.Counts),
+    );
+}
+
+fn hair_args(r: *Renderer, at: u64, i: u32) -> gpu.Buffer
+{
+    return gpu.range(r.hairs.lists, at + u64(i) * 12, 12);
+}
+
+// `part`: 0 the strands, 1 the volumes, 2 their light, 3 the shadows they cast.
+fn record_hair_make(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer, s: u32, part: u32)
+{
+    let g = r.hairs;
+    if (!g.in_view)
+    {
+        gpu.values(r.dev, hair_stats(r, s), hair_shaders.Counts)[0] = { .. };
+        return;
+    }
+    let dev = r.dev;
+    let t = r.tables;
+    let frame_at = hair_frame(r, s);
+    let header = gpu.range(up, 0, size_of(data.FrameHeader));
+    let lighting = gpu.range(
+        up,
+        offset_of(data.FrameUpload, lighting),
+        size_of(data.LightingHeader),
+    );
+    let compute = gpu.Stages{ compute_shader = 1, .. };
+    let any = gpu.Access{ storage_read = 1, storage_write = 1, .. };
+    // (the frame before is still drawing from the points)
+    let begin: [1]gpu.MemoryBarrier = [
+        {
+            src_stages = { compute_shader = 1, vertex_shader = 1, draw_indirect = 1, .. },
+            src_access = any,
+            dst_stages = compute,
+            dst_access = any,
+        },
+    ];
+    let sync: [1]gpu.MemoryBarrier = [
+        { src_stages = compute, src_access = any, dst_stages = compute, dst_access = any },
+    ];
+    let args: [1]gpu.MemoryBarrier = [
+        {
+            src_stages = compute,
+            src_access = any,
+            dst_stages = { compute_shader = 1, draw_indirect = 1, .. },
+            dst_access = { storage_read = 1, storage_write = 1, indirect_read = 1, .. },
+        },
+    ];
+    let reads = gpu.Access{ storage_read = 1, storage_write = 1, sampled_read = 1, .. };
+    let look: [1]gpu.MemoryBarrier = [
+        { src_stages = compute, src_access = any, dst_stages = compute, dst_access = reads },
+    ];
+    if (part == 0)
+    {
+        if (g.fresh)
+        {
+            var images: [3]gpu.ImageBarrier = undefined;
+            for (k in 0..u32(3))
+            {
+                images[k] = {
+                    image = g.volumes[k],
+                    src_stages = { .. },
+                    src_access = { .. },
+                    dst_stages = compute,
+                    dst_access = reads,
+                    old_layout = .discard,
+                    new_layout = .general,
+                    ..
+                };
+            }
+            gpu.barrier(dev, cmd, begin[..], images[..]);
+            gpu.bind_pipeline(dev, cmd, g.wipe);
+            var push = gpu.push_constants(hair_shaders.wipe, g.voxels);
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, hair_shaders.VOXELS * MAX_HAIRS / 64, 1, 1);
+            g.fresh = false;
+            gpu.barrier(dev, cmd, sync[..], []);
+        }
+        else
+        {
+            gpu.barrier(dev, cmd, begin[..], []);
+        }
+
+        // The guides, and beside them how many strands.
+        gpu.bind_pipeline(dev, cmd, g.sway);
+        for (i in 0..g.count)
+        {
+            var push = gpu.push_constants(
+                hair_shaders.sway,
+                frame_at,
+                t.objects,
+                g.guides,
+                g.beads,
+                i,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch(dev, cmd, (g.guides_of[i] + 63) / 64, 1, 1);
+        }
+        gpu.bind_pipeline(dev, cmd, g.plan);
+        var plan = gpu.push_constants(
+            hair_shaders.plan,
+            frame_at,
+            header,
+            lighting,
+            t.objects,
+            t.lights,
+            t.cluster_counts,
+            t.cluster_lights,
+            g.lists,
+            hair_stats(r, s),
+        );
+        gpu.push(dev, cmd, plan[..]);
+        gpu.dispatch(dev, cmd, 1, 1, 1);
+        gpu.barrier(dev, cmd, args[..], []);
+
+        gpu.bind_pipeline(dev, cmd, g.grow);
+        for (i in 0..g.count)
+        {
+            var push = gpu.push_constants(
+                hair_shaders.grow,
+                frame_at,
+                g.roots,
+                g.guides,
+                g.beads,
+                g.lists,
+                g.points,
+                g.voxels,
+                i,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch_indirect(dev, cmd, hair_args(r, offset_of(hair_shaders.Lists, grow), i));
+        }
+        gpu.barrier(dev, cmd, sync[..], []);
+
+        gpu.bind_pipeline(dev, cmd, g.settle);
+        for (i in 0..g.count)
+        {
+            var push = gpu.push_constants(
+                hair_shaders.settle,
+                frame_at,
+                g.voxels,
+                bitcast(rwtex3d<f32>, gpu.texture(g.volumes[0])),
+                i,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch_indirect(dev, cmd, hair_args(r, offset_of(hair_shaders.Lists, volume), i));
+        }
+        gpu.barrier(dev, cmd, look[..], []);
+    }
+    if (part == 1)
+    {
+        gpu.bind_pipeline(dev, cmd, g.dim);
+        for (i in 0..g.count)
+        {
+            var push = gpu.push_constants(
+                hair_shaders.dim,
+                frame_at,
+                lighting,
+                t.lights,
+                g.lists,
+                bitcast(tex3d<f32>, gpu.texture(g.volumes[0])),
+                bitcast(sampler, g.smp),
+                bitcast(rwtex3d<f32x4>, gpu.texture(g.volumes[1])),
+                bitcast(rwtex3d<f32x4>, gpu.texture(g.volumes[2])),
+                i,
+            );
+            gpu.push(dev, cmd, push[..]);
+            gpu.dispatch_indirect(dev, cmd, hair_args(r, offset_of(hair_shaders.Lists, volume), i));
+        }
+        gpu.barrier(dev, cmd, look[..], []);
+    }
+    if (part == 3) { record_hair_veil(r, cmd, up, s); }
+    if (part != 2) { return; }
+    gpu.bind_pipeline(dev, cmd, g.seek);
+    for (i in 0..g.count)
+    {
+        var push = gpu.push_constants(
+            hair_shaders.seek,
+            frame_at,
+            header,
+            lighting,
+            g.lists,
+            g.points,
+            g.shown,
+            bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+            bitcast(sampler, g.smp),
+            i,
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch_indirect(dev, cmd, hair_args(r, offset_of(hair_shaders.Lists, grow), i));
+    }
+    gpu.barrier(dev, cmd, sync[..], []);
+    gpu.bind_pipeline(dev, cmd, g.tally);
+    var tally = gpu.push_constants(hair_shaders.tally, g.lists, hair_stats(r, s));
+    gpu.push(dev, cmd, tally[..]);
+    gpu.dispatch(dev, cmd, 1, 1, 1);
+    gpu.barrier(dev, cmd, args[..], []);
+
+    // Off, any image and buffer stand in: the header's flags keep them unread.
+    var local = gpu.range(r.scene, 0, size_of(data.LocalShadows));
+    var atlas = r.white;
+    if (r.graph_cfg.local_shadows)
+    {
+        local = local_part(r, 0, size_of(data.LocalShadows));
+        atlas = target(r, .local_atlas);
+    }
+    var shadow = r.white;
+    if (r.graph_cfg.shadows) { shadow = target(r, .shadow_map); }
+    gpu.bind_pipeline(dev, cmd, g.light);
+    for (i in 0..g.count)
+    {
+        var push = gpu.push_constants(
+            hair_shaders.light,
+            frame_at,
+            header,
+            lighting,
+            t.lights,
+            t.cluster_counts,
+            t.cluster_lights,
+            gpu.range(
+                up,
+                offset_of(data.FrameUpload, cascades),
+                u64(data.CASCADES) * size_of(data.Cascade),
+            ),
+            local,
+            g.roots,
+            g.lists,
+            g.shown,
+            g.points,
+            bitcast(tex2d<f32>, gpu.texture(shadow)),
+            bitcast(tex2d<f32>, gpu.texture(atlas)),
+            bitcast(sampler, r.shadow_cmp),
+            bitcast(tex2d<f32x4>, gpu.texture(probe_image(r))),
+            bitcast(sampler, r.linear_clamp),
+            bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+            i,
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.dispatch_indirect(dev, cmd, hair_args(r, offset_of(hair_shaders.Lists, light), i));
+    }
+}
+
+fn record_hair_veil(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer, s: u32)
+{
+    let g = r.hairs;
+    let compute = gpu.Stages{ compute_shader = 1, .. };
+    var change = gpu.ImageBarrier{
+        image = g.shade,
+        src_stages = { fragment_shader = 1, .. },
+        src_access = { .. },
+        dst_stages = compute,
+        dst_access = { storage_write = 1, .. },
+        old_layout = .discard,
+        new_layout = .general,
+        ..
+    };
+    gpu.barrier(r.dev, cmd, [], [change]);
+    gpu.bind_pipeline(r.dev, cmd, g.veil);
+    var push = gpu.push_constants(
+        hair_shaders.veil,
+        hair_frame(r, s),
+        gpu.range(up, offset_of(data.FrameUpload, lighting), size_of(data.LightingHeader)),
+        r.tables.lights,
+        g.lists,
+        bitcast(sampler, g.smp),
+        bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+        bitcast(tex2d<f32x2>, gpu.texture(target(r, .normal))),
+        bitcast(rwtex2d<u32x2>, gpu.texture(g.shade)),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, (r.width + 31) / 32, (r.height + 1) / 2, 1);
+    change.src_stages = compute;
+    change.src_access = { storage_write = 1, .. };
+    change.dst_stages = { fragment_shader = 1, .. };
+    change.dst_access = { sampled_read = 1, .. };
+    change.old_layout = .general;
+    change.new_layout = .read;
+    gpu.barrier(r.dev, cmd, [], [change]);
+}
+
+fn hair_barrier(image: gpu.Image, depth: bool) -> gpu.ImageBarrier
+{
+    var b = gpu.ImageBarrier{
+        image = image,
+        src_stages = { color_output = 1, .. },
+        src_access = { color_write = 1, .. },
+        dst_stages = { color_output = 1, .. },
+        dst_access = { color_read = 1, color_write = 1, .. },
+        old_layout = .discard,
+        new_layout = .target,
+        ..
+    };
+    if (depth)
+    {
+        b.src_stages = { early_tests = 1, late_tests = 1, .. };
+        b.src_access = { depth_write = 1, .. };
+        b.dst_stages = b.src_stages;
+        b.dst_access = { depth_read = 1, depth_write = 1, .. };
+    }
+    return b;
+}
+
+fn record_hair_draw(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
+{
+    let g = r.hairs;
+    if (!g.in_view) { return; }
+    let dev = r.dev;
+    let several = g.samples > 1;
+    let points: [1]gpu.MemoryBarrier = [
+        {
+            src_stages = { compute_shader = 1, .. },
+            src_access = { storage_write = 1, .. },
+            dst_stages = { vertex_shader = 1, fragment_shader = 1, draw_indirect = 1, .. },
+            dst_access = { storage_read = 1, indirect_read = 1, .. },
+        },
+    ];
+    var images: [5]gpu.ImageBarrier = undefined;
+    for (k in 0..u32(3)) { images[k] = hair_barrier(g.many[k], k == 2); }
+    for (k in 0..u32(2))
+    {
+        images[3 + k] = hair_barrier(g.one[k], false);
+        // (the frame before may still read it)
+        images[3 + k].src_stages = { fragment_shader = 1, .. };
+        images[3 + k].src_access = { .. };
+    }
+    gpu.barrier(dev, cmd, points[..], images[..]);
+    var colors: [2]gpu.Attachment = undefined;
+    for (k in 0..u32(2))
+    {
+        colors[k] = {
+            image = select(several, g.many[k], g.one[k]),
+            load = .dont_care,
+            store = select(several, gpu.Store.dont_care, gpu.Store.store),
+            resolve = select(several, g.one[k], gpu.Image{ .. }),
+            ..
+        };
+    }
+    gpu.begin_rendering(
+        dev,
+        cmd,
+        {
+            x = bitcast(i32, g.area.x),
+            y = bitcast(i32, g.area.y),
+            width = g.area.z,
+            height = g.area.w,
+            colors = colors[..],
+            depth = { image = g.many[2], load = .dont_care, store = .dont_care, .. },
+        },
+    );
+    gpu.set_viewport(dev, cmd, { width = f32(r.width), height = f32(r.height), .. });
+    gpu.set_scissor(dev, cmd, bitcast(i32, g.area.x), bitcast(i32, g.area.y), g.area.z, g.area.w);
+    gpu.bind_pipeline(dev, cmd, g.behind);
+    var behind = gpu.push_constants(
+        hair_shaders.behind_vs,
+        bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+    );
+    gpu.push(dev, cmd, behind[..]);
+    gpu.draw(dev, cmd, 3, 1, 0, 0);
+    gpu.bind_pipeline(dev, cmd, g.draw);
+    gpu.bind_index_buffer(dev, cmd, g.indices, .uint16);
+    let size = trunc(u32, size_of(data.DrawIndexed));
+    for (i in 0..g.count)
+    {
+        var push = gpu.push_constants(
+            hair_shaders.hair_vs,
+            hair_frame(r, s),
+            gpu.range(slot_range(r, s), 0, size_of(data.FrameHeader)),
+            g.lists,
+            g.points,
+            g.shown,
+            i,
+        );
+        gpu.push(dev, cmd, push[..]);
+        gpu.draw_indexed_indirect(
+            dev,
+            cmd,
+            gpu.range(g.lists, offset_of(hair_shaders.Lists, draws) + u64(i * size), u64(size)),
+            1,
+            size,
+        );
+    }
+    gpu.end_rendering(dev, cmd);
+    var shown: [2]gpu.ImageBarrier = undefined;
+    for (k in 0..u32(2))
+    {
+        shown[k] = {
+            image = g.one[k],
+            src_stages = { color_output = 1, .. },
+            src_access = { color_write = 1, .. },
+            dst_stages = { fragment_shader = 1, .. },
+            dst_access = { sampled_read = 1, .. },
+            old_layout = .target,
+            new_layout = .read,
+            ..
+        };
+    }
+    gpu.barrier(dev, cmd, [], shown[..]);
+}
+
+fn record_hair_lay(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer)
+{
+    let g = r.hairs;
+    if (!g.in_view) { return; }
+    var push = gpu.push_constants(
+        hair_shaders.lay_vs,
+        hair_frame(r, slot(r)),
+        gpu.range(up, 0, size_of(data.FrameHeader)),
+        gpu.range(up, offset_of(data.FrameUpload, lighting), size_of(data.LightingHeader)),
+        g.lists,
+        bitcast(tex2d<f32x4>, gpu.texture(g.one[0])),
+        bitcast(tex2d<f32x2>, gpu.texture(g.one[1])),
+    );
+    for (k in 0..u32(2))
+    {
+        let color: [1]gpu.Attachment = [
+            {
+                image = target(r, select(k == 0, frame.Res.hdr, frame.Res.velocity)),
+                load = .load,
+                ..
+            },
+        ];
+        gpu.begin_rendering(
+            r.dev,
+            cmd,
+            {
+                x = bitcast(i32, g.area.x),
+                y = bitcast(i32, g.area.y),
+                width = g.area.z,
+                height = g.area.w,
+                colors = color[..],
+                depth = select(
+                    k == 0,
+                    gpu.Attachment{ .. },
+                    gpu.Attachment{ image = target(r, .depth), load = .load, .. },
+                ),
+            },
+        );
+        gpu.set_viewport(r.dev, cmd, { width = f32(r.width), height = f32(r.height), .. });
+        gpu.set_scissor(
+            r.dev,
+            cmd,
+            bitcast(i32, g.area.x),
+            bitcast(i32, g.area.y),
+            g.area.z,
+            g.area.w,
+        );
+        gpu.bind_pipeline(r.dev, cmd, select(k == 0, g.lay, g.mark));
+        gpu.push(r.dev, cmd, push[..]);
+        gpu.draw(r.dev, cmd, 3, 1, 0, 0);
+        gpu.end_rendering(r.dev, cmd);
+    }
+}

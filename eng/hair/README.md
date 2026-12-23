@@ -1,0 +1,51 @@
+# eng.hair
+
+Hair as strands. A style is a **scalp** (a mesh) and a few hundred **guides** (lines that begin on it). The GPU
+grows the strands between the guides anew every frame, so a head of hair is a few hundred kilobytes and
+moves, curls and is lit strand by strand. [eng.render](../render/README.md#hair) draws it.
+
+```
+let (style, why) = hair.read_glb(&arena, &scratch, bytes, 50000, 0.01);   // why: "" when it is good
+render.set_hair_styles(&r, styles[..]);                                   // between frames
+render.put_hair(&r, { id = 1, style = 0, look = look, object = head_row, around = ball, .. });   // each frame
+```
+
+`50000` is how many strands grow at most (up to 65536), `0.01` how far apart the middles of locks are, in
+meters. Quality decides how many are drawn.
+
+## Making a style in Blender
+
+1. Copy the faces of the head that hair grows on into a mesh of their own: the scalp. It is not drawn. Its origin
+   is the head's: the style is in the space of the object it is put on.
+2. Draw the guides: hair curves, or any curves, each beginning on the scalp. 200 to 400 make a whole head. A
+   strand follows the three guides nearest to its root, less those that go another way, so along a parting set a row of
+   guides close to each side of the line.
+3. Turn the curves into a mesh (Object > Convert > Mesh): lines without faces. Curves with a bevel would become
+   tubes: set it to 0 first.
+4. Select the scalp and the guides, File > Export > glTF 2.0, format glTF Binary, with Selected Objects on and
+   Data > Mesh > Loose Edges on.
+
+The file's triangles are the scalp and its lines the guides; names do not matter. `samples/hair/make.py` makes
+three styles this way by script.
+
+## The look
+
+`data.Look`, applied by the GPU as it grows the strands; `data.plain_look()` is brown hair.
+
+| field | |
+|---|---|
+| `root`, `tip` | colors at both ends, linear: what one strand lets through. Black is about 0.01, blond 0.6 |
+| `thickness`, `taper` | a strand's diameter in meters, and the tip's share of it |
+| `length`, `uneven` | of the guides' length; how much shorter some strands are |
+| `clump`, `clump_from` | 0: strands lie evenly, 1: each lock ends in a point; where along it that begins |
+| `curl`, `curls`, `curl_uneven` | a curl's radius in meters, turns to a meter, how much locks differ |
+| `frizz`, `frizz_size`, `stray` | how far strands wander, over what length, and the share that keep to no lock |
+| `roughness`, `shift`, `shine` | how wide the highlights are, how far apart, how strong the white one is |
+| `through` | light from behind |
+| `uneven_color`, `gray` | how much strands differ in lightness; the share that has no color |
+| `stiffness`, `damping`, `wind`, `gravity` | how it moves |
+
+## Why guides and not a hair mesh
+
+Growing strands from layers of prisms (a *hair mesh*) would suit the same renderer, but its authors say it is
+patented and ask to be contacted before it is used. Guides on a scalp are the older way, as in Frostbite and TressFX.

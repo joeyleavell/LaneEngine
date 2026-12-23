@@ -1,0 +1,393 @@
+// Which strands there are, and their points (common.lane).
+
+import eng.hair.data as styles;
+import eng.render.data;
+import eng.render.shaders.clustered;
+import eng.render.shaders.culling;
+import eng.render.shaders.deferred;
+
+// How bright lamp `row` is at `p`; 0 if it is hidden.
+spmd fn power_at(light: varying data.Light, p: varying f32x3) -> varying f32
+{
+    let c = data.unpack_rgb9e5(light.color);
+    let lum = dot(c, f32x3(0.2126, 0.7152, 0.0722));
+    return select(light.info.visible == 1, lum, 0.0)
+        * deferred.falloff(light, light.pos_radius.xyz - p);
+}
+
+// A lane a head of hair.
+pub kernel plan(
+    f: *const Frame,
+    header: *const data.FrameHeader,
+    l: *const data.LightingHeader,
+    objects: []const data.Object,
+    lights: *const data.Light,
+    counts: *const u32,
+    ids: *const u16,
+    lists: *Lists,
+    out: *Counts,
+) grid(1) group(32)
+{
+    let i = global_id.x;
+    if (i >= MAX_HAIRS) { return; }
+    let there = i < f.count;
+    let h = gather(f.hairs, select(there, i, 0));
+    let o = gather(objects, h.object);
+    var was = o;
+    let attached = o._pad > data.MAX_UPDATES && o._pad <= data.MAX_UPDATES + header.attach_count;
+    if (header.motion != 0 && (attached || (o._pad > 0 && o._pad <= header.update_count)))
+    {
+        let old = gather(objects, header.object_count + o._pad - 1);
+        if (old._pad == h.object) { was = old; }
+    }
+    let turn = data.unpack_quat(o.rotation);
+    let size = o.pos_scale.w;
+    let mid = o.pos_scale.xyz + data.rotate(turn, (h.lo + h.hi) * 0.5 * size);
+    let reach = length(h.hi - h.lo) * 0.5 * size;
+    let v = culling.frustum_of(header.view.view_proj, header.view.size.y);
+    var shown = there
+        && dot(v.left.xyz, mid) + v.left.w > -reach
+        && dot(v.right.xyz, mid) + v.right.w > -reach
+        && dot(v.bottom.xyz, mid) + v.bottom.w > -reach
+        && dot(v.top.xyz, mid) + v.top.w > -reach
+        && dot(v.near.xyz, mid) + v.near.w > -reach;
+    let clip = header.view.view_proj * f32x4(mid, 1.0);
+    let away = max(clip.w, 0.05);
+    let px = 2.0 * reach / (away * f.pixel);
+
+    // Strands in proportion to its size on the screen. The width makes up for most of what is
+    // missing: all of it would look coarser than it is.
+    let most = f32(h.roots) * f.most;
+    let share = clamp(px / f.full, 0.004, 1.0);
+    var count = max(most * share, min(f32(h.roots), 64.0));
+    // Points: as many as it takes for a strip to stay near its strand, half as many where that is
+    // four times as near. They slide before they go.
+    let piece = h.longest * h.look.length * size / 32.0;
+    let turning = 39.478 * h.look.curls * h.look.curls * h.look.curl + 12.0;
+    let off = piece * piece * turning * 0.125 / (away * f.pixel);
+    let level = clamp(
+        log(max(f.fine / max(off, 1.0e-4), 1.0e-4)) * 0.7213475,
+        0.0,
+        f32(KINDS) - 0.001,
+    );
+    let kind = u32(level);
+    let morph = select(kind + 1 < KINDS, smooth(0.6, 1.0, level - f32(kind)), 0.0);
+    let points = (u32(32) >> kind) + 1;
+    // All of them have fewer when there is no room.
+    let want = reduce_add(select(shown, count + 1.0, 0.0));
+    let most_points = reduce_add(select(shown, (count + 1.0) * f32(points), 0.0));
+    count *= min(
+        min(f32(MAX_STRANDS) / max(want, 1.0), f32(MAX_POINTS) / max(most_points, 1.0)) * 0.99,
+        1.0,
+    );
+    let wide = pow(f32(h.roots) / count, 0.85);
+    let strands = select(shown, u32(ceil(count)), 0);
+    let first_strand = prefix_add(strands);
+    let first = prefix_add(strands * points);
+    shown = strands > 0;
+
+    // The lamps that light it most, from the list of the cluster its middle is in.
+    var keys = u32x2(NONE);
+    var best = f32x2(0.0);
+    let screen = f32x2(f32(l.size.x), f32(l.size.y));
+    let pixel = clamp((clip.xy / away * 0.5 + 0.5) * screen, f32x2(0.0), screen - 1.0);
+    let c = clustered.cluster_of(l.cluster, l.size, pixel, away);
+    let n = select(shown, min(gather(slice(counts, data.CLUSTERS), c), data.MAX_CLUSTER_LIGHTS), 0);
+    var k: u32 = 0;
+    while (k < n)
+    {
+        let row = u32(gather(slice(ids, data.LIGHT_TILES_AT), c * data.MAX_CLUSTER_LIGHTS + k));
+        let p = power_at(gather(slice(lights, data.MAX_LIGHTS), row), mid);
+        if (p > best.x)
+        {
+            best = f32x2(p, best.x);
+            keys = u32x2(row, keys.x);
+        }
+        else if (p > best.y)
+        {
+            best = f32x2(best.x, p);
+            keys = u32x2(keys.x, row);
+        }
+        k += 1;
+    }
+    if (f.keys < 2) { keys.y = NONE; }
+    if (f.keys < 1) { keys.x = NONE; }
+
+    var r: varying Row = undefined;
+    r.at = o.pos_scale;
+    r.turn = turn;
+    r.was_at = was.pos_scale;
+    r.was_turn = data.unpack_quat(was.rotation);
+    r.first = first;
+    r.strands = strands;
+    r.points = points;
+    r.kind = kind;
+    r.count = count;
+    r.wide = wide;
+    r.morph = morph;
+    r.size = px;
+    r.keys = keys;
+    r.first_strand = first_strand;
+    r._pad = 0;
+    scatter(lists.rows, i, r);
+    scatter(lists.grow, i, u32x3((strands + 63) / 64, 1, 1));
+    scatter(lists.light, i, u32x3(0, 1, 1));
+    scatter(lists.seen, i, u32(0));
+    scatter(lists.volume, i, u32x3(select(shown, VOXELS / 64, 0), 1, 1));
+    let per = (points - 1) * 6 * BATCH;
+    // (the kinds before it: 32 and 16 pieces a strand)
+    let skip = select(kind == 0, u32(0), select(kind == 1, u32(32), u32(48))) * 6 * BATCH;
+    scatter(lists.draws, i * 5, per);
+    scatter(lists.draws, i * 5 + 1, u32(0));
+    scatter(lists.draws, i * 5 + 2, skip);
+    scatter(lists.draws, i * 5 + 3, u32(0));
+    scatter(lists.draws, i * 5 + 4, u32(0));
+    let all = reduce_add(strands);
+    let every = reduce_add(strands * points);
+    let heads = reduce_add(select(shown, u32(1), u32(0)));
+    if (lane_id == 0)
+    {
+        slice(out, 1)[0] = { hairs = heads, strands = all, points = every, seen = 0 };
+    }
+}
+
+struct Follows
+{
+    from: u32x3,     // the first beads of its guides
+    share: f32x3,
+    pinned: f32x3,   // where they begin, by share
+}
+
+spmd fn follows(
+    h: uniform *const Hair,
+    beads: uniform []const Bead,
+    r: varying styles.Root,
+) -> varying Follows
+{
+    let base: uniform u32 = h.slot * styles.MAX_GUIDES;
+    let w0 = f32((r.guides.y >> 16) & 255) * (1.0 / 255.0);
+    let w1 = f32(r.guides.y >> 24) * (1.0 / 255.0);
+    var o: varying Follows = undefined;
+    o.from = (u32x3(r.guides.x & 0xFFFF, r.guides.x >> 16, r.guides.y & 0xFFFF) + base)
+        * styles.GUIDE_POINTS;
+    o.share = f32x3(w0, w1, max(1.0 - w0 - w1, 0.0));
+    o.pinned = gather(beads, o.from.x).now * o.share.x
+        + gather(beads, o.from.y).now * o.share.y
+        + gather(beads, o.from.z).now * o.share.z;
+    return o;
+}
+
+// Its way from the root at t, 0..1 (Catmull and Rom 1974 through the guides' points).
+spmd fn along(beads: uniform []const Bead, w: varying Follows, t: varying f32) -> varying f32x3
+{
+    let last: uniform u32 = styles.GUIDE_POINTS - 1;
+    let x = clamp(t, 0.0, 1.0) * f32(last);
+    let i = min(u32(x), last - 1);
+    let u = x - f32(i);
+    let u2 = u * u;
+    let u3 = u2 * u;
+    let c = f32x4(
+        -0.5 * u3 + u2 - 0.5 * u,
+        1.5 * u3 - 2.5 * u2 + 1.0,
+        -1.5 * u3 + 2.0 * u2 + 0.5 * u,
+        0.5 * u3 - 0.5 * u2,
+    );
+    let k = u32x4(select(i > 0, i - 1, 0), i, i + 1, min(i + 2, last));
+    var p = f32x3(0.0);
+    for (g in 0..u32(3))
+    {
+        let from = select(g == 0, w.from.x, select(g == 1, w.from.y, w.from.z));
+        let share = select(g == 0, w.share.x, select(g == 1, w.share.y, w.share.z));
+        if (share > 0.0)
+        {
+            p += (gather(beads, from + k.x).now * c.x
+                + gather(beads, from + k.y).now * c.y
+                + gather(beads, from + k.z).now * c.z
+                + gather(beads, from + k.w).now * c.w)
+                * share;
+        }
+    }
+    return p - w.pinned;
+}
+
+// Smooth noise along a line, -1..1 on each axis.
+spmd fn wander(x: varying f32, seed: varying u32) -> varying f32x3
+{
+    let c = floor(x);
+    let u = x - c;
+    let t = u * u * (3.0 - 2.0 * u);
+    let a = hash(bitcast(u32, i32(c)) * 0x27D4EB2F + seed);
+    let b = hash(bitcast(u32, i32(c) + 1) * 0x27D4EB2F + seed);
+    let p = f32x3(unit(a), unit(a >> 8), unit(a >> 16));
+    let q = f32x3(unit(b), unit(b >> 8), unit(b >> 16));
+    return (p + (q - p) * t) * 2.0 - 1.0;
+}
+
+// How thick a strand is at u of its length, of what it is at the root.
+pub spmd fn taper(look: uniform *const styles.Look, u: varying f32) -> varying f32
+{
+    return (1.0 + (look.taper - 1.0) * u) * (1.0 - smooth(0.92, 1.0, u) * 0.7);
+}
+
+// What is left of strand s: the last ones are on their way out.
+pub spmd fn stays(count: uniform f32, roots: uniform u32, s: varying u32) -> varying f32
+{
+    let edge: uniform f32 = select(count >= f32(roots), 0.0, count * 0.2);
+    return clamp((count - f32(s)) / max(edge, 1.0e-3), 0.0, 1.0);
+}
+
+pub kernel grow(
+    f: *const Frame,
+    roots: []const styles.Root,
+    guides: []const styles.GuidePoint,
+    beads: []const Bead,
+    lists: *const Lists,
+    points: []Point,
+    voxels: []u32,
+    which: u32,
+) grid(1) group(64)
+{
+    let h = &f.hairs[which];
+    let row = &lists.rows[which];
+    let look = &h.look;
+    let s = global_id.x;
+    if (s >= row.strands) { return; }
+    let r = gather(roots, h.first_root + s);
+    let lock = gather(roots, h.first_root + r.clump);
+    let own = follows(h, beads, r);
+    let mid = follows(h, beads, lock);
+    let c0 = r.chance;
+    let c1 = hash(c0 + 1);
+    let k0 = hash(lock.chance + 11);
+    let k1 = hash(lock.chance + 12);
+
+    let root = into_world(row, r.at);
+    let lock_root = into_world(row, lock.at);
+    let normal = data.rotate(row.turn, data.unpack_normal(r.normal));
+    let scale: uniform f32 = row.at.w;
+    // As long as its guides, some a little shorter.
+    let long = look.length * (1.0 - look.uneven * unit(c0) * unit(c0));
+    let first = h.first_guide * styles.GUIDE_POINTS;
+    let base: uniform u32 = h.slot * styles.MAX_GUIDES * styles.GUIDE_POINTS;
+    let meters = gather(guides, first + own.from.x - base + styles.GUIDE_POINTS - 1).along * long;
+    let stray = unit(c1) < look.stray;
+    let hold = look.clump * select(stray, 0.25, 0.75 + 0.25 * unit(c1 >> 16));
+    // The lock's curls: all its strands go round together.
+    let around = look.curl * (1.0 + (unit(k0) * 2.0 - 1.0) * look.curl_uneven) * scale;
+    let turns = look.curls * (1.0 + (unit(k0 >> 16) * 2.0 - 1.0) * look.curl_uneven) * 6.2831853;
+    let begin = unit(k1) * 6.2831853;
+    let rough = look.frizz * scale * select(stray, 3.0, 0.5 + unit(c1 >> 8));
+    let bits = 1.0 / max(look.frizz_size, 1.0e-3);
+
+    let n: uniform u32 = row.points;
+    let step: uniform f32 = 1.0 / f32(n - 1);
+    let left = stays(row.count, h.roots, s);
+    let width = look.thickness * scale * row.wide * left;
+    let cell: uniform f32x3 = (h.hi - h.lo) * (scale / f32(SIDE));
+    let holds: uniform f32 = h.cover * DENSE / (cell.x * cell.y * cell.z);
+    var before = root;
+    var straight = root;   // the strand without its curl and frizz
+    for (k in 0..n)
+    {
+        let u: uniform f32 = f32(k) * step;
+        let t = u * long;
+        let gathers = hold * smooth(look.clump_from, 1.0, u);
+        let a = root + along(beads, own, t);
+        let b = lock_root + along(beads, mid, t);
+        let p = a + (b - a) * gathers;
+        var o = p;
+        if (k > 0)
+        {
+            let d = p - straight;
+            let way = d / max(length(d), 1.0e-7);
+            // Two ways across it that turn with it: the scalp's normal is never along all of it.
+            let x = cross(way, normal + f32x3(0.013, 0.0, 0.021));
+            let side = x / max(length(x), 1.0e-5);
+            let up = cross(side, way);
+            let m = meters * u;
+            let grown = smooth(0.0, 0.05, m);
+            let angle = begin + turns * m;
+            o += (side * cos(angle) + up * sin(angle)) * (around * grown);
+            let w = wander(m * bits + 7.0, c0) + wander(m * bits * 2.7 + 3.0, c0 + 99) * 0.4;
+            o += (side * w.x + up * w.y + way * (w.z * 0.3))
+                * (rough * smooth(0.0, 0.03, m) * (0.4 + u));
+        }
+        straight = p;
+        scatter(points, row.first + s * n + k, Point{ at = o, light = 0 });
+        // What it adds to the voxel it is in: the area it casts a shadow with.
+        if (k > 0)
+        {
+            let q = into_local(row, (o + before) * 0.5);
+            let area = length(o - before) * width * taper(look, u);
+            let g = (q - h.lo) / (h.hi - h.lo) * f32(SIDE);
+            let cx = u32(clamp(g.x, 0.0, f32(SIDE - 1)));
+            let cy = u32(clamp(g.y, 0.0, f32(SIDE - 1)));
+            let cz = u32(clamp(g.z, 0.0, f32(SIDE - 1)));
+            let at = h.slot * VOXELS + (cz * SIDE + cy) * SIDE + cx;
+            // (rounded up or down by chance, so that small amounts are not lost)
+            let much = area * holds + unit(hash(c0 + k * 31));
+            atomic_add(&voxels[at], u32(min(much, 1.0e6)));
+        }
+        before = o;
+    }
+}
+
+// Strands past this much hair are not seen.
+const HIDDEN: f32 = 5.0;
+
+// Which strands are seen, into the head's part of `shown`.
+pub kernel seek(
+    f: *const Frame,
+    header: *const data.FrameHeader,
+    l: *const data.LightingHeader,
+    lists: *Lists,
+    points: []const Point,
+    shown: []u32,
+    depth: tex2d<f32>,
+    smp: sampler,
+    which: u32,
+) grid(1) group(64)
+{
+    let h = &f.hairs[which];
+    let row = &lists.rows[which];
+    let s = global_id.x;
+    if (s >= row.strands) { return; }
+    let n: uniform u32 = row.points;
+    let screen = f32x2(f32(l.size.x), f32(l.size.y));
+    var seen = false;
+    for (j in 1..n / 2 + 1)
+    {
+        let p = gather(points, row.first + s * n + j * 2).at;
+        let clip = header.view.view_proj * f32x4(p, 1.0);
+        let ndc = clip.xy / max(clip.w, 1.0e-4);
+        // (a piece longer than what lies beyond the edge reaches in)
+        if (clip.w > l.camera.w && abs(ndc.x) < 1.1 && abs(ndc.y) < 1.1 && !seen)
+        {
+            let pixel = clamp((ndc * 0.5 + 0.5) * screen, f32x2(0.0), screen - 1.0);
+            let front = l.camera.w / max(load(depth, u32x2(u32(pixel.x), u32(pixel.y))), 1.0e-10);
+            if (clip.w < front + 0.004)
+            {
+                let uv = volume_uv(h, into_local(row, p));
+                seen = sample_lod(bitcast(tex3d<f32x4>, f.dim), smp, uv, 0.0).w < HIDDEN;
+            }
+        }
+    }
+    if (seen)
+    {
+        let at = atomic_add(&lists.seen[which], u32(1));
+        scatter(shown, row.first_strand + at, s);
+    }
+}
+
+// Then how much is to be lit and drawn.
+pub kernel tally(lists: *Lists, out: *Counts) grid(1) group(32)
+{
+    let i = global_id.x;
+    if (i >= MAX_HAIRS) { return; }
+    let seen = gather(lists.seen, i);
+    let points = gather(lists.rows, i).points;
+    scatter(lists.light, i, u32x3((seen * points + 63) / 64, 1, 1));
+    scatter(lists.draws, i * 5 + 1, (seen + BATCH - 1) / BATCH);
+    let all = reduce_add(seen);
+    if (lane_id == 0) { slice(out, 1)[0].seen = all; }
+}

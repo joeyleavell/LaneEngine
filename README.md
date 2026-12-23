@@ -46,7 +46,8 @@ on others, whatever their proportions and their bones' names.
 blends, and timed cues, from text files.
 
 [Contact shadows](eng/render/README.md#contact-shadows) add what the sun's shadow maps are too
-coarse for; `samples/grass` is a dense field to judge and time them with.
+coarse for; `samples/grass` is a dense field to judge and time them with. `samples/hair` is a head with strands of hair in
+three styles ([eng/hair](eng/hair/README.md) tells how to make one in Blender).
 
 ## Physics
 

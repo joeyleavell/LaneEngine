@@ -1,0 +1,134 @@
+// The hair between a place and the light (common.lane): a small volume over each head of hair, that
+// turns with the head. How much hair a voxel holds is the area its strands cast shadows with over
+// its volume, so along a ray it adds up to the number of strands the ray meets.
+
+import eng.render.data;
+
+const FAR_TAPS: u32 = 10;   // toward the sun or a lamp
+const SKY_WAYS: u32 = 8;
+const SKY_TAPS: u32 = 4;
+
+spmd fn voxel_of(i: varying u32) -> varying u32x3
+{
+    return u32x3(i % SIDE, i / SIDE % SIDE, i / (SIDE * SIDE));
+}
+
+// The voxels into an image that can be read between them; and cleared for the next frame.
+pub kernel settle(f: *const Frame, voxels: []u32, dst: rwtex3d<f32>, which: u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= VOXELS) { return; }
+    let h = &f.hairs[which];
+    let at = h.slot * VOXELS + i;
+    let v = voxel_of(i);
+    store(dst, u32x3(v.x, v.y, v.z + h.slot * SIDE), f32(gather(voxels, at)) * (1.0 / DENSE));
+    scatter(voxels, at, u32(0));
+}
+
+pub kernel wipe(voxels: []u32) grid(1) group(64)
+{
+    if (global_id.x < MAX_HAIRS * VOXELS) { scatter(voxels, global_id.x, u32(0)); }
+}
+
+// Strands met from local `p` along unit `way` as far as the box goes, in taps that grow.
+spmd fn met(
+    h: uniform *const Hair,
+    dense: uniform tex3d<f32>,
+    smp: uniform sampler,
+    p: varying f32x3,
+    way: varying f32x3,
+    taps: uniform u32,
+    size: uniform f32,
+) -> varying f32
+{
+    let inv = f32x3(
+        1.0 / select(abs(way.x) < 1.0e-4, 1.0e-4, way.x),
+        1.0 / select(abs(way.y) < 1.0e-4, 1.0e-4, way.y),
+        1.0 / select(abs(way.z) < 1.0e-4, 1.0e-4, way.z),
+    );
+    let out = max((h.lo - p) * inv, (h.hi - p) * inv);
+    let far = max(min(out.x, min(out.y, out.z)), 0.0);
+    let cell: uniform f32 = (h.hi.x - h.lo.x) / f32(SIDE);
+    var sum: varying f32 = 0.0;
+    // (the voxel it is in is not all in front of it)
+    let near = min(cell * 0.7, far);
+    var from = near;
+    for (k in 0..taps)
+    {
+        let e: uniform f32 = f32(k + 1) / f32(taps);
+        let to = near + (far - near) * e * e;
+        let q = p + way * ((from + to) * 0.5);
+        sum += sample_lod(dense, smp, volume_uv(h, q), 0.0) * (to - from);
+        from = to;
+    }
+    return sum * size;
+}
+
+pub kernel dim(
+    f: *const Frame,
+    l: *const data.LightingHeader,
+    lights: *const data.Light,
+    lists: *const Lists,
+    dense: tex3d<f32>,
+    smp: sampler,
+    dim_to: rwtex3d<f32x4>,
+    open_to: rwtex3d<f32x4>,
+    which: u32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= VOXELS) { return; }
+    let h = &f.hairs[which];
+    let row = &lists.rows[which];
+    let v = voxel_of(i);
+    let p = h.lo
+        + (h.hi - h.lo) * ((f32x3(f32(v.x), f32(v.y), f32(v.z)) + 0.5) * (1.0 / f32(SIDE)));
+    let size: uniform f32 = row.at.w;
+    // Nothing reads a voxel that has no hair in or beside it.
+    var near = 0.0;
+    let cell: uniform f32x3 = (h.hi - h.lo) * (1.0 / f32(SIDE));
+    for (k in 0..u32(8))
+    {
+        let to: uniform f32x3 = f32x3(
+            select((k & 1) != 0, 0.9, -0.9),
+            select((k & 2) != 0, 0.9, -0.9),
+            select((k & 4) != 0, 0.9, -0.9),
+        );
+        near += sample_lod(dense, smp, volume_uv(h, p + cell * to), 0.0);
+    }
+    if (near <= 0.0) { return; }
+    var o = f32x4(0.0);
+    o.x = met(h, dense, smp, p, unrotate(row.turn, l.sun_dir.xyz), FAR_TAPS, size);
+    let eye = into_local(row, l.camera.xyz) - p;
+    o.w = met(h, dense, smp, p, eye / max(length(eye), 1.0e-5), FAR_TAPS, size);
+    for (k in 0..KEYS)
+    {
+        let key: uniform u32 = select(k == 0, row.keys.x, row.keys.y);
+        if (key != NONE)
+        {
+            let at = into_local(row, slice(lights, data.MAX_LIGHTS)[key].pos_radius.xyz);
+            let to = at - p;
+            let m = met(h, dense, smp, p, to / max(length(to), 1.0e-5), FAR_TAPS, size);
+            if (k == 0) { o.y = m; } else { o.z = m; }
+        }
+    }
+    // The sky: a few ways all around, and the head in the way of some.
+    var sum = f32x4(0.0);
+    for (k in 0..SKY_WAYS)
+    {
+        let y: uniform f32 = 1.0 - 2.0 * (f32(k) + 0.5) / f32(SKY_WAYS);
+        let a: uniform f32 = f32(k) * 2.39996323;
+        let c: uniform f32 = sqrt(max(1.0 - y * y, 0.0));
+        let way: uniform f32x3 = f32x3(c * cos(a), y, c * sin(a));
+        let b = p - h.head.xyz;
+        let along = dot(b, way);
+        let r = h.head.w * 0.93;
+        let under = along < 0.0 && dot(b, b) - along * along < r * r;
+        let free = select(under, 0.0, exp(-0.7 * met(h, dense, smp, p, way, SKY_TAPS, size)));
+        sum += f32x4(way * free, free);
+    }
+    let bent = data.rotate(row.turn, sum.xyz / max(sum.w, 1.0e-3));
+    let to = u32x3(v.x, v.y, v.z + h.slot * SIDE);
+    store(dim_to, to, o);
+    store(open_to, to, f32x4(bent, sum.w * (1.0 / f32(SKY_WAYS))));
+}
