@@ -156,7 +156,7 @@ or Frame Selection. Add Child and the Hierarchy's + open the Add menu under the
 selection (a sun stays at the root). Right-click empty space in either view to
 add at the root. Escape dismisses the menu. A floating bar in the viewport's top left holds
 Move/Rotate/Scale (W/E/R, Space for the next), World/Local, snapping (0.5 units, 15
-degrees, 0.1 scale) and the fly speed; the keys are the viewport's while the mouse is
+degrees, 0.1 scale) and the fly speed in meters a second (a menu; opening a scene sets it by the scene's size); the keys are the viewport's while the mouse is
 over it or it was clicked last, and not while typing or flying. In play mode the
 viewport is framed in orange and editing waits: saving, adding, undo, duplicate,
 delete, the gizmo, drops and the Inspector (`--play` starts in play mode). Start
@@ -282,7 +282,8 @@ duplicate or delete is one undo step.
 | Input | Action |
 |---|---|
 | `RMB` click (viewport or Hierarchy) | Entity commands or Add at the root |
-| `RMB` + drag + `W/A/S/D/Q/E` (+ `Shift`) | Fly camera |
+| `RMB` + drag + `W/A/S/D/Q/E` (+ `Shift`) | Fly camera (4 times as fast, up to 16 times the longer `Shift` is held) |
+| Scroll wheel while flying | Fly faster or slower |
 | `Alt` + `LMB` drag | Orbit around target |
 | `MMB` drag | Pan camera |
 | Scroll wheel | Zoom |
@@ -291,6 +292,7 @@ duplicate or delete is one undo step.
 | `W` / `E` / `R` | Switch gizmo to Move / Rotate / Scale (when not flying) |
 | `Ctrl + Z` / `Ctrl + Y` | Undo / Redo |
 | `F` | Frame selection (or whole scene) |
+| `Shift + F`, or `RMB` click on an entity > **Go Here** | Fly to what is under the pointer, terrain too |
 | `Ctrl + A` | Select all matching entities |
 | `Ctrl + D` | Duplicate selection |
 | `Delete` | Delete selection |
