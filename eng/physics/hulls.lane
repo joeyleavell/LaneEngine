@@ -1,0 +1,1600 @@
+// eng.physics: convex hulls (eng/collision/hull.lane) against everything.
+//
+// Hulls differ in size, so the lanes do not each take a pair: they share one,
+// going along its faces, edges and corners 8 at a time. Two solids are tried
+// along all their faces' normals and all pairs of edges that could be the first
+// to meet (the arcs their faces' normals span cross: Gauss maps, after Dirk
+// Gregorius); then the face that parts them best is the reference, and the
+// other's is cut to it. As in manifold.lane there is no iteration to a tolerance:
+// the answer is a function of the inputs, the same at every lane count.
+//
+// A box or a triangle against a hull becomes a hull on the stack.
+
+import eng.collision;
+
+// ---------------------------------------------------------------------------
+// The world's hulls
+
+// Gives the world a hull for bodies to have as their shape: its number, or NONE
+// when there is no room (Desc.hulls). Like the level it is not part of what
+// save writes: a world restored has to have the same.
+pub fn add_hull(w: *World, h: *const collision.Hull) -> u32
+{
+    if (u64(w.hull_count) == len(w.hulls)) { return NONE; }
+    let k = w.hull_count;
+    w.hulls[k] = slice(h, 1)[0];
+    w.hull_count += 1;
+    put_rows(h, edge_rows(w, k));
+    return k;
+}
+
+fn edge_rows(w: *const World, k: u32) -> []Row
+{
+    return w.hull_edges[k * collision.HULL_EDGES * 2..(k + 1) * collision.HULL_EDGES * 2];
+}
+
+fn put_rows(h: *const collision.Hull, r: []Row)
+{
+    for (e in 0..h.edges)
+    {
+        put3(&r[e * 2], 0, f32x3(h.px[e], h.py[e], h.pz[e]));
+        put3(&r[e * 2], 4, f32x3(h.ux[e], h.uy[e], h.uz[e]));
+        put3(&r[e * 2 + 1], 0, f32x3(h.ax[e], h.ay[e], h.az[e]));
+        put3(&r[e * 2 + 1], 4, f32x3(h.bx[e], h.by[e], h.bz[e]));
+    }
+}
+
+// The shape of a body that is hull `k`. Its body's place is the hull's centre of
+// mass and its turn the hull's axes: see collision.Hull's centre and turn.
+pub fn hull(w: *const World, k: u32) -> Shape
+{
+    if (k >= w.hull_count) { return box(f32x3(0.5)); }
+    let h = &w.hulls[k];
+    return {
+        kind = .hull,
+        half = h.half,
+        radius = 0.0,
+        hull = k,
+        volume = h.volume,
+        inertia = h.inertia,
+    };
+}
+
+fn hull_of(w: *const World, i: u32) -> *const collision.Hull { return &w.hulls[w.body_hull[i]]; }
+
+// ---------------------------------------------------------------------------
+// Stand-ins, in the frame of the hull they meet
+
+// Hull b turned by q and moved by d.
+spmd fn stand_hull(
+    b: uniform *const collision.Hull,
+    q: uniform f32x4,
+    d: uniform f32x3,
+    o: uniform *collision.Hull,
+)
+{
+    let ax = turn(q, f32x3(1.0, 0.0, 0.0));
+    let ay = turn(q, f32x3(0.0, 1.0, 0.0));
+    let az = turn(q, f32x3(0.0, 0.0, 1.0));
+    o.points = b.points;
+    o.faces = b.faces;
+    o.edges = b.edges;
+    foreach (p in 0..b.points)
+    {
+        let x = b.x[p];
+        let y = b.y[p];
+        let z = b.z[p];
+        o.x[p] = ax.x * x + ay.x * y + az.x * z + d.x;
+        o.y[p] = ax.y * x + ay.y * y + az.y * z + d.y;
+        o.z[p] = ax.z * x + ay.z * y + az.z * z + d.z;
+    }
+    foreach (f in 0..b.faces)
+    {
+        let x = b.nx[f];
+        let y = b.ny[f];
+        let z = b.nz[f];
+        let nx = ax.x * x + ay.x * y + az.x * z;
+        let ny = ax.y * x + ay.y * y + az.y * z;
+        let nz = ax.z * x + ay.z * y + az.z * z;
+        o.nx[f] = nx;
+        o.ny[f] = ny;
+        o.nz[f] = nz;
+        o.off[f] = b.off[f] + nx * d.x + ny * d.y + nz * d.z;
+        o.first[f] = b.first[f];
+    }
+    o.first[b.faces] = b.first[b.faces];
+    foreach (k in 0..b.first[b.faces]) { o.corner[k] = b.corner[k]; }
+}
+
+// Edges on their own, in the frame the two solids are compared in.
+struct Edges
+{
+    count: u32,
+    px: [96]f32,
+    py: [96]f32,
+    pz: [96]f32,
+    ux: [96]f32,
+    uy: [96]f32,
+    uz: [96]f32,
+    ax: [96]f32,
+    ay: [96]f32,
+    az: [96]f32,
+    bx: [96]f32,
+    by: [96]f32,
+    bz: [96]f32,
+}
+
+// The edges of b, turned by q and moved by d, that reach as far as l1 along n1
+// and l2 along n2: those that can be where two solids meet.
+spmd fn near_edges(
+    b: uniform *const collision.Hull,
+    rows: uniform []const Row,
+    q: uniform f32x4,
+    d: uniform f32x3,
+    n1: uniform f32x3,
+    l1: uniform f32,
+    n2: uniform f32x3,
+    l2: uniform f32,
+    o: uniform *Edges,
+)
+{
+    // Which, in b's own frame.
+    var ids: uniform [96]u32 = undefined;
+    let a1 = unturn(q, n1);
+    let a2 = unturn(q, n2);
+    let t1 = l1 - dot(n1, d);
+    let t2 = l2 - dot(n2, d);
+    var count: uniform u32 = 0;
+    foreach (e in 0..b.edges)
+    {
+        let px = b.px[e];
+        let py = b.py[e];
+        let pz = b.pz[e];
+        let ux = b.ux[e];
+        let uy = b.uy[e];
+        let uz = b.uz[e];
+        let s1 = a1.x * px + a1.y * py + a1.z * pz + max(a1.x * ux + a1.y * uy + a1.z * uz, 0.0);
+        let s2 = a2.x * px + a2.y * py + a2.z * pz + max(a2.x * ux + a2.y * uy + a2.z * uz, 0.0);
+        let on = s1 >= t1 && s2 >= t2;
+        if (any(on))
+        {
+            let one = select(on, u32(1), u32(0));
+            let at = count + prefix_add(one);
+            if (on) { scatter(ids[..], at, e); }
+            count += reduce_add(one);
+        }
+    }
+    o.count = count;
+    let ax = turn(q, f32x3(1.0, 0.0, 0.0));
+    let ay = turn(q, f32x3(0.0, 1.0, 0.0));
+    let az = turn(q, f32x3(0.0, 0.0, 1.0));
+    for (first in 0..count step W)
+    {
+        var some: uniform Idx = undefined;
+        for (j in 0..W) { some.v[j] = ids[min(first + j, count - 1)]; }
+        foreach (j in 0..W)
+        {
+            let k = first + j;
+            let r0 = load8(rows, &some, 2, 0, j);
+            let r1 = load8(rows, &some, 2, 1, j);
+            let p = f32x3(r0.a, r0.b, r0.c);
+            let u = f32x3(r0.e, r0.f, r0.g);
+            let m = f32x3(r1.a, r1.b, r1.c);
+            let g = f32x3(r1.e, r1.f, r1.g);
+            o.px[k] = ax.x * p.x + ay.x * p.y + az.x * p.z + d.x;
+            o.py[k] = ax.y * p.x + ay.y * p.y + az.y * p.z + d.y;
+            o.pz[k] = ax.z * p.x + ay.z * p.y + az.z * p.z + d.z;
+            o.ux[k] = ax.x * u.x + ay.x * u.y + az.x * u.z;
+            o.uy[k] = ax.y * u.x + ay.y * u.y + az.y * u.z;
+            o.uz[k] = ax.z * u.x + ay.z * u.y + az.z * u.z;
+            o.ax[k] = ax.x * m.x + ay.x * m.y + az.x * m.z;
+            o.ay[k] = ax.y * m.x + ay.y * m.y + az.y * m.z;
+            o.az[k] = ax.z * m.x + ay.z * m.y + az.z * m.z;
+            o.bx[k] = ax.x * g.x + ay.x * g.y + az.x * g.z;
+            o.by[k] = ax.y * g.x + ay.y * g.y + az.y * g.z;
+            o.bz[k] = ax.z * g.x + ay.z * g.y + az.z * g.z;
+        }
+    }
+}
+
+fn stand_point(o: *collision.Hull, k: u32, p: f32x3)
+{
+    o.x[k] = p.x;
+    o.y[k] = p.y;
+    o.z[k] = p.z;
+}
+
+fn stand_face(o: *collision.Hull, k: u32, n: f32x3, off: f32)
+{
+    o.nx[k] = n.x;
+    o.ny[k] = n.y;
+    o.nz[k] = n.z;
+    o.off[k] = off;
+}
+
+fn put_edge(o: *Edges, k: u32, p: f32x3, u: f32x3, a: f32x3, b: f32x3)
+{
+    o.px[k] = p.x;
+    o.py[k] = p.y;
+    o.pz[k] = p.z;
+    o.ux[k] = u.x;
+    o.uy[k] = u.y;
+    o.uz[k] = u.z;
+    o.ax[k] = a.x;
+    o.ay[k] = a.y;
+    o.az[k] = a.z;
+    o.bx[k] = b.x;
+    o.by[k] = b.y;
+    o.bz[k] = b.z;
+}
+
+fn stand_edge(o: *collision.Hull, k: u32, p: f32x3, u: f32x3, a: f32x3, b: f32x3)
+{
+    o.px[k] = p.x;
+    o.py[k] = p.y;
+    o.pz[k] = p.z;
+    o.ux[k] = u.x;
+    o.uy[k] = u.y;
+    o.uz[k] = u.z;
+    o.ax[k] = a.x;
+    o.ay[k] = a.y;
+    o.az[k] = a.z;
+    o.bx[k] = b.x;
+    o.by[k] = b.y;
+    o.bz[k] = b.z;
+}
+
+// Corner k of a box: bit 0 is x, 1 is y, 2 is z.
+const BOX_RIM: [24]u32 = [1, 3, 7, 5, 0, 4, 6, 2, 2, 6, 7, 3, 0, 1, 5, 4, 4, 5, 7, 6, 0, 2, 3, 1];
+
+fn stand_box(half: f32x3, q: f32x4, d: f32x3, o: *collision.Hull)
+{
+    let ax: [3]f32x3 = [
+        turn(q, f32x3(1.0, 0.0, 0.0)),
+        turn(q, f32x3(0.0, 1.0, 0.0)),
+        turn(q, f32x3(0.0, 0.0, 1.0)),
+    ];
+    let h: [3]f32 = [half.x, half.y, half.z];
+    o.points = 8;
+    o.faces = 6;
+    o.edges = 12;
+    for (k in 0..u32(8))
+    {
+        let sx = select((k & 1) != 0, half.x, -half.x);
+        let sy = select((k & 2) != 0, half.y, -half.y);
+        let sz = select((k & 4) != 0, half.z, -half.z);
+        stand_point(o, k, d + ax[0] * sx + ax[1] * sy + ax[2] * sz);
+    }
+    for (f in 0..u32(6))
+    {
+        let n = select((f & 1) == 0, ax[f / 2], -ax[f / 2]);
+        stand_face(o, f, n, h[f / 2] + dot(n, d));
+        o.first[f] = f * 4;
+        for (k in 0..u32(4)) { o.corner[f * 4 + k] = BOX_RIM[f * 4 + k]; }
+    }
+    o.first[6] = 24;
+    for (i in 0..u32(3))
+    {
+        // Along axis i, between the faces of the next two.
+        let j = (i + 1) % 3;
+        let k = (i + 2) % 3;
+        for (s in 0..u32(4))
+        {
+            let sj = select((s & 1) == 0, f32(1.0), f32(-1.0));
+            let sk = select((s & 2) == 0, f32(1.0), f32(-1.0));
+            let u = ax[i] * (h[i] * 2.0 * sj * sk);
+            let mid = d + ax[j] * (h[j] * sj) + ax[k] * (h[k] * sk);
+            stand_edge(o, i * 4 + s, mid - u * 0.5, u, ax[j] * sj, ax[k] * sk);
+        }
+    }
+}
+
+// A triangle: two faces back to back.
+fn stand_triangle(a: f32x3, b: f32x3, c: f32x3, n: f32x3, o: *collision.Hull)
+{
+    o.points = 3;
+    o.faces = 2;
+    stand_point(o, 0, a);
+    stand_point(o, 1, b);
+    stand_point(o, 2, c);
+    stand_face(o, 0, n, dot(n, a));
+    stand_face(o, 1, -n, -dot(n, a));
+    o.first[0] = 0;
+    o.first[1] = 3;
+    o.first[2] = 6;
+    o.corner[0] = 0;
+    o.corner[1] = 1;
+    o.corner[2] = 2;
+    o.corner[3] = 0;
+    o.corner[4] = 2;
+    o.corner[5] = 1;
+}
+
+// ---------------------------------------------------------------------------
+// The axes
+
+// The face of `a` that parts it best from `b`, and how far; of equals the first.
+// A ball of radius r about c is in b: what a face could part them by at the most,
+// which spares most faces the look at every point.
+spmd fn best_face(
+    a: uniform *const collision.Hull,
+    b: uniform *const collision.Hull,
+    c: uniform f32x3,
+    r: uniform f32,
+) -> uniform (f32, u32)
+{
+    var room: uniform [64]f32 = undefined;
+    let most = room[..];
+    var top: uniform f32 = -NO_POINT;
+    var who: uniform u32 = 0;
+    foreach (f in 0..a.faces)
+    {
+        let s = a.nx[f] * c.x + a.ny[f] * c.y + a.nz[f] * c.z - a.off[f] - r;
+        most[f] = s;
+        let m = reduce_max(s);
+        if (m > top)
+        {
+            top = m;
+            who = reduce_min(select(s == m, f, NONE));
+        }
+    }
+    let n = b.points;
+    var low: uniform f32 = NO_POINT;
+    let x0 = a.nx[who];
+    let y0 = a.ny[who];
+    let z0 = a.nz[who];
+    foreach (p in 0..n)
+    {
+        low = min(low, reduce_min(x0 * b.x[p] + y0 * b.y[p] + z0 * b.z[p]));
+    }
+    var best: uniform f32 = low - a.off[who];
+    // Those that could still be better (or as good: the first is to be found).
+    let slack = 1.0e-5 * (1.0 + abs(best));
+    foreach (f in 0..a.faces)
+    {
+        if (any(most[f] >= best - slack))
+        {
+            let x = a.nx[f];
+            let y = a.ny[f];
+            let z = a.nz[f];
+            var least: varying f32 = NO_POINT;
+            for (p in 0..n) { least = min(least, x * b.x[p] + y * b.y[p] + z * b.z[p]); }
+            let s = least - a.off[f];
+            let m = reduce_max(s);
+            if (m >= best)
+            {
+                let first = reduce_min(select(s == m, f, NONE));
+                who = select(m > best || first < who, first, who);
+                best = m;
+            }
+        }
+    }
+    return (best, who);
+}
+
+// How far h reaches along n.
+spmd fn reach_of(h: uniform *const collision.Hull, n: uniform f32x3) -> uniform f32
+{
+    var most: uniform f32 = -NO_POINT;
+    foreach (p in 0..h.points)
+    {
+        most = max(most, reduce_max(h.x[p] * n.x + h.y[p] * n.y + h.z[p] * n.z));
+    }
+    return most;
+}
+
+struct EdgeAxis
+{
+    s: f32,
+    a: u32,
+    b: u32,
+    n: f32x3,   // from a to b
+}
+
+// The two edges whose common normal parts a from b best. Stops at the first that
+// parts them by more than `enough`.
+spmd fn best_edges(
+    a: uniform *const Edges,
+    b: uniform *const Edges,
+    enough: uniform f32,
+) -> uniform EdgeAxis
+{
+    var got: uniform EdgeAxis = { s = -NO_POINT, a = 0, b = 0, n = f32x3(0.0) };
+    for (i in 0..a.count)
+    {
+        let ux = a.ux[i];
+        let uy = a.uy[i];
+        let uz = a.uz[i];
+        let ax = a.ax[i];
+        let ay = a.ay[i];
+        let az = a.az[i];
+        let bx = a.bx[i];
+        let by = a.by[i];
+        let bz = a.bz[i];
+        let px = a.px[i];
+        let py = a.py[i];
+        let pz = a.pz[i];
+        let u2 = ux * ux + uy * uy + uz * uz;
+        foreach (e in 0..b.count)
+        {
+            // b's normals seen from a, that is, turned round: do the arcs cross?
+            let c0 = b.ax[e] * ux + b.ay[e] * uy + b.az[e] * uz;
+            let c1 = b.bx[e] * ux + b.by[e] * uy + b.bz[e] * uz;
+            let vx = b.ux[e];
+            let vy = b.uy[e];
+            let vz = b.uz[e];
+            let d0 = ax * vx + ay * vy + az * vz;
+            let d1 = bx * vx + by * vy + bz * vz;
+            let on = c0 * c1 < 0.0 && d0 * d1 < 0.0 && c0 * d1 < 0.0;
+            if (any(on))
+            {
+                let x = uy * vz - uz * vy;
+                let y = uz * vx - ux * vz;
+                let z = ux * vy - uy * vx;
+                let l2 = x * x + y * y + z * z;
+                let v2 = vx * vx + vy * vy + vz * vz;
+                let skew = on && l2 > 1.0e-3 * u2 * v2;
+                // Out of a and into b. (A triangle's own two normals cancel.)
+                let out = x * (ax + bx - b.ax[e] - b.bx[e])
+                    + y * (ay + by - b.ay[e] - b.by[e])
+                    + z * (az + bz - b.az[e] - b.bz[e]);
+                let k = select(out < 0.0, -1.0, 1.0) / sqrt(max(l2, 1.0e-20));
+                let s = select(
+                    skew,
+                    (x * (b.px[e] - px) + y * (b.py[e] - py) + z * (b.pz[e] - pz)) * k,
+                    -NO_POINT,
+                );
+                let m = reduce_max(s);
+                if (m > got.s)
+                {
+                    let at = reduce_min(select(s == m, e, NONE));
+                    let mine = e == at;
+                    got.s = m;
+                    got.a = i;
+                    got.b = at;
+                    got.n = f32x3(
+                        reduce_add(select(mine, x * k, 0.0)),
+                        reduce_add(select(mine, y * k, 0.0)),
+                        reduce_add(select(mine, z * k, 0.0)),
+                    );
+                }
+            }
+        }
+        if (got.s > enough) { break; }
+    }
+    return got;
+}
+
+// ---------------------------------------------------------------------------
+// Faces
+
+// Contact candidates over a reference face, in its axes: z above it, NO_POINT
+// for none.
+struct Cut
+{
+    count: u32,
+    x: [128]f32,
+    y: [128]f32,
+    z: [128]f32,
+    origin: f32x3,
+    u: f32x3,
+    v: f32x3,
+    n: f32x3,
+}
+
+// The face of h that looks most against n.
+spmd fn facing_face(h: uniform *const collision.Hull, n: uniform f32x3) -> uniform u32
+{
+    var best: uniform f32 = NO_POINT;
+    var who: uniform u32 = 0;
+    foreach (f in 0..h.faces)
+    {
+        let c = h.nx[f] * n.x + h.ny[f] * n.y + h.nz[f] * n.z;
+        let m = reduce_min(c);
+        if (m < best)
+        {
+            best = m;
+            who = reduce_min(select(c == m, f, NONE));
+        }
+    }
+    return who;
+}
+
+fn solid_point(h: *const collision.Hull, k: u32) -> f32x3
+{
+    return f32x3(h.x[k], h.y[k], h.z[k]);
+}
+
+// The rim of face f of h in the axes of c.
+fn rim_in(h: *const collision.Hull, f: u32, c: *const Cut, x: []f32, y: []f32, z: []f32) -> u32
+{
+    let first = h.first[f];
+    let n = min(h.first[f + 1] - first, u32(32));
+    for (k in 0..n)
+    {
+        let p = solid_point(h, h.corner[first + k]) - c.origin;
+        x[k] = dot(p, c.u);
+        y[k] = dot(p, c.v);
+        z[k] = dot(p, c.n);
+    }
+    x[n] = x[0];
+    y[n] = y[0];
+    z[n] = z[0];
+    return n;
+}
+
+// Face g of i cut to face f of r.
+spmd fn cut_faces(
+    r: uniform *const collision.Hull,
+    f: uniform u32,
+    i: uniform *const collision.Hull,
+    g: uniform u32,
+    margin: uniform f32,
+    c: uniform *Cut,
+)
+{
+    c.n = f32x3(r.nx[f], r.ny[f], r.nz[f]);
+    let p0 = solid_point(r, r.corner[r.first[f]]);
+    let p1 = solid_point(r, r.corner[r.first[f] + 1]);
+    // On the face's plane, under its first corner.
+    c.origin = p0 + c.n * (r.off[f] - dot(c.n, p0));
+    let along = p1 - p0 - c.n * dot(c.n, p1 - p0);
+    c.u = along / sqrt(max(dot(along, along), 1.0e-20));
+    c.v = cross(c.n, c.u);
+    var rx: uniform [40]f32 = undefined;
+    var ry: uniform [40]f32 = undefined;
+    var rz: uniform [40]f32 = undefined;
+    var ix: uniform [40]f32 = undefined;
+    var iy: uniform [40]f32 = undefined;
+    var iz: uniform [40]f32 = undefined;
+    let nr = rim_in(r, f, c, rx[..], ry[..], rz[..]);
+    let ni = rim_in(i, g, c, ix[..], iy[..], iz[..]);
+    c.count = ni * 2 + nr;
+    // i's edges, cut by every side of r's face (inside is to the left).
+    foreach (k in 0..ni)
+    {
+        let ox = ix[k];
+        let oy = iy[k];
+        let oz = iz[k];
+        let gx = ix[k + 1] - ox;
+        let gy = iy[k + 1] - oy;
+        let gz = iz[k + 1] - oz;
+        var t0: varying f32 = 0.0;
+        var t1: varying f32 = 1.0;
+        for (s in 0..nr)
+        {
+            let ex = rx[s + 1] - rx[s];
+            let ey = ry[s + 1] - ry[s];
+            let el = sqrt(ex * ex + ey * ey);
+            let side = ex * (oy - ry[s]) - ey * (ox - rx[s]);
+            let rate = ex * gy - ey * gx;
+            let level = abs(rate) < 1.0e-6 * el;
+            let t = -side / select(level, 1.0, rate);
+            t0 = select(!level && rate > 0.0, max(t0, t), t0);
+            t1 = select(!level && rate < 0.0, min(t1, t), t1);
+            t1 = select(level && side < -1.0e-5 * el, -1.0, t1);
+        }
+        let on = t0 <= t1;
+        let z0 = oz + gz * t0;
+        let z1 = oz + gz * t1;
+        c.x[k] = ox + gx * t0;
+        c.y[k] = oy + gy * t0;
+        c.z[k] = select(on && z0 <= margin, z0, NO_POINT);
+        c.x[ni + k] = ox + gx * t1;
+        c.y[ni + k] = oy + gy * t1;
+        c.z[ni + k] = select(on && t1 < 1.0 && t1 > t0 && z1 <= margin, z1, NO_POINT);
+    }
+    // r's corners over i's face, which runs the other way round.
+    let m = f32x3(i.nx[g], i.ny[g], i.nz[g]);
+    let mu = dot(m, c.u);
+    let mv = dot(m, c.v);
+    let mn = dot(m, c.n);
+    let faces = mn < -1.0e-3;
+    foreach (k in 0..nr)
+    {
+        let x = rx[k];
+        let y = ry[k];
+        var on: varying bool = faces;
+        for (s in 0..ni)
+        {
+            let ex = ix[s + 1] - ix[s];
+            let ey = iy[s + 1] - iy[s];
+            on = on && ex * (y - iy[s]) - ey * (x - ix[s]) < -1.0e-5 * sqrt(ex * ex + ey * ey);
+        }
+        let z = iz[0] - (mu * (x - ix[0]) + mv * (y - iy[0])) / select(faces, mn, -1.0);
+        c.x[ni * 2 + k] = x;
+        c.y[ni * 2 + k] = y;
+        c.z[ni * 2 + k] = select(on && z <= margin, z, NO_POINT);
+    }
+}
+
+struct Four
+{
+    count: u32,
+    at: [4]u32,
+}
+
+// The best scoring candidate, if it scores more than `least`.
+spmd fn best_of(
+    c: uniform *const Cut,
+    comptime pass: u32,
+    a: uniform f32x4,
+    b: uniform f32x4,
+    d: uniform f32x4,
+    least: uniform f32,
+) -> uniform (f32, u32)
+{
+    var best: uniform f32 = least;
+    var who: uniform u32 = NONE;
+    foreach (k in 0..c.count)
+    {
+        let x = c.x[k];
+        let y = c.y[k];
+        let z = c.z[k];
+        var score: varying f32 = 0.0;
+        comptime if (pass == 0) { score = 0.01 * (x + 0.37 * y) - z; }
+        comptime if (pass == 1)
+        {
+            let dx = x - a.x;
+            let dy = y - a.y;
+            score = dx * dx + dy * dy;
+        }
+        comptime if (pass == 2) { score = abs(b.x * (y - a.y) - b.y * (x - a.x)); }
+        comptime if (pass == 3)
+        {
+            // Outside a side: a, b, d are (point, the side's outward normal).
+            let s0 = a.z * (x - a.x) + a.w * (y - a.y);
+            let s1 = b.z * (x - b.x) + b.w * (y - b.y);
+            let s2 = d.z * (x - d.x) + d.w * (y - d.y);
+            score = max(max(s0, s1), s2);
+        }
+        let s = select(z != NO_POINT, score, -NO_POINT);
+        let m = reduce_max(s);
+        if (m > best)
+        {
+            best = m;
+            who = reduce_min(select(s == m, k, NONE));
+        }
+    }
+    return (best, who);
+}
+
+// As four_of in manifold.lane: the deepest, the farthest from it, then the two
+// that add the most area.
+fn four_best(c: *const Cut) -> Four
+{
+    var f = Four{ count = 0, at = [0, 0, 0, 0] };
+    let none = f32x4(0.0);
+    let (_, i0) = best_of(c, 0, none, none, none, -NO_POINT * 0.5);
+    if (i0 == NONE) { return f; }
+    f.at[0] = i0;
+    f.count = 1;
+    let p0 = f32x4(c.x[i0], c.y[i0], 0.0, 0.0);
+    let (far, i1) = best_of(c, 1, p0, none, none, 1.0e-6);
+    if (i1 == NONE) { return f; }
+    f.at[1] = i1;
+    f.count = 2;
+    let ex = c.x[i1] - p0.x;
+    let ey = c.y[i1] - p0.y;
+    let (_, i2) = best_of(c, 2, p0, f32x4(ex, ey, 0.0, 0.0), none, far * 0.01);
+    if (i2 == NONE) { return f; }
+    f.at[2] = i2;
+    f.count = 3;
+    let area = ex * (c.y[i2] - p0.y) - ey * (c.x[i2] - p0.x);
+    let k = select(area < 0.0, f32(-1.0), f32(1.0));
+    let x1 = c.x[i1];
+    let y1 = c.y[i1];
+    let x2 = c.x[i2];
+    let y2 = c.y[i2];
+    let (_, i3) = best_of(
+        c,
+        3,
+        f32x4(p0.x, p0.y, ey * k, -ex * k),
+        f32x4(x1, y1, (y2 - y1) * k, -(x2 - x1) * k),
+        f32x4(x2, y2, (p0.y - y2) * k, -(p0.x - x2) * k),
+        far * 0.01,
+    );
+    if (i3 == NONE) { return f; }
+    f.at[3] = i3;
+    f.count = 4;
+    return f;
+}
+
+fn no_contact() -> Manifold
+{
+    return {
+        n = f32x3(0.0, 1.0, 0.0),
+        p = [f32x3(0.0), f32x3(0.0), f32x3(0.0), f32x3(0.0)],
+        s = [NO_POINT, NO_POINT, NO_POINT, NO_POINT],
+    };
+}
+
+// The contact of face f of r with what of i looks at it. `s`: how far apart the
+// face's axis says they are, for when nothing of i is over it.
+fn face_contact(
+    r: *const collision.Hull,
+    f: u32,
+    i: *const collision.Hull,
+    s: f32,
+    margin: f32,
+) -> Manifold
+{
+    var c: Cut = undefined;
+    let n = f32x3(r.nx[f], r.ny[f], r.nz[f]);
+    cut_faces(r, f, i, facing_face(i, n), margin, &c);
+    let four = four_best(&c);
+    var m = no_contact();
+    m.n = n;
+    for (k in 0..four.count)
+    {
+        let q = four.at[k];
+        m.p[k] = c.origin + c.u * c.x[q] + c.v * c.y[q] + n * (c.z[q] * 0.5);
+        m.s[k] = c.z[q];
+    }
+    if (four.count == 0 && s <= margin)
+    {
+        // Its corner nearest the face.
+        var low: f32 = NO_POINT;
+        for (k in 0..i.points)
+        {
+            let d = dot(n, solid_point(i, k));
+            if (d < low)
+            {
+                low = d;
+                m.p[0] = solid_point(i, k);
+            }
+        }
+        m.p[0] -= n * (s * 0.5);
+        m.s[0] = s;
+    }
+    return m;
+}
+
+// Where edge ea of a and edge eb of b come nearest each other.
+fn edge_contact(a: *const Edges, b: *const Edges, e: EdgeAxis) -> Manifold
+{
+    let pa = f32x3(a.px[e.a], a.py[e.a], a.pz[e.a]);
+    let ua = f32x3(a.ux[e.a], a.uy[e.a], a.uz[e.a]);
+    let pb = f32x3(b.px[e.b], b.py[e.b], b.pz[e.b]);
+    let ub = f32x3(b.ux[e.b], b.uy[e.b], b.uz[e.b]);
+    let w = pb - pa;
+    let aa = dot(ua, ua);
+    let bb = dot(ub, ub);
+    let ab = dot(ua, ub);
+    let wa = dot(w, ua);
+    let wb = dot(w, ub);
+    let id = 1.0 / max(aa * bb - ab * ab, 1.0e-20);
+    let s = clamp((wa * bb - ab * wb) * id, 0.0, 1.0);
+    let t = clamp((ab * wa - wb * aa) * id, 0.0, 1.0);
+    var m = no_contact();
+    m.n = e.n;
+    m.p[0] = (pa + ua * s + pb + ub * t) * 0.5;
+    m.s[0] = e.s;
+    return m;
+}
+
+fn flipped(m: Manifold) -> Manifold
+{
+    var o = m;
+    o.n = -m.n;
+    return o;
+}
+
+// How much farther than any face an edge pair must part two solids to be it,
+// and B's face than A's: choices that hold still.
+const EDGE_WINS: f32 = 0.005;
+const FACE_WINS: f32 = 0.002;
+
+const UPRIGHT: f32x4 = f32x4(0.0, 0.0, 0.0, 1.0);
+
+// Two solids in one frame, a's; `src`, turned by q and moved by d, is b with its
+// edges.
+//
+// Of two that are a depth D into each other the edges that part them best pass
+// within D: a's reaches b, and b's a. So only edges that near the faces found are
+// tried, which of a rock's 90 leaves a dozen.
+fn solid_solid(
+    a: *const collision.Hull,
+    b: *const collision.Hull,
+    src: *const collision.Hull,
+    ra: []const Row,
+    rb: []const Row,
+    q: f32x4,
+    d: f32x3,
+    at: f32x3,    // b's centre,
+    inner: f32,   // and how large a ball about it is in b
+    margin: f32,
+) -> Manifold
+{
+    let (sa, fa) = best_face(a, b, at, inner);
+    var m = no_contact();
+    let na = f32x3(a.nx[fa], a.ny[fa], a.nz[fa]);
+    m.n = na;
+    if (sa > margin) { return m; }
+    let (sb, fb) = best_face(b, a, f32x3(0.0), a.inner);
+    let nb = f32x3(b.nx[fb], b.ny[fb], b.nz[fb]);
+    if (sb > margin)
+    {
+        m.n = -nb;
+        return m;
+    }
+    let use_b = sb > sa + FACE_WINS;
+    let face = select(use_b, sb, sa);
+    let reach = max(-max(sa, sb), 0.0) + margin;
+    var ea: Edges = undefined;
+    var eb: Edges = undefined;
+    let none = f32x3(0.0);
+    near_edges(a, ra, UPRIGHT, none, na, a.off[fa] + sa - reach, -nb, -b.off[fb] - reach, &ea);
+    near_edges(src, rb, q, d, -na, -a.off[fa] - reach, nb, b.off[fb] + sb - reach, &eb);
+    let e = best_edges(&ea, &eb, margin);
+    if (e.s > margin)
+    {
+        m.n = e.n;
+        return m;
+    }
+    if (e.s > face + EDGE_WINS) { return edge_contact(&ea, &eb, e); }
+    if (use_b) { return flipped(face_contact(b, fb, a, sb, margin)); }
+    return face_contact(a, fa, b, sa, margin);
+}
+
+// straighten (manifold.lane) for one triangle.
+spmd fn is_inner(
+    t: uniform Tri,
+    face: uniform f32x3,
+    n: uniform f32x3,
+    p: uniform f32x3,
+) -> uniform bool
+{
+    return any(straighten(t, face, n, p));
+}
+
+// Hull a against a triangle, in the hull's frame. sa: how far a's face fa parts
+// them, its best.
+fn hull_triangle(
+    a: *const collision.Hull,
+    rows: []const Row,
+    t: Tri,
+    sa: f32,
+    fa: u32,
+    margin: f32,
+) -> Manifold
+{
+    let g = cross(t.b - t.a, t.c - t.a);
+    let l = sqrt(dot(g, g));
+    if (!(l > 1.0e-12)) { return no_contact(); }
+    let nn = g / l;
+    // The side the hull's centre is on: `face` looks from it to the triangle.
+    let height = dot(nn, t.a);
+    let face = nn * select(height < 0.0, f32(-1.0), f32(1.0));
+    let sf = abs(height) - reach_of(a, face);
+    if (sf > margin) { return no_contact(); }
+    var b: collision.Hull = undefined;
+    stand_triangle(t.a, t.b, t.c, nn, &b);
+    let na = f32x3(a.nx[fa], a.ny[fa], a.nz[fa]);
+    let reach = max(-max(sa, sf), 0.0) + margin;
+    var et: Edges = undefined;
+    et.count = 3;
+    put_edge(&et, 0, t.a, t.b - t.a, nn, -nn);
+    put_edge(&et, 1, t.b, t.c - t.b, nn, -nn);
+    put_edge(&et, 2, t.c, t.a - t.c, nn, -nn);
+    var ea: Edges = undefined;
+    near_edges(
+        a,
+        rows,
+        UPRIGHT,
+        f32x3(0.0),
+        na,
+        a.off[fa] + sa - reach,
+        face,
+        abs(height) - reach,
+        &ea,
+    );
+    // From the triangle, whose edges are few.
+    var e = best_edges(&et, &ea, margin);
+    if (e.s > margin) { return no_contact(); }
+    e = { s = e.s, a = e.b, b = e.a, n = -e.n };
+    // The triangle's face, unless something is clearly better and may be.
+    let da = dot(na, t.a);
+    let db = dot(na, t.b);
+    let dc = dot(na, t.c);
+    let low = min(min(da, db), dc) + 0.002;
+    let wa = select(da <= low, f32(1.0), f32(0.0));
+    let wb = select(db <= low, f32(1.0), f32(0.0));
+    let wc = select(dc <= low, f32(1.0), f32(0.0));
+    let at = (t.a * wa + t.b * wb + t.c * wc) / (wa + wb + wc);
+    let use_a = sa > sf + FACE_WINS && dot(na, face) > 0.0 && !is_inner(t, face, na, at);
+    let best = select(use_a, sa, sf);
+    if (e.s > best + EDGE_WINS && dot(e.n, face) > 0.0)
+    {
+        let mid = f32x3(et.px[e.b], et.py[e.b], et.pz[e.b])
+            + f32x3(et.ux[e.b], et.uy[e.b], et.uz[e.b]) * 0.5;
+        if (!is_inner(t, face, e.n, mid)) { return edge_contact(&ea, &et, e); }
+    }
+    if (use_a) { return face_contact(a, fa, &b, sa, margin); }
+    // Of its two sides the one that looks at the hull.
+    let side = select(height < 0.0, u32(0), u32(1));
+    let m = face_contact(&b, side, a, NO_POINT, margin);
+    if (m.s[0] != NO_POINT) { return flipped(m); }
+    // The hull's face there is all beside the triangle: the triangle over it, then.
+    let g1 = facing_face(a, -face);
+    let slope = dot(face, f32x3(a.nx[g1], a.ny[g1], a.nz[g1]));
+    var o = face_contact(a, g1, &b, NO_POINT, margin);
+    o.n = face;
+    for (k in 0..POINTS)
+    {
+        if (o.s[k] != NO_POINT) { o.s[k] = o.s[k] * max(slope, 0.0); }
+    }
+    return o;
+}
+
+// ---------------------------------------------------------------------------
+// Spheres, capsules and what is cast
+
+// A segment c - u..c + u (a point: u 0) and a hull, in the hull's frame.
+struct Gap
+{
+    s: f32,        // how far apart; negative: how deep
+    n: f32x3,      // from the hull to the segment
+    core: f32x3,   // the segment's point there
+    face: u32,     // the face that parts them best
+}
+
+spmd fn hull_gap(
+    h: uniform *const collision.Hull,
+    c: uniform f32x3,
+    u: uniform f32x3,
+) -> uniform Gap
+{
+    let long = dot(u, u) > 0.0;
+    var g: uniform Gap = { s = -NO_POINT, n = f32x3(0.0, 1.0, 0.0), core = c, face = 0 };
+    foreach (f in 0..h.faces)
+    {
+        let s = h.nx[f] * c.x
+            + h.ny[f] * c.y
+            + h.nz[f] * c.z
+            - abs(h.nx[f] * u.x + h.ny[f] * u.y + h.nz[f] * u.z)
+            - h.off[f];
+        let m = reduce_max(s);
+        if (m > g.s)
+        {
+            g.s = m;
+            g.face = reduce_min(select(s == m, f, NONE));
+        }
+    }
+    let nf = f32x3(h.nx[g.face], h.ny[g.face], h.nz[g.face]);
+    g.n = nf;
+    if (long && g.s <= 1.0e-5)
+    {
+        // Through it, or past an edge: the axes of its edges with the segment.
+        let least = g.s + 0.001;
+        var best: uniform f32 = least;
+        foreach (e in 0..h.edges)
+        {
+            let d0 = h.ax[e] * u.x + h.ay[e] * u.y + h.az[e] * u.z;
+            let d1 = h.bx[e] * u.x + h.by[e] * u.y + h.bz[e] * u.z;
+            let x = h.uy[e] * u.z - h.uz[e] * u.y;
+            let y = h.uz[e] * u.x - h.ux[e] * u.z;
+            let z = h.ux[e] * u.y - h.uy[e] * u.x;
+            let l2 = x * x + y * y + z * z;
+            let e2 = h.ux[e] * h.ux[e] + h.uy[e] * h.uy[e] + h.uz[e] * h.uz[e];
+            let out = x * (h.ax[e] + h.bx[e]) + y * (h.ay[e] + h.by[e]) + z * (h.az[e] + h.bz[e]);
+            let k = select(out < 0.0, -1.0, 1.0) / sqrt(max(l2, 1.0e-20));
+            let on = d0 * d1 < 0.0 && l2 > 1.0e-4 * e2 * dot(u, u);
+            let s = select(
+                on,
+                (x * (c.x - h.px[e]) + y * (c.y - h.py[e]) + z * (c.z - h.pz[e])) * k,
+                -NO_POINT,
+            );
+            let m = reduce_max(s);
+            if (m > best)
+            {
+                best = m;
+                let mine = e == reduce_min(select(s == m, e, NONE));
+                g.n = f32x3(
+                    reduce_add(select(mine, x * k, 0.0)),
+                    reduce_add(select(mine, y * k, 0.0)),
+                    reduce_add(select(mine, z * k, 0.0)),
+                );
+            }
+        }
+        if (best > least) { g.s = best; }
+    }
+    // The end that is deeper along the normal.
+    let lean = dot(g.n, u);
+    g.core = c + u * clamp(-lean * 1.0e6, -1.0, 1.0);
+    if (g.s <= 1.0e-5) { return g; }
+    // Apart. Over the face, that is the distance; else some edge is nearest.
+    let first = h.first[g.face];
+    let n = h.first[g.face + 1] - first;
+    var over: uniform bool = dot(g.n, nf) == 1.0
+        || (g.n.x == nf.x && g.n.y == nf.y && g.n.z == nf.z);
+    for (k in 0..n)
+    {
+        let a = solid_point(h, h.corner[first + k]);
+        let b = solid_point(h, h.corner[first + select(k + 1 == n, u32(0), k + 1)]);
+        if (dot(cross(nf, b - a), g.core - a) < 0.0) { over = false; }
+    }
+    if (over) { return g; }
+    let uu = dot(u, u);
+    var near: uniform f32 = 3.0e38;
+    var off: uniform f32x3 = g.n;
+    foreach (e in 0..h.edges)
+    {
+        // The nearest points c + s u and p + t v.
+        let p = f32x3(h.px[e], h.py[e], h.pz[e]);
+        let v = f32x3(h.ux[e], h.uy[e], h.uz[e]);
+        let w = p - c;
+        let vv = max(dot(v, v), 1.0e-20);
+        let uv = dot(v, u);
+        let wu = dot(w, u);
+        let wv = dot(w, v);
+        let den = uu * vv - uv * uv;
+        let skew = den > 1.0e-5 * uu * vv && uu > 0.0;
+        var s = select(skew, clamp((wu * vv - uv * wv) / select(skew, den, 1.0), -1.0, 1.0), 0.0);
+        let t = clamp((s * uv - wv) / vv, 0.0, 1.0);
+        s = select(uu > 0.0, clamp((t * uv + wu) / max(uu, 1.0e-20), -1.0, 1.0), 0.0);
+        let q = c + u * s;
+        let o = q - (p + v * t);
+        let d2 = dot(o, o);
+        let m = reduce_min(d2);
+        if (m < near)
+        {
+            near = m;
+            let mine = e == reduce_min(select(d2 == m, e, NONE));
+            off = f32x3(
+                reduce_add(select(mine, o.x, 0.0)),
+                reduce_add(select(mine, o.y, 0.0)),
+                reduce_add(select(mine, o.z, 0.0)),
+            );
+            g.core = f32x3(
+                reduce_add(select(mine, q.x, 0.0)),
+                reduce_add(select(mine, q.y, 0.0)),
+                reduce_add(select(mine, q.z, 0.0)),
+            );
+        }
+    }
+    let l = sqrt(near);
+    if (l > 1.0e-5)
+    {
+        g.s = l;
+        g.n = off / l;
+    }
+    return g;
+}
+
+// A sphere or capsule (centre c, segment u each way, radius r) against a hull, in
+// the hull's frame and about its centre; the normal from the hull.
+fn round_hull(h: *const collision.Hull, c: f32x3, u: f32x3, r: f32, margin: f32) -> Manifold
+{
+    let g = hull_gap(h, c, u);
+    var m = no_contact();
+    m.n = g.n;
+    let s = g.s - r;
+    if (s > margin) { return m; }
+    m.p[0] = g.core - g.n * (r + s * 0.5);
+    m.s[0] = s;
+    let nf = f32x3(h.nx[g.face], h.ny[g.face], h.nz[g.face]);
+    if (dot(u, u) == 0.0 || dot(g.n, nf) < 0.996) { return m; }
+    // Lying on a face: the ends of the stretch over it.
+    var t0: f32 = -1.0;
+    var t1: f32 = 1.0;
+    let first = h.first[g.face];
+    let n = h.first[g.face + 1] - first;
+    for (k in 0..n)
+    {
+        let a = solid_point(h, h.corner[first + k]);
+        let b = solid_point(h, h.corner[first + select(k + 1 == n, u32(0), k + 1)]);
+        let inward = cross(nf, b - a);
+        let at = dot(inward, c - a);
+        let rate = dot(inward, u);
+        if (abs(rate) < 1.0e-9)
+        {
+            if (at < 0.0) { t1 = -2.0; }
+        }
+        else if (rate > 0.0)
+        {
+            t0 = max(t0, -at / rate);
+        }
+        else
+        {
+            t1 = min(t1, -at / rate);
+        }
+    }
+    if (t1 <= t0 + 0.05) { return m; }
+    m.n = nf;
+    m.s[0] = NO_POINT;
+    var k: u32 = 0;
+    for (e in 0..2)
+    {
+        let p = c + u * select(e == 0, t0, t1);
+        let gap = dot(nf, p) - h.off[g.face] - r;
+        if (gap > margin) { continue; }
+        m.p[k] = p - nf * (r + gap * 0.5);
+        m.s[k] = gap;
+        k += 1;
+    }
+    return m;
+}
+
+// The first t in 0..tmax at which a shape (a segment from o to o + s, radius r)
+// that moves by d touches a hull, and the hull's normal there. In its frame.
+fn sweep_hull(
+    h: *const collision.Hull,
+    o: f32x3,
+    s: f32x3,
+    r: f32,
+    d: f32x3,
+    tmax: f32,
+) -> (f32, f32x3)
+{
+    let u = s * 0.5;
+    let c = o + u;
+    var t: f32 = 0.0;
+    if (r == 0.0 && dot(u, u) == 0.0)
+    {
+        // A ray: in through the last plane it crosses inward.
+        var out = tmax;
+        var n = f32x3(0.0);
+        var deep: f32 = -NO_POINT;
+        var inside = true;
+        for (f in 0..h.faces)
+        {
+            let m = f32x3(h.nx[f], h.ny[f], h.nz[f]);
+            let at = dot(m, c) - h.off[f];
+            let rate = dot(m, d);
+            if (at > 0.0)
+            {
+                inside = false;
+                if (rate >= 0.0) { return (collision.MISS, m); }
+                if (-at / rate > t || t == 0.0)
+                {
+                    t = max(t, -at / rate);
+                    n = m;
+                }
+            }
+            else
+            {
+                if (rate > 0.0) { out = min(out, -at / rate); }
+                if (inside && at > deep)
+                {
+                    deep = at;
+                    n = m;
+                }
+            }
+        }
+        if (t > out) { return (collision.MISS, n); }
+        return (t, n);
+    }
+    // Up to the plane that parts them, again and again: never past the hull, and
+    // on the spot at once where a face is met.
+    for (round in 0..24)
+    {
+        let g = hull_gap(h, c + d * t, u);
+        let gap = g.s - r;
+        if (gap <= 1.0e-5) { return (t, g.n); }
+        let rate = -dot(d, g.n);
+        if (rate <= gap * 1.0e-6) { return (collision.MISS, g.n); }
+        t += gap / rate;
+        if (t > tmax) { return (collision.MISS, g.n); }
+        if (round == 23) { return (t, g.n); }
+    }
+    return (t, f32x3(0.0));
+}
+
+// sweep_hull for body i, in the world.
+fn sweep_body(
+    w: *const World,
+    i: u32,
+    o: f32x3,
+    s: f32x3,
+    r: f32,
+    d: f32x3,
+    tmax: f32,
+) -> (f32, f32x3)
+{
+    let p = w.pose[i];
+    let q = f32x4(p.v[4], p.v[5], p.v[6], p.v[7]);
+    let (t, n) = sweep_hull(
+        hull_of(w, i),
+        unturn(q, o - get3(&w.pose[i], 0)),
+        unturn(q, s),
+        r,
+        unturn(q, d),
+        tmax,
+    );
+    return (t, turn(q, n));
+}
+
+// ---------------------------------------------------------------------------
+// The narrow phase
+
+// Most pairs near each other do not touch. Of the 8 at place `at` of a list those
+// that did not and still cannot are done with here: the balls round them are
+// apart, or their boxes are along the axis that parted them last. The places of
+// the others go to `left`, from `n` on: returns how many there are then.
+spmd fn far_apart(
+    kind: uniform u32,
+    w: uniform *World,
+    at: uniform u32,
+    last: uniform u32,
+    left: uniform []u32,
+    n: uniform u32,
+) -> uniform u32
+{
+    var cs: uniform Idx = undefined;
+    var side_a: uniform Idx = undefined;
+    var side_b: uniform Idx = undefined;
+    let here = min(last - at, W);
+    for (k in 0..W)
+    {
+        let c = w.list[kind][at + select(k < here, k, u32(0))];
+        cs.v[k] = c;
+        side_a.v[k] = w.ca[c];
+        side_b.v[k] = w.cb[c];
+    }
+    var count: uniform u32 = n;
+    foreach (k in 0..W)
+    {
+        let pa = load8(w.pose, &side_a, 1, 0, k);
+        let pb = load8(w.pose, &side_b, 1, 0, k);
+        let sa = load8(w.shape, &side_a, 1, 0, k);
+        let sb = load8(w.shape, &side_b, 1, 0, k);
+        let m = load8(w.man, &cs, 4, 0, k);
+        let d = f32x3(pb.a - pa.a, pb.b - pa.b, pb.c - pa.c);
+        let axis_n = f32x3(m.a, m.b, m.c);
+        let both = pa.d + pb.d + SPECULATIVE;
+        let na = into(axes_of(f32x4(pa.e, pa.f, pa.g, pa.h)), axis_n);
+        let nb = into(axes_of(f32x4(pb.e, pb.f, pb.g, pb.h)), axis_n);
+        let ra = min(dot(abs(na), f32x3(sa.a, sa.b, sa.c)) + sa.d, pa.d);
+        let rb = min(dot(abs(nb), f32x3(sb.a, sb.b, sb.c)) + sb.d, pb.d);
+        let parted = dot(axis_n, axis_n) > 0.5 && dot(axis_n, d) - ra - rb > SPECULATIVE;
+        let was = (gather(w.cflags, cs.v[k]) & TOUCHING) != 0;
+        let apart = !was && (parted || dot(d, d) > both * both);
+        if (any(apart))
+        {
+            let fa = load8(w.fat, &side_a, 1, 0, k);
+            let fb = load8(w.fat, &side_b, 1, 0, k);
+            let meet = fa.a <= fb.e
+                && fa.e >= fb.a
+                && fa.b <= fb.f
+                && fa.f >= fb.b
+                && fa.c <= fb.g
+                && fa.g >= fb.c;
+            if (apart && k < here)
+            {
+                w.status[w.list_base[kind] + at + k] = select(meet, SAME, PARTS);
+            }
+        }
+        let one = select(!apart && k < here, u32(1), u32(0));
+        let slot = count + prefix_add(one);
+        if (one == 1) { scatter(left, slot, at + k); }
+        count += reduce_add(one);
+    }
+    return count;
+}
+
+// What of `kind`'s list is from first to last: pairs with a hull.
+fn collide_hulls(w: *World, kind: u32, first: u32, last: u32)
+{
+    var left: [64]u32 = undefined;
+    var n: u32 = 0;
+    for (at in first..last step W) { n = far_apart(kind, w, at, last, left[..], n); }
+    for (j in 0..n)
+    {
+        let at = left[j];
+        let c = w.list[kind][at];
+        let a = w.ca[c];
+        let b = w.cb[c];
+        let d = get3(&w.pose[b], 0) - get3(&w.pose[a], 0);
+        let qa = f32x4(w.pose[a].v[4], w.pose[a].v[5], w.pose[a].v[6], w.pose[a].v[7]);
+        let qb = f32x4(w.pose[b].v[4], w.pose[b].v[5], w.pose[b].v[6], w.pose[b].v[7]);
+        var m = no_contact();
+        if (kind == ROUND_HULL)
+        {
+            let u = unturn(qb, turn(qa, get3(&w.shape[a], 0)));
+            m = round_hull(hull_of(w, b), unturn(qb, -d), u, w.shape[a].v[3], SPECULATIVE);
+            m.n = -turn(qb, m.n);
+            for (k in 0..POINTS) { m.p[k] = turn(qb, m.p[k]) + d; }
+        }
+        else if (!still_apart(w, kind, c, a, b, d, qa, qb))
+        {
+            // In a's frame.
+            let q = part_turn(qa, qb);
+            let o = unturn(qa, d);
+            var solid: collision.Hull = undefined;
+            if (kind == BOX_HULL)
+            {
+                var box_rows: [24]Row = undefined;
+                stand_box(get3(&w.shape[b], 0), q, o, &solid);
+                put_rows(&solid, box_rows[..]);
+                m = solid_solid(
+                    hull_of(w, a),
+                    &solid,
+                    &solid,
+                    edge_rows(w, w.body_hull[a]),
+                    box_rows[..],
+                    UPRIGHT,
+                    f32x3(0.0),
+                    o,
+                    w.shape[b].v[7],
+                    SPECULATIVE,
+                );
+            }
+            else
+            {
+                stand_hull(hull_of(w, b), q, o, &solid);
+                m = solid_solid(
+                    hull_of(w, a),
+                    &solid,
+                    hull_of(w, b),
+                    edge_rows(w, w.body_hull[a]),
+                    edge_rows(w, w.body_hull[b]),
+                    q,
+                    o,
+                    o,
+                    w.shape[b].v[7],
+                    SPECULATIVE,
+                );
+            }
+            m.n = turn(qa, m.n);
+            for (k in 0..POINTS) { m.p[k] = turn(qa, m.p[k]); }
+        }
+        else
+        {
+            m.n = get3(&w.man[c * 4], 0);
+        }
+        keep_manifold(w, c, a, b, d, &m, w.list_base[kind] + at);
+    }
+}
+
+// b's turn as seen from a.
+fn part_turn(qa: f32x4, qb: f32x4) -> f32x4
+{
+    let c = f32x4(-qa.xyz, qa.w);
+    return f32x4(
+        c.xyz * qb.w + qb.xyz * c.w + cross(c.xyz, qb.xyz),
+        c.w * qb.w - dot(c.xyz, qb.xyz),
+    );
+}
+
+// Two that were apart mostly still are, and along the same axis: it is kept
+// where a touching contact has its normal.
+fn still_apart(
+    w: *const World,
+    kind: u32,
+    c: u32,
+    a: u32,
+    b: u32,
+    d: f32x3,
+    qa: f32x4,
+    qb: f32x4,
+) -> bool
+{
+    if ((w.cflags[c] & TOUCHING) != 0) { return false; }
+    let n = get3(&w.man[c * 4], 0);
+    if (dot(n, n) < 0.5) { return false; }
+    let ra = reach_of(hull_of(w, a), unturn(qa, n));
+    let nb = unturn(qb, -n);
+    var rb: f32 = 0.0;
+    if (kind == BOX_HULL)
+    {
+        rb = dot(abs(nb), get3(&w.shape[b], 0));
+    }
+    else
+    {
+        rb = reach_of(hull_of(w, b), nb);
+    }
+    return dot(n, d) - ra - rb > SPECULATIVE;
+}
+
+// Stores what was found of contact c, with the impulses of the points that were
+// nearly where these are, and what that means for it at `place` in the status.
+fn keep_manifold(w: *World, c: u32, a: u32, b: u32, d: f32x3, m: *const Manifold, place: u32)
+{
+    let was = (w.cflags[c] & TOUCHING) != 0;
+    let is = m.s[0] != NO_POINT;
+    put3(&w.man[c * 4], 0, m.n);
+    w.man[c * 4].v[3] = 0.0;
+    put3(&w.man[c * 4], 4, d);
+    if (is || was)
+    {
+        let old: [2]Row = [w.man[c * 4 + 1], w.man[c * 4 + 2]];
+        let pushed = w.man[c * 4 + 3];
+        for (k in 0..POINTS)
+        {
+            var near: f32 = SAME_POINT * SAME_POINT;
+            var l: f32 = 0.0;
+            for (j in 0..POINTS)
+            {
+                let o = m.p[k] - get3(&old[j / 2], (j % 2) * 4);
+                if (old[j / 2].v[(j % 2) * 4 + 3] == NO_POINT || dot(o, o) >= near) { continue; }
+                near = dot(o, o);
+                l = pushed.v[j];
+            }
+            put3(&w.man[c * 4 + 1 + k / 2], (k % 2) * 4, m.p[k]);
+            w.man[c * 4 + 1 + k / 2].v[(k % 2) * 4 + 3] = m.s[k];
+            w.man[c * 4 + 3].v[k] = select(m.s[k] != NO_POINT, l, 0.0);
+            if (!is) { w.man[c * 4 + 3].v[4 + k] = 0.0; }
+        }
+    }
+    var state = select(is, select(was, SAME, BEGINS), select(was, ENDS, SAME));
+    if (!is)
+    {
+        let la = get3(&w.fat[a], 0);
+        let ha = get3(&w.fat[a], 4);
+        let lb = get3(&w.fat[b], 0);
+        let hb = get3(&w.fat[b], 4);
+        let meet = la.x <= hb.x
+            && ha.x >= lb.x
+            && la.y <= hb.y
+            && ha.y >= lb.y
+            && la.z <= hb.z
+            && ha.z >= lb.z;
+        if (!meet) { state = PARTS; }
+    }
+    w.status[place] = state;
+}
+
+struct Close
+{
+    prim: [4096]u32,
+    s: [4096]f32,      // how far the hull's best face parts it from the triangle
+    face: [4096]u32,   // and which that is
+}
+
+// Of pairs first..last, all of body i, those whose triangle neither the body's box,
+// its own plane nor any of the hull's faces parts from the hull. How many.
+spmd fn unparted(
+    w: uniform *const World,
+    pairs: uniform *const Pairs,
+    first: uniform u32,
+    last: uniform u32,
+    i: uniform u32,
+    margin: uniform f32,
+    out: uniform *Close,
+) -> uniform u32
+{
+    let l = w.level;
+    let h = hull_of(w, i);
+    let x = get3(&w.pose[i], 0);
+    let q = f32x4(w.pose[i].v[4], w.pose[i].v[5], w.pose[i].v[6], w.pose[i].v[7]);
+    let ax = turn(q, f32x3(1.0, 0.0, 0.0));
+    let ay = turn(q, f32x3(0.0, 1.0, 0.0));
+    let az = turn(q, f32x3(0.0, 0.0, 1.0));
+    // Its box in its own frame.
+    let e = h.half + f32x3(margin);
+    let faces = h.faces;
+    var m: uniform u32 = 0;
+    for (from in first..last step W)
+    {
+        var eight: uniform Eight = undefined;
+        corners_of(l, pairs.prim[from..min(from + W, last)], &eight);
+        let here = last - from;
+        foreach (k in 0..W)
+        {
+            let p = eight.prim[k];
+            let a0 = f32x3(eight.v[0][k], eight.v[1][k], eight.v[2][k]) - x;
+            let b0 = f32x3(eight.v[3][k], eight.v[4][k], eight.v[5][k]) - x;
+            let c0 = f32x3(eight.v[6][k], eight.v[7][k], eight.v[8][k]) - x;
+            let a = f32x3(dot(ax, a0), dot(ay, a0), dot(az, a0));
+            let b = f32x3(dot(ax, b0), dot(ay, b0), dot(az, b0));
+            let c = f32x3(dot(ax, c0), dot(ay, c0), dot(az, c0));
+            let lo = min(min(a, b), c);
+            let hi = max(max(a, b), c);
+            var on = k < here
+                && lo.x <= e.x
+                && hi.x >= -e.x
+                && lo.y <= e.y
+                && hi.y >= -e.y
+                && lo.z <= e.z
+                && hi.z >= -e.z;
+            if (any(on))
+            {
+                let g = cross(b - a, c - a);
+                let len2 = dot(g, g);
+                let height = dot(g, a);
+                let n = g * select(height < 0.0, -1.0, 1.0);
+                // By the ball inside it first, then by its points; compared
+                // unscaled, with the length of n.
+                var far: varying f32 = h.inner * sqrt(len2) * 0.9999;
+                for (j in 0..h.points)
+                {
+                    far = max(far, n.x * h.x[j] + n.y * h.y[j] + n.z * h.z[j]);
+                }
+                let away = abs(height) - far;
+                on = on
+                    && len2 > 1.0e-14
+                    && (away <= 0.0 || away * away <= margin * margin * len2 * 1.0001);
+            }
+            if (any(on))
+            {
+                var best: varying f32 = -NO_POINT;
+                var who: varying u32 = 0;
+                for (f in 0..faces)
+                {
+                    let nx = h.nx[f];
+                    let ny = h.ny[f];
+                    let nz = h.nz[f];
+                    let sa = nx * a.x + ny * a.y + nz * a.z;
+                    let sb = nx * b.x + ny * b.y + nz * b.z;
+                    let sc = nx * c.x + ny * c.y + nz * c.z;
+                    let s = min(min(sa, sb), sc) - h.off[f];
+                    who = select(s > best, f, who);
+                    best = max(best, s);
+                    if ((f & 7) == 7 && !any(on && best <= margin)) { break; }
+                }
+                on = on && best <= margin;
+                let one = select(on, u32(1), u32(0));
+                let at = m + prefix_add(one);
+                if (on)
+                {
+                    scatter(out.prim[..], at, p);
+                    scatter(out.s[..], at, best);
+                    scatter(out.face[..], at, who);
+                }
+                m += reduce_add(one);
+            }
+        }
+    }
+    return m;
+}
+
+// The hulls' share of ground.lane's meet: pairs 0..n of a hull and a triangle,
+// each hull's together.
+fn meet_hulls(w: *const World, pairs: *const Pairs, n: u32, hits: *Touches)
+{
+    var close: Close = undefined;
+    var first: u32 = 0;
+    while (first < n)
+    {
+        let i = pairs.body[first];
+        var last = first + 1;
+        while (last < n && pairs.body[last] == i) { last += 1; }
+        let m = unparted(w, pairs, first, last, i, SPECULATIVE, &close);
+        meet_hull(w, i, &close, m, hits);
+        first = last;
+    }
+}
+
+fn meet_hull(w: *const World, i: u32, close: *const Close, n: u32, hits: *Touches)
+{
+    let l = w.level;
+    for (k in 0..n)
+    {
+        if (hits.count == HIT_ROOM) { return; }
+        let p = close.prim[k];
+        let x = get3(&w.pose[i], 0);
+        let q = f32x4(w.pose[i].v[4], w.pose[i].v[5], w.pose[i].v[6], w.pose[i].v[7]);
+        let a = l.a[p] - x;
+        let b = l.b[p] - x;
+        let c = l.c[p] - x;
+        let bits = w.prim_edges[p];
+        let front = dot(a, cross(b - a, c - a)) < 0.0;
+        let t = Tri{
+            a = unturn(q, a),
+            b = unturn(q, b),
+            c = unturn(q, c),
+            edges = select(front, bits & 7, (bits >> 3) & 7),
+        };
+        let m = hull_triangle(
+            hull_of(w, i),
+            edge_rows(w, w.body_hull[i]),
+            t,
+            close.s[k],
+            close.face[k],
+            SPECULATIVE,
+        );
+        if (m.s[0] == NO_POINT) { continue; }
+        let at = hits.count * 3;
+        hits.row[at] = Row{ v = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+        put3(&hits.row[at], 0, turn(q, m.n));
+        for (j in 0..POINTS)
+        {
+            put3(&hits.row[at + 1 + j / 2], (j % 2) * 4, turn(q, m.p[j]));
+            hits.row[at + 1 + j / 2].v[(j % 2) * 4 + 3] = m.s[j];
+        }
+        hits.body[hits.count] = i;
+        hits.prim[hits.count] = p;
+        hits.count += 1;
+    }
+}

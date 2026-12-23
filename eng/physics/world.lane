@@ -16,18 +16,21 @@ pub const NONE: u32 = 0xFFFFFFFF;
 
 pub enum Motion : u8 { fixed, kinematic, dynamic }
 
-pub enum ShapeKind : u8 { sphere, capsule, box }
+pub enum ShapeKind : u8 { sphere, capsule, box, hull }
 
 pub struct Shape
 {
     kind: ShapeKind = .box,
     half: f32x3,   // box: half extents; capsule: y is half the distance between its ends' centres
     radius: f32 = 0.0,   // sphere, capsule
+    hull: u32 = NONE,    // hull: its number (add_hull), volume and inertia a kilogram
+    volume: f32 = 0.0,
+    inertia: f32x3,
 }
 
 pub fn sphere(radius: f32) -> Shape
 {
-    return { kind = .sphere, half = f32x3(0.0), radius = max(radius, 1.0e-3) };
+    return { kind = .sphere, half = f32x3(0.0), radius = max(radius, 1.0e-3), .. };
 }
 
 // Along its own Y: `half` from its centre to each end's centre.
@@ -37,12 +40,13 @@ pub fn capsule(half: f32, radius: f32) -> Shape
         kind = .capsule,
         half = f32x3(0.0, max(half, 0.0), 0.0),
         radius = max(radius, 1.0e-3),
+        ..
     };
 }
 
 pub fn box(half: f32x3) -> Shape
 {
-    return { kind = .box, half = max(half, f32x3(1.0e-3)), radius = 0.0 };
+    return { kind = .box, half = max(half, f32x3(1.0e-3)), radius = 0.0, .. };
 }
 
 pub struct BodyDesc
@@ -74,6 +78,7 @@ pub struct Desc
 {
     bodies: u32 = 1024,           // most bodies, the level's boxes, spheres and capsules included
     contacts: u32 = 0,            // most pairs near each other; 0: 16 a body
+    hulls: u32 = 32,              // most convex hulls (add_hull)
     joints: u32 = 0,              // most joints; 0: a quarter of the bodies, 64 at least
     triangles: u32 = 0,           // most level triangles near bodies; 0: 32 a body, 16384 at least
     gravity: f32x3,               // m/s2: see EARTH
@@ -124,15 +129,19 @@ pub struct Stats
 
 // Contacts by the shapes that meet: each kind has its own kernel. Pairs of
 // bodies are in a list a kind; the triangles' are ground.lane's.
-pub const KINDS: u32 = 5;
+pub const KINDS: u32 = 8;
 const SPHERE_SPHERE: u32 = 0;
 const CAPSULE_ROUND: u32 = 1;   // a capsule against a sphere or a capsule
 const SPHERE_BOX: u32 = 2;
 const CAPSULE_BOX: u32 = 3;
 const BOX_BOX: u32 = 4;
-const SPHERE_TRI: u32 = 5;
-const CAPSULE_TRI: u32 = 6;
-const BOX_TRI: u32 = 7;
+const ROUND_HULL: u32 = 5;      // hulls.lane
+const BOX_HULL: u32 = 6;        // a is the hull
+const HULL_HULL: u32 = 7;
+const SPHERE_TRI: u32 = 8;
+const CAPSULE_TRI: u32 = 9;
+const BOX_TRI: u32 = 10;
+const HULL_TRI: u32 = 11;
 
 // Graph colours: constraints of one colour share no moving body. The last
 // holds what found no colour, solved in order on one thread.
@@ -189,6 +198,11 @@ pub struct World
     gen: []u32,
     flags: []u32,
     shape_kind: []u32,   // collision's kinds
+    body_hull: []u32,    // which of the hulls, for a hull
+    hulls: []collision.Hull,
+    hull_count: u32,
+    // 2 rows an edge, HULL_EDGES edges a hull: from, _, along, _; its faces' normals
+    hull_edges: []Row,
     pose: []Row,         // position, bounding radius; rotation
     motion: []Row,       // velocity, 1 / mass; spin, gravity
     shape: []Row,        // half extents, radius; 1 / inertia about its own axes, least half width
@@ -231,9 +245,9 @@ pub struct World
     next: []u32,   // edges: contact * 2 + side
     prev: []u32,
     // Awake contacts by kind, in slices of one array.
-    list: [5][]u32,
-    list_count: [5]u32,
-    list_base: [5]u32,
+    list: [8][]u32,
+    list_count: [8]u32,
+    list_base: [8]u32,
     status: []u32,    // by place in the lists: what the narrow phase found
     changed: []u32,   // contact | what changed << 28
 
@@ -368,6 +382,9 @@ pub fn make(arena: *mem.Arena, desc: Desc) -> World
     w.gen = mem.alloc(arena, u32, n);
     w.flags = mem.alloc(arena, u32, n);
     w.shape_kind = mem.alloc(arena, u32, n);
+    w.body_hull = mem.alloc(arena, u32, n);
+    w.hulls = mem.alloc(arena, collision.Hull, u64(desc.hulls));
+    w.hull_edges = rows(arena, u64(desc.hulls) * u64(collision.HULL_EDGES * 2));
     w.pose = rows(arena, n);
     w.motion = rows(arena, n);
     w.shape = rows(arena, n);
@@ -551,6 +568,11 @@ pub fn mass_of(s: Shape, density: f32) -> (f32, f32x3)
             let q = s.half * s.half;
             return (m, f32x3(q.y + q.z, q.x + q.z, q.x + q.y) * (m / 3.0));
         }
+        case .hull:
+        {
+            let m = density * s.volume;
+            return (m, s.inertia * m);
+        }
     }
 }
 
@@ -561,6 +583,7 @@ fn kind_of(k: ShapeKind) -> u32
         case .sphere: { return collision.SPHERE; }
         case .capsule: { return collision.CAPSULE; }
         case .box: { return collision.BOX; }
+        case .hull: { return collision.HULL; }
     }
 }
 
@@ -581,7 +604,8 @@ pub fn add_body(w: *World, d: BodyDesc) -> Body
     }
     w.stats.bodies += 1;
     var s = d.shape;
-    if (s.kind != .box) { s.radius = max(s.radius, 1.0e-3); }
+    if (s.kind == .hull && s.hull >= w.hull_count) { s = box(f32x3(0.5)); }
+    if (s.kind == .sphere || s.kind == .capsule) { s.radius = max(s.radius, 1.0e-3); }
     if (s.kind == .sphere) { s.half = f32x3(0.0); }
     if (s.kind == .capsule) { s.half = f32x3(0.0, max(s.half.y, 0.0), 0.0); }
     if (s.kind == .box)
@@ -597,7 +621,9 @@ pub fn add_body(w: *World, d: BodyDesc) -> Body
     // MOVED: a body that had the slot is on the list of the moved, and once is enough.
     w.flags[i] = (w.flags[i] & MOVED) | f;
     w.shape_kind[i] = kind_of(s.kind);
-    let bound = sqrt(dot(s.half, s.half)) + s.radius;
+    w.body_hull[i] = s.hull;
+    var bound = sqrt(dot(s.half, s.half)) + s.radius;
+    if (s.kind == .hull) { bound = w.hulls[s.hull].bound; }
     put3(&w.pose[i], 0, d.position);
     w.pose[i].v[3] = bound;
     let q = unit_quat(d.rotation);
@@ -613,7 +639,8 @@ pub fn add_body(w: *World, d: BodyDesc) -> Body
     put3(&w.shape[i], 0, s.half);
     w.shape[i].v[3] = s.radius;
     put3(&w.shape[i], 4, f32x3(0.0));
-    let least = select(s.kind == .box, min(min(s.half.x, s.half.y), s.half.z), s.radius);
+    var least = select(s.kind == .box, min(min(s.half.x, s.half.y), s.half.z), s.radius);
+    if (s.kind == .hull) { least = w.hulls[s.hull].inner; }
     w.shape[i].v[7] = least;
     w.force[i] = Row{ v = [0.0, 0.0, 0.0, d.linear_damping, 0.0, 0.0, 0.0, d.angular_damping] };
     if (d.motion == .dynamic)

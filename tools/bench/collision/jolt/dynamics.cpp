@@ -21,6 +21,7 @@
 #include <Jolt/Physics/Body/BodyLock.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/GroupFilterTable.h>
@@ -74,8 +75,44 @@ static ObjPair g_obj_pair;
 using Clock = std::chrono::steady_clock;
 static uint64_t now_ns() { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(); }
 
+// The points of hull `which`: as hull_points in ../lane/dynamics_scenarios.lane.
+static RefConst<Shape> hull_shape(uint32_t which)
+{
+    static RefConst<Shape> made[6];
+    if (made[which]) return made[which];
+    Array<Vec3> p;
+    auto ring = [&](int sides, float low, float top, float tall) {
+        for (int k = 0; k < sides; k++)
+        {
+            float a = 6.2831853f / sides * k;
+            p.push_back(Vec3(std::cos(a) * low, -tall, std::sin(a) * low));
+            p.push_back(Vec3(std::cos(a) * top, tall, std::sin(a) * top));
+        }
+    };
+    uint32_t seed = which + 77;
+    auto next = [&]() { seed = seed * 1664525u + 1013904223u; return (float)(seed >> 8) / 16777216.0f * 2.0f - 1.0f; };
+    auto rock = [&](int n, Vec3 size) {
+        for (int k = 0; k < n; k++)
+        {
+            float x = next(), y = next(), z = next();
+            float l = std::max(std::sqrt(x * x + y * y + z * z), 0.05f);
+            p.push_back(Vec3(x / l, y / l, z / l) * size);
+        }
+    };
+    if (which == 0) ring(6, 0.35f, 0.35f, 0.25f);
+    if (which == 1) ring(3, 0.4f, 0.4f, 0.2f);
+    if (which == 2) ring(8, 0.4f, 0.25f, 0.25f);
+    if (which == 3) rock(20, Vec3(0.45f, 0.3f, 0.35f));
+    if (which == 4) rock(32, Vec3(0.35f, 0.35f, 0.35f));
+    if (which == 5) ring(4, 0.45f, 0.35f, 0.3f);
+    ConvexHullShapeSettings s(p);   // its defaults: convex radius 0.05, hull tolerance 1 mm
+    made[which] = s.Create().Get();
+    return made[which];
+}
+
 static RefConst<Shape> body_shape(const BodyD &b)
 {
+    if (b.kind == HULL) return hull_shape((uint32_t)b.size.x);
     if (b.kind == SPHERE) return new SphereShape(b.size.x);
     if (b.kind == BOX) return new BoxShape(Vec3(b.size.x, b.size.y, b.size.z));   // the default convex radius, 0.05
     return new CapsuleShape(b.size.y, b.size.x);

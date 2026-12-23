@@ -1,0 +1,700 @@
+// eng.collision: convex hulls: the shape a string wound tight round some points
+// would have, as a solid of flat faces.
+//
+//     var h: collision.Hull = undefined;
+//     if (collision.make_hull(points, &h)) { .. }      // false: they are flat
+//
+// A hull is kept about its own centre of mass, along its principal axes: `centre`
+// and `turn` take a point of it back among the points it was made of. That is
+// what eng.physics wants of a body. It has at most HULL_POINTS corners: a rounder
+// shape gets those that stick out most, and lies a little inside the points.
+//
+// Making one costs a pass over the points for each new face: milliseconds for a
+// large mesh. It is a function of the points alone.
+
+pub const HULL_POINTS: u32 = 32;
+pub const HULL_FACES: u32 = 64;
+pub const HULL_EDGES: u32 = 96;
+pub const HULL_CORNERS: u32 = 192;
+
+pub struct Hull
+{
+    points: u32,
+    faces: u32,
+    edges: u32,
+    corners: u32,
+    x: [32]f32,
+    y: [32]f32,
+    z: [32]f32,
+    // Faces: a point p is inside when dot(n, p) <= off for all of them.
+    nx: [64]f32,
+    ny: [64]f32,
+    nz: [64]f32,
+    off: [64]f32,
+    first: [65]u32,     // its corners: first[f]..first[f + 1], counter-clockwise from outside
+    corner: [192]u32,   // points
+    // Edges, from a point along `u` to another, between the faces with normals a
+    // and b: u goes the way of cross(a, b).
+    px: [96]f32,
+    py: [96]f32,
+    pz: [96]f32,
+    ux: [96]f32,
+    uy: [96]f32,
+    uz: [96]f32,
+    ax: [96]f32,
+    ay: [96]f32,
+    az: [96]f32,
+    bx: [96]f32,
+    by: [96]f32,
+    bz: [96]f32,
+    half: f32x3,      // of the box about the centre that holds it
+    bound: f32,       // the farthest point
+    inner: f32,       // the nearest face: a ball inside it
+    volume: f32,
+    inertia: f32x3,   // of a kilogram, about its axes
+    centre: f32x3,
+    turn: f32x4,
+}
+
+const ROOM: u32 = 128;   // triangles while it grows
+const NO_SIDE: u32 = 0xFFFFFFFF;
+
+// The hull while it grows: triangles over the points given.
+struct Growing
+{
+    count: u32,
+    a: [128]u32,
+    b: [128]u32,
+    c: [128]u32,
+    n: [128]f32x3,
+    w: [128]f32,
+    far: [128]f32,   // the farthest point outside it
+    who: [128]u32,
+    group: [128]u32,
+}
+
+// The farthest of the points along n, and how far.
+spmd fn farthest(points: uniform []const f32x3, n: uniform f32x3) -> uniform (f32, u32)
+{
+    var best: uniform f32 = -3.0e38;
+    var who: uniform u32 = 0;
+    foreach (i in 0..trunc(u32, len(points)))
+    {
+        let d = dot(gather(points, i), n);
+        let m = reduce_max(d);
+        if (m > best)
+        {
+            best = m;
+            who = reduce_min(select(d == m, i, NO_SIDE));
+        }
+    }
+    return (best, who);
+}
+
+// The point farthest from the line through p along u (unit).
+spmd fn farthest_off(
+    points: uniform []const f32x3,
+    p: uniform f32x3,
+    u: uniform f32x3,
+) -> uniform (f32, u32)
+{
+    var best: uniform f32 = -1.0;
+    var who: uniform u32 = 0;
+    foreach (i in 0..trunc(u32, len(points)))
+    {
+        let d = gather(points, i) - p;
+        let o = d - u * dot(d, u);
+        let l = dot(o, o);
+        let m = reduce_max(l);
+        if (m > best)
+        {
+            best = m;
+            who = reduce_min(select(l == m, i, NO_SIDE));
+        }
+    }
+    return (sqrt(best), who);
+}
+
+fn put_side(g: *Growing, points: []const f32x3, a: u32, b: u32, c: u32) -> bool
+{
+    if (g.count == ROOM) { return false; }
+    let k = g.count;
+    g.count += 1;
+    let n = cross(points[b] - points[a], points[c] - points[a]);
+    let l = sqrt(dot(n, n));
+    g.a[k] = a;
+    g.b[k] = b;
+    g.c[k] = c;
+    g.n[k] = select(l > 1.0e-30, n / max(l, 1.0e-30), f32x3(0.0));
+    g.w[k] = dot(g.n[k], points[a]);
+    let (d, who) = farthest(points, g.n[k]);
+    g.far[k] = select(l > 1.0e-30, d - g.w[k], 0.0);
+    g.who[k] = who;
+    return true;
+}
+
+// Whether triangle k has the edge from a to b.
+fn has_side(g: *const Growing, k: u32, a: u32, b: u32) -> bool
+{
+    return (g.a[k] == a && g.b[k] == b)
+        || (g.b[k] == a && g.c[k] == b)
+        || (g.c[k] == a && g.a[k] == b);
+}
+
+// The triangle with the edge from a to b, or NO_SIDE.
+fn side_with(g: *const Growing, a: u32, b: u32) -> u32
+{
+    for (k in 0..g.count) { if (has_side(g, k, a, b)) { return k; } }
+    return NO_SIDE;
+}
+
+fn side_from(g: *const Growing, k: u32, e: u32) -> (u32, u32)
+{
+    if (e == 0) { return (g.a[k], g.b[k]); }
+    if (e == 1) { return (g.b[k], g.c[k]); }
+    return (g.c[k], g.a[k]);
+}
+
+// Marks in `group` what can be reached from triangle k over triangles `near` says
+// yes to: those the point p sees, or those that lie in k's plane.
+fn spread(g: *Growing, points: []const f32x3, k: u32, mark: u32, p: f32x3, off: f32, flat: bool)
+{
+    var stack: [128]u32 = undefined;
+    var n: u32 = 1;
+    stack[0] = k;
+    g.group[k] = mark;
+    while (n > 0)
+    {
+        n -= 1;
+        let t = stack[n];
+        for (e in 0..u32(3))
+        {
+            let (a, b) = side_from(g, t, e);
+            let q = side_with(g, b, a);
+            if (q == NO_SIDE || g.group[q] != NO_SIDE) { continue; }
+            var on = dot(g.n[q], p) - g.w[q] > -off;
+            if (flat)
+            {
+                let m = g.n[k];
+                on = dot(g.n[q], m) > 0.5
+                    && abs(dot(m, points[g.a[q]]) - g.w[k]) <= off
+                    && abs(dot(m, points[g.b[q]]) - g.w[k]) <= off
+                    && abs(dot(m, points[g.c[q]]) - g.w[k]) <= off;
+            }
+            // (one without an area goes along with its neighbour)
+            if (!on && dot(g.n[q], g.n[q]) > 0.0) { continue; }
+            g.group[q] = mark;
+            stack[n] = q;
+            n += 1;
+        }
+    }
+}
+
+// Point `who` joins: what it sees gives way to triangles from it to the rim.
+fn grow(g: *Growing, points: []const f32x3, k: u32, off: f32) -> bool
+{
+    let who = g.who[k];
+    for (t in 0..g.count) { g.group[t] = NO_SIDE; }
+    spread(g, points, k, 1, points[who], off, false);
+    var rim_a: [128]u32 = undefined;
+    var rim_b: [128]u32 = undefined;
+    var rim: u32 = 0;
+    for (t in 0..g.count)
+    {
+        if (g.group[t] != 1) { continue; }
+        for (e in 0..u32(3))
+        {
+            let (a, b) = side_from(g, t, e);
+            let q = side_with(g, b, a);
+            if (q == NO_SIDE) { return false; }
+            if (g.group[q] == 1) { continue; }
+            if (rim == ROOM) { return false; }
+            rim_a[rim] = a;
+            rim_b[rim] = b;
+            rim += 1;
+        }
+    }
+    if (rim < 3) { return false; }
+    var n: u32 = 0;
+    for (t in 0..g.count)
+    {
+        if (g.group[t] == 1) { continue; }
+        g.a[n] = g.a[t];
+        g.b[n] = g.b[t];
+        g.c[n] = g.c[t];
+        g.n[n] = g.n[t];
+        g.w[n] = g.w[t];
+        g.far[n] = g.far[t];
+        g.who[n] = g.who[t];
+        n += 1;
+    }
+    g.count = n;
+    for (r in 0..rim) { if (!put_side(g, points, rim_a[r], rim_b[r], who)) { return false; } }
+    return true;
+}
+
+// How many points the triangles use: `ids` gets them, in the order met.
+fn used_points(g: *const Growing, ids: []u32) -> u32
+{
+    var n: u32 = 0;
+    for (t in 0..g.count)
+    {
+        for (e in 0..u32(3))
+        {
+            let (a, _) = side_from(g, t, e);
+            var k: u32 = 0;
+            while (k < n && ids[k] != a) { k += 1; }
+            if (k < n || u64(n) == len(ids)) { continue; }
+            ids[n] = a;
+            n += 1;
+        }
+    }
+    return n;
+}
+
+struct Sums
+{
+    volume: f64,
+    first: [3]f64,
+    second: [6]f64,   // xx yy zz xy xz yz
+}
+
+fn add_volume(s: *Sums, a: f32x3, b: f32x3, c: f32x3)
+{
+    let v = f64(dot(a, cross(b, c))) / 6.0;
+    let t = a + b + c;
+    s.volume += v;
+    s.first[0] += v * f64(t.x) * 0.25;
+    s.first[1] += v * f64(t.y) * 0.25;
+    s.first[2] += v * f64(t.z) * 0.25;
+    let i: [6]u32 = [0, 1, 2, 0, 0, 1];
+    let j: [6]u32 = [0, 1, 2, 1, 2, 2];
+    let p: [4][3]f32 = [[a.x, a.y, a.z], [b.x, b.y, b.z], [c.x, c.y, c.z], [t.x, t.y, t.z]];
+    for (k in 0..6)
+    {
+        var sum: f64 = 0.0;
+        for (q in 0..4) { sum += f64(p[q][i[k]]) * f64(p[q][j[k]]); }
+        s.second[k] += v * sum * 0.05;
+    }
+}
+
+// The turn onto the axes a symmetric matrix is diagonal in, and its diagonal
+// there. One that nearly is already stays as it is.
+fn principal(m: [6]f64) -> (f32x4, f32x3)
+{
+    var a: [3][3]f64 = [[m[0], m[3], m[4]], [m[3], m[1], m[5]], [m[4], m[5], m[2]]];
+    var r: [3][3]f64 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let least = (abs(a[0][0]) + abs(a[1][1]) + abs(a[2][2])) * 1.0e-5;
+    for (pass in 0..12)
+    {
+        var done = true;
+        for (e in 0..u32(3))
+        {
+            let p = select(e == 2, u32(1), u32(0));
+            let q = select(e == 0, u32(1), u32(2));
+            if (abs(a[p][q]) <= least) { continue; }
+            done = false;
+            let th = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+            let t = select(th < 0.0, f64(-1.0), f64(1.0)) / (abs(th) + sqrt(th * th + 1.0));
+            let c = 1.0 / sqrt(t * t + 1.0);
+            let s = t * c;
+            for (k in 0..u32(3))
+            {
+                let x = a[k][p];
+                let y = a[k][q];
+                a[k][p] = c * x - s * y;
+                a[k][q] = s * x + c * y;
+            }
+            for (k in 0..u32(3))
+            {
+                let x = a[p][k];
+                let y = a[q][k];
+                a[p][k] = c * x - s * y;
+                a[q][k] = s * x + c * y;
+                let u = r[k][p];
+                let v = r[k][q];
+                r[k][p] = c * u - s * v;
+                r[k][q] = s * u + c * v;
+            }
+        }
+        if (done) { break; }
+    }
+    return (quat_of(r), f32x3(f32(a[0][0]), f32(a[1][1]), f32(a[2][2])));
+}
+
+// The columns of r are where the axes go. (Turns, never a mirror.)
+fn quat_of(r: [3][3]f64) -> f32x4
+{
+    let t: [4]f64 = [
+        1.0 + r[0][0] - r[1][1] - r[2][2],
+        1.0 - r[0][0] + r[1][1] - r[2][2],
+        1.0 - r[0][0] - r[1][1] + r[2][2],
+        1.0 + r[0][0] + r[1][1] + r[2][2],
+    ];
+    var k: u32 = 3;
+    for (i in 0..u32(3)) { if (t[i] > t[k]) { k = i; } }
+    let yz = r[2][1] - r[1][2];
+    let zx = r[0][2] - r[2][0];
+    let xy = r[1][0] - r[0][1];
+    var q: [4]f64 = [yz, zx, xy, t[3]];
+    if (k == 0) { q = [t[0], r[1][0] + r[0][1], r[0][2] + r[2][0], yz]; }
+    if (k == 1) { q = [r[1][0] + r[0][1], t[1], r[2][1] + r[1][2], zx]; }
+    if (k == 2) { q = [r[0][2] + r[2][0], r[2][1] + r[1][2], t[2], xy]; }
+    let l = 1.0 / sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    return f32x4(f32(q[0] * l), f32(q[1] * l), f32(q[2] * l), f32(q[3] * l));
+}
+
+fn turned(q: f32x4, v: f32x3) -> f32x3
+{
+    let t = cross(q.xyz, v) * 2.0;
+    return v + t * q.w + cross(q.xyz, t);
+}
+
+// The hull of points. False: they are flat, a line or too few, or not numbers.
+pub fn make_hull(points: []const f32x3, h: *Hull) -> bool
+{
+    if (len(points) < 4) { return false; }
+    // Two far apart, the farthest from their line, and from their plane.
+    let axes: [3]f32x3 = [f32x3(1.0, 0.0, 0.0), f32x3(0.0, 1.0, 0.0), f32x3(0.0, 0.0, 1.0)];
+    var size: f32 = 0.0;
+    var i0: u32 = 0;
+    var i1: u32 = 0;
+    for (k in 0..3)
+    {
+        let (_, hi) = farthest(points, axes[k]);
+        let (_, lo) = farthest(points, -axes[k]);
+        let d = points[hi] - points[lo];
+        let l = sqrt(dot(d, d));
+        if (l > size)
+        {
+            size = l;
+            i0 = lo;
+            i1 = hi;
+        }
+    }
+    if (!(size > 1.0e-6) || size > 1.0e9) { return false; }
+    let (o, i2) = farthest_off(points, points[i0], (points[i1] - points[i0]) / size);
+    if (o < size * 1.0e-3) { return false; }
+    let n0 = cross(points[i1] - points[i0], points[i2] - points[i0]);
+    let n = n0 / sqrt(dot(n0, n0));
+    let (up, iu) = farthest(points, n);
+    let (dn, id) = farthest(points, -n);
+    let w = dot(n, points[i0]);
+    let above = up - w >= dn + w;
+    let i3 = select(above, iu, id);
+    if (max(up - w, dn + w) < size * 1.0e-3) { return false; }
+    var g: Growing = undefined;
+    g.count = 0;
+    // The fourth is behind the first face.
+    let b = select(above, i2, i1);
+    let c = select(above, i1, i2);
+    put_side(&g, points, i0, b, c);
+    put_side(&g, points, b, i0, i3);
+    put_side(&g, points, c, b, i3);
+    put_side(&g, points, i0, c, i3);
+    var ids: [32]u32 = undefined;
+    for (round in 0..256)
+    {
+        // The point farthest out, while there is room for it.
+        var k: u32 = 0;
+        for (t in 0..g.count) { if (g.far[t] > g.far[k]) { k = t; } }
+        if (g.far[k] <= size * 2.0e-5) { break; }
+        if (used_points(&g, ids[..]) >= HULL_POINTS) { break; }
+        let was = g;
+        if (!grow(&g, points, k, size * 4.0e-6)) { g = was; break; }
+        if (g.count > HULL_FACES - 4) { g = was; break; }
+    }
+    if (finish_hull(&g, points, size * 5.0e-4, h)) { return true; }
+    return finish_hull(&g, points, -1.0, h);
+}
+
+// The hull from its triangles: those within `flat` of a plane become one face.
+fn finish_hull(g: *Growing, points: []const f32x3, flat: f32, h: *Hull) -> bool
+{
+    var ids: [32]u32 = undefined;
+    let n = used_points(g, ids[..]);
+    // Where its mass is, seen from one of its points.
+    let from = points[ids[0]];
+    var s = Sums{ .. };
+    for (t in 0..g.count)
+    {
+        add_volume(&s, points[g.a[t]] - from, points[g.b[t]] - from, points[g.c[t]] - from);
+    }
+    if (!(s.volume > 0.0)) { return false; }
+    let v = s.volume;
+    let m: [3]f64 = [s.first[0] / v, s.first[1] / v, s.first[2] / v];
+    let i: [6]u32 = [0, 1, 2, 0, 0, 1];
+    let j: [6]u32 = [0, 1, 2, 1, 2, 2];
+    var spread_of: [6]f64 = undefined;
+    for (k in 0..6) { spread_of[k] = s.second[k] / v - m[i[k]] * m[j[k]]; }
+    let (q, d) = principal(spread_of);
+    h.volume = f32(v);
+    h.inertia = f32x3(d.y + d.z, d.x + d.z, d.x + d.y);
+    h.centre = from + f32x3(f32(m[0]), f32(m[1]), f32(m[2]));
+    h.turn = q;
+    let back = f32x4(-q.xyz, q.w);
+
+    // Triangles to faces, the largest first.
+    var ways: [96]f32x3 = undefined;
+    for (t in 0..g.count) { g.group[t] = NO_SIDE; }
+    var faces: u32 = 0;
+    while (true)
+    {
+        var k = NO_SIDE;
+        var most: f32 = -1.0;
+        for (t in 0..g.count)
+        {
+            if (g.group[t] != NO_SIDE) { continue; }
+            let x = cross(points[g.b[t]] - points[g.a[t]], points[g.c[t]] - points[g.a[t]]);
+            if (dot(x, x) > most)
+            {
+                most = dot(x, x);
+                k = t;
+            }
+        }
+        if (k == NO_SIDE) { break; }
+        if (faces == HULL_FACES) { return false; }
+        ways[faces] = g.n[k];
+        if (flat >= 0.0)
+        {
+            spread(g, points, k, faces, f32x3(0.0), flat, true);
+        }
+        else
+        {
+            g.group[k] = faces;
+        }
+        faces += 1;
+    }
+    var order: [96]u32 = undefined;
+    near_first(ways[0..faces], order[..]);
+    for (t in 0..g.count) { g.group[t] = order[g.group[t]]; }
+    // A point fewer than three faces meet at is on an edge, or inside a face.
+    var at: [32]u32 = undefined;
+    h.points = 0;
+    for (k in 0..n)
+    {
+        var seen: [3]u32 = [NO_SIDE, NO_SIDE, NO_SIDE];
+        var meets: u32 = 0;
+        for (t in 0..g.count)
+        {
+            if (g.a[t] != ids[k] && g.b[t] != ids[k] && g.c[t] != ids[k]) { continue; }
+            let f = g.group[t];
+            if (meets < 3 && f != seen[0] && f != seen[1])
+            {
+                seen[meets] = f;
+                meets += 1;
+            }
+        }
+        at[k] = NO_SIDE;
+        if (meets < 3) { continue; }
+        let p = turned(back, points[ids[k]] - h.centre);
+        at[k] = h.points;
+        h.x[h.points] = p.x;
+        h.y[h.points] = p.y;
+        h.z[h.points] = p.z;
+        h.points += 1;
+    }
+    // Each face's rim, round once.
+    h.faces = faces;
+    h.corners = 0;
+    for (f in 0..faces)
+    {
+        h.first[f] = h.corners;
+        var start = NO_SIDE;
+        var next = NO_SIDE;
+        for (t in 0..g.count)
+        {
+            if (g.group[t] != f || start != NO_SIDE) { continue; }
+            for (e in 0..u32(3))
+            {
+                let (a, b) = side_from(g, t, e);
+                if (start == NO_SIDE && g.group[side_with(g, b, a)] != f)
+                {
+                    start = a;
+                    next = b;
+                }
+            }
+        }
+        if (start == NO_SIDE) { return false; }
+        var here = start;
+        var steps: u32 = 0;
+        while (true)
+        {
+            var k: u32 = 0;
+            while (ids[k] != here) { k += 1; }
+            if (at[k] != NO_SIDE)
+            {
+                if (h.corners == HULL_CORNERS) { return false; }
+                h.corner[h.corners] = at[k];
+                h.corners += 1;
+            }
+            here = next;
+            if (here == start) { break; }
+            steps += 1;
+            if (steps > HULL_POINTS) { return false; }
+            next = NO_SIDE;
+            for (t in 0..g.count)
+            {
+                if (g.group[t] != f) { continue; }
+                for (e in 0..u32(3))
+                {
+                    let (a, b) = side_from(g, t, e);
+                    if (a == here && g.group[side_with(g, b, a)] != f) { next = b; }
+                }
+            }
+            if (next == NO_SIDE) { return false; }
+        }
+        if (h.corners - h.first[f] < 3) { return false; }
+    }
+    h.first[faces] = h.corners;
+    return faces >= 4 && set_planes(h) && set_edges(h) && set_sizes(h);
+}
+
+// New places for things that look the ways given: in eights that look about the
+// same way, as what goes over a hull goes 8 at a time and can then skip some.
+fn near_first(ways: []const f32x3, place: []u32)
+{
+    let n = trunc(u32, len(ways));
+    for (i in 0..n) { place[i] = NO_SIDE; }
+    var lead = f32x3(0.0);
+    for (at in 0..n)
+    {
+        var best: f32 = -3.0e38;
+        var who: u32 = 0;
+        for (i in 0..n)
+        {
+            if (place[i] != NO_SIDE) { continue; }
+            // An eight begins with what is farthest from the last one.
+            let c = select(at % 8 == 0, -dot(ways[i], lead), dot(ways[i], lead));
+            if (c > best)
+            {
+                best = c;
+                who = i;
+            }
+        }
+        place[who] = at;
+        if (at % 8 == 0) { lead = ways[who]; }
+    }
+}
+
+fn hull_point(h: *const Hull, i: u32) -> f32x3 { return f32x3(h.x[i], h.y[i], h.z[i]); }
+
+fn set_planes(h: *Hull) -> bool
+{
+    for (f in 0..h.faces)
+    {
+        let first = h.first[f];
+        let n = h.first[f + 1] - first;
+        let o = hull_point(h, h.corner[first]);
+        var sum = f32x3(0.0);
+        for (k in 1..n - 1)
+        {
+            let a = hull_point(h, h.corner[first + k]) - o;
+            let b = hull_point(h, h.corner[first + k + 1]) - o;
+            sum += cross(a, b);
+        }
+        let l = sqrt(dot(sum, sum));
+        if (!(l > 1.0e-20)) { return false; }
+        let u = sum / l;
+        var off: f32 = -3.0e38;
+        for (p in 0..h.points) { off = max(off, dot(u, hull_point(h, p))); }
+        if (!(off > 0.0)) { return false; }
+        h.nx[f] = u.x;
+        h.ny[f] = u.y;
+        h.nz[f] = u.z;
+        h.off[f] = off;
+    }
+    return true;
+}
+
+fn set_edges(h: *Hull) -> bool
+{
+    if (!find_edges(h)) { return false; }
+    let was = slice(h, 1)[0];
+    var ways: [96]f32x3 = undefined;
+    var place: [96]u32 = undefined;
+    for (e in 0..h.edges)
+    {
+        ways[e] = f32x3(h.ax[e] + h.bx[e], h.ay[e] + h.by[e], h.az[e] + h.bz[e]);
+    }
+    near_first(ways[0..h.edges], place[..]);
+    for (e in 0..h.edges)
+    {
+        let k = place[e];
+        h.px[k] = was.px[e];
+        h.py[k] = was.py[e];
+        h.pz[k] = was.pz[e];
+        h.ux[k] = was.ux[e];
+        h.uy[k] = was.uy[e];
+        h.uz[k] = was.uz[e];
+        h.ax[k] = was.ax[e];
+        h.ay[k] = was.ay[e];
+        h.az[k] = was.az[e];
+        h.bx[k] = was.bx[e];
+        h.by[k] = was.by[e];
+        h.bz[k] = was.bz[e];
+    }
+    return true;
+}
+
+fn find_edges(h: *Hull) -> bool
+{
+    h.edges = 0;
+    for (f in 0..h.faces)
+    {
+        let first = h.first[f];
+        let n = h.first[f + 1] - first;
+        for (k in 0..n)
+        {
+            let a = h.corner[first + k];
+            let b = h.corner[first + (k + 1) % n];
+            // The face on its other side.
+            var o = NO_SIDE;
+            for (q in 0..h.faces)
+            {
+                let qn = h.first[q + 1] - h.first[q];
+                for (j in 0..qn)
+                {
+                    if (h.corner[h.first[q] + j] == b && h.corner[h.first[q] + (j + 1) % qn] == a)
+                    {
+                        o = q;
+                    }
+                }
+            }
+            if (o == NO_SIDE) { return false; }
+            if (o < f) { continue; }
+            if (h.edges == HULL_EDGES) { return false; }
+            let e = h.edges;
+            h.edges += 1;
+            let u = hull_point(h, b) - hull_point(h, a);
+            h.px[e] = h.x[a];
+            h.py[e] = h.y[a];
+            h.pz[e] = h.z[a];
+            h.ux[e] = u.x;
+            h.uy[e] = u.y;
+            h.uz[e] = u.z;
+            h.ax[e] = h.nx[f];
+            h.ay[e] = h.ny[f];
+            h.az[e] = h.nz[f];
+            h.bx[e] = h.nx[o];
+            h.by[e] = h.ny[o];
+            h.bz[e] = h.nz[o];
+        }
+    }
+    return true;
+}
+
+fn set_sizes(h: *Hull) -> bool
+{
+    h.half = f32x3(0.0);
+    h.bound = 0.0;
+    for (p in 0..h.points)
+    {
+        let x = hull_point(h, p);
+        h.half = max(h.half, abs(x));
+        h.bound = max(h.bound, sqrt(dot(x, x)));
+    }
+    h.inner = h.bound;
+    for (f in 0..h.faces) { h.inner = min(h.inner, h.off[f]); }
+    return true;
+}
