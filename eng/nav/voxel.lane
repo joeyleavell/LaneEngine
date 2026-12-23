@@ -1,0 +1,892 @@
+// eng.nav: triangles into columns of floors.
+//
+// A tile and the border around it are a grid of cells. Each triangle leaves in
+// every cell it crosses a fragment: the exact range of heights it has there
+// (the triangle cut by the cell's square), and whether one can walk on it. A
+// solid leaves one fragment, from its underside to its top.
+//
+// The fragments of a cell, sorted, are then joined into groups wherever an
+// agent would not fit between two of them. So a group is something solid, its
+// top is a floor with room above it, and what lies on a floor, or hangs too
+// low over it, is a part of it. The outcome depends on the fragments' values
+// alone, not on their order.
+
+import eng.collision;
+
+const FRAGS: u32 = 65536;   // fragments before they are joined to make room
+const GROUPS: u32 = 32768;
+const TINY: u32 = 4;        // cells: triangles with so few go together
+const SMALL: u32 = 16;      // and with so few; the rest are cut one by one
+const EDGE: f32 = 0.02;     // of a cell: what only touches a cell is not in it
+const BIAS: u32 = 0x80000000;
+
+// What building one tile takes. One a thread.
+pub struct Work
+{
+    dropped: u32,
+    side: u32,     // cells along the tile with its border
+    ox: f32,       // the grid's corner, in metres
+    oz: f32,
+    inv: f32,
+    flat: f32,     // the least y of a normal one walks on
+    height: i32,   // the agent's, in height units
+    step: i32,
+    cursor: Cursor,
+    soup: Soup,
+    // a batch's triangles: the cells they reach
+    x0: []u32,
+    x1: []u32,
+    z0: []u32,
+    z1: []u32,
+    walk: []u32,
+    tiny: []u32,
+    small: []u32,
+    // fragments
+    frags: u32,
+    frag_cell: []u32,
+    frag_lo: []i32,
+    frag_hi: []i32,   // twice the height, and 1 when walked on
+    keys: []u64,
+    // groups, by cell
+    groups: u32,
+    cell_first: []u32,   // side * side + 2
+    lo: []i32,
+    top: []i32,
+    good: []u32,         // 1: walked on
+    // field.lane
+    cell_of: []u32,
+    near: []u32,   // 4 a group: the group beside it; NONE
+    dist: []u32,
+    area: []u8,
+    // carve.lane and after: the tile's own floors
+    t: TileWork,
+    // obstacle.lane: a tile on its way into the mesh
+    made_polys: []Poly,
+    made_verts: []f32x3,
+    made_ends: []u16,
+}
+
+fn make_work(arena: *mem.Arena) -> Work
+{
+    let b = u64(BATCH);
+    let f = u64(FRAGS);
+    let g = u64(GROUPS) + 1;
+    let cells = u64(MAX_SIDE * MAX_SIDE) + 3;
+    return {
+        soup = make_soup(arena),
+        x0 = mem.alloc(arena, u32, b),
+        x1 = mem.alloc(arena, u32, b),
+        z0 = mem.alloc(arena, u32, b),
+        z1 = mem.alloc(arena, u32, b),
+        walk = mem.alloc(arena, u32, b),
+        tiny = mem.alloc(arena, u32, b),
+        small = mem.alloc(arena, u32, b),
+        frag_cell = mem.alloc(arena, u32, f),
+        frag_lo = mem.alloc(arena, i32, f),
+        frag_hi = mem.alloc(arena, i32, f),
+        keys = mem.alloc(arena, u64, f),
+        cell_first = mem.alloc(arena, u32, cells),
+        lo = mem.alloc(arena, i32, g),
+        top = mem.alloc(arena, i32, g),
+        good = mem.alloc(arena, u32, g),
+        cell_of = mem.alloc(arena, u32, g),
+        near = mem.alloc(arena, u32, g * 4),
+        dist = mem.alloc(arena, u32, g),
+        area = mem.alloc(arena, u8, g),
+        t = make_tile_work(arena),
+        made_polys = mem.alloc(arena, Poly, u64(ROUGH)),
+        made_verts = mem.alloc(arena, f32x3, u64(ROUGH)),
+        made_ends = mem.alloc(arena, u16, u64(ROUGH) * u64(MAX_VERTS)),
+        ..
+    };
+}
+
+// The floors of tile x, z with its border: w.groups.
+fn voxelise(n: *const Nav, sources: []const Source, w: *Work, x: i32, z: i32)
+{
+    let edge = f32(n.border) * n.cell;
+    w.side = n.side + n.border * 2;
+    w.ox = f32(x) * n.size - edge;
+    w.oz = f32(z) * n.size - edge;
+    w.inv = 1.0 / n.cell;
+    w.flat = cos(n.agent.slope * PI / 180.0) - 1.0e-4;
+    w.height = i32(ceil(n.agent.height * HEIGHTS));
+    w.step = step_units(n);
+    w.frags = 0;
+    let wide = f32(w.side) * n.cell;
+    for (i in 0..len(sources))
+    {
+        let s = &sources[i];
+        let lo = f32x3(w.ox, s.lo.y - 1.0, w.oz);
+        let hi = f32x3(w.ox + wide, s.hi.y + 1.0, w.oz + wide);
+        if (above(s.lo, hi) || above(lo, s.hi)) { continue; }
+        w.cursor.started = false;
+        w.cursor.sp = 0;
+        w.cursor.at = 0;
+        w.cursor.end = 0;
+        w.cursor.item = 0;
+        var more = true;
+        while (more)
+        {
+            w.soup.count = 0;
+            w.soup.solid_count = 0;
+            more = s.gather(s.host, lo, hi, &w.soup, &w.cursor);
+            cut_triangles(w);
+            for (k in 0..w.soup.solid_count) { cut_solid(w, &w.soup.solids[k]); }
+        }
+    }
+    join_fragments(w);
+}
+
+// The tallest step in height units. On coarse cells the next one over is
+// farther up a slope that can be walked.
+fn step_units(n: *const Nav) -> i32
+{
+    let a = n.agent.slope * PI / 180.0;
+    let rise = n.cell * sin(a) / max(cos(a), 0.1);
+    return i32(ceil(max(n.agent.step, rise) * HEIGHTS)) + 1;
+}
+
+// ---------------------------------------------------------------------------
+// Triangles
+
+fn cut_triangles(w: *Work)
+{
+    if (w.soup.count == 0) { return; }
+    if (w.frags + w.soup.count > FRAGS) { make_room(w); }
+    let (few, some) = measure(w);
+    if (w.frags + few * TINY + some * SMALL > FRAGS) { make_room(w); }
+    w.frags = cut_tiny(w, few, w.frags);
+    w.frags = cut_small(w, w.small, some, w.frags);
+    for (i in 0..w.soup.count)
+    {
+        if (w.x1[i] < w.x0[i]) { continue; }
+        let cells = (w.x1[i] - w.x0[i] + 1) * (w.z1[i] - w.z0[i] + 1);
+        if (cells <= SMALL) { continue; }
+        if (w.frags + cells > FRAGS) { make_room(w); }
+        cut_large(w, i);
+    }
+}
+
+// Joins the fragments there are; the groups go on as fragments.
+fn make_room(w: *Work)
+{
+    join_fragments(w);
+    var k: u32 = 0;
+    for (c in 0..w.side * w.side)
+    {
+        for (g in w.cell_first[c]..w.cell_first[c + 1])
+        {
+            w.frag_cell[k] = c;
+            w.frag_lo[k] = w.lo[g];
+            w.frag_hi[k] = w.top[g] * 2 + bitcast(i32, w.good[g]);
+            k += 1;
+        }
+    }
+    w.frags = k;
+}
+
+// Which cells each triangle's box reaches (x1 < x0: none or done), and whether
+// it is walked on. One within a cell is all there: its fragment is written at
+// once. How many reach a few cells (w.tiny) and some (w.small).
+spmd fn measure(w: uniform *Work) -> uniform (u32, u32)
+{
+    let s = &w.soup;
+    let last = f32(w.side) - 1.0;
+    var few: uniform u32 = 0;
+    var some: uniform u32 = 0;
+    var n: uniform u32 = w.frags;
+    foreach (i in 0..s.count)
+    {
+        let a = f32x3(s.ax[i], s.ay[i], s.az[i]);
+        let b = f32x3(s.bx[i], s.by[i], s.bz[i]);
+        let c = f32x3(s.cx[i], s.cy[i], s.cz[i]);
+        let m = cross(b - a, c - a);
+        let walked = m.y > 0.0 && m.y >= w.flat * sqrt(dot(m, m));
+        // (the same edges as cut_cell's squares have)
+        let shy = select(walked, EDGE, 0.0);
+        let lx = floor((min(min(a.x, b.x), c.x) - w.ox) * w.inv + EDGE);
+        let hx = floor((max(max(a.x, b.x), c.x) - w.ox) * w.inv - shy);
+        let lz = floor((min(min(a.z, b.z), c.z) - w.oz) * w.inv + EDGE);
+        let hz = floor((max(max(a.z, b.z), c.z) - w.oz) * w.inv - shy);
+        let out = hx < 0.0 || hz < 0.0 || lx > last || lz > last || !(lx <= hx && lz <= hz);
+        let x0 = u32(clamp(lx, 0.0, last));
+        let x1 = u32(clamp(hx, 0.0, last));
+        let z0 = u32(clamp(lz, 0.0, last));
+        let z1 = u32(clamp(hz, 0.0, last));
+        let one = !out && x0 == x1 && z0 == z1 && lx == hx && lz == hz;
+        w.x0[i] = select(out || one, 1, x0);
+        w.x1[i] = select(out || one, 0, x1);
+        w.z0[i] = z0;
+        w.z1[i] = z1;
+        w.walk[i] = select(walked, u32(1), u32(0));
+        let ones = select(one, u32(1), u32(0));
+        let at = n + prefix_add(ones);
+        if (one)
+        {
+            scatter(w.frag_cell, at, z0 * w.side + x0);
+            scatter(w.frag_lo, at, low_units(min(min(a.y, b.y), c.y)));
+            let top = top_units(max(max(a.y, b.y), c.y)) * 2;
+            scatter(w.frag_hi, at, top + select(walked, i32(1), i32(0)));
+        }
+        n += reduce_add(ones);
+        let cells = select(out || one, 0, (x1 - x0 + 1) * (z1 - z0 + 1));
+        // (as large as it is, not as much of it as this tile sees: the next one must agree)
+        let whole = (hx - lx + 1.0) * (hz - lz + 1.0);
+        let light = cells > 0 && whole <= f32(TINY);
+        let tiny = select(light, u32(1), u32(0));
+        let small = select(cells > 0 && !light && cells <= SMALL, u32(1), u32(0));
+        let ta = few + prefix_add(tiny);
+        if (tiny != 0) { scatter(w.tiny, ta, i); }
+        few += reduce_add(tiny);
+        let sa = some + prefix_add(small);
+        if (small != 0) { scatter(w.small, sa, i); }
+        some += reduce_add(small);
+    }
+    w.frags = n;
+    return (few, some);
+}
+
+// The heights an edge from p to q has within a square, added to `y` (lowest, highest).
+spmd fn cut_edge(
+    p: varying f32x3,
+    q: varying f32x3,
+    lo: varying f32x2,
+    hi: varying f32x2,
+    y: varying f32x2,
+) -> varying f32x2
+{
+    let d = q - p;
+    let ix = 1.0 / select(abs(d.x) < 1.0e-9, 1.0e-9, d.x);
+    let iz = 1.0 / select(abs(d.z) < 1.0e-9, 1.0e-9, d.z);
+    let ax = (lo.x - p.x) * ix;
+    let bx = (hi.x - p.x) * ix;
+    let az = (lo.y - p.z) * iz;
+    let bz = (hi.y - p.z) * iz;
+    let t0 = max(max(min(ax, bx), min(az, bz)), 0.0);
+    let t1 = min(min(max(ax, bx), max(az, bz)), 1.0);
+    let y0 = p.y + d.y * t0;
+    let y1 = p.y + d.y * t1;
+    let on = t0 <= t1;
+    return select(on, f32x2(min(y.x, min(y0, y1)), max(y.y, max(y0, y1))), y);
+}
+
+// And a corner of the square, when it is inside the triangle. n: the triangle's normal.
+spmd fn cut_corner(
+    a: varying f32x3,
+    b: varying f32x3,
+    c: varying f32x3,
+    n: varying f32x3,
+    x: varying f32,
+    z: varying f32,
+    y: varying f32x2,
+) -> varying f32x2
+{
+    let e0 = (b.z - a.z) * (x - a.x) - (b.x - a.x) * (z - a.z);
+    let e1 = (c.z - b.z) * (x - b.x) - (c.x - b.x) * (z - b.z);
+    let e2 = (a.z - c.z) * (x - c.x) - (a.x - c.x) * (z - c.z);
+    let up = e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0;
+    let down = e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0;
+    let on = (up || down) && abs(n.y) > 1.0e-7;
+    let h = a.y - (n.x * (x - a.x) + n.z * (z - a.z)) / select(on, n.y, 1.0);
+    return select(on, f32x2(min(y.x, h), max(y.y, h)), y);
+}
+
+// The lowest and highest point of a triangle within the square lo..hi; lowest > highest: none.
+// x and z are in cells.
+spmd fn cut_cell(
+    a: varying f32x3,
+    b: varying f32x3,
+    c: varying f32x3,
+    lo: varying f32x2,
+    hi: varying f32x2,
+) -> varying f32x2
+{
+    let n = cross(b - a, c - a);
+    var y: varying f32x2 = f32x2(1.0e30, -1.0e30);
+    y = cut_edge(a, b, lo, hi, y);
+    y = cut_edge(b, c, lo, hi, y);
+    y = cut_edge(c, a, lo, hi, y);
+    y = cut_corner(a, b, c, n, lo.x, lo.y, y);
+    y = cut_corner(a, b, c, n, hi.x, lo.y, y);
+    y = cut_corner(a, b, c, n, lo.x, hi.y, y);
+    y = cut_corner(a, b, c, n, hi.x, hi.y, y);
+    let low = min(min(a.y, b.y), c.y);
+    let top = max(max(a.y, b.y), c.y);
+    return select(y.x <= y.y, f32x2(clamp(y.x, low, top), clamp(y.y, low, top)), y);
+}
+
+spmd fn low_units(y: varying f32) -> varying i32
+{
+    return i32(floor(clamp(y, -1.0e6, 1.0e6) * HEIGHTS + 0.02));
+}
+
+spmd fn top_units(y: varying f32) -> varying i32
+{
+    return i32(ceil(clamp(y, -1.0e6, 1.0e6) * HEIGHTS - 0.02));
+}
+
+// The tiny triangles, over their cells. A cell has the heights of the triangle's plane over the
+// part of the square its bounds reach: right to a fraction of the cell, and much less work than
+// cutting.
+spmd fn cut_tiny(w: uniform *Work, few: uniform u32, from: uniform u32) -> uniform u32
+{
+    let s = &w.soup;
+    var n: uniform u32 = from;
+    let origin = f32x3(w.ox, 0.0, w.oz);
+    let scale = f32x3(w.inv, 1.0, w.inv);
+    foreach (k in 0..few)
+    {
+        let i = w.tiny[k];
+        let a = (f32x3(gather(s.ax, i), gather(s.ay, i), gather(s.az, i)) - origin) * scale;
+        let b = (f32x3(gather(s.bx, i), gather(s.by, i), gather(s.bz, i)) - origin) * scale;
+        let c = (f32x3(gather(s.cx, i), gather(s.cy, i), gather(s.cz, i)) - origin) * scale;
+        let x0 = gather(w.x0, i);
+        let z0 = gather(w.z0, i);
+        let x1 = gather(w.x1, i);
+        let z1 = gather(w.z1, i);
+        let walked = gather(w.walk, i);
+        let shy = select(walked != 0, EDGE, 0.0);
+        let low = min(min(a, b), c);
+        let top = max(max(a, b), c);
+        let m = cross(b - a, c - a);
+        // The sides as lines, inside where they are positive.
+        let way = select(m.y < 0.0, -1.0, 1.0);
+        let ux = (b.z - a.z) * way;
+        let uz = (a.x - b.x) * way;
+        let vx = (c.z - b.z) * way;
+        let vz = (b.x - c.x) * way;
+        let wx = (a.z - c.z) * way;
+        let wz = (c.x - a.x) * way;
+        // The plane's slopes; one that stands up is as high as the triangle.
+        let lies = abs(m.y) > 1.0e-3 * (abs(m.x) + abs(m.z)) + 1.0e-12;
+        let per = 1.0 / select(lies, m.y, 1.0);
+        let gx = -m.x * per;
+        let gz = -m.z * per;
+        var cx: varying u32 = x0;
+        var cz: varying u32 = z0;
+        while (any(cz <= z1))
+        {
+            let lx = max(f32(cx) + shy, low.x);
+            let hx = min(f32(cx) + (1.0 - EDGE), top.x);
+            let lz = max(f32(cz) + shy, low.z);
+            let hz = min(f32(cz) + (1.0 - EDGE), top.z);
+            let mx = (lx + hx) * 0.5;
+            let mz = (lz + hz) * 0.5;
+            let rx = (hx - lx) * 0.5;
+            let rz = (hz - lz) * 0.5;
+            let e0 = ux * (mx - a.x) + uz * (mz - a.z) + abs(ux) * rx + abs(uz) * rz;
+            let e1 = vx * (mx - b.x) + vz * (mz - b.z) + abs(vx) * rx + abs(vz) * rz;
+            let e2 = wx * (mx - c.x) + wz * (mz - c.z) + abs(wx) * rx + abs(wz) * rz;
+            let meets = e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0;
+            let hit = cz <= z1 && lx <= hx && lz <= hz && meets;
+            let y = a.y + gx * (mx - a.x) + gz * (mz - a.z);
+            let far = abs(gx) * rx + abs(gz) * rz;
+            let y0 = select(lies, clamp(y - far, low.y, top.y), low.y);
+            let y1 = select(lies, clamp(y + far, low.y, top.y), top.y);
+            let slot = n + prefix_add(select(hit, u32(1), u32(0)));
+            if (hit)
+            {
+                scatter(w.frag_cell, slot, cz * w.side + cx);
+                scatter(w.frag_lo, slot, low_units(y0));
+                scatter(w.frag_hi, slot, top_units(y1) * 2 + bitcast(i32, walked));
+            }
+            n += reduce_add(select(hit, u32(1), u32(0)));
+            let last = cx >= x1;
+            cx = select(last, x0, cx + 1);
+            cz = select(last, cz + 1, cz);
+        }
+    }
+    return n;
+}
+
+// The small triangles: a lane has a triangle and goes over its cells.
+spmd fn cut_small(
+    w: uniform *Work,
+    list: uniform []const u32,
+    few: uniform u32,
+    from: uniform u32,
+) -> uniform u32
+{
+    let s = &w.soup;
+    var n: uniform u32 = from;
+    let origin = f32x3(w.ox, 0.0, w.oz);
+    let scale = f32x3(w.inv, 1.0, w.inv);
+    foreach (k in 0..few)
+    {
+        let i = list[k];
+        let a = (f32x3(gather(s.ax, i), gather(s.ay, i), gather(s.az, i)) - origin) * scale;
+        let b = (f32x3(gather(s.bx, i), gather(s.by, i), gather(s.bz, i)) - origin) * scale;
+        let c = (f32x3(gather(s.cx, i), gather(s.cy, i), gather(s.cz, i)) - origin) * scale;
+        let x0 = gather(w.x0, i);
+        let z0 = gather(w.z0, i);
+        let x1 = gather(w.x1, i);
+        let z1 = gather(w.z1, i);
+        let walked = gather(w.walk, i);
+        let shy = select(walked != 0, EDGE, 0.0);
+        // (stepping, for there is no vector division of integers)
+        var cx: varying u32 = x0;
+        var cz: varying u32 = z0;
+        while (any(cz <= z1))
+        {
+            let at = f32x2(f32(cx), f32(cz));
+            let y = cut_cell(a, b, c, at + shy, at + (1.0 - EDGE));
+            let hit = cz <= z1 && y.x <= y.y;
+            let slot = n + prefix_add(select(hit, u32(1), u32(0)));
+            if (hit)
+            {
+                scatter(w.frag_cell, slot, cz * w.side + cx);
+                scatter(w.frag_lo, slot, low_units(y.x));
+                scatter(w.frag_hi, slot, top_units(y.y) * 2 + bitcast(i32, walked));
+            }
+            n += reduce_add(select(hit, u32(1), u32(0)));
+            let last = cx >= x1;
+            cx = select(last, x0, cx + 1);
+            cz = select(last, cz + 1, cz);
+        }
+    }
+    return n;
+}
+
+// The part of z0..z1 an edge from p to q covers, added to x (first, last).
+fn edge_span(p: f32x3, q: f32x3, z0: f32, z1: f32, x: f32x2) -> f32x2
+{
+    let d = q.z - p.z;
+    var t0: f32 = 0.0;
+    var t1: f32 = 1.0;
+    if (abs(d) < 1.0e-9)
+    {
+        if (p.z < z0 || p.z > z1) { return x; }
+    }
+    else
+    {
+        let a = (z0 - p.z) / d;
+        let b = (z1 - p.z) / d;
+        t0 = max(min(a, b), 0.0);
+        t1 = min(max(a, b), 1.0);
+        if (t0 > t1) { return x; }
+    }
+    let e = p.x + (q.x - p.x) * t0;
+    let f = p.x + (q.x - p.x) * t1;
+    return f32x2(min(x.x, min(e, f)), max(x.y, max(e, f)));
+}
+
+const LYING: f32 = 0.2;   // metres up a cell: steeper triangles are cut exactly
+
+// One triangle over many cells, a row of them at a time: which ones it meets follows from how
+// far it reaches in the row.
+fn cut_large(w: *Work, i: u32)
+{
+    let s = &w.soup;
+    let origin = f32x3(w.ox, 0.0, w.oz);
+    let scale = f32x3(w.inv, 1.0, w.inv);
+    let a = (f32x3(s.ax[i], s.ay[i], s.az[i]) - origin) * scale;
+    let b = (f32x3(s.bx[i], s.by[i], s.bz[i]) - origin) * scale;
+    let c = (f32x3(s.cx[i], s.cy[i], s.cz[i]) - origin) * scale;
+    let walked = w.walk[i];
+    let shy = select(walked != 0, EDGE, 0.0);
+    let last = f32(w.side - 1);
+    let m = cross(b - a, c - a);
+    let lies = abs(m.x) + abs(m.z) <= abs(m.y) * LYING;
+    for (cz in w.z0[i]..w.z1[i] + 1)
+    {
+        let z0 = f32(cz) + shy;
+        let z1 = f32(cz) + (1.0 - EDGE);
+        var span = edge_span(a, b, z0, z1, f32x2(1.0e9, -1.0e9));
+        span = edge_span(b, c, z0, z1, span);
+        span = edge_span(c, a, z0, z1, span);
+        if (span.x > span.y || span.y < 0.0 || span.x > last + 1.0) { continue; }
+        // (as measure has them)
+        let from = floor(span.x + EDGE);
+        let to = floor(span.y - shy);
+        if (to < from || to < 0.0 || from > last) { continue; }
+        let x0 = u32(max(from, 0.0));
+        let x1 = u32(min(to, last)) + 1;
+        if (lies) { row_lying(w, a, b, c, m, x0, x1, cz, walked); continue; }
+        row_cut(w, a, b, c, x0, x1, cz, walked);
+    }
+}
+
+// Heights from the plane, over the part of each square within the triangle's bounds.
+spmd fn row_lying(
+    w: uniform *Work,
+    a: uniform f32x3,
+    b: uniform f32x3,
+    c: uniform f32x3,
+    m: uniform f32x3,
+    x0: uniform u32,
+    x1: uniform u32,
+    cz: uniform u32,
+    walked: uniform u32,
+)
+{
+    let shy = select(walked != 0, EDGE, 0.0);
+    let low = min(min(a, b), c);
+    let top = max(max(a, b), c);
+    let gx = -m.x / m.y;
+    let gz = -m.z / m.y;
+    let z0 = max(f32(cz) + shy, low.z);
+    let z1 = min(f32(cz) + (1.0 - EDGE), top.z);
+    let base = a.y + gz * ((z0 + z1) * 0.5 - a.z) - gx * a.x;
+    let far = abs(gz) * (z1 - z0) * 0.5;
+    let row = cz * w.side;
+    let from = w.frags - x0;
+    let side = bitcast(i32, walked);
+    foreach (cx in x0..x1)
+    {
+        let l = max(f32(cx) + shy, low.x);
+        let h = min(f32(cx) + (1.0 - EDGE), top.x);
+        let y = base + gx * (l + h) * 0.5;
+        let r = far + abs(gx) * (h - l) * 0.5;
+        w.frag_cell[from + cx] = row + cx;
+        w.frag_lo[from + cx] = low_units(clamp(y - r, low.y, top.y));
+        w.frag_hi[from + cx] = top_units(clamp(y + r, low.y, top.y)) * 2 + side;
+    }
+    w.frags += x1 - x0;
+}
+
+spmd fn row_cut(
+    w: uniform *Work,
+    a: uniform f32x3,
+    b: uniform f32x3,
+    c: uniform f32x3,
+    x0: uniform u32,
+    x1: uniform u32,
+    cz: uniform u32,
+    walked: uniform u32,
+)
+{
+    let shy = select(walked != 0, EDGE, 0.0);
+    let row = cz * w.side;
+    let from = w.frags - x0;
+    let low = min(min(a.y, b.y), c.y);
+    let top = max(max(a.y, b.y), c.y);
+    foreach (cx in x0..x1)
+    {
+        let at = f32x2(f32(cx), f32(cz));
+        let y = cut_cell(a, b, c, at + shy, at + (1.0 - EDGE));
+        // (it meets the square, whatever rounding says)
+        let on = y.x <= y.y;
+        w.frag_cell[from + cx] = row + cx;
+        w.frag_lo[from + cx] = low_units(select(on, y.x, low));
+        w.frag_hi[from + cx] = top_units(select(on, y.y, top)) * 2 + bitcast(i32, walked);
+    }
+    w.frags += x1 - x0;
+}
+
+fn cut_solid(w: *Work, s: *const Solid)
+{
+    let up = quat_turn(s.rotation, f32x3(0.0, 1.0, 0.0));
+    var e = f32x3(s.radius) + s.half;
+    if (s.kind == collision.BOX)
+    {
+        e = abs(quat_turn(s.rotation, f32x3(s.half.x, 0.0, 0.0)))
+            + abs(quat_turn(s.rotation, f32x3(0.0, s.half.y, 0.0)))
+            + abs(quat_turn(s.rotation, f32x3(0.0, 0.0, s.half.z)));
+    }
+    let last = f32(w.side) - 1.0;
+    let lx = floor((s.centre.x - e.x - w.ox) * w.inv);
+    let hx = floor((s.centre.x + e.x - w.ox) * w.inv);
+    let lz = floor((s.centre.z - e.z - w.oz) * w.inv);
+    let hz = floor((s.centre.z + e.z - w.oz) * w.inv);
+    if (hx < 0.0 || hz < 0.0 || lx > last || lz > last || !(lx <= hx && lz <= hz)) { return; }
+    let x0 = u32(clamp(lx, 0.0, last));
+    let x1 = u32(clamp(hx, 0.0, last)) + 1;
+    let z0 = u32(clamp(lz, 0.0, last));
+    let z1 = u32(clamp(hz, 0.0, last)) + 1;
+    if (w.frags + (x1 - x0) * (z1 - z0) > FRAGS) { make_room(w); }
+    if (s.kind != collision.BOX)
+    {
+        w.frags = cut_round(w, s, x0, x1, z0, z1, w.frags);
+    }
+    else if (abs(up.y) > 0.99999)
+    {
+        w.frags = cut_upright(w, s, x0, x1, z0, z1, w.frags);
+    }
+    else
+    {
+        w.frags = cut_box(w, s, x0, x1, z0, z1, w.frags);
+    }
+}
+
+spmd fn cut_round(
+    w: uniform *Work,
+    s: uniform *const Solid,
+    x0: uniform u32,
+    x1: uniform u32,
+    z0: uniform u32,
+    z1: uniform u32,
+    from: uniform u32,
+) -> uniform u32
+{
+    var n: uniform u32 = from;
+    let r = s.radius * w.inv;
+    let px = (s.centre.x - w.ox) * w.inv;
+    let pz = (s.centre.z - w.oz) * w.inv;
+    for (cz in z0..z1)
+    {
+        let dz = max(max(f32(cz) + EDGE - pz, pz - (f32(cz) + 1.0 - EDGE)), 0.0);
+        foreach (cx in x0..x1)
+        {
+            let dx = max(max(f32(cx) + EDGE - px, px - (f32(cx) + 1.0 - EDGE)), 0.0);
+            let left = r * r - dx * dx - dz * dz;
+            let hit = left > 0.0;
+            let up = sqrt(max(left, 0.0)) / max(r, 1.0e-6);   // the normal's y, and of the radius
+            let tall = s.half.y + up * s.radius;
+            let slot = n + prefix_add(select(hit, u32(1), u32(0)));
+            if (hit)
+            {
+                scatter(w.frag_cell, slot, cz * w.side + cx);
+                scatter(w.frag_lo, slot, low_units(s.centre.y - tall));
+                let top = top_units(s.centre.y + tall) * 2;
+                scatter(w.frag_hi, slot, top + select(up >= w.flat, i32(1), i32(0)));
+            }
+            n += reduce_add(select(hit, u32(1), u32(0)));
+        }
+    }
+    return n;
+}
+
+// A box that stands upright, turned about y only: the same heights everywhere.
+spmd fn cut_upright(
+    w: uniform *Work,
+    s: uniform *const Solid,
+    x0: uniform u32,
+    x1: uniform u32,
+    z0: uniform u32,
+    z1: uniform u32,
+    from: uniform u32,
+) -> uniform u32
+{
+    var n: uniform u32 = from;
+    let u = quat_turn(s.rotation, f32x3(1.0, 0.0, 0.0));
+    let v = quat_turn(s.rotation, f32x3(0.0, 0.0, 1.0));
+    let hu = s.half.x * w.inv;
+    let hv = s.half.z * w.inv;
+    let px = (s.centre.x - w.ox) * w.inv;
+    let pz = (s.centre.z - w.oz) * w.inv;
+    let cell = 0.5 - EDGE;
+    let ru = hu + cell * (abs(u.x) + abs(u.z));
+    let rv = hv + cell * (abs(v.x) + abs(v.z));
+    let rx = cell + abs(u.x) * hu + abs(v.x) * hv;
+    let rz = cell + abs(u.z) * hu + abs(v.z) * hv;
+    let low = low_height(s.centre.y - s.half.y);
+    let top = top_height(s.centre.y + s.half.y) * 2 + 1;
+    for (cz in z0..z1)
+    {
+        let dz = f32(cz) + 0.5 - pz;
+        if (abs(dz) > rz) { continue; }
+        foreach (cx in x0..x1)
+        {
+            let dx = f32(cx) + 0.5 - px;
+            let hit = abs(dx) <= rx
+                && abs(dx * u.x + dz * u.z) <= ru
+                && abs(dx * v.x + dz * v.z) <= rv;
+            let slot = n + prefix_add(select(hit, u32(1), u32(0)));
+            if (hit)
+            {
+                scatter(w.frag_cell, slot, cz * w.side + cx);
+                scatter(w.frag_lo, slot, low);
+                scatter(w.frag_hi, slot, top);
+            }
+            n += reduce_add(select(hit, u32(1), u32(0)));
+        }
+    }
+    return n;
+}
+
+fn low_height(y: f32) -> i32 { return i32(floor(clamp(y, -1.0e6, 1.0e6) * HEIGHTS + 0.02)); }
+
+fn top_height(y: f32) -> i32 { return i32(ceil(clamp(y, -1.0e6, 1.0e6) * HEIGHTS - 0.02)); }
+
+// The corners of a box's face triangle k, 0..12, counter-clockwise from outside.
+fn face_triangle(s: *const Solid, k: u32) -> [3]f32x3
+{
+    let axis = k / 4;
+    let sign = select((k & 2) != 0, 1.0, -1.0);
+    let a = (axis + 1) % 3;
+    let b = (axis + 2) % 3;
+    var quad: [4]f32x3 = undefined;
+    for (c in 0..u32(4))
+    {
+        let i = select(sign > 0.0, c, 3 - c);
+        let p = select(i == 1 || i == 2, 1.0, -1.0);
+        let q = select(i >= 2, 1.0, -1.0);
+        var v = f32x3(0.0);
+        v[axis] = sign;
+        v[a] = p;
+        v[b] = q;
+        quad[c] = s.centre + quat_turn(s.rotation, v * s.half);
+    }
+    if ((k & 1) == 0) { return [quad[0], quad[1], quad[2]]; }
+    return [quad[0], quad[2], quad[3]];
+}
+
+// Any other box, from its faces.
+spmd fn cut_box(
+    w: uniform *Work,
+    s: uniform *const Solid,
+    x0: uniform u32,
+    x1: uniform u32,
+    z0: uniform u32,
+    z1: uniform u32,
+    from: uniform u32,
+) -> uniform u32
+{
+    var n: uniform u32 = from;
+    let origin = f32x3(w.ox, 0.0, w.oz);
+    let scale = f32x3(w.inv, 1.0, w.inv);
+    var tris: [12][3]f32x3 = undefined;
+    var walked: [12]bool = undefined;
+    for (k in 0..u32(12))
+    {
+        let v = face_triangle(s, k);
+        let m = cross(v[1] - v[0], v[2] - v[0]);
+        walked[k] = m.y > 0.0 && m.y >= w.flat * sqrt(dot(m, m));
+        for (c in 0..u32(3)) { tris[k][c] = (v[c] - origin) * scale; }
+    }
+    for (cz in z0..z1)
+    {
+        foreach (cx in x0..x1)
+        {
+            let at = f32x2(f32(cx), f32(cz));
+            var all_: varying f32x2 = f32x2(1.0e30, -1.0e30);
+            var best: varying f32 = -1.0e30;   // the highest that is walked on
+            for (k in 0..u32(12))
+            {
+                let y = cut_cell(tris[k][0], tris[k][1], tris[k][2], at + EDGE, at + (1.0 - EDGE));
+                let on = y.x <= y.y;
+                all_ = select(on, f32x2(min(all_.x, y.x), max(all_.y, y.y)), all_);
+                if (walked[k]) { best = select(on, max(best, y.y), best); }
+            }
+            let hit = all_.x <= all_.y;
+            let slot = n + prefix_add(select(hit, u32(1), u32(0)));
+            if (hit)
+            {
+                scatter(w.frag_cell, slot, cz * w.side + cx);
+                scatter(w.frag_lo, slot, low_units(all_.x));
+                let walk = best >= all_.y - 0.05;
+                scatter(w.frag_hi, slot, top_units(all_.y) * 2 + select(walk, i32(1), i32(0)));
+            }
+            n += reduce_add(select(hit, u32(1), u32(0)));
+        }
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// Fragments into groups
+
+fn key_of(lo: i32, hi: i32) -> u64
+{
+    return (u64(bitcast(u32, lo) ^ BIAS) << 32) | u64(bitcast(u32, hi) ^ BIAS);
+}
+
+fn join_fragments(w: *Work)
+{
+    let cells = w.side * w.side;
+    for (c in 0..cells + 2) { w.cell_first[c] = 0; }
+    for (k in 0..w.frags) { w.cell_first[w.frag_cell[k] + 2] += 1; }
+    for (c in 2..cells + 2) { w.cell_first[c] += w.cell_first[c - 1]; }
+    for (k in 0..w.frags)
+    {
+        let c = w.frag_cell[k] + 1;
+        let at = w.cell_first[c];
+        w.cell_first[c] = at + 1;
+        w.keys[at] = key_of(w.frag_lo[k], w.frag_hi[k]);
+    }
+    var g: u32 = 0;
+    var from: u32 = 0;
+    for (c in 0..cells)
+    {
+        // (cell_first[c + 1] is the end of c's fragments until the groups are counted)
+        let end = w.cell_first[c + 1];
+        w.cell_first[c] = g;
+        let n = end - from;
+        if (n > 1) { sort_keys(w.keys[u64(from)..u64(end)]); }
+        if (n > 0 && g + n >= GROUPS)
+        {
+            // (more floors than any level has: the lowest stay)
+            w.dropped += n;
+            from = end;
+            continue;
+        }
+        var k = from;
+        while (k < end)
+        {
+            let lo = bitcast(i32, trunc(u32, w.keys[k] >> 32) ^ BIAS);
+            var top: i32 = lo;
+            var best: i32 = -FAR_UP;
+            while (k < end)
+            {
+                let l = bitcast(i32, trunc(u32, w.keys[k] >> 32) ^ BIAS);
+                if (l - top >= w.height && l != lo) { break; }
+                let h = bitcast(i32, trunc(u32, w.keys[k]) ^ BIAS);
+                top = max(top, h >> 1);
+                if ((h & 1) != 0) { best = max(best, h >> 1); }
+                k += 1;
+            }
+            w.lo[g] = lo;
+            w.top[g] = top;
+            // What one steps over is walked on when there is ground under it.
+            w.good[g] = select(best >= top - w.step, u32(1), u32(0));
+            w.cell_of[g] = c;
+            g += 1;
+        }
+        from = end;
+    }
+    w.cell_first[cells] = g;
+    w.groups = g;
+}
+
+fn sort_keys(k: []u64)
+{
+    let n = len(k);
+    if (n > 24) { heap_sort(k); return; }
+    for (i in 1..n)
+    {
+        let v = k[i];
+        var j = i;
+        while (j > 0 && k[j - 1] > v)
+        {
+            k[j] = k[j - 1];
+            j -= 1;
+        }
+        k[j] = v;
+    }
+}
+
+fn heap_sort(k: []u64)
+{
+    let n = len(k);
+    var i = n / 2;
+    while (i > 0)
+    {
+        i -= 1;
+        sift(k, i, n);
+    }
+    var end = n;
+    while (end > 1)
+    {
+        end -= 1;
+        let t = k[0];
+        k[0] = k[end];
+        k[end] = t;
+        sift(k, 0, end);
+    }
+}
+
+fn sift(k: []u64, from: u64, n: u64)
+{
+    var i = from;
+    let v = k[i];
+    while (i * 2 + 1 < n)
+    {
+        var c = i * 2 + 1;
+        if (c + 1 < n && k[c + 1] > k[c]) { c += 1; }
+        if (k[c] <= v) { break; }
+        k[i] = k[c];
+        i = c;
+    }
+    k[i] = v;
+}

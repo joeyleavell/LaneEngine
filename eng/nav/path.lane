@@ -1,0 +1,904 @@
+// eng.nav: the way there, and other questions about the mesh.
+//
+// Each takes the mesh as it is and a Search, the room one thread works in:
+//
+//     var s = nav.make_search(&arena, &n);
+//     let a = nav.locate(&n, feet, 1.0);
+//     let p = nav.find_path(&n, &s, a, b, nav.ANY, corners[..]);
+//
+// Paths are found over polygons (A*, entering each where the straight way to
+// the goal would) and then pulled taut within them. When the goal cannot be
+// reached the path leads as near as one can get, and says so.
+
+import std.mem;
+
+struct Node
+{
+    at: f32x3,    // where the polygon is entered
+    g: f32,       // the cost to there
+    from: u32,    // polygon
+    link: u32,    // the way in
+    stamp: u32,   // of the search it is from
+    shut: u32,    // 1: done with
+}
+
+struct Item
+{
+    f: f32,
+    poly: u32,
+}
+
+// Room for one search at a time. Give each thread its own.
+pub struct Search
+{
+    stamp: u32,
+    nodes: []Node,   // by polygon
+    heap: []Item,
+    count: u32,
+    trail: []u32,    // links from the start to the goal
+    list: []u32,     // polygons, flood's
+    visited: u32,    // polygons the last search looked at
+}
+
+const TRAIL: u32 = 4096;
+
+pub fn make_search(arena: *mem.Arena, n: *const Nav) -> Search
+{
+    let polys = u64(max(trunc(u32, len(n.polys)), 1));
+    return {
+        stamp = 0,
+        nodes = mem.alloc(arena, Node, polys),
+        heap = mem.alloc(arena, Item, polys * 4 + 64),
+        count = 0,
+        trail = mem.alloc(arena, u32, u64(TRAIL)),
+        list = mem.alloc(arena, u32, polys),
+        visited = 0,
+    };
+}
+
+pub struct Bend
+{
+    at: f32x3,
+    jump: u32 = NONE,   // the jump that starts here (Nav.jumps); it ends at the next bend
+}
+
+pub struct Path
+{
+    found: bool,     // there is a way, if only part of it
+    partial: bool,   // it ends short of the goal, at `end`
+    count: u32,      // corners, the start and the end among them
+    cut: bool,       // there were more than room for
+    length: f32,     // metres
+    cost: f32,
+    polys: u32,      // it goes through this many (Search.trail has the links between)
+    end: Spot,
+}
+
+// ---------------------------------------------------------------------------
+// The heap: the least f first, then the lower polygon, so that ties are no
+// matter of what came before
+
+fn item_before(a: Item, b: Item) -> bool { return a.f < b.f || (a.f == b.f && a.poly < b.poly); }
+
+fn push(s: *Search, f: f32, poly: u32)
+{
+    var i = s.count;
+    if (u64(i) >= len(s.heap)) { return; }
+    let v = Item{ f = f, poly = poly };
+    s.count = i + 1;
+    while (i > 0)
+    {
+        let up = (i - 1) / 2;
+        if (!item_before(v, s.heap[up])) { break; }
+        s.heap[i] = s.heap[up];
+        i = up;
+    }
+    s.heap[i] = v;
+}
+
+fn pop(s: *Search) -> Item
+{
+    let out = s.heap[0];
+    s.count -= 1;
+    let n = s.count;
+    let v = s.heap[n];
+    var i: u32 = 0;
+    while (i * 2 + 1 < n)
+    {
+        var c = i * 2 + 1;
+        if (c + 1 < n && item_before(s.heap[c + 1], s.heap[c])) { c += 1; }
+        if (!item_before(s.heap[c], v)) { break; }
+        s.heap[i] = s.heap[c];
+        i = c;
+    }
+    s.heap[i] = v;
+    return out;
+}
+
+fn begin_search(s: *Search)
+{
+    s.stamp += 1;
+    s.count = 0;
+    s.visited = 0;
+    if (s.stamp == 0)
+    {
+        for (i in 0..len(s.nodes)) { s.nodes[i].stamp = 0; }
+        s.stamp = 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What may be crossed
+
+// What a metre in area `a` costs; less than 0: not to be crossed.
+fn metre_cost(n: *const Nav, f: *const Filter, a: u8) -> f32
+{
+    let area = &n.areas[a];
+    let k = u32(bitcast(u8, area.kind));
+    if (!area.open || (f.ground >> k) & 1 == 0) { return -1.0; }
+    return area.cost * f.cost[k];
+}
+
+fn least_cost(n: *const Nav, f: *const Filter) -> f32
+{
+    var c: f32 = 1.0;
+    for (k in 0..GROUNDS) { c = min(c, max(f.cost[k], 0.01)); }
+    return c * n.cheapest;
+}
+
+// Opens or closes the areas of `owner` (a door's entity): nothing is built anew. Returns how
+// many there are.
+pub fn set_open(n: *Nav, owner: u32, open: bool) -> u32
+{
+    var count: u32 = 0;
+    for (i in 1..n.area_count)
+    {
+        if (n.areas[i].owner != owner) { continue; }
+        n.areas[i].open = open;
+        count += 1;
+    }
+    for (i in 0..n.jump_count)
+    {
+        if (n.jumps[i].owner != owner) { continue; }
+        n.jumps[i].open = open;
+        count += 1;
+    }
+    if (count > 0) { n.version += 1; }
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// Places
+
+fn flat2(v: f32x3) -> f32 { return v.x * v.x + v.z * v.z; }
+
+// > 0: c is on the inside of the edge a to b.
+fn turn3(a: f32x3, b: f32x3, c: f32x3) -> f32
+{
+    return (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z);
+}
+
+// Where along a to b (0..1) is nearest to p, seen from above.
+fn along(a: f32x3, b: f32x3, p: f32x3) -> f32
+{
+    let d = b - a;
+    let l = flat2(d);
+    if (l < 1.0e-12) { return 0.0; }
+    return clamp(((p.x - a.x) * d.x + (p.z - a.z) * d.z) / l, 0.0, 1.0);
+}
+
+pub fn inside(n: *const Nav, poly: u32, p: f32x3) -> bool
+{
+    let q = &n.polys[poly];
+    let count = u32(q.count);
+    for (k in 0..count)
+    {
+        if (turn3(corner(n, poly, k), corner(n, poly, (k + 1) % count), p) < 0.0) { return false; }
+    }
+    return true;
+}
+
+// The point of a polygon nearest to p, seen from above.
+pub fn nearest_in(n: *const Nav, poly: u32, p: f32x3) -> f32x3
+{
+    if (inside(n, poly, p)) { return f32x3(p.x, plane_height(n, poly, p), p.z); }
+    let count = u32(n.polys[poly].count);
+    var best = corner(n, poly, 0);
+    var off: f32 = 1.0e30;
+    for (k in 0..count)
+    {
+        let a = corner(n, poly, k);
+        let b = corner(n, poly, (k + 1) % count);
+        let q = a + (b - a) * along(a, b, p);
+        let d = flat2(q - p);
+        if (d < off) { off = d; best = q; }
+    }
+    return best;
+}
+
+// The height of a polygon's corners at p, roughly: floor_height is exact.
+fn plane_height(n: *const Nav, poly: u32, p: f32x3) -> f32
+{
+    let q = &n.polys[poly];
+    var sum: f32 = 0.0;
+    var y: f32 = 0.0;
+    for (k in 0..u32(q.count))
+    {
+        let c = corner(n, poly, k);
+        let w = 1.0 / (flat2(c - p) + 1.0e-4);
+        sum += w;
+        y += c.y * w;
+    }
+    return y / sum;
+}
+
+// The ground at x, z of the floor nearest to height y; y itself when there is none.
+pub fn floor_height(n: *const Nav, p: f32x3) -> f32
+{
+    let c = column_at(n, p.x, p.z);
+    var best = p.y;
+    var off: f32 = 1.0e30;
+    for (k in c.first..c.end)
+    {
+        if (n.floor_kind[k] == SOLID) { continue; }
+        let y = f32(i32(n.floor_y[k]) + c.base) * UNIT;
+        if (abs(y - p.y) < off) { off = abs(y - p.y); best = y; }
+    }
+    return best;
+}
+
+// The floor of cell x, z (metres) that suits p best: (row, squared distance). Being far below
+// or above counts double.
+fn best_floor(n: *const Nav, x: f32, z: f32, p: f32x3, flat: f32, most: f32) -> (u32, f32, f32)
+{
+    let c = column_at(n, x, z);
+    var row = NONE;
+    var off = most;
+    var at: f32 = 0.0;
+    for (k in c.first..c.end)
+    {
+        if (n.floor_poly[k] & NO_POLY == NO_POLY) { continue; }
+        let y = f32(i32(n.floor_y[k]) + c.base) * UNIT;
+        let dy = (y - p.y) * 2.0;
+        let d = flat + dy * dy;
+        if (d < off) { off = d; row = k; at = y; }
+    }
+    return (row, off, at);
+}
+
+// The place on the mesh nearest to p, within `reach` metres.
+pub fn locate(n: *const Nav, p: f32x3, reach: f32) -> Spot
+{
+    let none = Spot{ at = p, poly = NONE };
+    if (!n.built) { return none; }
+    let up = n.agent.step + n.agent.height * 0.5;
+    var most = max(reach, up);
+    most = most * most * 4.0;
+    // Under one's feet, nearly always.
+    let (row, d, y) = best_floor(n, p.x, p.z, p, 0.0, up * up * 4.0);
+    if (row != NONE)
+    {
+        let s = spot_of(n, row, p, y);
+        if (length(s.at.xz - p.xz) <= max(reach, 0.01)) { return s; }
+    }
+    // Then around, ring by ring.
+    var best = NONE;
+    var off = most;
+    var at = f32x3(0.0);
+    let rings = bitcast(i32, u32(reach / n.cell) + 1);
+    for (r in 1..rings + 1)
+    {
+        let near = max(f32(r) - 1.0, 0.0) * n.cell;
+        if (best != NONE && near * near > off) { break; }
+        for (i in 0..r * 8)
+        {
+            // Round the square, from its corner.
+            let s = i / (r * 2);
+            let k = i % (r * 2) - r;
+            var dx = k;
+            var dz = -r;
+            if (s == 1) { dx = r; dz = k; }
+            if (s == 2) { dx = -k; dz = r; }
+            if (s == 3) { dx = -r; dz = -k; }
+            let x = p.x + f32(dx) * n.cell;
+            let z = p.z + f32(dz) * n.cell;
+            let flat = f32(dx * dx + dz * dz) * n.cell * n.cell;
+            if (flat > reach * reach) { continue; }
+            let (k2, d2, y2) = best_floor(n, x, z, p, flat, off);
+            if (k2 == NONE || n.floor_poly[k2] & SHUT != 0) { continue; }
+            best = k2;
+            off = d2;
+            at = f32x3(x, y2, z);
+        }
+    }
+    if (best == NONE) { return none; }
+    let s = spot_of(n, best, at, at.y);
+    // As near to p as that polygon comes.
+    let q = nearest_in(n, s.poly, p);
+    return { at = f32x3(q.x, floor_height(n, f32x3(q.x, s.at.y, q.z)), q.z), poly = s.poly };
+}
+
+fn spot_of(n: *const Nav, row: u32, p: f32x3, y: f32) -> Spot
+{
+    let c = tile_at(n, p.x, p.z);
+    let poly = c * n.cap_polys + u32(n.floor_poly[row] & NO_POLY);
+    if (n.floor_poly[row] & OFF == 0) { return { at = f32x3(p.x, y, p.z), poly = poly }; }
+    let q = nearest_in(n, poly, p);
+    return { at = f32x3(q.x, floor_height(n, f32x3(q.x, y, q.z)), q.z), poly = poly };
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+
+// The next link of a polygon after `row` (NONE: the first): those within the tile, then the rest.
+fn next_link(n: *const Nav, q: *const Poly, row: u32) -> u32
+{
+    if (row == NONE) { return select(q.links > 0, q.first, q.outer); }
+    let last = q.first + u32(q.links);
+    if (row >= q.first && row < last)
+    {
+        return select(row + 1 < last, row + 1, q.outer);
+    }
+    return n.links[row].next;
+}
+
+// Where one going from p to `to` best crosses the edge a b.
+fn cross_at(p: f32x3, to: f32x3, a: f32x3, b: f32x3) -> f32x3
+{
+    let ex = b.x - a.x;
+    let ez = b.z - a.z;
+    let dx = to.x - p.x;
+    let dz = to.z - p.z;
+    let den = dz * ex - dx * ez;
+    if (abs(den) < 1.0e-9) { return a + (b - a) * along(a, b, p); }
+    let k = ((a.z - p.z) * dx - (a.x - p.x) * dz) / den;
+    return a + (b - a) * clamp(k, 0.0, 1.0);
+}
+
+// The way over the polygons from `from` to `to`: the links into s.trail. Returns how many, and
+// whether it got there; else the way to the nearest polygon it found.
+fn search(n: *const Nav, s: *Search, from: Spot, to: Spot, f: *const Filter) -> (u32, bool, u32)
+{
+    begin_search(s);
+    let least = least_cost(n, f);
+    let goal = to.at;
+    s.nodes[from.poly] = {
+        at = from.at,
+        g = 0.0,
+        from = NONE,
+        link = NONE,
+        stamp = s.stamp,
+        shut = 0,
+    };
+    var near = from.poly;
+    var near_h = length(goal - from.at);
+    push(s, near_h * least, from.poly);
+    var got = false;
+    while (s.count > 0)
+    {
+        let p = pop(s).poly;
+        let node = s.nodes[p];
+        if (node.shut != 0) { continue; }
+        s.nodes[p].shut = 1;
+        s.visited += 1;
+        if (p == to.poly) { got = true; break; }
+        let q = &n.polys[p];
+        let here = max(metre_cost(n, f, q.area), 0.01);
+        var row = next_link(n, q, NONE);
+        while (row != NONE)
+        {
+            let l = &n.links[row];
+            let this = row;
+            row = next_link(n, q, row);
+            if (l.ways & OUT == 0 || l.to == node.from) { continue; }
+            let there = metre_cost(n, f, n.polys[l.to].area);
+            if (there < 0.0) { continue; }
+            let m = &s.nodes[l.to];
+            let seen = m.stamp == s.stamp;
+            if (seen && m.shut != 0) { continue; }
+            var at = l.a;
+            var g = node.g;
+            if (l.jump != NONE)
+            {
+                let j = &n.jumps[l.jump];
+                if (!f.jumps || !j.open) { continue; }
+                g += length(l.a - node.at) * here + j.cost;
+                at = select(j.start == l.to && j.end == p, j.from, j.to);
+            }
+            else
+            {
+                at = cross_at(node.at, goal, l.a, l.b);
+                g += length(at - node.at) * here;
+            }
+            var h = length(goal - at) * least;
+            if (l.to == to.poly) { h = length(goal - at) * there; }
+            if (seen && g >= m.g) { continue; }
+            s.nodes[l.to] = { at = at, g = g, from = p, link = this, stamp = s.stamp, shut = 0 };
+            push(s, g + h, l.to);
+            let rest = length(goal - at);
+            if (rest < near_h) { near_h = rest; near = l.to; }
+        }
+    }
+    let last = select(got, to.poly, near);
+    // Back along the links, then the right way round.
+    var count: u32 = 0;
+    var k = last;
+    while (s.nodes[k].from != NONE) { count += 1; k = s.nodes[k].from; }
+    k = last;
+    var at = count;
+    while (s.nodes[k].from != NONE)
+    {
+        at -= 1;
+        if (at < TRAIL) { s.trail[at] = s.nodes[k].link; }
+        k = s.nodes[k].from;
+    }
+    return (min(count, TRAIL), got && count <= TRAIL, last);
+}
+
+struct Pull
+{
+    out: []Bend,
+    count: u32,
+    cut: bool,
+    length: f32,
+    last: f32x3,
+}
+
+fn put_bend(p: *Pull, at: f32x3, jump: u32)
+{
+    if (p.count > 0)
+    {
+        let d = at - p.last;
+        let l = length(d);
+        // Twice the same corner is one.
+        if (l < 1.0e-4 && jump == NONE) { return; }
+        p.length += l;
+        if (l < 1.0e-4 && u64(p.count) <= len(p.out) && p.out[p.count - 1].jump == NONE)
+        {
+            p.out[p.count - 1].jump = jump;
+            return;
+        }
+    }
+    p.last = at;
+    if (u64(p.count) >= len(p.out)) { p.cut = true; return; }
+    p.out[p.count] = { at = at, jump = jump };
+    p.count += 1;
+}
+
+// The corners of the shortest way from `from` to `to` through links trail[first..last],
+// without the start.
+fn pull_taut(n: *const Nav, trail: []const u32, from: f32x3, to: f32x3, p: *Pull)
+{
+    let count = trunc(u32, len(trail));
+    var apex = from;
+    var left = from;
+    var right = from;
+    var left_i: u32 = 0;
+    var right_i: u32 = 0;
+    var i: u32 = 0;
+    // Portal i: link i's edge; `count`: the goal.
+    while (i <= count)
+    {
+        var l = to;
+        var r = to;
+        if (i < count) { l = n.links[trail[i]].a; r = n.links[trail[i]].b; }
+        // One who stands on the edge is through it: it does not narrow the way.
+        let fresh = flat2(apex - left) < 1.0e-9 && flat2(apex - right) < 1.0e-9;
+        if (fresh && i < count && flat2(l + (r - l) * along(l, r, apex) - apex) < 1.0e-8)
+        {
+            i += 1;
+            left_i = i;
+            right_i = i;
+            continue;
+        }
+        // The right side in.
+        if (turn3(apex, right, r) >= 0.0)
+        {
+            if (flat2(apex - right) < 1.0e-9 || turn3(apex, left, r) < 0.0)
+            {
+                right = r;
+                right_i = i;
+            }
+            else
+            {
+                put_bend(p, left, NONE);
+                apex = left;
+                right = apex;
+                i = left_i + 1;
+                left_i = i;
+                right_i = i;
+                left = apex;
+                continue;
+            }
+        }
+        if (turn3(apex, left, l) <= 0.0)
+        {
+            if (flat2(apex - left) < 1.0e-9 || turn3(apex, right, l) > 0.0)
+            {
+                left = l;
+                left_i = i;
+            }
+            else
+            {
+                put_bend(p, right, NONE);
+                apex = right;
+                left = apex;
+                i = right_i + 1;
+                left_i = i;
+                right_i = i;
+                right = apex;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    put_bend(p, to, NONE);
+}
+
+// The way from one place to another: its corners into `out`, the start first.
+pub fn find_path(n: *const Nav, s: *Search, from: Spot, to: Spot, f: Filter, out: []Bend) -> Path
+{
+    var r = Path{ end = from, .. };
+    if (!poly_valid(n, from.poly) || !poly_valid(n, to.poly)) { return r; }
+    var filter = f;
+    let (count, got, last) = search(n, s, from, to, &filter);
+    r.found = true;
+    r.partial = !got;
+    r.polys = count + 1;
+    r.cost = s.nodes[last].g;
+    r.end = to;
+    if (!got)
+    {
+        let q = nearest_in(n, last, to.at);
+        r.end = { at = f32x3(q.x, floor_height(n, q), q.z), poly = last };
+    }
+    let here = max(metre_cost(n, &filter, n.polys[last].area), 0.01);
+    r.cost += length(r.end.at - s.nodes[last].at) * here;
+    let p = trace_bends(n, s.trail[0..u64(count)], from.at, r.end.at, out);
+    r.count = p.count;
+    r.cut = p.cut;
+    r.length = p.length;
+    return r;
+}
+
+// The corners from `from` to `to` over a trail of links, jumps between them.
+fn trace_bends(n: *const Nav, trail: []const u32, from: f32x3, to: f32x3, out: []Bend) -> Pull
+{
+    var p = Pull{ out = out, count = 0, cut = false, length = 0.0, last = from };
+    put_bend(&p, from, NONE);
+    var at = from;
+    var first: u64 = 0;
+    for (i in 0..len(trail))
+    {
+        let l = &n.links[trail[i]];
+        if (l.jump == NONE) { continue; }
+        pull_taut(n, trail[first..i], at, l.a, &p);
+        put_bend(&p, l.a, l.jump);
+        let j = &n.jumps[l.jump];
+        at = select(l.to == j.end, j.to, j.from);
+        put_bend(&p, at, NONE);
+        first = i + 1;
+    }
+    pull_taut(n, trail[first..len(trail)], at, to, &p);
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// Along the ground
+
+pub struct Ray
+{
+    hit: bool,       // it came to an edge of the mesh
+    t: f32,          // how far of the way it got, 0..1
+    end: Spot,
+    normal: f32x3,   // of the edge, towards where it came from
+}
+
+// The walked link of polygon p whose edge holds the point c (on p's edge a b);
+// NONE: that is where the mesh ends. `back` is the polygon it came from.
+fn way_over(n: *const Nav, f: *const Filter, p: u32, c: f32x3, back: u32) -> u32
+{
+    let q = &n.polys[p];
+    var row = next_link(n, q, NONE);
+    var best = NONE;
+    var off: f32 = 1.0e-4;
+    while (row != NONE)
+    {
+        let l = &n.links[row];
+        if (l.jump == NONE && l.to != back)
+        {
+            let k = l.a + (l.b - l.a) * along(l.a, l.b, c);
+            let d = flat2(k - c);
+            if (d < off && metre_cost(n, f, n.polys[l.to].area) >= 0.0) { off = d; best = row; }
+        }
+        row = next_link(n, q, row);
+    }
+    return best;
+}
+
+// Straight along the ground from a place towards `to`: how far one gets.
+pub fn ray(n: *const Nav, from: Spot, to: f32x3, f: Filter) -> Ray
+{
+    var r = Ray{ end = from, normal = f32x3(0.0), .. };
+    if (!poly_valid(n, from.poly)) { r.hit = true; return r; }
+    var filter = f;
+    var p = from.poly;
+    var back = NONE;
+    let d = f32x3(to.x - from.at.x, 0.0, to.z - from.at.z);
+    var t: f32 = 0.0;
+    var y = from.at.y;
+    for (guard in 0..u32(4096))
+    {
+        // Where the way leaves the polygon.
+        let count = u32(n.polys[p].count);
+        var out: f32 = 1.0;
+        var edge = NONE;
+        for (k in 0..count)
+        {
+            let a = corner(n, p, k);
+            let b = corner(n, p, (k + 1) % count);
+            let along_ = turn3(a, b, a + d);
+            if (along_ >= 0.0) { continue; }   // not towards this edge
+            let u = max(turn3(a, b, from.at) / -along_, t);
+            if (u < out) { out = u; edge = k; }
+        }
+        if (edge == NONE)
+        {
+            r.t = 1.0;
+            r.end = { at = f32x3(to.x, floor_height(n, f32x3(to.x, y, to.z)), to.z), poly = p };
+            return r;
+        }
+        t = out;
+        let c = from.at + d * t;
+        let a = corner(n, p, edge);
+        let b = corner(n, p, (edge + 1) % count);
+        y = a.y + (b.y - a.y) * along(a, b, c);
+        let row = way_over(n, &filter, p, c, back);
+        if (row == NONE)
+        {
+            let e = f32x3(b.z - a.z, 0.0, a.x - b.x);
+            r.hit = true;
+            r.t = t;
+            r.end = { at = f32x3(c.x, floor_height(n, f32x3(c.x, y, c.z)), c.z), poly = p };
+            r.normal = e / max(sqrt(flat2(e)), 1.0e-9);
+            return r;
+        }
+        back = p;
+        p = n.links[row].to;
+    }
+    r.hit = true;
+    r.t = t;
+    return r;
+}
+
+const NEARBY: u32 = 48;
+
+// From a place towards `to` along the ground, sliding along the mesh's edges:
+// as near to `to` as one can get close by.
+pub fn move_along(n: *const Nav, from: Spot, to: f32x3, f: *const Filter) -> Spot
+{
+    if (!poly_valid(n, from.poly)) { return from; }
+    if (inside(n, from.poly, to))
+    {
+        return {
+            at = f32x3(to.x, floor_height(n, f32x3(to.x, from.at.y, to.z)), to.z),
+            poly = from.poly,
+        };
+    }
+    var list: [48]u32 = undefined;
+    var count: u32 = 1;
+    var head: u32 = 0;
+    list[0] = from.poly;
+    let mid = (from.at + to) * 0.5;
+    let r = sqrt(flat2(to - from.at)) * 0.5 + 0.02;
+    var best = from.at;
+    var best_p = from.poly;
+    var off: f32 = 1.0e30;
+    while (head < count)
+    {
+        let p = list[head];
+        head += 1;
+        let q = nearest_in(n, p, to);
+        let d = flat2(q - to);
+        if (d < off) { off = d; best = q; best_p = p; }
+        if (d < 1.0e-10) { break; }
+        let s = &n.polys[p];
+        var row = next_link(n, s, NONE);
+        while (row != NONE)
+        {
+            let l = &n.links[row];
+            row = next_link(n, s, row);
+            if (l.jump != NONE || count >= NEARBY) { continue; }
+            let k = l.a + (l.b - l.a) * along(l.a, l.b, mid);
+            if (flat2(k - mid) > r * r) { continue; }
+            var known = false;
+            for (i in 0..count) { known = known || list[i] == l.to; }
+            if (known || metre_cost(n, f, n.polys[l.to].area) < 0.0) { continue; }
+            list[count] = l.to;
+            count += 1;
+        }
+    }
+    return {
+        at = f32x3(best.x, floor_height(n, f32x3(best.x, from.at.y, best.z)), best.z),
+        poly = best_p,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// All round
+
+// Every polygon one can get to from a place at a cost of `most` or less, nearest first, into
+// s.list. Returns how many.
+pub fn flood_from(n: *const Nav, s: *Search, from: Spot, most: f32, f: Filter) -> u32
+{
+    if (!poly_valid(n, from.poly)) { return 0; }
+    var filter = f;
+    begin_search(s);
+    s.nodes[from.poly] = {
+        at = from.at,
+        g = 0.0,
+        from = NONE,
+        link = NONE,
+        stamp = s.stamp,
+        shut = 0,
+    };
+    push(s, 0.0, from.poly);
+    var count: u32 = 0;
+    while (s.count > 0)
+    {
+        let p = pop(s).poly;
+        let node = s.nodes[p];
+        if (node.shut != 0) { continue; }
+        s.nodes[p].shut = 1;
+        s.visited += 1;
+        s.list[count] = p;
+        count += 1;
+        let q = &n.polys[p];
+        let here = max(metre_cost(n, &filter, q.area), 0.01);
+        var row = next_link(n, q, NONE);
+        while (row != NONE)
+        {
+            let l = &n.links[row];
+            let this = row;
+            row = next_link(n, q, row);
+            if (l.ways & OUT == 0 || metre_cost(n, &filter, n.polys[l.to].area) < 0.0) { continue; }
+            var at = l.a + (l.b - l.a) * along(l.a, l.b, node.at);
+            var g = node.g + length(at - node.at) * here;
+            if (l.jump != NONE)
+            {
+                let j = &n.jumps[l.jump];
+                if (!filter.jumps || !j.open) { continue; }
+                g += j.cost;
+                at = select(l.to == j.end, j.to, j.from);
+            }
+            if (g > most) { continue; }
+            let m = &s.nodes[l.to];
+            if (m.stamp == s.stamp && (m.shut != 0 || g >= m.g)) { continue; }
+            s.nodes[l.to] = { at = at, g = g, from = p, link = this, stamp = s.stamp, shut = 0 };
+            push(s, g, l.to);
+        }
+    }
+    return count;
+}
+
+// The next number after `seed`, and one from it in 0..1. For games: keep the seed in the state.
+pub fn random(seed: *u32) -> f32
+{
+    var x = slice(seed, 1)[0];
+    if (x == 0) { x = 0x9E3779B9; }
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    slice(seed, 1)[0] = x;
+    return f32(x >> 8) / 16777216.0;
+}
+
+// Any place one can get to from `from`, all equally likely, within `reach`
+// metres of walking (0: anywhere).
+pub fn random_spot(n: *const Nav, s: *Search, from: Spot, reach: f32, f: Filter, seed: *u32) -> Spot
+{
+    let count = flood_from(n, s, from, select(reach > 0.0, reach, 1.0e30), f);
+    if (count == 0) { return from; }
+    var total: f32 = 0.0;
+    var p = from.poly;
+    for (i in 0..count)
+    {
+        let size = n.polys[s.list[i]].size;
+        total += size;
+        if (random(seed) * total < size) { p = s.list[i]; }
+    }
+    return random_in(n, p, seed);
+}
+
+fn random_in(n: *const Nav, p: u32, seed: *u32) -> Spot
+{
+    // A triangle of the polygon by its size, then a point of it.
+    let count = u32(n.polys[p].count);
+    let a = corner(n, p, 0);
+    var left = random(seed) * n.polys[p].size;
+    var k: u32 = 1;
+    while (k + 2 < count)
+    {
+        let size = turn3(a, corner(n, p, k), corner(n, p, k + 1)) * 0.5;
+        if (left < size) { break; }
+        left -= size;
+        k += 1;
+    }
+    let b = corner(n, p, k);
+    let c = corner(n, p, k + 1);
+    let u = sqrt(random(seed));
+    let v = random(seed);
+    let at = a * (1.0 - u) + b * (u * (1.0 - v)) + c * (u * v);
+    return { at = f32x3(at.x, floor_height(n, at), at.z), poly = p };
+}
+
+// Where a line from `origin` along `dir` (a unit vector) first meets the mesh, within `far`
+// metres: what a click in a view points at. poly NONE: nowhere.
+pub fn point_at(n: *const Nav, origin: f32x3, dir: f32x3, far: f32) -> Spot
+{
+    var best = Spot{ at = origin, poly = NONE };
+    var least = far;
+    for (i in 0..n.nx * n.nz)
+    {
+        let t = &n.tiles[i];
+        for (k in 0..t.polys)
+        {
+            let p = i * n.cap_polys + k;
+            let a = corner(n, p, 0);
+            for (v in 1..u32(n.polys[p].count) - 1)
+            {
+                let b = corner(n, p, v) - a;
+                let c = corner(n, p, v + 1) - a;
+                let m = cross(b, c);
+                let den = dot(m, dir);
+                if (abs(den) < 1.0e-9) { continue; }
+                let d = dot(m, a - origin) / den;
+                if (d <= 0.0 || d >= least) { continue; }
+                let q = origin + dir * d;
+                let r = q - a;
+                let mm = dot(m, m);
+                let u = dot(cross(r, c), m) / mm;
+                let w = dot(cross(b, r), m) / mm;
+                if (u < -1.0e-4 || w < -1.0e-4 || u + w > 1.0002) { continue; }
+                least = d;
+                best = { at = q, poly = p };
+            }
+        }
+    }
+    return best;
+}
+
+// How much of the mesh one can get to from a place, in m2, and the whole of it.
+pub fn area_from(n: *const Nav, s: *Search, from: Spot, f: Filter) -> (f32, f32)
+{
+    var all_: f32 = 0.0;
+    for (i in 0..n.nx * n.nz)
+    {
+        for (k in 0..n.tiles[i].polys) { all_ += n.polys[i * n.cap_polys + k].size; }
+    }
+    var part: f32 = 0.0;
+    for (i in 0..flood_from(n, s, from, 1.0e30, f)) { part += n.polys[s.list[i]].size; }
+    return (part, all_);
+}
+
+// How much of edge k of a polygon, 0..1, leads on into others.
+pub fn passable(n: *const Nav, p: u32, k: u32) -> f32
+{
+    if (n.ends[p * MAX_VERTS + k] != NO_END) { return 1.0; }
+    let q = &n.polys[p];
+    let a = corner(n, p, k);
+    let b = corner(n, p, (k + 1) % u32(q.count));
+    let whole = sqrt(flat2(b - a));
+    var part: f32 = 0.0;
+    var row = q.outer;
+    while (row != NONE)
+    {
+        let l = &n.links[row];
+        row = l.next;
+        if (l.jump != NONE) { continue; }
+        let mid = (l.a + l.b) * 0.5;
+        if (flat2(a + (b - a) * along(a, b, mid) - mid) > 1.0e-4) { continue; }
+        part += sqrt(flat2(l.b - l.a));
+    }
+    return part / max(whole, 1.0e-6);
+}

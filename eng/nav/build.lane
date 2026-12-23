@@ -1,0 +1,422 @@
+// eng.nav: building the mesh, all of it or the tiles that changed.
+
+import std.cpu;
+import std.mem;
+import std.time;
+
+const MAX_TILES: u32 = 65536;
+const SPREAD: f32 = 4.0e6;   // cells: levels larger than this get larger ones
+
+struct Build
+{
+    n: *Nav,
+    sources: []const Source,
+    old: *const Nav,       // null: none; its tiles are taken where nothing changed
+    changed: []const Box,
+    built: []Built,
+    works: []Work,
+    arenas: []mem.Arena,   // what a thread built, until it is in the mesh
+    next: u32,
+    slowest: []u64,
+    list: []const u32,     // rebuild_tiles: which; empty: all
+}
+
+pub struct Box
+{
+    lo: f32x3,
+    hi: f32x3,
+}
+
+fn clamp_settings(s: Settings, wide: f32x3) -> Settings
+{
+    var o = s;
+    // (a Settings{ .. } has zeros here: the usual one, then)
+    if (o.agent.radius <= 0.0) { o.agent = Agent{ .. }; }
+    let a = &o.agent;
+    a.radius = clamp(a.radius, 0.02, 50.0);
+    a.height = clamp(a.height, 0.05, 300.0);
+    a.step = clamp(a.step, 0.0, a.height * 0.45);
+    a.slope = clamp(a.slope, 0.0, 80.0);
+    a.drop = clamp(a.drop, 0.0, 100.0);
+    a.jump = clamp(a.jump, 0.0, 100.0);
+    o.tile = clamp(s.tile, 16, MAX_TILE);
+    if (o.cell <= 0.0)
+    {
+        // Fine enough for doors; coarser when the level is large.
+        let fine = a.radius / 3.5;
+        let cells = (wide.x / fine) * (wide.z / fine);
+        o.cell = fine;
+        if (cells > SPREAD) { o.cell = min(fine * sqrt(cells / SPREAD), a.radius); }
+    }
+    // (the border must hold an agent's radius)
+    o.cell = clamp(o.cell, a.radius / f32(MAX_BORDER - 3), a.radius * 2.0);
+    let room = f32(MAX_TILES) * 0.9;
+    let most = sqrt(max((wide.x + 1.0) * (wide.z + 1.0), 1.0) / room) / f32(o.tile);
+    o.cell = max(o.cell, most);
+    return o;
+}
+
+// The mesh of everything the sources have, in `arena`. `pool` null: on this
+// thread. It takes no memory after this.
+pub fn build(
+    arena: *mem.Arena,
+    sources: []const Source,
+    settings: Settings,
+    areas: []const Area,
+    jumps: []const Jump,
+    pool: *cpu.Pool,
+) -> Nav
+{
+    return build_from(arena, sources, settings, areas, jumps, pool, null, []);
+}
+
+// The same, taking the tiles away from the boxes `changed` from `old`, a mesh
+// of the same settings and areas.
+pub fn build_from(
+    arena: *mem.Arena,
+    sources: []const Source,
+    settings: Settings,
+    areas: []const Area,
+    jumps: []const Jump,
+    pool: *cpu.Pool,
+    old: *const Nav,
+    changed: []const Box,
+) -> Nav
+{
+    let start = time.now_ns();
+    var lo = f32x3(1.0e30);
+    var hi = f32x3(-1.0e30);
+    for (i in 0..len(sources))
+    {
+        if (above(sources[i].lo, sources[i].hi)) { continue; }
+        lo = min(lo, sources[i].lo);
+        hi = max(hi, sources[i].hi);
+    }
+    var n = Nav{ .. };
+    if (lo.x > hi.x) { return n; }
+    n.settings = clamp_settings(settings, hi - lo);
+    n.agent = n.settings.agent;
+    n.cell = n.settings.cell;
+    n.side = n.settings.tile;
+    n.size = f32(n.side) * n.cell;
+    n.border = min(u32(ceil(n.agent.radius / n.cell)) + 2, MAX_BORDER);
+    n.x0 = i32(floor(lo.x / n.size));
+    n.z0 = i32(floor(lo.z / n.size));
+    n.nx = bitcast(u32, i32(floor(hi.x / n.size)) - n.x0 + 1);
+    n.nz = bitcast(u32, i32(floor(hi.z / n.size)) - n.z0 + 1);
+    let count = n.nx * n.nz;
+    n.tiles = mem.alloc(arena, Tile, u64(count));
+    n.touched = mem.alloc(arena, u8, u64(count));
+    for (i in 0..count)
+    {
+        n.tiles[i].x = n.x0 + bitcast(i32, i % n.nx);
+        n.tiles[i].z = n.z0 + bitcast(i32, i / n.nx);
+        n.tiles[i].cells = NONE;
+        n.touched[i] = CHANGED;
+    }
+    set_areas(&n, arena, areas);
+    var workers: u32 = 1;
+    if (pool != null) { workers = clamp(pool.threads, 1, min(count, 64)); }
+    // Threads work in memory of their own, given back when the mesh is made. Changing
+    // tiles later takes one thread's, kept.
+    var temp = mem.arena_reserve(u64(16) << 30);
+    defer mem.arena_release(&temp);
+    var b = Build{
+        n = &n,
+        sources = sources,
+        old = null,
+        changed = changed,
+        built = mem.alloc(&temp, Built, u64(count)),
+        works = mem.alloc(&temp, Work, u64(workers)),
+        arenas = mem.alloc(&temp, mem.Arena, u64(workers)),
+        next = 0,
+        slowest = mem.alloc(&temp, u64, u64(workers)),
+        list = [],
+    };
+    if (old != null && same_mesh(old, &n)) { b.old = old; }
+    for (w in 0..workers)
+    {
+        b.works[w] = make_work(&temp);
+        b.arenas[w] = mem.arena_reserve(u64(16) << 30);
+    }
+    run_build(&b, pool, workers);
+    lay_out(&n, arena, b.built);
+    for (w in 0..workers)
+    {
+        n.stats.slowest_ns = max(n.stats.slowest_ns, b.slowest[w]);
+        n.stats.dropped += b.works[w].dropped + b.works[w].t.dropped;
+        mem.arena_release(&b.arenas[w]);
+    }
+    n.obstacles = mem.alloc(arena, Obstacle, u64(n.settings.obstacles));
+    n.works = mem.alloc(arena, Work, 1);
+    n.works[0] = make_work(arena);
+    n.built = true;
+    find_jumps(&n, arena, jumps, pool, workers);
+    relink(&n);
+    n.version = 1;
+    n.stats.build_ns = time.now_ns() - start;
+    return n;
+}
+
+fn same_mesh(a: *const Nav, b: *const Nav) -> bool
+{
+    if (!a.built || a.cell != b.cell || a.side != b.side || a.area_count != b.area_count)
+    {
+        return false;
+    }
+    let p = &a.settings;
+    let q = &b.settings;
+    if (p.agent.radius != q.agent.radius
+        || p.agent.height != q.agent.height
+        || p.agent.step != q.agent.step
+        || p.agent.slope != q.agent.slope
+        || p.island != q.island
+        || p.ledge != q.ledge)
+    {
+        return false;
+    }
+    return true;
+}
+
+// Areas: 0 is the ground without one.
+fn set_areas(n: *Nav, arena: *mem.Arena, areas: []const Area)
+{
+    n.areas = mem.alloc(arena, Area, u64(MAX_AREAS));
+    n.areas[0] = {
+        kind = .ground,
+        cost = 1.0,
+        centre = f32x3(0.0),
+        half = f32x3(0.0),
+        rotation = f32x4(0.0, 0.0, 0.0, 1.0),
+        ..
+    };
+    n.area_count = 1;
+    for (i in 0..len(areas))
+    {
+        if (n.area_count >= MAX_AREAS) { n.stats.dropped += 1; break; }
+        var a = areas[i];
+        if (a.cost <= 0.0) { a.cost = usual_cost(a.kind); }
+        n.areas[n.area_count] = a;
+        n.area_count += 1;
+    }
+    count_costs(n);
+}
+
+fn count_costs(n: *Nav)
+{
+    n.cheapest = 1.0;
+    for (i in 0..n.area_count) { n.cheapest = min(n.cheapest, max(n.areas[i].cost, 0.01)); }
+}
+
+// ---------------------------------------------------------------------------
+// The threads: each takes the next tile until none is left
+
+// (std.cpu gives a dispatch a thread per 1024 lanes)
+kernel build_item(b: *Build) grid(1) group(1024)
+{
+    if (subgroup_id != 0) { return; }
+    build_tiles(b, group_id.x);
+}
+
+fn run_build(b: *Build, pool: *cpu.Pool, workers: u32)
+{
+    if (pool == null || workers <= 1) { build_tiles(b, 0); return; }
+    cpu.dispatch(pool, build_item, workers * 1024, b);
+}
+
+fn build_tiles(b: *Build, worker: u32)
+{
+    let count = trunc(u32, len(b.built));
+    while (true)
+    {
+        let i = cpu.atomic_add(&b.next, 1, .relaxed);
+        if (i >= count) { return; }
+        let from = time.now_ns();
+        if (!take_old(b, i))
+        {
+            build_tile(b, i, worker);
+        }
+        else
+        {
+            cpu.atomic_add(&b.n.stats.kept, 1, .relaxed);
+        }
+        b.slowest[worker] = max(b.slowest[worker], time.now_ns() - from);
+    }
+}
+
+// Tile i as the old mesh has it, when nothing near it changed.
+fn take_old(b: *Build, i: u32) -> bool
+{
+    let o = b.old;
+    if (o == null) { return false; }
+    let tile = &b.n.tiles[i];
+    let x = tile.x - o.x0;
+    let z = tile.z - o.z0;
+    if (x < 0 || z < 0 || x >= bitcast(i32, o.nx) || z >= bitcast(i32, o.nz)) { return false; }
+    if (touches(b.n, tile, b.changed)) { return false; }
+    let k = bitcast(u32, z) * o.nx + bitcast(u32, x);
+    let t = &o.tiles[k];
+    if (t.carved) { return false; }
+    if (t.cells == NONE) { b.built[i] = { base = 0, links = 0, .. }; return true; }
+    let cells = u64(o.side * o.side + 1);
+    let first = u64(k * o.cap_polys);
+    let v = u64(k * o.cap_verts);
+    b.built[i] = {
+        base = t.base,
+        first = o.cell_first[u64(t.cells)..u64(t.cells) + cells],
+        y = o.floor_y[u64(t.floors)..u64(t.floors + t.floor_count)],
+        up = o.floor_up[u64(t.floors)..u64(t.floors + t.floor_count)],
+        kind = o.floor_kind[u64(t.floors)..u64(t.floors + t.floor_count)],
+        poly = o.floor_poly[u64(t.floors)..u64(t.floors + t.floor_count)],
+        polys = o.polys[first..first + u64(t.polys)],
+        verts = o.verts[v..v + u64(t.verts)],
+        ends = o.ends[first * u64(MAX_VERTS)..(first + u64(t.polys)) * u64(MAX_VERTS)],
+        links = t.inner,
+    };
+    return true;
+}
+
+// Whether a box is in what a tile is made from: the tile and its border.
+fn touches(n: *const Nav, t: *const Tile, boxes: []const Box) -> bool
+{
+    let edge = f32(n.border + 1) * n.cell;
+    let x = f32(t.x) * n.size;
+    let z = f32(t.z) * n.size;
+    for (i in 0..len(boxes))
+    {
+        let b = &boxes[i];
+        if (b.hi.x >= x - edge
+            && b.lo.x <= x + n.size + edge
+            && b.hi.z >= z - edge
+            && b.lo.z <= z + n.size + edge)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn polygonise(n: *const Nav, t: *TileWork)
+{
+    t.rough = 1.1;
+    if (!outline(n, t))
+    {
+        t.rough = 0.6;
+        if (!outline(n, t))
+        {
+            t.rough = 0.0;
+            outline(n, t);
+        }
+    }
+    make_polys(n, t);
+    map_floors(n, t);
+}
+
+fn build_tile(b: *Build, i: u32, worker: u32)
+{
+    let n = b.n;
+    let w = &b.works[worker];
+    let tile = &n.tiles[i];
+    voxelise(n, b.sources, w, tile.x, tile.z);
+    take_floors(n, w);
+    let t = &w.t;
+    if (t.floors == 0) { b.built[i] = { base = 0, links = 0, .. }; return; }
+    carve(n, t, tile.x, tile.z);
+    polygonise(n, t);
+    let a = &b.arenas[worker];
+    let cells = n.side * n.side + 1;
+    let first = mem.alloc(a, u16, u64(cells));
+    let y = mem.alloc(a, u16, u64(t.floors));
+    let up = mem.alloc(a, u16, u64(t.floors));
+    let kind = mem.alloc(a, u8, u64(t.floors));
+    let poly = mem.alloc(a, u16, u64(t.floors));
+    for (c in 0..cells) { first[c] = trunc(u16, t.first[c]); }
+    for (k in 0..t.floors)
+    {
+        y[k] = trunc(u16, bitcast(u32, t.y[k]));
+        up[k] = trunc(u16, bitcast(u32, t.up[k]));
+        kind[k] = t.kind[k];
+        poly[k] = t.poly[k];
+    }
+    let polys = mem.alloc(a, Poly, u64(t.out_poly_count));
+    let verts = mem.alloc(a, f32x3, u64(t.out_vert_count));
+    let ends = mem.alloc(a, u16, u64(t.out_poly_count) * u64(MAX_VERTS));
+    let links = finish_polys(n, t, tile.x, tile.z, polys, verts, ends);
+    b.built[i] = {
+        base = t.base,
+        first = first,
+        y = y,
+        up = up,
+        kind = kind,
+        poly = poly,
+        polys = polys,
+        verts = verts,
+        ends = ends,
+        links = links,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// The tiles into one mesh
+
+fn lay_out(n: *Nav, arena: *mem.Arena, built: []const Built)
+{
+    let count = n.nx * n.nz;
+    var most_polys: u64 = 0;
+    var most_verts: u64 = 0;
+    var most_links: u32 = 0;
+    var cells: u32 = 0;
+    var floors: u32 = 0;
+    let row = n.side * n.side + 1;
+    for (i in 0..count)
+    {
+        let b = &built[i];
+        most_polys = max(most_polys, len(b.polys));
+        most_verts = max(most_verts, len(b.verts));
+        most_links = max(most_links, b.links);
+        let tile = &n.tiles[i];
+        tile.floor_count = trunc(u32, len(b.y));
+        if (tile.floor_count == 0) { continue; }
+        tile.cells = cells;
+        tile.floors = floors;
+        tile.floor_cap = tile.floor_count;
+        cells += row;
+        floors += tile.floor_count;
+        n.stats.tiles += 1;
+    }
+    n.stats.floors = floors;
+    // Room for what obstacles cut up, and for links over the edges and jumps.
+    n.cap_polys = min(trunc(u32, most_polys) + trunc(u32, most_polys) / 2 + 48, u32(NO_POLY));
+    n.cap_verts = trunc(u32, most_verts) + trunc(u32, most_verts) / 2 + 160;
+    n.cap_links = most_links + most_links / 2 + 400;
+    n.polys = mem.alloc(arena, Poly, u64(count) * u64(n.cap_polys));
+    n.verts = mem.alloc(arena, f32x3, u64(count) * u64(n.cap_verts));
+    n.links = mem.alloc(arena, Link, u64(count) * u64(n.cap_links));
+    n.ends = mem.alloc(arena, u16, u64(count) * u64(n.cap_polys) * u64(MAX_VERTS));
+    n.cell_first = mem.alloc(arena, u16, u64(cells));
+    n.floor_y = mem.alloc(arena, u16, u64(floors));
+    n.floor_up = mem.alloc(arena, u16, u64(floors));
+    n.floor_kind = mem.alloc(arena, u8, u64(floors));
+    n.floor_poly = mem.alloc(arena, u16, u64(floors));
+    n.floors_used = floors;
+    for (i in 0..count)
+    {
+        let b = &built[i];
+        let tile = &n.tiles[i];
+        tile.base = b.base;
+        if (tile.floor_count == 0) { continue; }
+        for (c in 0..row) { n.cell_first[tile.cells + c] = b.first[c]; }
+        var top: u16 = 0;
+        for (k in 0..tile.floor_count)
+        {
+            n.floor_y[tile.floors + k] = b.y[k];
+            n.floor_up[tile.floors + k] = b.up[k];
+            n.floor_kind[tile.floors + k] = b.kind[k];
+            n.floor_poly[tile.floors + k] = b.poly[k];
+            top = max(top, b.y[k]);
+        }
+        tile.lo = f32(b.base) * UNIT;
+        tile.hi = f32(b.base + i32(top)) * UNIT;
+        n.stats.dropped += place_polys(n, i, b.polys, b.verts, b.ends);
+    }
+}

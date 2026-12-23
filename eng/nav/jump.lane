@@ -1,0 +1,343 @@
+// eng.nav: ways that are not walked: drops from ledges, jumps over gaps, and
+// those a level's author put in.
+//
+// Along the mesh's outer edges, every so often, the cells ahead are looked at
+// one after another: as long as an agent's body would pass over them it goes
+// on, and where it comes to ground it could stand on, lower (a drop) or level
+// (a jump), there is a way down or over. Each is one way; over a gap the other
+// side finds its own.
+
+import std.cpu;
+import std.mem;
+
+const SPACING: f32 = 1.2;   // metres along an edge between two
+const NARROW: f32 = 0.25;   // edges shorter than this have none
+const FOUND: u32 = 512;     // most in one tile
+
+// The cell's floors at x, z: rows of n.floor_*, and the height they are above.
+struct Column
+{
+    first: u32,
+    end: u32,
+    base: i32,
+    tile: u32,
+}
+
+fn column_at(n: *const Nav, x: f32, z: f32) -> Column
+{
+    let i = tile_at(n, x, z);
+    if (i == NONE) { return { first = 0, end = 0, base = 0, tile = NONE }; }
+    let t = &n.tiles[i];
+    if (t.cells == NONE) { return { first = 0, end = 0, base = 0, tile = i }; }
+    let last = f32(n.side - 1);
+    let cx = u32(clamp(floor((x - f32(t.x) * n.size) / n.cell), 0.0, last));
+    let cz = u32(clamp(floor((z - f32(t.z) * n.size) / n.cell), 0.0, last));
+    let c = t.cells + cz * n.side + cx;
+    return {
+        first = t.floors + u32(n.cell_first[c]),
+        end = t.floors + u32(n.cell_first[c + 1]),
+        base = t.base,
+        tile = i,
+    };
+}
+
+struct Below
+{
+    open: bool,   // a body at the height asked passes here
+    row: u32,     // the highest thing under it; NONE: nothing
+    y: i32,
+}
+
+// What a body whose feet are at y (height units) has at x, z.
+fn look_down(n: *const Nav, x: f32, z: f32, y: i32, step: i32, height: i32) -> Below
+{
+    let c = column_at(n, x, z);
+    var b = Below{ open = true, row = NONE, y = 0 };
+    for (k in c.first..c.end)
+    {
+        let top = i32(n.floor_y[k]) + c.base;
+        if (top > y + step)
+        {
+            // (what hangs over nothing is taken for a wall)
+            if (b.row == NONE) { b.open = false; }
+            break;
+        }
+        b.row = k;
+        b.y = top;
+        b.open = top + i32(n.floor_up[k]) >= y + height;
+    }
+    return b;
+}
+
+fn stands(n: *const Nav, row: u32) -> bool
+{
+    let p = n.floor_poly[row];
+    return row != NONE && p & (OFF | SHUT) == 0 && p & NO_POLY != NO_POLY;
+}
+
+// The way from `at` along `dir`: a drop, a jump or nothing (kind_of: 0, 1, 2).
+fn leap(n: *const Nav, at: f32x3, dir: f32x3) -> (Jump, bool)
+{
+    let a = &n.agent;
+    let height = i32(ceil(a.height * HEIGHTS));
+    let step = step_units(n);
+    let y = i32(floor(at.y * HEIGHTS + 0.5));
+    let side = f32x3(dir.z, 0.0, -dir.x) * (a.radius * 0.8);
+    let far = max(a.jump, a.radius * 4.0) + a.radius;
+    var over = false;
+    var gone = n.cell;
+    while (gone <= far)
+    {
+        let p = at + dir * gone;
+        let mid = look_down(n, p.x, p.z, y, step, height);
+        let l = look_down(n, p.x + side.x, p.z + side.z, y, step, height);
+        let r = look_down(n, p.x - side.x, p.z - side.z, y, step, height);
+        if (!mid.open || !l.open || !r.open) { break; }
+        if (mid.row == NONE) { over = true; gone += n.cell; continue; }
+        let down = y - mid.y;
+        if (down <= step)
+        {
+            if (stands(n, mid.row))
+            {
+                // Level ground: a jump when there was nothing to walk on between.
+                let good = over && gone > a.radius && gone <= a.jump + a.radius;
+                let to = f32x3(p.x, f32(mid.y) * UNIT, p.z);
+                return ({ kind = .jump, from = at, to = to, cost = gone + 1.5, .. }, good,);
+            }
+        }
+        else
+        {
+            over = true;
+            let low = i32(a.drop * HEIGHTS);
+            if (down <= low && gone >= a.radius && gone <= a.radius * 5.0 && stands(n, mid.row))
+            {
+                let to = f32x3(p.x, f32(mid.y) * UNIT, p.z);
+                let fall = f32(down) * UNIT;
+                return (
+                    { kind = .drop, from = at, to = to, cost = gone + 1.0 + fall * 0.5, .. },
+                    true,
+                );
+            }
+        }
+        gone += n.cell;
+    }
+    return ({ from = at, to = at, .. }, false);
+}
+
+struct Finding
+{
+    n: *const Nav,
+    next: u32,
+    out: []Jump,   // FOUND a tile
+    count: []u32,
+}
+
+kernel find_item(f: *Finding) grid(1) group(1024)
+{
+    if (subgroup_id != 0) { return; }
+    find_tiles(f);
+}
+
+fn find_tiles(f: *Finding)
+{
+    let count = trunc(u32, len(f.count));
+    while (true)
+    {
+        let i = cpu.atomic_add(&f.next, 1, .relaxed);
+        if (i >= count) { return; }
+        let from = u64(i) * u64(FOUND);
+        f.count[i] = find_in_tile(f.n, i, f.out[from..from + u64(FOUND)]);
+    }
+}
+
+// The drops and jumps from tile i, into out: how many.
+fn find_in_tile(n: *const Nav, i: u32, out: []Jump) -> u32
+{
+    let tile = &n.tiles[i];
+    var count: u32 = 0;
+    let lo = f32x3(f32(tile.x) * n.size, 0.0, f32(tile.z) * n.size);
+    let edge = n.cell * 0.25;
+    for (k in 0..tile.polys)
+    {
+        let p = i * n.cap_polys + k;
+        let q = &n.polys[p];
+        for (e in 0..u32(q.count))
+        {
+            if (n.ends[p * MAX_VERTS + e] != NO_END) { continue; }
+            let a = corner(n, p, e);
+            let b = corner(n, p, (e + 1) % u32(q.count));
+            // Not over the tile's own edge: that is another tile's ground.
+            let m = (a + b) * 0.5 - lo;
+            let along = f32x3(b.x - a.x, 0.0, b.z - a.z);
+            let l = sqrt(dot(along, along));
+            if (l < NARROW) { continue; }
+            if (abs(along.x) < edge && (m.x < edge || m.x > n.size - edge)) { continue; }
+            if (abs(along.z) < edge && (m.z < edge || m.z > n.size - edge)) { continue; }
+            let dir = f32x3(-along.z, 0.0, along.x) / l;   // out of the polygon
+            let parts = max(u32(l / SPACING + 0.5), 1);
+            for (s in 0..parts)
+            {
+                if (u64(count) >= len(out)) { return count; }
+                let at = a + (b - a) * ((f32(s) + 0.5) / f32(parts));
+                let y = i32(floor(at.y * HEIGHTS + 0.5));
+                let here = look_down(
+                    n,
+                    at.x - dir.x * n.cell * 0.5,
+                    at.z - dir.z * n.cell * 0.5,
+                    y,
+                    step_units(n) * 2,
+                    0,
+                );
+                if (here.row == NONE) { continue; }
+                let (j, ok) = leap(n, f32x3(at.x, f32(here.y) * UNIT, at.z), dir);
+                if (!ok) { continue; }
+                out[count] = j;
+                count += 1;
+            }
+        }
+    }
+    return count;
+}
+
+// n.jumps: the caller's, then those found.
+fn find_jumps(n: *Nav, arena: *mem.Arena, authored: []const Jump, pool: *cpu.Pool, workers: u32)
+{
+    let count = n.nx * n.nz;
+    var temp = mem.arena_reserve(u64(8) << 30);
+    defer mem.arena_release(&temp);
+    let search = n.agent.drop > 0.0 || n.agent.jump > 0.0;
+    var f = Finding{
+        n = n,
+        next = 0,
+        out = mem.alloc(&temp, Jump, select(search, u64(count) * u64(FOUND), 0)),
+        count = mem.alloc(&temp, u32, u64(count)),
+    };
+    if (search)
+    {
+        if (pool == null || workers <= 1)
+        {
+            find_tiles(&f);
+        }
+        else
+        {
+            cpu.dispatch(pool, find_item, workers * 1024, &f);
+        }
+    }
+    var total = trunc(u32, len(authored)) + n.settings.more_jumps;
+    for (i in 0..count) { total += f.count[i]; }
+    n.jumps = mem.alloc(arena, Jump, u64(total));
+    n.jump_count = 0;
+    for (i in 0..len(authored)) { add_jump(n, authored[i]); }
+    for (i in 0..count)
+    {
+        for (k in 0..f.count[i])
+        {
+            n.jumps[n.jump_count] = f.out[u64(i) * u64(FOUND) + u64(k)];
+            n.jump_count += 1;
+        }
+    }
+    n.stats.jumps = n.jump_count;
+}
+
+// Another way (NONE: no room). It counts from the next change of the mesh on,
+// or after `rejoin`.
+pub fn add_jump(n: *Nav, j: Jump) -> u32
+{
+    if (u64(n.jump_count) >= len(n.jumps)) { n.stats.dropped += 1; return NONE; }
+    var k = j;
+    k.start = NONE;
+    k.end = NONE;
+    if (k.cost <= 0.0) { k.cost = length(j.to - j.from) + 1.0; }
+    n.jumps[n.jump_count] = k;
+    n.jump_count += 1;
+    return n.jump_count - 1;
+}
+
+// How far an authored end may be from the mesh.
+const REACH: f32 = 1.0;
+
+fn touched_near(n: *const Nav, p: f32x3) -> bool
+{
+    let i = tile_at(n, p.x, p.z);
+    return i == NONE || n.touched[i] & CHANGED != 0;
+}
+
+// Which polygons the jumps start and end in, where that may have changed.
+fn settle_jumps(n: *Nav)
+{
+    for (i in 0..n.jump_count)
+    {
+        let j = &n.jumps[i];
+        if (j.start != NONE
+            && j.end != NONE
+            && !touched_near(n, j.from)
+            && !touched_near(n, j.to)
+            && n.touched[j.start / n.cap_polys] & CHANGED == 0
+            && n.touched[j.end / n.cap_polys] & CHANGED == 0)
+        {
+            continue;
+        }
+        let a = locate(n, j.from, REACH);
+        let b = locate(n, j.to, REACH);
+        for (s in 0..u32(2))
+        {
+            // Where it was before, it goes away.
+            let old = select(s == 0, j.start, j.end);
+            if (old != NONE && old / n.cap_polys < n.nx * n.nz)
+            {
+                n.touched[old / n.cap_polys] |= RELINK;
+            }
+        }
+        j.start = a.poly;
+        j.end = b.poly;
+        if (a.poly != NONE) { n.touched[a.poly / n.cap_polys] |= RELINK; }
+        if (b.poly != NONE) { n.touched[b.poly / n.cap_polys] |= RELINK; }
+    }
+}
+
+// The jumps' links in the tiles being joined again.
+fn link_jumps(n: *Nav)
+{
+    for (i in 0..n.jump_count)
+    {
+        let j = n.jumps[i];
+        if (j.start == NONE || j.end == NONE || j.start == j.end) { continue; }
+        if (n.touched[j.start / n.cap_polys] & RELINK != 0)
+        {
+            add_outer(
+                n,
+                j.start,
+                {
+                    to = j.end,
+                    next = NONE,
+                    a = j.from,
+                    b = j.from,
+                    jump = i,
+                    ways = select(j.both, OUT | IN, OUT),
+                },
+            );
+        }
+        if (n.touched[j.end / n.cap_polys] & RELINK != 0)
+        {
+            add_outer(
+                n,
+                j.end,
+                {
+                    to = j.start,
+                    next = NONE,
+                    a = j.to,
+                    b = j.to,
+                    jump = i,
+                    ways = select(j.both, OUT | IN, IN),
+                },
+            );
+        }
+    }
+}
+
+// Joins everything again: after add_jump.
+pub fn rejoin(n: *Nav)
+{
+    for (i in 0..n.nx * n.nz) { n.touched[i] = CHANGED; }
+    relink(n);
+}
