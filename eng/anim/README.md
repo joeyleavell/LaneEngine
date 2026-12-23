@@ -284,7 +284,7 @@ its order, so a hand can hold what a turned chest moved):
 - **A hand** goes to an entity named `to`: one of the character's own first (a grip on the gun that is
   on the other hand's bone), then one in the scene that no other character carries; or where the game
   says. `"turn": true` takes its rotation too.
-- **A look** turns a head to an entity or a point, never more than `limit` degrees (70) from ahead.
+- **A look** turns a head to an entity or a point, never more than `limit` degrees (70) from ahead. Something behind turns it to the nearer side at that height, not over the top.
   `with` gives other bones a share of the turn.
 - **`weight`** is 0 to 1 or a value; **`not_in`** lists states in which the limb lets go. Weights and
   places are eased, so a limb never snaps.
