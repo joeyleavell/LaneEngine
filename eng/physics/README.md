@@ -78,6 +78,21 @@ let rock = physics.add_body(&w, {
 - [hulls.lane](hulls.lane): a pair is one at a time, with the lanes along its faces, edges and
   points. Pairs far apart are put aside 8 at a time by the axis that parted them before.
 
+## Terrain
+
+A level's [terrain](../terrain/README.md) (`collision.set_ground`; a scene's own by itself) is
+ground for bodies of every shape, holes included. Nothing is built or kept for it: the triangles
+under a body are read from the heights, and an edge between two sticks out or not by the cell
+across it, so a box slides over flat land without catching.
+
+- **Sculpting it wakes what is on it.** Each step looks at the terrain's revisions and wakes the
+  bodies on a tile (256 x 256 samples) that changed. A game that digs often says where with
+  `ground_changed(w, lo, hi)` instead: only bodies there wake.
+- **It pushes up, never down**, when a crowd presses a body so far in that its centre is behind a
+  triangle: which side is out is not guessed, as it has to be for a mesh. Only a centre deeper than
+  half the body's inner radius counts as under the ground, as in a cave.
+- One friction for all of it (`ground_friction`), whatever its layers look like.
+
 ## Joints
 
 ```lane
@@ -139,38 +154,65 @@ if (physics.joint_force(&w, j) > 5000.0) { physics.remove_joint(&w, j); }   // i
 through both: Jolt 5.7.0, Release, AVX2, as its own `PerformanceTest` sets it up, and eng.physics
 built with `--release`. The same bodies, step (1/60 s) and gravity. Solver work is not the same
 thing in both (Jolt: 10 velocity and 2 position iterations; here: 4 substeps of one iteration and
-one relaxing), so the second table compares what came out. Ryzen 9 5900X, 12 cores, 24 threads;
-each number is the best of two runs, and Jolt's of 12 and 24 threads.
+one relaxing), so the second table compares what came out. Ryzen 9 5900X, 12 cores, 24 threads.
 
-Milliseconds a step: median (95th percentile), and how many threads.
+**Measured on a busy machine** (22 December 2026): other programs took 10 to 20% of the processor
+during every run shown, for both engines alike. Each number is the best median of three runs, and
+Jolt's of 12 and 24 threads. To be measured again when it is quiet; the worst steps, one step
+each, are the least certain.
+
+Milliseconds a step: median (95th percentile, worst), and how many threads.
 
 | scenario | bodies | eng.physics, 1 thread | Jolt, 1 thread | Jolt / ours | eng.physics, threads | Jolt, threads | Jolt / ours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| pile_5k | 5000 | 10.26 (12.29) | 32.02 (42.56) | 3.12x | 2.89 (3.21), 12 | 10.34 (11.58), 24 | 3.58x |
-| pile_20k | 20000 | 53.88 (61.44) | 216.33 (266.56) | 4.01x | 11.37 (13.24), 12 | 47.26 (55.49), 24 | 4.16x |
-| stacks_4k | 4000 | 2.27 (2.43) | 6.81 (7.41) | 3.00x | 0.84 (0.91), 12 | 1.30 (1.43), 24 | 1.55x |
-| wall_2k | 2000 | 3.32 (3.42) | 10.18 (12.31) | 3.07x | 0.95 (1.22), 12 | 4.27 (4.69), 12 | 4.49x |
-| pyramid_2870 | 2870 | 11.63 (12.70) | 27.79 (31.48) | 2.39x | 2.97 (3.68), 12 | 9.48 (11.45), 24 | 3.19x |
-| sponza_drop_3k | 3000 | 12.08 (15.94) | 29.61 (42.46) | 2.45x | 2.88 (3.49), 12 | 6.98 (9.34), 24 | 2.42x |
-| sleeping_20k | 20000 | 0.13 (0.52) | 0.33 (0.50) | 2.54x | 0.13 (0.51), 12 | 0.23 (0.30), 24 | 1.79x |
-| pile_1k | 1000 | 1.84 (2.12) | 4.09 (6.44) | 2.23x | 0.85 (1.01), 12 | 2.21 (2.46), 24 | 2.60x |
+| pile_1k | 1000 | 1.57 (1.64, 1.77) | 3.44 (4.83, 5.14) | 2.19x | 0.72 (0.79, 1.42), 12 | 1.96 (2.13, 2.40), 12 | 2.71x |
+| pile_5k | 5000 | 9.18 (10.67, 11.45) | 25.77 (35.14, 41.53) | 2.81x | 2.32 (2.97, 4.89), 12 | 9.26 (10.12, 13.08), 24 | 3.99x |
+| pile_20k | 20000 | 49.83 (60.68, 69.94) | 196.76 (252.60, 361.02) | 3.95x | 9.18 (11.42, 15.90), 12 | 43.25 (53.66, 72.82), 24 | 4.71x |
+| stacks_4k | 4000 | 2.14 (2.25, 4.61) | 5.44 (6.35, 8.05) | 2.54x | 0.62 (0.67, 4.20), 12 | 1.19 (1.35, 2.38), 24 | 1.91x |
+| wall_2k | 2000 | 3.00 (3.13, 6.58) | 7.74 (9.37, 10.80) | 2.58x | 0.87 (1.04, 5.50), 12 | 3.48 (3.88, 5.15), 24 | 4.02x |
+| pyramid_2870 | 2870 | 10.26 (11.02, 17.08) | 21.76 (23.12, 30.11) | 2.12x | 2.71 (3.06, 8.84), 12 | 7.21 (7.81, 10.30), 24 | 2.67x |
+| sponza_drop_3k | 3000 | 9.81 (13.53, 18.20) | 26.13 (36.11, 39.43) | 2.66x | 2.26 (2.67, 3.83), 12 | 6.08 (8.78, 10.30), 24 | 2.69x |
+| sleeping_20k | 20000 | 0.09 (0.12, 2.78) | 0.28 (0.42, 0.45) | 3.26x | 0.09 (0.12, 1.88), 12 | 0.20 (0.26, 0.43), 12 | 2.28x |
+| chains_4k | 4000 | 1.66 (1.93, 2.28) | 3.69 (3.84, 4.99) | 2.23x | 0.68 (0.79, 1.98), 12 | 0.97 (1.09, 1.18), 12 | 1.42x |
+| bridges_2k | 2000 | 1.14 (1.22, 1.43) | 3.91 (4.11, 5.04) | 3.44x | 0.58 (0.66, 1.56), 12 | 0.70 (0.75, 0.85), 24 | 1.20x |
+| ragdolls_3300 | 3300 | 4.29 (4.59, 4.95) | 11.38 (13.48, 15.90) | 2.65x | 1.43 (1.86, 3.23), 12 | 4.28 (4.82, 5.41), 24 | 3.00x |
+| hulls_3k | 3000 | 19.09 (21.80, 32.19) | 15.97 (35.66, 45.12) | 0.84x | 3.02 (3.31, 3.81), 12 | 5.32 (6.68, 8.00), 24 | 1.76x |
+| sponza_hulls | 1500 | 23.39 (25.58, 31.32) | 15.18 (42.65, 52.63) | 0.65x | 3.24 (3.81, 4.84), 12 | 4.40 (5.89, 6.89), 24 | 1.36x |
 
 Where the bodies were left (one checker for both; ours / Jolt):
 
 | scenario | mean depth, mm | most, mm | points over 20 mm | through the floor | moved sideways, mean m | most, m | energy at the end, J | awake at the end |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| pile_5k | 1.65 / 21.70 | 18 / 59 | 0.0% / 79.8% | 0 / 0 | 0.561 / 0.521 | 4.17 / 3.42 | 39.6 / 367 | 5000 / 5000 |
-| pile_20k | 1.50 / 25.68 | 45 / 151 | 0.0% / 83.7% | 0 / 0 | 0.557 / 0.520 | 8.15 / 4.22 | 1.94e+03 / 985 | 20000 / 20000 |
-| stacks_4k | 0.70 / 1.34 | 1 / 8 | 0.0% / 0.0% | 0 / 0 | 0.000 / 0.004 | 0.00 / 0.07 | 1.16e-10 / 1.05e+03 | 4000 / 4000 |
-| wall_2k | 1.01 / 2.96 | 7 / 20 | 0.0% / 0.0% | 0 / 0 | 0.073 / 0.418 | 2.32 / 1.98 | 1.5e+03 / 7.12e+04 | 2000 / 2000 |
-| pyramid_2870 | 0.25 / 0.46 | 2 / 3 | 0.0% / 0.0% | 0 / 0 | 0.002 / 0.001 | 0.02 / 0.00 | 0.00594 / 1e-05 | 2870 / 2870 |
-| sponza_drop_3k | 3.44 / 29.74 | 236 / 312 | 2.9% / 79.0% | 0 / 0 | 4.856 / 2.325 | 51.80 / 34.91 | 2.59e+07 / 6.18e+06 | 3000 / 3000 |
-| sleeping_20k | 1.35 / 9.95 | 5 / 22 | 0.0% / 21.4% | 0 / 0 | 0.042 / 0.042 | 13.75 / 17.11 | 1.35e+04 / 1.2e+04 | 126 / 118 |
-| pile_1k | 1.45 / 18.73 | 10 / 56 | 0.0% / 66.4% | 0 / 0 | 0.568 / 0.520 | 3.25 / 2.06 | 7.18 / 16.5 | 1000 / 1000 |
+| pile_1k | 1.45 / 18.79 | 10 / 57 | 0.0% / 66.2% | 0 / 0 | 0.568 / 0.528 | 3.25 / 2.40 | 7.18 / 83.3 | 1000 / 1000 |
+| pile_5k | 1.65 / 21.73 | 18 / 78 | 0.0% / 79.7% | 0 / 0 | 0.561 / 0.528 | 4.17 / 5.45 | 39.6 / 24.7 | 5000 / 5000 |
+| pile_20k | 1.50 / 25.77 | 45 / 150 | 0.0% / 83.6% | 0 / 0 | 0.557 / 0.522 | 8.15 / 5.89 | 1.94e+03 / 1.31e+03 | 20000 / 20000 |
+| stacks_4k | 0.70 / 1.32 | 1 / 10 | 0.0% / 0.0% | 0 / 0 | 0.000 / 0.005 | 0.00 / 0.10 | 1.16e-10 / 1.03e+03 | 4000 / 4000 |
+| wall_2k | 1.01 / 2.94 | 7 / 20 | 0.0% / 0.0% | 0 / 0 | 0.073 / 0.358 | 2.32 / 2.33 | 1.5e+03 / 5.48e+04 | 2000 / 2000 |
+| pyramid_2870 | 0.25 / 0.46 | 2 / 3 | 0.0% / 0.0% | 0 / 0 | 0.002 / 0.001 | 0.02 / 0.00 | 0.00594 / 1.24e-05 | 2870 / 2870 |
+| sponza_drop_3k | 3.44 / 28.58 | 236 / 240 | 2.9% / 78.4% | 0 / 0 | 4.856 / 2.553 | 51.80 / 37.96 | 2.59e+07 / 8.22e+06 | 3000 / 3000 |
+| sleeping_20k | 1.35 / 10.02 | 5 / 22 | 0.0% / 21.4% | 0 / 0 | 0.042 / 0.041 | 13.75 / 17.11 | 1.35e+04 / 1.2e+04 | 126 / 117 |
+| chains_4k | 0.00 / 0.00 | 0 / 0 | 0.0% / 0.0% | 0 / 0 | 0.613 / 0.712 | 2.16 / 1.10 | 1.14e+05 / 1.37e+05 | 4000 / 4000 |
+| bridges_2k | 1.42 / 15.64 | 47 / 122 | 0.3% / 39.0% | 0 / 0 | 1.478 / 1.549 | 14.69 / 14.84 | 9.83e+05 / 6.16e+05 | 2000 / 2000 |
+| ragdolls_3300 | 0.59 / 15.21 | 39 / 73 | 0.1% / 41.8% | 0 / 0 | 0.714 / 0.514 | 3.30 / 2.63 | 16.4 / 17.6 | 3300 / 3300 |
+| hulls_3k | 1.19 / 14.11 | 13 / 63 | 0.0% / 29.0% | 0 / 0 | 0.565 / 0.551 | 4.04 / 2.57 | 0.691 / 0.858 | 3000 / 3000 |
+| sponza_hulls | 1.43 / 15.35 | 34 / 79 | 0.0% / 40.0% | 0 / 0 | 1.111 / 0.986 | 9.43 / 6.50 | 2.92e+03 / 23.8 | 1500 / 1500 |
+
+Joints (ours / Jolt):
+
+| scenario | mean gap, mm | most, mm |
+|---|---:|---:|
+| chains_4k | 2.00 / 24.52 | 5.2 / 30.1 |
+| bridges_2k | 3.38 / 39.21 | 7.4 / 49.5 |
+| ragdolls_3300 | 0.45 / 1.53 | 22.7 / 117.4 |
 
 - **Not equal terms:** Jolt's cross-platform determinism is off (its default, and faster); ours
   is always on. Jolt was compiled by MSVC, as its Windows builds usually are; Clang may do better.
-- **Where Jolt is better:** a pyramid of 2,870 boxes creeps 2 mm on average here and under 1 mm
+- **Jolt is faster with hulls on one thread:** 1.2 times in a pile, 1.5 times in Sponza
+  (`sponza_hulls`), by the median. That misses the aim of at most 1.25 times. Its slow steps are slower than ours
+  (95th percentile 43 ms against 26 in Sponza), and on all threads ours is faster in both.
+- **Our worst step on all threads is slower than Jolt's** in `stacks_4k` (4.2 ms against 2.4), `wall_2k`
+  (5.5 and 5.2), `sleeping_20k` (1.9 and 0.4), `chains_4k` and `bridges_2k` (under 1 ms more). In the rest it is faster.
+- **Where Jolt is better besides:** a pyramid of 2,870 boxes creeps 2 mm on average here and under 1 mm
   there. In piles the farthest body rolls farther here.
 - **`sponza_drop_3k` is not settled by either.** A 140 m column falls into Sponza at up to 50 m/s,
   0.8 m a step, and part of it spills out of the building; the energy at the end is of bodies
@@ -192,6 +234,7 @@ Where the bodies were left (one checker for both; ours / Jolt):
 - No compound bodies or moving meshes. One shape a body: a hull fills the hollows of its
   model. Its centre of mass is that of its shape, as if solid throughout.
 - Queries (`cast`, `overlap`) test hulls one by one, not in lanes.
+- A body more than about 45 m across finds only the first 4096 triangles of 1 m terrain under it.
 - No rolling friction: a ball on a flat floor is stopped only by its damping.
 
 ## What comes next fits here
@@ -218,5 +261,5 @@ over. Vehicles are casts and `add_force`, or joints with motors.
 
 `lane test eng/physics`: falling, stacks, rolling and friction angles, bounce, fast bodies,
 inner edges, sleeping and waking, events, sensors and layers, queries, characters, joints (chains, doors,
-limits, motors, heavy loads), hulls, and the same
+limits, motors, heavy loads), hulls, terrain (rest, slides, holes, digging, crushing), and the same
 bits at every lane count, after `restore`, and whatever a crowded body does to the others.
