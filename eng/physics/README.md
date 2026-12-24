@@ -209,28 +209,32 @@ built with `--release`. The same bodies, step (1/60 s) and gravity. Solver work 
 thing in both (Jolt: 10 velocity and 2 position iterations; here: 4 substeps of one iteration and
 one relaxing), so the second table compares what came out. Ryzen 9 5900X, 12 cores, 24 threads.
 
-**Measured on a busy machine** (22 December 2026): other programs took 10 to 20% of the processor
-during every run shown, for both engines alike. Each number is the best median of three runs, and
-Jolt's of 12 and 24 threads. To be measured again when it is quiet; the worst steps, one step
-each, are the least certain.
+Measured in the night of 23 December 2026, each scenario alone while the rest of the PC used less
+than 20% of the processor. Each number is the best median of two runs, and Jolt's on many threads
+of one run with 12 and one with 24. The worst steps, one step each, are the least certain.
+**One thread varies between sessions:** the same code took 4.6 ms for `ragdolls_3300` and 2.2 for
+`stacks_4k` at noon, and 6.5 to 8.1 and 3.1 to 3.7 that night; on many threads the two agreed within 0.2 ms.
 
 Milliseconds a step: median (95th percentile, worst), and how many threads.
 
 | scenario | bodies | eng.physics, 1 thread | Jolt, 1 thread | Jolt / ours | eng.physics, threads | Jolt, threads | Jolt / ours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| pile_1k | 1000 | 1.57 (1.64, 1.77) | 3.44 (4.83, 5.14) | 2.19x | 0.72 (0.79, 1.42), 12 | 1.96 (2.13, 2.40), 12 | 2.71x |
-| pile_5k | 5000 | 9.18 (10.67, 11.45) | 25.77 (35.14, 41.53) | 2.81x | 2.32 (2.97, 4.89), 12 | 9.26 (10.12, 13.08), 24 | 3.99x |
-| pile_20k | 20000 | 49.83 (60.68, 69.94) | 196.76 (252.60, 361.02) | 3.95x | 9.18 (11.42, 15.90), 12 | 43.25 (53.66, 72.82), 24 | 4.71x |
-| stacks_4k | 4000 | 2.14 (2.25, 4.61) | 5.44 (6.35, 8.05) | 2.54x | 0.62 (0.67, 4.20), 12 | 1.19 (1.35, 2.38), 24 | 1.91x |
-| wall_2k | 2000 | 3.00 (3.13, 6.58) | 7.74 (9.37, 10.80) | 2.58x | 0.87 (1.04, 5.50), 12 | 3.48 (3.88, 5.15), 24 | 4.02x |
-| pyramid_2870 | 2870 | 10.26 (11.02, 17.08) | 21.76 (23.12, 30.11) | 2.12x | 2.71 (3.06, 8.84), 12 | 7.21 (7.81, 10.30), 24 | 2.67x |
-| sponza_drop_3k | 3000 | 9.81 (13.53, 18.20) | 26.13 (36.11, 39.43) | 2.66x | 2.26 (2.67, 3.83), 12 | 6.08 (8.78, 10.30), 24 | 2.69x |
-| sleeping_20k | 20000 | 0.09 (0.12, 2.78) | 0.28 (0.42, 0.45) | 3.26x | 0.09 (0.12, 1.88), 12 | 0.20 (0.26, 0.43), 12 | 2.28x |
-| chains_4k | 4000 | 1.66 (1.93, 2.28) | 3.69 (3.84, 4.99) | 2.23x | 0.68 (0.79, 1.98), 12 | 0.97 (1.09, 1.18), 12 | 1.42x |
-| bridges_2k | 2000 | 1.14 (1.22, 1.43) | 3.91 (4.11, 5.04) | 3.44x | 0.58 (0.66, 1.56), 12 | 0.70 (0.75, 0.85), 24 | 1.20x |
-| ragdolls_3300 | 3300 | 4.29 (4.59, 4.95) | 11.38 (13.48, 15.90) | 2.65x | 1.43 (1.86, 3.23), 12 | 4.28 (4.82, 5.41), 24 | 3.00x |
-| hulls_3k | 3000 | 19.09 (21.80, 32.19) | 15.97 (35.66, 45.12) | 0.84x | 3.02 (3.31, 3.81), 12 | 5.32 (6.68, 8.00), 24 | 1.76x |
-| sponza_hulls | 1500 | 23.39 (25.58, 31.32) | 15.18 (42.65, 52.63) | 0.65x | 3.24 (3.81, 4.84), 12 | 4.40 (5.89, 6.89), 24 | 1.36x |
+| pile_1k | 1000 | 2.21 (2.44, 3.98) | 3.84 (6.60, 7.51) | 1.74x | 0.70 (0.86, 1.47), 12 | 1.75 (2.10, 3.20), 12 | 2.50x |
+| pile_5k | 5000 | 8.46 (9.57, 14.73) | 24.97 (37.95, 50.23) | 2.95x | 2.16 (2.33, 2.53), 12 | 7.06 (10.42, 11.55), 12 | 3.27x |
+| pile_20k | 20000 | 52.18 (76.16, 98.81) | 211.11 (308.68, 395.73) | 4.05x | 10.65 (16.39, 59.76), 12 | 44.09 (52.70, 65.42), 24 | 4.14x |
+| stacks_4k | 4000 | 3.54 (3.56, 7.12) | 7.27 (7.66, 10.42) | 2.05x | 0.63 (0.66, 3.15), 12 | 1.17 (1.31, 2.43), 24 | 1.86x |
+| wall_2k | 2000 | 2.93 (2.96, 5.08) | 7.59 (9.55, 10.36) | 2.59x | 0.85 (1.01, 3.19), 12 | 3.61 (4.08, 5.18), 12 | 4.25x |
+| pyramid_2870 | 2870 | 9.84 (14.22, 18.67) | 21.05 (28.92, 31.30) | 2.14x | 2.47 (2.69, 7.96), 12 | 6.06 (8.90, 9.56), 12 | 2.45x |
+| sponza_drop_3k | 3000 | 11.46 (19.58, 20.82) | 27.50 (44.36, 53.46) | 2.40x | 2.06 (2.63, 3.26), 12 | 6.23 (8.38, 8.78), 24 | 3.02x |
+| terrain_3k | 3000 | 7.73 (12.65, 14.68) | 10.43 (18.00, 21.01) | 1.35x | 1.83 (2.10, 2.21), 12 | 3.03 (4.01, 4.91), 24 | 1.66x |
+| sleeping_20k | 20000 | 0.08 (0.13, 2.51) | 0.28 (0.42, 0.55) | 3.33x | 0.09 (0.13, 1.80), 12 | 0.18 (0.22, 0.52), 12 | 2.11x |
+| chains_4k | 4000 | 1.73 (2.00, 2.63) | 3.67 (3.80, 4.08) | 2.12x | 0.67 (0.77, 2.01), 12 | 0.94 (1.09, 1.21), 12 | 1.39x |
+| bridges_2k | 2000 | 1.14 (1.23, 1.64) | 3.91 (5.10, 5.61) | 3.44x | 0.57 (0.62, 1.56), 12 | 0.72 (0.79, 0.89), 24 | 1.25x |
+| people_1600 | 1600 | 1.74 (1.79, 2.18) | 4.45 (5.43, 6.00) | 2.56x | 0.71 (0.79, 1.94), 12 | 1.18 (1.29, 1.55), 24 | 1.66x |
+| driven_1600 | 1600 | 1.45 (1.55, 1.90) | 4.70 (5.42, 6.01) | 3.25x | 0.63 (0.71, 2.03), 12 | 1.32 (1.43, 1.55), 24 | 2.08x |
+| ragdolls_3300 | 3300 | 7.27 (8.34, 9.32) | 15.41 (18.27, 21.75) | 2.12x | 1.40 (1.68, 2.38), 12 | 4.39 (4.87, 5.19), 24 | 3.14x |
+| hulls_3k | 3000 | 18.39 (28.47, 31.04) | 16.19 (38.81, 62.96) | 0.88x | 2.76 (3.00, 3.23), 12 | 4.88 (7.71, 8.76), 12 | 1.76x |
+| sponza_hulls | 1500 | 21.81 (34.96, 39.30) | 16.70 (46.74, 59.20) | 0.77x | 2.95 (3.40, 4.15), 12 | 4.29 (6.69, 7.88), 12 | 1.45x |
 
 Where the bodies were left (one checker for both; ours / Jolt):
 
@@ -243,9 +247,12 @@ Where the bodies were left (one checker for both; ours / Jolt):
 | wall_2k | 1.01 / 2.94 | 7 / 20 | 0.0% / 0.0% | 0 / 0 | 0.073 / 0.358 | 2.32 / 2.33 | 1.5e+03 / 5.48e+04 | 2000 / 2000 |
 | pyramid_2870 | 0.25 / 0.46 | 2 / 3 | 0.0% / 0.0% | 0 / 0 | 0.002 / 0.001 | 0.02 / 0.00 | 0.00594 / 1.24e-05 | 2870 / 2870 |
 | sponza_drop_3k | 3.44 / 28.58 | 236 / 240 | 2.9% / 78.4% | 0 / 0 | 4.856 / 2.553 | 51.80 / 37.96 | 2.59e+07 / 8.22e+06 | 3000 / 3000 |
+| terrain_3k | 0.73 / 6.83 | 36 / 52 | 0.0% / 6.8% | 0 / 3 | 7.707 / 6.176 | 38.31 / 35.16 | 4.14e+05 / 7.75e+05 | 3000 / 3000 |
 | sleeping_20k | 1.35 / 10.02 | 5 / 22 | 0.0% / 21.4% | 0 / 0 | 0.042 / 0.041 | 13.75 / 17.11 | 1.35e+04 / 1.2e+04 | 126 / 117 |
 | chains_4k | 0.00 / 0.00 | 0 / 0 | 0.0% / 0.0% | 0 / 0 | 0.613 / 0.712 | 2.16 / 1.10 | 1.14e+05 / 1.37e+05 | 4000 / 4000 |
 | bridges_2k | 1.42 / 15.64 | 47 / 122 | 0.3% / 39.0% | 0 / 0 | 1.478 / 1.549 | 14.69 / 14.84 | 9.83e+05 / 6.16e+05 | 2000 / 2000 |
+| people_1600 | 0.66 / 11.93 | 7 / 40 | 0.0% / 22.4% | 0 / 0 | 0.513 / 0.323 | 2.62 / 2.01 | 0.134 / 0.0442 | 1600 / 1600 |
+| driven_1600 | 1.03 / 10.71 | 43 / 43 | 0.3% / 19.5% | 0 / 0 | 0.500 / 0.343 | 2.67 / 2.25 | 81.1 / 0.762 | 1600 / 1600 |
 | ragdolls_3300 | 0.59 / 15.21 | 39 / 73 | 0.1% / 41.8% | 0 / 0 | 0.714 / 0.514 | 3.30 / 2.63 | 16.4 / 17.6 | 3300 / 3300 |
 | hulls_3k | 1.19 / 14.11 | 13 / 63 | 0.0% / 29.0% | 0 / 0 | 0.565 / 0.551 | 4.04 / 2.57 | 0.691 / 0.858 | 3000 / 3000 |
 | sponza_hulls | 1.43 / 15.35 | 34 / 79 | 0.0% / 40.0% | 0 / 0 | 1.111 / 0.986 | 9.43 / 6.50 | 2.92e+03 / 23.8 | 1500 / 1500 |
@@ -256,21 +263,24 @@ Joints (ours / Jolt):
 |---|---:|---:|
 | chains_4k | 2.00 / 24.52 | 5.2 / 30.1 |
 | bridges_2k | 3.38 / 39.21 | 7.4 / 49.5 |
+| people_1600 | 0.26 / 0.27 | 3.5 / 28.0 |
+| driven_1600 | 0.88 / 0.16 | 21.8 / 11.8 |
 | ragdolls_3300 | 0.45 / 1.53 | 22.7 / 117.4 |
 
 - **Not equal terms:** Jolt's cross-platform determinism is off (its default, and faster); ours
   is always on. Jolt was compiled by MSVC, as its Windows builds usually are; Clang may do better.
-- **Terrain** (`terrain_3k`, 3,000 bodies rolling over hills; Jolt's side is its height field) is
-  not in the table: every run so far had other programs on more than half the processor. Best medians then: ours 14.9 ms
-  on one thread and 2.7 on 12, Jolt's 17.1 and 3.8. Mean depth 0.7 mm against 6.8; 0 bodies
-  through the ground against 3.
-- **Jolt is faster with hulls on one thread:** 1.2 times in a pile, 1.5 times in Sponza
-  (`sponza_hulls`), by the median. That misses the aim of at most 1.25 times. Its slow steps are slower than ours
-  (95th percentile 43 ms against 26 in Sponza), and on all threads ours is faster in both.
-- **Our worst step on all threads is slower than Jolt's** in `stacks_4k` (4.2 ms against 2.4), `wall_2k`
-  (5.5 and 5.2), `sleeping_20k` (1.9 and 0.4), `chains_4k` and `bridges_2k` (under 1 ms more). In the rest it is faster.
+- **Terrain** (`terrain_3k`) is 3,000 bodies rolling over hills; Jolt's side is its height field.
+- **Jolt is faster with hulls on one thread**, by the median: 1.14 times in a pile and 1.31 times in
+  Sponza (`sponza_hulls`; 1.44 times at noon). Sponza misses the aim of at most 1.25 times. Jolt's
+  slow steps are slower than ours (95th percentile 47 ms against 35 in Sponza), and on all threads
+  ours is faster in both.
+- **Our worst step on all threads is slower than Jolt's** in `stacks_4k` (3.2 ms against 2.4),
+  `sleeping_20k` (1.8 and 0.5), `chains_4k` (2.0 and 1.2), `bridges_2k` (1.6 and 0.9), `people_1600`
+  (1.9 and 1.6) and `driven_1600` (2.0 and 1.6). In the rest it is faster. On one thread only
+  `sleeping_20k` is (2.5 and 0.6).
 - **Where Jolt is better besides:** a pyramid of 2,870 boxes creeps 2 mm on average here and under 1 mm
-  there. In piles the farthest body rolls farther here.
+  there. In two of the three piles the farthest body rolls farther here.
+  Driven joints are looser: 0.9 mm apart on average against 0.2 (`driven_1600`).
 - **`sponza_drop_3k` is not settled by either.** A 140 m column falls into Sponza at up to 50 m/s,
   0.8 m a step, and part of it spills out of the building; the energy at the end is of bodies
   still falling outside. With 1, 2, 4 and 8 steps a frame (`--fine N` on both) 291, 400, 467 and
