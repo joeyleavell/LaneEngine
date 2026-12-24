@@ -5,12 +5,16 @@
 //   smooth      the same, without corners
 //   finish      the map: the floor, what was painted, and the sun behind the land
 //   pattern     how mist gathers and thins, in a tile
+//   crest       how high the land gets thereabouts, for the banks to be over it
+//   cover       the banks' map: what is hidden, and the crest
+//   billows     how a bank heaps up, in a tile
 //   march       a ray a texel, its light and what it leaves, kept over frames (march.lane)
 //   mist_vs/fs  over the picture (draw.lane)
 
 import std.gpu;
 import eng.render.data;
 import eng.render.shaders.clouds;
+import eng.render.shaders.mist_medium as medium;
 import eng.terrain.data as land;
 
 pub const SIDE: u32 = data.MIST_MAP;
@@ -169,10 +173,14 @@ spmd fn high_at(from: uniform []const f32x2, at: varying f32x2) -> varying f32
 // draw streaks to the horizon.)
 const EDGE: u32 = 20;
 
-pub kernel edge(floors: []const f32x2, out: []f32x2) grid(1) group(64)
+pub kernel edge(floors: []const f32x2, crests: []const f32x2, out: []f32x2) grid(1) group(64)
 {
     group_shared var part: [16]f32;   // per gang
+    group_shared var high: [16]f32;
+    group_shared var most: [16]f32;
     var sum = 0.0;
+    var crest = 0.0;
+    var top = 0.0;
     for (k in u32(0)..SIDE / 64)
     {
         let i = k * 64 + local_id.x;
@@ -180,16 +188,77 @@ pub kernel edge(floors: []const f32x2, out: []f32x2) grid(1) group(64)
             + gather(floors, (SIDE - 1) * SIDE + i).x
             + gather(floors, i * SIDE).x
             + gather(floors, i * SIDE + SIDE - 1).x;
+        let n = gather(crests, i).x;
+        let s = gather(crests, (SIDE - 1) * SIDE + i).x;
+        let w = gather(crests, i * SIDE).x;
+        let e = gather(crests, i * SIDE + SIDE - 1).x;
+        crest += n + s + w + e;
+        top = max(top, max(max(n, s), max(w, e)));
     }
     let a = reduce_add(sum);
-    if (lane_id == 0) { part[subgroup_id] = a; }
+    let b = reduce_add(crest);
+    let c = reduce_max(top);
+    if (lane_id == 0) { part[subgroup_id] = a; high[subgroup_id] = b; most[subgroup_id] = c; }
     group_barrier();
     if (local_id.x == 0)
     {
         var all = 0.0;
-        for (k in 0..64 / lane_count) { all += part[k]; }
+        var up = 0.0;
+        for (k in 0..64 / lane_count)
+        {
+            all += part[k];
+            up += high[k];
+            top = max(top, most[k]);
+        }
         scatter(out, local_id.x + 1, f32x2(all / f32(SIDE * 4), 0.0));
+        scatter(out, local_id.x + 2, f32x2(up / f32(SIDE * 4), top));
     }
+}
+
+// x: the highest land within some texels of each.
+pub kernel crest(lows: []const f32x2, out: []f32x2) grid(2) group(64, 1)
+{
+    let p = i32x2(
+        bitcast(i32, group_id.x * 8 + (local_id.x & 7)),
+        bitcast(i32, group_id.y * 8 + (local_id.x >> 3)),
+    );
+    var most = 0.0;
+    for (k in 0..49)
+    {
+        let o = i32x2(k % 7 - 3, k / 7 - 3);
+        most = max(most, gather(lows, at_texel(p + o)).y);
+    }
+    scatter(out, at_texel(p), f32x2(most, 0.0));
+}
+
+// The banks' map. x: how much is hidden; y: the crest; z: the crest far past the border.
+pub kernel cover(
+    crests: []const f32x2,
+    range: []const f32x2,   // 2: `edge`
+    hidden: []const u32,    // a byte a cell, rows of x
+    some: u32,              // 0: nothing is hidden
+    dst: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let p = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    var v = 0.0;
+    if (some != 0)
+    {
+        let cells = data.MIST_HIDDEN;
+        let at = (f32x2(f32(p.x), f32(p.y)) + 0.5) * (f32(cells) / f32(SIDE)) - 0.5;
+        let low = f32x2(floor(at.x), floor(at.y));
+        let t = at - low;
+        for (k in 0..4)
+        {
+            let to = i32x2(k & 1, k >> 1);
+            let last = bitcast(i32, cells) - 1;
+            let q = i32x2(clamp(i32(low.x) + to.x, 0, last), clamp(i32(low.y) + to.y, 0, last));
+            let i = bitcast(u32, q.y) * cells + bitcast(u32, q.x);
+            let b = f32((gather(hidden, i >> 2) >> ((i & 3) * 8)) & 255) / 255.0;
+            v += b * abs(1.0 - f32(to.x) - t.x) * abs(1.0 - f32(to.y) - t.y);
+        }
+    }
+    store(dst, p, f32x4(v, gather(crests, p.y * SIDE + p.x).x, range[2].x, 0.0));
 }
 
 const SHADE_STEPS: u32 = 40;
@@ -290,6 +359,30 @@ pub kernel pattern(dst: rwtex2d<f32x2>) grid(2) group(64, 1)
     let p = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
     let at = f32x3((f32x2(f32(p.x), f32(p.y)) + 0.5) / f32(PATTERN), 0.37);
     store(dst, p, f32x2(gathered(at, 11), gathered(at, 47)));
+}
+
+// x: a bank's height (0 to 1); yz: its slope (medium.SLOPES).
+pub kernel billows(dst: rwtex2d<f32x4>) grid(2) group(64, 1)
+{
+    let p = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    let at = (f32x2(f32(p.x), f32(p.y)) + 0.5) / f32(PATTERN);
+    let e = 1.0 / f32(PATTERN);
+    let h = heaped(at);
+    let x = (heaped(at + f32x2(e, 0.0)) - heaped(at - f32x2(e, 0.0))) / (2.0 * e);
+    let z = (heaped(at + f32x2(0.0, e)) - heaped(at - f32x2(0.0, e))) / (2.0 * e);
+    store(dst, p, f32x4(h, x / medium.SLOPES + 0.5, z / medium.SLOPES + 0.5, 1.0));
+}
+
+spmd fn heaped(p: varying f32x2) -> varying f32
+{
+    // (bent, so that no cell shows its straight walls)
+    let q = p + f32x2(clouds.flat_perlin(p, 7, 71), clouds.flat_perlin(p, 7, 72)) * 0.05;
+    let h = clouds.cells(q, 5, 73).x * 0.5
+        + clouds.cells(q, 11, 74).x * 0.27
+        + clouds.cells(q, 23, 75).x * 0.13
+        + clouds.flat_perlin(q, 3, 76) * 0.3;
+    // (that is 0.7 on the average, and seldom under a half)
+    return clamp((h - 0.4) * 1.9, 0.0, 1.0);
 }
 
 spmd fn gathered(p: varying f32x3, seed: uniform u32) -> varying f32

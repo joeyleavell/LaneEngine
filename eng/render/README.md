@@ -2145,6 +2145,10 @@ render.set_lighting(r, l);
 | `mist_pooling` | 1 | 1: it lies in each hollow, high or low. 0: one level sea over `mist_base` |
 | `mist_grade` | 0.08 | The steepest ground it rests on, meters up a meter |
 | `mist_base` | 0 | World Y of the level sea, and of the layer in a scene without a terrain |
+| `mist_clear` | 0 (off) | Meters from the camera in which it thins to a tenth, so that who stands there is clear |
+| `mist_edge` | false | A bank that hides where the terrain ends (below) |
+| `mist_edge_width`, `mist_edge_height`, `mist_edge_amount` | 600 m, 240 m, 5 | Over how many meters in from the border it rises, how high over the land there, how thick |
+| `mist_edge_open` | 0 | `MIST_OPEN_WEST`, `_EAST`, `_NORTH` (-z), `_SOUTH`: sides that have none |
 
 All but `mist_grade` can change in every frame, from a game or a cutscene: the shaders read them,
 nothing is made again and the history stays. Mist that comes from none to all in two seconds is
@@ -2155,6 +2159,14 @@ nothing is made again and the history stays. Mist that comes from none to all in
   `mist_grade`. So valleys fill and steep slopes stand out. The same map holds how high the land's
   shadow reaches, toward the sun. It is made again on the GPU when the land, the sun or the paint
   changes: 0.42 ms, only in those frames. Past the terrain's edge a level sea goes on.
+- **The border.** With `mist_edge` a bank rises toward the terrain's border and goes on past it to
+  the horizon, over land and over a sea that ends there. It stands on the highest land or water
+  thereabouts (a second map, 256 x 256), heaps up in billows that drift with the wind, catches the
+  sun on them, and comes in by tongues and bays; round at the corners. At the border itself it is
+  whole. It is the same column as the rest of the mist, higher and thicker, so the froxels, water's
+  mirror, glass and particles have it too. It needs `mist` on (the amount may be 0) and a terrain.
+- **Hidden places.** `render.set_mist_hidden` takes 128 x 128 bytes over the terrain: 255 lies under
+  a bank like the border's, 0 is open. A game uses `scene.hide_land` and `show_land`.
 - **Paint.** `render.set_mist_paint` takes a byte a texel over the terrain: 128 leaves the mist as
   it lies, 0 takes it away, 255 lets it climb the slope there. The editor has no brush for it yet.
 - **The march** (`mist_march`) is half size. A ray is cut to where mist can be, then takes 3 to
@@ -2186,6 +2198,18 @@ frames, twice; other programs shared the GPU). The budget for march and composit
 | A lake at a low sun | 0.131 + 0.030 = 0.161 | 0.077 |
 | In its top, along it | 0.151 + 0.040 = 0.191 | 0.086 |
 | Only sky | 0.047 + 0.021 = 0.068 | 0.045 |
+
+With `mist_edge` (views 7 to 10; other editors shared the GPU, so they are about 0.03 too high at worst):
+
+| ms at High | march + over = both | the same without the bank |
+|---|---|---|
+| The border from above the clouds | 0.222 + 0.023 = 0.245 | about 0.13 to 0.15 |
+| The border's bank from the land | 0.246 + 0.037 = **0.283** | about 0.13 to 0.16 |
+| The same from the air at a low sun | 0.210 + 0.028 = 0.238 | about 0.13 |
+
+So the bank is up to 0.15 ms more where it fills the view, and one view is over 0.25. A scene without
+one runs a kernel that has none of its code. Its top is searched in 4 steps: against 9 the picture is 0.2
+to 0.9 of 255 off.
 
 **The froxels are not in these.** They take another 0.20 ms at High and 0.10 at Medium in a scene
 that has no other fog, and nothing at Low; with them, High is 0.26 to 0.41 ms. No other pass gets

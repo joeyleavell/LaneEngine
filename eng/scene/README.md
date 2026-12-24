@@ -122,7 +122,22 @@ with its parameters as a fog volume's. See [Clouds](../render/README.md#clouds).
 
 `mist` and `mist_amount`, `mist_level`, `mist_softness`, `mist_color`, `mist_patches`,
 `mist_patch_size`, `mist_drift`, `mist_pooling`, `mist_grade` and `mist_base` are the mist that lies
-in valleys out to the horizon; files without them have none. See [Mist](../render/README.md#mist).
+in valleys out to the horizon; files without them have none. `mist_clear` thins it near the camera.
+`mist_edge`, `mist_edge_width`, `mist_edge_height`, `mist_edge_amount` and `mist_edge_open` (a list
+of `"west"`, `"east"`, `"north"`, `"south"`) are the bank that hides the terrain's border. See
+[Mist](../render/README.md#mist).
+
+A game can keep places from sight under the same bank (`hidden.lane`), with the scene's mist on:
+
+```text
+scene.hide_all_land(w);                          // nothing is found yet
+scene.show_land(w, at.xz, 40.0 * t, 80.0);       // each tick: it rolls back round a place
+let saved = scene.hidden_land(w);                // the game's own bytes, for its save
+scene.set_hidden_land(w, saved);
+```
+
+`hide_land` and `show_land` only ever add to what they do, so the same circle again changes nothing.
+No scene file has any of it, and `scene.clear` opens everything.
 
 ## Local fog volumes
 

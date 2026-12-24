@@ -119,6 +119,8 @@ in step.
   (`set_component` with `dry_hull` keeps the water out of a boat). `get_terrain`
   with `points` tells the water's surface, depth and flow there. See
   [eng.terrain](../../eng/terrain/README.md).
+- **Hidden land:** `hide_land` lays a bank of mist over a circle of the terrain or all of it, and
+  rolls it back with `show`. To look at only: no scene file or undo has it.
 - **Collision:** `raycast` (a ray, or a sphere with `radius`, through the scene's
   colliders: entity, distance, point and normal, the first hit or `all` of them nearest
   first) and `overlap` (the entities whose colliders a sphere or upright capsule at
