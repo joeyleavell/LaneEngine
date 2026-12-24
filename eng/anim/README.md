@@ -226,7 +226,7 @@ anim.mix_of(rig, &s.machine, back, &mix);              // (scene.set_machine doe
   (140 to 200 bytes for Parade's file), and `unpack_machine` refuses what does not fit the graph.
 - **A reload** keeps where every machine is, though states and values have moved in the file, unless
   the layers changed: then it begins again.
-- **Nothing is allocated** by `step` or `mix_of`. Sizes are fixed: 16 values, 4 layers, 64 states, 128
+- **Nothing is allocated** by `step` or `mix_of`. Sizes are fixed: 32 values, 4 layers, 64 states, 128
   transitions, 64 clips, 32 events at 128 places.
 - **A ragdoll** goes over all layers: see [joints held from outside](#joints-held-from-outside).
 
