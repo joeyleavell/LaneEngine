@@ -51,7 +51,7 @@ module, with its pipeline, from `shaders/views.lane`.
 | `.gi_age` | heat map of the frames each pixel's diffuse light has averaged (white at 64): the probes' light, or SSGI's where that is alone |
 | `.reflections` | reflections as they are added to the frame |
 | `.reflection_source` | green: found on the screen; red: the screen probes' light; blue: the sky |
-| `.wireframe` | Cyan triangle edges of the opaque mesh draw lists at their current LOD, on a dark background. The scene depth hides edges behind surfaces. Separate passes such as terrain, glass, hair strands and particles contribute no lines. Requires non-solid fill support. |
+| `.wireframe` | Cyan triangle edges of the opaque mesh draw lists at their current LOD, on a dark background. The scene depth hides edges behind surfaces. Separate passes such as terrain, glass, hair strands and particles contribute no lines. The debug pass pulls indices from the selected LOD and shades triangle edges by their distance in pixels. Its indirect draw buffer costs 16 MiB after the first use. |
 | `.culling` | surfaces by the LOD they are drawn with (gray 0, green 1, yellow 2, orange 3), and the boxes of what is not drawn, seen through everything: red, hidden by others; blue, over no pixel; gray, out of view (seen with `Culling.freeze`); magenta, drawn after all by the second pass |
 | `.ray_color`, `.ray_normals` | the scene for ray queries (`render/rays.lane`) by a ray per pixel: base color and emission; its mapped normals |
 | `.ray_error` | heat map of how far that ray's hit is from the pixel's surface (white at 1% of its distance); green: another color; magenta: no hit where something was drawn; blue: a hit where nothing was |
