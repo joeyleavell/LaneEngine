@@ -64,7 +64,7 @@ undo and files are the paint's, and no other map is stored. Blades exist only on
 
 ## Trees and plants
 
-`plants` of the file are up to 8 sets ([eng.plants](../plants/README.md)): where they grow, by slope, height,
+`plants` of the file are up to 16 sets, 32 kinds in all ([eng.plants](../plants/README.md)): where they grow, by slope, height,
 patches and ground material, and which models, how many of each, how large and in what colors.
 
 ```json
@@ -78,6 +78,10 @@ wood grows there; paint a path, and it makes way. `tints` are the colors a tree'
 between, another for each tree. `leaves` is their shape: `oval` (when it is left out), `oak`, `maple`, `birch`, `needles`,
 `daisy`, `poppy` or `spike`; conifers want `needles`. A set's `drifts` (0 to 1) keeps its kinds to patches of their own,
 as flowers grow. `solid` (default true): its trunk stands in the way.
+
+[Sizes by place](../plants/README.md#where-they-stand): a set's `"stretches": 0.6, "stretch_width": 200` makes parts of a wood old and tall and others
+young and low, `"rim": 0.25, "rim_width": 12` lets it step down at its edge, and a kind's `"giants": 0.012, "giant_size": [2.0, 2.4]` puts a
+few very large ones among the others. Left out, sizes are by chance within `size` alone.
 
 Where a brush set how many there are, the set's map holds for that tile in place of its rule:
 `valley.tiles/x_z.NAME.density`. Single ones by hand are lines in `valley.placed`: `wood/oak 12.5 -7.25 90 1.2`

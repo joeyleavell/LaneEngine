@@ -59,10 +59,27 @@ or not placing a hut inside an oak.
 **Drifts.** With `drifts` over 0 the kinds of a set keep to patches of their own, some 12 places across with wavering edges,
 as flowers do in a meadow; at 0 they are mixed place by place.
 
-Only tiles that changed are grown again. All of a 4 x 4 km land, 256 tiles, takes 0.5 to 1.5 s when it
-opens; one tile takes a few milliseconds.
+**Sizes by place** ([sizes.lane](sizes.lane)). By chance alone neighbors even out, and a wood looks level from afar. A set may also have
+
+- `stretches` (0 to 1): how far a tree's size, within its kind's `size`, follows a broad noise in place of chance, so one part
+  of a wood is old and tall and the next young and low; `stretch_width` meters from one old part to the next, about. The noise is
+  the land's, the same for all sets.
+- `rim` (0 to 0.95): how much smaller trees are at the wood's edge, over `rim_width` meters (at most 100). All sets with a rim are
+  one wood together: where one goes over into another is no edge. Where a map or a rule fills half of its places is wood;
+  water, holes and other ground are not.
+
+and a kind `giants`, the share of its plants that have a size of their own, `giant_size`, wherever they stand. All at 0 gives exactly the plants
+there were without them. A size is worked out when a plant is grown and kept in its nine bits (up to 3.99 times the model), so
+drawing, shadows, culling and trunks know nothing of all this and nothing is slower for it.
+
+In narrow or patchy woods most trees are near an edge: keep the rim weak and a dozen meters wide there, or everything just gets
+smaller. A rim only makes trees smaller, so widen `size` upward with it.
+
+Only tiles that changed are grown again, and of the tiles around them the sets with a rim. The Outdoor sample's 4 x 4 km, 831,532
+plants, take 4.4 s when they are all grown (5.4 s with rims and stretches) and one tile 25 ms (79 ms with its neighbors' rims); a land whose
+woods are painted, 396,245 plants on 408 tiles, 1.2 s (1.3 s) and 0.2 ms (2.7 ms).
 
 ## Tests
 
 `lane test eng/plants` (10 s): a made-up tree's wood, leaves, trunk and hull; the same plants at every
-lane count; slopes, ground materials, amounts and maps; clusters; `near` against all there are.
+lane count; slopes, ground materials, amounts and maps; stretches, rims and giants; clusters; `near` against all there are.

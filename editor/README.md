@@ -251,7 +251,8 @@ scene then stands on it: new entities and dropped assets land on the ground, and
 - **Materials** lists up to 31 layers, each a material of the project with its rule: slopes and
   heights it likes, noise, and how much it wants its places against the others.
 - **Trees and plants** lists sets of models of the project with their rule: spacing, slopes, heights, patches,
-  the ground materials they grow on; each model with its share, sizes and leaf colors. The brush's
+  the ground materials they grow on; each model with its share, sizes and leaf colors. **Old and young**, **Lower rim** and a model's
+  **Giants** make [sizes follow the place](../eng/plants/README.md#where-they-stand). The brush's
   **Grow plants** and **Thin plants** paint how many stand where, **Put a plant** sets single ones with a
   click, **Take plants** takes those away.
 - **Rivers and still water** lists both. **Add River**, then click its points on the ground going downstream
