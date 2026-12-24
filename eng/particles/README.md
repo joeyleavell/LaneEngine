@@ -100,9 +100,9 @@ Leaves, petals, dust and spray that show a gust in the air as the grass shows it
   starts at the ribbon's height. Together they make long streams that go with the gust; without them it is confetti.
   A birth looks at four places of its box, and is none when the wind has nothing there: count on `"rate"` as the most.
 - `"around_camera"`: the box is around the camera, not the emitter, level with the world, and what leaves it comes in
-  at the other side, faded out at the rim. One emitter does for a whole valley, and costs the same everywhere.
+  at the other side, faded out at the rim. `"above"` lifts its middle over the camera, out of the ground. One emitter does for a whole valley, and costs the same everywhere.
   `"reach"`: births only so far from the emitter, times its size, thinning over the last quarter. Out of reach it is free.
-  Quality's `particle_ambient` scales the births of these layers.
+  Quality's `drift` scales the births of these layers.
 - `"season"`: `"in"` is born only where the scene's season is (`Lighting.season_inside`: petals in its circle of spring),
   `"out"` only where it is not.
 - `"tumble"`: turns a meter. The picture is a sheet in the world, not a sprite that faces the camera; it rocks as it
