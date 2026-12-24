@@ -905,8 +905,12 @@ Their clock is `render.set_water_time(&r, seconds)`, each frame: the time of the
 they go by the ripples' own clock.
 
 **Ships.** `render.set_hulls(&r, hulls)`, each frame: up to 64 [hulls](../water/README.md#ships) inside which no water is
-drawn; the 16 nearest of those in view on the water count. A scene's come from its entities' dry hulls by themselves. While one is in
-view all still water goes through `waves_fs`, which can leave a pixel out, and rivers through `river_dry_fs`; else nothing changes.
+drawn; the 16 nearest of those in view on the water count. A scene's come from its entities' dry hulls by themselves. Still water that
+one in view lies in goes through `waves_fs`, which can leave a pixel out, and rivers through `river_dry_fs`; else nothing changes.
+
+**Many waters.** A land has up to 128 still waters (fountains, wells, troughs, ponds). Each frame `eng.render.pools` finds those in
+view. Level ones are drawn together, however many they are. Water with waves, with a ship in it or with a ship's foam takes one of
+16 places: the nearest in view get them, and any further ones are drawn level that frame. The mist lies on the 16 largest.
 
 **Foam.** Water whose [`wave_foam`](../water/README.md#foam) is over 0 is drawn by `foam_fs`, `waves_fs` with foam
 (`foam.lane`, `wake.lane`, `shaders/water/foam.lane`). There is no history and no pass more: all of it follows from

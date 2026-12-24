@@ -18,7 +18,7 @@ rises. A smooth line goes through them, so 10 to 30 m apart is enough, closer in
 close together with a drop between them are a **fall**. It digs its own bed and banks unless `dig` is
 false: for land that has them, or a quay of stone.
 
-**Still water** is a level and an outline of up to 128 points. Water is where the land is under the
+**Still water** is a level and an outline of up to 128 points; a land has up to 128 of them. Water is where the land is under the
 level, so the outline may reach under the shore, and the land draws the shoreline. It digs only
 when told to. With `deep` and without `dig`, that is the depth told in place of the land's: for a basin
 made of meshes.

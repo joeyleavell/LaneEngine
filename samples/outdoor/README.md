@@ -31,6 +31,7 @@ Change them there, in the editor's Render Settings > Terrain, or with the editor
     outdoor.exe --prove --size 640x360  is the depth the same with occlusion culling as without
     outdoor.exe --mist-shots FILE       mist in seven views: FILE0.ppm to FILE6.ppm
     outdoor.exe --mist-bench            what it costs in each, by the frame with it and without
+    outdoor.exe --air-bench --wind 5    what leaves, trails and butterflies cost: with and without in turn, in one run (3 minutes)
     outdoor.exe --ask-water             nanoseconds to ask for the water at a place
 
 | Option | |
