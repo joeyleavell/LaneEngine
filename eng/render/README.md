@@ -649,6 +649,9 @@ shadow of its own; the body's is there. If a frame has more strands than there i
 | Its head and neck from close by | 0.24 | 0.62 | 0.99 |
 | Ten at 5 m | 0.12 | 0.22 | 0.47 |
 
+A cat, with a coat of 28 mm: 0.47 from close by, 0.40 filling the picture from the side, 0.18 for ten at 5 m (High, medians, the
+card at rest). Light at its edges (`Fur.edge`) adds nothing that can be measured.
+
 Closer than that it does not grow: there is room for 196,608 strands and 1,048,576 points in a frame, 318 MB with all else at
 High. It is there as long as something has hair or fur.
 

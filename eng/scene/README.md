@@ -273,7 +273,8 @@ locks are and `h.look` its colors and shape (start from `scene.default_hair()` a
 - **Fur** (`h.fur`, from `scene.default_fur()`; Add Fur in the Inspector) grows from the entity's own mesh, skinned or not, and needs no style.
   `h.coat` is its length, `h.density`, `h.lift` and `h.way` what the [guide](../hair/README.md#fur) says; `h.map` and `h.color` are asset records of kind `.texture`
   (`scene.add_coat_picture(&w, "assets/fox_coat.png")`). Without a `color` it has the material's. The 16 nearest bodies have fur, the
-  others their mesh as it is. In a file: `"hair": { "fur": true, "coat_map": 3, "coat": 40, ... }`.
+  others their mesh as it is. `scene.light_fur(&w, e, color, strength)` gives its edges light, 0 for none; call it as often as you like (`h.edge`,
+  `h.edge_color`; Edge light in the Inspector). In a file: `"hair": { "fur": true, "coat_map": 3, "coat": 40, ... }`.
 - `eng.hair.stage` reads the styles and draws them, in the editor and in games.
 
 ## Ragdolls

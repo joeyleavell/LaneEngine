@@ -77,6 +77,9 @@ render.put_hair(&r, { id = 1, style = render.FUR, look = data.fur_look(), object
 `Look.clump` gathers, `way` where they lie toward (in the mesh's space). `Look.root` and `tip` are times the skin's color. Of the rest, what is
 about guides, braids and curls does nothing.
 
+`edge` is light the coat gives of its own where it is seen edge-on, in the units of a material's emission (0, 0, 0: none, at no cost). A
+game turns it as it plays with `scene.light_fur(&w, e, color, strength)`: 1 is a faint line that blooms a little.
+
 **What a body needs.** UVs without overlaps, a color picture that looks like the finished coat (it is what is seen far
 off), and triangles of about even size, below 2 cm on a cat. What must stay bald and shiny, as eyes, is better a mesh of its own.
 
