@@ -60,7 +60,9 @@ three styles this way by script.
 Guides that end within 3 cm of each other are a tail. With `braid` more than 0 that much of it, from its end, is braided
 from three parts about the guide in the middle, and moves with it: draw the guides together through the tie and on, all
 of them about one line. `braid_wide` is its width and `tuft` what hangs loose below its tie. Loose hair and several
-braids can be in one style.
+braids can be in one style. Where braids are a style of their own beside the hair, give that
+fewer `strands` (a field of the Hair component: 0.3 is three tenths of a whole head's). Every style is given as many as
+a head, and all heads share one store of points: braids with too many take them from the hair beside them.
 
 ## Fur
 
