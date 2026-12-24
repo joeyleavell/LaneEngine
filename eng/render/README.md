@@ -2143,6 +2143,13 @@ and no shader work; its pipelines are made the first time a scene asks.
 endless distance, for focal length `f`, f-stop `N` and focus `s`, and `1 - s / d` times that at
 distance `d`. With reverse Z (`depth = near / d`) it is linear in the depth buffer's value.
 
+**A sharp range.** A lens close to a face at f/2 has a few centimeters in focus: the eyes and not the
+ears. `render.sharp_between(r, near, far)` (what `game.View.sharp_near` and `sharp_far` ask for; off by
+default) keeps everything between two distances sharp, whatever the aperture. Behind it the circle is
+that of a focus at `far`, before it that of a focus at `near`, each with the strength the focus and the
+f-stop give, so the blur grows from nothing at both ends and never passes what the lens alone would
+make. The focus is always in the range. `scene.bone_reach` says how far a character reaches along a view.
+
 **The passes** follow Jorge Jimenez, [Next Generation Post Processing in Call of Duty: Advanced
 Warfare](https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/)
 (2014): half size, a kernel per tile, and what is in front of the focus apart from what is behind it.

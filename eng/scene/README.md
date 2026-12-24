@@ -421,6 +421,7 @@ scene.set_animator(&w, character, a);
 scene.set_parent(&w, sword, character);                  // the character, or anything under it
 scene.set_bone(&w, sword, scene.make_bone("RightHand")); // now it follows the hand
 let (hand, ok) = scene.bone_transform(&w, character, "RightHand");   // or only ask where it is
+let (ends, ok2) = scene.bone_reach(&w, character, eye, ahead);       // the nearest and farthest bone along a view
 ```
 
 - **An entity on a bone** (`bone.lane`) follows that joint of the nearest animator above it, and so
