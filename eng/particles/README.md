@@ -74,6 +74,10 @@ frame of its own, fading in and out over one another:
   twice as high as wide, so 0.5. `"pivot": -1` puts the picture's lower edge at the particle.
 - `"align": "velocity"`: the picture's up is the particle's velocity as the camera sees it.
 - `"align": "flat"`: the picture lies level in the world, `"rotation"` round: the rings where drops hit water.
+- `"strands"`: births only in thin strands down the wind, so many meters apart, that wander, end and begin again: long
+  streams of leaves. The ribbons of `"streams"` are wide and many, and fill the air: dust, spray, loose petals.
+- `"leaves": true`: the births go with how many leaves the scene has in its wind (Render Settings, `wind_leaves`):
+  none in a room whose settings say 0.
 - `"near"`: a layer has births at its `"rate"` only with the camera so near its emitter: a fountain costs nothing from afar.
 - `"hold": true`: the particle keeps its place on the emitter, through its turns too, and its velocity
   only aims it. `"gravity"` lifts it, and `"drag"` pulls it to the air's movement past it, so a carried
