@@ -112,7 +112,8 @@ in step.
   "on", "kinds": [{"model", "tints"}]}]}`. A stream is too:
   `set_terrain {"rivers": [{"name": "brook", "bed": 4, "points": [[x, z, width], ...]}]}` lies on the ground and
   digs its bed; with `[x, y, z, width]` you give the surface's height. `still` holds bays and ponds;
-  `color`, `clear`, `ripple` and `foam` say how water looks, and `swell` gives still water long waves that lift boats
+  `color`, `clear`, `ripple` and `foam` say how water looks, and `swell` gives still water long waves that lift boats,
+  `wave_foam` white crests on them, surf at the shore and wakes
   (`set_component` with `dry_hull` keeps the water out of a boat). `get_terrain`
   with `points` tells the water's surface, depth and flow there. See
   [eng.terrain](../../eng/terrain/README.md).

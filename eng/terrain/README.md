@@ -98,7 +98,8 @@ A river's bed is dug and painted again whenever the land is made from its number
 that were sculpted keep their heights, and get new beds dug into them; an old bed there stays until
 it is sculpted away. Trees do not grow in water; grass does, unless `bed` names a layer without any.
 `color`, `clear`, `ripple` and `foam` say how each looks ([eng.water](../water/README.md#what-one-says)).
-`swell`, `swell_long` and `swell_from` give still water [waves](../water/README.md#swell) that lift what floats.
+`swell`, `swell_long` and `swell_from` give still water [waves](../water/README.md#swell) that lift what floats,
+and `wave_foam` [foam](../water/README.md#foam) on them, at the shore and round ships.
 `land.wet` is what to ask where water is.
 
 ## Files

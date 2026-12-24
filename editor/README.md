@@ -257,7 +257,8 @@ scene then stands on it: new entities and dropped assets land on the ground, and
 - **Rivers and still water** lists both. **Add River**, then click its points on the ground going downstream
   (the brush **River points**); **Add Still Water**, then click its outline (**Shore points**). Each has its
   depth, banks, the material of its bed, and its color, clearness, ripples and foam, and still water its
-  swell: long low waves that what floats rides on. A ship's **Dry hull** in the Inspector
+  swell: long low waves that what floats rides on. **Foam on waves** gives those white crests, surf at the shore, and a
+  ring and a wake to ships. A ship's **Dry hull** in the Inspector
   keeps the water from being drawn inside it. The land is dug when a river has two points, or an outline three.
 - **Import** stretches a 16-bit gray PNG or a square `.r16`/`.raw` over the terrain.
 

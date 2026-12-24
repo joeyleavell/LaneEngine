@@ -46,6 +46,21 @@ side at most, says how much is left, made with the water. **Land sculpted later 
 is built again (the editor does that with any change to the water). Two bays that share an edge at one level are level along
 it.
 
+## Foam
+
+`wave_foam`, 0 to 1, gives still water foam where it moves: white crests on its swell, with lace behind them that thins
+as they move on; waves that come in, break and run up the shore, with a white edge and wet ground behind it; a
+ring round [ships](#ships), and a wake behind those that sail. 0, as it is unless told, for none. More wind and
+higher waves make more of it: 0.3 is a harbor on a fair day, 0.6 a bay in a breeze, 1 a storm. Without a swell only
+ships make any.
+
+It is for the picture alone. What `at_many` answers does not know the waves that run up a shore: they stand up to 0.7
+of the swell's height over it, near the shore. The outline has to reach that much farther under the land, or the
+water ends there. How far each place is from the shore is a map on the cells of that of the calm (`Water.shore`), made with
+the water where it has a swell and foam.
+
+`foam` is another thing: how deep any water still laps white at what stands in it.
+
 ## Ships
 
 A lake's surface goes through a ship that floats in it. `eng.water.hull` says where it does not: a box in the ship's
@@ -119,6 +134,7 @@ sample, `--ask-water`; other work ran on the machine at the time):
 | `waves/` | The four waves (`eng.water.waves`), one code for this and the shader |
 | `hull/` | The inside of a ship, where no water is drawn (`eng.water.hull`) |
 | `calm.lane` | How much of a swell is left where |
+| `shore.lane` | How far the shore is, for the waves that run up it |
 | `lay.lane` | Digging beds and banks into a field, and painting them |
 
 ## Tests
@@ -126,4 +142,4 @@ sample, `--ask-water`; other work ran on the machine at the time):
 `lane test eng/water` (half a minute): a river in its bed, over a fall and into a bay; many points at once
 against each alone; waters that meet, without a step;
 nothing built up in still water; falls, each once; given depths; a swell whole in the open and gone at the
-shore and a river's mouth; and digests of every bit, with and without a swell, the same at 4, 8, 16 and 64 lanes.
+shore and a river's mouth; how far the shore is; and digests of every bit, with and without a swell, the same at 4, 8, 16 and 64 lanes.

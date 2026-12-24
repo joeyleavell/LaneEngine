@@ -53,6 +53,7 @@ Change them there, in the editor's Render Settings > Terrain, or with the editor
 | `--eye x,y,z --look x,y,z` | A view of one's own |
 | `--no-plants`, `--no-grass`, `--no-water`, `--no-spray`, `--no-contact`, `--no-ao` | Without one thing |
 | `--swell 0.3`, `--swell-length 12`, `--boats 6` | Waves on the lake, meters high and long, and boats that lie on them |
+| `--foam 0.6`, `--sail 4` | Foam on those waves, and boats that sail so many meters a second |
 | `--bench --view 14` | That view alone |
 | `--far near\|far\|both` | Materials only, far map only, or both (the default) |
 | `--range M`, `--far-from S` | Meters of full detail; samples a pixel from which the far map is taken |

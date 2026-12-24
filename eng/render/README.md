@@ -738,7 +738,23 @@ they go by the ripples' own clock.
 drawn; the 16 nearest of those in view on the water count. A scene's come from its entities' dry hulls by themselves. While one is in
 view all still water goes through `waves_fs`, which can leave a pixel out, and rivers through `river_dry_fs`; else nothing changes.
 
-**Its looks** are the scene's, per water: `color`, `clear` (meters one sees into it), `ripple`, `foam`. Quality has only
+**Foam.** Water whose [`wave_foam`](../water/README.md#foam) is over 0 is drawn by `foam_fs`, `waves_fs` with foam
+(`foam.lane`, `wake.lane`, `shaders/water/foam.lane`). There is no history and no pass more: all of it follows from
+place and time, so it is the same at any frame rate and after a cut.
+- *Crests*: where the four waves pinch the water together over a bar, which wind, height and the setting lower. A pixel looks
+  back at six moments, turning the waves' sines, and has the lace of the crests that went by.
+- *Shore*: a map of how far the shore is, and which way, gives when each wave arrives: it slows, steepens, breaks, runs up the
+  land and slides back. The land it left is darker and dries.
+- *Ships*: a ring from the hulls' boxes, and a wake along the last 24 places of each of the 8 nearest that sail, which the CPU keeps.
+
+How much foam there is says which part of a tile of lace is white. The tile's values are spread evenly from 0 to 1, so
+half covered is half white at any distance, and far off it is the average alone. Three scales of it, turned, hide the
+repetition. Foam is rough and lit as a surface, and hides the mirror under it.
+
+Each water with waves has a draw of its own, its index in the push constants: read by an index that differs from pixel to
+pixel, its numbers filled so many registers that foam cost twice as much.
+
+**Its looks** are the scene's, per water: `color`, `clear` (meters one sees into it), `ripple`, `foam`, `wave_foam`. Quality has only
 how many places the march tries (`water_steps`); under 16 a river carries two layers of ripples, at 0 one.
 
 **Measured.** `outdoor.exe --bench`, the camera moving at 1.5 m/s, 1440p, RX 7900 XTX, ms of all three passes:
@@ -759,6 +775,21 @@ of that is that its shader writes the depth, for which the GPU gives up rejectin
 yet to say that the depth only ever gets farther. A ship in view adds 0.11 at 70% where the water is level, none where it has a swell;
 eight cost 0.03 more than one. The map of the swell is 0.26 MB at most.
 
+**Foam, measured** (the same bench, medians, High unless told; what `wave_foam` adds to the water's passes):
+
+| | Without | With | Adds |
+|---|---|---|---|
+| Swell of 0.8 m, 46% of the picture, `wave_foam` 0.3 | 0.64 | 0.73 | 0.09 |
+| the same in a wind of 14 m/s, `wave_foam` 1 | 0.64 | 0.73 | 0.09 |
+| the same at Low, 0.6 | 0.41 | 0.51 | 0.10 |
+| the same at Medium, 0.6 | 0.55 | 0.64 | 0.09 |
+| Swell of 0.3 m, 70% of the picture, 0.6 | 0.85 | 0.97 | 0.12 |
+| and six ships, at anchor or sailing | 0.85 | 1.04 | 0.19 |
+
+(The lake without a swell read 0.53 at High that day, with this change and without it, not the 0.44 of the table above;
+why has not been looked into.) Water without it costs what it did. It was to cost 0.05 for half the picture, 0.10 at the most: about 0.05 of it is the shore, and
+how much is white makes no difference. Memory: 0.7 MB for the tile, up to 2 MB for a map of the shores.
+
 The spray is [eng.particles](../particles/README.md)' passes. They run wherever a land with a fall is drawn, the fall in
 view or not: 0.05 ms at High and Ultra, 0.10 at Medium and Low, where sprites are drawn at half size.
 
@@ -770,8 +801,8 @@ fall 0.02 to 0.04 more, so 0.04 to 0.07 together, over the budget of 0.02. (0.00
 other programs ran.) GPU memory at 1440p: 23.9 MB, of 24, and 0.1 MB more for each km of river. In a scene
 that has no other particles, two falls add 2.5 MB, the pool that all effects of a scene share.
 
-**What it does not do yet.** Waves do not break, have no foam on their crests and do not reach the shore. A ship leaves no
-wake. Things inside a dry hull still float where physics asks the water. A fall's sheet follows the rock and
+**What it does not do yet.** Waves break as foam: none curls over, and no spray
+flies off. Things inside a dry hull still float where physics asks the water. A fall's sheet follows the rock and
 does not arc free of it, and its mist does not drift in the scene's wind. From below it is drawn as from above,
 with no fog of water around the camera. A mirrored thing that is not in the picture is missing, most
 seen at the picture's sides. While the camera moves, mirrored trees are a little grainy in rippled water. Path-traced pictures, voxel GI and ray-traced reflections have no water, and
