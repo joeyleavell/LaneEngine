@@ -47,6 +47,11 @@ pub struct WetStone
 The field's name is its id in files; its offset is where it sits in the payload. `describe`
 refuses anything else and says why (`Schema.why`).
 
+A texture parameter is always a valid texture (the host fills a zero image with a default), so
+`sample_texture` is safe anywhere. A handle a stage computes itself is not: a texture sampled
+inside a varying `if` is sampled on every lane on the GPU, so the handle must be valid on the
+lanes that do not take the branch too (eng/render's README, Materials and textures).
+
 ## The registry
 
 Each domain has a fixed array of slots (`HARD`: 32 surface, 16 geometry programs, 16 volume,
