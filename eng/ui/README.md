@@ -380,4 +380,5 @@ Two rules keep this low, and the code follows both:
   in the `Context`, not on disk. A picker left open on a row that stops
   being drawn shuts without that row's `item_deactivated`.
 - One floating dock panel per window: tabs only stack in leaves of the dock
-  space. Menus are one level deep (no submenus), and pop-ups do not scroll.
+  space. Menus can open one level of side menus. They open to the left when there
+  is no room on the right. Pop-ups do not scroll.
