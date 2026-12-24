@@ -54,7 +54,7 @@ lanes that do not take the branch too (eng/render's README, Materials and textur
 
 ## The registry
 
-Each domain has a fixed array of slots (`HARD`: 32 surface, 16 geometry programs, 16 volume,
+Each domain has a fixed array of slots (`HARD`: 31 surface (slot 31 is the engine's eyes), 16 geometry programs, 16 volume,
 32 post, 32 particle, 16 cloud). A project's `Budgets` say how many it may use (defaults 16, 8, 8, 16, 16, 8). Slot 0 of each
 domain is the engine's: Standard Surface (opaque and masked, rigid), Standard Volume, Standard Particle, the engine's kinds of cloud; geometry
 programs 0 and 1 are `rigid` and `rigid_masked`.
@@ -67,8 +67,8 @@ programs 0 and 1 are `rigid` and `rigid_masked`.
   `Σ surface coverage modes + geometry programs × depth classes + volume injection (1, or 2
   with a custom volume) + post definitions + particle step and shade (2, or 4 with a custom
   definition) + cloud march and light (2, with a custom cloud)`. `worst_case(budgets, editor)` is the same at full
-  budgets: 80 pipelines at the defaults in the editor, 152 at `HARD`, plus the engine's 41
-  (`ENGINE_PIPELINES`).
+  budgets: 80 pipelines at the defaults in the editor, 150 at `HARD`, plus the engine's 43
+  (`ENGINE_PIPELINES`, the eyes' 2 among them).
 
 ## Libraries
 

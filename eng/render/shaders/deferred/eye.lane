@@ -1,0 +1,250 @@
+// An eye's G-buffer stage (data.EYE_SLOT; eng/render/README.md, Eyes): one opaque surface, the
+// ball of the model, with a clear cornea over its iris. The view ray is bent where it enters the
+// cornea's bulge and the iris is looked up where it meets a plane `depth` millimeters under the
+// cornea's top, so the iris moves behind the cornea as the eye turns. The pupil widens as the
+// row says, a dark ring lies where iris and white meet, and the normal of what is under the
+// cornea goes with it for the lighting (shade.lane, eye_light).
+//
+// The ball's front is mapped flat along the way it looks: the UV, less the iris's center, over
+// `ball`, is where the point lies across the ball. With the surface's normal that gives the way
+// the eye looks at every pixel, and the screen derivatives (perturb's frame) give which way u
+// and v run; the stream carries no tangents.
+
+import eng.render.data;
+import eng.material;
+
+const CORNEA_IOR: f32 = 1.376;
+const CORNEA_RADIUS: f32 = 7.8;   // millimeters, on a ball 24 wide
+
+// A row's Eye, read on the GPU from the Surface its bytes are (data.Eye's order).
+pub struct EyeValues
+{
+    iris_color: f32x4,
+    center: f32x2,
+    iris: f32,
+    ball: f32,
+    depth: f32,
+    size: f32,
+    pupil: f32,
+    painted: f32,
+    wet: f32,
+    glow: f32,
+}
+
+pub spmd fn eye_values(m: varying data.Material) -> varying EyeValues
+{
+    let s = m.surface;
+    return {
+        iris_color = data.unpack_rgba8(u32(s.emissive_map) | (u32(s.occlusion_map) << 16)),
+        center = f32x2(bitcast(f32, s.emissive), s.intensity),
+        iris = max(s.normal_scale, 1.0e-4),
+        ball = max(s.strength, 1.0e-4),
+        depth = bitcast(f32, s.base_uv.scale),
+        size = bitcast(f32, s.base_uv.offset),
+        pupil = s.base_uv.rotation,
+        painted = bitcast(f32, s.normal_uv.scale),
+        wet = bitcast(f32, s.normal_uv.offset),
+        glow = s.normal_uv.rotation,
+    };
+}
+
+// 0 below a, 1 above b, a smooth step between.
+spmd fn smooth(a: varying f32, b: varying f32, x: varying f32) -> varying f32
+{
+    let t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// The angle of unit direction d from +x, -pi..pi (within 0.001 radians).
+spmd fn angle(d: varying f32x2) -> varying f32
+{
+    let x = abs(d.x);
+    let y = abs(d.y);
+    let lo = min(x, y) / max(max(x, y), 1.0e-6);
+    let s = lo * lo;
+    var a = ((-0.0464964749 * s + 0.15931422) * s - 0.327622764) * s * lo + lo;
+    a = select(y > x, 1.57079637 - a, a);
+    a = select(d.x < 0.0, 3.14159274 - a, a);
+    return select(d.y < 0.0, -a, a);
+}
+
+// What an eye's stage finds at a pixel.
+pub struct EyeLook
+{
+    color: f32x3,
+    cornea: f32x3,   // the normal of the wet surface
+    under: f32x3,    // the normal of what is under it: the iris, or the white
+    iris: f32,       // how much of it is iris
+}
+
+// The light a ray from `v` finds on the eye at uv `uv`, of ball normal `n`; t and b run toward
+// increasing u and v across the surface (any length). `white`: the white there, the base color
+// times the map at uv; the painted iris is read from `map`. `flat`: as if the cornea were not
+// there.
+pub spmd fn eye_look(
+    comptime flat: bool,
+    e: varying EyeValues,
+    n: varying f32x3,
+    v: varying f32x3,
+    uv: varying f32x2,
+    t: varying f32x3,
+    b: varying f32x3,
+    white: varying f32x3,
+    map: varying tex2d<f32x4>,
+    smp: varying sampler,
+) -> varying EyeLook
+{
+    // across the ball: a along u, b along v, as shares of its radius
+    let across = (uv - e.center) / e.ball;
+    let ax = clamp(across.x, -0.999, 0.999);
+    let ay = clamp(across.y, -0.999, 0.999);
+    let s2 = min(ax * ax + ay * ay, 0.998);
+    let h = sqrt(1.0 - s2);
+    let th = normalize(t + n * 1.0e-6);
+    let bh = normalize(b + n * 1.0e-6);
+    // the plane the ball is mapped along, and the way it looks
+    var tu = th * sqrt(1.0 - ax * ax) + n * ax;
+    var tv = bh * sqrt(1.0 - ay * ay) + n * ay;
+    let g = normalize(n - tu * ax - tv * ay + n * (1.0e-4 * h));
+    tu = normalize(tu - g * dot(tu, g));
+    tv = normalize(tv - g * dot(tv, g));
+    let radius = e.size * 0.5;     // the ball's, millimeters
+    let mm_uv = e.ball / radius;   // UV units a millimeter
+    let r = sqrt(s2) * radius;     // millimeters from the axis
+    let iris_mm = e.iris / mm_uv;
+    let rc = CORNEA_RADIUS * (e.size / 24.0);
+    // the cornea: a smaller sphere over the iris, its normal blended into the ball's past it
+    let out = normalize(tu * ax + tv * ay + g * 1.0e-6);   // away from the axis
+    let q = min(r / rc, 0.999);
+    let bulge = normalize(out * q + g * sqrt(1.0 - q * q));
+    let over = 1.0 - smooth(iris_mm * 0.92, iris_mm * 1.2, r);
+    var cornea = n;
+    var at = uv;
+    comptime if (!flat)
+    {
+        cornea = normalize(n * (1.0 - over) + bulge * over);
+        // the ray, bent where it goes in, down to the iris's plane
+        let i = -v;
+        let eta = 1.0 / CORNEA_IOR;
+        let ci = clamp(-dot(i, cornea), 0.0, 1.0);
+        let k = max(1.0 - eta * eta * (1.0 - ci * ci), 0.0);
+        let ray = i * eta + cornea * (eta * ci - sqrt(k));
+        let sag = rc - sqrt(max(rc * rc - r * r, 0.0));
+        let height = max(e.depth - sag, 0.0) * over;
+        let down = max(-dot(ray, g), 0.2);
+        let shift = ray * (height / down) + g * height;   // millimeters, in the plane
+        at = uv + f32x2(dot(shift, tu), dot(shift, tv)) * mm_uv;
+    }
+    // the iris, from its center: 1 at its edge
+    let d = (at - e.center) / e.iris;
+    let rho = length(d);
+    let dir = d / max(rho, 1.0e-5);
+    let iris = 1.0 - smooth(0.96, 1.04, rho);
+    let p = clamp(e.pupil, 0.02, 0.9);
+    // drawn: fibres from the pupil to the edge, a lighter ring around the pupil
+    let a = angle(dir);
+    let fibres = 0.5
+        + 0.25 * sin(a * 41.0 + 2.0 * sin(a * 7.0) + rho * 3.0)
+        + 0.25 * sin(a * 97.0 + 3.0 * sin(a * 13.0 + rho * 5.0));
+    let collar = exp(-(rho - p - 0.12) * (rho - p - 0.12) * 220.0);
+    let edge = 1.0 - 0.45 * smooth(0.55, 1.0, rho);
+    var color = e.iris_color.xyz * ((0.6 + 0.7 * fibres) * edge + collar * 0.5);
+    color *= smooth(p - 0.025, p + 0.025, rho);
+    let painted = e.painted > 0.0;
+    if (any(painted))
+    {
+        // the painted pupil widened or narrowed to p, the rest of the iris pressed to fit
+        let w = select(
+            rho < p,
+            rho * (e.painted / p),
+            e.painted + (rho - p) * ((1.0 - e.painted) / (1.0 - p)),
+        );
+        // (inside the painted iris: where the iris blends into the white, not the white's paint)
+        let from = e.center + dir * (min(select(rho < 1.0, w, rho), 0.97) * e.iris);
+        color = select(painted, sample(map, smp, from).xyz * e.iris_color.xyz, color);
+    }
+    // the dark ring where they meet
+    let ring = e.iris_color.w * smooth(0.78, 1.0, rho) * (1.0 - smooth(1.0, 1.14, rho));
+    // the iris is a shallow bowl: its normal leans toward its middle (what lights its far side)
+    let bowl = normalize(g - (tu * dir.x + tv * dir.y) * (0.45 * min(rho, 1.0)));
+    return {
+        color = (white * (1.0 - iris) + color * iris) * (1.0 - ring),
+        cornea = cornea,
+        under = normalize(n * (1.0 - iris) + bowl * iris),
+        iris = iris,
+    };
+}
+
+spmd fn eye_surface(
+    comptime flat: bool,
+    frame: uniform *const data.FrameHeader,
+    materials: uniform []const data.Material,
+    input: varying GVaryings,
+) -> varying GTargets
+{
+    let m = gather(materials, input.material & 0x7FFFFFFF);
+    let e = eye_values(m);
+    let n = normalize(input.normal);
+    let v = normalize(frame.view.camera_pos.xyz - input.world);
+    let dpx = ddx(input.world);
+    let dpy = ddy(input.world);
+    let duvx = ddx(input.uv);
+    let duvy = ddy(input.uv);
+    // perturb's frame: toward increasing u and v
+    let dp2perp = cross(n, dpy);
+    let dp1perp = cross(dpx, n);
+    let t = dp2perp * duvx.x + dp1perp * duvy.x;
+    let b = dp2perp * duvx.y + dp1perp * duvy.y;
+    let map = bitcast(tex2d<f32x4>, u32(m.base_color_map));
+    let smp = bitcast(sampler, u32(m.params.sampler));
+    let white = data.unpack_rgba8(m.base_color).xyz * sample(map, smp, input.uv).xyz;
+    let look = eye_look(flat, e, n, v, input.uv, t, b, white, map, smp);
+    let glow = e.glow * look.iris;
+    let o = material.SurfaceOutput{
+        base_color = look.color,
+        opacity = 1.0,
+        normal = look.cornea,
+        roughness = select(flat, 0.3, e.wet),
+        metalness = 0.0,
+        occlusion = 1.0,
+        emission = look.color * glow,
+        unlit = false,
+    };
+    comptime if (flat)
+    {
+        return kind_targets(frame, input, o, u32(0), f32x4(0.0));
+    }
+    else
+    {
+        return kind_targets(frame, input, o, data.eye_bits(look.iris), f32x4(look.under, glow));
+    }
+}
+
+pub fragment eye_fs(
+    frame: *const data.FrameHeader,
+    positions: []const u32x2,
+    attrs: []const data.VertexAttr,
+    meshes: []const data.Mesh,
+    objects: []const data.Object,
+    materials: []const data.Material,
+    draw: u32,
+    input: GVaryings,
+) -> GTargets
+{
+    return eye_surface(false, frame, materials, input);
+}
+
+// Quality.eyes off: the painted ball, its cornea not there.
+pub fragment eye_flat_fs(
+    frame: *const data.FrameHeader,
+    positions: []const u32x2,
+    attrs: []const data.VertexAttr,
+    meshes: []const data.Mesh,
+    objects: []const data.Object,
+    materials: []const data.Material,
+    draw: u32,
+    input: GVaryings,
+) -> GTargets
+{
+    return eye_surface(true, frame, materials, input);
+}

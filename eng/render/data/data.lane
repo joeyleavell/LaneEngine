@@ -158,11 +158,17 @@ pub packed struct MaterialParams : u32
 
 // RGBA16_UNORM. R stores 8 bits of metalness, 7 of baked visibility and a bit that says those 8
 // are something else: 0, the surface is unlit; up to 127 it is a leaf, and they are how much of
-// the light on its far side comes through; from 128 on it is skin, and they are how far light
-// spreads under it. GBA store HDR emission as square roots, with a range of 0..65536.
+// the light on its far side comes through; from 128 to 247 it is skin, and they are how far light
+// spreads under it; from 248 on it is an eye (EYE_KIND), and the low 3 bits are how much of it is
+// iris. GBA store HDR emission as square roots, with a range of 0..65536; an eye's GB hold instead
+// the normal of what lies under its cornea (fold_normal, as 0..1) and its A the light its iris
+// gives off, a share of its color (eye_glow).
 pub const NOT_METAL: u32 = 32768;
 pub const SKIN: u32 = 128;
-pub const SKIN_STEP: f32 = 0.1;   // millimeters
+pub const SKIN_STEP: f32 = 0.1;    // millimeters
+pub const SKIN_STEPS: u32 = 120;   // the widest skin: 12 mm
+pub const EYE_KIND: u32 = SKIN + SKIN_STEPS;
+pub const EYE_SPREAD: f32 = 0.6;   // millimeters light spreads under the white of an eye
 
 pub spmd fn metallic(pixel: varying f32x4) -> varying f32
 {
@@ -177,15 +183,29 @@ pub spmd fn leaf(pixel: varying f32x4) -> varying f32
     return select((bits & (NOT_METAL | SKIN)) == NOT_METAL, f32(bits & 127) / 127.0, 0.0);
 }
 
-// How far light spreads under the surface, in millimeters (skin's scatter width). 0: not skin.
+// How far light spreads under the surface, in millimeters (skin's scatter width; an eye's white
+// spreads it a little). 0: not skin.
 pub spmd fn skin(pixel: varying f32x4) -> varying f32
 {
     let bits = u32(round(pixel.x * 65535.0));
     return select(
         (bits & (NOT_METAL | SKIN)) == (NOT_METAL | SKIN),
-        f32((bits & 127) + 1) * SKIN_STEP,
+        select((bits & 255) >= EYE_KIND, EYE_SPREAD, f32((bits & 127) + 1) * SKIN_STEP),
         0.0,
     );
+}
+
+// How much of an eye's pixel is iris (0..1); below 0: it is no eye.
+pub spmd fn eye_iris(pixel: varying f32x4) -> varying f32
+{
+    let bits = u32(round(pixel.x * 65535.0));
+    return select((bits & NOT_METAL) != 0 && (bits & 255) >= EYE_KIND, f32(bits & 7) / 7.0, -1.0);
+}
+
+// An eye's what stands in the metalness's place: EYE_KIND and how much of it is iris.
+pub spmd fn eye_bits(iris: varying f32) -> varying u32
+{
+    return EYE_KIND + u32(round(clamp(iris, 0.0, 1.0) * 7.0));
 }
 
 // Its light is a base color's and a reflection's: all but unlit surfaces and leaves.
@@ -258,7 +278,7 @@ pub fn scatter(m: *Material, width: f32)
     if (width <= 0.0 || (u32(m.flags) & TRANSPARENT) != 0) { return; }
     m.flags = trunc(u16, u32(m.flags) | THROUGH);
     let ao = u32(round(clamp(m.surface.strength, 0.0, 1.0) * 255.0));
-    let steps = clamp(u32(round(min(width, 100.0) / SKIN_STEP)), u32(1), SKIN);
+    let steps = clamp(u32(round(min(width, 100.0) / SKIN_STEP)), u32(1), SKIN_STEPS);
     m.surface.strength = bitcast(f32, ao | (steps << 8));
 }
 
@@ -275,7 +295,7 @@ pub spmd fn skin_bits(m: varying Material) -> varying u32
     let steps = (bitcast(u32, m.surface.strength) >> 8) & 255;
     return select(
         (u32(m.flags) & (TRANSPARENT | THROUGH)) == THROUGH,
-        SKIN - 1 + clamp(steps, u32(1), SKIN),
+        SKIN - 1 + clamp(steps, u32(1), SKIN_STEPS),
         u32(0),
     );
 }
@@ -290,6 +310,78 @@ pub spmd fn transmission_map(m: varying Material) -> varying u32x2
     let bits = bitcast(u32, m.surface.strength) >> 16;
     let has = (u32(m.flags) & (TRANSMIT | FROST)) == TRANSMIT && bits != 0;
     return u32x2(select(has, bits, u32(m.base_color_map)), select(has, u32(1), u32(0)));
+}
+
+// An eye (eng/render/README.md, Eyes): a row of surface slot EYE_SLOT, drawn by its own G-buffer
+// stage (shaders/deferred/eye.lane), whose bytes from 16 on hold an Eye instead of a Surface. Its
+// ball's front is mapped flat along the way it looks: `ball` UV units from the iris's center to
+// the ball's edge. The base color map is the painted eye (white: the iris is drawn), times the
+// base color for the white and the iris color for the iris.
+pub const EYE_SLOT: u32 = 31;
+
+pub struct Eye
+{
+    iris_color: u32 = 0x9914284A,   // linear RGBA8: the iris (times the map); A: the dark ring
+    center_u: f32 = 0.5,            // the iris's center, in UV
+    center_v: f32 = 0.5,
+    iris: f32 = 0.25,               // the iris's radius, in UV units
+    ball: f32 = 0.5,                // the ball's radius, in UV units
+    depth: f32 = 2.5,               // millimeters the iris lies under the top of the cornea
+    size: f32 = 24.0,               // the ball's width, in millimeters
+    pupil: f32 = 0.35,              // the pupil's radius, a share of the iris's
+    painted: f32 = 0.0,             // the pupil the map shows, the same way (0: no iris painted)
+    wet: f32 = 0.06,                // the cornea's roughness
+    glow: f32 = 0.0,                // the light the iris gives off, times its color
+}
+
+// Row `m` an eye's, with `e`: Standard Surface's other values give way.
+pub fn eye(m: *Material, e: Eye)
+{
+    m.flags = trunc(
+        u16,
+        (u32(m.flags) & ~(u32(31) << SLOT_SHIFT) & ~TRANSPARENT & ~(THROUGH | FROST))
+            | (EYE_SLOT << SLOT_SHIFT),
+    );
+    // (Surface's words in Eye's order: shaders/deferred's eye_values reads them so)
+    var s = default_surface();
+    s.emissive_map = trunc(u16, e.iris_color);
+    s.occlusion_map = trunc(u16, e.iris_color >> 16);
+    s.emissive = bitcast(u32, e.center_u);
+    s.intensity = e.center_v;
+    s.normal_scale = e.iris;
+    s.strength = e.ball;
+    s.base_uv = {
+        scale = bitcast(u32, e.depth),
+        offset = bitcast(u32, e.size),
+        rotation = e.pupil,
+    };
+    s.normal_uv = {
+        scale = bitcast(u32, e.painted),
+        offset = bitcast(u32, e.wet),
+        rotation = e.glow,
+    };
+    m.surface = s;
+}
+
+pub fn is_eye(m: Material) -> bool { return surface_slot(m) == EYE_SLOT; }
+
+// Row m's eye (its values when it is one).
+pub fn eye_of(m: Material) -> Eye
+{
+    let s = m.surface;
+    return {
+        iris_color = u32(s.emissive_map) | (u32(s.occlusion_map) << 16),
+        center_u = bitcast(f32, s.emissive),
+        center_v = s.intensity,
+        iris = s.normal_scale,
+        ball = s.strength,
+        depth = bitcast(f32, s.base_uv.scale),
+        size = bitcast(f32, s.base_uv.offset),
+        pupil = s.base_uv.rotation,
+        painted = bitcast(f32, s.normal_uv.scale),
+        wet = bitcast(f32, s.normal_uv.offset),
+        glow = s.normal_uv.rotation,
+    };
 }
 
 // Frost: a blended or transmitting surface that blurs what is behind it, from clear (0) to

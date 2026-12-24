@@ -826,7 +826,7 @@ on a face is soft and reddish, and small wrinkles are not as dark as in stone. T
 material's `extras` with `"scatter"` in glTF (a custom property in Blender). It is how far red light gets (the standard deviation
 of its far part); green gets 0.3 and blue 0.05 times as far. The paper gives its profiles no unit, so the width is the artist's to
 choose: 1 to 4 for a face. Only opaque and cut out Standard Surface materials have it. Metalness does not count there. In the
-G-buffer the width stands where a metalness would, as with leaves, in steps of 0.1 mm up to 12.8.
+G-buffer the width stands where a metalness would, as with leaves, in steps of 0.1 mm up to 12 (the codes above are eyes).
 
 **The passes** run only for 16 x 16 tiles with skin whose blur is large enough to show. `skin_light` lights the skin once
 more, with everything compose uses, but keeps only the light that goes into the surface, before the
@@ -976,6 +976,49 @@ does not arc free of it, and its mist does not drift in the scene's wind. From b
 with no fog of water around the camera. A mirrored thing that is not in the picture is missing, most
 seen at the picture's sides. While the camera moves, mirrored trees are a little grainy in rippled water. Path-traced pictures, voxel GI and ray-traced reflections have no water, and
 nothing under it is lit in moving patterns.
+
+### Eyes
+
+An eye is not an opaque painted ball: its iris lies 2 to 3 mm under a clear cornea, so it moves behind the cornea as the eye
+turns, and the cornea's wet highlight is sharper than anything under it. Code: `eye.lane`, `shaders/deferred/eye.lane`,
+`eye_light` in `shaders/deferred/shade.lane`.
+
+**A material** is an eye with `data.eye(&row, e)`: a row of surface slot `data.EYE_SLOT` (31; material libraries have the
+slots below it), whose bytes from 16 on are a `data.Eye` instead of a Surface. In an `.lmat` it is an `"eye"` object, in glTF a
+material's `extras.eye`, in the editor the material's Eye section, for the tools `write_material`'s `eye`; all take the same
+values (`eng.asset.gltf`'s `read_eye`). A game changes them as it plays with `scene.set_material_eye` (a pupil that widens in
+the dark, an iris that glows), and a model mounted again keeps them.
+
+**The layout.** The eye is the ball of the model, with a material of its own. Its front is mapped flat along the way it looks:
+the iris's center at `center` (UV), the ball's edge `ball` UV units from it (0.5: the ball fills the UV square), the iris `iris`
+UV units wide. The base color map is the painted eye: the white (times the base color) and, where `painted` is above 0, an iris
+whose pupil is `painted` of its radius (times the iris color). With `painted` 0 the iris is drawn: fibres, a lighter ring around
+the pupil, the iris color. `pupil` is the pupil the eye shows; a painted one is widened or narrowed to it. `size` is the ball's
+width in millimeters (24), `depth` how far the iris lies under the top of the cornea, `wet` the cornea's roughness, `glow` the
+light the iris gives off, times its color, and the iris color's alpha how dark the ring is where iris and white meet.
+
+**The G-buffer.** One opaque surface: depth of field, hair, shadows and reflections take it as any other. The stage finds the
+way the eye looks from the surface's normal and where the pixel is across the ball (the screen derivatives give which way u and
+v run). Over the iris the normal is a smaller sphere's, the cornea (7.8 mm on a 24 mm ball), blended into the ball's past the
+iris. The view ray is bent where it enters the cornea and followed down to the iris's plane, and the iris is looked up there.
+The normal target holds the cornea's normal, the roughness its `wet`; in place of the emission, the material target holds the
+normal of what is under the cornea (the white's, or the iris's, a shallow bowl's) and the glow. Codes 248 to 255 of the
+metalness byte (skin's widest are 12 mm now) say it is an eye and how much of the pixel is iris.
+
+**The light** (`eye_light`): the cornea's sharp GGX highlight, over the white's softer light and the iris's. The iris is lit by
+the light the cornea bends toward it, on its bowl: the side away from the light takes more, as the cornea gathers it there. The
+white spreads light a little (`data.EYE_SPREAD`, 0.6 mm) in the skin pass, when a face's skin material has it running.
+Reflections of the room use the cornea's normal and roughness.
+
+**Cost.** Only the eyes' pixels run the stage and the eye light; the slot's pipelines are made the first time a row is an eye.
+`Quality.eyes` (off at Low) draws the painted ball instead, with the usual light. Measured with `samples/eye`
+(RX 7900 XTX, 2560 x 1440, High, the medians of three runs each, eyes on and off in turn, under the bench lock): four
+eyes about 216 pixels wide (more eye than four faces close up) cost 0.001 ms more in the G-buffer and 0.001 ms more in
+the lighting; with no eye on screen, nothing.
+
+**What it does not do.** The path tracer and the ray-traced reflections see the ball's base color only. Lids, the shadow
+under the upper lid and the wet line on the lower one are the head's. Sampled lights (`Quality.stochastic`) light an eye as an
+ordinary surface.
 
 ### Skinned meshes
 
