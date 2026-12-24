@@ -1,0 +1,553 @@
+// Cloth: flags, banners and clothes (shaders/cloth says how it moves; eng.cloth makes the net of
+// beads from a mesh).
+//
+//     render.set_cloth_patterns(&r, patterns[..]);      // between frames; none: no cloth
+//     let (row, ok) = render.add_flag(&r, mesh);        // a flag's own mesh row, to draw it with
+//     render.put_cloth(&r, { id = 7, pattern = 0, mesh = row, object = o, around = ball, .. });
+//
+// put_cloth is for the next frame, so each frame it is there. Clothes are put with the row from
+// add_skinned that wears them, after its skin() of the same frame. What cannot be seen, nor its
+// shadow, is not touched: it goes on as it hung when it is back.
+
+import std.gpu;
+import std.mem;
+import eng.cloth;
+import eng.cloth.data as nets;
+import eng.render.data;
+import eng.render.shaders.cloth as cloth_shaders;
+
+pub const MAX_CLOTHS: u32 = cloth_shaders.MAX_CLOTHS;   // the nearest of them, if there are more
+pub const MAX_CLOTH_PATTERNS: u32 = 64;
+pub const NO_POSE: u32 = 0xFFFFFFFF;
+
+pub struct ClothPiece
+{
+    id: u32,   // the same from frame to frame: its movement goes on
+    pattern: u32,                                         // of set_cloth_patterns
+    mesh: u32,   // its own mesh row: of add_flag, or of add_skinned for clothes
+    object: u32,   // the row of the object table that draws it
+    pose: u32 = NO_POSE,   // clothes: the character's in this frame, from pose()
+    around: f32x4,                                        // a ball in the world it stays in, about
+    scale: f32 = 1.0,                                     // the object's
+    weight: f32 = 0.2,   // kilograms a square meter: 0.1 silk, 0.2 a flag, 0.5 a cloak
+    stiff: f32 = 0.2,                                     // 0 silk, 1 leather
+    wind: f32 = 1.0,                                      // times the scene's
+    loose: f32 = 0.35,   // clothes: how far from the animation the freest of it gets, meters
+    wall: bool,   // it hangs before a wall: never behind where it was made
+    side: bool,                                           // held at a side, as a flag is
+    body: [cloth_shaders.MAX_BODIES]cloth_shaders.Body,   // what it keeps out of
+    bodies: u32,
+}
+
+struct ClothKind
+{
+    part: nets.Part,
+    reach: f32,
+    way: f32x3,
+    front: f32x3,
+}
+
+struct ClothSlot
+{
+    id: u32,
+    used: bool,
+    pattern: u32,
+    mesh: u32,
+    seen: u64,   // the last frame it was in
+}
+
+struct Cloths
+{
+    kinds: [MAX_CLOTH_PATTERNS]ClothKind,
+    kind_count: u32,
+    pieces: [512]ClothPiece,   // for the next frame
+    piece_count: u32,
+    slots: [MAX_CLOTHS]ClothSlot,
+    room: u32,                 // slots there is memory for
+    active: bool,              // there is cloth: the graph has the pass
+    failed: bool,
+    ready: bool,               // the pipelines are made
+    count: u32,                // in this frame
+    groups: u32,
+    near: u32,                 // of those, simulated
+    time: f32,
+    timed: bool,
+    owed: f32,                 // seconds since the last step
+    beads: gpu.Buffer,
+    links: gpu.Buffer,
+    faces: gpu.Buffer,
+    binds: gpu.Buffer,
+    wakes: gpu.Buffer,
+    points: gpu.Buffer,
+    upload: gpu.Buffer,
+    hang: gpu.Pipeline,
+    drape: gpu.Pipeline,
+}
+
+// What the last frame had: pieces moved at all, and those of them that were simulated.
+pub fn cloth_counts(r: *const Renderer) -> (u32, u32)
+{
+    return (r.skinning.cloths.count, r.skinning.cloths.near);
+}
+
+// The GPU memory of the cloth now, in bytes.
+pub fn cloth_bytes(r: *const Renderer) -> u64
+{
+    let g = r.skinning.cloths;
+    return g.beads.size
+        + g.links.size
+        + g.faces.size
+        + g.binds.size
+        + g.wakes.size
+        + g.points.size
+        + g.upload.size;
+}
+
+// The patterns that put_cloth names, by place; copied. Before a frame's put_cloth. All cloth begins
+// anew. False: no room, or lost.
+pub fn set_cloth_patterns(r: *Renderer, list: []const cloth.Pattern) -> bool
+{
+    let g = r.skinning.cloths;
+    if (!wait(r, r.submitted)) { return false; }
+    g.kind_count = 0;
+    g.piece_count = 0;
+    g.failed = false;
+    for (i in 0..MAX_CLOTHS) { g.slots[i].used = false; }
+    if (len(list) == 0) { release_cloth(r); return true; }
+    if (len(list) > u64(MAX_CLOTH_PATTERNS)) { return false; }
+    var beads: u64 = 0;
+    var links: u64 = 0;
+    var faces: u64 = 0;
+    var binds: u64 = 0;
+    for (i in 0..len(list))
+    {
+        beads += len(list[i].beads);
+        links += len(list[i].links);
+        faces += len(list[i].faces);
+        binds += len(list[i].binds);
+    }
+    let storage = gpu.BufferUsage{ storage = 1, copy_dst = 1, .. };
+    if (!hold(r, &g.beads, beads * size_of(nets.Bead), storage, "cloth beads")
+        || !hold(r, &g.links, links * size_of(nets.Link), storage, "cloth links")
+        || !hold(r, &g.faces, faces * 4, storage, "cloth faces")
+        || !hold(r, &g.binds, binds * size_of(nets.Bind), storage, "cloth binds"))
+    {
+        return false;
+    }
+    var load = Loader{ at = 0, ok = begin_load(r) };
+    var a: u32 = 0;
+    var b: u32 = 0;
+    var c: u32 = 0;
+    var d: u32 = 0;
+    for (i in 0..len(list))
+    {
+        let p = &list[i];
+        put_part(r, &load, g.beads, u64(a) * size_of(nets.Bead), array_bytes(nets.Bead, p.beads));
+        put_part(r, &load, g.links, u64(b) * size_of(nets.Link), array_bytes(nets.Link, p.links));
+        put_part(r, &load, g.faces, u64(c) * 4, array_bytes(u32, p.faces));
+        put_part(r, &load, g.binds, u64(d) * size_of(nets.Bind), array_bytes(nets.Bind, p.binds));
+        g.kinds[i] = { part = p.part, reach = p.reach, way = p.way, front = p.front };
+        let part = &g.kinds[i].part;
+        part.first_bead = a;
+        part.first_link = b;
+        part.first_face = c;
+        part.first_bind = d;
+        a += trunc(u32, len(p.beads));
+        b += trunc(u32, len(p.links));
+        c += trunc(u32, len(p.faces));
+        d += trunc(u32, len(p.binds));
+    }
+    if (!load.ok || !end_load(r)) { return false; }
+    g.kind_count = trunc(u32, len(list));
+    return true;
+}
+
+// A mesh row for one flag of loaded mesh `mesh`, to draw in place of it. CPU work only. False: no
+// room (draw the loaded mesh, which is the flag at rest). remove_skinned gives it back.
+pub fn add_flag(r: *Renderer, mesh: u32) -> (u32, bool) { return add_moving(r, mesh); }
+
+// Cloth for the next frame.
+pub fn put_cloth(r: *Renderer, p: ClothPiece)
+{
+    let g = r.skinning.cloths;
+    if (u64(g.piece_count) == len(g.pieces) || p.pattern >= g.kind_count) { return; }
+    if (p.mesh < data.FIRST_SKINNED_MESH || p.object >= data.MAX_OBJECTS) { return; }
+    g.pieces[g.piece_count] = p;
+    g.piece_count += 1;
+}
+
+fn release_cloth(r: *Renderer)
+{
+    let g = r.skinning.cloths;
+    g.active = false;
+    if (g.points.size == 0 && g.beads.size == 0) { return; }
+    if (!wait(r, r.submitted)) { return; }
+    if (g.kind_count == 0)
+    {
+        drop(r, &g.beads);
+        drop(r, &g.links);
+        drop(r, &g.faces);
+        drop(r, &g.binds);
+    }
+    drop(r, &g.wakes);
+    drop(r, &g.points);
+    drop(r, &g.upload);
+    g.room = 0;
+    for (i in 0..MAX_CLOTHS) { g.slots[i].used = false; }
+}
+
+// Pipelines, and memory for `count` pieces.
+fn ensure_cloth(r: *Renderer, count: u32) -> bool
+{
+    let g = r.skinning.cloths;
+    if (g.failed) { return false; }
+    if (g.ready && g.room >= count) { return true; }
+    g.failed = true;
+    if (!g.ready)
+    {
+        let (a, a_ok) = hair_kernel(
+            r,
+            gpu.spirv(cloth_shaders.hang),
+            gpu.kernel_info(cloth_shaders.hang),
+        );
+        let (b, b_ok) = hair_kernel(
+            r,
+            gpu.spirv(cloth_shaders.drape),
+            gpu.kernel_info(cloth_shaders.drape),
+        );
+        if (!a_ok || !b_ok) { return false; }
+        g.hang = a;
+        g.drape = b;
+        g.ready = true;
+    }
+    if (g.upload.size == 0)
+    {
+        let (upload, e) = gpu.create_buffer(
+            r.dev,
+            {
+                size = CLOTH_SLOT * u64(data.FRAMES),
+                usage = { storage = 1, .. },
+                memory = .upload,
+                name = "cloth upload",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "cloth upload")) { return false; }
+        g.upload = upload;
+    }
+    if (g.room < count)
+    {
+        var room = max(g.room, 16);
+        while (room < count) { room *= 2; }
+        if (!wait(r, r.submitted)) { return false; }
+        let storage = gpu.BufferUsage{ storage = 1, .. };
+        let points = u64(room) * u64(nets.MAX_BEADS) * size_of(cloth_shaders.Point);
+        if (!hold(r, &g.points, points, storage, "cloth points")
+            || !hold(r, &g.wakes, u64(room) * size_of(cloth_shaders.Wake), storage, "cloth owners"))
+        {
+            return false;
+        }
+        g.room = room;
+        for (i in 0..MAX_CLOTHS) { g.slots[i].used = false; }   // (their state is gone)
+    }
+    g.failed = false;
+    return true;
+}
+
+const WALL_WIND: f32 = 0.4;   // of the wind, right before a wall
+const CLOTH_SLOT: u64 = 1 << 19;
+
+fn cloth_frame(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    return gpu.range(r.skinning.cloths.upload, u64(s) * CLOTH_SLOT, size_of(cloth_shaders.Frame));
+}
+
+// The place of `p` in the state, and what is new about it (cloth_shaders.FRESH, RESUME).
+fn cloth_slot(r: *Renderer, p: *const ClothPiece) -> (u32, u32)
+{
+    let g = r.skinning.cloths;
+    var spare: u32 = 0;
+    var oldest: u64 = 0xFFFFFFFFFFFFFFFF;
+    for (i in 0..g.room)
+    {
+        let s = &g.slots[i];
+        if (s.used && s.id == p.id)
+        {
+            let same = s.pattern == p.pattern && s.mesh == p.mesh;
+            let on = s.seen + 1 >= r.frame;
+            s.pattern = p.pattern;
+            s.mesh = p.mesh;
+            s.seen = r.frame;
+            if (!same) { return (i, cloth_shaders.FRESH); }
+            return (i, select(on, u32(0), cloth_shaders.RESUME));
+        }
+        // (none in this frame is taken from: there are as many slots as there are in a frame)
+        let age = select(s.used, s.seen + 1, u64(0));
+        if (age < oldest) { oldest = age; spare = i; }
+    }
+    g.slots[spare] = { id = p.id, used = true, pattern = p.pattern, mesh = p.mesh, seen = r.frame };
+    return (spare, cloth_shaders.FRESH);
+}
+
+// Whether a piece, or the shadow the sun makes of it, may be in the picture.
+fn cloth_seen(r: *const Renderer, m: f32x4x4, ball: f32x4) -> bool
+{
+    let (_, itself) = ball_area(m, ball);
+    if (itself) { return true; }
+    if (!r.lit || !r.lighting.shadows) { return false; }
+    let toward = r.sun_toward / max(length(r.sun_toward), 1.0e-6);
+    var gone = ball.w;
+    while (gone < CLOTH_SHADOW)
+    {
+        let (_, there) = ball_area(m, f32x4(ball.xyz - toward * gone, ball.w));
+        if (there) { return true; }
+        gone += ball.w * 1.5 + 0.25;
+    }
+    return false;
+}
+
+const CLOTH_SHADOW: f32 = 25.0;   // meters: a shadow that falls further is not looked for
+
+// Before end_skinning: flags add their jobs there, and clothes widen the bounds of theirs.
+fn write_cloth(r: *Renderer, view: *const data.View)
+{
+    static_assert(size_of(cloth_shaders.Frame) <= CLOTH_SLOT, "the cloth's slot");
+    let g = r.skinning.cloths;
+    let k = &r.skinning;
+    g.count = 0;
+    g.groups = 0;
+    g.near = 0;
+    let now = material_seconds(r);
+    let pieces = g.piece_count;
+    g.piece_count = 0;
+    g.active = pieces > 0 && r.quality.allow_cloth && ensure_cloth(r, min(pieces, MAX_CLOTHS));
+    if (!g.active) { g.timed = false; return; }
+    if (!g.timed || now < g.time) { g.time = now; }
+    let dt = min(now - g.time, 0.05);
+    g.time = now;
+    g.timed = true;
+    let owed = g.owed;
+    let steps = u32((owed + dt) / cloth_shaders.STEP);
+    g.owed = clamp(owed + dt - f32(steps) * cloth_shaders.STEP, 0.0, cloth_shaders.STEP);
+
+    // Those that may be seen, the nearest first.
+    let m = view.view_proj;
+    let eye = view.camera_pos.xyz;
+    let down = f32x3(m[0].y, m[1].y, m[2].y);   // the picture's height over tan(half the angle)
+    let pixel = 2.0 / (max(length(down), 1.0e-3) * f32(max(r.height, 1)));
+    var order: [MAX_CLOTHS]u32 = undefined;
+    var far: [MAX_CLOTHS]f32 = undefined;
+    var n: u32 = 0;
+    for (i in 0..pieces)
+    {
+        let p = &g.pieces[i];
+        if (!cloth_seen(r, m, p.around)) { continue; }
+        let d = max(length(p.around.xyz - eye) - p.around.w, 0.05);
+        if (n == MAX_CLOTHS && d >= far[n - 1]) { continue; }
+        var at = min(n, MAX_CLOTHS - 1);
+        while (at > 0 && far[at - 1] > d)
+        {
+            far[at] = far[at - 1];
+            order[at] = order[at - 1];
+            at -= 1;
+        }
+        far[at] = d;
+        order[at] = i;
+        n = min(n + 1, MAX_CLOTHS);
+    }
+    if (n == 0) { return; }
+
+    let o = &gpu.values(r.dev, cloth_frame(r, slot(r)), cloth_shaders.Frame)[0];
+    o.steps = steps;
+    o.owed = owed;
+    o.ahead = g.owed / cloth_shaders.STEP;
+    o.seconds = dt;
+    o.speed = r.lighting.wind;
+    o.gusts = r.lighting.wind_gusts;
+    o.time = now;
+    o.wind = wind_way(r.lighting.wind_from);
+    o.turns = 2;
+    let from = max(r.quality.cloth_near, 1.0);
+    for (q in 0..n)
+    {
+        let p = &g.pieces[order[q]];
+        let kind = &g.kinds[p.pattern];
+        let id = p.mesh - data.FIRST_SKINNED_MESH;
+        if (id >= k.used || !k.meshes[id].live) { continue; }
+        let mesh = &k.meshes[id];
+        if (k.sources[mesh.source].count != kind.part.vertices) { continue; }
+        let groups = (kind.part.vertices + 63) / 64;
+        if (g.groups + groups > cloth_shaders.MAX_GROUPS) { continue; }
+        let worn = p.pose != NO_POSE;
+        let size = 2.0 * p.around.w / (far[q] * pixel);
+        let near = clamp((size - from) / (0.5 * from), 0.0, 1.0);
+        // Clothes far away are as they are animated; and so are those whose body stands still.
+        if (worn && (near <= 0.0 || mesh.frame != r.frame + 1)) { continue; }
+        let scale = max(p.scale, 1.0e-6);
+        let (at, new) = cloth_slot(r, p);
+        if (worn)
+        {
+            r.up.skins.jobs[mesh.job].reach = p.loose / scale;
+        }
+        else if (!add_rigid(r, p.mesh, p.object, kind.reach, (new & cloth_shaders.FRESH) != 0))
+        {
+            continue;
+        }
+        var flags = new;
+        if (worn) { flags |= cloth_shaders.WORN; }
+        if (p.wall && !worn) { flags |= cloth_shaders.WALL; }
+        if (p.side && !worn) { flags |= cloth_shaders.SIDE; }
+        if (near <= 0.0) { flags |= cloth_shaders.STILL; } else { g.near += 1; }
+        let stiff = clamp(p.stiff, 0.0, 1.0);
+        o.jobs[g.count] = {
+            part = kind.part,
+            slot = at,
+            mesh = id,
+            object = p.object,
+            vertex = mesh.vertex,
+            pose = p.pose,
+            flags = flags,
+            first_group = g.groups,
+            near = near,
+            way = kind.way,
+            chance = part_of(f32(p.id & 0xFFFF) * 0.618034),
+            front = kind.front,
+            reach = kind.reach * scale,
+            loose = p.loose,
+            weight = clamp(p.weight, 0.03, 5.0),
+            wind = p.wind * select(p.wall && !worn, WALL_WIND, 1.0),
+            keep = 0.998 - 0.006 * stiff,
+            bend = 0.02 + 0.6 * stiff * stiff,
+            spring = 0.02 + 0.1 * stiff,
+            bodies = min(p.bodies, cloth_shaders.MAX_BODIES),
+            body = p.body,
+            ..
+        };
+        for (i in 0..groups) { o.groups[g.groups + i] = g.count; }
+        g.groups += groups;
+        g.count += 1;
+    }
+    o.count = g.count;
+    o.groups_used = g.groups;
+}
+
+fn record_cloth(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
+{
+    let g = r.skinning.cloths;
+    if (g.count == 0) { return; }
+    let t = r.tables;
+    let frame_at = cloth_frame(r, s);
+    let up = slot_range(r, s);
+    gpu.bind_pipeline(r.dev, cmd, g.hang);
+    var push = gpu.push_constants(
+        cloth_shaders.hang,
+        frame_at,
+        skin_upload(up),
+        t.objects,
+        t.skin_states,
+        t.positions,
+        t.skin_matrices,
+        g.beads,
+        g.links,
+        g.faces,
+        g.wakes,
+        g.points,
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, g.count, 1, 1);
+    let compute = gpu.Stages{ compute_shader = 1, .. };
+    let any = gpu.Access{ storage_read = 1, storage_write = 1, .. };
+    let sync: [1]gpu.MemoryBarrier = [
+        { src_stages = compute, src_access = any, dst_stages = compute, dst_access = any },
+    ];
+    gpu.barrier(r.dev, cmd, sync[..], []);
+    gpu.bind_pipeline(r.dev, cmd, g.drape);
+    var drape_push = gpu.push_constants(
+        cloth_shaders.drape,
+        frame_at,
+        t.skin_states,
+        g.binds,
+        g.points,
+        t.positions,
+        t.attrs,
+    );
+    gpu.push(r.dev, cmd, drape_push[..]);
+    gpu.dispatch(r.dev, cmd, g.groups, 1, 1);
+}
+
+// The triangles of loaded mesh `mesh`, back from the GPU, for cloth.make. Load time: waits for it.
+// False: no such mesh, or lost.
+pub fn read_mesh(r: *Renderer, arena: *mem.Arena, mesh: u32) -> (cloth.Source, bool)
+{
+    if (mesh >= r.mesh_count || r.skinning.sources[mesh].count == 0) { return ({ .. }, false); }
+    let src = r.skinning.sources[mesh];
+    let tris = r.rays.meshes[mesh];
+    let n = u64(src.count);
+    let ni = u64(tris.triangles) * 3;
+    if (ni == 0) { return ({ .. }, false); }
+    let attr_at = n * size_of(u32x2);
+    let index_at = attr_at + n * size_of(data.VertexAttr);
+    let first = u64(tris.first_index) * 2;
+    let skip = (first % 4) / 2;   // (copies are of whole words)
+    let index_bytes = align_up((skip + ni) * 2, 4);
+    let (back, e) = gpu.create_buffer(
+        r.dev,
+        {
+            size = index_at + index_bytes,
+            usage = { copy_dst = 1, .. },
+            memory = .readback,
+            name = "mesh: read",
+            ..
+        },
+    );
+    if (!ok(r.dev, e, "mesh: read")) { return ({ .. }, false); }
+    defer gpu.destroy_buffer(r.dev, back);
+    if (!wait(r, r.submitted) || !begin_load(r)) { return ({ .. }, false); }
+    let t = r.tables;
+    let v = u64(src.vertex);
+    gpu.copy_buffer(
+        r.dev,
+        r.load_cmd,
+        gpu.range(t.positions, v * size_of(u32x2), attr_at),
+        gpu.range(back, 0, attr_at),
+    );
+    gpu.copy_buffer(
+        r.dev,
+        r.load_cmd,
+        gpu.range(t.attrs, v * size_of(data.VertexAttr), index_at - attr_at),
+        gpu.range(back, attr_at, index_at - attr_at),
+    );
+    gpu.copy_buffer(
+        r.dev,
+        r.load_cmd,
+        gpu.range(t.indices, first - skip * 2, index_bytes),
+        gpu.range(back, index_at, index_bytes),
+    );
+    if (!end_load(r)) { return ({ .. }, false); }
+    let places = gpu.values(r.dev, gpu.range(back, 0, attr_at), u32x2);
+    let looks = gpu.values(r.dev, gpu.range(back, attr_at, index_at - attr_at), data.VertexAttr);
+    let corners = gpu.values(r.dev, gpu.range(back, index_at, index_bytes), u16);
+    let positions = mem.alloc(arena, f32x3, n);
+    let normals = mem.alloc(arena, f32x3, n);
+    let indices = mem.alloc(arena, u32, ni);
+    unpack_mesh(places, looks, src.bounds, positions, normals);
+    for (i in 0..ni) { indices[i] = u32(corners[skip + i]); }
+    return ({ positions = positions, normals = normals, indices = indices, .. }, true);
+}
+
+fn part_of(x: f32) -> f32 { return x - floor(x); }
+
+spmd fn unpack_mesh(
+    places: uniform []const u32x2,
+    looks: uniform []const data.VertexAttr,
+    bounds: uniform f32x4,
+    positions: uniform []f32x3,
+    normals: uniform []f32x3,
+)
+{
+    foreach (i in 0..len(places))
+    {
+        positions[i] = data.decode_position(places[i], bounds);
+        normals[i] = data.unpack_normal(looks[i].normal);
+    }
+}
