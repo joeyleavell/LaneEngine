@@ -26,6 +26,20 @@ in focus. How finely it samples is in the Quality menu. `samples/lens` measures 
 Motion blur is on in it too: turn or fly the camera, then change **Shutter 1/s** or **Shutter angle**
 under Camera. A slower shutter blurs more.
 
+## Camera reel
+
+Open LightLab.lproject, open scenes/lens.lscene, then choose **Window > Cutscene** and select [lens.lcine](lens.lcine). Play the full 21 seconds before scrubbing. Keep the viewport size fixed. Repeat with Depth of field disabled and then with Motion blur disabled separately.
+
+| Seconds | Camera | Inspect |
+| --- | --- | --- |
+| 0–6 | Fixed, focus from 1.28 to 2.16 m and back | Red sphere softens, rear posts sharpen, no halo at the near edges |
+| 6–12 | Tracking arc locked on Subject | Stable center and focus while the foreground crosses the frame |
+| 12–16 | Hard cut to the other side, f/1.4 to f/11 | No history from the preceding shot, gradual sharpening behind the blue sphere |
+| 16–21 | Two-second blend into a pullback | No sudden change of speed or lens at the join |
+
+For tools, open scenes/lens.lscene and use `preview_cutscene {"path":"lens.lcine","seconds":12}` followed by `screenshot`. Check that `missing` is empty. Still captures check framing. Play across 12 seconds to judge temporal history. The [review script](../README.md) times the separate lens workload, not editor playback.
+
+
 ## The viewer
 
 Build the shared viewer from the engine root. **R** toggles reflections,
