@@ -331,6 +331,9 @@ walk down the skeleton puts a row in when it gets to its joint, so what hangs be
 no row above keeps its bone's length at every weight. The GPU does it in the same pass as the clips; `pose_held`
 is the same on the CPU, and a test compares them. At most 48 rows a character.
 
+- A row that adds (`moves = HELD_ADDED`) holds nothing: its turn and shift are changes in the joint's own space, over
+  whatever the clips and layers make of it. For what is worked out as it happens and has no clip: lips from
+  speech, a blink, a glance.
 - `scene.set_held(w, e, rows)` gives an entity its rows until the next call; none lets it go.
 - Limbs ([IK](#limbs-feet-on-the-ground-a-hand-on-a-gun-a-look)) come after the rows. A character whose topmost joint is moved has none: it is not
   standing where its feet would look for the ground.
