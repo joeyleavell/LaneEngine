@@ -41,9 +41,10 @@ Change them there, in the editor's Render Settings > Terrain, or with the editor
 | `--mist` | With mist in the valleys; in the window, M lets it come and go |
 | `--mist-amount`, `--mist-level`, `--mist-softness`, `--mist-pooling`, `--mist-grade`, `--mist-base` | Its settings ([Mist](../../eng/render/README.md#mist)) |
 | `--mist-bank`, `--mist-paint` | A bank on the highest mountain; mist painted away from the lake and up the western slopes |
+| `--mist-edge`, `--mist-edge-width`, `-height`, `-amount`, `-open` | A bank that hides the terrain's border, and its settings (open: 1 west, 2 east, 4 north, 8 south, added up) |
 | `--mist-roll` | A shot's mist comes from none to all over its frames |
 | `--mist-march` | The near part marched too, not in the froxel fog |
-| `--mist-bench --view K`, `--passes` | One view (0 to 6); the passes that cost more or less with mist |
+| `--mist-bench --view K`, `--passes` | One view (0 to 6; 7 to 10 have the border's bank); the passes that cost more or less with mist |
 | `--wind M` | Meters a second, in place of the sample's 4 |
 | `--air L,T,B` | How much drifts in it, 0 to 2: leaves, wind trails, butterflies (`1,0.5,1`; `0,0,0` for none) |
 | `--season R`, `--season-at x,y,z` | A circle of spring so many meters wide, 12 m ahead of a shot's camera or there |

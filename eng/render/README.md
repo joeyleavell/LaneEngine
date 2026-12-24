@@ -2148,6 +2148,7 @@ render.set_lighting(r, l);
 | `mist_clear` | 0 (off) | Meters from the camera in which it thins to a tenth, so that who stands there is clear |
 | `mist_edge` | false | A bank that hides where the terrain ends (below) |
 | `mist_edge_width`, `mist_edge_height`, `mist_edge_amount` | 600 m, 240 m, 5 | Over how many meters in from the border it rises, how high over the land there, how thick |
+| `mist_edge_box` | 0 (the terrain's) | World x, z of the least and the greatest corner it follows, where the land ends before the terrain does or the sea goes on past it. Another box while a game is at another land |
 | `mist_edge_open` | 0 | `MIST_OPEN_WEST`, `_EAST`, `_NORTH` (-z), `_SOUTH`: sides that have none |
 
 All but `mist_grade` can change in every frame, from a game or a cutscene: the shaders read them,
@@ -2199,15 +2200,17 @@ frames, twice; other programs shared the GPU). The budget for march and composit
 | In its top, along it | 0.151 + 0.040 = 0.191 | 0.086 |
 | Only sky | 0.047 + 0.021 = 0.068 | 0.045 |
 
-With `mist_edge` (views 7 to 10; other editors shared the GPU, so they are about 0.03 too high at worst):
+With `mist_edge` (views 7 to 10, nothing else on the GPU):
 
-| ms at High | march + over = both | the same without the bank |
-|---|---|---|
-| The border from above the clouds | 0.222 + 0.023 = 0.245 | about 0.13 to 0.15 |
-| The border's bank from the land | 0.246 + 0.037 = **0.283** | about 0.13 to 0.16 |
-| The same from the air at a low sun | 0.210 + 0.028 = 0.238 | about 0.13 |
+| ms at High | march + over = both |
+|---|---|
+| The border from above the clouds | 0.211 + 0.025 = 0.236 |
+| The border's bank from the land | 0.234 + 0.040 = **0.274**, over the budget |
+| The same from the air at a low sun | 0.208 + 0.031 = 0.239 |
+| Inside it | 0.187 + 0.053 = 0.240 |
 
-So the bank is up to 0.15 ms more where it fills the view, and one view is over 0.25. A scene without
+Views without a bank take 0.13 to 0.21 (above), so it is up to about 0.15 ms more where it fills the
+view. A scene without
 one runs a kernel that has none of its code. Its top is searched in 4 steps: against 9 the picture is 0.2
 to 0.9 of 255 off.
 
