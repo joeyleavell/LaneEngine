@@ -73,6 +73,8 @@ frame of its own, fading in and out over one another:
 - `"width"`: over the height, which is `"size"`: a sheet of 2048 x 1024 with 16 x 4 frames has frames
   twice as high as wide, so 0.5. `"pivot": -1` puts the picture's lower edge at the particle.
 - `"align": "velocity"`: the picture's up is the particle's velocity as the camera sees it.
+- `"align": "flat"`: the picture lies level in the world, `"rotation"` round: the rings where drops hit water.
+- `"near"`: a layer has births at its `"rate"` only with the camera so near its emitter: a fountain costs nothing from afar.
 - `"hold": true`: the particle keeps its place on the emitter, through its turns too, and its velocity
   only aims it. `"gravity"` lifts it, and `"drag"` pulls it to the air's movement past it, so a carried
   torch leans back and a blade's fire trails its swing. Without gravity and drag it is stiff.
