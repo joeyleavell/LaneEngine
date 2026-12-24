@@ -727,7 +727,7 @@ light need nothing for cloth. A cloth has no simpler levels of detail: those are
 **Near** (`hang.lane`) a workgroup of 256 lanes simulates one cloth, position-based (Mueller et al. 2007), in the group's shared memory: steps
 of 1/120 s whatever the frame rate, two turns through the links in each. What is drawn lies between the last two steps.
 A flag is dragged and pushed by the air at each bead ([eng.wind](../wind/README.md)). Clothes are drawn back to the animated
-pose, by less the freer they are and never further than `loose`, and pushed out of up to 14 capsules, outward along the pose's normal so that a
+pose, by less the freer they are and never further than `loose`; behind the pose they get 5.5 cm at most (`SINK`), for the body is there. They are pushed out of up to 14 capsules, outward along the pose's normal so that a
 leg does not end up on the wrong side. A jump of the character takes its clothes along.
 
 **Far**, a flag is a wave in the same wind, from the same place on the pole, with no state. Clothes are as they are
