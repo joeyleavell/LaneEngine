@@ -1,0 +1,450 @@
+// What drifts in the scene's wind near the camera: leaves that gusts tear from the trees, thin
+// pale streaks that ride on the fronts, and butterflies among flowers (Lighting.wind_leaves,
+// wind_trails, butterflies; shaders/drift says how they move).
+//
+// The GPU steps them once a frame, by the frame's time; the CPU sends one page of numbers. They
+// are only for show. Leaves and butterflies are drawn with the plants, into the G-buffer; the
+// trails over the lit picture. Without wind, or with all three at 0, there are no passes; what
+// they are made of (0.3 MB) comes with the first.
+
+import std.gpu;
+import eng.render.data;
+import eng.render.shaders.drift as drift_shaders;
+import eng.render.shaders.plants as plant_shaders;
+import eng.terrain.data as land;
+
+const DRIFT_KERNELS: u32 = 6;   // begin, near, leaves, flies, trails, kinds
+const DRIFT_SLOT: u64 = 1024;
+
+// (in Plants, as Renderer can hold no more)
+struct Drift
+{
+    ready: bool,
+    failed: bool,
+    kernels: [DRIFT_KERNELS]gpu.Pipeline,
+    leaves: gpu.Pipeline,
+    flies: gpu.Pipeline,
+    trails: gpu.Pipeline,
+    lists: gpu.Buffer,
+    trail_rows: gpu.Buffer,
+    points: gpu.Buffer,
+    upload: gpu.Buffer,   // DRIFT_SLOT per frame slot
+    last: u64,            // the last frame that had them, and its time
+    time: f32,
+    leaf_count: u32,      // of this frame
+    fly_count: u32,
+    trail_count: u32,
+}
+
+// `plants`: they are drawn, too.
+fn ensure_drift(r: *Renderer, plants: bool) -> bool
+{
+    let d = &r.plants.drift;
+    let l = &r.lighting;
+    let wanted = (l.wind > 0.0 && (l.wind_trails > 0.0 || (plants && l.wind_leaves > 0.0)))
+        || (plants && l.butterflies > 0.0);
+    if (!wanted || d.failed) { return false; }
+    if (d.ready) { return true; }
+    d.failed = !make_drift(r);
+    return !d.failed;
+}
+
+fn make_drift(r: *Renderer) -> bool
+{
+    let d = &r.plants.drift;
+    let storage = gpu.BufferUsage{ storage = 1, .. };
+    let trails = u64(drift_shaders.TRAILS);
+    if (!hold(
+        r,
+        &d.lists,
+        size_of(drift_shaders.Lists),
+        { storage = 1, indirect = 1, .. },
+        "drift lists",
+    )
+        || !hold(r, &d.trail_rows, trails * size_of(drift_shaders.Trail), storage, "wind trails")
+        || !hold(r, &d.points, trails * u64(drift_shaders.POINTS) * 16, storage, "trail points"))
+    {
+        return false;
+    }
+    let (upload, e) = gpu.create_buffer(
+        r.dev,
+        {
+            size = DRIFT_SLOT * u64(data.FRAMES),
+            usage = storage,
+            memory = .upload,
+            name = "drift upload",
+            ..
+        },
+    );
+    if (!ok(r.dev, e, "drift upload")) { return false; }
+    d.upload = upload;
+    let (a, a1) = plant_kernel(
+        r,
+        gpu.spirv(drift_shaders.begin_drift),
+        gpu.kernel_info(drift_shaders.begin_drift),
+    );
+    let (b, b1) = plant_kernel(
+        r,
+        gpu.spirv(drift_shaders.near_plants),
+        gpu.kernel_info(drift_shaders.near_plants),
+    );
+    let (c, c1) = plant_kernel(
+        r,
+        gpu.spirv(drift_shaders.step_leaves),
+        gpu.kernel_info(drift_shaders.step_leaves),
+    );
+    let (f, f1) = plant_kernel(
+        r,
+        gpu.spirv(drift_shaders.step_flies),
+        gpu.kernel_info(drift_shaders.step_flies),
+    );
+    let (t, t1) = plant_kernel(
+        r,
+        gpu.spirv(drift_shaders.step_trails),
+        gpu.kernel_info(drift_shaders.step_trails),
+    );
+    let (n, n1) = plant_kernel(
+        r,
+        gpu.spirv(drift_shaders.near_kinds),
+        gpu.kernel_info(drift_shaders.near_kinds),
+    );
+    if (!a1 || !b1 || !c1 || !f1 || !t1 || !n1) { return false; }
+    d.kernels = [a, b, c, f, t, n];
+    gpu.check_pipeline(drift_shaders.leaf_vs, drift_shaders.leaf_fs);
+    gpu.check_pipeline(drift_shaders.fly_vs, drift_shaders.fly_fs);
+    gpu.check_pipeline(drift_shaders.trail_vs, drift_shaders.trail_fs);
+    let (leaves, l1) = plant_pipeline(
+        r,
+        {
+            code = gpu.spirv(drift_shaders.leaf_vs),
+            entry = gpu.stage_info(drift_shaders.leaf_vs).name,
+        },
+        {
+            code = gpu.spirv(drift_shaders.leaf_fs),
+            entry = gpu.stage_info(drift_shaders.leaf_fs).name,
+        },
+        false,
+        .none,
+        0,
+    );
+    let (flies, l2) = plant_pipeline(
+        r,
+        {
+            code = gpu.spirv(drift_shaders.fly_vs),
+            entry = gpu.stage_info(drift_shaders.fly_vs).name,
+        },
+        {
+            code = gpu.spirv(drift_shaders.fly_fs),
+            entry = gpu.stage_info(drift_shaders.fly_fs).name,
+        },
+        false,
+        .none,
+        0,
+    );
+    if (!l1 || !l2) { return false; }
+    d.leaves = leaves;
+    d.flies = flies;
+    let colors: [1]gpu.ColorTarget = [
+        {
+            format = r.hdr_format,
+            blend = true,
+            src_color = .one,
+            dst_color = .one_minus_src_alpha,
+            src_alpha = .zero,
+            dst_alpha = .one,
+            ..
+        },
+    ];
+    let (trail, e2) = gpu.create_graphics_pipeline(
+        r.dev,
+        {
+            vs = {
+                code = gpu.spirv(drift_shaders.trail_vs),
+                entry = gpu.stage_info(drift_shaders.trail_vs).name,
+            },
+            fs = {
+                code = gpu.spirv(drift_shaders.trail_fs),
+                entry = gpu.stage_info(drift_shaders.trail_fs).name,
+            },
+            colors = colors[..],
+            cull = .none,
+            depth_format = DEPTH_FORMAT,
+            depth_test = true,
+            depth_write = false,
+            depth_compare = .greater,
+            name = "wind trails",
+            ..
+        },
+    );
+    if (!ok(r.dev, e2, "wind trails")) { return false; }
+    d.trails = trail;
+    d.last = 0;
+    d.ready = true;
+    return true;
+}
+
+fn drift_frame(r: *Renderer, s: u32) -> gpu.Buffer
+{
+    let size = size_of(drift_shaders.Frame);
+    return gpu.range(r.plants.drift.upload, u64(s) * DRIFT_SLOT, size);
+}
+
+// The outlines of a butterfly's wings, from its body round to it again: out, and forward.
+const FORE: [drift_shaders.RIM]f32x2 = [
+    f32x2(0.02, 0.10),
+    f32x2(0.34, 0.50),
+    f32x2(0.76, 0.80),
+    f32x2(1.00, 0.78),
+    f32x2(0.98, 0.52),
+    f32x2(0.84, 0.22),
+    f32x2(0.48, 0.02),
+    f32x2(0.02, -0.04),
+];
+const HIND: [drift_shaders.RIM]f32x2 = [
+    f32x2(0.02, 0.04),
+    f32x2(0.46, 0.04),
+    f32x2(0.74, -0.12),
+    f32x2(0.76, -0.42),
+    f32x2(0.56, -0.66),
+    f32x2(0.30, -0.74),
+    f32x2(0.13, -0.52),
+    f32x2(0.02, -0.22),
+];
+
+fn ease(a: f32, b: f32, x: f32) -> f32
+{
+    let t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// Before a frame with them is recorded, after write_plants.
+fn write_drift(r: *Renderer, s: u32)
+{
+    static_assert(size_of(drift_shaders.Frame) <= DRIFT_SLOT, "the drift's slot");
+    let d = &r.plants.drift;
+    let l = &r.lighting;
+    let header = &slot_upload(r, s).header;
+    let plants = r.graph_cfg.plants;
+    let now = material_seconds(r);
+    let fresh = d.last == 0 || d.last != r.frame;
+    let m = header.view.view_proj;
+    let down = f32x3(m[0].y, m[1].y, m[2].y);   // the picture's height over tan(half the angle)
+    let blows = l.wind > 0.0;
+    d.leaf_count = select(
+        plants && blows,
+        u32(min(l.wind_leaves * 0.5, 1.0) * f32(drift_shaders.LEAVES)),
+        0,
+    );
+    d.trail_count = select(blows, u32(ceil(min(l.wind_trails, 2.0) * 8.0)), 0);
+    // (they are out by day, and hide when it blows)
+    let day = ease(0.0, 0.12, r.sun_toward.y) * (1.0 - ease(6.0, 11.0, l.wind));
+    d.fly_count = select(plants, u32(ceil(l.butterflies * 0.5 * f32(drift_shaders.FLIES))), 0);
+    var o = drift_shaders.Frame{
+        eye = header.view.camera_pos.xyz,
+        dt = select(fresh, 0.0, clamp(now - d.time, 0.0, 0.1)),
+        ahead = f32x3(m[0].w, m[1].w, m[2].w),
+        pixel = 2.0 / (max(length(down), 1.0e-3) * f32(max(r.height, 1))),
+        air = wind_now(r),
+        count = trunc(u32, r.frame & 0xFFFFFFFF),
+        leaves = d.leaf_count,
+        flies = d.fly_count,
+        trails = d.trail_count,
+        leaf_rate = 22.0,
+        // (a free place, while a front goes by where it looks)
+        trail_rate = 0.35,
+        trail_light = clamp(0.18 + 0.26 * l.wind_trails, 0.0, 0.7),
+        fly_wind = day,
+        fresh = u32(u1(fresh)),
+        has_plants = u32(u1(plants)),
+        has_ground = u32(u1(has_terrain(r))),
+        clusters = select(plants, r.plants.clusters, 0),
+        ..
+    };
+    if (has_terrain(r)) { o.grid = r.terrain.field.grid; }
+    for (i in 0..drift_shaders.RIM)
+    {
+        o.rims[i] = f32x4(FORE[i].x, FORE[i].y, HIND[i].x, HIND[i].y);
+    }
+    gpu.values(r.dev, drift_frame(r, s), drift_shaders.Frame)[0] = o;
+    d.time = now;
+    d.last = r.frame + 1;
+}
+
+// Pass drift_make.
+fn record_drift_make(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
+{
+    let dev = r.dev;
+    let g = r.plants;
+    let d = &g.drift;
+    let at = drift_frame(r, s);
+    let header = gpu.range(slot_range(r, s), 0, size_of(data.FrameHeader));
+    let compute = gpu.Stages{ compute_shader = 1, .. };
+    let any = gpu.Access{ storage_read = 1, storage_write = 1, .. };
+    // (the last frame drew what this one moves on)
+    let start: [1]gpu.MemoryBarrier = [
+        {
+            src_stages = { compute_shader = 1, vertex_shader = 1, draw_indirect = 1, .. },
+            src_access = any,
+            dst_stages = compute,
+            dst_access = any,
+        },
+    ];
+    let sync: [1]gpu.MemoryBarrier = [
+        { src_stages = compute, src_access = any, dst_stages = compute, dst_access = any },
+    ];
+    let done: [1]gpu.MemoryBarrier = [
+        {
+            src_stages = compute,
+            src_access = any,
+            dst_stages = { vertex_shader = 1, draw_indirect = 1, .. },
+            dst_access = { storage_read = 1, indirect_read = 1, .. },
+        },
+    ];
+    gpu.barrier(dev, cmd, start[..], []);
+    gpu.bind_pipeline(dev, cmd, d.kernels[0]);
+    var begin = gpu.push_constants(drift_shaders.begin_drift, d.lists);
+    gpu.push(dev, cmd, begin[..]);
+    gpu.dispatch(dev, cmd, 1, 1, 1);
+    // Off, any buffer stands in for the ground's: has_ground keeps them unread.
+    var slots = at;
+    var heights = at;
+    if (has_terrain(r)) { slots = r.terrain.t.slots; heights = r.terrain.t.heights; }
+    if (d.leaf_count + d.fly_count > 0)
+    {
+        gpu.barrier(dev, cmd, sync[..], []);
+        gpu.bind_pipeline(dev, cmd, d.kernels[1]);
+        var near = gpu.push_constants(drift_shaders.near_plants, at, g.boxes, d.lists);
+        gpu.push(dev, cmd, near[..]);
+        gpu.dispatch(dev, cmd, (g.clusters + 63) / 64, 1, 1);
+        gpu.barrier(dev, cmd, sync[..], []);
+        gpu.bind_pipeline(dev, cmd, d.kernels[5]);
+        var kinds = gpu.push_constants(
+            drift_shaders.near_kinds,
+            at,
+            plant_frame(r, s),
+            g.boxes,
+            g.all,
+            g.kind_rows,
+            d.lists,
+        );
+        gpu.push(dev, cmd, kinds[..]);
+        gpu.dispatch(dev, cmd, drift_shaders.NEAR, 1, 1);
+        gpu.barrier(dev, cmd, sync[..], []);
+        var step = gpu.push_constants(
+            drift_shaders.step_leaves,
+            at,
+            plant_frame(r, s),
+            header,
+            g.all,
+            g.kind_rows,
+            g.leaves,
+            slots,
+            heights,
+            d.lists,
+        );
+        if (d.leaf_count > 0)
+        {
+            gpu.bind_pipeline(dev, cmd, d.kernels[2]);
+            gpu.push(dev, cmd, step[..]);
+            gpu.dispatch(dev, cmd, (d.leaf_count + 63) / 64, 1, 1);
+        }
+        if (d.fly_count > 0)
+        {
+            gpu.bind_pipeline(dev, cmd, d.kernels[3]);
+            gpu.push(dev, cmd, step[..]);
+            gpu.dispatch(dev, cmd, (d.fly_count + 63) / 64, 1, 1);
+        }
+    }
+    if (d.trail_count > 0)
+    {
+        gpu.bind_pipeline(dev, cmd, d.kernels[4]);
+        var trails = gpu.push_constants(
+            drift_shaders.step_trails,
+            at,
+            slots,
+            heights,
+            d.trail_rows,
+            d.points,
+        );
+        gpu.push(dev, cmd, trails[..]);
+        gpu.dispatch(dev, cmd, 1, 1, 1);
+    }
+    gpu.barrier(dev, cmd, done[..], []);
+}
+
+// Leaves and butterflies, within the plants' rendering.
+fn draw_drift(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
+{
+    let dev = r.dev;
+    let d = &r.plants.drift;
+    let at = drift_frame(r, s);
+    let header = plant_header(r, s, 0);
+    if (d.leaf_count > 0)
+    {
+        gpu.bind_pipeline(dev, cmd, d.leaves);
+        var leaves = gpu.push_constants(
+            drift_shaders.leaf_vs,
+            at,
+            plant_frame(r, s),
+            header,
+            d.lists,
+        );
+        gpu.push(dev, cmd, leaves[..]);
+        gpu.draw_indirect(
+            dev,
+            cmd,
+            gpu.range(d.lists, offset_of(drift_shaders.Lists, leaves), 16),
+            1,
+            16,
+        );
+    }
+    if (d.fly_count > 0)
+    {
+        gpu.bind_pipeline(dev, cmd, d.flies);
+        var flies = gpu.push_constants(drift_shaders.fly_vs, at, header, d.lists);
+        gpu.push(dev, cmd, flies[..]);
+        gpu.draw_indirect(
+            dev,
+            cmd,
+            gpu.range(d.lists, offset_of(drift_shaders.Lists, flies), 16),
+            1,
+            16,
+        );
+    }
+}
+
+// Pass drift_trails.
+fn record_drift_trails(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer, s: u32)
+{
+    let dev = r.dev;
+    let d = &r.plants.drift;
+    if (d.trail_count == 0) { return; }
+    let colors: [1]gpu.Attachment = [{ image = target(r, .hdr), load = .load, .. }];
+    gpu.begin_rendering(
+        dev,
+        cmd,
+        {
+            width = r.width,
+            height = r.height,
+            colors = colors[..],
+            depth = { image = target(r, .depth), load = .load, .. },
+            ..
+        },
+    );
+    gpu.set_viewport(dev, cmd, { width = f32(r.width), height = f32(r.height), .. });
+    gpu.set_scissor(dev, cmd, 0, 0, r.width, r.height);
+    gpu.bind_pipeline(dev, cmd, d.trails);
+    var push = gpu.push_constants(
+        drift_shaders.trail_vs,
+        drift_frame(r, s),
+        plant_header(r, s, 0),
+        gpu.range(up, offset_of(data.FrameUpload, lighting), size_of(data.LightingHeader)),
+        d.trail_rows,
+        d.points,
+        bitcast(tex2d<f32x4>, gpu.texture(probe_image(r))),
+        bitcast(sampler, r.linear_clamp),
+    );
+    gpu.push(dev, cmd, push[..]);
+    gpu.draw(dev, cmd, drift_shaders.TRAIL_VERTICES, drift_shaders.TRAILS, 0, 0);
+    gpu.end_rendering(dev, cmd);
+}

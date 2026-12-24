@@ -634,6 +634,23 @@ the lean under 5 to 10; the brightness goes on to the horizon. Shadows and motio
 brightness. All the wind's readers together cost 0.04 ms at a forest's edge at 1440p (RX 7900 XTX, High); water's share
 is not measured.
 
+**In the air** (`drift.lane`, `shaders/drift/`; the scene's `wind_leaves`, `wind_trails` and `butterflies`, each 0 to 2, and
+the quality's `drift`): what drifts in the same wind within some 30 m of the camera. The GPU moves it all, a lane a thing, from
+one page of numbers a frame; nothing of it reaches the CPU, so a game cannot ask for it.
+- *Leaves*, up to 1,024 (2,048 at most): a gust tears them from the places, in the shape and in the color of real leaves
+  on the side of a crown that is down the wind; the harder it blows the more, and a few fall in a calm. They tumble, are lifted by
+  eddies, land on the terrain, lie some seconds, and may go up again with the next gust. In long grass they sink out of sight.
+  Conifers, bushes and bare trees give none.
+- *Butterflies*, up to 32 (64), go from flower to flower and sit on them, by day, and stay away from winds over 6 to 11 m/s.
+- *Wind trails*, up to 4 (16): a point rides on a front, a little faster than it, weaves over the land and may curl once; a thin
+  ribbon through where it was in the last two seconds, thickest near its head. They are lit like haze and drawn over the
+  picture after the particles, without fog.
+
+Leaves and butterflies are in the G-buffer with the plants, so sun and shadow fall on them; they cast none themselves. With all
+three at 0 (or without wind, but for butterflies) there are no passes. Their cost is not measured yet (`--bench` has a column,
+"In the air"; the budget is 0.10 ms at High). They are no effects of `eng.particles`, whose
+particles have a wind of their own, cannot start at a tree's leaves, do not land on the terrain and have no ribbons.
+
 **Measured.** `outdoor.exe --bench`, 774,316 plants on 4 x 4 km (361,000 trees and bushes, the rest clumps of flowers), 1440p,
 RX 7900 XTX, ms: medians. Other programs drew at the time, so worst frames are not known. Budget to draw them:
 0.50 at Low, 0.70 at Medium, 1.00 at High; for their shadows 0.50 at High.

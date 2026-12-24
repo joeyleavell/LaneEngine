@@ -1,0 +1,573 @@
+// How they move (common.lane).
+
+import eng.plants.data as plants;
+import eng.render.data;
+import eng.render.shaders.culling;
+import eng.render.shaders.grass as blades;
+import eng.render.shaders.plants as stands;
+import eng.wind;
+
+pub kernel begin_drift(lists: *Lists) grid(1) group(32)
+{
+    if (lane_id == 0)
+    {
+        lists.leaves[0] = LEAF_VERTICES;
+        lists.flies[0] = FLY_VERTICES;
+        for (i in 1..u32(4)) { lists.leaves[i] = 0; lists.flies[i] = 0; }
+        lists.flies[3] = LEAVES;
+        lists.near = 0;
+        lists.trees = 0;
+        lists.blooms = 0;
+    }
+}
+
+pub kernel near_plants(
+    f: *const Frame,
+    clusters: []const plants.Cluster,
+    lists: *Lists,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= f.clusters) { return; }
+    let c = gather(clusters, i);
+    let to = max(max(c.lo - f.eye, f.eye - c.hi), f32x3(0.0));
+    if (dot(to, to) < REACH * REACH)
+    {
+        let at = atomic_add(&lists.near, 1);
+        if (at < NEAR) { scatter(lists.clusters[..], at, i); }
+    }
+}
+
+// Whether a ball is in the picture.
+spmd fn seen(v: uniform culling.Frustum, p: varying f32x3, r: uniform f32) -> varying bool
+{
+    let half = f32x3(r);
+    return !(blades.outside(v.left, p, half)
+        || blades.outside(v.right, p, half)
+        || blades.outside(v.bottom, p, half)
+        || blades.outside(v.top, p, half)
+        || blades.outside(v.near, p, half));
+}
+
+// A group a cluster of near_plants, a lane a plant.
+pub kernel near_kinds(
+    f: *const Frame,
+    pf: *const stands.Frame,
+    clusters: []const plants.Cluster,
+    all: []const plants.Plant,
+    kinds: []const plants.Kind,
+    lists: *Lists,
+) grid(1) group(64)
+{
+    let slot = global_id.x >> 6;
+    let lane = global_id.x & 63;
+    if (slot >= min(lists.near, NEAR)) { return; }
+    let c = gather(clusters, gather(lists.clusters[..], slot));
+    if (lane >= c.count) { return; }
+    let which = c.first + lane;
+    let p = gather(all, which);
+    let k = gather(kinds, min(p.look & 31, pf.kinds - 1));
+    let season = stands.season_of(pf, p);
+    let size = stands.size_there(pf, k, p, season);
+    let to = p.at.xz - f.eye.xz;
+    let far = dot(to, to);
+    if (k.leaf_count == 0) { return; }
+    if (k.leaf_shape < plants.NEEDLES)
+    {
+        // (not a bush, and not one that is bare already)
+        let gives = far < REACH * REACH
+            && k.tall * size > 2.0
+            && stands.kept_of(pf, k, season) > 0.02;
+        if (gives)
+        {
+            let at = atomic_add(&lists.trees, 1);
+            if (at < TREES) { scatter(lists.tree[..], at, which); }
+        }
+    }
+    else if (k.leaf_shape >= plants.DAISY && size > 0.2 && far < FLY_ENDS * FLY_ENDS)
+    {
+        // (past the list's end it takes the place of another: all have a chance)
+        let at = atomic_add(&lists.blooms, 1);
+        let there = select(at < BLOOMS, at, blades.hash(which, f.count, 3) % BLOOMS);
+        scatter(lists.bloom[..], there, which);
+    }
+}
+
+// Where leaf (or flower) `i` of a plant is now, in the wind.
+struct Spot
+{
+    at: f32x3,
+    up: f32x3,   // its face
+    long: f32,   // half its length
+}
+
+spmd fn spot_of(
+    pf: uniform *const stands.Frame,
+    k: varying plants.Kind,
+    p: varying plants.Plant,
+    size: varying f32,
+    l: varying plants.Leaf,
+) -> varying Spot
+{
+    let q = f32x3(f32(l.xy & 0xFFFF), f32(l.xy >> 16), f32(l.z & 0xFFFF)) * (1.0 / 65535.0);
+    let v = k.lo + q * k.extent;
+    let s = stands.stance_of(pf, k, p, size, stands.placed_of(pf, 0, k, p, size));
+    let on = stands.branch_at(&pf.air, s, s.now, k, v);
+    return {
+        at = stands.stood(s, s.now, k.tall, v, on),
+        up = stands.turned(s, stands.unfold8(l.axes >> 16)),
+        long = f32((l.z >> 16) & 255) * (1.0 / 255.0) * k.leaf * size,
+    };
+}
+
+pub kernel step_leaves(
+    f: *const Frame,
+    pf: *const stands.Frame,
+    header: *const data.FrameHeader,
+    all: []const plants.Plant,
+    kinds: []const plants.Kind,
+    leaves: []const plants.Leaf,
+    slots: []const u32,
+    heights: []const u16,
+    lists: *Lists,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= f.leaves) { return; }
+    var t = gather(lists.things[..], i);
+    if (f.fresh == 1) { t.life = 0.0; }
+    if (t.life <= 0.0)
+    {
+        t = torn(f, pf, all, kinds, leaves, lists, i);
+    }
+    else
+    {
+        t = blown(f, slots, heights, t, i);
+    }
+    scatter(lists.things[..], i, t);
+    let v = culling.frustum_of(header.view.view_proj, header.view.size.y);
+    let to = length(t.at - f.eye);
+    // (under a pixel it is but a flicker)
+    let shown = t.life > 0.0 && t.size > to * f.pixel * 1.2 && seen(v, t.at, 0.3);
+    if (shown) { scatter(lists.shown[..], atomic_add(&lists.leaves[1], 1), i); }
+}
+
+// What a gust tears off now, for a free place: mostly nothing.
+spmd fn torn(
+    f: uniform *const Frame,
+    pf: uniform *const stands.Frame,
+    all: uniform []const plants.Plant,
+    kinds: uniform []const plants.Kind,
+    leaves: uniform []const plants.Leaf,
+    lists: uniform *Lists,
+    i: varying u32,
+) -> varying Thing
+{
+    var t: varying Thing = nothing();
+    let first = chance_of(f, i, 1);
+    let trees: uniform u32 = min(lists.trees, TREES);
+    // (so many a second of each tree, whatever places there are)
+    let rate: uniform f32 = min(f.leaf_rate * f32(min(trees, 30)) / f32(LEAVES), 5.0);
+    let wants = blades.unit(first) < f.dt * rate;
+    if (trees == 0 || !any(wants)) { return t; }
+    // Of a few trees it takes one by how large they look, from up the wind and ahead: most leaves
+    // are to come by where one sees them, not in the wood behind.
+    var plant: varying u32 = 0;
+    var sum: varying f32 = 0.0;
+    for (n in 0..u32(12))
+    {
+        let h = chance_of(f, i, 20 + n);
+        let which = gather(lists.tree[..], (h & 0xFFFF) % trees);
+        let to = gather(all, which).at.xz - f.eye.xz + (f.air.way - f.ahead.xz) * 5.0;
+        let much = 1.0 / (dot(to, to) + 60.0);
+        let more = much * much;
+        sum += more;
+        plant = select(f32(h >> 16) * (1.0 / 65536.0) * sum <= more, which, plant);
+    }
+    var found = wants;
+    let p = gather(all, plant);
+    let k = gather(kinds, min(p.look & 31, pf.kinds - 1));
+    let season = stands.season_of(pf, p);
+    let size = stands.size_there(pf, k, p, season);
+    // The harder it blows there the likelier; a few fall by themselves.
+    let gust = wind.front_at(&f.air, p.at.xz, 0.0);
+    let hard = blades.smooth(2.0, 6.0, wind.air_in(&f.air, gust));
+    let h = chance_of(f, i, 3);
+    found = found && blades.unit(h) < 0.02 + 0.98 * hard;
+    if (!any(found)) { return t; }
+    let e = chance_of(f, i, 4);
+    // Of a few of its leaves the one farthest down the wind and lowest: that is soon in the open.
+    var l = gather(leaves, k.first_leaf + e % max(k.outer, 1));
+    var s = spot_of(pf, k, p, size, l);
+    for (n in 0..u32(3))
+    {
+        let other = gather(leaves, k.first_leaf + blades.hash(e, n, 5) % max(k.outer, 1));
+        let o = spot_of(pf, k, p, size, other);
+        let more = o.at - s.at;
+        let better = dot(more.xz, f.air.way) - more.y * 0.5 > 0.0;
+        l = select(better, other, l);
+        s = select(better, o, s);
+    }
+    let own = f32(l.look & 255) * (1.0 / 255.0);
+    let tint = f32((p.look >> 22) & 255) * (1.0 / 255.0);
+    let c = blades.unit(e >> 7);
+    if (found)
+    {
+        t = {
+            at = s.at,
+            life = 0.05,
+            was = s.at,
+            age = 0.0,
+            speed = f32x3(f.air.way.x, 0.0, f.air.way.y) * (f.air.speed * 0.4),
+            rest = 3.0 + 7.0 * blades.unit(h >> 16),
+            spin = f32x2(c * 6.28, own * 40.0),
+            ahead = f32x2(c * 6.28, own * 40.0),
+            color = stands.tint_at(k, tint + (own - 0.5) * 0.22, season) * (0.9 + 0.2 * own),
+            size = clamp(s.long * 1.1, 0.08, 0.3),
+            state = AIR,
+            shape = k.leaf_shape,
+            goal = 0,
+            head = 0,
+            lies = 0.0,
+            chance = c,
+            floor = p.at.y,
+            through = k.through,
+        };
+    }
+    return t;
+}
+
+spmd fn nothing() -> varying Thing
+{
+    return {
+        at = f32x3(0.0),
+        life = 0.0,
+        was = f32x3(0.0),
+        age = 0.0,
+        speed = f32x3(0.0),
+        rest = 0.0,
+        spin = f32x2(0.0),
+        ahead = f32x2(0.0),
+        color = f32x3(0.0),
+        size = 0.0,
+        state = AIR,
+        shape = 0,
+        goal = 0,
+        head = 0,
+        lies = 0.0,
+        chance = 0.0,
+        floor = 0.0,
+        through = 0.0,
+    };
+}
+
+spmd fn blown(
+    f: uniform *const Frame,
+    slots: uniform []const u32,
+    heights: uniform []const u16,
+    from: varying Thing,
+    i: varying u32,
+) -> varying Thing
+{
+    var t = from;
+    let dt = f.dt;
+    t.was = t.at;
+    t.ahead = t.spin;
+    t.age += dt;
+    var floor: varying f32 = t.floor;
+    if (f.has_ground == 1) { floor = ground_at(&f.grid, slots, heights, t.at.xz); }
+    let h = chance_of(f, i, 5);
+    let near_ground = 0.55 + 0.45 * blades.smooth(0.0, 4.0, t.at.y - floor);
+    let air = wind.air_at(&f.air, t.at, 0.0) * near_ground;
+    let blows = length(air);
+    if (t.state == AIR)
+    {
+        t.life = min(t.life + dt * 5.0, 1.0);
+        t.lies = max(t.lies - dt * 6.0, 0.0);
+        let quick = 0.7 + 0.09 * blows;
+        t.spin += f32x2(4.0 + 4.5 * t.chance, 1.3 + 2.4 * (1.0 - t.chance)) * (dt * quick);
+        // It slides to the side that it tips to, sinks slower while it lies flat on the air, and
+        // eddies lift it.
+        let side = f32x3(-sin(t.spin.y), 0.0, cos(t.spin.y));
+        let tips = sin(t.spin.x);
+        let eddy = sin(f.air.time * (0.9 + 0.8 * t.chance) + t.at.x * 0.23 + t.chance * 17.0);
+        let sinks = 0.6 + 0.4 * t.chance + 0.6 * abs(tips);
+        let want = air * 0.92
+            + side * (tips * (0.7 + 0.08 * blows))
+            + f32x3(0.0, blows * (0.09 + 0.24 * eddy) - sinks, 0.0);
+        t.speed += (want - t.speed) * (1.0 - exp(-3.2 * dt));
+        t.at += t.speed * dt;
+        let down = t.at.y < floor + 0.015;
+        t.at.y = max(t.at.y, floor + 0.015);
+        t.state = select(down, REST, t.state);
+        t.age = select(down, 0.0, t.age);
+        t.speed = select(down, f32x3(0.0), t.speed);
+        // (over an edge, or in a long lull)
+        t.state = select(!down && t.age > 25.0, GOES, t.state);
+    }
+    else if (t.state == REST)
+    {
+        t.lies = min(t.lies + dt * 7.0, 1.0);
+        t.at.y = floor + 0.015;
+        // The next gust may take it along again.
+        let up = blades.unit(h) < dt * 1.6 * blades.smooth(2.6, 5.0, blows);
+        t.speed = select(
+            up,
+            air * 0.7 + f32x3(0.0, 0.8 + 1.6 * blades.unit(h >> 16), 0.0),
+            t.speed,
+        );
+        t.state = select(up, AIR, select(t.age > t.rest, GOES, REST));
+        // (a second flight does not last the first's: nothing drifts for ever)
+        t.rest = select(up, t.rest * 0.6, t.rest);
+        t.age = select(up, 0.0, t.age);
+    }
+    else
+    {
+        t.life = max(t.life - dt * 0.8, 0.0);
+    }
+    t.life = select(length(t.at - f.eye) > ENDS, 0.0, t.life);
+    return t;
+}
+
+pub kernel step_flies(
+    f: *const Frame,
+    pf: *const stands.Frame,
+    header: *const data.FrameHeader,
+    all: []const plants.Plant,
+    kinds: []const plants.Kind,
+    leaves: []const plants.Leaf,
+    slots: []const u32,
+    heights: []const u16,
+    lists: *Lists,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= f.flies || f.has_plants == 0) { return; }
+    let row = LEAVES + i;
+    var t = gather(lists.things[..], row);
+    if (f.fresh == 1) { t.life = 0.0; }
+    let free = t.life <= 0.0;
+    let dt = f.dt;
+    let h = chance_of(f, row, 5);
+    // Whoever has no flower, or has sat long enough, looks for one.
+    let looks = select(
+        free,
+        blades.unit(h) < dt * 0.5 * f.fly_wind,
+        t.state == REST && t.age > t.rest,
+    );
+    var goal: varying u32 = 0xFFFFFFFF;
+    let blooms: uniform u32 = min(lists.blooms, BLOOMS);
+    if (blooms > 0 && any(looks))
+    {
+        for (n in 0..u32(8))
+        {
+            let which = gather(lists.bloom[..], chance_of(f, row, 30 + n) % blooms);
+            let off = length(gather(all, which).at.xz - select(free, f.eye.xz, t.at.xz));
+            let good = looks
+                && goal == 0xFFFFFFFF
+                && off < select(free, FLY_REACH, 12.0)
+                && off > select(free, 2.0, 1.0);
+            goal = select(good, which, goal);
+        }
+    }
+    let has = goal != 0xFFFFFFFF;
+    if (free && !has) { t.life = 0.0; scatter(lists.things[..], row, t); return; }
+    if (free)
+    {
+        let c = blades.unit(h >> 9);
+        t = nothing();
+        t.life = 0.02;
+        t.chance = c;
+        t.size = 0.07 + 0.03 * blades.unit(h >> 3);   // (larger than life, as the flowers are)
+        t.color = wing_color(c);
+        t.ahead = f32x2(cos(c * 6.28), sin(c * 6.28));
+        t.spin = f32x2(c * 6.28, 0.0);
+    }
+    if (has)
+    {
+        t.goal = goal;
+        t.head = chance_of(f, row, 7);
+        t.state = AIR;
+        t.age = 0.0;
+        t.rest = 1.0 + 4.0 * blades.unit(h >> 12);
+    }
+    // The flower as it stands in the wind.
+    let p = gather(all, min(t.goal, trunc(u32, len(all)) - 1));
+    let k = gather(kinds, min(p.look & 31, pf.kinds - 1));
+    let size = stands.size_there(pf, k, p, stands.season_of(pf, p));
+    let bloom = k.leaf_shape >= plants.DAISY && k.leaf_count > 0;   // (or the plants changed)
+    let l = gather(leaves, k.first_leaf + select(bloom, t.head % max(k.leaf_count, 1), 0));
+    let s = spot_of(pf, k, p, size, l);
+    let up = select(s.up.y < 0.0, -s.up, s.up);
+    let aim = s.at + up * 0.012;
+    if (free) { t.at = aim + f32x3(t.ahead.x * 1.5, 1.4, t.ahead.y * 1.5); }
+    t.was = t.at;
+    t.age += dt;
+    let air = wind.air_at(&f.air, t.at, 0.0);
+    if (t.state == AIR)
+    {
+        t.life = min(t.life + dt * 1.6, 1.0);
+        // (over the grass until it is nearly there)
+        let off = length(aim.xz - t.at.xz);
+        let to = aim + f32x3(0.0, 0.7 * blades.smooth(0.4, 2.0, off), 0.0) - t.at;
+        let d = max(length(to), 1.0e-3);
+        let time = f.air.time;
+        let c = t.chance * 40.0;
+        // It never flies straight: it bobs with its wings, and jinks.
+        let loose = min(d, 1.0);
+        let jink = f32x3(
+            sin(time * 3.1 + c) + sin(time * 7.3 + c * 1.7) * 0.6,
+            sin(time * 5.2 + c * 0.7) * 0.9 + 0.5 * min(max(d - 1.0, 0.0), 1.0),
+            cos(time * 2.7 + c * 1.3) + sin(time * 6.1 + c) * 0.6,
+        );
+        let want = to * (min(1.5, d * 2.2 + 0.15) / d)
+            + jink * (0.75 * loose)
+            + air * (0.16 * loose);
+        t.speed += (want - t.speed) * (1.0 - exp(-5.0 * dt));
+        t.at += t.speed * dt;
+        var floor: varying f32 = p.at.y;
+        if (f.has_ground == 1) { floor = ground_at(&f.grid, slots, heights, t.at.xz); }
+        t.at.y = max(t.at.y, floor + 0.12);
+        let glide = 0.55 + 0.45 * sin(time * 2.2 + c);
+        t.spin.x += dt * (34.0 + 34.0 * glide);
+        t.spin.y = max(t.spin.y - dt * 3.0, 0.0);
+        let turn = t.ahead + t.speed.xz * (dt * 4.0);
+        t.ahead = turn / max(length(turn), 1.0e-4);
+        let there = d < 0.05 + length(t.speed) * dt;
+        t.state = select(there, REST, t.state);
+        t.age = select(there, 0.0, t.age);
+        // (it does not get there: the wind, or a flower that is gone)
+        t.state = select(!there && (t.age > 22.0 || !bloom || size < 0.2), GOES, t.state);
+    }
+    else if (t.state == REST)
+    {
+        t.at = aim;
+        t.speed = f32x3(0.0);
+        t.spin.x += dt * (1.1 + t.chance);
+        t.spin.y = min(t.spin.y + dt * 3.0, 1.0);
+        t.state = select(!bloom || (t.age > t.rest + 6.0), GOES, t.state);
+    }
+    else
+    {
+        t.life = max(t.life - dt * 1.6, 0.0);
+        t.at += (t.speed + f32x3(0.0, 0.5, 0.0)) * dt;
+        t.spin.x += dt * 60.0;
+        t.spin.y = max(t.spin.y - dt * 3.0, 0.0);
+    }
+    let away = length(t.at - f.eye);
+    t.state = select(away > FLY_ENDS - 4.0 || f.fly_wind <= 0.0, GOES, t.state);
+    t.life = select(away > FLY_ENDS, 0.0, t.life);
+    scatter(lists.things[..], row, t);
+    let v = culling.frustum_of(header.view.view_proj, header.view.size.y);
+    let shown = t.life > 0.0 && t.size > away * f.pixel && seen(v, t.at, 0.15);
+    if (shown) { scatter(lists.shown[..], LEAVES + atomic_add(&lists.flies[1], 1), row); }
+}
+
+// White, yellow, orange, blue.
+spmd fn wing_color(c: varying f32) -> varying f32x3
+{
+    return select(
+        c < 0.35,
+        f32x3(0.80, 0.80, 0.74),
+        select(
+            c < 0.6,
+            f32x3(0.80, 0.62, 0.07),
+            select(c < 0.85, f32x3(0.72, 0.21, 0.02), f32x3(0.13, 0.22, 0.62)),
+        ),
+    );
+}
+
+pub kernel step_trails(
+    f: *const Frame,
+    slots: []const u32,
+    heights: []const u16,
+    trails: []Trail,
+    points: []f32x4,   // POINTS a trail, one after another, round and round
+) grid(1) group(32)
+{
+    let i = global_id.x;
+    if (i >= TRAILS) { return; }
+    var t = gather(trails, i);
+    if (f.fresh == 1) { t.life = 0.0; }
+    let w = &f.air;
+    let way = f32x3(w.way.x, 0.0, w.way.y);
+    if (t.life <= 0.0)
+    {
+        // It comes up in the front of a strong gust, somewhere in view.
+        let h = chance_of(f, i, 51);
+        let g = chance_of(f, i, 52);
+        let out = 5.0 + 26.0 * blades.unit(h >> 16);
+        let turn = (blades.unit(g) - 0.5) * 1.9;
+        let see = normalize(f32x3(f.ahead.x, 0.0, f.ahead.z) + f32x3(1.0e-4, 0.0, 0.0));
+        let to = f32x3(
+            see.x * cos(turn) - see.z * sin(turn),
+            0.0,
+            see.z * cos(turn) + see.x * sin(turn),
+        );
+        let from = f.eye + to * out - way * 9.0;
+        let gust = wind.front_at(w, from.xz, 0.0);
+        let comes = i < f.trails
+            && w.speed > 1.0
+            && blades.unit(h) < f.dt * f.trail_rate
+            && gust.since < 0.3
+            && gust.power > 0.4;
+        if (!any(comes)) { scatter(trails, i, t); return; }
+        let c = blades.unit(g >> 16);
+        if (comes)
+        {
+            t.over = 0.7 + 2.6 * c;
+            t.at = f32x3(from.x, over_ground(f, slots, heights, from) + t.over, from.z);
+            t.age = 0.0;
+            t.life = 2.6 + 2.0 * blades.unit(g >> 8);
+            t.chance = c;
+            t.curls = select(c > 0.4, 0.6 + 1.0 * blades.unit(h >> 8), 0.0);
+        }
+        scatter(trails, i, t);
+        if (comes) { scatter(points, i * POINTS, f32x4(t.at, 0.0)); }
+        return;
+    }
+    let old = t.at;
+    let last = u32(t.age / APART);
+    // It outruns its front a little, weaves, keeps to the land, and may go round once.
+    let runs: uniform f32 = w.pace / max(w.scale, 1.0e-6) * 1.15;
+    let goes = runs * (0.85 + 0.3 * t.chance);
+    let round = select(t.curls > 0.0, (t.age - t.curls) * (1.0 / TURN), -1.0);
+    let a = select(round > 0.0 && round < 1.0, round * 6.2831853, 0.0);
+    let side = f32x3(-way.z, 0.0, way.x);
+    let weaves = goes
+        * (0.32 * sin(t.age * 2.3 + t.chance * 20.0) + 0.17 * sin(t.age * 5.3 + t.chance * 9.0));
+    let swoops = goes * 0.17 * sin(t.age * 3.7 + t.chance * 31.0);
+    let height = over_ground(f, slots, heights, t.at) + t.over;
+    let climbs = (clamp((height - t.at.y) * 1.6, -0.45 * goes, 0.45 * goes) + swoops)
+        * select(a == 0.0, 1.0, 0.0);
+    // (it is carried on as it goes round: a curl, no ring)
+    let on = goes * (0.35 + 0.65 * cos(a));
+    let up = goes * 0.65 * sin(a) + climbs;
+    t.at += (way * on + f32x3(0.0, up, 0.0) + side * weaves) * f.dt;
+    t.age += f.dt;
+    let now = u32(t.age / APART);
+    for (n in 1..u32(4))
+    {
+        let at = last + n;
+        if (at <= now)
+        {
+            let part = clamp((f32(at) * APART - (t.age - f.dt)) / max(f.dt, 1.0e-5), 0.0, 1.0);
+            scatter(points, i * POINTS + at % POINTS, f32x4(old + (t.at - old) * part, 0.0));
+        }
+    }
+    t.life = select(t.age > t.life || length(t.at - f.eye) > ENDS, 0.0, t.life);
+    scatter(trails, i, t);
+}
+
+const TURN: f32 = 0.6;   // seconds to go round
+
+spmd fn over_ground(
+    f: uniform *const Frame,
+    slots: uniform []const u32,
+    heights: uniform []const u16,
+    p: varying f32x3,
+) -> varying f32
+{
+    if (f.has_ground == 0) { return f.eye.y - 1.7; }
+    return ground_at(&f.grid, slots, heights, p.xz);
+}
