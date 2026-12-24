@@ -229,8 +229,9 @@ under an asset root is saved, and from **Rebuild** in the **Shaders** panel. Any
 working build reloads it within a second. A build that fails, or a library over its
 budgets, leaves the loaded one running. The **Shaders** panel (a tab beside **Details**,
 or **Window** > **Shaders**) shows the library's build, each domain's slots against its
-budget and hard maximum, the pipelines materials cost now and at full budgets, every
-definition, and the build's errors with their file and line. **File** > **Open Project in FastIDE** (or the code button left of **Add**) opens the project's folder (the one its `.lproject` is in) in FastIDE; a FastIDE window already on that folder takes it. A scene material's **Surface** in the Inspector (under **Rendering**) picks Standard or one of the library's surface materials, and shows that material's parameters, textures (**Pick** from the project's textures, **Clear**) and **Open in FastIDE**; each change is one undo step, and Play's stop puts them back. An `.lmat`'s **Surface** in the **Details** panel does the same for a file instance (saved with **Save**). The `set_surface_material` command does it for tools (`surface`, `values`, `textures`, `own`). **Render Settings** > **Post Processing** lists the scene's post-process materials, in the order they run: **Add** one of the library's, check or uncheck it, choose where it **Runs** (an HDR one after lighting or before tone mapping, the others after tone mapping or before UI, after anti-aliasing), **Up**, **Down** or **Remove** it, and edit its parameters (each change one undo step). At most 8, 4 at each point. **Open in FastIDE** (beside a fog volume's **Material**, and **Open** per definition in the **Shaders** panel) opens the material's parameter struct, and **Open library in FastIDE** its `lane_materials`, in FastIDE with the library's project as the window's folder. Scenes save a volume's
+budget and hard maximum, pipeline costs and build errors with file and line.
+
+**Materials**, next to **Content**, lists the project's definitions by domain and its material files. Search by name, open a definition in FastIDE or select a file to edit it in **Details**. **File** > **Open Project in FastIDE** (or the code button left of **Add**) opens the project's folder (the one its `.lproject` is in) in FastIDE; a FastIDE window already on that folder takes it. A scene material's **Surface** in the Inspector (under **Rendering**) picks Standard or one of the library's surface materials, and shows that material's parameters, textures (**Pick** from the project's textures, **Clear**) and **Open in FastIDE**; each change is one undo step, and Play's stop puts them back. An `.lmat`'s **Surface** in the **Details** panel does the same for a file instance (saved with **Save**). The `set_surface_material` command does it for tools (`surface`, `values`, `textures`, `own`). **Materials** > **Post processing** lists the scene's post-process materials, in the order they run: **Add** one of the library's, check or uncheck it, choose where it **Runs** (an HDR one after lighting or before tone mapping, the others after tone mapping or before UI, after anti-aliasing), **Up**, **Down** or **Remove** it, and edit its parameters (each change one undo step). At most 8, 4 at each point. **Open in FastIDE** (beside a fog volume's **Material**, and **Open** per definition in the **Materials** panel) opens the material's parameter struct, and **Open library in FastIDE** its `lane_materials`, in FastIDE with the library's project as the window's folder. Scenes save a volume's
 material by name, its parameters by name and as bytes. A volume whose material the
 library lacks is kept, and not drawn.
 
@@ -250,14 +251,14 @@ Lights are in real units: a point or spot light in lumens or candela, a sun in l
 
 ### Terrain
 
-**Render Settings** > **Terrain** makes a terrain for the scene, or opens a `.lterrain` file. The
+The **Terrain** tab beside **Content** makes a terrain for the scene, or opens a `.lterrain` file. The
 scene then stands on it: new entities and dropped assets land on the ground, and Play walks on it.
 
 - **Shape** holds the land's numbers: seed, hills, mountains, cliffs, a level meadow. A change
   shapes the whole land again; what was sculpted goes, paint stays.
 - **Brush** sculpts (raise, lower, smooth, flatten, noise) and paints (a material, erase, holes)
   where the pointer drags in the view. `Esc` puts the brush away. A stroke is one undo step.
-- **Materials** lists up to 31 layers, each a material of the project with its rule: slopes and
+- **Materials** > **Ground materials** lists up to 31 layers, each a material of the project with its rule: slopes and
   heights it likes, noise, and how much it wants its places against the others.
 - **Trees and plants** lists sets of models of the project with their rule: spacing, slopes, heights, patches,
   the ground materials they grow on; each model with its share, sizes and leaf colors. **Old and young**, **Lower rim** and a model's
