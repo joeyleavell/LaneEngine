@@ -1,0 +1,343 @@
+// eng.cloth.stage: the cloth of a scene (eng.scene's Cloth), on the renderer.
+//
+//     stage.follow(&s, w, r);   // between frames, each frame: a net for each mesh that is cloth
+//     stage.show(&s, w, r);     // within a frame, after scene.sync_render
+//
+// A net is made once for a mesh and what holds it, from the mesh as the renderer has it, so it
+// needs no file; entities that share both share the net. A flag then draws a mesh row of its own.
+// Clothes have one already: the skeleton's. What they keep out of are the parts of the body that
+// the skeleton has (eng.ragdoll's idea of a person).
+
+import std.bits;
+import std.mem;
+import eng.anim;
+import eng.cloth;
+import eng.ragdoll;
+import eng.render;
+import eng.render.data;
+import eng.render.shaders.cloth as shaders;
+import eng.scene;
+import eng.world;
+
+const MAX_NETS: u32 = render.MAX_CLOTH_PATTERNS;
+const MAX_FLAGS: u32 = 512;   // with a mesh row of their own
+const THIN: f32 = 0.012;      // meters: a lining this close to its cloth moves as one with it
+
+struct Net
+{
+    arena: mem.Arena,
+    used: bool,
+    wanted: bool,
+    mesh: u32,   // loaded
+    hold: cloth.Hold,
+    held: f32,
+    map: u32,    // its texture, bindless; 0: none
+    pattern: cloth.Pattern,
+    ok: bool,
+    row: u32,    // its number on the renderer
+    why: []const u8,
+}
+
+struct Flag
+{
+    entity: scene.Entity,
+    loaded: u32,
+    row: u32,
+}
+
+struct Wearer
+{
+    entity: scene.Entity,
+    model: u32,
+    scale: f32,
+    count: u32,
+    body: [shaders.MAX_BODIES]shaders.Body,
+}
+
+pub struct Stage
+{
+    nets: [MAX_NETS]Net,
+    flags: [MAX_FLAGS]Flag,
+    flag_count: u32,
+    wearers: [16]Wearer,
+    next_wearer: u32,
+    shown: u32,   // put into the last frame
+}
+
+pub fn make(arena: *mem.Arena) -> *Stage
+{
+    let s = &mem.alloc(arena, Stage, 1)[0];
+    for (i in 0..MAX_NETS) { s.nets[i].used = false; }
+    for (i in 0..len(s.wearers)) { s.wearers[i] = { model = scene.NONE, .. }; }
+    s.flag_count = 0;
+    s.next_wearer = 0;
+    s.shown = 0;
+    return s;
+}
+
+fn find(s: *const Stage, mesh: u32, c: *const scene.Cloth, map: u32) -> u32
+{
+    for (i in 0..MAX_NETS)
+    {
+        let n = &s.nets[i];
+        if (n.used && n.mesh == mesh && n.hold == c.hold && n.held == c.held && n.map == map)
+        {
+            return i;
+        }
+    }
+    return MAX_NETS;
+}
+
+fn map_of(w: *const scene.World, c: *const scene.Cloth) -> u32
+{
+    if (c.map == scene.NONE) { return 0; }
+    return w.assets[c.map].image;   // (0 until it is loaded)
+}
+
+// Why e's cloth does not move, or "".
+pub fn problem(s: *const Stage, w: *const scene.World, e: scene.Entity) -> []const u8
+{
+    if (!scene.has_cloth_of(w, e)) { return ""; }
+    let c = scene.cloth_of(w, e);
+    let mesh = scene.loaded_mesh(w, e);
+    if (mesh == scene.NONE) { return "It has no mesh"; }
+    let i = find(s, mesh, &c, map_of(w, &c));
+    if (i == MAX_NETS || s.nets[i].ok) { return ""; }
+    return s.nets[i].why;
+}
+
+fn let_go(n: *Net)
+{
+    if (!n.used) { return; }
+    mem.arena_release(&n.arena);
+    n.used = false;
+    n.ok = false;
+}
+
+// The renderer's scene is another one, or empty: every row is gone.
+pub fn drop(s: *Stage, r: *render.Renderer)
+{
+    for (i in 0..MAX_NETS) { let_go(&s.nets[i]); }
+    render.set_cloth_patterns(r, []);
+    s.flag_count = 0;
+    for (i in 0..len(s.wearers)) { s.wearers[i].model = scene.NONE; }
+}
+
+fn read(n: *Net, r: *render.Renderer)
+{
+    var scratch = mem.arena_reserve(1 << 28);
+    defer mem.arena_release(&scratch);
+    n.ok = false;
+    let (source, good) = render.read_mesh(r, &scratch, n.mesh, n.map);
+    if (!good) { n.why = "Its mesh cannot be read"; return; }
+    let (p, why) = cloth.make(
+        &n.arena,
+        &scratch,
+        &source,
+        { hold = n.hold, held = n.held, thin = THIN, .. },
+    );
+    n.why = why;
+    n.pattern = p;
+    n.ok = len(why) == 0;
+}
+
+// Between frames: nets for what is new, which waits for the GPU. True when anything was.
+pub fn follow(s: *Stage, w: *const scene.World, r: *render.Renderer) -> bool
+{
+    if (scene.cloth_count(w) == 0) { return false; }
+    var new = false;
+    for (i in 0..MAX_NETS) { s.nets[i].wanted = false; }
+    for (pass in 0..u32(2))
+    {
+        var it = bits.iter(&w.has_cloth);
+        while (bits.next(&it))
+        {
+            let e = scene.entity_at(w, it.index);
+            let mesh = scene.loaded_mesh(w, e);
+            if (mesh == scene.NONE) { continue; }
+            let c = scene.cloth_of(w, e);
+            let map = map_of(w, &c);
+            var i = find(s, mesh, &c, map);
+            // (first those that are there, so that what nobody wants any more makes room)
+            if (i < MAX_NETS) { s.nets[i].wanted = true; continue; }
+            if (pass == 0) { continue; }
+            for (k in 0..MAX_NETS)
+            {
+                if (!s.nets[k].used || !s.nets[k].wanted) { i = k; break; }
+            }
+            if (i == MAX_NETS) { continue; }
+            let n = &s.nets[i];
+            let_go(n);
+            n.arena = mem.arena_reserve(16 << 20);
+            n.used = true;
+            n.wanted = true;
+            n.mesh = mesh;
+            n.hold = c.hold;
+            n.held = c.held;
+            n.map = map;
+            read(n, r);
+            new = true;
+        }
+    }
+    if (!new) { return false; }
+    var list: [64]cloth.Pattern = undefined;
+    var count: u32 = 0;
+    for (i in 0..MAX_NETS)
+    {
+        let n = &s.nets[i];
+        if (!n.used || !n.ok) { continue; }
+        list[count] = n.pattern;
+        n.row = count;
+        count += 1;
+    }
+    if (!render.set_cloth_patterns(r, list[0..count]))
+    {
+        for (i in 0..MAX_NETS)
+        {
+            if (s.nets[i].ok) { s.nets[i].ok = false; s.nets[i].why = "No room for it"; }
+        }
+    }
+    return true;
+}
+
+// Flags whose entity is gone, is no cloth any more, or has another mesh give their row back.
+fn sweep(s: *Stage, w: *scene.World, r: *render.Renderer)
+{
+    var kept: u32 = 0;
+    for (i in 0..s.flag_count)
+    {
+        let f = s.flags[i];
+        let same = scene.has_cloth_of(w, f.entity)
+            && scene.loaded_mesh(w, f.entity) == f.loaded
+            && w.cloth_row[f.entity.index] == f.row;
+        if (same) { s.flags[kept] = f; kept += 1; continue; }
+        if (scene.is_alive(w, f.entity) && w.cloth_row[f.entity.index] == f.row)
+        {
+            scene.draw_instance(w, f.entity, scene.NONE, scene.NONE);
+        }
+        render.remove_skinned(r, f.row);
+    }
+    s.flag_count = kept;
+}
+
+fn wearer_of(s: *Stage, w: *const scene.World, e: scene.Entity) -> *Wearer
+{
+    let (k, ok) = scene.skeleton_of(w, e);
+    let scale = scene.world_transform(w, e).scale;
+    for (i in 0..len(s.wearers))
+    {
+        let q = &s.wearers[i];
+        if (scene.same(q.entity, e) && q.model == k.model && q.scale == scale) { return q; }
+    }
+    let q = &s.wearers[s.next_wearer];
+    s.next_wearer = (s.next_wearer + 1) % trunc(u32, len(s.wearers));
+    q.entity = e;
+    q.model = k.model;
+    q.scale = scale;
+    q.count = 0;
+    if (!ok) { return q; }
+    let o = ragdoll.Options{ scale = anim.largest_scale(k.place) * scale, .. };
+    let (f, made) = ragdoll.make_form(k.lib, k.model, k.skin, &o);
+    if (!made) { return q; }
+    for (i in 0..f.count)
+    {
+        if (q.count == shaders.MAX_BODIES) { break; }
+        let role = f.parts[i].role;
+        if (role == .hand || role == .foot) { continue; }
+        q.body[q.count] = body_of(&f.parts[i]);
+        q.count += 1;
+    }
+    return q;
+}
+
+// A body part as a capsule along its longest side, in its joint's axes.
+fn body_of(p: *const ragdoll.Part) -> shaders.Body
+{
+    let s = &p.shape;
+    var along = f32x3(0.0, 1.0, 0.0);
+    var long = s.half.y;
+    var radius = s.radius;
+    if (radius <= 0.0)
+    {
+        var wide = f32x2(s.half.x, s.half.z);
+        if (s.half.x > long) { along = f32x3(1.0, 0.0, 0.0); long = s.half.x; wide = s.half.yz; }
+        if (s.half.z > long) { along = f32x3(0.0, 0.0, 1.0); long = s.half.z; wide = s.half.xy; }
+        radius = (wide.x + wide.y) * 0.5;
+        long = max(long - radius, 0.0);
+    }
+    let way = scene.quat_rotate(p.turn, along) * long;
+    return {
+        a = f32x4(p.offset - way, radius),
+        b = f32x4(p.offset + way, 0.0),
+        joint = p.joint,
+        ..
+    };
+}
+
+// Puts the scene's cloth in the frame that is being made.
+pub fn show(s: *Stage, w: *scene.World, r: *render.Renderer)
+{
+    s.shown = 0;
+    if (scene.cloth_count(w) == 0 && s.flag_count == 0) { return; }
+    sweep(s, w, r);
+    var it = bits.iter_and(&w.has_cloth, &w.world_visible);
+    while (bits.next(&it))
+    {
+        let e = scene.entity_at(w, it.index);
+        let mesh = scene.loaded_mesh(w, e);
+        if (mesh == scene.NONE) { continue; }
+        let c = scene.cloth_of(w, e);
+        let i = find(s, mesh, &c, map_of(w, &c));
+        if (i == MAX_NETS || !s.nets[i].ok) { continue; }
+        let n = &s.nets[i];
+        let on = w.core.rows.render_row[world.row_of(&w.core, e)];
+        if (on == world.NO_ROW) { continue; }
+        let (ball, known) = scene.world_bounds(w, e);
+        if (!known) { continue; }
+        let scale = scene.world_transform(w, e).scale;
+        var p = render.ClothPiece{
+            id = bitcast(u32, e),
+            pattern = n.row,
+            object = w.core.render_first + on,
+            size = ball.w,
+            scale = scale,
+            weight = c.weight,
+            stiff = c.stiff,
+            wind = c.wind,
+            loose = c.loose,
+            wall = c.wall,
+            side = c.hold == .left || c.hold == .right,
+            ..
+        };
+        let worn = scene.clothed_by(w, e);
+        if (worn.row != scene.NONE)
+        {
+            if (worn.pose == scene.NONE) { continue; }
+            p.mesh = worn.row;
+            p.pose = worn.pose;
+            // (a skinned mesh reaches out of its bounds as it moves)
+            p.around = f32x4(ball.xyz, ball.w * 1.3 + c.loose);
+            let q = wearer_of(s, w, worn.who);
+            p.bodies = q.count;
+            p.body = q.body;
+        }
+        else
+        {
+            var row = w.cloth_row[e.index];
+            if (row == scene.NONE || w.cloth_loaded[e.index] != mesh)
+            {
+                if (s.flag_count == MAX_FLAGS) { continue; }
+                let (new, ok) = render.add_flag(r, mesh);
+                if (!ok) { continue; }
+                row = new;
+                s.flags[s.flag_count] = { entity = e, loaded = mesh, row = row };
+                s.flag_count += 1;
+                scene.draw_instance(w, e, mesh, row);
+            }
+            p.mesh = row;
+            p.around = f32x4(ball.xyz, ball.w + n.pattern.reach * scale);
+        }
+        render.put_cloth(r, p);
+        s.shown += 1;
+    }
+}

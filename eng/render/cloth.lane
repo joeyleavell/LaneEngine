@@ -28,6 +28,7 @@ pub struct ClothPiece
     object: u32,   // the row of the object table that draws it
     pose: u32 = NO_POSE,   // clothes: the character's in this frame, from pose()
     around: f32x4,                                        // a ball in the world it stays in, about
+    size: f32 = 0.0,   // the radius of the cloth itself; 0: around's
     scale: f32 = 1.0,                                     // the object's
     weight: f32 = 0.2,   // kilograms a square meter: 0.1 silk, 0.2 a flag, 0.5 a cloak
     stiff: f32 = 0.2,                                     // 0 silk, 1 leather
@@ -80,8 +81,12 @@ struct Cloths
     wakes: gpu.Buffer,
     points: gpu.Buffer,
     upload: gpu.Buffer,
+    frame: gpu.Buffer,         // the frame's part of it, copied to where the GPU reads fast
     hang: gpu.Pipeline,
     drape: gpu.Pipeline,
+    paint: gpu.Pipeline,
+    paints: bool,              // it is made, and
+    smp: u32,                  // its sampler
 }
 
 // What the last frame had: pieces moved at all, and those of them that were simulated.
@@ -100,7 +105,8 @@ pub fn cloth_bytes(r: *const Renderer) -> u64
         + g.binds.size
         + g.wakes.size
         + g.points.size
-        + g.upload.size;
+        + g.upload.size
+        + g.frame.size;
 }
 
 // The patterns that put_cloth names, by place; copied. Before a frame's put_cloth. All cloth begins
@@ -192,6 +198,7 @@ fn release_cloth(r: *Renderer)
     drop(r, &g.wakes);
     drop(r, &g.points);
     drop(r, &g.upload);
+    drop(r, &g.frame);
     g.room = 0;
     for (i in 0..MAX_CLOTHS) { g.slots[i].used = false; }
 }
@@ -226,7 +233,7 @@ fn ensure_cloth(r: *Renderer, count: u32) -> bool
             r.dev,
             {
                 size = CLOTH_SLOT * u64(data.FRAMES),
-                usage = { storage = 1, .. },
+                usage = { copy_src = 1, .. },
                 memory = .upload,
                 name = "cloth upload",
                 ..
@@ -235,6 +242,8 @@ fn ensure_cloth(r: *Renderer, count: u32) -> bool
         if (!ok(r.dev, e, "cloth upload")) { return false; }
         g.upload = upload;
     }
+    let kept = gpu.BufferUsage{ storage = 1, copy_dst = 1, .. };
+    if (!hold(r, &g.frame, size_of(cloth_shaders.Frame), kept, "cloth frame")) { return false; }
     if (g.room < count)
     {
         var room = max(g.room, 16);
@@ -379,7 +388,7 @@ fn write_cloth(r: *Renderer, view: *const data.View)
         let groups = (kind.part.vertices + 63) / 64;
         if (g.groups + groups > cloth_shaders.MAX_GROUPS) { continue; }
         let worn = p.pose != NO_POSE;
-        let size = 2.0 * p.around.w / (far[q] * pixel);
+        let size = 2.0 * select(p.size > 0.0, p.size, p.around.w) / (far[q] * pixel);
         let near = clamp((size - from) / (0.5 * from), 0.0, 1.0);
         // Clothes far away are as they are animated; and so are those whose body stands still.
         if (worn && (near <= 0.0 || mesh.frame != r.frame + 1)) { continue; }
@@ -436,8 +445,40 @@ fn record_cloth(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
     let g = r.skinning.cloths;
     if (g.count == 0) { return; }
     let t = r.tables;
-    let frame_at = cloth_frame(r, s);
     let up = slot_range(r, s);
+    let compute = gpu.Stages{ compute_shader = 1, .. };
+    let any = gpu.Access{ storage_read = 1, storage_write = 1, .. };
+    // Each cloth reads its job many times over, one read after the other: not across the bus.
+    let from = cloth_frame(r, s);
+    let jobs = offset_of(cloth_shaders.Frame, jobs) + u64(g.count) * size_of(cloth_shaders.Job);
+    let groups_at = offset_of(cloth_shaders.Frame, groups);
+    let groups = u64(g.groups) * 4;
+    let before: [1]gpu.MemoryBarrier = [
+        {
+            src_stages = compute,
+            src_access = any,
+            dst_stages = { copy = 1, .. },
+            dst_access = { copy_write = 1, .. },
+        },
+    ];
+    gpu.barrier(r.dev, cmd, before[..], []);
+    gpu.copy_buffer(r.dev, cmd, gpu.range(from, 0, jobs), gpu.range(g.frame, 0, jobs));
+    gpu.copy_buffer(
+        r.dev,
+        cmd,
+        gpu.range(from, groups_at, groups),
+        gpu.range(g.frame, groups_at, groups),
+    );
+    let after: [1]gpu.MemoryBarrier = [
+        {
+            src_stages = { copy = 1, .. },
+            src_access = { copy_write = 1, .. },
+            dst_stages = compute,
+            dst_access = any,
+        },
+    ];
+    gpu.barrier(r.dev, cmd, after[..], []);
+    let frame_at = gpu.range(g.frame, 0, size_of(cloth_shaders.Frame));
     gpu.bind_pipeline(r.dev, cmd, g.hang);
     var push = gpu.push_constants(
         cloth_shaders.hang,
@@ -455,8 +496,6 @@ fn record_cloth(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
     );
     gpu.push(r.dev, cmd, push[..]);
     gpu.dispatch(r.dev, cmd, g.count, 1, 1);
-    let compute = gpu.Stages{ compute_shader = 1, .. };
-    let any = gpu.Access{ storage_read = 1, storage_write = 1, .. };
     let sync: [1]gpu.MemoryBarrier = [
         { src_stages = compute, src_access = any, dst_stages = compute, dst_access = any },
     ];
@@ -476,8 +515,9 @@ fn record_cloth(r: *Renderer, cmd: gpu.CommandBuffer, s: u32)
 }
 
 // The triangles of loaded mesh `mesh`, back from the GPU, for cloth.make. Load time: waits for it.
+// `map`: a texture by bindless index (0: none), whose red says how free each vertex is.
 // False: no such mesh, or lost.
-pub fn read_mesh(r: *Renderer, arena: *mem.Arena, mesh: u32) -> (cloth.Source, bool)
+pub fn read_mesh(r: *Renderer, arena: *mem.Arena, mesh: u32, map: u32) -> (cloth.Source, bool)
 {
     if (mesh >= r.mesh_count || r.skinning.sources[mesh].count == 0) { return ({ .. }, false); }
     let src = r.skinning.sources[mesh];
@@ -490,11 +530,13 @@ pub fn read_mesh(r: *Renderer, arena: *mem.Arena, mesh: u32) -> (cloth.Source, b
     let first = u64(tris.first_index) * 2;
     let skip = (first % 4) / 2;   // (copies are of whole words)
     let index_bytes = align_up((skip + ni) * 2, 4);
+    let paint_at = align_up(index_at + index_bytes, 16);
+    let paint_bytes = select(map != 0, n * 4, u64(0));
     let (back, e) = gpu.create_buffer(
         r.dev,
         {
-            size = index_at + index_bytes,
-            usage = { copy_dst = 1, .. },
+            size = paint_at + paint_bytes,
+            usage = { copy_dst = 1, storage = 1, .. },
             memory = .readback,
             name = "mesh: read",
             ..
@@ -502,7 +544,9 @@ pub fn read_mesh(r: *Renderer, arena: *mem.Arena, mesh: u32) -> (cloth.Source, b
     );
     if (!ok(r.dev, e, "mesh: read")) { return ({ .. }, false); }
     defer gpu.destroy_buffer(r.dev, back);
-    if (!wait(r, r.submitted) || !begin_load(r)) { return ({ .. }, false); }
+    if (!wait(r, r.submitted)) { return ({ .. }, false); }
+    if (map != 0 && !make_paint(r)) { return ({ .. }, false); }
+    if (!begin_load(r)) { return ({ .. }, false); }
     let t = r.tables;
     let v = u64(src.vertex);
     gpu.copy_buffer(
@@ -523,6 +567,21 @@ pub fn read_mesh(r: *Renderer, arena: *mem.Arena, mesh: u32) -> (cloth.Source, b
         gpu.range(t.indices, first - skip * 2, index_bytes),
         gpu.range(back, index_at, index_bytes),
     );
+    if (map != 0)
+    {
+        gpu.bind_pipeline(r.dev, r.load_cmd, r.skinning.cloths.paint);
+        var push = gpu.push_constants(
+            cloth_shaders.paint,
+            t.attrs,
+            src.vertex,
+            src.count,
+            map,
+            r.skinning.cloths.smp,
+            gpu.range(back, paint_at, paint_bytes),
+        );
+        gpu.push(r.dev, r.load_cmd, push[..]);
+        gpu.dispatch(r.dev, r.load_cmd, (src.count + 63) / 64, 1, 1);
+    }
     if (!end_load(r)) { return ({ .. }, false); }
     let places = gpu.values(r.dev, gpu.range(back, 0, attr_at), u32x2);
     let looks = gpu.values(r.dev, gpu.range(back, attr_at, index_at - attr_at), data.VertexAttr);
@@ -532,7 +591,35 @@ pub fn read_mesh(r: *Renderer, arena: *mem.Arena, mesh: u32) -> (cloth.Source, b
     let indices = mem.alloc(arena, u32, ni);
     unpack_mesh(places, looks, src.bounds, positions, normals);
     for (i in 0..ni) { indices[i] = u32(corners[skip + i]); }
-    return ({ positions = positions, normals = normals, indices = indices, .. }, true);
+    let paint = mem.alloc(arena, f32, paint_bytes / 4);
+    if (map != 0)
+    {
+        let read = gpu.values(r.dev, gpu.range(back, paint_at, paint_bytes), f32);
+        for (i in 0..n) { paint[i] = read[i]; }
+    }
+    return ({ positions = positions, normals = normals, indices = indices, paint = paint }, true,);
+}
+
+// What read_mesh samples a map with, the first time there is one.
+fn make_paint(r: *Renderer) -> bool
+{
+    let g = r.skinning.cloths;
+    if (g.paints) { return true; }
+    let (p, made) = hair_kernel(
+        r,
+        gpu.spirv(cloth_shaders.paint),
+        gpu.kernel_info(cloth_shaders.paint),
+    );
+    if (!made) { return false; }
+    let (smp, e) = gpu.create_sampler(
+        r.dev,
+        { wrap_u = .clamp, wrap_v = .clamp, wrap_w = .clamp, .. },
+    );
+    if (!ok(r.dev, e, "cloth map")) { return false; }
+    g.paint = p;
+    g.smp = gpu.sampler_index(smp);
+    g.paints = true;
+    return true;
 }
 
 fn part_of(x: f32) -> f32 { return x - floor(x); }
