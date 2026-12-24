@@ -11,7 +11,7 @@ a mesh and press Make a Flag or Make Clothes in the Inspector's Cloth section. `
 
 | | |
 | --- | --- |
-| Held at | the edge or corners that stay where they are; The body for clothes |
+| Held at | the edge or corners that stay where they are; Top edge, lower corners for a sail; The body for clothes |
 | Held part (%) | how much of it is held, from there. Clothes: down to where they come loose |
 | Stiffness | 0 silk, 1 leather |
 | Weight (g/m2) | 80 silk, 200 a flag, 350 a banner, 500 a cloak |
@@ -25,6 +25,19 @@ a mesh and press Make a Flag or Make Clothes in the Inspector's Cloth section. `
 Any mesh with enough triangles to fold: 20 x 14 squares do for a flag. A plain rectangle of two triangles cannot bend. The
 built-in `flag` (1.5 x 1 m, from its pole's edge) and `banner` (1 x 2 m, hanging down from the entity) are ready to
 use with any material. Model it flat, in the entity's space, with its held edge where the pole or the rod is.
+
+## Parts of a larger model
+
+A ship's flags, sails and signal lines can stay in the ship's file. Every mesh of a model is an entity of its own under the model's, and
+that entity can have the component. Give cloth a material of its own, so that it is a mesh of its own.
+
+- One mesh may be many flags. **Pieces that do not touch are each held at their own edge**: a line of signal flags with Held at Top edge
+  hangs flag by flag. All of them have the same settings.
+- A sheet may have its back at the same places, as most tools export one; it is still one cloth.
+- A sail: Held at Top edge, lower corners, with Wall behind on (so it never goes into its mast) and Wind 2, as the wind before a wall is weaker.
+- One net has 600 beads at most, for all pieces of a mesh together.
+
+`samples/cloth/data/mast.glb` is such a model (`make.py` writes it). In a scene file: `"cloth": { "held_at": "sail", "wall": true, "wind": 2 }`.
 
 ## Clothes
 
