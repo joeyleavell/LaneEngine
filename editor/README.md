@@ -130,7 +130,7 @@ any entity; spots and suns shine along their entity's local -Y, so the Rotate
 gizmo aims them. With two suns, the first in the hierarchy lights the scene
 (the other's icon is dim). The Render Settings panel (a tab behind the
 Inspector; Window menu) edits the scene's environment: the sun used when there is
-no directional light, sky and ambient colors, exposure, fog, shadows, reflections and
+no directional light, sky and ambient colors, exposure, fog, shadows, reflections, wind, the season and
 the rest of the look. What only costs frame time is in the **Quality** menu (below). All of it is saved in the `.lscene` (see
 `eng/scene/README.md`) and undoable.
 

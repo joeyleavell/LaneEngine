@@ -109,7 +109,9 @@ in step.
   `get_terrain`, whose `points` answer the ground's height, slope and material: place things with
   it. With `radius` they list the trees around them too. `raycast` hits the terrain and trunks
   (`"terrain": true, "plant": "wood/oak"`). A wood is one call: `set_terrain {"plants": [{"name", "spacing",
-  "on", "kinds": [{"model", "tints"}]}]}`. A stream is too:
+  "on", "kinds": [{"model", "tints"}]}]}`. `season_tints`, `season_leaves`, `season_from`, a grass's `season_tip` and a
+  layer's `season_layer` say how it is at a season of 1; `set_environment` with `season_outside`, or `season_inside`,
+  `season_center` and `season_radius`, brings that season. A stream is too:
   `set_terrain {"rivers": [{"name": "brook", "bed": 4, "points": [[x, z, width], ...]}]}` lies on the ground and
   digs its bed; with `[x, y, z, width]` you give the surface's height. `still` holds bays and ponds;
   `color`, `clear`, `ripple` and `foam` say how water looks, and `swell` gives still water long waves that lift boats,

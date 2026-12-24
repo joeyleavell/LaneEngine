@@ -457,6 +457,7 @@ written with `std.str.Builder`:
     "sun_toward": [0.37, 0.74, 0.56], "sun_color": [1.0, 0.97, 0.92], "sun_intensity": 2.7,
     "sky": [0.463, 0.51, 0.584], "ambient": [1, 1, 1], "ambient_intensity": 1.0,
     "wind": 4, "wind_from": 250, "wind_gusts": 0.6,
+    "season_center": [0, 0], "season_radius": 0, "season_soft": 4, "season_inside": 0, "season_outside": 0,
     "exposure_mode": "manual", "ev100": -0.263034, "exposure_compensation": 0.0,
     "f_stop": 2.8, "shutter": 0.0166667, "iso": 100, "sensor_height": 24, "focus_distance": 10,
     "depth_of_field": false, "max_blur": 0.04, "aperture_blades": 0,

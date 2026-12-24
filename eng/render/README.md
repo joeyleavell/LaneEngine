@@ -593,6 +593,40 @@ the pictures of twigs are 0.35 MB a shape.
 screen only where voxels bring them. Only the sun shines through leaves. From
 straight below, a far tree shows its side. Turning around a far tree, its leaves trade places between two ways.
 
+### Season
+
+One number at each place, 0 to 1, that plants, grass and the ground go by, so that a wood turns from autumn to
+spring as a game says, all of it or in one circle:
+
+```lane
+l.season_outside = 0.0;                 // everywhere
+l.season_inside = 1.0;                  // and in the circle
+l.season_center = f32x2(x, z);
+l.season_radius = grown;
+l.season_soft = 6.0;
+render.set_lighting(&r, l);             // each frame, if it grows
+```
+
+It lies in the frame's numbers (`data.Season`, `data.season_at`): changing it each frame makes nothing anew, no
+plants, tiles, pictures or maps, and shadows are of the same frame. With `season_soft`, the edge lies inside the radius, so a
+radius of 0 is nowhere. What a season does is said by what stands there, and without that it does nothing:
+
+- **Plants** (`PlantKind`), by the season at their foot. `late`: the leaves' tints at 1. `gone`: the share of its leaves that a
+  plant lacks at 0 and at 1, always the same leaves, with its shadow and the dark inside of its crown; far pictures lose
+  as much and one sees through. `from`: a kind that is there only from a season on, each plant coming up at its own moment.
+- **Grass**, by the season at a blade's root: `late_root` and `late_tip`, as far as `late` says.
+- **Ground** (`GroundLayer.turns`): the layer that a layer is at 1. In between they lie in patches, the higher parts of the
+  new one first, and grass goes and comes blade by blade with it. From afar the ground's mean color goes over.
+- **Surface materials** read it as `SurfaceInput.season`.
+
+There is one circle. Voxels (bounced light), rays, the shade of far woods and what walks or collides know nothing of it: they have
+the land as it is at 0.
+
+**Measured.** `outdoor.exe --bench`, 1440p, RX 7900 XTX, High, medians in ms, the best of three runs. Without a season it costs
+nothing (the ground then has the stage it had). The ground costs 0.02 more in a meadow with a circle or all of it at 1, 0.04 at a forest edge, and
+0.18 where all one sees lies between the two, which reads two materials a sample. Plants cost 0.02 more at most. What
+comes with a season costs as it does anywhere: grass on a wood's floor 0.25.
+
 ### Hair
 
 `render.set_hair_styles(&r, styles)` and each frame `render.put_hair(&r, piece)` put strands on a head

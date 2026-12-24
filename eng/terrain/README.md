@@ -83,6 +83,27 @@ Where a brush set how many there are, the set's map holds for that tile in place
 `valley.tiles/x_z.NAME.density`. Single ones by hand are lines in `valley.placed`: `wood/oak 12.5 -7.25 90 1.2`
 (x, z, degrees, size). Both are written only when there are any.
 
+## Seasons
+
+A scene has a [season](../render/README.md#season), 0 to 1: one everywhere (`season_outside`) and one in a circle
+(`season_inside`), which a game may change every frame. The land says what it is at 1:
+
+```json
+"layers": [{"material": "assets/materials/meadow.lmat", "grass": "meadow"},
+           {"material": "assets/materials/forest.lmat", "season_layer": 0}],
+"grasses": [{"name": "meadow", "season_root": [0.016, 0.04, 0.008], "season_tip": [0.115, 0.25, 0.04]}],
+"plants": [{"name": "wood", "on": [1], "kinds": [
+   {"model": "assets/plants/oak.glb", "tints": [[0.42, 0.29, 0.055]], "season_tints": [[0.12, 0.22, 0.035]],
+    "season_leaves": [0.2, 1.0]},
+   {"model": "assets/plants/daisies.glb", "leaves": "daisy", "season_from": 0.3}]}]
+```
+
+`season_layer` is the layer (by number) whose material and grass a layer has at 1. `season_leaves` is the share of its leaves
+that a plant has at 0 and at 1. `season_from` (over 0) is for what is there only from that season on. (A trunk stands in the way
+at every season: `"solid": false` for those.) A grass's `season`
+(0 to 1; 1 when a season's color is given) says how far it takes those colors on. All of it only changes looks:
+`layer_at` answers the layer the ground is at 0, and a set grows `on` that one.
+
 ## Rivers and still water
 
 `water` of the file are up to 16 rivers and 16 bays, lakes or ponds ([eng.water](../water/README.md)):

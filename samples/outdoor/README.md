@@ -44,6 +44,8 @@ Change them there, in the editor's Render Settings > Terrain, or with the editor
 | `--mist-march` | The near part marched too, not in the froxel fog |
 | `--mist-bench --view K`, `--passes` | One view (0 to 6); the passes that cost more or less with mist |
 | `--wind M` | Meters a second, in place of the sample's 4 |
+| `--season R`, `--season-at x,y,z` | A circle of spring so many meters wide, 12 m ahead of a shot's camera or there |
+| `--season-from R`, `--season-soft M`, `--season-all S` | A shot's circle grows from that radius; its soft edge; the season elsewhere (0 autumn, 1 spring) |
 | `--walkers N` | That many go in rings ahead of the camera, laying the grass down |
 | `--move M` | A shot's camera goes sideways, meters a second |
 | `--ahead M` | The same, forward |
