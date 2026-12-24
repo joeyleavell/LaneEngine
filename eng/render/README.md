@@ -530,6 +530,15 @@ and nothing pops. No blade is thinner than 1.4 pixels, and blades take the groun
 grass's mean color as they get small, or a field would glitter. The terrain has that color too: in its
 far map, and between the blades where they are thinned.
 
+**No glitter in the sun.** From where a blade is 2.8 pixels wide to 0.7 (some 8 to 30 m at 1440p), a pixel shows one of several blades, and
+each had its own normal: white specks against a low sun, others each frame. There a blade takes the normal all of them have together,
+turned to the eye as the side one sees of each is (not the ground's, which made a far meadow a third brighter), and the gloss
+widens to match. It goes by a blade's width in pixels, so it holds at any resolution and field of view.
+Measured in the Outdoor sample at High and Low, 1080p, a slow sideways move under a clear low sun ahead: past the nearest
+blades, pixels that flash for one frame fall by about a third to a half, and the field is up to 5% darker. The pass costs the same
+within the noise (0.32 ms at 1440p). Medium and Ultra are not measured. The moving edges of the blades still flicker: that is
+anti-aliasing's work, not the gloss's.
+
 **Hiding.** Squares and blades are tested against the depth pyramid of this same frame (Occlusion
 culling), after the ground and the objects are drawn, so nothing arrives a frame late.
 
