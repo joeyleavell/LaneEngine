@@ -849,7 +849,15 @@ taps near the middle turn by a random angle at each pixel.
 
 Without a skin material loaded there are no passes and no memory. With one: 16 bytes a pixel.
 
-**What it does not do.** Light does not come through an ear from behind. The bounce light SSGI adds is not spread. The path tracer, custom
+**Through thin skin.** An ear, a nostril or a finger with a light behind it glows red
+([Jimenez et al. 2010](https://www.iryoku.com/translucency/)). A shadow map holds where the light went in, so how thick the
+skin is there (`shadows.sun_thickness`, `local_shadows.local_thickness`); past that thickness the same profile says what is
+left of each color (`shaders/deferred/through.lane`). It is light like the rest, so it is spread too. Only lights that cast shadows
+come through, and only through what casts one. A real ear is 2 to 4 mm thick; a stylized figure's thicker ones want a wider scatter width
+(8 mm for ears of 1 cm). A head at the distance
+of a talk with a lamp behind it costs 0.003 ms more for it (1440p, High).
+
+**What it does not do.** The bounce light SSGI adds is not spread, and does not come through. The path tracer, custom
 surfaces and transparent ones have none.
 
 ### Water
