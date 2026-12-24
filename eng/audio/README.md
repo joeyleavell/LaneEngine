@@ -74,6 +74,24 @@ its text in time) until its shelf is used again. One line sounds at a time, on t
 player, so that one can be cut short without a click. `Group.voice` is its volume, and that of
 sounds of the pool that are speech; nothing ducks it, and it ducks nothing: the game says when.
 
+### Beds
+
+A bed is what a place sounds like all the time: wind, the sea, a full room. It is an `.lmus` file too
+(a loop of a minute or two takes 1 to 2 MB, where the pool of sounds would need 40), and one call says
+how loud it is from now on:
+
+```lane
+audio.set_bed(&a, sea, 0.4, 3.0, 0.0);    // comes in over 3 seconds, from its first bar
+audio.set_bed(&a, sea, 0.2, 0.5, 0.0);    // sounds already: down to 0.2 in half a second
+audio.set_bed(&a, sea, 0.0, 3.0, 0.0);    // goes; { id = 0 }: every bed goes
+```
+
+It may be called every frame (a gust in the wind): a bed that is coming in keeps its pace. `BEDS` (3)
+sound at once, so two can cross over with a third that goes; a fourth takes the place of the softest.
+A crossfade holds its loudness. Beds belong to `Group.sfx`, do not touch the music's time, and nothing
+ducks them: the game gives the volume. `music_state` tells which sound (`bed`) and how loud
+(`bed_level`).
+
 ## Design
 
 - **Voices are a table.** 256 rows, one column per property (sound, generation, group,

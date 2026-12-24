@@ -171,6 +171,13 @@ game.duck_music(s.audio, 0.4, 0.3);                                  // somebody
 let bar = game.music_mark(s.audio, s.title, "bold");                 // for MusicParams.from
 ```
 
+What a place sounds like all the time is a bed, a file of the same kind that loops under everything:
+
+```lane
+s.sea = game.find_music(s.audio, "assets/sfx/sea.lmus");
+game.set_bed(s.audio, s.sea, 0.4, 3.0, 0.0);     // comes in over 3 s; again: a new volume; 0: it goes
+```
+
 Spoken lines are files of the same kind, one a line, read when they are spoken:
 
 ```lane
