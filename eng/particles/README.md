@@ -103,6 +103,8 @@ Leaves, petals, dust and spray that show a gust in the air as the grass shows it
   at the other side, faded out at the rim. One emitter does for a whole valley, and costs the same everywhere.
   `"reach"`: births only so far from the emitter, times its size, thinning over the last quarter. Out of reach it is free.
   Quality's `particle_ambient` scales the births of these layers.
+- `"season"`: `"in"` is born only where the scene's season is (`Lighting.season_inside`: petals in its circle of spring),
+  `"out"` only where it is not.
 - `"tumble"`: turns a meter. The picture is a sheet in the world, not a sprite that faces the camera; it rocks as it
   turns, catches the sun, and takes no `"rotation"`, `"spin"`, `"stretch"` or `"align"`.
 - `"rest"`: where it lands (`"collide"`, on what is flatter than 60 degrees; or `"plane"`, a sea's height) it lies flat
