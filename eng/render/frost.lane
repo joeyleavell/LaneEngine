@@ -1,0 +1,303 @@
+// Frost (README, Frost): blended and transmitting surfaces that blur what is behind them. In
+// frames with a frosted row in the material table, with glass in view and Quality.frost_levels
+// above 0, the glass's count pass also marks the frosted panes (shaders/frost's count.lane), a
+// stack of blurred copies of the picture is made after what is behind the glass
+// (frost_first, frost_down), and the glass's classification gives each covered pixel the
+// frosted background (shaders/oit's classify, shaders/frost's frosted). Otherwise none of it
+// runs and nothing is made.
+import std.gpu;
+import std.mem;
+import eng.render.data;
+import eng.render.frame;
+import eng.render.shaders.oit;
+import eng.render.shaders.frost as frost_shaders;
+
+struct Frost
+{
+    first: gpu.Pipeline,
+    down: gpu.Pipeline,
+    far: gpu.Pipeline,
+    count: gpu.Pipeline,        // the glass's count with the mark
+    count_near: gpu.Pipeline,   // and with the nearest pane's depth (particles)
+    rows: []u8,                 // per material row: 1 frosted
+    frosted: u32,               // rows that are
+    images: bool,
+    failed: bool,
+}
+
+fn make_frost(r: *Renderer, arena: *mem.Arena)
+{
+    r.oit.frost = &mem.alloc(arena, Frost, 1)[0];
+    r.oit.frost.rows = mem.alloc(arena, u8, u64(data.MAX_MATERIALS));
+}
+
+// Material row `row` is now `m`.
+fn note_frost(r: *Renderer, row: u32, m: data.Material)
+{
+    let f = r.oit.frost;
+    if (row >= data.MAX_MATERIALS) { return; }
+    let now = select((u32(m.flags) & data.FROST) != 0, u8(1), u8(0));
+    if (f.rows[row] == now) { return; }
+    if (now == 1) { f.frosted += 1; } else { f.frosted -= 1; }
+    f.rows[row] = now;
+}
+
+fn forget_frost(r: *Renderer)
+{
+    let f = r.oit.frost;
+    for (i in 0..len(f.rows)) { f.rows[i] = 0; }
+    f.frosted = 0;
+}
+
+// The levels this frame makes (0: frost is off).
+fn frost_levels(r: *Renderer, glass: bool, levels: u32) -> u8
+{
+    let f = r.oit.frost;
+    if (!glass || f.frosted == 0 || levels == 0 || f.failed) { return 0; }
+    if (!f.images && !make_frost_images(r)) { return 0; }
+    return trunc(u8, min(levels, frost_shaders.LEVELS));
+}
+
+fn make_frost_pipelines(r: *Renderer) -> bool
+{
+    let f = r.oit.frost;
+    if (f.first.handle != 0) { return true; }
+    let (a, ea) = gpu.create_compute_pipeline(
+        r.dev,
+        { code = gpu.spirv(frost_shaders.first), info = gpu.kernel_info(frost_shaders.first), .. },
+    );
+    if (!ok(r.dev, ea, "frost")) { return false; }
+    let (b, eb) = gpu.create_compute_pipeline(
+        r.dev,
+        { code = gpu.spirv(frost_shaders.down), info = gpu.kernel_info(frost_shaders.down), .. },
+    );
+    if (!ok(r.dev, eb, "frost")) { return false; }
+    let (e, ee) = gpu.create_compute_pipeline(
+        r.dev,
+        { code = gpu.spirv(frost_shaders.far), info = gpu.kernel_info(frost_shaders.far), .. },
+    );
+    if (!ok(r.dev, ee, "frost")) { return false; }
+    f.far = e;
+    let count = gpu.ColorTarget{
+        format = .r8_unorm,
+        blend = true,
+        src_color = .one,
+        dst_color = .one,
+        ..
+    };
+    let mark = gpu.ColorTarget{
+        format = .rgba16_float,
+        blend = true,
+        src_color = .one,
+        dst_color = .one,
+        color_op = .max,
+        src_alpha = .one,
+        dst_alpha = .one,
+        alpha_op = .max,
+        ..
+    };
+    let near = gpu.ColorTarget{
+        format = .r32_float,
+        blend = true,
+        src_color = .one,
+        dst_color = .one,
+        color_op = .max,   // reverse Z: the nearest
+        ..
+    };
+    gpu.check_pipeline(oit.glass_vs, frost_shaders.count_frost_fs);
+    gpu.check_pipeline(oit.glass_vs, frost_shaders.count_near_frost_fs);
+    let two: [2]gpu.ColorTarget = [count, mark];
+    let three: [3]gpu.ColorTarget = [count, near, mark];
+    let (c, ec) = gpu.create_graphics_pipeline(
+        r.dev,
+        {
+            vs = { code = gpu.spirv(oit.glass_vs), entry = gpu.stage_info(oit.glass_vs).name },
+            fs = {
+                code = gpu.spirv(frost_shaders.count_frost_fs),
+                entry = gpu.stage_info(frost_shaders.count_frost_fs).name,
+            },
+            colors = two[..],
+            cull = .none,
+            front_face = .ccw,
+            name = "OIT count and frost",
+            ..
+        },
+    );
+    if (!ok(r.dev, ec, "OIT count and frost")) { return false; }
+    let (d, ed) = gpu.create_graphics_pipeline(
+        r.dev,
+        {
+            vs = { code = gpu.spirv(oit.glass_vs), entry = gpu.stage_info(oit.glass_vs).name },
+            fs = {
+                code = gpu.spirv(frost_shaders.count_near_frost_fs),
+                entry = gpu.stage_info(frost_shaders.count_near_frost_fs).name,
+            },
+            colors = three[..],
+            cull = .none,
+            front_face = .ccw,
+            name = "OIT count, depth and frost",
+            ..
+        },
+    );
+    if (!ok(r.dev, ed, "OIT count, depth and frost")) { return false; }
+    f.first = a;
+    f.down = b;
+    f.count = c;
+    f.count_near = d;
+    return true;
+}
+
+fn make_frost_images(r: *Renderer) -> bool
+{
+    let f = r.oit.frost;
+    f.failed = true;
+    if (!make_frost_pipelines(r)) { return false; }
+    let (mark, em) = gpu.create_image(
+        r.dev,
+        {
+            format = .rgba16_float,
+            width = r.width,
+            height = r.height,
+            usage = { sampled = 1, color_target = 1, .. },
+            name = "frost mark",
+            ..
+        },
+    );
+    if (!ok(r.dev, em, "frost mark")) { return false; }
+    r.targets[bitcast(u8, frame.Res.frost_mark)] = mark;
+    r.image_layout[bitcast(u8, frame.Res.frost_mark)] = .discard;
+    let size = u32x2(r.width, r.height);
+    for (k in 0..frost_shaders.LEVELS)
+    {
+        let s = frost_size(size, k);
+        let (image, e) = gpu.create_image(
+            r.dev,
+            {
+                format = .rgba16_float,
+                width = s.x,
+                height = s.y,
+                usage = { sampled = 1, storage = 1, .. },
+                name = "frost",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "frost"))
+        {
+            for (i in 0..k) { gpu.destroy_image(r.dev, target(r, frame.FROST_LEVELS[i])); }
+            gpu.destroy_image(r.dev, mark);
+            return false;
+        }
+        r.targets[bitcast(u8, frame.FROST_LEVELS[k])] = image;
+        r.image_layout[bitcast(u8, frame.FROST_LEVELS[k])] = .discard;
+    }
+    let eighth = (size + 7) / 8;
+    let (far, ef) = gpu.create_image(
+        r.dev,
+        {
+            format = .r16_float,   // (R32F need not filter linearly)
+            width = eighth.x,
+            height = eighth.y,
+            usage = { sampled = 1, storage = 1, .. },
+            name = "frost depth",
+            ..
+        },
+    );
+    if (!ok(r.dev, ef, "frost depth"))
+    {
+        for (i in 0..frost_shaders.LEVELS)
+        {
+            gpu.destroy_image(r.dev, target(r, frame.FROST_LEVELS[i]));
+        }
+        gpu.destroy_image(r.dev, mark);
+        return false;
+    }
+    r.targets[bitcast(u8, frame.Res.frost_far)] = far;
+    r.image_layout[bitcast(u8, frame.Res.frost_far)] = .discard;
+    f.images = true;
+    f.failed = false;
+    return true;
+}
+
+fn release_frost(r: *Renderer)
+{
+    let f = r.oit.frost;
+    if (f.failed && f.first.handle != 0) { f.failed = false; }
+    if (!f.images) { return; }
+    gpu.destroy_image(r.dev, target(r, .frost_mark));
+    gpu.destroy_image(r.dev, target(r, .frost_far));
+    for (k in 0..frost_shaders.LEVELS)
+    {
+        gpu.destroy_image(r.dev, target(r, frame.FROST_LEVELS[k]));
+    }
+    f.images = false;
+}
+
+// Level k's size for a picture of `size` (shaders/frost's level_size).
+fn frost_size(size: u32x2, k: u32) -> u32x2
+{
+    let d = u32(1) << (k + 1);
+    return max((size + (d - 1)) / d, u32x2(1));
+}
+
+fn record_frost_first(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    gpu.bind_pipeline(r.dev, cmd, r.oit.frost.first);
+    var push = gpu.push_constants(
+        frost_shaders.first,
+        u32x2(r.width, r.height),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .hdr))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .frost_mark))),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .frost_0))),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    let s = frost_size(u32x2(r.width, r.height), 0);
+    gpu.dispatch(r.dev, cmd, (s.x + 7) / 8, (s.y + 7) / 8, 1);
+}
+
+fn record_frost_far(r: *Renderer, cmd: gpu.CommandBuffer)
+{
+    gpu.bind_pipeline(r.dev, cmd, r.oit.frost.far);
+    var push = gpu.push_constants(
+        frost_shaders.far,
+        u32x2(r.width, r.height),
+        r.up.lighting.camera.w,
+        bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, .frost_mark))),
+        bitcast(rwtex2d<f32>, gpu.texture(target(r, .frost_far))),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    let e = (u32x2(r.width, r.height) + 7) / 8;
+    gpu.dispatch(r.dev, cmd, (e.x + 7) / 8, (e.y + 7) / 8, 1);
+}
+
+fn record_frost_down(r: *Renderer, cmd: gpu.CommandBuffer, k: u32)
+{
+    gpu.bind_pipeline(r.dev, cmd, r.oit.frost.down);
+    let s = frost_size(u32x2(r.width, r.height), k);
+    var push = gpu.push_constants(
+        frost_shaders.down,
+        s,
+        bitcast(tex2d<f32x4>, gpu.texture(target(r, frame.FROST_LEVELS[k - 1]))),
+        bitcast(sampler, r.linear_clamp),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, frame.FROST_LEVELS[k]))),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, (s.x + 7) / 8, (s.y + 7) / 8, 1);
+}
+
+// The stack the glass's classification reads (count 0: none in this frame).
+fn frost_stack(r: *Renderer) -> frost_shaders.Stack
+{
+    let n = u32(r.graph_cfg.frost);
+    var h: [6]u32 = [0, 0, 0, 0, 0, 0];
+    for (k in 0..n) { h[k] = gpu.texture(target(r, frame.FROST_LEVELS[k])); }
+    var far: u32 = 0;
+    if (n > 0) { far = gpu.texture(target(r, .frost_far)); }
+    return { a = u32x4(h[0], h[1], h[2], h[3]), b = u32x2(h[4], h[5]), count = n, far = far };
+}
+
+fn frost_mark_handle(r: *Renderer) -> u32
+{
+    if (r.graph_cfg.frost == 0) { return 0; }
+    return gpu.texture(target(r, .frost_mark));
+}

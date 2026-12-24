@@ -1,0 +1,149 @@
+import std.mem;
+import std.cpu;
+import std.gpu;
+import eng.render.data;
+
+// Level k's size for 64 x 16 (frost.lane's frost_size)
+fn sized(k: u32) -> u32x2
+{
+    let d = u32(1) << (k + 1);
+    return max((u32x2(64, 16) + (d - 1)) / d, u32x2(1));
+}
+
+// A 64 x 16 picture: a dim background, all behind a frosted pane, except a bright bar in front
+// of the pane (not covered) at x 30 to 33. Then the stack, as the frame makes it.
+fn make(pool: *cpu.Pool, hdr: tex2d<f32x4>, mark: tex2d<f32x4>, levels: [6]tex2d<f32x4>)
+{
+    let size = u32x2(64, 16);
+    for (y in u32(0)..16)
+    {
+        for (x in u32(0)..64)
+        {
+            let bar = x >= 30 && x < 34;
+            store(
+                bitcast(rwtex2d<f32x4>, hdr),
+                u32x2(x, y),
+                select(bar, f32x4(50.0, 50.0, 50.0, 1.0), f32x4(0.2, 0.3, 0.4, 1.0)),
+            );
+            store(
+                bitcast(rwtex2d<f32x4>, mark),
+                u32x2(x, y),
+                select(bar, f32x4(0.0), f32x4(1.0, 1.0, 1.0, 0.0)),
+            );
+        }
+    }
+    cpu.dispatch(
+        pool,
+        first,
+        u32x2(32 * 8, 8),
+        size,
+        hdr,
+        mark,
+        bitcast(rwtex2d<f32x4>, levels[0]),
+    );
+    let smp = gpu.sampler(.linear, .clamp);
+    for (k in u32(1)..6)
+    {
+        let s = sized(k);
+        cpu.dispatch(
+            pool,
+            down,
+            u32x2(((s.x + 7) / 8) * 64, (s.y + 7) / 8),
+            s,
+            levels[k - 1],
+            smp,
+            bitcast(rwtex2d<f32x4>, levels[k]),
+        );
+    }
+}
+
+// blurred at pixel `at[i]` with width `radius[i]`, into out[i]
+kernel probe(
+    stack: Stack,
+    smp: sampler,
+    size: u32x2,
+    at: []const u32x2,
+    radius: []const f32,
+    out: []f32x4,
+) grid(1) group(64)
+{
+    let i = group_id.x * 64 + local_id.x;
+    if (i < len(radius))
+    {
+        let p = gather(at, i);
+        scatter(
+            out,
+            i,
+            f32x4(blurred(stack, smp, size, p, f32x3(0.2, 0.3, 0.4), gather(radius, i)), 0.0),
+        );
+    }
+}
+
+test "the stack leaves out what is in front of the pane, and its levels blend smoothly"
+{
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    let hdr = gpu.texture2d(f32x4, 64, 16);
+    let mark = gpu.texture2d(f32x4, 64, 16);
+    var levels: [6]tex2d<f32x4> = undefined;
+    for (k in u32(0)..6)
+    {
+        let s = sized(k);
+        levels[k] = gpu.texture2d(f32x4, s.x, s.y);
+    }
+    make(&pool, hdr, mark, levels);
+    var stack = Stack{ count = 6, .. };
+    stack.a = u32x4(
+        bitcast(u32, levels[0]),
+        bitcast(u32, levels[1]),
+        bitcast(u32, levels[2]),
+        bitcast(u32, levels[3]),
+    );
+    stack.b = u32x2(bitcast(u32, levels[4]), bitcast(u32, levels[5]));
+    let smp = gpu.sampler(.linear, .clamp);
+    // 0..5: beside the bar, 2 to 64 pixels wide; 6: under 2 pixels; 7..46: widths in steps of 0.5
+    let n: u64 = 47;
+    let at = mem.alloc(&arena, u32x2, n);
+    let radius = mem.alloc(&arena, f32, n);
+    let out = mem.alloc(&arena, f32x4, n);
+    for (r in 0..6)
+    {
+        at[r] = u32x2(28, 8);
+        radius[r] = f32(u32(1) << trunc(u32, r)) * 2.0;
+    }
+    at[6] = u32x2(10, 8);
+    radius[6] = 0.4;
+    for (i in 7..n)
+    {
+        at[i] = u32x2(10, 8);
+        radius[i] = 1.0 + f32(i - 7) * 0.5;
+    }
+    cpu.dispatch(&pool, probe, u32(64), stack, smp, u32x2(64, 16), at, radius, out);
+    // beside the bar, blurred wide: still the background (the bar weighs almost nothing)
+    for (r in 0..6) { expect(abs(out[r].x - 0.2) < 0.03 && abs(out[r].z - 0.4) < 0.03); }
+    // under 2 pixels it is the sharp picture, and from one width to the next it changes little
+    expect(out[6].x == 0.2);
+    for (i in 8..n) { expect(abs(out[i].x - out[i - 1].x) < 0.01); }
+}
+
+kernel probe_far(far: tex2d<f32>, size: u32x2, xs: []const f32, out: []f32) grid(1) group(64)
+{
+    let i = group_id.x * 64 + local_id.x;
+    if (i < len(xs)) { scatter(out, i, smooth_far(far, size, f32x2(gather(xs, i), 4.0))); }
+}
+
+test "the neighbourhood depth is interpolated between its texels"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    let far = gpu.texture2d(f32, 4, 1);
+    // a ramp: the B-spline reproduces it exactly away from the ends
+    for (x in u32(0)..4) { store(bitcast(rwtex2d<f32>, far), u32x2(x, 0), f32(x) * 8.0); }
+    let xs = mem.alloc(&arena, f32, 8);
+    let out = mem.alloc(&arena, f32, 8);
+    for (i in 0..8) { xs[i] = 12.0 + f32(i) * 1.0; }   // texel 1's center to texel 2's
+    cpu.dispatch(&pool, probe_far, u32(64), far, u32x2(32, 8), xs, out);
+    for (i in 0..8) { expect(abs(out[i] - (xs[i] - 4.0)) < 0.01); }
+}

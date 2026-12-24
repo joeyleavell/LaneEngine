@@ -1,0 +1,298 @@
+// Frost: blended materials that blur what is behind them (eng/render/README.md, Frost).
+//
+// One stack of blurred copies of the lit picture is made in frames with a frosted material:
+// after everything solid, the sky, the fog and the particles behind the glass, before the
+// glass is shaded. Level 0 is half the size, each next one half of that. A texel holds its
+// colors premultiplied by a weight, and the weight: a pixel behind a frosted pane (the count
+// pass's `mark`) weighs 1, any other almost nothing, so what stands in front of a pane (an
+// arm before the cape) does not smear into the blur seen through it.
+//
+// The glass's classification (shaders/oit's classify) reads it where a frosted pane covers a
+// pixel: a blur as wide as the scattering seen over the gap between the pane and what is
+// behind it, between two levels, mixed with the sharp picture by the pane's share.
+import eng.render.data;
+import eng.render.shaders.common;
+
+pub const LEVELS: u32 = 6;       // half size to 1/64
+const ELSEWHERE: f32 = 1.0e-3;   // the weight of a pixel no frosted pane covers
+// Frost 1's spread of light behind the pane, in radians: the blur's width is this times the
+// pane's frost and the gap over the distance (scattering seen from the camera)
+pub const SPREAD: f32 = 0.06;
+// how much of the far scene's wider blur spills over a near thing in front of it
+pub const SPILL: f32 = 0.4;
+
+// The stack's levels' image handles, and how many were made (Quality.frost_levels; 0: off).
+pub struct Stack
+{
+    a: u32x4,   // levels 0 to 3
+    b: u32x2,   // 4 and 5
+    count: u32,
+    far: u32,   // the mean depth behind the panes, an eighth of the size (far)
+}
+
+spmd fn handle(stack: uniform Stack, k: varying u32) -> varying u32
+{
+    var h = select(k == 0, stack.a.x, stack.a.y);
+    h = select(k == 2, stack.a.z, h);
+    h = select(k == 3, stack.a.w, h);
+    h = select(k == 4, stack.b.x, h);
+    return select(k == 5, stack.b.y, h);
+}
+
+// Level 0 from the full picture: each texel the weighted mean of its 2 x 2 pixels.
+pub kernel first(
+    size: u32x2,   // the full picture's
+    hdr: tex2d<f32x4>,
+    // the count pass's: frost, blurred share, farthest frosted pane's view depth
+    mark: tex2d<f32x4>,
+    out: rwtex2d<f32x4>,   // (size + 1) / 2
+) grid(2) group(64, 1)
+{
+    let q = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    let half = (size + 1) / 2;
+    if (q.x < half.x && q.y < half.y)
+    {
+        var sum = f32x4(0.0);
+        for (k in u32(0)..4)
+        {
+            let p = min(q * 2 + u32x2(k & 1, k >> 1), size - 1);
+            let w = select(load(mark, p).x > 0.0, 1.0, ELSEWHERE);
+            sum += f32x4(load(hdr, p).xyz * w, w);
+        }
+        store(out, q, sum * 0.25);
+    }
+}
+
+// The next level, half the size: the dual filter's 4 + 4 taps (premultiplied, so linear
+// filtering keeps the weights).
+pub kernel down(
+    size: u32x2,                                         // this level's
+    src: tex2d<f32x4>,                                   // the level before, twice the size
+    smp: sampler,
+    out: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let q = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    if (q.x < size.x && q.y < size.y)
+    {
+        let uv = (f32x2(f32(q.x), f32(q.y)) + 0.5) / f32x2(f32(size.x), f32(size.y));
+        let d = 0.5 / f32x2(f32(size.x), f32(size.y));   // a texel of the level before
+        var sum = sample_lod(src, smp, uv, 0.0) * 4.0;
+        sum += sample_lod(src, smp, uv + f32x2(-d.x, -d.y), 0.0);
+        sum += sample_lod(src, smp, uv + f32x2(d.x, -d.y), 0.0);
+        sum += sample_lod(src, smp, uv + f32x2(-d.x, d.y), 0.0);
+        sum += sample_lod(src, smp, uv + f32x2(d.x, d.y), 0.0);
+        store(out, q, sum * 0.125);
+    }
+}
+
+// The mean view depth behind frosted panes over each 8 x 8 pixels (16 of them) (any pixel's where
+// none is covered): a pixel blurs at least as widely as its neighbourhood, so a near thing's
+// outline is softened by the far scene's blur around it, as through real frosted glass.
+pub kernel far(
+    size: u32x2,                // the full picture's
+    near: f32,                  // the camera's near plane (view depth = near / reverse-Z depth)
+    depth: tex2d<f32>,
+    mark: tex2d<f32x4>,
+    out: rwtex2d<f32>,          // (size + 7) / 8
+) grid(2) group(64, 1)
+{
+    let q = u32x2(group_id.x * 8 + (local_id.x & 7), group_id.y * 8 + (local_id.x >> 3));
+    let most = (size + 7) / 8;
+    if (q.x < most.x && q.y < most.y)
+    {
+        var covered = f32x2(0.0);
+        var any = f32x2(0.0);
+        for (k in u32(0)..16)   // every other pixel: a mean needs no more
+        {
+            let p = min(q * 8 + u32x2((k & 3) * 2 + 1, (k >> 2) * 2 + 1), size - 1);
+            // (the sky: far, not infinite)
+            let d = min(near / max(load(depth, p), 1.0e-10), 1.0e4);
+            any += f32x2(d, 1.0);
+            if (load(mark, p).x > 0.0) { covered += f32x2(d, 1.0); }
+        }
+        store(out, q, select(covered.y > 0.0, covered.x / max(covered.y, 1.0), any.x / any.y));
+    }
+}
+
+// Level k's size for a picture of `size`.
+pub spmd fn level_size(size: uniform u32x2, k: varying u32) -> varying u32x2
+{
+    let s = size >> u32x2(k + 1);
+    return max(
+        s + select(size & ((u32x2(1) << u32x2(k + 1)) - 1) != 0, u32x2(1), u32x2(0)),
+        u32x2(1),
+    );
+}
+
+// Level k at full-size pixel p, read as a cubic B-spline (four bilinear taps): round and
+// smooth, so a level's texels never show as squares or diamonds.
+spmd fn read_level(
+    stack: uniform Stack,
+    smp: uniform sampler,
+    size: uniform u32x2,
+    k: uniform u32,
+    p: varying u32x2,
+) -> varying f32x4
+{
+    let s = max((size + ((u32x2(1) << u32x2(k + 1)) - 1)) >> u32x2(k + 1), u32x2(1));
+    let sf = f32x2(f32(s.x), f32(s.y));
+    let level = bitcast(tex2d<f32x4>, handle(stack, k));
+    // the pixel in the level's texels, from texel centers
+    let t = (f32x2(f32(p.x), f32(p.y)) + 0.5) / f32x2(f32(size.x), f32(size.y)) * sf - 0.5;
+    let base = floor(t);
+    let f = t - base;
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+    let w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    let w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+    let w3 = f3 / 6.0;
+    let g0 = w0 + w1;
+    let g1 = w2 + w3;
+    let h0 = (base - 0.5 + w1 / max(g0, f32x2(1.0e-6))) / sf;   // as uv of texel edges
+    let h1 = (base + 1.5 + w3 / max(g1, f32x2(1.0e-6))) / sf;
+    var sum = sample_lod(level, smp, f32x2(h0.x, h0.y), 0.0) * (g0.x * g0.y);
+    sum += sample_lod(level, smp, f32x2(h1.x, h0.y), 0.0) * (g1.x * g0.y);
+    sum += sample_lod(level, smp, f32x2(h0.x, h1.y), 0.0) * (g0.x * g1.y);
+    sum += sample_lod(level, smp, f32x2(h1.x, h1.y), 0.0) * (g1.x * g1.y);
+    return sum;
+}
+
+// The picture behind a frosted pane at pixel p: `sharp` blurred by as many pixels as
+// `radius`, between two levels.
+pub spmd fn blurred(
+    stack: uniform Stack,
+    smp: uniform sampler,
+    size: uniform u32x2,
+    p: varying u32x2,
+    sharp: varying f32x3,
+    radius: varying f32,
+) -> varying f32x3
+{
+    // level k's texel is 2^(k + 1) pixels: radius 2 is level 0, below it the sharp picture
+    let top = f32(stack.count) - 1.0;
+    let lf = clamp(log(max(radius, 1.0e-3)) * 1.442695 - 1.0, -1.0, top);
+    if (lf <= -1.0) { return sharp; }
+    let i = u32(max(floor(lf), 0.0));
+    let t = select(lf < 0.0, lf + 1.0, lf - f32(i));
+    let j = min(i + 1, stack.count - 1);
+    // A level's image is chosen per pixel: walk the levels with a uniform index (a varying
+    // texture handle would need a non-uniform qualifier), reading those some lane needs.
+    var a = f32x4(0.0);
+    var b = f32x4(0.0);
+    for (k in u32(0)..stack.count)
+    {
+        if (any(i == k || j == k))
+        {
+            let c = read_level(stack, smp, size, k, p);
+            a = select(i == k, c, a);
+            b = select(j == k, c, b);
+        }
+    }
+    let ca = select(a.w > 1.0e-6, a.xyz / max(a.w, 1.0e-6), sharp);
+    if (lf < 0.0) { return sharp + (ca - sharp) * t; }
+    let cb = select(b.w > 1.0e-6, b.xyz / max(b.w, 1.0e-6), ca);
+    return ca + (cb - ca) * t;
+}
+
+// The mean depth behind the panes around pixel center pf: a cubic B-spline over 4 x 4 texels
+// of `far`, smooth in its slope too (bilinear creases at texel edges, and the spill made
+// squares of them).
+pub spmd fn smooth_far(
+    far: uniform tex2d<f32>,
+    size: uniform u32x2,
+    pf: varying f32x2,
+) -> varying f32
+{
+    let most = (size + 7) / 8;
+    let t = pf / 8.0 - 0.5;
+    let base = floor(t);
+    let wx = spline(t.x - base.x);
+    let wy = spline(t.y - base.y);
+    let hi = f32x2(f32(most.x - 1), f32(most.y - 1));
+    let x = u32x4(
+        u32(clamp(base.x - 1.0, 0.0, hi.x)),
+        u32(clamp(base.x, 0.0, hi.x)),
+        u32(clamp(base.x + 1.0, 0.0, hi.x)),
+        u32(clamp(base.x + 2.0, 0.0, hi.x)),
+    );
+    let y = u32x4(
+        u32(clamp(base.y - 1.0, 0.0, hi.y)),
+        u32(clamp(base.y, 0.0, hi.y)),
+        u32(clamp(base.y + 1.0, 0.0, hi.y)),
+        u32(clamp(base.y + 2.0, 0.0, hi.y)),
+    );
+    return far_row(far, x, y.x, wx) * wy.x
+        + far_row(far, x, y.y, wx) * wy.y
+        + far_row(far, x, y.z, wx) * wy.z
+        + far_row(far, x, y.w, wx) * wy.w;
+}
+
+// The cubic B-spline's four weights at fraction f.
+spmd fn spline(f: varying f32) -> varying f32x4
+{
+    let f2 = f * f;
+    let f3 = f2 * f;
+    return f32x4(
+        (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0,
+        (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0,
+        (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0,
+        f3 / 6.0,
+    );
+}
+
+spmd fn far_row(
+    far: uniform tex2d<f32>,
+    x: varying u32x4,
+    y: varying u32,
+    w: varying f32x4,
+) -> varying f32
+{
+    return load(far, u32x2(x.x, y)) * w.x
+        + load(far, u32x2(x.y, y)) * w.y
+        + load(far, u32x2(x.z, y)) * w.z
+        + load(far, u32x2(x.w, y)) * w.w;
+}
+
+// The background a frosted pane shows at pixel p: `sharp` (the opaque picture, its reverse-Z
+// depth `opaque`) blurred by the scattering over the gap to the farthest frosted pane, then
+// mixed with the sharp picture: `mark` is the count pass's (the most frost, the most blurred
+// share and the farthest frosted pane's view depth of the panes over the pixel).
+// Known limit: see-through things do not see each other through the blur (the blur is of the
+// picture before any of them).
+pub spmd fn frosted(
+    l: uniform *const data.LightingHeader,
+    stack: uniform Stack,
+    smp: uniform sampler,
+    p: varying u32x2,
+    sharp: varying f32x3,
+    opaque: varying f32,
+    mark: varying f32x4,
+) -> varying f32x3
+{
+    if (mark.x <= 0.0 || mark.y <= 0.0 || stack.count == 0) { return sharp; }
+    let pane = mark.z;   // view depths
+    let behind = l.camera.w / max(opaque, 1.0e-10);
+    // the angle of one pixel, from two neighbouring rays
+    let pf = f32x2(f32(p.x), f32(p.y)) + 0.5;
+    let a = normalize(common.ray(l, pf));
+    let b = normalize(common.ray(l, pf + f32x2(0.0, 1.0)));
+    let pixel = max(length(b - a), 1.0e-6);
+    let scale = SPREAD * mark.x / pixel;
+    // this pixel's own width, and its neighbourhood's (a near thing's outline is softened by
+    // the far blur around it)
+    let around = smooth_far(bitcast(tex2d<f32>, stack.far), l.size, pf);
+    let own = max(behind - pane, 0.0) / max(behind, 1.0e-6);
+    let wide = max(around - pane, 0.0) / max(around, 1.0e-6);
+    var soft = blurred(stack, smp, l.size, p, sharp, scale * own);
+    // the far scene's light spilling over a near thing, as scattering does: its outline is
+    // softened and it is veiled a little, but keeps its own detail (an arm touching a cloth)
+    let spill = SPILL * max(1.0 - own / max(wide, 1.0e-6), 0.0);
+    if (any(spill > 0.0))
+    {
+        let far = blurred(stack, smp, l.size, p, sharp, scale * wide);
+        soft = soft + (far - soft) * spill;
+    }
+    return sharp + (soft - sharp) * min(mark.y, 1.0);
+}

@@ -141,6 +141,55 @@ radiance L and front fog (F, f), it composes `f L + (1 - T) F + T B`.
   receive local shadow maps, or refract. The transmission texture is retained
   on glTF model materials. Standalone `.lmat` files expose the factor.
 
+### Frost
+
+A blended or transmitting material can blur what is behind it, from clear (frost 0, today's
+picture and cost) to frosted (1). It is in the material row (`data.frost`, flag `FROST`, bits
+16 to 23 of the AO strength word, after AO and the transmission or light-through factor; a
+transmission map gives way to it), in `.lmat` files (`"frost"`), in glTF (`extras.frost`, else
+a transmitting material's roughness: up to 0.2 clear, 0.8 and above frosted), in the material
+editor (**Frost**, with **Blend** or a transmission) and in `write_material`.
+
+In frames with a frosted row, glass and `Quality.frost_levels` above 0 (`frost.lane`):
+
+1. The glass's count pass also writes each frosted pane's mark (RGBA16F, blended with max): its
+   frost, the share of the background it blurs, and its view depth (the farthest frosted
+   pane's wins). Glass blurs all of the background; a blended cloth keeps (1 - opacity)^2 of it
+   sharp, the gaps between its threads.
+2. After the particles behind the glass, before its classification, a stack of the picture:
+   level 0 at half size (each texel the mean of 2 x 2 pixels), each further one half of the last
+   (a dual-filter downsample), to 1/64 (6 levels; 4 on Medium, none on Low). Colors are
+   premultiplied by a weight: 1 for a pixel a frosted pane covers, 0.001 for any other, so what
+   stands in front of a pane does not smear into its blur.
+3. Beside it, the mean view depth behind the frosted panes over each 8 x 8 pixels (16 of
+   them; R16F, an eighth of the size).
+4. The classification, which saves each covered pixel's background for the panes, saves it
+   frosted: blurred as wide as frost x 0.06 radians of scattering seen over the gap between the
+   pane and the opaque surface behind it, over that surface's distance (an arm touching a
+   cloth stays sharp, trees far behind go soft), then mixed with the sharp picture by the
+   share. Where the neighbourhood (the depth map, as a cubic B-spline) is farther than the
+   pixel, the wider blur of what is around spills 40% over it, as scattering does: a near
+   thing's outline softens into the far blur around it, and it keeps its own detail. Each
+   blur is read from the two levels around its width, each level as a cubic B-spline (four
+   bilinear taps), so neither squares nor diamonds show. The level is chosen per pixel, so
+   the levels are walked with a uniform index, reading those some lane needs.
+
+Every layer over a pixel then composes over the frosted background, so a cloth's front and
+back faces do not blur it twice. The tint is the material's own: glass's transmission is
+tinted by its color as before, and a frosted blend tints what it shows through it by its
+color as far as it is frosted. With Light through, the light from behind still shines through
+the cloth on top of the soft world behind it.
+
+Why a stack and not a separable Gaussian, or a blur accumulated over frames: the width
+changes per pixel with the gap behind the pane, which a fixed-radius Gaussian cannot follow
+without a pass per width; and a temporal blur smears behind a moving cape. Its cost is not
+measured yet on a quiet PC (samples/frost/bench.py); early, noisy runs at 2560 x 1440 gave
+0.04 to 0.09 ms for the whole stack.
+
+Known limits: see-through things do not see each other through the blur (the stack is of the
+picture before any of them); a pixel takes the most frost and the farthest pane of those over
+it; the stack is made whenever a frosted material is in the scene, not only in view.
+
 ## The frame
 
 With editor picking enabled, the renderer replays the
