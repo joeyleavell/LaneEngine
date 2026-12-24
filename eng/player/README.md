@@ -11,7 +11,7 @@ In a window the player plays sound through the default device: the game's (`game
 
 Particles run in a window: the game's (`game.Particles`) and the scenes' emitters ([eng.game](../game/README.md#particles)). A package has every `.lfx` of the project at the same paths, and the textures they name in `cooked/`.
 
-Scenes may use the built-in meshes and `.glb` or `.lasset` files: from `cooked/` in a package, else through the project's cache. Material files (`.lmat`) are drawn as Standard Surface with their textures; a scene material with a surface material of the project's library is drawn with it, its textures included.
+Scenes may use the built-in meshes and `.glb` or `.lasset` files: from `cooked/` in a package, else through the project's cache. Material files (`.lmat`) and scene materials with a surface material of the project's library are drawn with it, their textures included; without it, and as the ground's layers, they are Standard Surface.
 
 **Quality options.** The player starts at `--quality`; the scene's own look never changes it. A game's options menu calls `render.set_quality(r, render.quality_preset(.medium))` from its `draw` hook, and can keep the choice with [eng.quality](../quality/README.md).
 

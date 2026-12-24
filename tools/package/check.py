@@ -88,12 +88,15 @@ def with_model(dest):
     s["entities"].append({"name": "Model", "parent": -1, "position": [0, 2.5, 0], "scale": 1,
                           "mesh": len(s["meshes"]) - 1, "material": 0})
     # a material file with a texture, and a texture a scene material reads itself
-    for name in ("paint_color.png", "paint_n.png", "map.png"):
+    for name in ("paint_color.png", "paint_n.png", "map.png", "glaze.png"):
         (dest / "assets" / name).write_bytes(PNG)
     (dest / "assets/paint.lmat").write_text(json.dumps({
         "version": 1, "base_color": {"factor": [1, 0.5, 0.2, 1], "texture": "assets/paint_color.png"},
         "normal": {"texture": "assets/paint_n.png", "scale": 1}}))
-    for kind, path in (("material", "assets/paint.lmat"), ("texture", "assets/map.png")):
+    # one of a surface material (this project has no library: it draws as Standard), its own texture shipped
+    (dest / "assets/glaze.lmat").write_text(json.dumps({
+        "version": 1, "surface": {"material": "glaze", "textures": {"albedo": "assets/glaze.png"}}}))
+    for kind, path in (("material", "assets/paint.lmat"), ("material", "assets/glaze.lmat"), ("texture", "assets/map.png")):
         s["assets"].append({"kind": kind, "path": path, "bounds": [0, 0, 0, 1]})
     scene.write_text(json.dumps(s, indent=1))
 
@@ -110,7 +113,8 @@ with tempfile.TemporaryDirectory(prefix="Package check ") as t:
         check("New Game", made, tmp, "new_game.exe", ["scenes/main.lscene"])
         check("Spin model", copy_game("spin", tmp, with_model, "spin model"), tmp, "Spin.exe",
               ["cooked/assets/textures.glb.lasset", "assets/paint.lmat", "cooked/assets/paint_color.png.lasset",
-               "cooked/assets/paint_n.png.lasset", "cooked/assets/map.png.lasset"])
+               "cooked/assets/paint_n.png.lasset", "assets/glaze.lmat", "cooked/assets/glaze.png.lasset",
+               "cooked/assets/map.png.lasset"])
     finally:
         for p in tmp.glob("* project"):
             subprocess.run([lane, "request", p, "stop"], capture_output=True, timeout=30)
