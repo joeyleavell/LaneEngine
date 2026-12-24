@@ -651,6 +651,9 @@ Leaves and butterflies are in the G-buffer with the plants, so sun and shadow fa
 three at 0 (or without wind, but for butterflies) there are no passes. At 2560 x 1440 on a Radeon RX 7900 XTX, High and the default settings in a wind of 5 m/s, they take
 0.02 to 0.03 ms of the GPU: 0.013 to move, 0.002 for the trails and 0.007 to 0.018 more in the plants' pass (`outdoor.exe
 --air-bench --wind 5`: with and without in turn; other programs were running). What the CPU does for them was lost in the noise.
+The budget is 0.10 ms at High. They are no effects of `eng.particles`: those
+can ride the wind too (petals, dust, spray: [what the wind carries](../particles/README.md#what-the-wind-carries)), but cannot start at a
+tree's leaves, land only where the camera sees, and have no ribbons.
 
 **Measured.** `outdoor.exe --bench`, 774,316 plants on 4 x 4 km (361,000 trees and bushes, the rest clumps of flowers), 1440p,
 RX 7900 XTX, ms: medians. Other programs drew at the time, so worst frames are not known. Budget to draw them:
