@@ -685,6 +685,46 @@ nothing (the ground then has the stage it had). The ground costs 0.02 more in a 
 0.18 where all one sees lies between the two, which reads two materials a sample. Plants cost 0.02 more at most. What
 comes with a season costs as it does anywhere: grass on a wood's floor 0.25.
 
+### Cloth
+
+`render.set_cloth_patterns(&r, patterns)` and each frame `render.put_cloth(&r, piece)` move flags, banners and clothes
+([eng.cloth](../cloth/README.md) makes a pattern of a mesh). Code: `cloth.lane`, `shaders/cloth/`. One pass, `cloth`, after the skinning
+passes and before culling. Without cloth in view it has nothing to do.
+
+**It is a skinned mesh to everything else.** A cloth has a mesh row, vertices and last frame's positions of its own, as an
+animated character has; the pass writes over them. So culling, shadows, motion vectors, ray-traced reflections and both sides'
+light need nothing for cloth. A cloth has no simpler levels of detail: those are made from the flat mesh and cannot fold.
+
+**Near** (`hang.lane`) a workgroup of 256 lanes simulates one cloth, position-based (Mueller et al. 2007), in the group's shared memory: steps
+of 1/120 s whatever the frame rate, two turns through the links in each. What is drawn lies between the last two steps.
+A flag is dragged and pushed by the air at each bead ([eng.wind](../wind/README.md)). Clothes are drawn back to the animated
+pose, by less the freer they are and never further than `loose`, and pushed out of up to 14 capsules, outward along the pose's normal so that a
+leg does not end up on the wrong side. A jump of the character takes its clothes along.
+
+**Far**, a flag is a wave in the same wind, from the same place on the pole, with no state. Clothes are as they are
+animated. `Quality.cloth_near` is the size on the screen, in pixels, from which on cloth is simulated; over the next half of that size
+one goes over into the other.
+
+**Not there**: cloth does not meet itself, other cloth, the ground or other characters. At most 256 cloths move in a frame, the nearest. When the
+set of patterns changes, all cloth starts anew.
+
+**Cost** (`samples/cloth --bench --1440p`; RX 7900 XTX, 2560x1440, ms, 240 frames of 1/60 s, two steps in each; the PC was in use):
+
+| | Median | Lowest tenth |
+|---|---|---|
+| No cloth in the scene | 0 | 0 |
+| One flag | 0.067 | 0.047 |
+| 40 flags in view, all simulated | 0.071 | 0.050 |
+| 40 flags, all far enough to be waves | 0.031 | 0.030 |
+| 40 flags behind the camera, one of them near enough to count | 0.066 | 0.047 |
+| Six characters in cloaks | 0.128 | 0.086 |
+| The same, running | 0.129 | 0.087 |
+| The same, at 30 frames a second | 0.212 | 0.169 |
+| 40 flags and six characters | 0.132 | 0.091 |
+
+One cloth takes about as long as forty: they run side by side, and each waits for its own rounds. So the cost goes with the steps in a frame, and
+a frame of 1/30 s has four.
+
 ### Hair
 
 `render.set_hair_styles(&r, styles)` and each frame `render.put_hair(&r, piece)` put strands on a head

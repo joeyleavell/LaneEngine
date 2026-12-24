@@ -277,6 +277,16 @@ locks are and `h.look` its colors and shape (start from `scene.default_hair()` a
   `h.edge_color`; Edge light in the Inspector). In a file: `"hair": { "fur": true, "coat_map": 3, "coat": 40, ... }`.
 - `eng.hair.stage` reads the styles and draws them, in the editor and in games.
 
+## Cloth
+
+Flags, banners and clothes that move ([eng.cloth](../cloth/README.md)): `scene.set_cloth(&w, e, c)`, or the Inspector's
+Cloth section. Start from `scene.default_cloth()` for a flag or `scene.default_clothes()` for a cloak. It moves the entity's own mesh.
+
+- **Clothes** (`c.hold = .body`) need a skinned mesh under an entity with an animator; the Inspector says so if it has none.
+- **Files.** `"cloth": { "held_at": "top", "wall": true, "weight": 350 }`: only what differs from a new one, in the units the Inspector
+  shows. Prefab overrides, snapshots, undo and duplicates have it as a whole.
+- `eng.cloth.stage` makes the nets and moves them, in the editor and in games.
+
 ## Ragdolls
 
 A character that can fall as rigid bodies: `scene.set_ragdoll(&w, e, scene.Ragdoll{ .. })` on the entity
