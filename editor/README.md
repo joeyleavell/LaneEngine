@@ -7,10 +7,11 @@ runtime uses.
 
 ```text
 ..\Lane\bin\lane.exe build
-lane-out\editor\editor.exe [game.lproject | scene.lscene | model.glb | model.lasset] [--validation] [--frames N] [--light] [--select name] [--secondary] [--gpu-profiler]
+lane-out\editor\editor.exe [game.lproject | scene.lscene | model.glb | model.lasset] [--validation] [--frames N] [--light] [--select name] [--secondary] [--unattended] [--gpu-profiler]
 ```
 
-Use `--secondary` to open on the first non-primary display only.
+Use `--secondary` to open on the first non-primary display only, and `--unattended` for an editor that
+a script or an agent drives: it opens behind the other windows and does not take the focus.
 
 A project can frame its startup scene by adding
 `"startup_camera": {"position": [0, 2, 10], "target": [0, 1, 0]}`
