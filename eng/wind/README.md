@@ -36,6 +36,9 @@ is three noises (`front_at`: two), so do it once for a thing, not at each of its
 hair and fur (`hair`), and the ripples of water (`water`). Where a field lies over it is paler (`lies`, `shine`: 1 on
 average, and exactly 1 without wind). That is what one sees of a gust far away, where nothing moves by a pixel any
 more: far crowns and far grass carry only this. Leaves, butterflies and
-trails in the air (`drift`) fly in it. Particles have a wind of their own (`eng.particles`), not this one.
+trails in the air (`drift`) fly in it, and particles whose layer asks for it (`"world_wind"`, [eng.particles](../particles/README.md#what-the-wind-carries)).
+
+`stream_at` says where the air carries something: ribbons an eighth of a front wide that lie along the wind and go
+with the fronts, and how high each runs. Leaves gather in them.
 
 It is the wind of the open field: no lee behind a wall, and nothing of how a flag flutters by itself.

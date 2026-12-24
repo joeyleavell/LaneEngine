@@ -649,8 +649,9 @@ one page of numbers a frame; nothing of it reaches the CPU, so a game cannot ask
 
 Leaves and butterflies are in the G-buffer with the plants, so sun and shadow fall on them; they cast none themselves. With all
 three at 0 (or without wind, but for butterflies) there are no passes. Their cost is not measured yet (`--bench` has a column,
-"In the air"; the budget is 0.10 ms at High). They are no effects of `eng.particles`, whose
-particles have a wind of their own, cannot start at a tree's leaves, do not land on the terrain and have no ribbons.
+"In the air"; the budget is 0.10 ms at High). They are no effects of `eng.particles`: those
+can ride the wind too (petals, dust, spray: [what the wind carries](../particles/README.md#what-the-wind-carries)), but cannot start at a
+tree's leaves, land only where the camera sees, and have no ribbons.
 
 **Measured.** `outdoor.exe --bench`, 774,316 plants on 4 x 4 km (361,000 trees and bushes, the rest clumps of flowers), 1440p,
 RX 7900 XTX, ms: medians. Other programs drew at the time, so worst frames are not known. Budget to draw them:

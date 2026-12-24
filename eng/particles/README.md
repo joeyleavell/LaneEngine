@@ -81,6 +81,34 @@ frame of its own, fading in and out over one another:
 - `Placement.strength` (an emitter's Strength) turns a running effect down: 0 is out, 1 all of it, and
   up to 2 it flares.
 
+## What the wind carries
+
+Leaves, petals, dust and spray that show a gust in the air as the grass shows it on the ground:
+
+```json
+{ "name": "Leaves", "rate": 150, "shape": "box", "extent": [34, 7, 34], "around_camera": true, "reach": 420,
+  "speed": 0, "life": [9, 15], "gravity": [0, -3.6, 0], "drag": 2.6,
+  "world_wind": 1, "lift": 3, "gusts": 0.85, "streams": 0.9, "curl": 2.2, "curl_scale": 0.35,
+  "tumble": 0.22, "rest": true, "collide": true, "size": [0.07, 0.12], "soften": 0.004,
+  "texture": "assets/leaves_4x2.png", "flipbook": { "frames": 8, "columns": 4, "fps": 0.001, "random": true } }
+```
+
+- `"world_wind"`: how much of the scene's wind ([eng.wind](../wind/README.md)) is added to `"wind"`, at the
+  particle's own place: the fronts that bend the grass there. It pulls through `"drag"`; a flame that is held leans in it.
+- `"lift"`: a front also blows it up, so many meters a second at most, up and down again in its ripples.
+- `"gusts"` 1: a birth needs a front. `"streams"` 1: it needs one of the wind's ribbons (`wind.stream_at`), and
+  starts at the ribbon's height. Together they make long streams that go with the gust; without them it is confetti.
+  A birth looks at four places of its box, and is none when the wind has nothing there: count on `"rate"` as the most.
+- `"around_camera"`: the box is around the camera, not the emitter, level with the world, and what leaves it comes in
+  at the other side, faded out at the rim. One emitter does for a whole valley, and costs the same everywhere.
+  `"reach"`: births only so far from the emitter, times its size, thinning over the last quarter. Out of reach it is free.
+  Quality's `particle_ambient` scales the births of these layers.
+- `"tumble"`: turns a meter. The picture is a sheet in the world, not a sprite that faces the camera; it rocks as it
+  turns, catches the sun, and takes no `"rotation"`, `"spin"`, `"stretch"` or `"align"`.
+- `"rest"`: where it lands (`"collide"`, on what is flatter than 60 degrees; or `"plane"`, a sea's height) it lies flat
+  until a front that is strong enough for it takes it up, or its life ends.
+- A sheet of different leaves is a flipbook that stands: `"random"` with hardly any `"fps"`.
+
 ## Custom updates
 
 A library's kernel has the built-in's parameters and body with a switch in it, registered with

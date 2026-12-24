@@ -310,6 +310,7 @@ fog_apply -> OIT count -> particles behind -> OIT classify, shade, resolve -> pa
 |---|---:|---:|---:|---:|
 | `particle_budget` | 32,768 | 65,536 | 131,072 | 262,144 |
 | `particle_half` | on | on | off | off |
+| `particle_ambient`: births of layers around the camera | 0.35 | 0.6 | 1 | 1.5 |
 | Volume layers (later) | sprites | on | on | on |
 
 By the engine's rule the scene says what an effect is; quality only limits it. A lower budget drops
