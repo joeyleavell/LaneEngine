@@ -1,0 +1,496 @@
+// How a cloth moves (common.lane).
+
+import eng.anim;
+import eng.cloth.data as cloth;
+import eng.render.data;
+import eng.render.shaders.common;
+
+const G: f32 = 9.81;
+const AIR: f32 = 0.6;           // half of air's density, kg/m3: what wind pushes a sheet with
+const ALONG: f32 = 0.05;        // of that, what it drags a sheet along with
+const JUMP: f32 = 0.6;          // meters, and
+const JUMP_SPEED: f32 = 14.0;   // meters a second: faster than both, it did not move there
+const CARRIED: f32 = 5.0;       // what a cloth feels of its owner's speed, at most, m/s
+const FASTEST: f32 = 0.16;      // meters a step
+
+// How a sheet that is held somewhere lies in the wind, without simulating it: turned as a whole
+// about where it is held, with waves that run along it.
+spmd fn flown(
+    f: uniform *const Frame,
+    job: uniform *const Job,
+    turn: uniform f32x4,
+    root: varying f32x3,
+    rest: varying f32x3,
+    far: varying f32,
+) -> varying f32x3
+{
+    let way = data.rotate(turn, job.way);
+    let front = data.rotate(turn, job.front);
+    let side: uniform bool = (job.flags & SIDE) != 0;
+    let air = common.wind_at(f.wind, f.speed, f.gusts, f.time, root, job.chance) * job.wind;
+    let speed = length(air);
+    let hard: uniform f32 = AIR / max(job.weight, 0.02);
+    // Along the wind it is dragged; across, a hanging sheet is pushed.
+    var lift = air * (speed * hard * select(side, 0.35, ALONG));
+    if (!side)
+    {
+        var into = dot(air, front);
+        if ((job.flags & WALL) != 0) { into = max(into, 0.0); }
+        lift += front * (into * abs(into) * hard * 0.6);
+    }
+    else
+    {
+        let level = f32x3(lift.x + way.x * 0.02, 0.0, lift.z + way.z * 0.02);
+        lift += unit(level, way) * (0.45 * G);   // (limp cloth bunches up: it has some width)
+    }
+    lift.y -= G;
+    let lies = unit(lift, f32x3(0.0, -1.0, 0.0));
+    let blow = speed * speed / (speed * speed + 9.0);
+    let ramp = far / max(job.reach, 1.0e-3);
+    let waves = 6.2832 * (ramp * 1.6 - f.time * (0.35 + 0.22 * speed)) + job.chance * 40.0;
+    let sway = sin(waves + root.y * 1.7) + 0.45 * sin(waves * 1.83 + root.y * 3.1 + 1.0);
+    let wide = far * min(ramp * 2.0, 1.0) * select(side, 0.03 + 0.09 * blow, 0.01 + 0.03 * blow);
+    var p = root + turned(way, lies, rest - root) + turned(way, lies, front) * (sway * wide);
+    if ((job.flags & WALL) != 0) { p += front * max(-dot(p - rest, front), 0.0); }
+    return p;
+}
+
+// Step s of the frame, as a share of the frame.
+fn step_at(f: *const Frame, s: u32) -> f32
+{
+    return clamp((f32(s + 1) * STEP - f.owed) / max(f.seconds, 1.0e-5), 0.0, 1.0);
+}
+
+pub kernel hang(
+    f: *const Frame,
+    skins: *const data.SkinUpload,
+    objects: *const data.Object,
+    states: *const data.SkinState,
+    positions: *const u32x2,
+    matrices: *const f32x4,
+    beads: *const cloth.Bead,
+    links: *const cloth.Link,
+    faces: *const u32,
+    wakes: *Wake,
+    points: []Point,   // (a slice: lane test --gpu restores only the first of what a pointer has)
+) grid(1) group(64)
+{
+    group_shared var net: [cloth.MAX_BEADS]f32x4;   // a bead's place; w: 1 it is free to go, 0 held
+    group_shared var ends: [MAX_BODIES * 4]f32x4;   // the bodies: a and b now, and a frame ago
+
+    let which: uniform u32 = group_id.x;
+    if (which >= f.count) { return; }
+    let job = &f.jobs[which];
+    let me = local_id.x;
+    let n: uniform u32 = job.part.beads;
+    let rows: uniform u32 = (n + 63) / 64;
+    let mine = points;
+    let base: uniform u32 = job.slot * cloth.MAX_BEADS;
+    let all_beads = slice(beads, 1 << 24);
+    let all_faces = slice(faces, 1 << 26);
+    let all_links = slice(links, 1 << 26);
+    let all_places = slice(positions, data.MAX_VERTICES + data.MAX_SKINNED_VERTICES);
+    let wake = &slice(wakes, MAX_CLOTHS)[job.slot];
+    let o = slice(objects, data.MAX_OBJECTS)[job.object];
+    let cube: uniform f32x4 = slice(states, data.MAX_SKINNED_MESHES)[job.mesh].bounds;
+    let turn: uniform f32x4 = broadcast_first(data.unpack_quat(o.rotation));
+    let size: uniform f32 = o.pos_scale.w;
+    let worn: uniform bool = (job.flags & WORN) != 0;
+    let fresh: uniform bool = (job.flags & FRESH) != 0;
+    let still: uniform bool = (job.flags & STILL) != 0;
+
+    // Where its owner went. One that is suddenly elsewhere takes the cloth along as it hangs, and
+    // of a very fast one it feels only so much.
+    let was: uniform f32x4 = wake.at;
+    let was_turn: uniform f32x4 = wake.turn;
+    let went: uniform f32x3 = o.pos_scale.xyz - was.xyz;
+    let far_off: uniform f32 = length(went);
+    let same_way: uniform f32 = abs(dot(turn, was_turn));
+    let away: uniform bool = (job.flags & RESUME) != 0
+        || !(far_off < JUMP + JUMP_SPEED * f.seconds)
+        || same_way < 0.6;
+    let felt: uniform f32 = min(CARRIED * f.seconds / max(far_off, 1.0e-6), 1.0);
+    let carry: uniform f32x3 = went * (1.0 - felt);
+
+    // The bodies.
+    if (me < job.bodies)
+    {
+        let b = gather(job.body, me);
+        var p = b.a.xyz;
+        var q = b.b.xyz;
+        if (job.pose != NONE)
+        {
+            let pose = &skins.poses[job.pose];
+            let at = pose.model_row + select(b.joint == NONE, 0, b.joint) * 3;
+            let table = slice(matrices, data.MAX_MATRIX_ROWS);
+            let m0 = gather(table, at);
+            let m1 = gather(table, at + 1);
+            let m2 = gather(table, at + 2);
+            let r0 = anim.below(pose.to_mesh[0], m0, m1, m2);
+            let r1 = anim.below(pose.to_mesh[1], m0, m1, m2);
+            let r2 = anim.below(pose.to_mesh[2], m0, m1, m2);
+            let x = unit(f32x3(r0.x, r1.x, r2.x), f32x3(1.0, 0.0, 0.0));
+            let y = unit(f32x3(r0.y, r1.y, r2.y), f32x3(0.0, 1.0, 0.0));
+            let z = unit(f32x3(r0.z, r1.z, r2.z), f32x3(0.0, 0.0, 1.0));
+            let middle = o.pos_scale.xyz + data.rotate(turn, f32x3(r0.w, r1.w, r2.w) * size);
+            if (b.joint != NONE)
+            {
+                p = middle + data.rotate(turn, x * p.x + y * p.y + z * p.z);
+                q = middle + data.rotate(turn, x * q.x + y * q.y + z * q.z);
+            }
+        }
+        let a_was = gather(wake.a, me);
+        let gone = fresh || away || !(length(a_was.xyz - p) < JUMP + JUMP_SPEED * f.seconds);
+        scatter(ends, me * 4, f32x4(p, b.a.w));
+        scatter(ends, me * 4 + 1, f32x4(q, 0.0));
+        scatter(ends, me * 4 + 2, select(gone, f32x4(p, b.a.w), f32x4(a_was.xyz + carry, b.a.w)));
+        scatter(
+            ends,
+            me * 4 + 3,
+            select(gone, f32x4(q, 0.0), f32x4(gather(wake.b, me).xyz + carry, 0.0)),
+        );
+        scatter(wake.a, me, f32x4(p, b.a.w));
+        scatter(wake.b, me, f32x4(q, 0.0));
+    }
+
+    // Where the pose has the beads, and its normals there.
+    for (k in 0..rows)
+    {
+        let i = k * 64 + me;
+        if (i < n)
+        {
+            let b = gather(all_beads, job.part.first_bead + i);
+            let q = gather(all_places, job.vertex + b.vertex);
+            let p = data.object_to_world(o, data.decode_position(q, cube));
+            scatter(net, i, f32x4(p, 1.0));
+        }
+    }
+    group_barrier();
+    for (k in 0..rows)
+    {
+        let i = k * 64 + me;
+        if (i < n)
+        {
+            let b = gather(all_beads, job.part.first_bead + i);
+            let at = gather(net, i).xyz;
+            var sum = f32x3(0.0);
+            for (m in 0..b.faces)
+            {
+                let c = gather(all_faces, job.part.first_face + b.first_face + m);
+                let u = gather(net, c & 0xFFFF).xyz - at;
+                sum += cross(u, gather(net, c >> 16).xyz - at);
+            }
+            var p = gather(mine, base + i);
+            p.next = at;
+            p.from = data.encode_normal(unrotate(turn, unit(sum, f32x3(0.0, 0.0, 1.0))));
+            if (fresh)
+            {
+                p.at = at;
+                if (!worn)
+                {
+                    let root = gather(net, b.root).xyz;
+                    p.at = flown(f, job, turn, root, at, max(b.far, 0.0) * size);
+                }
+                p.old = p.at;
+                p.goal = at;
+                p.lag = p.at - at;
+                p.lag_was = p.lag;
+            }
+            else
+            {
+                let moved = length(at - p.goal);
+                if (away || !(moved < JUMP + JUMP_SPEED * f.seconds + far_off))
+                {
+                    // as it hung there
+                    let lag = data.rotate(turn, unrotate(was_turn, p.lag));
+                    p.at = at + lag;
+                    p.old = p.at;
+                    p.goal = at;
+                    p.lag = lag;
+                    p.lag_was = lag;
+                }
+                else
+                {
+                    p.at += carry;
+                    p.old += carry;
+                    p.goal += carry;
+                }
+            }
+            scatter(mine, base + i, p);
+        }
+    }
+    group_barrier();
+
+    // The steps.
+    let gone: uniform f32 = STEP / max(f.seconds, 1.0e-5);   // of the frame, in a step
+    let hard: uniform f32 = AIR / max(job.weight, 0.02);
+    let dt: uniform f32 = STEP;
+    let steps: uniform u32 = select(still, u32(0), f.steps);
+    if (steps > 0)
+    {
+        for (k in 0..rows)
+        {
+            let i = k * 64 + me;
+            if (i < n)
+            {
+                let b = gather(all_beads, job.part.first_bead + i);
+                let p = gather(mine, base + i);
+                scatter(net, i, f32x4(p.at, select(b.free > 0.0, 1.0, 0.0)));
+            }
+        }
+        group_barrier();
+    }
+    for (s in 0..steps)
+    {
+        let x: uniform f32 = step_at(f, s);
+        let now: uniform f32 = f.time + (x - 1.0) * f.seconds;
+        // the air, gravity, and how it was going
+        for (k in 0..rows)
+        {
+            let i = k * 64 + me;
+            if (i < n)
+            {
+                let b = gather(all_beads, job.part.first_bead + i);
+                var p = gather(mine, base + i);
+                let start = p.at;
+                let goal = p.goal + (p.next - p.goal) * x;
+                var to = goal;
+                if (b.free > 0.0)
+                {
+                    var sum = f32x3(0.0);
+                    for (m in 0..b.faces)
+                    {
+                        let c = gather(all_faces, job.part.first_face + b.first_face + m);
+                        let u = gather(net, c & 0xFFFF).xyz - start;
+                        sum += cross(u, gather(net, c >> 16).xyz - start);
+                    }
+                    let side = unit(sum, f32x3(0.0));
+                    let along = (p.next - p.goal) * gone;
+                    var v = along + (start - p.old - along) * job.keep;
+                    let air = common.wind_at(f.wind, f.speed, f.gusts, now, start, job.chance)
+                        * job.wind;
+                    let past = air - v / dt;
+                    let rush = length(past);
+                    // Behind an edge the air breaks into rolls that run along the cloth.
+                    let blow = length(air);
+                    let ramp = max(b.far, 0.0) * size / max(job.reach, 1.0e-3);
+                    let roll = 6.2832 * (ramp * 1.5 - now * (0.4 + 0.45 * blow))
+                        + job.chance * 40.0
+                        + start.y * 2.1;
+                    let beat = blow * (0.30 * sin(roll) + 0.16 * sin(roll * 2.3 + start.y * 3.0));
+                    let across = dot(past, side) + beat * min(ramp * 2.0, 1.0);
+                    let push = 1.0 - exp(-hard * rush * dt);
+                    let drag = 1.0 - exp(-hard * ALONG * rush * dt);
+                    v += (side * (across * push) + (past - side * dot(past, side)) * drag) * dt;
+                    v.y -= G * dt * dt;
+                    let quick = length(v);
+                    v *= min(FASTEST / max(quick, 1.0e-9), 1.0);
+                    to = start + v;
+                    if (worn)
+                    {
+                        let tight = 1.0 - b.free;
+                        to += (goal - to) * (job.spring * tight * tight);
+                    }
+                }
+                p.old = start;
+                p.at = to;
+                scatter(mine, base + i, p);
+            }
+        }
+        group_barrier();
+        // (only now: the others were still reading where it was)
+        for (k in 0..rows)
+        {
+            let i = k * 64 + me;
+            if (i < n)
+            {
+                let w = gather(net, i).w;
+                scatter(net, i, f32x4(gather(mine, base + i).at, w));
+            }
+        }
+        group_barrier();
+        for (turn_of in 0..f.turns)
+        {
+            for (r in 0..job.part.rounds)
+            {
+                let first: uniform u32 = job.part.round_at[r];
+                let count: uniform u32 = job.part.round_at[r + 1] - first;
+                let bends: uniform bool = r >= job.part.stretch;
+                for (k in 0..(count + 63) / 64)
+                {
+                    let i = k * 64 + me;
+                    if (i < count)
+                    {
+                        let l = gather(all_links, job.part.first_link + first + i);
+                        let a = l.ends & 0xFFFF;
+                        let b = l.ends >> 16;
+                        let p = gather(net, a);
+                        let q = gather(net, b);
+                        let d = q.xyz - p.xyz;
+                        let long = max(length(d), 1.0e-6);
+                        let want = l.length * size;
+                        // (cloth gives way at once when it is pushed together: it folds)
+                        let firm = select(bends, job.bend, select(long > want, 1.0, 0.35));
+                        let by = d * (firm * (long - want) / (long * max(p.w + q.w, 1.0)));
+                        scatter(net, a, f32x4(p.xyz + by * p.w, p.w));
+                        scatter(net, b, f32x4(q.xyz - by * q.w, q.w));
+                    }
+                }
+                group_barrier();
+            }
+            // Each bead for itself: no further than it is long, near the pose, out of the bodies.
+            let last: uniform bool = turn_of + 1 == f.turns;
+            for (k in 0..rows)
+            {
+                let i = k * 64 + me;
+                if (i < n)
+                {
+                    let b = gather(all_beads, job.part.first_bead + i);
+                    var p = gather(mine, base + i);
+                    var at = gather(net, i).xyz;
+                    let goal = p.goal + (p.next - p.goal) * x;
+                    var touched: varying bool = false;
+                    if (b.free > 0.0)
+                    {
+                        if (b.far >= 0.0)
+                        {
+                            let root = gather(net, b.root).xyz;
+                            let d = at - root;
+                            at = root + d * min(b.far * size / max(length(d), 1.0e-6), 1.0);
+                        }
+                        if (worn)
+                        {
+                            // not through the pose's own surface, but for what a fold needs
+                            let side = data.rotate(turn, data.unpack_normal(p.from));
+                            let room = 0.015 + 0.3 * job.loose * b.free;
+                            at += side * max(-dot(at - goal, side) - room, 0.0);
+                        }
+                        for (c in 0..job.bodies)
+                        {
+                            let a0: uniform f32x4 = ends[c * 4];
+                            let b0: uniform f32x4 = ends[c * 4 + 1];
+                            let a1: uniform f32x4 = ends[c * 4 + 2];
+                            let b1: uniform f32x4 = ends[c * 4 + 3];
+                            let e: uniform f32x3 = a1.xyz + (a0.xyz - a1.xyz) * x;
+                            let axis: uniform f32x3 = b1.xyz + (b0.xyz - b1.xyz) * x - e;
+                            let long: uniform f32 = max(dot(axis, axis), 1.0e-9);
+                            let t = clamp(dot(at - e, axis) / long, 0.0, 1.0);
+                            // (where the pose itself is deeper in the body, no further out than it)
+                            let g = clamp(dot(goal - e, axis) / long, 0.0, 1.0);
+                            let deep = select(worn, length(goal - e - axis * g), 1.0e9);
+                            let reach = min(a0.w, deep);
+                            let v = at - (e + axis * t);
+                            let d = length(v);
+                            if (d < reach)
+                            {
+                                at += v * ((reach - d) / max(d, 1.0e-5));
+                                touched = true;
+                            }
+                        }
+                        if ((job.flags & WALL) != 0)
+                        {
+                            let side = data.rotate(turn, job.front);
+                            let into = -dot(at - goal, side);
+                            at += side * max(into, 0.0);
+                            touched = touched || into > 0.0;
+                        }
+                        if (worn)
+                        {
+                            at.y = max(at.y, min(goal.y, o.pos_scale.y + 0.01));
+                            let off = at - goal;
+                            let most = job.loose * b.free;
+                            at = goal + off * min(most / max(length(off), 1.0e-6), 1.0);
+                        }
+                    }
+                    scatter(net, i, f32x4(at, select(b.free > 0.0, 1.0, 0.0)));
+                    if (last)
+                    {
+                        let along = (p.next - p.goal) * gone;
+                        let slip = at - p.old - along;
+                        if (touched) { p.old = at - along - slip * 0.6; }
+                        p.at = at;
+                        p.lag_was = p.lag;
+                        p.lag = at - goal;
+                        scatter(mine, base + i, p);
+                    }
+                }
+            }
+            group_barrier();
+        }
+    }
+
+    // What is drawn: between the last two steps, and the wave as far as it is far away.
+    if (!worn && job.near < 1.0)
+    {
+        for (k in 0..rows)
+        {
+            let i = k * 64 + me;
+            if (i < n) { scatter(net, i, f32x4(gather(mine, base + i).next, 0.0)); }
+        }
+        group_barrier();
+    }
+    for (k in 0..rows)
+    {
+        let i = k * 64 + me;
+        if (i < n)
+        {
+            let b = gather(all_beads, job.part.first_bead + i);
+            var p = gather(mine, base + i);
+            var lag = p.lag_was + (p.lag - p.lag_was) * f.ahead;
+            if (job.near < 1.0)
+            {
+                var waves = f32x3(0.0);
+                if (!worn)
+                {
+                    let root = gather(net, b.root).xyz;
+                    waves = flown(f, job, turn, root, p.next, max(b.far, 0.0) * size) - p.next;
+                }
+                lag = waves + (lag - waves) * job.near;
+                if (still)
+                {
+                    p.at = p.next + waves;
+                    p.old = p.at;
+                    p.lag = waves;
+                    p.lag_was = waves;
+                }
+            }
+            if (b.free <= 0.0) { lag = f32x3(0.0); }
+            p.move = lag;
+            p.goal = p.next;
+            scatter(mine, base + i, p);
+        }
+    }
+    group_barrier();
+    for (k in 0..rows)
+    {
+        let i = k * 64 + me;
+        if (i < n)
+        {
+            let p = gather(mine, base + i);
+            scatter(net, i, f32x4(p.next + p.move, 0.0));
+        }
+    }
+    group_barrier();
+    for (k in 0..rows)
+    {
+        let i = k * 64 + me;
+        if (i < n)
+        {
+            let b = gather(all_beads, job.part.first_bead + i);
+            var p = gather(mine, base + i);
+            let at = gather(net, i).xyz;
+            var sum = f32x3(0.0);
+            for (m in 0..b.faces)
+            {
+                let c = gather(all_faces, job.part.first_face + b.first_face + m);
+                let u = gather(net, c & 0xFFFF).xyz - at;
+                sum += cross(u, gather(net, c >> 16).xyz - at);
+            }
+            let from = data.rotate(turn, data.unpack_normal(p.from));
+            p.to = data.encode_normal(unrotate(turn, unit(sum, from)));
+            p.move = unrotate(turn, p.move) / max(size, 1.0e-6);
+            scatter(mine, base + i, p);
+        }
+    }
+    if (subgroup_id == 0 && lane_id == 0) { wake.at = o.pos_scale; wake.turn = turn; }
+}

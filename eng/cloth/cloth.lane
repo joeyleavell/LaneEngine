@@ -1,0 +1,832 @@
+// eng.cloth: from a mesh to the net of beads that moves it as cloth (README.md).
+//
+//     let (p, why) = cloth.make(&arena, &scratch, &source, { hold = .left, .. });   // why: "" when good
+//     render.set_cloth_patterns(&r, patterns[..]);
+//
+// Corners at one place are one bead, whatever seams the mesh has there. A mesh with more corners
+// than there may be beads gets some of them, spread evenly along the cloth: each takes the corners
+// nearest to it, and where three of these cells meet there is a face. (That is the mesh with each
+// cell drawn together into a point.)
+
+import std.mem;
+import eng.cloth.data;
+
+// Where a cloth is held. Left and right are along the mesh's x, or z when it is longer that way.
+pub enum Hold : u8
+{
+    left,      // a flag on its pole
+    right,
+    top,       // a banner on its rod
+    corners,   // hung by its two upper corners
+    body,      // clothes: held at the top, and freer the further down
+}
+
+pub struct Cut
+{
+    hold: Hold = .left,
+    held: f32 = 0.02,   // how much of it is held, from that side: a share of its size
+    thin: f32 = 0.0,    // two sheets back to back, closer than this, are one cloth (mesh units)
+    beads: u32 = 600,   // at most
+}
+
+// A mesh, on the CPU.
+pub struct Source
+{
+    positions: []const f32x3,
+    normals: []const f32x3,
+    indices: []const u32,
+    paint: []const f32,   // how free each vertex is, 0..1, instead of what Cut says; or empty
+}
+
+pub struct Pattern
+{
+    beads: []data.Bead,
+    links: []data.Link,
+    faces: []u32,
+    binds: []data.Bind,
+    part: data.Part,   // (from 0: set_cloth_patterns moves it to its place)
+    reach: f32,        // how far a vertex may get from where it is held: the longest way
+    way: f32x3,        // which way it lies from where it is held, in the mesh's space; clothes: 0
+    front: f32x3,      // the side it faces
+}
+
+const NONE: u32 = 0xFFFFFFFF;
+const FAR: f32 = 1.0e30;
+
+fn hash3(a: u32, b: u32, c: u32) -> u32
+{
+    var h = a * 0x9E3779B1 ^ (b * 0x85EBCA77) ^ (c * 0xC2B2AE3D);
+    h ^= h >> 15;
+    h *= 0x2C1B3C6D;
+    return h ^ (h >> 13);
+}
+
+fn same(a: f32x3, b: f32x3) -> bool { return a.x == b.x && a.y == b.y && a.z == b.z; }
+
+fn power_over(n: u64) -> u64
+{
+    var p: u64 = 16;
+    while (p < n) { p *= 2; }
+    return p;
+}
+
+fn unit(v: f32x3, other: f32x3) -> f32x3
+{
+    let l = length(v);
+    return select(l > 1.0e-12, v / max(l, 1.0e-12), other);
+}
+
+// How free vertex p is, 0..1.
+fn freedom(c: *const Cut, p: f32x3, lo: f32x3, hi: f32x3) -> f32
+{
+    let size = max(hi - lo, f32x3(1.0e-6));
+    let u = select(size.x >= size.z, (p.x - lo.x) / size.x, (p.z - lo.z) / size.z);
+    let down = (hi.y - p.y) / size.y;
+    let held = clamp(c.held, 0.0, 0.98) + 0.0005;
+    var t: f32 = 0.0;
+    switch (c.hold)
+    {
+        case .left: { t = u; }
+        case .right: { t = 1.0 - u; }
+        case .top: { t = down; }
+        case .corners: { t = max(down, min(u, 1.0 - u)); }
+        case .body: { return clamp((down - held) / (1.0 - held), 0.0, 1.0); }
+    }
+    return select(t <= held, 0.0, 1.0);
+}
+
+struct Heap
+{
+    key: []f32,
+    item: []u32,
+    count: u64,
+}
+
+fn heap_push(h: *Heap, key: f32, item: u32)
+{
+    if (h.count >= len(h.key)) { return; }
+    var i = h.count;
+    h.count += 1;
+    while (i > 0 && h.key[(i - 1) / 2] > key)
+    {
+        h.key[i] = h.key[(i - 1) / 2];
+        h.item[i] = h.item[(i - 1) / 2];
+        i = (i - 1) / 2;
+    }
+    h.key[i] = key;
+    h.item[i] = item;
+}
+
+fn heap_pop(h: *Heap) -> (f32, u32)
+{
+    let key = h.key[0];
+    let item = h.item[0];
+    h.count -= 1;
+    let k = h.key[h.count];
+    let m = h.item[h.count];
+    var i: u64 = 0;
+    while (true)
+    {
+        var c = i * 2 + 1;
+        if (c >= h.count) { break; }
+        if (c + 1 < h.count && h.key[c + 1] < h.key[c]) { c += 1; }
+        if (h.key[c] >= k) { break; }
+        h.key[i] = h.key[c];
+        h.item[i] = h.item[c];
+        i = c;
+    }
+    h.key[i] = k;
+    h.item[i] = m;
+    return (key, item);
+}
+
+// The mesh's corners, one a place.
+struct Net
+{
+    count: u32,
+    of: []u32,       // a vertex's place
+    at: []f32x3,
+    normal: []f32x3,
+    vertex: []u32,   // one that is there
+    free: []f32,
+    used: []bool,    // part of the cloth: free, or next to what is
+    first: []u32,    // each place's neighbors
+    next: []u32,
+    near: []f32,     // and how far they are; along the cloth
+    dist: []f32,     // to the nearest bead, along the cloth
+    owner: []u32,    // and that bead
+}
+
+fn root_of(up: []u32, i: u32) -> u32
+{
+    var k = i;
+    while (up[k] != k) { up[k] = up[up[k]]; k = up[k]; }
+    return k;
+}
+
+fn cell_of(p: f32x3, size: f32) -> i32x3
+{
+    let q = floor(p / size);
+    return i32x3(i32(q.x), i32(q.y), i32(q.z));
+}
+
+fn cell_hash(c: i32x3) -> u32
+{
+    return hash3(bitcast(u32, c.x), bitcast(u32, c.y), bitcast(u32, c.z));
+}
+
+// Joins places that lie back to back, within `thin`: the two sides of cloth that was modeled with
+// a thickness. `up`: to which place each now belongs, itself or that of the outer side.
+fn join_sheets(scratch: *mem.Arena, n: *const Net, up: []u32, c: *const Cut, lo: f32x3, hi: f32x3)
+{
+    if (!(c.thin > 0.0)) { return; }
+    let slots = power_over(u64(n.count) * 2);
+    let head = mem.alloc(scratch, u32, slots);
+    let then = mem.alloc(scratch, u32, u64(n.count));
+    for (i in 0..slots) { head[i] = NONE; }
+    var sum = f32x3(0.0);
+    for (i in 0..n.count)
+    {
+        let h = u64(cell_hash(cell_of(n.at[i], c.thin))) & (slots - 1);
+        then[i] = head[h];
+        head[h] = i;
+        sum += abs(n.normal[i]);
+    }
+    // Which side is the outer one: of clothes, the side away from the body's middle.
+    var ahead = f32x3(1.0, 0.0, 0.0);
+    if (sum.y > sum.x && sum.y > sum.z) { ahead = f32x3(0.0, 1.0, 0.0); }
+    if (sum.z > sum.x && sum.z >= sum.y) { ahead = f32x3(0.0, 0.0, 1.0); }
+    let mid = (lo + hi) * 0.5;
+    for (i in 0..n.count)
+    {
+        let p = n.at[i];
+        let out = select(c.hold == .body, f32x3(p.x - mid.x, 0.0, p.z - mid.z), ahead);
+        let mine = dot(n.normal[i], out);
+        if (!(mine > 0.0)) { continue; }
+        let at = cell_of(p, c.thin);
+        for (k in 0..i32(27))
+        {
+            let cell = at + i32x3(k % 3 - 1, k / 3 % 3 - 1, k / 9 - 1);
+            var j = head[u64(cell_hash(cell)) & (slots - 1)];
+            while (j != NONE)
+            {
+                if (j != i
+                    && length(n.at[j] - p) < c.thin
+                    && dot(n.normal[j], n.normal[i]) < -0.5
+                    && up[j] == j
+                    && root_of(up, i) != j)
+                {
+                    up[j] = root_of(up, i);
+                }
+                j = then[j];
+            }
+        }
+    }
+}
+
+fn weld(scratch: *mem.Arena, s: *const Source, c: *const Cut, lo: f32x3, hi: f32x3) -> Net
+{
+    let nv = len(s.positions);
+    var n = Net{
+        of = mem.alloc(scratch, u32, nv),
+        at = mem.alloc(scratch, f32x3, nv),
+        normal = mem.alloc(scratch, f32x3, nv),
+        vertex = mem.alloc(scratch, u32, nv),
+        free = mem.alloc(scratch, f32, nv),
+        used = mem.alloc(scratch, bool, nv),
+        dist = mem.alloc(scratch, f32, nv),
+        owner = mem.alloc(scratch, u32, nv),
+        first = mem.alloc(scratch, u32, nv + 1),
+        ..
+    };
+    let slots = power_over(nv * 2);
+    let table = mem.alloc(scratch, u32, slots);
+    for (i in 0..slots) { table[i] = NONE; }
+    for (v in 0..nv)
+    {
+        let p = s.positions[v];
+        var h = u64(hash3(bitcast(u32, p.x), bitcast(u32, p.y), bitcast(u32, p.z))) & (slots - 1);
+        while (table[h] != NONE && !same(n.at[table[h]], p)) { h = (h + 1) & (slots - 1); }
+        if (table[h] == NONE)
+        {
+            table[h] = n.count;
+            n.at[n.count] = p;
+            n.normal[n.count] = f32x3(0.0);
+            n.vertex[n.count] = trunc(u32, v);
+            n.free[n.count] = 1.0;
+            n.count += 1;
+        }
+        let g = table[h];
+        n.of[v] = g;
+        n.normal[g] += s.normals[v];
+        var free = freedom(c, p, lo, hi);
+        if (len(s.paint) == nv) { free = select(s.paint[v] < 0.02, 0.0, min(s.paint[v], 1.0)); }
+        n.free[g] = min(n.free[g], free);
+    }
+    for (i in 0..n.count) { n.normal[i] = unit(n.normal[i], f32x3(0.0, 0.0, 1.0)); }
+    let up = mem.alloc(scratch, u32, u64(n.count));
+    for (i in 0..n.count) { up[i] = i; }
+    join_sheets(scratch, &n, up, c, lo, hi);
+    for (i in 0..n.count)
+    {
+        let g = root_of(up, i);
+        n.free[g] = min(n.free[g], n.free[i]);
+    }
+    for (v in 0..nv) { n.of[v] = root_of(up, n.of[v]); }
+    // Neighbors along the triangles' sides (some twice, which does no harm).
+    let tris = len(s.indices) / 3;
+    n.next = mem.alloc(scratch, u32, tris * 6);
+    n.near = mem.alloc(scratch, f32, tris * 6);
+    for (i in 0..n.count + 1) { n.first[i] = 0; }
+    for (i in 0..n.count) { n.used[i] = false; }
+    for (t in 0..tris)
+    {
+        for (k in 0..u64(3))
+        {
+            let a = n.of[s.indices[t * 3 + k]];
+            let b = n.of[s.indices[t * 3 + (k + 1) % 3]];
+            if (a == b) { continue; }
+            n.first[a + 1] += 1;
+            n.first[b + 1] += 1;
+        }
+    }
+    for (i in 0..n.count) { n.first[i + 1] += n.first[i]; }
+    let fill = mem.alloc(scratch, u32, u64(n.count));
+    for (i in 0..n.count) { fill[i] = n.first[i]; }
+    for (t in 0..tris)
+    {
+        for (k in 0..u64(3))
+        {
+            let a = n.of[s.indices[t * 3 + k]];
+            let b = n.of[s.indices[t * 3 + (k + 1) % 3]];
+            if (a == b) { continue; }
+            let d = length(n.at[a] - n.at[b]);
+            n.next[fill[a]] = b;
+            n.near[fill[a]] = d;
+            n.next[fill[b]] = a;
+            n.near[fill[b]] = d;
+            fill[a] += 1;
+            fill[b] += 1;
+            if (n.free[a] > 0.0 || n.free[b] > 0.0) { n.used[a] = true; n.used[b] = true; }
+        }
+    }
+    return n;
+}
+
+// Bead `bead` at place g takes the places nearer to it than to any bead before.
+fn spread(n: *Net, h: *Heap, g: u32, bead: u32)
+{
+    n.dist[g] = 0.0;
+    n.owner[g] = bead;
+    h.count = 0;
+    heap_push(h, 0.0, g);
+    while (h.count > 0)
+    {
+        let (d, i) = heap_pop(h);
+        if (d > n.dist[i] || n.owner[i] != bead) { continue; }
+        for (k in n.first[i]..n.first[i + 1])
+        {
+            let j = n.next[k];
+            let e = d + n.near[k];
+            if (!n.used[j] || e >= n.dist[j]) { continue; }
+            n.dist[j] = e;
+            n.owner[j] = bead;
+            heap_push(h, e, j);
+        }
+    }
+}
+
+// The used place that is furthest from every bead; `rim`: of those that are held.
+fn furthest(n: *const Net, rim: bool) -> (u32, f32)
+{
+    var best = NONE;
+    var d: f32 = 0.0;
+    for (i in 0..n.count)
+    {
+        if (!n.used[i] || (rim && n.free[i] > 0.0) || n.dist[i] <= d) { continue; }
+        best = i;
+        d = n.dist[i];
+    }
+    return (best, d);
+}
+
+// Chooses the beads: their places. Every used place then has the bead it goes with.
+fn choose(scratch: *mem.Arena, n: *Net, area: f32, most: u32, out: []u32) -> u32
+{
+    var used: u32 = 0;
+    var start = NONE;
+    var off: f32 = -1.0;
+    var mid = f32x3(0.0);
+    for (i in 0..n.count)
+    {
+        n.dist[i] = FAR;
+        n.owner[i] = NONE;
+        if (n.used[i]) { used += 1; mid += n.at[i]; }
+    }
+    if (used == 0) { return 0; }
+    if (used <= most)
+    {
+        var all: u32 = 0;
+        for (i in 0..n.count)
+        {
+            if (!n.used[i]) { continue; }
+            out[all] = i;
+            n.owner[i] = all;
+            n.dist[i] = 0.0;
+            all += 1;
+        }
+        return all;
+    }
+    mid = mid / f32(used);
+    var held = false;
+    for (i in 0..n.count) { held = held || (n.used[i] && n.free[i] == 0.0); }
+    for (i in 0..n.count)
+    {
+        if (!n.used[i] || (held && n.free[i] > 0.0)) { continue; }
+        let d = length(n.at[i] - mid);
+        if (d > off) { off = d; start = i; }
+    }
+    let room = u64(n.first[n.count]) + 16;
+    var h = Heap{
+        key = mem.alloc(scratch, f32, room),
+        item = mem.alloc(scratch, u32, room),
+        count = 0,
+    };
+    out[0] = start;
+    spread(n, &h, start, 0);
+    var count: u32 = 1;
+    // First along where it is held, or the cloth would come off there between two beads.
+    let apart = 0.9 * sqrt(max(area, 1.0e-12) / (0.866 * f32(most)));
+    while (held && count < most / 2)
+    {
+        let (g, d) = furthest(n, true);
+        if (g == NONE || d < apart) { break; }
+        out[count] = g;
+        spread(n, &h, g, count);
+        count += 1;
+    }
+    while (count < most)
+    {
+        let (g, d) = furthest(n, false);
+        if (g == NONE) { break; }
+        out[count] = g;
+        spread(n, &h, g, count);
+        count += 1;
+    }
+    return count;
+}
+
+// A set of pairs or triples of beads.
+struct Set
+{
+    keys: []u64,   // 0: free
+    value: []u32,
+}
+
+fn make_set(scratch: *mem.Arena, n: u64) -> Set
+{
+    let size = power_over(n * 2);
+    let s = Set{ keys = mem.alloc(scratch, u64, size), value = mem.alloc(scratch, u32, size) };
+    for (i in 0..size) { s.keys[i] = 0; }
+    return s;
+}
+
+// Where `key` (not 0) is or would be; true: it is there.
+fn find(s: *const Set, key: u64) -> (u64, bool)
+{
+    let mask = len(s.keys) - 1;
+    var h = (key * 0x9E3779B97F4A7C15 >> 20) & mask;
+    while (s.keys[h] != 0 && s.keys[h] != key) { h = (h + 1) & mask; }
+    return (h, s.keys[h] == key);
+}
+
+fn pair_key(a: u32, b: u32) -> u64
+{
+    return (u64(min(a, b)) << 16 | u64(max(a, b))) + 1;
+}
+
+struct Edge
+{
+    a: u32,
+    b: u32,
+    over: [2]u32,   // the corners across it, of the faces on its two sides
+}
+
+// The first of these rounds that neither bead is in yet; NONE: there is none.
+fn round_for(busy: []u32, a: u32, b: u32, from: u32, to: u32) -> u32
+{
+    let taken = busy[a] | busy[b];
+    for (k in from..to)
+    {
+        if ((taken >> k & 1) == 0) { busy[a] |= 1 << k; busy[b] |= 1 << k; return k; }
+    }
+    return NONE;
+}
+
+const STRETCH_ROUNDS: u32 = 18;   // at most, of data.MAX_ROUNDS
+
+// How far each bead is from the held ones, along the links.
+fn measure(at: []const f32x3, beads: []data.Bead, edges: []const Edge)
+{
+    for (i in 0..len(beads))
+    {
+        let held = beads[i].free == 0.0;
+        beads[i].root = trunc(u32, i);
+        beads[i].far = select(held, 0.0, FAR);
+    }
+    var going = true;
+    while (going)
+    {
+        going = false;
+        for (k in 0..len(edges))
+        {
+            let a = edges[k].a;
+            let b = edges[k].b;
+            let d = length(at[a] - at[b]);
+            if (beads[a].far + d < beads[b].far * 0.99999)
+            {
+                beads[b].far = beads[a].far + d;
+                beads[b].root = beads[a].root;
+                going = true;
+            }
+            if (beads[b].far + d < beads[a].far * 0.99999)
+            {
+                beads[a].far = beads[b].far + d;
+                beads[a].root = beads[b].root;
+                going = true;
+            }
+        }
+    }
+    for (i in 0..len(beads))
+    {
+        let b = &beads[i];
+        if (b.far >= FAR) { b.far = -1.0; b.root = trunc(u32, i); continue; }
+        // (the way along the links goes to and fro: on flat cloth it is the straight one)
+        let straight = length(at[i] - at[b.root]);
+        b.far = select(b.far < straight * 1.15, straight * 1.01, b.far * 0.96);
+    }
+}
+
+// p from the triangle's corners: as much of a and of b, and how far it is from the triangle.
+fn within(p: f32x3, a: f32x3, b: f32x3, c: f32x3) -> (f32, f32, f32)
+{
+    let u = a - c;
+    let v = b - c;
+    let w = p - c;
+    let uu = dot(u, u);
+    let uv = dot(u, v);
+    let vv = dot(v, v);
+    let wu = dot(w, u);
+    let wv = dot(w, v);
+    let det = uu * vv - uv * uv;
+    if (det < 1.0e-6 * uu * vv || det <= 0.0) { return (0.0, 0.0, FAR); }
+    let s = (wu * vv - wv * uv) / det;
+    let t = (wv * uu - wu * uv) / det;
+    var x = max(s, 0.0);
+    var y = max(t, 0.0);
+    var z = max(1.0 - s - t, 0.0);
+    let all = x + y + z;
+    x = x / all;
+    y = y / all;
+    z = z / all;
+    return (s, t, length(a * x + b * y + c * z - p));
+}
+
+fn bind_to(
+    beads: []const data.Bead,
+    faces: []const u32,
+    at: []const f32x3,
+    normals: []const f32x3,
+    owner: u32,
+    p: f32x3,
+) -> data.Bind
+{
+    let alone = data.Bind{
+        beads = owner | (owner << 10) | (owner << 20),
+        a = 1.0,
+        b = 0.0,
+        lift = 0.0,
+    };
+    if (same(at[owner], p)) { return alone; }
+    var best = alone;
+    var near = FAR;
+    let mine = beads[owner];
+    // The faces around its own bead, and around those they reach.
+    for (k in 0..mine.faces * 2 + 1)
+    {
+        var i = owner;
+        if (k > 0)
+        {
+            let f = faces[mine.first_face + (k - 1) / 2];
+            i = select((k & 1) == 1, f & 0xFFFF, f >> 16);
+        }
+        let around = beads[i];
+        for (m in around.first_face..around.first_face + around.faces)
+        {
+            let b = faces[m] & 0xFFFF;
+            let c = faces[m] >> 16;
+            let (s, t, d) = within(p, at[i], at[b], at[c]);
+            if (d >= near) { continue; }
+            near = d;
+            let x = clamp(s, -1.0, 2.0);
+            let y = clamp(t, -1.0, 2.0);
+            let z = 1.0 - x - y;
+            let n = unit(normals[i] * x + normals[b] * y + normals[c] * z, f32x3(0.0));
+            let q = at[i] * x + at[b] * y + at[c] * z;
+            best = { beads = i | (b << 10) | (c << 20), a = x, b = y, lift = dot(p - q, n) };
+        }
+    }
+    return best;
+}
+
+// The pattern of a mesh, in `arena`; what is wrong with the mesh, or "".
+pub fn make(
+    arena: *mem.Arena,
+    scratch: *mem.Arena,
+    s: *const Source,
+    cut: Cut,
+) -> (Pattern, []const u8)
+{
+    var out = Pattern{ .. };
+    let c = &cut;
+    let nv = len(s.positions);
+    let tris = len(s.indices) / 3;
+    if (nv < 3 || tris == 0) { return (out, "The mesh has no triangles"); }
+    var lo = f32x3(FAR);
+    var hi = f32x3(-FAR);
+    for (i in 0..nv) { lo = min(lo, s.positions[i]); hi = max(hi, s.positions[i]); }
+    var n = weld(scratch, s, c, lo, hi);
+    var area: f32 = 0.0;
+    var front = f32x3(0.0);
+    for (t in 0..tris)
+    {
+        let a = n.of[s.indices[t * 3]];
+        let b = n.of[s.indices[t * 3 + 1]];
+        let d = n.of[s.indices[t * 3 + 2]];
+        if (!n.used[a] || !n.used[b] || !n.used[d]) { continue; }
+        let side = cross(n.at[b] - n.at[a], n.at[d] - n.at[a]) * 0.5;
+        area += length(side);
+        front += side;
+    }
+    let most = clamp(c.beads, 16, data.MAX_BEADS);
+    let places = mem.alloc(scratch, u32, u64(max(most, n.count)));
+    let count = choose(scratch, &n, area, most, places);
+    var loose: u32 = 0;
+    for (i in 0..count) { if (n.free[places[i]] > 0.0) { loose += 1; } }
+    if (loose == 0) { return (out, "All of it is held: nothing is left to move"); }
+    if (loose < 6) { return (out, "The mesh has too few corners to bend: subdivide it"); }
+    if (loose == count) { return (out, "Nothing holds it: it would fall"); }
+
+    let beads = mem.alloc(arena, data.Bead, u64(count));
+    let at = mem.alloc(scratch, f32x3, u64(count));
+    for (i in 0..count)
+    {
+        let g = places[i];
+        beads[i] = { vertex = n.vertex[g], free = n.free[g], .. };
+        at[i] = n.at[g];
+    }
+    // Links and faces.
+    let edges = mem.alloc(scratch, Edge, tris * 3);
+    var edge_count: u32 = 0;
+    var ends = make_set(scratch, tris * 3 + 16);
+    var seen = make_set(scratch, tris + 16);
+    let corners = mem.alloc(scratch, u32x3, tris);
+    var face_count: u32 = 0;
+    for (t in 0..tris)
+    {
+        var o: [3]u32 = undefined;
+        var in_it = true;
+        for (k in 0..u64(3))
+        {
+            let g = n.of[s.indices[t * 3 + k]];
+            o[k] = n.owner[g];
+            in_it = in_it && n.used[g] && o[k] != NONE;
+        }
+        if (!in_it) { continue; }
+        for (k in 0..u64(3))
+        {
+            let a = o[k];
+            let b = o[(k + 1) % 3];
+            if (a == b) { continue; }
+            let (h, there) = find(&ends, pair_key(a, b));
+            if (there) { continue; }
+            ends.keys[h] = pair_key(a, b);
+            ends.value[h] = edge_count;
+            edges[edge_count] = { a = a, b = b, over = [NONE, NONE] };
+            edge_count += 1;
+        }
+        if (o[0] == o[1] || o[1] == o[2] || o[2] == o[0]) { continue; }
+        let low = min(o[0], min(o[1], o[2]));
+        let high = max(o[0], max(o[1], o[2]));
+        let key = u64(low) << 32 | u64(o[0] + o[1] + o[2] - low - high) << 16 | u64(high);
+        let (h, there) = find(&seen, key);
+        if (there) { continue; }
+        seen.keys[h] = key;
+        var f = u32x3(o[0], o[1], o[2]);
+        let side = cross(at[f.y] - at[f.x], at[f.z] - at[f.x]);
+        let out_way = n.normal[places[f.x]] + n.normal[places[f.y]] + n.normal[places[f.z]];
+        if (dot(side, out_way) < 0.0) { f = u32x3(o[0], o[2], o[1]); }
+        corners[face_count] = f;
+        face_count += 1;
+        for (k in 0..u64(3))
+        {
+            let (e, _) = find(&ends, pair_key(o[k], o[(k + 1) % 3]));
+            let edge = &edges[ends.value[e]];
+            let other = o[(k + 2) % 3];
+            if (edge.over[0] == NONE)
+            {
+                edge.over[0] = other;
+            }
+            else if (edge.over[1] == NONE)
+            {
+                edge.over[1] = other;
+            }
+        }
+    }
+    if (face_count == 0) { return (out, "The mesh has too few corners to bend: subdivide it"); }
+    measure(at, beads, edges[0..edge_count]);
+
+    // Each bead's faces.
+    let around = mem.alloc(arena, u32, u64(face_count) * 3);
+    for (f in 0..face_count)
+    {
+        beads[corners[f].x].faces += 1;
+        beads[corners[f].y].faces += 1;
+        beads[corners[f].z].faces += 1;
+    }
+    var sum: u32 = 0;
+    for (i in 0..count) { beads[i].first_face = sum; sum += beads[i].faces; beads[i].faces = 0; }
+    let normals = mem.alloc(scratch, f32x3, u64(count));
+    for (i in 0..count) { normals[i] = f32x3(0.0); }
+    for (f in 0..face_count)
+    {
+        let q = corners[f];
+        let side = cross(at[q.y] - at[q.x], at[q.z] - at[q.x]);
+        let turns: [3]u32x3 = [q, u32x3(q.y, q.z, q.x), u32x3(q.z, q.x, q.y)];
+        for (k in 0..u64(3))
+        {
+            let b = &beads[turns[k].x];
+            around[b.first_face + b.faces] = turns[k].y | (turns[k].z << 16);
+            b.faces += 1;
+            normals[turns[k].x] += side;
+        }
+    }
+    for (i in 0..count) { normals[i] = unit(normals[i], f32x3(0.0)); }
+
+    // Rounds: first what keeps its size, then what keeps it from folding.
+    let busy = mem.alloc(scratch, u32, u64(count));
+    for (i in 0..count) { busy[i] = 0; }
+    let links = mem.alloc(scratch, data.Link, u64(edge_count) * 2);
+    let turn = mem.alloc(scratch, u32, u64(edge_count) * 2);
+    var link_count: u32 = 0;
+    var tally: [33]u32 = undefined;
+    for (k in 0..u64(33)) { tally[k] = 0; }
+    var stretch: u32 = 0;
+    for (bend in 0..u32(2))
+    {
+        for (k in 0..edge_count)
+        {
+            var a = edges[k].a;
+            var b = edges[k].b;
+            if (bend == 1)
+            {
+                a = edges[k].over[0];
+                b = edges[k].over[1];
+                if (a == NONE || b == NONE || a == b) { continue; }
+                let (h, there) = find(&ends, pair_key(a, b));
+                if (there) { continue; }
+                if (u64(edge_count + link_count) * 2 < len(ends.keys))
+                {
+                    ends.keys[h] = pair_key(a, b);
+                    ends.value[h] = NONE;
+                }
+            }
+            let d = length(at[a] - at[b]);
+            if ((beads[a].free == 0.0 && beads[b].free == 0.0) || d <= 0.0) { continue; }
+            let from = select(bend == 0, u32(0), stretch);
+            let to = select(bend == 0, STRETCH_ROUNDS, data.MAX_ROUNDS);
+            let round = round_for(busy, a, b, from, to);
+            if (round == NONE) { continue; }   // (a bead with very many neighbors: one less)
+            links[link_count] = { ends = a | (b << 16), length = d };
+            turn[link_count] = round;
+            tally[round] += 1;
+            link_count += 1;
+        }
+        if (bend == 0)
+        {
+            for (k in 0..STRETCH_ROUNDS) { if (tally[k] > 0) { stretch = k + 1; } }
+            for (i in 0..count) { busy[i] = 0; }
+        }
+    }
+    var part = data.Part{ beads = count, vertices = trunc(u32, nv), stretch = stretch, .. };
+    var begin: u32 = 0;
+    for (k in 0..data.MAX_ROUNDS)
+    {
+        part.round_at[k] = begin;
+        begin += tally[k];
+        if (tally[k] > 0) { part.rounds = k + 1; }
+    }
+    part.round_at[data.MAX_ROUNDS] = begin;
+    let sorted = mem.alloc(arena, data.Link, u64(link_count));
+    var fill = part.round_at;
+    for (k in 0..link_count) { sorted[fill[turn[k]]] = links[k]; fill[turn[k]] += 1; }
+
+    // Where the mesh's vertices are among them.
+    let binds = mem.alloc(arena, data.Bind, nv);
+    for (v in 0..nv)
+    {
+        let g = n.of[v];
+        binds[v] = { beads = data.HELD, a = 0.0, b = 0.0, lift = 0.0 };
+        if (!n.used[g] || n.free[g] == 0.0 || n.owner[g] == NONE) { continue; }
+        binds[v] = bind_to(beads, around, at, normals, n.owner[g], s.positions[v]);
+    }
+    out.beads = beads;
+    out.links = sorted;
+    out.faces = around;
+    out.binds = binds;
+    out.part = part;
+    for (i in 0..count) { out.reach = max(out.reach, beads[i].far); }
+    let along = select(hi.x - lo.x >= hi.z - lo.z, f32x3(1.0, 0.0, 0.0), f32x3(0.0, 0.0, 1.0));
+    if (c.hold == .left) { out.way = along; }
+    if (c.hold == .right) { out.way = -along; }
+    if (c.hold == .top || c.hold == .corners) { out.way = f32x3(0.0, -1.0, 0.0); }
+    out.front = unit(front, f32x3(0.0, 0.0, 1.0));
+    return (out, "");
+}
+
+// A flat sheet, `size` wide and high and that many cells each way, its middle at the origin and its
+// front toward +z.
+pub fn sheet(arena: *mem.Arena, size: f32x2, cells: u32x2) -> Source
+{
+    let across = cells.x + 1;
+    let n = u64(across * (cells.y + 1));
+    let at = mem.alloc(arena, f32x3, n);
+    let normals = mem.alloc(arena, f32x3, n);
+    let indices = mem.alloc(arena, u32, u64(cells.x * cells.y) * 6);
+    for (y in 0..cells.y + 1)
+    {
+        for (x in 0..across)
+        {
+            let u = f32(x) / f32(cells.x) - 0.5;
+            let v = 0.5 - f32(y) / f32(cells.y);
+            at[y * across + x] = f32x3(u * size.x, v * size.y, 0.0);
+            normals[y * across + x] = f32x3(0.0, 0.0, 1.0);
+        }
+    }
+    var k: u64 = 0;
+    for (y in 0..cells.y)
+    {
+        for (x in 0..cells.x)
+        {
+            let a = y * across + x;
+            let b = a + 1;
+            let c = a + across;
+            let d = c + 1;
+            // (the diagonals take turns, or it would fold more easily one way)
+            var q: [6]u32 = [a, c, b, b, c, d];
+            if (((x + y) & 1) == 1) { q = [a, c, d, a, d, b]; }
+            for (i in 0..u64(6)) { indices[k] = q[i]; k += 1; }
+        }
+    }
+    return { positions = at, normals = normals, indices = indices, paint = [] };
+}
