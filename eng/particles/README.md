@@ -77,7 +77,7 @@ frame of its own, fading in and out over one another:
 - `"strands"`: births only in thin strands down the wind, so many meters apart, that wander, end and begin again: long
   streams of leaves. The ribbons of `"streams"` are wide and many, and fill the air: dust, spray, loose petals.
 - `"leaves": true`: the births go with how many leaves the scene has in its wind (Render Settings, `wind_leaves`):
-  none in a room whose settings say 0.
+  none in a room whose settings say 0, where those of the place before do not come along with the camera either.
 - `"near"`: a layer has births at its `"rate"` only with the camera so near its emitter: a fountain costs nothing from afar.
 - `"hold": true`: the particle keeps its place on the emitter, through its turns too, and its velocity
   only aims it. `"gravity"` lifts it, and `"drag"` pulls it to the air's movement past it, so a carried
