@@ -738,6 +738,10 @@ card at rest). Light at its edges (`Fur.edge`) adds nothing that can be measured
 Closer than that it does not grow: there is room for 196,608 strands and 1,048,576 points in a frame, 318 MB with all else at
 High. It is there as long as something has hair or fur.
 
+Depth of field lays a sharp hair's own light once more over what it has blurred behind it (`dof_hair_fs`):
+a pixel holds both, with one depth, and would else keep a sharp speck of a lamp, or lose a thin strand. It costs
+0.08 ms for a face close by at 2560x1440 (busy PC).
+
 ### Skin
 
 Light that enters skin comes out again a little beside where it went in, red farther than blue. So a shadow's edge
@@ -785,9 +789,6 @@ its passes and memory. Code: `water.lane`, `shaders/water/`. The scene's terrain
 trees hide before anything is shaded, and the land draws the shoreline. It is drawn after the light and
 before the clouds, the sky's air and the fog, and writes depth and motion: they all lie over it as over
 land, and temporal anti-aliasing, depth of field and motion blur know it.
-Depth of field lays a sharp hair's own light once more over what it has blurred behind it (`dof_hair_fs`):
-a pixel holds both, with one depth, and would else keep a sharp speck of a lamp, or lose a thin strand. It costs
-0.08 ms for a face close by at 2560x1440 (busy PC).
 
 **Ripples** are one tile of 48 waves, laid three times at 2.3, 7.9 and 27 m, each drifting at the speed waves of its
 size have, across the wind. The scene's wind says how steep they are (Cox and Munk's slopes). A mip
