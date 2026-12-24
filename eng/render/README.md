@@ -546,8 +546,8 @@ culling), after the ground and the objects are drawn, so nothing arrives a frame
 shines through from behind, and shadows are looked up on the side it is lit from. Blades are not
 drawn into shadow maps. They shade each other with contact shadows, which a scene has to switch on.
 
-**Wind and feet.** `Lighting.wind`, `wind_from` and `wind_gusts` bend them: gusts cross the field as
-patches. `render.press_grass(&r, { id, at, radius })` each frame lays grass down around something; it
+**Wind and feet.** The scene's wind (`eng/wind`) bends them: fronts cross the field, the blades lie over as
+one passes and spring back, and are paler while they lie. Beyond the blades the ground carries that brightness on. `render.press_grass(&r, { id, at, radius })` each frame lays grass down around something; it
 rises again over some seconds. The scene does it for characters and moving bodies. The map of what
 lies is 32 x 32 m around the camera and is only updated while something lies in it. Motion vectors have both.
 
@@ -626,7 +626,13 @@ one the camera sees, or it would lie in its own shadow.
 **Light.** Leaves and hulls are marked as leaves in the G-buffer: the sun shines through them, and ambient
 occlusion found on the screen darkens them by 60% at most, since a leaf in front of a leaf is no wall.
 
-**Wind** leans the whole tree, swings its branches and flutters its leaves, in shadows and in motion vectors too.
+**Wind** (`eng/wind`) leans the whole tree as a front passes, and it swings back past where it stood: tall ones slowly,
+saplings quickly, firs less than maples (`give`). Branches follow later, the further out the later, and leaves flutter
+most at the front and turn their paler sides out. How far over is worked out once a plant (`place_plants`), and has an
+end: a storm holds a tree over and shakes it, no further. Branches stop where a tree is under 70 to 140 pixels tall and
+the lean under 5 to 10; the brightness goes on to the horizon. Shadows and motion vectors have all of it but the
+brightness. All the wind's readers together cost 0.04 ms at a forest's edge at 1440p (RX 7900 XTX, High); water's share
+is not measured.
 
 **Measured.** `outdoor.exe --bench`, 774,316 plants on 4 x 4 km (361,000 trees and bushes, the rest clumps of flowers), 1440p,
 RX 7900 XTX, ms: medians. Other programs drew at the time, so worst frames are not known. Budget to draw them:
@@ -840,7 +846,8 @@ before the clouds, the sky's air and the fog, and writes depth and motion: they 
 land, and temporal anti-aliasing, depth of field and motion blur know it.
 
 **Ripples** are one tile of 48 waves, laid three times at 2.3, 7.9 and 27 m, each drifting at the speed waves of its
-size have, across the wind. The scene's wind says how steep they are (Cox and Munk's slopes). A mip
+size have, across the wind. The scene's wind says how steep they are (Cox and Munk's slopes), and a
+gust roughens the water it runs over. A mip
 holds the mean square of the slopes too: what is too small to see makes the water rougher, so far water shines
 in a wide band and does not sparkle.
 
