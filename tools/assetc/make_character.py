@@ -7,6 +7,8 @@
 #   samples/character/data/character.glb   a figure of about 5,000 vertices, 23 joints with
 #                                          Mixamo's names, clips Idle, Walk, Run and Wave
 #   samples/character/data/crowd.glb       the same at under 2,000 vertices
+#   samples/cloth/data/cloaked.glb         the crowd figure in a cloak (eng.cloth), a mesh of its
+#                                          own on the same skeleton
 #   samples/model/data/rig.glb             a small rig with everything the converter handles:
 #                                          cubic, step and sparse linear keys, normalized
 #                                          integers, five influences a vertex, a scaled and
@@ -297,6 +299,48 @@ def body(cell):
     return parts
 
 
+CLOAK = ('Cloak', (0.36, 0.05, 0.04), 0.9)
+
+
+def cloak(across=24, down=30):
+    """Around the neck and over the shoulders, open in front, down to the calves. The chest holds
+    all of it above the hips' height, and shares with them below: where it hangs without cloth."""
+    # height, half width, half depth, how far round from the back (degrees)
+    rings = [(1.54, 0.085, 0.085, 125), (1.525, 0.13, 0.12, 120), (1.49, 0.20, 0.165, 100), (1.40, 0.225, 0.19, 78),
+             (1.20, 0.235, 0.215, 68), (0.95, 0.26, 0.24, 68), (0.60, 0.32, 0.28, 76), (0.28, 0.36, 0.32, 82)]
+    far = [0.0]
+    for a, b in zip(rings, rings[1:]):
+        far.append(far[-1] + math.dist(a[:3], b[:3]))
+    part = dict(material=len(MATERIALS), pos=[], nrm=[], uv=[], w=[], idx=[])
+    chest, hips = NAMES.index('Spine2'), NAMES.index('Hips')
+    for y in range(down + 1):
+        d = far[-1] * y / down
+        i = max(k for k in range(len(rings) - 1) if far[k] <= d + 1e-9)
+        t = (d - far[i]) / (far[i + 1] - far[i])
+        h, wide, deep, turn = (a + (b - a) * t for a, b in zip(rings[i], rings[i + 1]))
+        for x in range(across + 1):
+            a = math.radians(turn) * (2.0 * x / across - 1.0)
+            part['pos'].append((-math.sin(a) * wide, h, -math.cos(a) * deep))
+            part['uv'].append((x / across, y / down))
+            low = min(max((1.15 - h) / 0.3, 0.0), 1.0) * 0.6
+            part['w'].append([(chest, 1.0 - low)] + ([(hips, low)] if low > 0.0 else []))
+    row = across + 1
+    for y in range(down):
+        for x in range(across):
+            a = y * row + x
+            c = a + row
+            part['idx'] += [a, c, a + 1, a + 1, c, c + 1] if (x + y) % 2 == 0 else [a, c, c + 1, a, c + 1, a + 1]
+    nrm = [(0.0, 0.0, 0.0)] * len(part['pos'])
+    for k in range(0, len(part['idx']), 3):
+        a, b, c = part['idx'][k:k + 3]
+        u, v = sub(part['pos'][b], part['pos'][a]), sub(part['pos'][c], part['pos'][a])
+        n = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+        for i in (a, b, c):
+            nrm[i] = add(nrm[i], n)
+    part['nrm'] = [unit(n) for n in nrm]
+    return part
+
+
 # ---------------------------------------------------------------- motion
 
 RATE = 30
@@ -392,11 +436,11 @@ def bind_matrices():
     return [inverse(trs(PLACE[j], TURN[j], (1, 1, 1))) for j in range(len(NAMES))]
 
 
-def write_character(path, cell, clips=None, prefix='mixamorig:'):
+def write_character(path, cell, clips=None, prefix='mixamorig:', cloaked=False):
     g = Glb()
     prims = []
     total = 0
-    for part in body(cell):
+    for part in body(cell) + ([cloak()] if cloaked else []):
         b = [bytes_of(w) for w in part['w']]
         total += len(b)
         prims.append({'attributes': {
@@ -412,6 +456,8 @@ def write_character(path, cell, clips=None, prefix='mixamorig:'):
             node['children'] = kids
         nodes.append(node)
     nodes.append({'name': 'Figure', 'mesh': 0, 'skin': 0})
+    if cloaked:
+        nodes.append({'name': 'Cloak', 'mesh': 1, 'skin': 0})
     ibm = g.accessor(g.view(b''.join(struct.pack('<16f', *columns(m)) for m in bind_matrices())), 5126, len(NAMES), 'MAT4')
     anims = []
     for clip in CLIPS if clips is None else clips:
@@ -427,11 +473,12 @@ def write_character(path, cell, clips=None, prefix='mixamorig:'):
             channel(j, 'rotation', [p[j][1] for p in f], 'VEC4')
         anims.append({'name': clip[0], 'samplers': samplers, 'channels': channels})
     g.write(path, {
-        'scene': 0, 'scenes': [{'nodes': [0, len(NAMES)]}], 'nodes': nodes,
-        'meshes': [{'name': 'Figure', 'primitives': prims}],
+        'scene': 0, 'scenes': [{'nodes': [0] + list(range(len(NAMES), len(nodes)))}], 'nodes': nodes,
+        'meshes': [{'name': 'Figure', 'primitives': prims[:4]}] + [{'name': 'Cloak', 'primitives': prims[4:]}][:len(prims) - 4],
         'skins': [{'joints': list(range(len(NAMES))), 'inverseBindMatrices': ibm, 'skeleton': 0}],
-        'materials': [{'name': n, 'pbrMetallicRoughness': {'baseColorFactor': [*c, 1.0], 'roughnessFactor': r, 'metallicFactor': 0.0}}
-                      for n, c, r in MATERIALS],
+        'materials': [{'name': n, 'pbrMetallicRoughness': {'baseColorFactor': [*c, 1.0], 'roughnessFactor': r, 'metallicFactor': 0.0},
+                       **({'doubleSided': True} if n == 'Cloak' else {})}
+                      for n, c, r in MATERIALS + ([CLOAK] if cloaked else [])],
         **({'animations': anims} if anims else {})})
     print('             %d vertices, %d triangles' % (total, sum(len(p['idx']) for p in []) or sum(g.accessors[p['indices']]['count'] for p in prims) // 3))
 
@@ -572,5 +619,8 @@ if __name__ == '__main__':
     data = os.path.join(ROOT, 'samples', 'character', 'data')
     os.makedirs(data, exist_ok=True)
     write_rig(os.path.join(model, 'rig.glb'))
+    worn = os.path.join(ROOT, 'samples', 'cloth', 'data')
+    os.makedirs(worn, exist_ok=True)
+    write_character(os.path.join(worn, 'cloaked.glb'), 0.038, cloaked=True)
     write_character(os.path.join(data, 'crowd.glb'), 0.038)
     write_character(os.path.join(data, 'character.glb'), 0.0245)
