@@ -64,6 +64,10 @@ undo and files are the paint's, and no other map is stored. Blades exist only on
 
 ## Trees and plants
 
+Ground and map revisions select tiles for procedural growth. Hand placement, removal and their
+undo steps also invalidate affected tiles without reloading models. The mount publishes changed
+[plant ranges](../plants/README.md#editing-a-stand) to rendering and collision together.
+
 `plants` of the file are up to 16 sets, 32 kinds in all ([eng.plants](../plants/README.md)): where they grow, by slope, height,
 patches and ground material, and which models, how many of each, how large and in what colors.
 
