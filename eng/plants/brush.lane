@@ -1,0 +1,229 @@
+// Density edits never change the jittered grid. Merge new candidates in
+// grid order so the next pack has exactly the order of a full regeneration.
+import std.cpu;
+import std.mem;
+import eng.terrain;
+import eng.terrain.data as land;
+import eng.water;
+import eng.plants.data;
+
+pub fn grow_maps(
+    s: *Stand,
+    f: *const terrain.Field,
+    pool: *cpu.Pool,
+    sets: []const Set,
+    edits: []const MapEdit,
+    wet: *const water.Water,
+)
+{
+    let g = &f.grid;
+    var rims: u32 = 0;
+    var width: f32 = 0.0;
+    for (k in 0..len(sets))
+    {
+        if (sets[k].rim <= 0.0) { continue; }
+        rims |= u32(1) << trunc(u32, k);
+        width = max(width, sets[k].rim_width);
+    }
+    let cell = f32(land.TILE) * g.spacing / f32(COVER_SIDE);
+    let reach = min(COVER_SIDE, u32(ceil(width / cell)) + 1);
+    // Bound scratch even when undo restores several widely separated maps.
+    // Accumulate all edits affecting a tile before visiting its candidates.
+    for (t in 0..len(edits))
+    {
+        let tile = trunc(u32, t);
+        let x = tile % g.tiles.x;
+        let z = tile / g.tiles.x;
+        let base = u32x2(x, z) * COVER_SIDE;
+        let end = base + u32x2(COVER_SIDE);
+        var lo = end;
+        var hi = base;
+        var mask = edits[t].mask;
+        if (mask != 0)
+        {
+            lo = base + edits[t].lo / 2;
+            hi = base + (edits[t].hi + u32x2(1)) / 2;
+        }
+        if (rims != 0)
+        {
+            for (nz in max(z, 1) - 1..min(z + 2, g.tiles.y))
+            {
+                for (nx in max(x, 1) - 1..min(x + 2, g.tiles.x))
+                {
+                    let e = edits[nz * g.tiles.x + nx];
+                    if ((e.mask & rims) == 0) { continue; }
+                    let origin = u32x2(nx, nz) * COVER_SIDE;
+                    let a = max(origin + e.lo / 2, base + u32x2(reach)) - u32x2(reach);
+                    let b = min(origin + (e.hi + u32x2(1)) / 2 + u32x2(reach), end);
+                    if (a.x >= b.x || a.y >= b.y) { continue; }
+                    mask |= rims;
+                    lo = min(lo, a);
+                    hi = max(hi, b);
+                }
+            }
+        }
+        if (mask == 0) { continue; }
+        var cover = Cover{ .. };
+        let cells = u64(hi.x - lo.x + 2 * reach + 1) * u64(hi.y - lo.y + 2 * reach + 1);
+        var scratch = mem.arena_reserve(cells * 9 + 65536);
+        defer mem.arena_release(&scratch);
+        if ((mask & rims) != 0) { cover = cover_of(&scratch, s, f, pool, sets, lo, hi, wet, true); }
+        for (k in 0..len(sets))
+        {
+            let index = trunc(u32, k);
+            let bit = u32(1) << index;
+            if ((mask & bit) == 0) { continue; }
+            let list = &s.tiles[index][t];
+            if ((edits[t].mask & bit) == 0)
+            {
+                // Other rim sets can only change size. Their accepted cells, heights
+                // and species remain valid, even across a terrain tile boundary.
+                resize_rim(s, &sets[k], index, tile, lo, hi, &cover);
+                continue;
+            }
+            if ((lo.x == base.x && lo.y == base.y && hi.x == end.x && hi.y == end.y)
+                || len(s.maps[index][t]) == 0)
+            {
+                restart(list);
+                grow_run(s, f, pool, &sets[k], index, z, x, x + 1, wet, &cover);
+            }
+            else
+            {
+                repaint(s, f, &sets[k], index, tile, lo, hi, wet, &cover);
+            }
+            if (list.changed || list.count != list.previous) { s.ranges[t].dirty = true; }
+        }
+    }
+}
+
+fn in_cells(p: f32x2, cell: f32, lo: u32x2, hi: u32x2) -> bool
+{
+    let ix = u32(p.x / cell);
+    let iz = u32(p.y / cell);
+    return ix >= lo.x && ix < hi.x && iz >= lo.y && iz < hi.y;
+}
+
+fn resize_rim(
+    s: *Stand,
+    set: *const Set,
+    index: u32,
+    tile: u32,
+    lo: u32x2,
+    hi: u32x2,
+    cover: *const Cover,
+)
+{
+    if (cover.w == 0) { return; }
+    let list = &s.tiles[index][tile];
+    let step = max(set.spacing, 0.5);
+    let seed = set.seed * 64 + index;
+    var shares: f32 = 0.0;
+    for (m in 0..set.member_count) { shares += max(set.members[m].share, 0.0); }
+    for (i in 0..list.count)
+    {
+        let key = list.keys[i];
+        let x = trunc(u32, key);
+        let z = trunc(u32, key >> 32);
+        let h = mix(x, z, seed);
+        let p = candidate_at(x, z, h, step);
+        if (!in_cells(p, cover.cell, lo, hi)) { continue; }
+        let old = list.plants[i];
+        let next = make_candidate(
+            set,
+            cover,
+            shares,
+            step,
+            seed,
+            x,
+            z,
+            p,
+            old.at,
+            h,
+            mix(x, z, seed + 1000),
+        );
+        if (next.look != old.look) { list.plants[i] = next; s.ranges[tile].dirty = true; }
+    }
+}
+
+fn candidate_at(x: u32, z: u32, h: u32, step: f32) -> f32x2
+{
+    return f32x2(
+        (f32(x) + 0.15 + 0.7 * unit(h)) * step,
+        (f32(z) + 0.15 + 0.7 * unit(h >> 16)) * step,
+    );
+}
+
+fn repaint(
+    s: *Stand,
+    f: *const terrain.Field,
+    set: *const Set,
+    index: u32,
+    tile: u32,
+    lo: u32x2,
+    hi: u32x2,
+    wet: *const water.Water,
+    cover: *const Cover,
+)
+{
+    let list = &s.tiles[index][tile];
+    let g = &f.grid;
+    let side = f32(land.TILE) * g.spacing;
+    let cell = side / f32(COVER_SIDE);
+    let step = max(set.spacing, 0.5);
+    let seed = set.seed * 64 + index;
+    let tx = tile % g.tiles.x;
+    let tz = tile / g.tiles.x;
+    let map = s.maps[index][tile];
+    var shares: f32 = 0.0;
+    for (m in 0..set.member_count) { shares += max(set.members[m].share, 0.0); }
+    restart(list);
+    if (shares <= 0.0) { return; }
+    var scratch = mem.arena_reserve(u64(list.previous) * 24 + 65536);
+    defer mem.arena_release(&scratch);
+    let old = mem.alloc(&scratch, data.Plant, u64(list.previous));
+    let keys = mem.alloc(&scratch, u64, u64(list.previous));
+    for (i in 0..list.previous) { old[i] = list.plants[i]; keys[i] = list.keys[i]; }
+    var cursor: u32 = 0;
+    let left = max(u32(f32(lo.x) * cell / step), 1) - 1;
+    let right = u32(f32(hi.x) * cell / step) + 1;
+    for (z in max(u32(f32(lo.y) * cell / step), 1) - 1..u32(f32(hi.y) * cell / step) + 1)
+    {
+        for (x in left..right)
+        {
+            let key = (u64(z) << 32) | u64(x);
+            let h = mix(x, z, seed);
+            let p = candidate_at(x, z, h, step);
+            if (u32(p.x / side) != tx || u32(p.y / side) != tz || !in_cells(p, cell, lo, hi))
+            {
+                continue;
+            }
+            while (cursor < list.previous && keys[cursor] < key)
+            {
+                put(s.arena, list, old[cursor]);
+                list.keys[list.count - 1] = keys[cursor];
+                cursor += 1;
+            }
+            if (cursor < list.previous && keys[cursor] == key) { cursor += 1; }
+            let h1 = mix(x, z, seed + 1000);
+            let own = (p - f32x2(f32(tx), f32(tz)) * side) * (f32(MAP_SIDE) / side);
+            if (unit(h1) >= map_at(map, own)) { continue; }
+            let at = g.origin.xz + p;
+            let ground = terrain.surface_at(f, at.x, at.y);
+            if (!ground.inside) { continue; }
+            let foot = f32x3(at.x, ground.y, at.y);
+            if (wet != null && under_water(wet, foot)) { continue; }
+            put(
+                s.arena,
+                list,
+                make_candidate(set, cover, shares, step, seed, x, z, p, foot, h, h1),
+            );
+            list.keys[list.count - 1] = key;
+        }
+    }
+    while (cursor < list.previous)
+    {
+        put(s.arena, list, old[cursor]);
+        list.keys[list.count - 1] = keys[cursor];
+        cursor += 1;
+    }
+}

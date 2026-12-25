@@ -46,6 +46,12 @@ measured from the wood a stride over the ground.
 
 ## Editing a stand
 
+For density painting, `grow_maps` takes a per-tile set mask and the bounds of changed density
+texels. The first dab converts that set's rule into a sampled map for the tile, so it can change
+plants outside the brush. Later dabs merge candidates in grid order using an 8-byte cell key per
+plant. Other sets sharing a forest edge only need new sizes near the changed cells. Growth caches
+rule samples for these edges (up to 32 MiB per stand) and falls back to sampling when needed.
+
 The terrain mount uses `pack_tiles` after `grow`. A tile keeps a run of pages, each with room for
 64 plants and one cluster. A growing tile can move without changing another tile's indices.
 Regenerating a rim can visit neighboring tiles. Only a change to the generated sequence marks
