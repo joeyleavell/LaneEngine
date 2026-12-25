@@ -64,6 +64,10 @@ undo and files are the paint's, and no other map is stored. Blades exist only on
 
 ## Trees and plants
 
+Foliage painting publishes each changed dab synchronously before the next draw. `mount.follow`
+and `mount.show_plants` include collision in that update. The old `hurry` call and `show_plants`
+timing argument are gone. Height sculpting still defers plant growth until brush release.
+
 Ground and map revisions select tiles for procedural growth. Hand placement, removal and their
 undo steps also invalidate affected tiles without reloading models. The mount publishes changed
 [plant ranges](../plants/README.md#editing-a-stand) to rendering and collision together.
