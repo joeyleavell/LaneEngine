@@ -276,19 +276,24 @@ Profiles are versioned JSON authoring assets. The editor and the `material_profi
 The **Terrain** tab beside **Content** makes a terrain for the scene, or opens a `.lterrain` file. The
 scene then stands on it: new entities and dropped assets land on the ground, and Play walks on it.
 
-- **Shape** holds the land's numbers: seed, hills, mountains, cliffs, a level meadow. A change
-  shapes the whole land again; what was sculpted goes, paint stays.
-- **Brush** sculpts (raise, lower, smooth, flatten, noise) and paints (a material, erase, holes)
-  where the pointer drags in the view. `Esc` puts the brush away. A stroke is one undo step.
-- **Terrain** > **Ground materials** lists up to 31 layers, each a material of the project with its rule: slopes and
-  heights it likes, noise, and how much it wants its places against the others.
-- **Trees and plants** lists sets of models of the project with their rule: spacing, slopes, heights, patches,
-  the ground materials they grow on; each model with its share, sizes and leaf colors. **Old and young**, **Lower rim** and a model's
-  **Giants** make [sizes follow the place](../eng/plants/README.md#where-they-stand). The brush's
-  **Grow plants** and **Thin plants** paint how many stand where, **Put a plant** sets single ones with a
-  click, **Take plants** takes those away.
-- **Rivers and still water** lists both. **Add River**, then click its points on the ground going downstream
-  (the brush **River points**); **Add Still Water**, then click its outline (**Shore points**). Each has its
+Select a mode at the top of **Terrain**. On narrow docks use the **Mode** menu.
+Wide docks keep brush controls, the palette and selected item settings in separate scrolling panes.
+Switching modes turns off the previous brush. Press Esc or choose **Off** to stop editing the viewport.
+
+- **Sculpt** has Raise, Lower, Smooth, Flatten and Noise. Hold Shift to reverse Raise or Lower,
+  or Ctrl to smooth. Each stroke is one undo step. Terrain updates while dragging. Trees
+  and their collision trunks update together on release for sculpt and paint strokes.
+- **Paint** selects one of up to 31 material layers. Edit its distribution rules or assign
+  a grass. Paint overrides the rules, Erase restores them and Hole cuts away ground.
+- **Grass** edits a grass type. Choose it on a layer in Paint to make it grow there.
+- **Foliage** selects a plant set. Grow and Thin paint density, Place adds one model from
+  the selected set and Remove takes away hand-placed plants. Edit spacing, slopes,
+  heights, patches and ground layers in the selected set. Model settings control
+  shares, sizes, seasonal leaf colors and [growth variation](../eng/plants/README.md#where-they-stand).
+- **Setup** holds the terrain file, dimensions and procedural shape. Reshape regenerates
+  the heights, replacing sculpted changes while keeping paint. It also contains heightmap import.
+- **Water** lists rivers and still water. **Add River**, then click its points on the ground going downstream
+ ; **Add Still Water**, then click its outline. Each has its
   depth, banks, the material of its bed, and its color, clearness, ripples and foam, and still water its
   swell: long low waves that what floats rides on. **Foam on waves** gives those white crests, surf at the shore, and a
   ring and a wake to ships. A ship's **Dry hull** in the Inspector
