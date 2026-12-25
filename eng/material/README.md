@@ -1,11 +1,8 @@
 # eng.material
 
-Material definitions, instances and the bounded shader registry. The design, its budgets and
-the plan are [`docs/materials/PROPOSAL.md`](../../docs/materials/PROPOSAL.md). Done so far:
-the layouts, parameter schemas, the registry and its pipeline accounting (Phase 1), and the
-Volume domain with material libraries and their hot reload (Phase 2). Surfaces still draw
-`data.Material` rows, sorted into draw buckets by coverage (`eng/render/README.md`, Culling
-and LOD); the 128-byte rows are for them, in Phase 4.
+A shader defines the layout and behavior. An instance supplies values, either as a reusable
+`.lmat` in Content or on a scene material. Start with [Packed](../../samples/packed/README.md)
+for a runnable example. See [shadergen](../shadergen/README.md) for registration.
 
 | What | Where |
 |---|---|
@@ -23,9 +20,12 @@ and LOD); the 128-byte rows are for them, in Phase 4.
 
 ## Parameters
 
-A definition's parameters are one struct. Its fields are `f32`, `i32`, `u32`, `bool`, `f32x2`,
-`f32x3`, `f32x4` or `material.Texture`, at most 32 of them in at most 96 bytes, with at most 8
-textures. Attributes are metadata, read with `std.meta` at compile time:
+A definition has up to 32 leaf fields. Use unique leaf names of at most 32 bytes,
+including across nested structs. Nested structs group fields in the Inspector.
+Supported fields include `f32`, `f32x2/3/4`, signed and unsigned integers up to 32 bits,
+`bool`, enums (32 choices total), `material.Texture` and packed integer fields within a word.
+Generated surfaces allow 256 bytes and four texture assets. Other domains retain their
+existing payload budgets. The editor uses attributes reflected by `std.meta`.
 
 ```lane
 pub struct WetStone
@@ -38,7 +38,10 @@ pub struct WetStone
 ```
 
 - `@label`, `@category`, `@tooltip`: what the editor shows (the label defaults to the name).
-- `@range(lo, hi)`: a number's range.
+- `@range(lo, hi)` bounds scalar edits. `@initial(x)` supplies a logical scalar default, including inside packed structs.
+- `@half` interprets a `u16` as binary16. Use it on both halves of a packed `u32` and call `data.unpack_half2(bitcast(u32, p.pair))` in the shader. This avoids requiring native x86 `f16` constants. The shader helper flushes half subnormals to zero.
+- `@unorm` and `@snorm` expose integer bits as 0 to 1 or −1 to 1. Shader code decodes the stored bits.
+- `@hidden`, `@readonly`, `@flags` (enum), `@angle` (degrees in the editor, radians in storage), and `@logarithmic` (positive float range) control the widget.
 - `@color`: an `f32x3` or `f32x4` is a color.
 - `@texture("srgb" | "linear" | "normal")`: how a texture is read (default `"srgb"`).
 - `@coverage`: the texture whose alpha the masked coverage tests, in every pass (the
@@ -52,6 +55,23 @@ A texture parameter is always a valid texture (the host fills a zero image with 
 inside a varying `if` is sampled on every lane on the GPU, so the handle must be valid on the
 lanes that do not take the branch too (eng/render's README, Materials and textures).
 
+## Generated surface tables
+
+`material.table_surface` registers a generated stage. The draw's first instance selects
+the object, whose material ID indexes a 32-bit lookup containing the dense row index,
+two-sided flag and alpha cutoff. The draw bucket selects a shader and the base of its
+array. Each record has stride `size_of(T)`, including Lane padding. Arrays start at
+16-byte boundaries in a per-frame upload buffer. A change invalidates all frame copies.
+Each copy is rebuilt when safe to reuse and needed. The engine reserves worst-case
+capacity and keeps the existing material table for depth, coverage and legacy stages.
+The Shaders panel's byte count is active parameter data, not total GPU allocation.
+
+Use `material.surface_words(def)` and `material.set_values` for surface floats,
+or `read_scalar` and `write_scalar` with a reflected field for individual values.
+On live reload, scene surfaces and their material undo entries migrate by field name
+and kind. New fields keep their defaults. Material files already store named overrides.
+Rebuild game and material DLLs together when updating the engine.
+
 ## The registry
 
 Each domain has a fixed array of slots (`HARD`: 31 surface (slot 31 is the engine's eyes), 16 geometry programs, 16 volume,
@@ -64,7 +84,7 @@ programs 0 and 1 are `rigid` and `rigid_masked`.
   the definition and the budget to raise.
 - `retire` frees a slot. The caller reuses it only once no row and no frame in flight uses it.
 - `pipelines(&r)` is the proposal's formula for what the registered set costs:
-  `Σ surface coverage modes + geometry programs × depth classes + volume injection (1, or 2
+  `Î£ surface coverage modes + geometry programs Ã— depth classes + volume injection (1, or 2
   with a custom volume) + post definitions + particle step and shade (2, or 4 with a custom
   definition) + cloud march and light (2, with a custom cloud)`. `worst_case(budgets, editor)` is the same at full
   budgets: 80 pipelines at the defaults in the editor, 150 at `HARD`, plus the engine's 43
@@ -120,7 +140,7 @@ its `project.lane`, whose root exports `@export pub fn lane_materials(lib: *mate
 
 - **A post-process material** is a parameter struct and a fragment stage of the library that runs with the engine's vertex stage (`eng.render.shaders.post`'s `material_vs`): the same uniform parameters (the lighting header, the point's `color`, `depth`, `normal`, a sampler) with its own struct last, where the engine pushes the instance's 96 bytes (`Payload`). `material.post(T, lib, name, defaults, hdr, gpu.spirv(stage), gpu.stage_info(stage).name)` registers it; `hdr` stages run after lighting or before tone mapping, the others after tone mapping. Each is a pipeline (`render.set_post_stage`, at its slot); a scene's chain (`scene.PostChain`, `World.post`) says which run where, in order, with their parameters (`render.set_post_chain`): at most 4 per point and 8 in all.
 
-- **A surface material** is a parameter struct (at most `SURFACE_PAYLOAD`, 80 bytes), an evaluation returning a `SurfaceOutput`, and the library's G-buffer fragment stage, which runs with the engine's `gbuffer_vs` and finishes with `deferred.gbuffer_targets` (the engine's normal filtering, packing and motion), discarding where `deferred.cut` says (masked instances). Its instances are ordinary material rows: a 16-byte header (cutoff, sampler, coverage map, flags with the definition's slot and the renderer's view bucket) and the parameters from byte 16 (`render.surface_row`). The stage reads its row as the library's own row struct (`struct WetRow { header: u32x4, p: Wet, _pad: [80 - size_of(Wet)]u8 }`). The renderer draws each (definition, coverage) pair in a bucket of its own with its own pipeline; shadows draw them like Standard Surface, by coverage (an `@coverage` texture becomes the row's coverage map). Scene materials name theirs (`scene.MaterialSurface`), saved by name and values, and their texture parameters' files (asset records of kind `texture`, given GPU images by the host: `scene.set_texture_image`). An `.lmat` file can be an instance too (`"surface": { "material", "values", "textures" }`, all by name; `eng/assetdb`'s `lmat.lane`): the asset database builds its row once the host binds the library (`assetdb.bind_material_library`), else draws it as Standard Surface. All three domains share one clock in seconds, for animation that is the same at any frame rate: `SurfaceInput.time`, `VolumeInput.time` and, in a post stage, `common.seconds(l)` (the renderer's `fog_time` when set, else its own clock; `frame` is for per-frame noise). `SurfaceInput.season` is the scene's [season](../render/README.md#season) at the fragment, 0 to 1: ivy that greens as a circle grows over a wall. Hosts make the library's stages with `render.set_surface_stages`; a definition without one draws as Standard Surface.
+- **A hand-written legacy surface material** is a parameter struct (at most `SURFACE_PAYLOAD`, 80 bytes), an evaluation returning a `SurfaceOutput`, and the library's G-buffer fragment stage, which runs with the engine's `gbuffer_vs` and finishes with `deferred.gbuffer_targets` (the engine's normal filtering, packing and motion), discarding where `deferred.cut` says (masked instances). Its instances are ordinary material rows: a 16-byte header (cutoff, sampler, coverage map, flags with the definition's slot and the renderer's view bucket) and the parameters from byte 16 (`render.surface_row`). The stage reads its row as the library's own row struct (`struct WetRow { header: u32x4, p: Wet, _pad: [80 - size_of(Wet)]u8 }`). The renderer draws each (definition, coverage) pair in a bucket of its own with its own pipeline; shadows draw them like Standard Surface, by coverage (an `@coverage` texture becomes the row's coverage map). Scene materials name theirs (`scene.MaterialSurface`), saved by name and values, and their texture parameters' files (asset records of kind `texture`, given GPU images by the host: `scene.set_texture_image`). An `.lmat` file can be an instance too (`"surface": { "material", "values", "textures" }`, all by name; `eng/assetdb`'s `lmat.lane`): the asset database builds its row once the host binds the library (`assetdb.bind_material_library`), else draws it as Standard Surface. All three domains share one clock in seconds, for animation that is the same at any frame rate: `SurfaceInput.time`, `VolumeInput.time` and, in a post stage, `common.seconds(l)` (the renderer's `fog_time` when set, else its own clock; `frame` is for per-frame noise). `SurfaceInput.season` is the scene's [season](../render/README.md#season) at the fragment, 0 to 1: ivy that greens as a circle grows over a wall. Hosts make the library's stages with `render.set_surface_stages`; a definition without one draws as Standard Surface.
 
 **Hosts.** The editor (`editor/materials.lane`) and the player (`eng/player`) load the
 project's library before its scene, build it in the background (the editor), and bind a
