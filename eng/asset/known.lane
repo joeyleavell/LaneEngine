@@ -1,0 +1,227 @@
+// Which converted files are known to be current, so that a start need not read and hash every
+// source to find out. A pair (source, cache) that was checked by its hash once is remembered with
+// both files' sizes and times, in one small file in the cache folder; while none of those four has
+// changed the pair is current. Anything else, and a folder without the file, is checked by its hash
+// as before. Losing the file costs one slow start and nothing more.
+//
+// Every function may be called from any thread.
+
+import std.mem;
+import std.cpu;
+import std.fs;
+import std.str;
+
+const KNOWN_FILE: []const u8 = "known.bin";
+const KNOWN_MAGIC: u64 = 0x31574F4E4B414C;   // "LAKNOW1"
+const KNOWN_CAP: u64 = 16384;   // a power of two; three quarters of it are used at most
+
+struct Pair
+{
+    name: u64,   // of the cache's path, and `use`; 0: free
+    source_size: u64,
+    source_time: u64,
+    cache_size: u64,
+    cache_time: u64,
+}
+
+struct Known
+{
+    lock: u32,
+    dir: [520]u8,
+    dir_len: u64,
+    open: bool,
+    changed: bool,
+    arena: mem.Arena,
+    pairs: []Pair,
+    count: u64,
+}
+
+var known = Known{ .. };
+
+struct Attributes
+{
+    attributes: u32,
+    times: [3]u32x2,   // made, read, written: low and high words
+    size_high: u32,
+    size_low: u32,
+}
+
+@link("kernel32") extern "C" fn GetFileAttributesExA(
+    name: *const u8,
+    level: u32,
+    out: *Attributes,
+) -> i32;
+@link("kernel32") extern "C" fn MoveFileExA(from: *const u8, to: *const u8, flags: u32) -> i32;
+@link("kernel32") extern "C" fn Sleep(ms: u32);
+
+// A file's size and when it was written; (0, 0): there is none.
+pub fn size_and_time(path: []const u8) -> (u64, u64)
+{
+    var name: [1040]u8 = undefined;
+    if (len(path) >= len(name)) { return (0, 0); }
+    for (i in 0..len(path)) { name[i] = path[i]; }
+    name[len(path)] = 0;
+    var a = Attributes{ .. };
+    if (GetFileAttributesExA(&name[0], 0, &a) == 0) { return (0, 0); }
+    let size = (u64(a.size_high) << 32) | u64(a.size_low);
+    return (size, (u64(a.times[2].y) << 32) | u64(a.times[2].x));
+}
+
+fn pair_name(cache: []const u8, use: u32) -> u64
+{
+    var h: u64 = 0xcbf29ce484222325 ^ (u64(use) * 0x9E3779B97F4A7C15);
+    for (i in 0..len(cache))
+    {
+        var c = cache[i];
+        if (c >= 'A' && c <= 'Z') { c += 32; }
+        if (c == '/') { c = '\\'; }
+        h = (h ^ u64(c)) * 0x100000001b3;
+    }
+    return select(h == 0, u64(1), h);
+}
+
+fn take_lock()
+{
+    while (cpu.atomic_exchange(&known.lock, 1, .acquire) != 0) { Sleep(0); }
+}
+
+fn let_lock() { cpu.atomic_store(&known.lock, 0, .release); }
+
+// The slot of a name, or the free one it would take. With the lock.
+fn slot_of(name: u64) -> *Pair
+{
+    var i = name & (KNOWN_CAP - 1);
+    while (known.pairs[i].name != 0 && known.pairs[i].name != name)
+    {
+        i = (i + 1) & (KNOWN_CAP - 1);
+    }
+    return &known.pairs[i];
+}
+
+fn known_path(b: *str.Builder, end: []const u8)
+{
+    str.append(b, known.dir[0..known.dir_len]);
+    str.append(b, "\\");
+    str.append(b, KNOWN_FILE);
+    str.append(b, end);
+}
+
+// The folder's file, read when another folder than before is asked about. With the lock.
+fn open_known(dir: []const u8) -> bool
+{
+    if (len(dir) > len(known.dir)) { return false; }
+    if (known.open && str.equal(dir, known.dir[0..known.dir_len])) { return true; }
+    if (known.open) { write_known(); }
+    if (known.pairs.ptr == null)
+    {
+        known.arena = mem.arena_reserve(u64(64) << 20);
+        known.pairs = mem.alloc(&known.arena, Pair, KNOWN_CAP);
+    }
+    for (i in 0..KNOWN_CAP) { known.pairs[i] = { .. }; }
+    for (i in 0..len(dir)) { known.dir[i] = dir[i]; }
+    known.dir_len = len(dir);
+    known.count = 0;
+    known.changed = false;
+    known.open = true;
+    var scratch = mem.arena_reserve(u64(16) << 20);
+    defer mem.arena_release(&scratch);
+    var b = str.builder(&scratch, 600);
+    known_path(&b, "");
+    let (bytes, e) = fs.read_file(&scratch, str.text(&b));
+    if (e != fs.Error.ok || len(bytes) < 16) { return true; }
+    let head = slice(ptr_cast(u64, bytes.ptr), 2);
+    let n = head[1];
+    if (head[0] != KNOWN_MAGIC || n > KNOWN_CAP || len(bytes) != 16 + n * size_of(Pair))
+    {
+        return true;
+    }
+    let list = slice(ptr_cast(Pair, bytes[16..].ptr), n);
+    for (i in 0..n)
+    {
+        if (list[i].name == 0) { continue; }
+        let p = slot_of(list[i].name);
+        if (p.name == 0) { known.count += 1; }
+        slice(p, 1)[0] = list[i];
+    }
+    return true;
+}
+
+// With the lock.
+fn write_known()
+{
+    if (!known.changed) { return; }
+    known.changed = false;
+    var scratch = mem.arena_reserve(u64(16) << 20);
+    defer mem.arena_release(&scratch);
+    let bytes = mem.alloc(&scratch, u8, 16 + known.count * size_of(Pair));
+    let head = slice(ptr_cast(u64, bytes.ptr), 2);
+    head[0] = KNOWN_MAGIC;
+    head[1] = known.count;
+    let list = slice(ptr_cast(Pair, bytes[16..].ptr), known.count);
+    var n: u64 = 0;
+    for (i in 0..KNOWN_CAP)
+    {
+        if (known.pairs[i].name == 0) { continue; }
+        list[n] = known.pairs[i];
+        n += 1;
+    }
+    var a = str.builder(&scratch, 600);
+    known_path(&a, "\0");
+    var b = str.builder(&scratch, 600);
+    known_path(&b, ".partial\0");
+    let whole = str.text(&a);
+    let part = str.text(&b);
+    if (fs.write_file(part[0..len(part) - 1], bytes) == fs.Error.ok)
+    {
+        MoveFileExA(part.ptr, whole.ptr, 1);   // over the old one
+    }
+}
+
+// Whether `cache` was made of `source` as it is now. `use`: what else the conversion depended on.
+pub fn is_known(dir: []const u8, source: []const u8, cache: []const u8, use: u32) -> bool
+{
+    take_lock();
+    var p = Pair{ .. };
+    if (open_known(dir)) { p = slice(slot_of(pair_name(cache, use)), 1)[0]; }
+    let_lock();
+    if (p.name == 0) { return false; }
+    let (size, time) = size_and_time(source);
+    if (size != p.source_size || time != p.source_time) { return false; }
+    let (kept, made) = size_and_time(cache);
+    return kept == p.cache_size && made == p.cache_time;
+}
+
+// After the cache was found current, or made, from the source as it was at `size` and `time`
+// (size_and_time, asked before it was read: who writes it meanwhile is noticed the next time).
+pub fn remember(dir: []const u8, size: u64, time: u64, cache: []const u8, use: u32)
+{
+    let (kept, made) = size_and_time(cache);
+    if (size == 0 || kept == 0) { return; }
+    let name = pair_name(cache, use);
+    take_lock();
+    if (open_known(dir))
+    {
+        let p = slot_of(name);
+        if (p.name != 0 || known.count < KNOWN_CAP / 4 * 3)
+        {
+            if (p.name == 0) { known.count += 1; }
+            slice(p, 1)[0] = {
+                name = name,
+                source_size = size,
+                source_time = time,
+                cache_size = kept,
+                cache_time = made,
+            };
+            known.changed = true;
+        }
+    }
+    let_lock();
+}
+
+// Writes what was remembered since; after a start, or a batch of work.
+pub fn keep_known()
+{
+    take_lock();
+    if (known.open) { write_known(); }
+    let_lock();
+}

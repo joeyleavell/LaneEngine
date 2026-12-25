@@ -888,6 +888,7 @@ pub struct Renderer
     texture_raw_bytes: u64,   // the same levels as RGBA8
 
     load_cmd: gpu.CommandBuffer,
+    loads: Loads,
     timeline: gpu.Semaphore,
     submitted: u64,                // the timeline value of the last submit
     slot_done: [data.FRAMES]u64,   // the value each slot's last submit signals
@@ -2722,10 +2723,21 @@ fn wait(r: *Renderer, value: u64) -> bool
 // Load-time work goes through load_cmd and waits; never used in a frame.
 fn begin_load(r: *Renderer) -> bool
 {
+    if (gathering(r))
+    {
+        if (!settle_loads(r)) { return false; }
+        r.loads.aside = true;
+    }
     return ok(r.dev, gpu.begin(r.dev, r.load_cmd, .once), "begin");
 }
 
 fn end_load(r: *Renderer) -> bool
+{
+    r.loads.aside = false;
+    return submit_load(r) && wait(r, r.submitted);
+}
+
+fn submit_load(r: *Renderer) -> bool
 {
     // Everything the load wrote, visible to everything after.
     let all = gpu.Stages{ all_commands = 1, .. };
@@ -2743,8 +2755,103 @@ fn end_load(r: *Renderer) -> bool
         [],
     );
     if (!ok(r.dev, gpu.end(r.dev, r.load_cmd), "end")) { return false; }
-    if (!submit(r, r.load_cmd)) { return false; }
-    return wait(r, r.submitted);
+    return submit(r, r.load_cmd);
+}
+
+// Many assets one after another (gather_loads .. send_loads): their copies share submits, and the
+// CPU fills one half of the staging buffer while the GPU copies out of the other. What waits by
+// itself in between (begin_load) finds everything before it done.
+struct Loads
+{
+    gathers: bool,
+    aside: bool,    // a load that waits by itself is open
+    open: bool,     // load_cmd is being written, with `at` staging bytes taken
+    side: u32,
+    at: u64,
+    cmds: [2]gpu.CommandBuffer,
+    done: [2]u64,   // the timeline's value when a side's copies are
+}
+
+const HALF: u64 = STAGING_SIZE / 2;
+
+fn gathering(r: *const Renderer) -> bool { return r.loads.gathers && !r.loads.aside; }
+
+pub fn gather_loads(r: *Renderer)
+{
+    if (r.loads.cmds[0].handle == 0)
+    {
+        let (more, e) = gpu.create_command_buffer(r.dev);
+        if (!ok(r.dev, e, "command buffer")) { return; }   // (each waits then)
+        r.loads.cmds = [r.load_cmd, more];
+    }
+    r.loads.gathers = true;
+}
+
+// Everything gathered is on the GPU after it.
+pub fn send_loads(r: *Renderer) -> bool
+{
+    let fine = settle_loads(r);
+    r.loads.gathers = false;
+    return fine;
+}
+
+fn settle_loads(r: *Renderer) -> bool
+{
+    let g = &r.loads;
+    if (g.open)
+    {
+        g.open = false;
+        if (!submit_load(r)) { return false; }
+        g.done[g.side] = r.submitted;
+    }
+    return wait(r, max(g.done[0], g.done[1]));
+}
+
+// The staging bytes an open load may use end here.
+fn staging_end(r: *const Renderer) -> u64
+{
+    return select(gathering(r), HALF * u64(r.loads.side + 1), STAGING_SIZE);
+}
+
+// The room is used up: what is there goes, and the load goes on in new room.
+fn next_load(r: *Renderer, l: *Loader)
+{
+    let g = &r.loads;
+    if (!gathering(r))
+    {
+        l.ok = end_load(r) && begin_load(r);
+        l.at = 0;
+        return;
+    }
+    g.open = false;
+    l.ok = l.ok && submit_load(r);
+    g.done[g.side] = r.submitted;
+    g.side ^= 1;
+    slice(l, 1)[0] = open_side(r, l.ok);
+}
+
+fn open_side(r: *Renderer, fine: bool) -> Loader
+{
+    let g = &r.loads;
+    if (!fine || !wait(r, g.done[g.side])) { return { .. }; }
+    r.load_cmd = g.cmds[g.side];
+    g.open = ok(r.dev, gpu.begin(r.dev, r.load_cmd, .once), "begin");
+    return { at = HALF * u64(g.side), ok = g.open };
+}
+
+// begin_load and end_load for what may be gathered.
+fn open_load(r: *Renderer) -> Loader
+{
+    if (!gathering(r)) { return { at = 0, ok = begin_load(r) }; }
+    if (!r.loads.open) { return open_side(r, true); }
+    return { at = r.loads.at, ok = true };
+}
+
+fn close_load(r: *Renderer, l: *const Loader) -> bool
+{
+    if (!gathering(r)) { return l.ok && end_load(r); }
+    r.loads.at = l.at;
+    return l.ok;
 }
 
 // Upload memory is write-combined: written in whole vectors, never read.
@@ -3540,7 +3647,8 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
         if (!end_load(&r)) { return (r, false); }
     }
 
-    if (!make_targets(&r) || !make_defaults(&r)) { return (r, false); }
+    if (!make_targets(&r)) { return (r, false); }
+    if (!make_defaults(&r)) { return (r, false); }
     if (r.lit && (!make_stbn(&r) || !make_smaa_luts(&r))) { return (r, false); }
     if (r.lit && !make_environment(&r, desc.environment, desc.float_probe)) { return (r, false); }
     return (r, true);
@@ -4160,13 +4268,12 @@ fn load_copy(r: *Renderer, l: *Loader, dst: gpu.Buffer, src: []const u8)
     var done: u64 = 0;
     while (l.ok && done < len(src))
     {
-        if (l.at >= STAGING_SIZE)
+        if (l.at >= staging_end(r))
         {
-            l.ok = end_load(r) && begin_load(r);
-            l.at = 0;
+            next_load(r, l);
             if (!l.ok) { return; }
         }
-        let n = min(len(src) - done, STAGING_SIZE - l.at);
+        let n = min(len(src) - done, staging_end(r) - l.at);
         stage_bytes(r, l.at, src[done..done + n]);
         gpu.copy_buffer(r.dev, r.load_cmd, gpu.range(r.staging, l.at, n), gpu.range(dst, done, n));
         l.at = align_up(l.at + n, 16);
@@ -4180,7 +4287,7 @@ fn bytes_of(p: *const void, n: u64) -> []const u8 { return slice(ptr_cast(u8, p)
 // scene with the same models) uses the rows it has: nothing is freed one at a time.
 pub struct LoadedAsset
 {
-    key: u64,    // of the whole file's bytes (asset_key)
+    key: u64,    // asset_key
     size: u64,   // the file's bytes; 0: none
     first_mesh: u32,
     first_material: u32,
@@ -4188,9 +4295,19 @@ pub struct LoadedAsset
     _pad: u32,
 }
 
-const MAX_LOADED: u64 = 1024;
+const MAX_LOADED: u64 = 4096;
 
-fn asset_key(bytes: []const u8) -> u64
+// A converted file says what it was made from, with the converter and every count and offset, in
+// its first bytes; one that does not is told by all of them.
+fn asset_key(a: *const asset.Asset) -> u64
+{
+    let h = a.header;
+    if (h.source_hash.x == 0 && h.source_hash.y == 0) { return key_of(a.bytes); }
+    let head = size_of(asset.Header) + u64(h.section_count) * size_of(asset.Section);
+    return key_of(a.bytes[0..min(head, len(a.bytes))]);
+}
+
+fn key_of(bytes: []const u8) -> u64
 {
     let n = len(bytes) / 8;
     let words = slice(ptr_cast(u64, bytes.ptr), n);
@@ -4242,7 +4359,7 @@ pub fn loaded_asset(r: *const Renderer, a: *const asset.Asset) -> (LoadedAsset, 
 {
     let size = len(a.bytes);
     if (size == 0) { return (LoadedAsset{ .. }, false); }
-    let key = asset_key(a.bytes);
+    let key = asset_key(a);
     let n = min(r.loaded_count, MAX_LOADED);
     for (i in 0..n)
     {
@@ -4281,7 +4398,7 @@ pub fn add_asset(r: *Renderer, a: *const asset.Asset) -> (u32, u32, bool)
     let ni = u64(h.index_count);
     let nm = u64(h.mesh_count);
     let nmat = u64(h.material_count);
-    var l = Loader{ at = 0, ok = begin_load(r) };
+    var l = open_load(r);
     load_copy(
         r,
         &l,
@@ -4322,13 +4439,9 @@ pub fn add_asset(r: *Renderer, a: *const asset.Asset) -> (u32, u32, bool)
     if (l.ok) { l.ok = add_textures(r, &l, a); }
     // The material rows, their maps and sampler rebased, written straight into staging.
     let mat_rows = nmat * size_of(data.Material);
-    if (l.ok && l.at + mat_rows > STAGING_SIZE)
-    {
-        l.ok = end_load(r) && begin_load(r);
-        l.at = 0;
-    }
+    if (l.ok && l.at + mat_rows > staging_end(r)) { next_load(r, &l); }
     if (!l.ok) { return (0, 0, false); }
-    expect(mat_rows <= STAGING_SIZE);
+    expect(mat_rows <= HALF);
     if (nmat > 0)
     {
         let mats = gpu.values(r.dev, gpu.range(r.staging, l.at, mat_rows), data.Material);
@@ -4348,13 +4461,9 @@ pub fn add_asset(r: *Renderer, a: *const asset.Asset) -> (u32, u32, bool)
     }
     // The mesh rows, rebased, written straight into staging.
     let rows = nm * size_of(data.Mesh);
-    if (l.ok && l.at + rows > STAGING_SIZE)
-    {
-        l.ok = end_load(r) && begin_load(r);
-        l.at = 0;
-    }
+    if (l.ok && l.at + rows > staging_end(r)) { next_load(r, &l); }
     if (!l.ok) { return (0, 0, false); }
-    expect(rows <= STAGING_SIZE);
+    expect(rows <= HALF);
     let out = gpu.values(r.dev, gpu.range(r.staging, l.at, rows), data.Mesh);
     for (m in 0..nm)
     {
@@ -4399,8 +4508,9 @@ pub fn add_asset(r: *Renderer, a: *const asset.Asset) -> (u32, u32, bool)
             gpu.range(r.staging, l.at, rows),
             gpu.range(t.meshes, u64(r.mesh_count) * size_of(data.Mesh), rows),
         );
+        l.at = align_up(l.at + rows, 16);
     }
-    if (!end_load(r)) { return (0, 0, false); }
+    if (!close_load(r, &l)) { return (0, 0, false); }
     let first_mesh = r.mesh_count;
     let first_material = r.material_count;
     r.mesh_count += h.mesh_count;
@@ -4411,7 +4521,7 @@ pub fn add_asset(r: *Renderer, a: *const asset.Asset) -> (u32, u32, bool)
     if (len(a.bytes) > 0)
     {
         r.loaded[r.loaded_count % MAX_LOADED] = {
-            key = asset_key(a.bytes),
+            key = asset_key(a),
             size = len(a.bytes),
             first_mesh = first_mesh,
             first_material = first_material,
