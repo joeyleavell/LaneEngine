@@ -24,7 +24,7 @@ A definition has up to 32 leaf fields. Use unique leaf names of at most 32 bytes
 including across nested structs. Nested structs group fields in the Inspector.
 Supported fields include `f32`, `f32x2/3/4`, signed and unsigned integers up to 32 bits,
 `bool`, enums (32 choices total), `material.Texture` and packed integer fields within a word.
-Generated surfaces allow 256 bytes and four texture assets. Other domains retain their
+A packed `u1` appears as a checkbox and occupies one bit. Generated surfaces allow 256 bytes and four texture assets. Other domains retain their
 existing payload budgets. The editor uses attributes reflected by `std.meta`.
 
 ```lane
