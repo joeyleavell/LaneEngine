@@ -44,6 +44,18 @@ are geometry, as the [sample's recipes](../../samples/outdoor/assets/recipes/pla
 A crown with more than 8,192 leaves is thinned to that. The trunk's radius and height, for collision, are
 measured from the wood a stride over the ground.
 
+## Editing a stand
+
+The terrain mount uses `pack_tiles` after `grow`. A tile keeps a run of pages, each with room for
+64 plants and one cluster. A growing tile can move without changing another tile's indices.
+Regenerating a rim can visit neighboring tiles. Only a change to the generated sequence marks
+a tile for packing. Dirty flags survive multiple growth passes before publication.
+
+`count` is the number alive. Use `near`, `of_tile` or `ranges[t].first` and `ranges[t].count` to find them.
+`extent` includes holes and bounds the backing slice for collision. Empty clusters have count zero.
+A fragmented or full page pool falls back to dense packing, preserving the 20-bit index limit.
+For a standalone dense array the original pair `pack` and `render.set_plants` still works.
+
 ## Where they stand
 
 A `Set` is a rule (slope, height, hollows, patches of noise, amount), the ground materials it grows on,
