@@ -2,6 +2,8 @@
 
 Start with a controlled comparison at the camera distance you expect in a game. Then move the camera, push the workload and inspect the transition back to normal. A clean still can hide a shimmer, a one-frame pop or an expensive first frame.
 
+[Packed material instances](packed/README.md) exercises custom shader parameters, packed halves, normalized bit fields and reusable material files.
+
 ## Generate a comparison report
 
 From the engine root with Python 3, Pillow and Lane (on PATH or set LANE):
