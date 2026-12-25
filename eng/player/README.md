@@ -13,6 +13,8 @@ Particles run in a window: the game's (`game.Particles`) and the scenes' emitter
 
 Scenes may use the built-in meshes and `.glb` or `.lasset` files: from `cooked/` in a package, else through the project's cache. Material files (`.lmat`) and scene materials with a surface material of the project's library are drawn with it, their textures included; without it, and as the ground's layers, they are Standard Surface.
 
+**The start.** A window with the project's name and a bar is there at once, on a thread of its own ([eng/platform/window/loading.lane](../platform/window/loading.lane)), so Windows never calls the game unresponsive; the game's window takes its place once its first pictures are drawn. (With `--unattended` it stays behind the other windows.) Pictures of material files are converted once, into the cache the editor uses too (`assetdb.load_picture`), and are on the renderer once, however many materials name them. `--start-times` prints how long each part takes.
+
 **Quality options.** The player starts at `--quality`; the scene's own look never changes it. A game's options menu calls `render.set_quality(r, render.quality_preset(.medium))` from its `draw` hook, and can keep the choice with [eng.quality](../quality/README.md).
 
 ## Several players

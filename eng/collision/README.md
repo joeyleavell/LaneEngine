@@ -176,7 +176,7 @@ its triangles: `add_hull_faces`.
 where its world transform puts it (owner: the entity's slot; layers: the collider's
 layer bit, or `TRIGGER` for triggers), takes the world's terrain as the level's ground, and returns how many mesh colliders there are;
 `add_mesh(level, world, entity, asset)` adds one entity's mesh, its full-detail LOD, as
-triangles from the loaded model. Then `build`. `level_of` does it all, hulls included. The editor's `raycast` and `overlap`
+triangles from the loaded model. Then `build`. `level_of` does it all, hulls included; `level_with` adds boxes of the game's own, which it switches on and off by `Level.layers` (doors). The editor's `raycast` and `overlap`
 tool commands do this per call ([tools/mcp](../../tools/mcp/README.md)). Colliders are
 a built-in scene component, not a reflected one; [eng/scene](../scene/README.md#colliders)
 says why.
