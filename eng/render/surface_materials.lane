@@ -26,6 +26,11 @@ pub struct SurfaceState
     eyes: bool,
     eye_stage: u8,
     eye_failed: bool,
+    rows: []SurfaceData,
+    strides: [32]u32,
+    counts: [32]u32,
+    offsets: [32]u32,
+    dirty: [data.FRAMES]bool,
 }
 
 // Keys 0..63 are surface slots times two plus coverage. Standard
@@ -34,6 +39,8 @@ const GLASS_KEY: u32 = 64;
 
 fn reset_view_buckets(r: *Renderer)
 {
+    for (i in 0..data.MAX_MATERIALS) { r.surf.rows[i].row.flags = 0; }
+    invalidate_tables(r);
     for (k in 0..65) { r.surf.key_bucket[k] = 0xFF; }
     // Standard Surface's opaque bucket is always 0
     r.surf.key_bucket[0] = 0;
@@ -130,6 +137,7 @@ pub fn set_surface_stage(r: *Renderer, slot: u32, code: []const u32, entry: []co
     }
     retire_pipeline(r, r.surf.surface_opaque[slot]);
     retire_pipeline(r, r.surf.surface_masked[slot]);
+    r.surf.strides[slot] = 0;
     r.surf.surface_opaque[slot] = made[0];
     r.surf.surface_masked[slot] = made[1];
     return true;
@@ -142,6 +150,7 @@ pub fn clear_surface_stages(r: *Renderer)
         if (bitcast(u32, k) == data.EYE_SLOT) { continue; }   // the engine's own (eye.lane)
         retire_pipeline(r, r.surf.surface_opaque[k]);
         retire_pipeline(r, r.surf.surface_masked[k]);
+        r.surf.strides[k] = 0;
         r.surf.surface_opaque[k] = { handle = 0 };
         r.surf.surface_masked[k] = { handle = 0 };
     }
@@ -158,6 +167,7 @@ pub fn has_surface_stage(r: *const Renderer, slot: u32) -> bool
 pub fn set_surface_stages(r: *Renderer, lib: *const material.Library) -> bool
 {
     clear_surface_stages(r);
+    invalidate_tables(r);
     var ok = true;
     for (k in 0..lib.count)
     {
@@ -167,6 +177,10 @@ pub fn set_surface_stages(r: *Renderer, lib: *const material.Library) -> bool
         {
             io.print(f"Surface material \"{d.schema.name}\" did not make a pipeline\n");
             ok = false;
+        }
+        else if (d.table)
+        {
+            r.surf.strides[d.slot] = d.schema.size;
         }
     }
     return ok;
@@ -184,6 +198,24 @@ pub fn surface_row(
     cutoff: f32,
     two_sided: bool,
 ) -> data.Material
+{
+    var wide = material.surface_words(def);
+    for (i in 0..24) { wide[i] = params[i]; }
+    let result = surface_data(r, def, wide, cutoff, two_sided);
+    return result.row;
+}
+
+// Only the header goes through the existing material table for a generated shader.
+// The host keeps each typed record until its logical row is replaced.
+pub struct SurfaceData { row: data.Material, words: [material.SURFACE_WORDS]u32 }
+
+pub fn surface_data(
+    r: *Renderer,
+    def: *const material.Definition,
+    params: [material.SURFACE_WORDS]u32,
+    cutoff: f32,
+    two_sided: bool,
+) -> SurfaceData
 {
     var m = data.Material{ base_color = 0xFFFFFFFF, surface = data.default_surface(), .. };
     m.params.alpha_cutoff = trunc(u8, u32(round(clamp(cutoff, 0.0, 1.0) * 255.0)));
@@ -203,8 +235,73 @@ pub fn surface_row(
         p[q.offset / 4] = bitcast(u32, t);
         if (q.coverage) { m.base_color_map = t.image; }
     }
+    if (def.table) { return { row = m, words = p }; }
     // the parameters from byte 16 on
     let words = slice(ptr_cast(u32, &m), 24);
     for (k in 0..data.SURFACE_PAYLOAD / 4) { words[4 + k] = p[k]; }
-    return m;
+    return { row = m, words = p };
+}
+
+fn invalidate_tables(r: *Renderer)
+{
+    for (i in 0..data.FRAMES) { r.surf.dirty[i] = true; }
+}
+
+pub fn store_surface(r: *Renderer, id: u32, value: SurfaceData)
+{
+    if (id >= data.MAX_MATERIALS) { return; }
+    let state = r.surf;
+    let old = data.surface_slot(state.rows[id].row);
+    let slot = data.surface_slot(value.row);
+    if (old == 0 && slot == 0) { return; }
+    state.rows[id] = value;
+    invalidate_tables(r);
+}
+
+pub fn set_surface(r: *Renderer, id: u32, value: SurfaceData) -> bool
+{
+    if (!set_material(r, id, value.row)) { return false; }
+    store_surface(r, id, value);
+    return true;
+}
+
+// One 32-bit lookup per logical row (dense index, two-sided bit, cutoff).
+// Each shader's array follows at a 16-byte boundary with native Lane stride.
+// Only rebuild a retired frame slot, and only after a material edit or reload.
+fn upload_tables(r: *Renderer, s: u32, buffer: gpu.Buffer)
+{
+    let st = r.surf;
+    if (!st.dirty[s]) { return; }
+    st.dirty[s] = false;
+    for (k in 0..32) { st.counts[k] = 0; }
+    for (i in 0..r.material_count)
+    {
+        let slot = data.surface_slot(st.rows[i].row);
+        if (st.strides[slot] != 0) { st.counts[slot] += 1; }
+    }
+    var cursor = data.MAX_MATERIALS * 4;
+    for (k in 0..32)
+    {
+        st.offsets[k] = cursor / 4;
+        cursor += st.counts[k] * st.strides[k];
+        cursor = (cursor + 15) & ~u32(15);
+        st.counts[k] = 0;
+    }
+    let bytes = gpu.bytes(r.dev, buffer);
+    let lookup = slice(ptr_cast(u32, bytes.ptr), u64(data.MAX_MATERIALS));
+    for (i in 0..r.material_count)
+    {
+        let source = &st.rows[i];
+        let slot = data.surface_slot(source.row);
+        let stride = st.strides[slot];
+        if (stride == 0) { lookup[i] = 0; continue; }
+        let index = st.counts[slot];
+        st.counts[slot] += 1;
+        lookup[i] = index
+            | select((u32(source.row.flags) & data.TWO_SIDED) != 0, u32(65536), u32(0))
+            | (u32(source.row.params.alpha_cutoff) << 24);
+        let dst = st.offsets[slot] * 4 + index * stride;
+        let src = slice(ptr_cast(u8, &source.words[0]), u64(stride));
+        for (j in 0..stride) { bytes[dst + j] = src[j]; }
+    }
 }
