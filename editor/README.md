@@ -249,6 +249,26 @@ Open **Render Settings** beside the Inspector. It holds the scene's look, saved 
 
 Lights are in real units: a point or spot light in lumens or candela, a sun in lux (buttons for full sun, overcast and moonlight), the environment and emissive colors in nits. A new light, sun or emissive color starts bright enough to see at the scene's current exposure. A new scene is daylight: 100,000 lux at EV 15. Scenes from before keep their numbers and their look (EV -0.26, where 1 nit shows as 1; their old exposure is the compensation).
 
+### Reusable profiles
+
+In **Materials** > **Reusable profiles**, choose a type and, where applicable, a source layer, plant set or body of water. Enter a name and click **Save new profile**. This creates `assets/profiles/Name.lprofile` in the project. The editor refuses to overwrite an existing file.
+
+Select a profile in **Content** (filter **Profiles**), then **Open Materials** from **Details**. Check the target and click **Apply selected profile**. Applying copies the settings in one undoable edit. Save the scene or terrain to keep that edit. Later changes to the profile do not propagate. Referenced material and model files stay shared.
+
+| Type | What transfers | What stays local |
+| --- | --- | --- |
+| Ground layer | Material, scale, rotation, bump and distribution rule | Grass and seasonal layer links, painted indices |
+| Vegetation set | One named set, placement rules and model kinds | Density maps and individual placements |
+| Biome | Ordered layers with their links, named grasses and vegetation sets | Heightfield, paths, water, paint and individual placements |
+| Water | Color, clarity, ripples, foam and still water waves | Level, geometry, flow, bed and digging |
+| Wind | Scene wind controls and butterflies | Seasonal regions |
+| Atmosphere | Sky, air, clouds, fog and mist | Mist boundary, exposure and sun lighting |
+| Post processing | Ordered post materials with parameters and insertion points | Tone mapping and quality |
+
+Biome layers match by slot. A painted slot can therefore look different after applying a biome. Grasses and plant sets merge by name. Kind order matters for hand-placed plants. A profile that would drop layer slots or existing kinds, or substitute a hand-placed model, is refused. Check the destination project's model files, material files and shader library before reusing a profile across projects.
+
+Profiles are versioned JSON authoring assets. The editor and the `material_profile` command use the same scene and terrain readers. Games still load the authored scene and terrain directly.
+
 ### Terrain
 
 The **Terrain** tab beside **Content** makes a terrain for the scene, or opens a `.lterrain` file. The
