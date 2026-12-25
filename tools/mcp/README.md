@@ -308,3 +308,17 @@ conversion 27 ms, `build_game` of Spin about half a second.
 Not done: audio placement, prefab tools, waiting on a condition inside `play_step`
 (an agent steps in spans and reads `game_state` between them),
 reading the Inspector's selection-driven UI as text.
+
+## Custom material instances
+
+After the project library builds, call `list_shaders` to discover field names, ranges,
+choice codes and storage. On a fresh project the list can be empty during the first build.
+Use logical values for half and normalized fields, and integer codes for enums.
+`write_material` creates a reusable asset. For example, in the Packed sample use
+
+```json
+{"path":"assets/Gold.lmat","surface":"Finish","values":{"roughness":0.24,"metallic":1,"red":0.95,"green":0.68,"blue":0.18}}
+```
+
+Use `textures` for a map from shader texture field names to project paths.
+`set_surface_material` accepts the same shader arguments for scene overrides.
