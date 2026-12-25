@@ -1,0 +1,336 @@
+// Live foliage uses the CPU page addresses directly. Copies and reads are ordered
+// on the graphics queue, so a freed page may be reused by the next submission.
+import std.mem;
+import std.gpu;
+import eng.render.data;
+import eng.plants;
+import eng.plants.data as plant_data;
+import eng.render.shaders.plants as plant_shaders;
+
+struct PublishedTile
+{
+    revision: u32,
+    boxes: u32x2,
+    lo: f32x3,
+    hi: f32x3,
+    dirty: bool,
+}
+
+struct PlantTiles
+{
+    arena: mem.Arena,
+    cached: []PublishedTile,
+    pending: *const plants.Stand,
+    boxes: []bool,
+    refresh: bool,
+    fresh: bool,
+    upload: [data.FRAMES]gpu.Buffer,
+    bytes: u64,
+    corner: f32x2,
+    texel: f32,
+    lo: f32x3,
+    hi: f32x3,
+}
+
+fn drop_tiles(r: *Renderer)
+{
+    let a = &r.plants.tiles;
+    if (len(a.cached) == 0) { return; }
+    for (i in 0..data.FRAMES) { drop(r, &a.upload[i]); }
+    mem.arena_release(&a.arena);
+    slice(a, 1)[0] = { .. };
+}
+
+fn tile_bounds(a: *PlantTiles, b: *const PublishedTile)
+{
+    if (b.boxes.x == b.boxes.y) { return; }
+    for (i in b.boxes.x..b.boxes.y) { a.boxes[i] = true; }
+    a.lo = min(a.lo, b.lo);
+    a.hi = max(a.hi, b.hi);
+}
+
+// The mount owns stand until unmount (set_plants(null)). Only record_frame
+// consumes its pending ranges, after all edits for the frame are complete.
+pub fn set_plant_tiles(r: *Renderer, s: *const plants.Stand, origin: f32x2, width: f32) -> bool
+{
+    let g = r.plants;
+    let a = &g.tiles;
+    if (len(a.cached) == 0)
+    {
+        if (s.count == 0) { return true; }
+        let storage = gpu.BufferUsage{ storage = 1, copy_dst = 1, .. };
+        if (!hold(
+            r,
+            &g.all,
+            u64(plant_data.MAX_PLANTS) * size_of(plant_data.Plant),
+            storage,
+            "plant pages",
+        )
+            || !hold(
+                r,
+                &g.boxes,
+                u64(plants.BOXES) * size_of(plant_data.Cluster),
+                storage,
+                "plant page boxes",
+            )
+            || !hold(
+                r,
+                &g.chosen,
+                u64(plants.BOXES) * u64(plant_shaders.VIEWS) * 4,
+                { storage = 1, .. },
+                "plant clusters seen",
+            ))
+        {
+            return false;
+        }
+        let wide = width + 80.0;
+        var side: u32 = 64;
+        while (side < CANOPY_SIDE && f32(side) * CANOPY_TEXEL < wide) { side *= 2; }
+        if (!canopy_image(r, side)) { return false; }
+        a.texel = max(wide / f32(side), CANOPY_TEXEL);
+        a.corner = origin - f32x2(40.0);
+        let scale = 1.0 / (f32(side) * a.texel);
+        g.canopy.place = f32x4(-a.corner.x * scale, -a.corner.y * scale, scale, 0.0);
+        a.arena = mem.arena_reserve(1 << 20);
+        a.cached = mem.alloc(&a.arena, PublishedTile, len(s.ranges));
+        a.boxes = mem.alloc(&a.arena, bool, u64(plants.BOXES));
+        for (t in 0..len(a.cached)) { a.cached[t] = { .. }; }
+        for (i in 0..plants.BOXES) { a.boxes[i] = true; }
+        a.lo = f32x3(FAR_AWAY);
+        a.hi = f32x3(-FAR_AWAY);
+        a.fresh = true;
+        a.refresh = true;
+        forget_plants(g);
+    }
+    if (len(s.ranges) != len(a.cached)) { return false; }
+    for (t in 0..len(s.ranges))
+    {
+        let old = &a.cached[t];
+        if (!a.refresh && old.revision == s.ranges[t].revision) { continue; }
+        tile_bounds(a, old);
+        let span = s.of_tile[t];
+        old.boxes = span;
+        old.revision = s.ranges[t].revision;
+        old.dirty = true;
+        old.lo = f32x3(FAR_AWAY);
+        old.hi = f32x3(-FAR_AWAY);
+        for (i in span.x..span.y)
+        {
+            old.lo = min(old.lo, s.clusters[i].lo);
+            old.hi = max(old.hi, s.clusters[i].hi);
+        }
+        tile_bounds(a, old);
+    }
+    a.refresh = false;
+    a.pending = s;
+    g.changed_lo = min(g.changed_lo, a.lo);
+    g.changed_hi = max(g.changed_hi, a.hi);
+    g.count = s.count;
+    g.clusters = s.cluster_count;
+    g.canopy.used = s.count > 0;
+    return true;
+}
+
+// Include both removed and added crowns. The splat has at least one texel
+// of support, even on a large terrain. Re-sum overlapping neighbors in tile
+// order rather than accumulating rounding error by subtracting old trees.
+fn canopy_patch(g: *Plants) -> gpu.ImageRegion
+{
+    let a = &g.tiles;
+    let side = g.canopy.side;
+    if (a.fresh) { return { width = side, height = side, .. }; }
+    if (a.lo.x > a.hi.x) { return { .. }; }
+    let low = (a.lo.xz - a.corner) / a.texel - 2.0;
+    let high = (a.hi.xz - a.corner) / a.texel + 2.0;
+    let x = u32(clamp(floor(low.x), 0.0, f32(side)));
+    let y = u32(clamp(floor(low.y), 0.0, f32(side)));
+    return {
+        x = x,
+        y = y,
+        width = u32(clamp(ceil(high.x), f32(x), f32(side))) - x,
+        height = u32(clamp(ceil(high.y), f32(y), f32(side))) - y,
+        ..
+    };
+}
+
+fn write_canopy_patch(g: *Plants, rect: gpu.ImageRegion, words: []u32)
+{
+    let a = &g.tiles;
+    let s = a.pending;
+    let n = u64(rect.width) * u64(rect.height);
+    var scratch = mem.arena_reserve(n * size_of(f32x4) + 65536);
+    defer mem.arena_release(&scratch);
+    let sums = mem.alloc(&scratch, f32x4, n);
+    for (i in 0..n) { sums[i] = f32x4(0.0); }
+    let lo = a.corner + f32x2(f32(rect.x), f32(rect.y)) * a.texel;
+    let hi = lo + f32x2(f32(rect.width), f32(rect.height)) * a.texel;
+    for (t in 0..len(a.cached))
+    {
+        let b = &a.cached[t];
+        if (b.hi.x < lo.x - a.texel
+            || b.hi.z < lo.y - a.texel
+            || b.lo.x > hi.x + a.texel
+            || b.lo.z > hi.y + a.texel)
+        {
+            continue;
+        }
+        let page = s.ranges[t];
+        if (page.count == 0) { continue; }
+        cover_land(
+            sums,
+            rect.width,
+            rect.height,
+            u32x2(rect.x, rect.y),
+            a.corner,
+            a.texel,
+            s.plants[page.first..page.first + page.count],
+            g.far_kinds[..],
+        );
+    }
+    for (i in 0..n)
+    {
+        let v = sums[i];
+        let cover = 1.0 - exp(-v.x);
+        let high = v.yz * (cover / max(v.x, 1.0e-6));
+        words[i * 2] = data.pack_half2(f32x2(cover, high.x));
+        words[i * 2 + 1] = data.pack_half2(f32x2(high.y, 0.0));
+    }
+}
+
+fn record_plant_tiles(r: *Renderer, cmd: gpu.CommandBuffer, slot: u32) -> bool
+{
+    let g = r.plants;
+    let a = &g.tiles;
+    let s = a.pending;
+    if (s == null) { return true; }
+    let patch = canopy_patch(g);
+    let pixels = u64(patch.width) * u64(patch.height);
+    let stride = size_of(plant_data.Plant);
+    let box = size_of(plant_data.Cluster);
+    var need = pixels * 8;
+    for (t in 0..len(a.cached))
+    {
+        if (a.cached[t].dirty) { need += u64(s.ranges[t].count) * stride; }
+    }
+    for (i in 0..plants.BOXES) { if (a.boxes[i]) { need += box; } }
+    if (need == 0) { a.pending = null; return true; }
+    // begin_frame has retired this slot. No other slot uses its upload memory.
+    if (a.upload[slot].size < need)
+    {
+        a.bytes -= a.upload[slot].size;
+        drop(r, &a.upload[slot]);
+        let (buf, e) = gpu.create_buffer(
+            r.dev,
+            {
+                size = align_up(need + need / 4, 65536),
+                usage = { copy_src = 1, .. },
+                memory = .upload,
+                name = "foliage changes",
+                ..
+            },
+        );
+        if (!ok(r.dev, e, "foliage changes")) { return false; }
+        a.upload[slot] = buf;
+        a.bytes += buf.size;
+    }
+    let src = a.upload[slot];
+    var room = Room{ buffer = src, at = 0, end = src.size };
+    let all = gpu.Stages{ all_commands = 1, .. };
+    let begin: [1]gpu.MemoryBarrier = [
+        {
+            src_stages = all,
+            src_access = { storage_read = 1, copy_write = 1, .. },
+            dst_stages = { copy = 1, .. },
+            dst_access = { copy_write = 1, .. },
+        },
+    ];
+    let finish: [1]gpu.MemoryBarrier = [
+        {
+            src_stages = { copy = 1, .. },
+            src_access = { copy_write = 1, .. },
+            dst_stages = all,
+            dst_access = { storage_read = 1, .. },
+        },
+    ];
+    gpu.barrier(r.dev, cmd, begin[..], []);
+    for (t in 0..len(a.cached))
+    {
+        if (!a.cached[t].dirty) { continue; }
+        a.cached[t].dirty = false;
+        let p = s.ranges[t];
+        if (p.count == 0) { continue; }
+        let bytes = u64(p.count) * stride;
+        let offset = upload_words(r, &room, bytes_of(&s.plants[p.first], bytes));
+        gpu.copy_buffer(
+            r.dev,
+            cmd,
+            gpu.range(src, offset, bytes),
+            gpu.range(g.all, u64(p.first) * stride, bytes),
+        );
+    }
+    var i: u32 = 0;
+    while (i < plants.BOXES)
+    {
+        if (!a.boxes[i]) { i += 1; continue; }
+        let first = i;
+        while (i < plants.BOXES && a.boxes[i]) { a.boxes[i] = false; i += 1; }
+        let bytes = u64(i - first) * box;
+        let offset = upload_words(r, &room, bytes_of(&s.clusters[first], bytes));
+        gpu.copy_buffer(
+            r.dev,
+            cmd,
+            gpu.range(src, offset, bytes),
+            gpu.range(g.boxes, u64(first) * box, bytes),
+        );
+    }
+    if (pixels > 0)
+    {
+        let image = g.canopy.image;
+        let dst = gpu.range(src, room.at, pixels * 8);
+        write_canopy_patch(g, patch, gpu.values(r.dev, dst, u32));
+        gpu.barrier(
+            r.dev,
+            cmd,
+            [],
+            [
+                {
+                    image = image,
+                    src_stages = all,
+                    src_access = { sampled_read = 1, copy_write = 1, .. },
+                    dst_stages = { copy = 1, .. },
+                    dst_access = { copy_write = 1, .. },
+                    old_layout = select(a.fresh, gpu.Layout.discard, gpu.Layout.read),
+                    new_layout = .copy_dst,
+                    ..
+                },
+            ],
+        );
+        gpu.copy_buffer_to_image(r.dev, cmd, dst, image, patch);
+        gpu.barrier(
+            r.dev,
+            cmd,
+            finish[..],
+            [
+                {
+                    image = image,
+                    src_stages = { copy = 1, .. },
+                    src_access = { copy_write = 1, .. },
+                    dst_stages = all,
+                    dst_access = { sampled_read = 1, .. },
+                    old_layout = .copy_dst,
+                    new_layout = .read,
+                    ..
+                },
+            ],
+        );
+    }
+    else
+    {
+        gpu.barrier(r.dev, cmd, finish[..], []);
+    }
+    a.fresh = false;
+    a.pending = null;
+    a.lo = f32x3(FAR_AWAY);
+    a.hi = f32x3(-FAR_AWAY);
+    return true;
+}

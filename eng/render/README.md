@@ -580,6 +580,12 @@ sun does. Voxel GI, ray tracing and reflections beyond the screen have no blades
 away with its passes and memory. Code: `plants.lane`, `shaders/plants/`. The scene's terrain does this itself.
 What a model is made into and where plants stand: [eng.plants](../plants/README.md).
 
+For live terrain, `render.set_plant_tiles` takes the stand from `plants.pack_tiles` and the terrain
+origin and width. Keep the stand alive until unmount. The renderer stages changed tiles and old
+and new cluster ranges in the next frame's retired upload slot. Queue barriers order copies against
+earlier reads. The canopy stays on a fixed terrain grid. Its dirty rectangle includes removed crowns
+and is rebuilt from overlapping tiles in tile order. Replacing models still waits for outstanding frames.
+
 **Close by, leaves are modeled; behind that, twigs are cut-out pictures; far, the whole tree is one.** All three come from
 the same outlines (`shaders/plants/leaf.lane`), so nothing changes shape between them.
 
