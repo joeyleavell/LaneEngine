@@ -39,7 +39,7 @@ Little-endian. A header, a section table right after it, then sections, each at 
 | Offset | Type | Field | |
 |---|---|---|---|
 | 0 | u32 | magic | `0x5453414C`, the bytes `LAST` |
-| 4 | u32 | version | 3 (96-byte materials). Reconvert older standalone assets from source |
+| 4 | u32 | version | 4 (112-byte materials). Reconvert older standalone assets from source |
 | 8 | u32 | converter | 5. A version mismatch rebuilds the source cache |
 | 12 | u32 | section_count | entries in the section table |
 | 16 | u32 × 2 | source_hash | the source `.glb`'s hash (`hash.lane`), low word first |
@@ -105,7 +105,7 @@ The first three are the renderer's vertex and index streams byte for byte (`eng.
 | 44 | u32 | first_weight | skinned: vertex 0's in the weights section |
 | 48 | `data.Lod` × 4 | lods | each 12 bytes: first_index (u32, in the index section), index_count (u32), error (f32: object-space geometric error; 0 for LOD 0). Entries past lod_count are zero |
 
-**5. materials**: `data.Material` (96 bytes) per material, the renderer's row with the asset's own references in the map and sampler fields (`render.add_asset` rewrites them to bindless indices):
+**5. materials**: `data.Material` (112 bytes) per material, the renderer's row with the asset's own references in the map and sampler fields (`render.add_asset` rewrites them to bindless indices):
 
 | Offset | Type | Field | |
 |---|---|---|---|
@@ -221,7 +221,7 @@ encode   one dispatch for every block of every level of every texture, straight 
 - **BC7** (`bc/bc7.lane`), for base color: mode 6 (one subset, RGBA endpoints of 7 bits + a p-bit, 4-bit indices) for every block: endpoints from the block's principal axis (power iteration on the 4×4 covariance), quantized with the better p-bit, indices by projection checked against the neighboring index, then two least-squares refits kept when better. An opaque block whose mode 6 error is above 256 (squared, summed over its 16 texels) also tries **mode 1** (two subsets of RGB, 6 bits + a shared p-bit, 3-bit indices) over the 4 partitions closest, in Hamming distance, to the split of its texels by its principal axis, each subset fitted the same way, and keeps the better. The bitstream is checked against the GPU: an RX 7900 XTX decodes every block within 1 of the CPU decoder (`bc/decode.lane`).
 - **BC5** (`bc/bc5.lane`), for normal maps (X, Y) and metallic-roughness maps (roughness, metalness): each channel's endpoints at its extremes in the 8-value mode, indices by rounding, one least-squares refit kept when better.
 - An image that cannot be read (no `bufferView`: a `uri`; neither PNG nor JPEG; a bad header) is dropped: its materials use the renderer's default for that map. One that fails to decode is filled with the map's neutral value (white; a flat normal). Both are counted in `Stats` (`textures_dropped`, `textures_failed`, `texture_message`); conversion goes on.
-- Supports `KHR_texture_transform` per map, `KHR_materials_unlit`, `KHR_materials_emissive_strength`, normal scale, occlusion strength and `doubleSided`. Masked and opaque materials can each be single or double sided. A positive `KHR_materials_transmission.transmissionFactor` selects the forward path even for opaque coverage. Its optional texture uses the linear red channel at UV0, without a separate transform. `KHR_materials_diffuse_transmission.diffuseTransmissionFactor` is read for `BLEND` materials without transmission, as light through sheer cloth; its color and textures are not. A material's `extras` may hold `scatter`, how many millimeters light spreads under it as in skin.
+- Supports `KHR_texture_transform` per map, `KHR_materials_unlit`, `KHR_materials_emissive_strength`, normal scale, occlusion strength and `doubleSided`. The factors of `KHR_materials_ior`, `KHR_materials_specular` and `KHR_materials_clearcoat` are read, their textures are not. Masked and opaque materials can each be single or double sided. A positive `KHR_materials_transmission.transmissionFactor` selects the forward path even for opaque coverage. Its optional texture uses the linear red channel at UV0, without a separate transform. `KHR_materials_diffuse_transmission.diffuseTransmissionFactor` is read for `BLEND` materials without transmission, as light through sheer cloth; its color and textures are not. A material's `extras` may hold `scatter`, how many millimeters light spreads under it as in skin.
 - `BLEND` uses base color alpha for coverage. All maps use `TEXCOORD_0`. Other requested UV sets are counted. Tangents are reconstructed in the G-buffer.
 
 ### How it runs
