@@ -246,6 +246,7 @@ text("Sample.lproject", """{
   "cache": ".cache",
   "startup_scene": "scenes/main.lscene",
   "editor": {
+    "sample_group": "Basics",
     "layout": ".cache/editor_layout.txt"
   }
 }
