@@ -1,0 +1,24 @@
+# Surfaces
+
+What the engine's own material, Standard Surface, can do: a row of five balls for each of its settings, from little to much.
+(Materials with shaders of their own are in [samples/materials](../materials/README.md).)
+
+```powershell
+.\lane-out\editor\editor.exe samples\surfaces\Surfaces.lproject
+```
+
+Select a row in the scene tree and press F to go to it.
+
+| Left, from the front | Right, from the front |
+|---|---|
+| Roughness | Fuzz |
+| Roughness of a metal | Fuzz roughness |
+| Metalness | Scatter (light under skin) |
+| Five metals | Transmission |
+| Diffuse roughness | Frost |
+| Normal scale | Emission |
+
+Double-click a ball's material in Content and drag its values to see what else they do.
+
+`make.py` writes the materials, labels and scene. A new feature of the material is a line in its lists `LEFT` or `RIGHT`
+and, if it is a new value in the file, one in `lmat`. Changes saved from the editor are lost when it runs again.
