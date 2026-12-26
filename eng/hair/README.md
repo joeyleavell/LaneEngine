@@ -43,7 +43,7 @@ three styles this way by script.
 | field | |
 |---|---|
 | `root`, `tip` | colors at both ends, linear: what one strand lets through. Black is about 0.01, blond 0.6 |
-| `thickness`, `taper` | a strand's diameter in meters, and the tip's share of it |
+| `thickness`, `taper` | a strand's diameter in meters, and the tip's share of it. Below 0.00004 it is down, drawn the fainter the finer it is |
 | `length`, `uneven` | of the guides' length; how much shorter some strands are |
 | `clump`, `clump_from` | 0: strands lie evenly, 1: each lock ends in a point; where along it that begins |
 | `curl`, `curls`, `curl_uneven` | a curl's radius in meters, turns to a meter, how much locks differ |

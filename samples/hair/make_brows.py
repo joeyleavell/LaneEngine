@@ -19,7 +19,7 @@ import make
 EYE, BALL = Vector((0.03214, -0.075, -0.024)), 0.012   # where the scenes put it, and its radius
 MM = 0.001
 # of the left brow, from the nose out: x, the middle's height, half its width (mm)
-BROW = ((13, -3.5, 3.6), (19, -1.0, 4.0), (27, 1.6, 3.7), (36, 3.2, 3.0), (44, 1.6, 2.1), (51, -2.6, 1.1), (54, -5.0, 0.5))
+BROW = ((13, -3.2, 3.0), (19, -0.9, 3.4), (27, 1.6, 3.1), (36, 3.2, 2.5), (44, 1.6, 1.7), (51, -2.6, 0.9), (54, -5.0, 0.4))
 
 
 def along(table, x):

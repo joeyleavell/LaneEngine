@@ -97,14 +97,21 @@ def standing(head, bust, guides):
     return round(far[len(far) // 2], 1), round(far[len(far) * 9 // 10], 1), "widest", round(wide)
 
 
-def main():
-    make.clear()
-    plain, head = make.make_head(), human()
+def fitted(head):
+    """What gives the head the measures of the plain one, which the styles are made for."""
+    plain = make.make_head()
     (pw, pf, pb, pt), (w, f, b, t) = skull(plain), skull(head)
     print("plain", pw, pf, pb, pt, "human", w, f, b, t)
     y = (pb - pf) / (b - f)
     z = (pt - EYES) / (t - EYES)
-    fit = Matrix(((pw / w, 0, 0, 0), (0, y, 0, pf - f * y), (0, 0, z, EYES - EYES * z), (0, 0, 0, 1)))
+    bpy.data.objects.remove(plain)
+    return Matrix(((pw / w, 0, 0, 0), (0, y, 0, pf - f * y), (0, 0, z, EYES - EYES * z), (0, 0, 0, 1)))
+
+
+def main():
+    make.clear()
+    head = human()
+    fit = fitted(head)
     head.data.transform(fit)
     bust = shoulders(head)
     bpy.context.view_layer.update()
@@ -124,4 +131,5 @@ def main():
         print(name, len(scalp.data.polygons), "faces,", len(guides.data.vertices), "points")
 
 
-main()
+if __name__ == "__main__":
+    main()
