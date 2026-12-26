@@ -878,6 +878,18 @@ of a talk with a lamp behind it costs 0.003 ms more for it (1440p, High).
 **What it does not do.** The bounce light SSGI adds is not spread, and does not come through. The path tracer, custom
 surfaces and transparent ones have none.
 
+### Fuzz
+
+Cloth, felt and velvet: a layer of fine fibers over an opaque or cut out Standard Surface (`data.fuzz`; `fuzz` in an `.lmat`,
+"Fuzz" in the editor), as OpenPBR's fuzz: a weight, a color and a roughness. Edges seen at a glancing angle shine softly.
+
+The model is Zeltner, Burley and Chiang 2022 (`deferred.under_fuzz`), with the fits of its tables MaterialX uses, so it has no
+texture. What the fibers send back the surface below does not get. It acts on the sun, lamps, the sky's and bounced light, on what
+reflections show and in the path tracer. It is read from the material's row: the G-buffer has nothing of it.
+
+Not on blended surfaces, nor with `scatter`. A froxel's sampled lights (over 8) are chosen without it. The sky's part is taken
+around the normal, not along the lobe.
+
 ### Water
 
 `render.set_water(&r, &water, &desc)` draws a land's [water](../water/README.md); null takes it away with
