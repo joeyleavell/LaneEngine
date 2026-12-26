@@ -427,6 +427,12 @@ scene.set_animator(&w, character, a);
   began are not changed. `preview_animators`, the editor's preview, leaves entities where they are;
   Stop brings them back. Nothing collides: an entity goes where its clip takes it. A game that
   plays the clips itself moves the entity itself ([eng.game](../game/README.md#animation)).
+- **Idle faces** (`face.lane`). With `idle_face` on, the eyes look about in quick jumps and the lids blink and follow
+  them, over any clip or none. The skeleton needs the joints: `Eye.L`, `LidUpper.L.1` to `.4`, `LidLower.L` and the
+  same with `.R` (`samples/hair/make_face_rig.py` makes them for a head). Eyeballs are entities on the eye bones.
+  `watches_viewer`: it looks at whoever is before it; `lively` 0 to 2; `blinks` a minute. Hosts call
+  `step_faces(w, eye, dt)` each frame; the editor does while editing too. A ragdoll's joints are left alone. Lashes
+  come along if their hair has `on_skin`. In files: `"idle_face": true, "watches_viewer": true, "lively": 1, "blinks": 14`.
 - **Drawing.** `sync_render` tells the renderer what the animators that changed and can be seen
   play; the GPU animates them ([skinned meshes](../render/README.md#skinned-meshes)). A
   paused or hidden character costs nothing. Each skinned entity has its own skinned vertices, and
