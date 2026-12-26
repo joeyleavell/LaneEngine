@@ -66,6 +66,10 @@ a head, and all heads share one store of points: braids with too many take them 
 
 ## Fur
 
+**Hair on skin that moves** (`HairPiece.skin`; "On skin that moves" in the Inspector, `"on_skin": true` in a scene)
+goes along with it: each guide keeps to the triangle its root is nearest to (`ride.lane`). For lashes and brows on
+a face with joints. Its movement is worked out as if the skin were still.
+
 Fur is the same strands without a style: they grow from the skin itself, over a whole body, with its movement and in its color. Give
 an entity that has a mesh the Hair component as fur (Add Fur in the Inspector), or by hand:
 

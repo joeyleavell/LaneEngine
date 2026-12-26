@@ -115,4 +115,5 @@ def main():
         save_mesh(name, *grow(tree))
 
 
-main()
+if __name__ == "__main__":
+    main()
