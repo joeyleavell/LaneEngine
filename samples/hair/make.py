@@ -373,4 +373,5 @@ def main():
         print(name, len(scalp.data.polygons), "faces,", len(guides), "guides")
 
 
-main()
+if __name__ == "__main__":
+    main()
