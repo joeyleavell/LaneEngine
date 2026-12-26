@@ -10,11 +10,15 @@ skeleton with the names that an animator's idle eyes look for (eng/scene/face.la
     LidUpper.L.1 ... LidUpper.L.4   a chain at that same place. Each turns a quarter of the way, so
                                   that skin that goes half the way still slides over the ball
     LidLower.L
+    Jaw                           turns at the ears; LipLower is on it
+    LipUpper, LipLower, LipCorner.L, Cheek.L, BrowIn.L, BrowOut.L
+                                  shift the skin about them by a millimeter or two
 
 A lid is shut when its joints have turned CLOSED and RAISED. The weights say how far each part of
 the skin goes then: above every point of the lower lid's edge the upper one comes just down to it.
 """
 
+import heapq
 import math
 import os
 import sys
@@ -29,6 +33,7 @@ from make_wet_eyes import tears
 
 CLOSED, RAISED = 48.0, 5.0   # degrees, as face.lane has them
 CHEST, NECK, SKULL = Vector((0, 0.03, -0.25)), Vector((0, 0.045, -0.20)), Vector((0, 0.005, -0.075))
+JAW = Vector((0, -0.005, -0.055))
 OVER = 1.5                   # degrees that the upper lid goes past the lower one's edge
 LINKS = 4
 
@@ -131,6 +136,96 @@ def head_part(p):
     return {"Foot": foot * (1 - neck), "Chest": (1 - foot) * (1 - neck), "Neck": neck * (1 - head), "Head": neck * head}
 
 
+class Mouth:
+    """Where the lips meet, by x (it is shut in the model, but the lips are apart: a hollow is behind)."""
+
+    def __init__(self, tree):
+        rows = []
+        for i in range(0, 40):
+            hits = [(seen(tree, i * MM, z * 0.1 * MM)[0], z * 0.1 * MM) for z in range(-1010, -930)]
+            p, z = max(((p, z) for p, z in hits if p), key=lambda h: h[0].y)
+            inside = -1010 * 0.1 * MM < z < -931 * 0.1 * MM
+            if not inside:
+                break
+            rows.append((z, p.y))
+        self.line = smoothed([z for z, _ in rows])
+        self.front = [y for _, y in rows]
+        self.corner = min(len(rows) - 1, 27) * MM
+        k = int(round(self.corner / MM))
+        self.at = Vector((self.corner, self.front[k], self.line[k]))
+        print("MOUTH", [round(c * 1000, 1) for c in self.at])
+
+    def height(self, p):
+        """Of p over the line where the lips meet."""
+        return p.z - self.line[min(int(round(abs(p.x) / MM)), int(round(self.corner / MM)))]
+
+    def upper(self, mesh):
+        """For each vertex about the mouth whether it is the upper lip's: between the lips, by the way along the skin."""
+        ids, names, at = [], {}, []
+        for v in mesh.vertices:
+            key = tuple(round(c * 1e6) for c in v.co)
+            if key not in names:
+                names[key] = len(names)
+                at.append(v.co)
+            ids.append(names[key])
+        near = [[] for _ in at]
+        for e in mesh.edges:
+            a, b = (ids[k] for k in e.vertices)
+            if a != b:
+                near[a].append(b)
+                near[b].append(a)
+        far, above, line = [1e9] * len(at), [self.height(p) > 0 for p in at], []
+        for i, p in enumerate(at):
+            k = min(int(round(abs(p.x) / MM)), len(self.front) - 1)
+            if abs(p.x) < 40 * MM and 2.5 * MM < abs(self.height(p)) < 25 * MM and p.y < self.front[k]:
+                far[i] = 0.0
+                line.append((0.0, i))
+        heapq.heapify(line)
+        while line:
+            d, i = heapq.heappop(line)
+            if d > far[i] or d > 25 * MM:
+                continue
+            for j in near[i]:
+                there = d + (at[i] - at[j]).length
+                if there < far[j]:
+                    far[j], above[j] = there, above[i]
+                    heapq.heappush(line, (there, j))
+        return [above[i] for i in ids]
+
+    def shares(self, p, above):
+        """How far p goes with the jaw, the upper lip and the lower one."""
+        x = abs(p.x)
+        up = self.height(p)
+        near = make.ease(self.corner, self.corner - 9 * MM, x)
+        if above:
+            jaw = 0.5 * (1 - near) * make.ease(20 * MM, 0, up)
+        else:
+            jaw = 1 - 0.5 * (1 - near) * make.ease(20 * MM, 0, -up)
+        jaw *= make.ease(0.0, -0.055, p.y) * head_part(p)["Head"]
+        lip = make.ease(self.corner, self.corner - 14 * MM, x) * make.ease(-0.078, -0.090, p.y)
+        lip *= make.ease(14 * MM, 2 * MM, abs(up))
+        return jaw, lip if above else 0.0, 0.0 if above else lip
+
+
+def face_shares(p, above, mouth):
+    """The joints of the lower face and the brows that p goes with: shares, each step's of what the ones before leave."""
+    x, side = abs(p.x), "L" if p.x > 0 else "R"
+    jaw, upper, lower = mouth.shares(p, above)
+    at = Vector((x, p.y, p.z))
+    corner = make.ease(22 * MM, 3 * MM, (at - mouth.at).length)
+    # (it ends below the lid)
+    cheek = make.ease(26 * MM, 4 * MM, (at - Vector((0.040, -0.078, -0.064))).length)
+    cheek *= make.ease(EYE.z - 11 * MM, EYE.z - 19 * MM, p.z)
+    out = [{"Jaw": jaw}, {"LipUpper": upper}, {"LipLower": lower}, {f"LipCorner.{side}": corner}, {f"Cheek.{side}": cheek}]
+    # the brows and the forehead over them, up to the hair
+    brow = make.ease(-15 * MM, -6 * MM, p.z) * make.ease(46 * MM, 8 * MM, p.z) * make.ease(-0.030, -0.055, p.y)
+    outer = make.ease(20 * MM, 38 * MM, x)
+    left = make.ease(-9 * MM, 9 * MM, p.x)
+    inner = brow * (1 - outer)
+    outer *= brow * make.ease(66 * MM, 52 * MM, x)
+    return out + [{"BrowIn.L": inner * left, "BrowIn.R": inner * (1 - left), f"BrowOut.{side}": outer}]
+
+
 def bones():
     data = bpy.data.armatures.new("Face")
     rig = bpy.data.objects.new("Face", data)
@@ -153,22 +248,40 @@ def bones():
         for k in range(LINKS):
             up = bone(f"LidUpper.{side}.{k + 1}", at, up)
         bone(f"LidLower.{side}", at, head)
+    jaw = bone("Jaw", JAW, head)
+    bone("LipUpper", Vector((0, -0.095, -0.090)), head)
+    bone("LipLower", Vector((0, -0.095, -0.102)), jaw)
+    for side, s in (("L", 1), ("R", -1)):
+        bone(f"LipCorner.{side}", Vector((s * 0.027, -0.088, -0.098)), head)
+        bone(f"Cheek.{side}", Vector((s * 0.040, -0.078, -0.064)), head)
+        bone(f"BrowIn.{side}", Vector((s * 0.017, -0.095, 0.0)), head)
+        bone(f"BrowOut.{side}", Vector((s * 0.042, -0.080, 0.002)), head)
     bpy.ops.object.mode_set(mode="OBJECT")
     return rig
 
 
-def bind(o, rig, shares):
+def bind(o, rig, shares, mouth=None):
     groups = {b.name: o.vertex_groups.new(name=b.name) for b in rig.data.bones}
+    above = mouth.upper(o.data) if mouth else None
     for i, ((upper, lower), left) in enumerate(shares):
         side = "L" if left else "R"
-        w = head_part(o.data.vertices[i].co)
+        v = o.data.vertices[i]
+        w = head_part(v.co)
+        for step in face_shares(v.co, above[i], mouth) if mouth else ():
+            left_over = 1 - sum(step.values())
+            w = {**{n: y * left_over for n, y in w.items()}, **step}
         if upper > 0.001:
             t = min(upper, 1.0) * LINKS
             k = min(int(t), LINKS - 1)
-            w = {"Head" if k == 0 else f"LidUpper.{side}.{k}": 1 - (t - k), f"LidUpper.{side}.{k + 1}": t - k}
+            rest = {n: y * (1 - t) for n, y in w.items()} if k == 0 else {f"LidUpper.{side}.{k}": 1 - (t - k)}
+            w = {**rest, f"LidUpper.{side}.{k + 1}": t - k}
         elif lower > 0.001:
-            w = {"Head": 1 - min(lower, 1.0), f"LidLower.{side}": min(lower, 1.0)}
-        for name, x in w.items():
+            t = min(lower, 1.0)
+            w = {**{n: y * (1 - t) for n, y in w.items()}, f"LidLower.{side}": t}
+        # (a file has four for each vertex)
+        most = sorted(w.items(), key=lambda s: -s[1])[:4]
+        whole = sum(x for _, x in most)
+        for name, x in ((n, x / whole) for n, x in most):
             if x > 0:
                 groups[name].add([i], x, "REPLACE")
     o.parent = rig
@@ -189,7 +302,7 @@ def main():
     water = bpy.data.objects.new("Tears", mesh)
     bpy.context.collection.objects.link(water)
     rig = bones()
-    bind(head, rig, head_shares(head, opening))
+    bind(head, rig, head_shares(head, opening), Mouth(tree))
     # (the lower lid's of both eyes, then the upper's)
     half = len(points) // 2
     shares = []
