@@ -177,13 +177,14 @@ let p = scene.place_collider(&w, e);        // where it is in the world (centre,
 ```
 
 - **The component** (`collider.lane`): `Collider{ shape, center, half, radius, height, trigger,
-  layer }` by slot (`has_collider`, `colliders`), one per entity, like a light. `center` is in
+  layer, unseen }` by slot (`has_collider`, `colliders`), one per entity, like a light. `center` is in
   the entity's space; the entity's world transform places it and its uniform scale scales it.
   A capsule stands along local Y, `height` between its sphere centres. `.mesh` uses the
   entity's own mesh as static triangles. `.hull` is the convex hull of its mesh and of those
   under it that have no collider or body of their own, so it goes on the root of a model put in
   a scene; it can move. A trigger reports what enters and leaves and blocks
-  nothing; `layer` (0..30) is the bit queries mask by.
+  nothing; `layer` (0..30) is the bit queries mask by. `unseen` keeps the entity's mesh from being
+  drawn: a model brings a plain shape as a mesh of its own, and only the shape is run against.
 - **Why built in, not reflected.** Reflected components hold up to 12 numbers per entity,
   with no enums, vectors or bools, and only the game that registers them knows them. A
   collider needs a shape enum, vectors and a flag, and the engine itself must read it: the
@@ -196,7 +197,7 @@ let p = scene.place_collider(&w, e);        // where it is in the world (centre,
   and duplicates copy it.
 - **Files.** `"collider": { "shape": "box", "center": [0, 0.5, 0], "half": [2, 0.5, 1],
   "trigger": false, "layer": 0 }`; `radius` for spheres and capsules, `height` for
-  capsules. An unknown shape or a layer above 30 is `bad_schema`. Files without colliders load
+  capsules, `"unseen": true` only when it is. An unknown shape or a layer above 30 is `bad_schema`. Files without colliders load
   as before (still version 1).
 
 ## Navigation
