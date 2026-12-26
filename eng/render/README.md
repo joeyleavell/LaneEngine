@@ -58,7 +58,7 @@ All scene data lives in GPU tables in one device-local buffer; each table is a `
 
 | Table | Row | Notes |
 |---|---|---|
-| positions | `u32x2`, 8 B | x, y, z quantized to 21 bits each in the mesh's bounds cube (`bounds.xyz ± bounds.w`); its own stream, so depth-only passes read only this |
+| positions | `u32x2`, 8 B | x, y, z quantized to 18 bits each in the mesh's bounds cube (`bounds.xyz ± bounds.w`), and in 10 the way u grows over the surface, a turn around the normal (`data.way_of`; a file's have 21 bits and no tangent, `tangents.lane` packs them again on loading); its own stream, so depth-only passes read only this |
 | attrs | `VertexAttr`, 8 B | octahedral normal (snorm16×2), uv (half float ×2: tiling UVs work) |
 | indices | `u16` | one shared index buffer, relative to the mesh's first vertex: a mesh has at most 65536 vertices |
 | meshes | `Mesh`, 68 B | bounding sphere (also the positions' quantization cube); vertex offset and LOD count (packed); 4 × `Lod` (first index, index count, error) |
@@ -917,6 +917,16 @@ surface: 4% straight on, no coat. The G-buffer has none of it: lighting reads th
 
 **Specular** (`data.finish_specular`; `specular` in an `.lmat`): a weight, a color and an index of refraction (1 to 3, default
 1.5), for what is no metal. It acts on glass and blended surfaces too. Glass does not bend what is behind it.
+
+**Anisotropy** (`data.finish_anisotropy`; `anisotropy` in an `.lmat`): brushed metal, satin. Highlights and reflections stretch along
+the way the texture's u grows (each vertex has it), turned by an angle; without UVs, level around the mesh. The two roughnesses are OpenPBR's
+(`deferred.brushed_alpha`). The direction is in the G-buffer where the emission is (`data.way_bits`), so a material that glows has
+none.
+
+- The sun and lamps use GGX with a roughness each way, and so do the rays of screen space and traced reflections and their filter.
+- The sky is looked at 8 times along the stretch (`deferred.mirrored_sky`). What the screen probes add on rough surfaces is not stretched.
+- Under a coat only the surface's own light stretches, not the coat's.
+- glTF's anisotropy is not imported, and there are no maps for it.
 
 **Clear coat** (`data.finish_coat`; `coat` in an `.lmat`): varnish, car lacquer, water over an opaque or cut out surface, after
 OpenPBR's: a weight, a color, a roughness, an index of refraction (default 1.6) and a darkening. The coat reflects with a lobe of its

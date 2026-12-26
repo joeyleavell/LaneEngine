@@ -26,6 +26,7 @@ def metals(*named):
 
 RED, CREAM, BLUE = (0.45, 0.03, 0.02), (0.6, 0.52, 0.4), (0.03, 0.12, 0.4)
 BLACK = (0.02, 0.02, 0.02)
+STEEL = (0.75, 0.76, 0.78)
 COPPER, SKIN, GLASS = (0.96, 0.52, 0.29), (0.62, 0.36, 0.25), (0.75, 0.92, 0.95)
 
 # (name, the label's second line, its materials), the front row first; two blocks, side by side
@@ -40,6 +41,9 @@ LEFT = [
     ("Index of refraction", "1 to 2.4", ramp("ior", 1.0, 2.4, BLACK, roughness=0.2)),
     ("Diffuse roughness", "0 to 1", ramp("diffuse_roughness", 0.0, 1.0, CREAM, roughness=0.95)),
     ("Normal scale", "0 to 2", ramp("normal_scale", 0.0, 2.0, (1.0, 1.0, 1.0), bricks=True)),
+    ("Anisotropy", "0 to 1", ramp("anisotropy", 0.0, 1.0, STEEL, roughness=0.45, metalness=1.0)),
+    ("Anisotropy angle", "0 to 90", ramp("anisotropy_angle", 0.0, 90.0, STEEL, roughness=0.45, metalness=1.0,
+                                          anisotropy=0.85)),
 ]
 RIGHT = [
     ("Fuzz", "0 to 1", ramp("fuzz", 0.0, 1.0, BLUE, roughness=0.8, fuzz_color=(0.5, 0.65, 1.0))),
@@ -80,6 +84,8 @@ def lmat(m):
         out["specular"] = {"weight": m.get("specular", 1.0), "color": [1, 1, 1], "ior": m.get("ior", 1.5)}
     if "thickness" in m:
         out["glass"] = {"thickness": m["thickness"], "depth": m.get("depth", 0.0)}
+    if "anisotropy" in m:
+        out["anisotropy"] = {"amount": m["anisotropy"], "angle": m.get("anisotropy_angle", 0.0)}
     if "coat" in m:
         out["coat"] = {"weight": m["coat"], "color": [1, 1, 1], "roughness": m.get("coat_roughness", 0.0)}
     return out

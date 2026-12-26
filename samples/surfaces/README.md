@@ -19,8 +19,8 @@ Select a row in the scene tree and press F to go to it.
 | Index of refraction | Transmission |
 | Diffuse roughness | Frost |
 | Normal scale | Glass balls, index of refraction |
-| | Glass balls, how deep their color is |
-| | Emission |
+| Anisotropy (brushed steel: how far highlights stretch) | Glass balls, how deep their color is |
+| Anisotropy, which way they stretch | Emission |
 
 Double-click a ball's material in Content and drag its values to see what else they do.
 
