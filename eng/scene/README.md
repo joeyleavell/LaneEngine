@@ -487,6 +487,7 @@ written with `std.str.Builder`:
     "season_center": [0, 0], "season_radius": 0, "season_soft": 4, "season_inside": 0, "season_outside": 0,
     "exposure_mode": "manual", "ev100": -0.263034, "exposure_compensation": 0.0,
     "f_stop": 2.8, "shutter": 0.0166667, "iso": 100, "sensor_height": 24, "focus_distance": 10,
+    "autofocus": false, "autofocus_speed": 6,
     "depth_of_field": false, "max_blur": 0.04, "aperture_blades": 0,
     "sky_mode": "atmosphere", "air_rayleigh": 1.0, "air_mie": 1.0, "air_ozone": 1.0,
     "air_anisotropy": 0.8, "air_distance": 1.0, "sea_level": 0.0, "sun_size": 0.53,
