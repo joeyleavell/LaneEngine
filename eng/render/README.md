@@ -58,7 +58,7 @@ All scene data lives in GPU tables in one device-local buffer; each table is a `
 
 | Table | Row | Notes |
 |---|---|---|
-| positions | `u32x2`, 8 B | x, y, z quantized to 21 bits each in the mesh's bounds cube (`bounds.xyz ± bounds.w`); its own stream, so depth-only passes read only this |
+| positions | `u32x2`, 8 B | x, y, z quantized to 18 bits each in the mesh's bounds cube (`bounds.xyz ± bounds.w`), and in 10 the way u grows over the surface, a turn around the normal (`data.way_of`; a file's have 21 bits and no tangent, `tangents.lane` packs them again on loading); its own stream, so depth-only passes read only this |
 | attrs | `VertexAttr`, 8 B | octahedral normal (snorm16×2), uv (half float ×2: tiling UVs work) |
 | indices | `u16` | one shared index buffer, relative to the mesh's first vertex: a mesh has at most 65536 vertices |
 | meshes | `Mesh`, 68 B | bounding sphere (also the positions' quantization cube); vertex offset and LOD count (packed); 4 × `Lod` (first index, index count, error) |
@@ -919,7 +919,7 @@ surface: 4% straight on, no coat. The G-buffer has none of it: lighting reads th
 1.5), for what is no metal. It acts on glass and blended surfaces too. Glass does not bend what is behind it.
 
 **Anisotropy** (`data.finish_anisotropy`; `anisotropy` in an `.lmat`): brushed metal, satin. Highlights and reflections stretch along
-the way the texture's u grows, turned by an angle; without UVs, level around the surface. The two roughnesses are OpenPBR's
+the way the texture's u grows (each vertex has it), turned by an angle; without UVs, level around the mesh. The two roughnesses are OpenPBR's
 (`deferred.brushed_alpha`). The direction is in the G-buffer where the emission is (`data.way_bits`), so a material that glows has
 none.
 
