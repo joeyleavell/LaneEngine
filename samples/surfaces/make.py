@@ -25,6 +25,7 @@ def metals(*named):
 
 
 RED, CREAM, BLUE = (0.45, 0.03, 0.02), (0.6, 0.52, 0.4), (0.03, 0.12, 0.4)
+BLACK = (0.02, 0.02, 0.02)
 COPPER, SKIN, GLASS = (0.96, 0.52, 0.29), (0.62, 0.36, 0.25), (0.75, 0.92, 0.95)
 
 # (name, the label's second line, its materials), the front row first; two blocks, side by side
@@ -35,6 +36,8 @@ LEFT = [
     ("Metals", "gold silver copper aluminum iron", metals(
         ("Gold", (1.0, 0.77, 0.34)), ("Silver", (0.97, 0.96, 0.92)), ("Copper", (0.96, 0.64, 0.54)),
         ("Aluminum", (0.91, 0.92, 0.92)), ("Iron", (0.56, 0.57, 0.58)))),
+    ("Specular", "0 to 1", ramp("specular", 0.0, 1.0, BLACK, roughness=0.2)),
+    ("Index of refraction", "1 to 2.4", ramp("ior", 1.0, 2.4, BLACK, roughness=0.2)),
     ("Diffuse roughness", "0 to 1", ramp("diffuse_roughness", 0.0, 1.0, CREAM, roughness=0.95)),
     ("Normal scale", "0 to 2", ramp("normal_scale", 0.0, 2.0, (1.0, 1.0, 1.0), bricks=True)),
 ]
@@ -42,6 +45,8 @@ RIGHT = [
     ("Fuzz", "0 to 1", ramp("fuzz", 0.0, 1.0, BLUE, roughness=0.8, fuzz_color=(0.5, 0.65, 1.0))),
     ("Fuzz roughness", "0.1 to 1", ramp("fuzz_roughness", 0.1, 1.0, RED, roughness=0.8, fuzz=1.0,
                                         fuzz_color=(1.0, 0.5, 0.4))),
+    ("Coat", "0 to 1", ramp("coat", 0.0, 1.0, RED, roughness=0.7)),
+    ("Coat roughness", "0 to 1", ramp("coat_roughness", 0.0, 1.0, BLUE, roughness=0.35, metalness=1.0, coat=1.0)),
     ("Scatter", "0 to 12 mm", ramp("scatter", 0.0, 12.0, SKIN, roughness=0.45)),
     ("Transmission", "0 to 1", ramp("transmission", 0.0, 1.0, GLASS, roughness=0.05)),
     ("Frost", "0 to 1", ramp("frost", 0.0, 1.0, GLASS, roughness=0.15, transmission=0.95)),
@@ -67,6 +72,10 @@ def lmat(m):
         out["diffuse_roughness"] = m["diffuse_roughness"]
     if "fuzz" in m:
         out["fuzz"] = {"weight": m["fuzz"], "color": m["fuzz_color"], "roughness": m.get("fuzz_roughness", 0.5)}
+    if "specular" in m or "ior" in m:
+        out["specular"] = {"weight": m.get("specular", 1.0), "color": [1, 1, 1], "ior": m.get("ior", 1.5)}
+    if "coat" in m:
+        out["coat"] = {"weight": m["coat"], "color": [1, 1, 1], "roughness": m.get("coat_roughness", 0.0)}
     return out
 
 
@@ -143,7 +152,7 @@ def main():
     for side, rows in ((-1, LEFT), (1, RIGHT)):
         first = side * 3.6 - 2.5
         for r, (name, under, balls) in enumerate(rows):
-            see_through = side > 0 and r >= 3   # the glass rows, and the one behind them
+            see_through = side > 0 and r >= 5   # the glass rows, and the one behind them
             row = add(name, (first, r * RISE, -r * 2 * TILE))
             # (by number: a name with "roughness" in it would be read as data, not as a color)
             text = f"assets/textures/label_{len(rows) * (side > 0) + r + 1}.png"

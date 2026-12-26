@@ -13,8 +13,10 @@ Select a row in the scene tree and press F to go to it.
 |---|---|
 | Roughness | Fuzz |
 | Roughness of a metal | Fuzz roughness |
-| Metalness | Scatter (light under skin) |
-| Five metals | Transmission |
+| Metalness | Coat (varnish over a matte red) |
+| Five metals | Roughness of the coat (over a blue metal) |
+| Specular (how much a black reflects) | Scatter (light under skin) |
+| Index of refraction | Transmission |
 | Diffuse roughness | Frost |
 | Normal scale | Emission |
 

@@ -63,7 +63,7 @@ All scene data lives in GPU tables in one device-local buffer; each table is a `
 | indices | `u16` | one shared index buffer, relative to the mesh's first vertex: a mesh has at most 65536 vertices |
 | meshes | `Mesh`, 68 B | bounding sphere (also the positions' quantization cube); vertex offset and LOD count (packed); 4 × `Lod` (first index, index count, error) |
 | objects | `Object`, 32 B | position + uniform scale, snorm16 quaternion, packed mesh/material/visible/casts shadows (`no_shadow`: left out of the sun's and the local lights' shadow maps); up to 2^20 rows |
-| materials | `Material`, 96 B | Five bindless maps, factors, flags, sampler and a UV transform per map |
+| materials | `Material`, 112 B | Five bindless maps, factors, flags, sampler, a UV transform per map, and how it reflects and is coated |
 | lights | `Light`, 32 B | position + radius, RGB9E5 color × candela / 64, octahedral spot axis, half-float cone (scale, offset), packed kind/visible; up to 2^16 rows |
 | visible | `ViewLight`, 28 B | written by `light_cull`: the lights in the view frustum, in view space, compacted, and their count |
 | cluster counts, cluster lights | `u32`, `u16` | per cluster: how many lights, and their rows (a fixed list of 256 per cluster) |
@@ -95,7 +95,7 @@ What each target holds, for the passes that read it (lighting). Formats are `ren
 
 ## Materials and textures
 
-Each 96-byte row contains five bindless texture indices and a shared sampler. The renderer supplies flat normal and white fallback textures. Each map uses UV0, scaled, rotated in radians about the origin and then offset. The normal map uses derivatives of its transformed UVs and scales tangent X and Y before normalization.
+Each 112-byte row contains five bindless texture indices and a shared sampler. The renderer supplies flat normal and white fallback textures. Each map uses UV0, scaled, rotated in radians about the origin and then offset. The normal map uses derivatives of its transformed UVs and scales tangent X and Y before normalization.
 
 The material attachment costs eight bytes per pixel, up from one. Lighting combines material occlusion with GTAO for indirect light only. Emission enters HDR before bloom. Unlit surfaces use base color plus emission and skip direct, indirect and stochastic lighting. They still participate in depth, shadows and post-processing.
 
@@ -891,6 +891,28 @@ reflections show and in the path tracer. It is read from the material's row: the
 
 Not on blended surfaces, nor with `scatter`. A froxel's sampled lights (over 8) are chosen without it. The sky's part is taken
 around the normal, not along the lobe.
+
+### Specular and clear coat
+
+The last 16 bytes of a material's row (`data.Finish`) say how a Standard Surface reflects and what coat it has. All 0 is the plain
+surface: 4% straight on, no coat. The G-buffer has none of it: lighting reads the row (`data.layers_at`).
+
+**Specular** (`data.finish_specular`; `specular` in an `.lmat`): a weight, a color and an index of refraction (1 to 3, default
+1.5), for what is no metal. It acts on glass and blended surfaces too. Glass does not bend what is behind it.
+
+**Clear coat** (`data.finish_coat`; `coat` in an `.lmat`): varnish, car lacquer, water over an opaque or cut out surface, after
+OpenPBR's: a weight, a color, a roughness, an index of refraction (default 1.6) and a darkening. The coat reflects with a lobe of its
+own and keeps that light from what is under it. Light that comes up from below is partly thrown back down (darkening), so
+what is under a coat is darker and deeper in color.
+
+- The G-buffer's roughness is the coat's where there is one, so screen space and traced reflections are the coat's. The
+  surface under it shows them only as far as it is about as smooth, else the probes'.
+- The roughness under the coat is the material's number: a roughness map does not show there.
+- The coat follows the surface's normal map: it has none of its own, nor maps for its values.
+- Where only part of a surface is coated, all of it is shaded as if the coat lay evenly thin over it.
+- Not with `scatter`, glass, blending, eyes or a shader of its own. A froxel's sampled lights (over 8) are chosen without it.
+
+A shader that declares its own row struct ends it with `_pad: [data.ROW_REST - size_of(its parameters)]u8`.
 
 ### Water
 

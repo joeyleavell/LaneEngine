@@ -430,15 +430,6 @@ pub spmd fn fuzz_of(m: varying Material) -> varying f32x4
     );
 }
 
-// Of a pixel's surface.
-pub spmd fn fuzz_at(l: uniform *const LightingHeader, pixel: varying f32x4) -> varying f32x4
-{
-    let plain = (u32(round(pixel.x * 65535.0)) & NOT_METAL) == 0;
-    let at = select(plain, row(pixel), NO_ROW);
-    let m = gather(slice(l.materials, MAX_MATERIALS), select(at < MAX_MATERIALS, at, 0));
-    return select(at < MAX_MATERIALS, fuzz_of(m), f32x4(0.0));
-}
-
 // The color of what fuzz_of returned.
 pub spmd fn fuzz_color(fuzz: varying f32x4) -> varying f32x3
 {
@@ -446,8 +437,7 @@ pub spmd fn fuzz_color(fuzz: varying f32x4) -> varying f32x3
 }
 
 // How a pixel's surface takes a light, of what its row says: skin's look (skin_look; all 0 with
-// skin shading off); of any other, x is how rough it is to diffuse light, and yzw its fuzz
-// (fuzz_of).
+// skin shading off); of any other, x is how rough it is to diffuse light.
 pub spmd fn light_look(
     l: uniform *const LightingHeader,
     pixel: varying f32x4,
@@ -468,9 +458,7 @@ pub spmd fn light_look(
     let i = bitcast(u32, m.surface.intensity);
     let own = (f32x4(f32(i & 255), f32(s & 255), f32(s >> 8), f32((i >> 8) & 255)) - 1.0) / 254.0;
     let look = select(s != 0, own, f32x4(OIL, EDGE, BACK, SOFT)) * l.skin_shading;
-    let plain = (bits & NOT_METAL) == 0 && at < MAX_MATERIALS;
-    let fuzz = select(plain, fuzz_of(m), f32x4(0.0));
-    return select(skin, look, f32x4(matte * l.post.x, fuzz.yzw));
+    return select(skin, look, f32x4(matte * l.post.x, 0.0, 0.0, 0.0));
 }
 
 // The texture a shader samples for row m's transmission map: x the map, y 1 where the row has
@@ -652,6 +640,156 @@ pub struct Material
     metal_rough_map: u16,   // linear ORM, roughness in G and metalness in B
     flags: u16 = 0,
     surface: Surface,
+    finish: Finish,
+}
+
+// How Standard Surface reflects, and the clear coat over it (finish_specular, finish_coat). All 0
+// is a plain surface without a coat, so a row nobody finished needs nothing: weights that are
+// usually 1 and colors that are usually white are held turned over (255 - x).
+pub struct Finish
+{
+    coat: u32 = 0,       // low to high: weight8, roughness8, index of refraction8 (ior_byte), 0
+    tint: u32 = 0,       // its color, turned over; the darkening of what is under it, the same
+    specular: u32 = 0,   // the reflection's color and weight, turned over
+    index: u32 = 0,      // its index of refraction (ior_byte), then 24 bits nobody uses
+}
+
+pub const IOR: f32 = 1.5;   // of a surface nothing is said of: it reflects 4% straight on
+pub const COAT_IOR: f32 = 1.6;
+
+// An index of refraction from 1 to 3 in 8 bits; 0: `usual`.
+fn ior_byte(ior: f32, usual: f32) -> u32
+{
+    if (abs(ior - usual) < 0.001) { return 0; }
+    return 1 + u32(round(clamp(ior - 1.0, 0.0, 2.0) * 127.0));
+}
+
+pub spmd fn ior_of(b: varying u32, usual: uniform f32) -> varying f32
+{
+    return select(b == 0, usual, 1.0 + (f32(b) - 1.0) / 127.0);
+}
+
+// ior_of, on the CPU.
+pub fn host_ior(b: u32, usual: f32) -> f32
+{
+    return select(b == 0, usual, 1.0 + (f32(b) - 1.0) / 127.0);
+}
+
+fn turned(color: f32x3, w: f32) -> u32
+{
+    return ~pack_rgba8(clamp(f32x4(color, w), f32x4(0.0), f32x4(1.0)));
+}
+
+// How a surface that is no metal reflects: how much (0 to 1), in what color, and its index of
+// refraction (water 1.33, plastic 1.5, diamond 2.4), which says how much it does straight on.
+pub fn finish_specular(m: *Material, weight: f32, color: f32x3, ior: f32)
+{
+    m.finish.specular = turned(color, weight);
+    m.finish.index = (m.finish.index & 0xFFFFFF00) | ior_byte(ior, IOR);
+}
+
+// A clear coat over opaque Standard Surface `m`, as varnish, lacquer or water (OpenPBR's coat): how
+// much of it has one, what its color does to what is under it, how rough it is, its index of
+// refraction, and how much of the light it throws back down again darkens what is under it.
+pub fn finish_coat(
+    m: *Material,
+    weight: f32,
+    color: f32x3,
+    roughness: f32,
+    ior: f32,
+    darkening: f32,
+)
+{
+    m.finish.coat = 0;
+    m.finish.tint = 0;
+    if (weight <= 0.0) { return; }
+    let w = max(u32(1), u32(round(min(weight, 1.0) * 255.0)));
+    let r = u32(round(clamp(roughness, 0.0, 1.0) * 255.0));
+    m.finish.coat = w | (r << 8) | (ior_byte(ior, COAT_IOR) << 16);
+    m.finish.tint = turned(color, darkening);
+}
+
+// What a surface has besides its base color, metalness and normal, as lighting takes it.
+pub struct Layers
+{
+    fuzz: f32x4,   // fuzz_of
+    spec: f32x4,   // what it reflects straight on where it is no metal, and at its edges (w)
+    coat: f32x3,   // weight (0: no coat), roughness, what it reflects straight on
+    tint: u32,     // the coat's color, and its darkening: RGBA8
+    rough: f32,    // of the surface itself
+}
+
+pub spmd fn plain_layers(roughness: varying f32) -> varying Layers
+{
+    return {
+        fuzz = f32x4(0.0),
+        spec = f32x4(0.04, 0.04, 0.04, 1.0),
+        coat = f32x3(0.0),
+        tint = 0,
+        rough = roughness,
+    };
+}
+
+spmd fn straight_on(ior: varying f32) -> varying f32
+{
+    let r = (ior - 1.0) / (ior + 1.0);
+    return r * r;
+}
+
+// Row m's, `roughness` being the surface's there.
+pub spmd fn layers_of(m: varying Material, roughness: varying f32) -> varying Layers
+{
+    var k = plain_layers(roughness);
+    let own = surface_slot_of(m) == 0;
+    let spec = unpack_rgba8(~m.finish.specular);
+    let f0 = straight_on(ior_of(m.finish.index & 255, IOR));
+    // (an index near 1 has no edge to reflect at either)
+    let shown = f32x4(spec.xyz * (spec.w * f0), spec.w * min(f0 * 50.0, 1.0));
+    k.spec = select(own && (m.finish.specular | m.finish.index) != 0, shown, k.spec);
+    if (own) { k.fuzz = fuzz_of(m); }
+    let c = m.finish.coat;
+    if (coated(m))
+    {
+        k.coat = f32x3(
+            f32(c & 255) / 255.0,
+            max(f32((c >> 8) & 255) / 255.0, 0.04),
+            straight_on(ior_of((c >> 16) & 255, COAT_IOR)),
+        );
+        k.tint = ~m.finish.tint;
+    }
+    return k;
+}
+
+pub spmd fn coated(m: varying Material) -> varying bool
+{
+    return surface_slot_of(m) == 0
+        && (u32(m.flags) & (TRANSPARENT | THROUGH)) == 0
+        && (m.finish.coat & 255) != 0;
+}
+
+// Of a pixel's surface; `roughness`: the G-buffer's. That is the coat's where there is one, so that
+// what finds reflections finds the coat's, which are the sharp ones. The surface's own is then the
+// row's: what a map says of it does not show under a coat.
+pub spmd fn layers_at(
+    l: uniform *const LightingHeader,
+    pixel: varying f32x4,
+    roughness: varying f32,
+) -> varying Layers
+{
+    var k = plain_layers(roughness);
+    let usual = (u32(round(pixel.x * 65535.0)) & NOT_METAL) == 0;
+    let at = select(usual, row(pixel), NO_ROW);
+    let m = gather(slice(l.materials, MAX_MATERIALS), select(at < MAX_MATERIALS, at, 0));
+    if (at < MAX_MATERIALS)
+    {
+        k = layers_of(m, roughness);
+        if (k.coat.x > 0.0)
+        {
+            k.coat.y = roughness;
+            k.rough = max(f32(u32(m.params.roughness)) / 255.0, 0.04);
+        }
+    }
+    return k;
 }
 
 // Draw buckets. Culling sorts each pass's visible objects into buckets, and the
@@ -671,6 +809,9 @@ pub const BUCKET_MASKED: u32 = 1;
 pub const VIEW_BUCKET_SHIFT: u32 = 2;
 pub const SLOT_SHIFT: u32 = 8;
 pub const SURFACE_PAYLOAD: u32 = 80;   // a custom row's parameter bytes (from byte 16)
+// Bytes of a row after its 16 of header: a shader's own row struct ends with
+// _pad: [data.ROW_REST - size_of(its parameters)]u8, so that it is as long as a Material.
+pub const ROW_REST: u32 = MATERIAL_WORDS * 4 - 16;
 
 pub fn surface_slot(m: Material) -> u32 { return (u32(m.flags) >> SLOT_SHIFT) & 31; }
 
@@ -682,7 +823,7 @@ pub spmd fn surface_slot_of(m: varying Material) -> varying u32
 
 // A material row's words, as bucket_of reads the table (u32s, MATERIAL_WORDS a row):
 // params at word 1 (alpha_cutoff in its top byte), flags in word 3's high half.
-pub const MATERIAL_WORDS: u32 = 24;
+pub const MATERIAL_WORDS: u32 = 28;
 
 pub fn is_masked(m: Material) -> bool
 {
@@ -1348,12 +1489,12 @@ test "layouts"
     static_assert(size_of(Drawn) == 4, "Drawn");
     static_assert(size_of(DrawStats) == 32, "DrawStats");
     static_assert(size_of(Object) == 32, "Object");
-    static_assert(size_of(Material) == 96, "Material");
+    static_assert(size_of(Material) == 112, "Material");
     static_assert(size_of(LocalView) == 80, "LocalView");
     static_assert(size_of(LocalLight) == 32, "LocalLight");
     static_assert(size_of(MaterialParams) == 4, "MaterialParams");
     static_assert(offset_of(Material, base_color_map) == 8, "Material: maps after the factors");
-    static_assert(size_of(MaterialUpdate) == 104, "MaterialUpdate");
+    static_assert(size_of(MaterialUpdate) == 120, "MaterialUpdate");
     static_assert(
         size_of(DrawIndexed) == 20,
         "DrawIndexed is the GPU's indexed indirect draw: 5 u32",
