@@ -158,17 +158,37 @@ pub packed struct MaterialParams : u32
 
 // RGBA16_UNORM. R stores 8 bits of metalness, 7 of baked visibility and a bit that says those 8
 // are something else: 0, the surface is unlit; up to 127 it is a leaf, and they are how much of
-// the light on its far side comes through; from 128 to 247 it is skin, and they are how far light
-// spreads under it; from 248 on it is an eye (EYE_KIND), and the low 3 bits are how much of it is
-// iris. GBA store HDR emission as square roots, with a range of 0..65536; an eye's GB hold instead
-// the normal of what lies under its cornea (fold_normal, as 0..1) and its A the light its iris
-// gives off, a share of its color (eye_glow).
+// the light on its far side comes through; 128 (SKIN), it is skin; from 248 on it is an eye
+// (EYE_KIND), and the low 3 bits are how much of it is iris. GB hold HDR emission (RGB9E5, its low
+// half in G), and A the surface's row in the material table (NO_ROW: none), from which lighting
+// reads what no texture varies (light_look, spread_width). An eye's GB hold instead the normal of
+// what lies under its cornea (fold_normal, as 0..1), and its A the light its iris gives off, a
+// share of its color.
 pub const NOT_METAL: u32 = 32768;
 pub const SKIN: u32 = 128;
 pub const SKIN_STEP: f32 = 0.1;    // millimeters
 pub const SKIN_STEPS: u32 = 120;   // the widest skin: 12 mm
-pub const EYE_KIND: u32 = SKIN + SKIN_STEPS;
+pub const EYE_KIND: u32 = 248;
 pub const EYE_SPREAD: f32 = 0.6;   // millimeters light spreads under the white of an eye
+// What terrain, grass, plants and the like say for a row: they have none of their own.
+pub const NO_ROW: u32 = MAX_MATERIALS;
+
+// Emission as the G-buffer has it (pre-exposed), in G and B.
+pub spmd fn emission_bits(c: varying f32x3) -> varying f32x2
+{
+    let bits = encode_rgb9e5(c);
+    return f32x2(f32(bits & 65535), f32(bits >> 16)) / 65535.0;
+}
+
+// The same, read. An eye's pixel has none there (eye_iris).
+pub spmd fn emission(pixel: varying f32x4) -> varying f32x3
+{
+    let low = u32(round(pixel.y * 65535.0));
+    return unpack_rgb9e5(low | (u32(round(pixel.z * 65535.0)) << 16));
+}
+
+// The row a pixel's surface has in the material table; NO_ROW: none. Not of an eye's pixel.
+pub spmd fn row(pixel: varying f32x4) -> varying u32 { return u32(round(pixel.w * 65535.0)); }
 
 pub spmd fn metallic(pixel: varying f32x4) -> varying f32
 {
@@ -183,20 +203,24 @@ pub spmd fn leaf(pixel: varying f32x4) -> varying f32
     return select((bits & (NOT_METAL | SKIN)) == NOT_METAL, f32(bits & 127) / 127.0, 0.0);
 }
 
-// How far light spreads under the surface, in millimeters (skin's scatter width; an eye's white
-// spreads it a little; its iris does not, or a shadow's edge on it is a dark line). 0: not skin.
-pub spmd fn skin(pixel: varying f32x4) -> varying f32
+// Light spreads under the surface: skin, and the white of an eye. (Not its iris, or a shadow's edge
+// on it is a dark line.)
+pub spmd fn spreads(pixel: varying f32x4) -> varying bool
 {
     let bits = u32(round(pixel.x * 65535.0));
-    return select(
-        (bits & (NOT_METAL | SKIN)) == (NOT_METAL | SKIN),
-        select(
-            (bits & 255) >= EYE_KIND,
-            select((bits & 7) >= 4, 0.0, EYE_SPREAD),
-            f32((bits & 127) + 1) * SKIN_STEP,
-        ),
-        0.0,
-    );
+    return (bits & (NOT_METAL | SKIN)) == (NOT_METAL | SKIN)
+        && ((bits & 255) < EYE_KIND || (bits & 7) < 4);
+}
+
+// How far it does, in millimeters: what a skin's row says. 0: it does not.
+pub spmd fn spread_width(rows: uniform *const Material, pixel: varying f32x4) -> varying f32
+{
+    let bits = u32(round(pixel.x * 65535.0));
+    let of_eye = (bits & 255) >= EYE_KIND;
+    let on = spreads(pixel);
+    let k = select(on && !of_eye, row(pixel), 0);
+    let word = bitcast(u32, gather(slice(rows, MAX_MATERIALS), k).surface.strength);
+    return select(on, select(of_eye, EYE_SPREAD, f32((word >> 8) & 255) * SKIN_STEP), 0.0);
 }
 
 // How much of an eye's pixel is iris (0..1); below 0: it is no eye.
@@ -296,12 +320,96 @@ pub fn scatter_width(m: Material) -> f32
 // What stands in the metalness's place in the G-buffer for a row with skin: 0 for any other.
 pub spmd fn skin_bits(m: varying Material) -> varying u32
 {
-    let steps = (bitcast(u32, m.surface.strength) >> 8) & 255;
-    return select(
-        (u32(m.flags) & (TRANSPARENT | THROUGH)) == THROUGH,
-        SKIN - 1 + clamp(steps, u32(1), SKIN_STEPS),
-        u32(0),
+    return select((u32(m.flags) & (TRANSPARENT | THROUGH)) == THROUGH, SKIN, u32(0));
+}
+
+// How a skin takes the sun and lamps (deferred.skin_lobes), 0 to 1 each: x oil, how much of its
+// highlight is a second, tighter one; y edge, darker at glancing angles; z back, brighter there
+// with the light behind the eye; w soft, how gently light fades out before the shadow side.
+pub const SKIN_LOOK: f32x4 = f32x4(OIL, EDGE, BACK, SOFT);   // (the CPU's)
+const OIL: f32 = 0.2;
+const EDGE: f32 = 0.4;
+const BACK: f32 = 0.4;
+const SOFT: f32 = 0.5;
+
+fn look_byte(x: f32) -> u32 { return 1 + u32(round(clamp(x, 0.0, 1.0) * 254.0)); }
+
+// The material table at a GPU address, as a pointer shaders follow. (Not for the CPU.)
+pub fn rows_at(address: u64) -> *const Material
+{
+    var word = address;
+    return slice(ptr_cast(*const Material, &word), 1)[0];
+}
+
+// Row `m`, which has scatter, takes them so; else as SKIN_LOOK. In bits nobody else uses then: the
+// AO strength word's high half (0: SKIN_LOOK) and the low half of the emission's intensity, which
+// keeps 7 bits after the point.
+pub fn skin_look(m: *Material, look: f32x4)
+{
+    if ((u32(m.flags) & (TRANSPARENT | THROUGH)) != THROUGH) { return; }
+    let word = bitcast(u32, m.surface.strength) & 65535;
+    m.surface.strength = bitcast(f32, word | (look_byte(look.y) << 16) | (look_byte(look.z) << 24));
+    m.surface.intensity = bitcast(
+        f32,
+        (bitcast(u32, m.surface.intensity) & 0xFFFF0000)
+            | look_byte(look.x)
+            | (look_byte(look.w) << 8),
     );
+}
+
+// How rough Standard Surface `m` is to diffuse light (deferred.matte_diffuse), 0 to 1: 0 takes it
+// as Lambert, 1 as dust. Below 0, as a row is without this: by its roughness (matte_by_roughness).
+// In the low half of the normal map's scale, which keeps 7 bits after the point: the value, and the
+// same again turned over, by which it is known from a scale's own digits.
+pub fn diffuse_roughness(m: *Material, value: f32)
+{
+    var word = bitcast(u32, m.surface.normal_scale) & 0xFFFF0000;
+    if (value >= 0.0)
+    {
+        let b = u32(round(min(value, 1.0) * 255.0));
+        word |= b | ((b ^ 255) << 8);
+    }
+    m.surface.normal_scale = bitcast(f32, word);
+}
+
+// The same, read: `roughness` is the surface's there.
+pub spmd fn diffuse_roughness_of(m: varying Material, roughness: varying f32) -> varying f32
+{
+    let word = bitcast(u32, m.surface.normal_scale);
+    let own = surface_slot_of(m) == 0 && ((word ^ (word >> 8)) & 255) == 255;
+    return select(own, f32(word & 255) / 255.0, matte_by_roughness(roughness));
+}
+
+// What a highlight's roughness says of the diffuse light's: little until it is very rough. (A wide
+// highlight comes from small bumps; soil and plaster have large ones too.)
+pub spmd fn matte_by_roughness(roughness: varying f32) -> varying f32
+{
+    return 0.7 * roughness * roughness;
+}
+
+// How a pixel's surface takes a light, of what its row says: skin's look (skin_look; all 0 with
+// skin shading off); of any other, x is how rough it is to diffuse light.
+pub spmd fn light_look(
+    l: uniform *const LightingHeader,
+    pixel: varying f32x4,
+    roughness: varying f32,
+) -> varying f32x4
+{
+    let bits = u32(round(pixel.x * 65535.0));
+    let special = (bits & (NOT_METAL | SKIN)) == (NOT_METAL | SKIN);
+    let skin = special && (bits & 255) < EYE_KIND;
+    let at = select(special && !skin, NO_ROW, row(pixel));
+    let m = gather(slice(l.materials, MAX_MATERIALS), select(at < MAX_MATERIALS, at, 0));
+    let matte = select(
+        at < MAX_MATERIALS,
+        diffuse_roughness_of(m, roughness),
+        matte_by_roughness(roughness),
+    );
+    let s = bitcast(u32, m.surface.strength) >> 16;
+    let i = bitcast(u32, m.surface.intensity);
+    let own = (f32x4(f32(i & 255), f32(s & 255), f32(s >> 8), f32((i >> 8) & 255)) - 1.0) / 254.0;
+    let look = select(s != 0, own, f32x4(OIL, EDGE, BACK, SOFT)) * l.skin_shading;
+    return select(skin, look, f32x4(matte * l.post.x, 0.0, 0.0, 0.0));
 }
 
 // The texture a shader samples for row m's transmission map: x the map, y 1 where the row has
@@ -849,7 +957,7 @@ pub struct LightingHeader
     sun_dir: f32x4,   // xyz: toward the sun (unit); w: tan(sun half-angle) for PCSS penumbra
     // xyz: linear color times illuminance, pre-exposed; w: shadow_distance (far fade)
     sun_color: f32x4,
-    // how much of its roughness a surface's diffuse light has (deferred.brdf), bloom mix, the
+    // 1: rough surfaces' diffuse light is a rough one's (deferred.brdf), 0: Lambert; bloom mix, the
     // environment's luminance (pre-exposed), the tone curve: 0 ACES, 1 Reinhard, or 2 and the
     // texture of the GT7 table
     post: f32x4,
@@ -902,7 +1010,10 @@ pub struct LightingHeader
     // of the world is, xy + world.xz * z
     canopy: u32x4,
     canopy_place: f32x4,
-    skin: f32x4,   // how skin takes the light (deferred.skin_lobes): oil, edge, back, soft
+    // The material table, for what the G-buffer says only by a surface's row (light_look)
+    materials: *const Material,
+    skin_shading: f32,   // 1: skin takes light in its own way; 0: as anything else does
+    _pad: f32,
 }
 
 // The atmosphere (shaders/sky; eng.render's sky.lane fills it). Kilometers, y up.

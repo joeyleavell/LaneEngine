@@ -497,7 +497,7 @@ written with `std.str.Builder`:
     "fog_albedo": [0.917647, 0.917647, 0.917647], "fog_anisotropy": 0.35,
     "shadows": true, "shadow_distance": 120, "split_lambda": 0.75, "shadow_back": 200,
     "contact_shadows": false, "contact_length": 0.3, "contact_thickness": 0.05, "voxel_size": 0.2,
-    "rough_diffuse": true, "skin_shading": true, "skin_oil": 0.2, "skin_edge": 0.4, "skin_back": 0.4, "skin_soft": 0.5,
+    "rough_diffuse": true, "skin_shading": true,
     "cluster_near": 0.5, "cluster_far": 500
   },
   "assets": [{ "kind": "file", "path": "samples/model/data/cases.glb", "bounds": [0, 0, 0, 1] }],
