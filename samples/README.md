@@ -50,7 +50,7 @@ Open the linked project in the editor. Use View & Stats > GPU profiler. Compare 
 | [Cloth](cloth/Cloth.lproject) | Change wind, restart Play and inspect pins | Stretch, clipping, stale simulation after reset |
 | [Hair](hair/Hair.lproject), `scenes/skin.lscene` | Compare three heads with the sun behind them: scattering off, 2.5 mm, 8 mm | Red light through the ears, soft shadow edges |
 | [Hair](hair/Hair.lproject), `scenes/wind.lscene` | Watch gusts pass over long, short and braided hair; change Render Settings > Wind | Hair through the head or shoulders, jitter, hair that never settles |
-| [Procgen](procgen/Procgen.lproject), `scenes/rough.lscene` | Flip Render Settings > Lighting > Rough diffuse (Oren-Nayar) | Rough balls that stay shaded like smooth ones, a changed smooth ball |
+| [Procgen](procgen/Procgen.lproject), `scenes/rough.lscene` | Five plaster balls alike but for their diffuse roughness, 0 to 1, left to right; open one's material and drag it. Flip Render Settings > Lighting > Rough diffuse (Oren-Nayar) | Balls that all look the same with it on, or differ with it off |
 | [Eye](eye/Eye.lproject), [Frost](frost/Frost.lproject) | Move across a highlight or past a pane | Swimming highlights, halos on objects touching glass |
 | [Parade](games/parade/Parade.lproject) | Inspect different rigs on stairs and during recovery | Foot slide, broken hand contact, snapping between poses |
 | [Throng](games/throng/Throng.lproject), [Tumble](games/tumble/Tumble.lproject) | Observe a busy doorway or wake a sleeping stack | Jams, tunnelling, unstable contacts and frame spikes |

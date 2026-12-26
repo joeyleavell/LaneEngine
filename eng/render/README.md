@@ -90,7 +90,7 @@ What each target holds, for the passes that read it (lighting). Formats are `ren
 |---|---|---|
 | `albedo` | `rgba8_unorm` | RGB: base color, **linear** (the factor × the base color map, which the GPU decodes from sRGB); A: perceptual roughness (glTF's, the factor × the map's) |
 | `normal` | `rg16_snorm` | the world-space shading normal (the normal map applied), octahedral (`data.fold_normal`; `data.unfold_normal` reads it) |
-| `material` | `rgba16_unorm` | R packs metalness (8 bits), material visibility (7) and a bit that says the 8 are not a metalness: 0 is unlit, 1 to 127 a leaf, 128 to 255 skin. GBA hold square-root encoded emission scaled by 1/256. |
+| `material` | `rgba16_unorm` | R packs metalness (8 bits), material visibility (7) and a bit that says the 8 are not a metalness: 0 is unlit, 1 to 127 a leaf (how much light it lets through), 128 skin, 248 on an eye. GB hold emission as RGB9E5, A the surface's row in the material table (`data.row`; an eye's GBA are its own). |
 | `depth` | `d32_float` | reverse-Z (1 near, 0 far: `camera.perspective`'s infinite far plane) |
 
 ## Materials and textures
@@ -836,14 +836,14 @@ on a face is soft and reddish, and small wrinkles are not as dark as in stone. T
 **A material** has it with `data.scatter(&row, millimeters)`: "Scatter mm" in the editor, `scatter` in an `.lmat`, a
 material's `extras` with `"scatter"` in glTF (a custom property in Blender). It is how far red light gets (the standard deviation
 of its far part); green gets 0.3 and blue 0.05 times as far. The paper gives its profiles no unit, so the width is the artist's to
-choose: 1 to 4 for a face. Only opaque and cut out Standard Surface materials have it. Metalness does not count there. In the
-G-buffer the width stands where a metalness would, as with leaves, in steps of 0.1 mm up to 12 (the codes above are eyes).
+choose: 1 to 4 for a face. Only opaque and cut out Standard Surface materials have it. Metalness does not count there. The
+G-buffer says only that it is skin; the width is read from the material's row, in steps of 0.1 mm up to 12.
 
-**How it takes a light** (`deferred.skin_lobes`): four numbers of `Lighting`, "Skin" in Render Settings, after the hand-made
-curves of The Callisto Protocol's faces. `skin_oil` is the share of a second, tighter highlight; `skin_edge` darkens
-glancing angles; `skin_back` brightens them when the light is behind the camera; `skin_soft` fades light out sooner before
-the shadow side. All at 0, or `skin_shading` off, it is Lambert and one GGX lobe. They act on the sun and lamps, not on
-the sky's light, reflections or the path tracer.
+**How it takes a light** (`deferred.skin_lobes`): four numbers of the material (`data.skin_look`; `skin` in an `.lmat`, under
+"Scatter mm" in the editor), 0 to 1, after the hand-made curves of The Callisto Protocol's faces. `oil` is the share of a second,
+tighter highlight; `edge` darkens glancing angles; `back` brightens them when the light is behind the camera; `soft` fades
+light out sooner before the shadow side. All at 0, or `Lighting.skin_shading` off ("Skin" in Render Settings, to compare), it is
+Lambert and one GGX lobe. They act on the sun and lamps, not on the sky's light, reflections or the path tracer.
 
 **The passes** run only for 16 x 16 tiles with skin whose blur is large enough to show. `skin_light` lights the skin once
 more, with everything compose uses, but keeps only the light that goes into the surface, before the
@@ -1323,7 +1323,7 @@ and TAA both off there is no previous depth, so the resolve filters spatially on
 `samples/sponza --noise` measures it against the reference (README: Stochastic history).
 See the [Sponza comparison](../../README.md#stochastic-local-light-benchmark).
 
-**Shading** (`compose`, one fragment per pixel): the world position from the depth (the inverse view-projection), the cluster from the pixel and the view depth (`near / depth`), then GGX specular (height-correlated Smith visibility, Schlick Fresnel) and energy-preserving Oren-Nayar diffuse (`matte_diffuse`; `Lighting.rough_diffuse` off: Lambert), with roughness and metalness from the G-buffer. Lights fall off as the inverse square, windowed to zero at their radius; spots by their cone. The lighting pass and bloom use linear R11G11B10F by default. Set `Desc.rgba16f` to use RGBA16F for both. The probe also uses packed RGB by default. Set `Desc.float_probe` to retain RGBA32F for the probe. Only the indirect term receives ambient occlusion.
+**Shading** (`compose`, one fragment per pixel): the world position from the depth (the inverse view-projection), the cluster from the pixel and the view depth (`near / depth`), then GGX specular (height-correlated Smith visibility, Schlick Fresnel) and energy-preserving Oren-Nayar diffuse (`matte_diffuse`; `Lighting.rough_diffuse` off: Lambert), with roughness and metalness from the G-buffer. What no texture varies is not there: `data.light_look` reads it from the material table by the row the G-buffer has. That is a skin's look and scatter width, and of any other surface how rough it is to diffuse light, `data.diffuse_roughness` (0 smooth to 1 dusty; without one, 0.7 times the roughness squared). Terrain, grass, plants, leaves in the air and library materials have none of their own: they go by their roughness. A new value of that kind needs bits in the row and a line in `light_look`, no G-buffer bits. Lights fall off as the inverse square, windowed to zero at their radius; spots by their cone. The lighting pass and bloom use linear R11G11B10F by default. Set `Desc.rgba16f` to use RGBA16F for both. The probe also uses packed RGB by default. Set `Desc.float_probe` to retain RGBA32F for the probe. Only the indirect term receives ambient occlusion.
 
 ### Contact shadows
 
