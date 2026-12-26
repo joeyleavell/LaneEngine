@@ -11,6 +11,12 @@
 //   dof_settle   (compute) those, gathered over frames
 //   dof_blend_fs (graphics) the layers over the lit image
 //   dof_hair_fs  (graphics) the hair in it once more, over what is blurred behind it
+//   dof_fine     (compute) small circles, at full size
+//   dof_lay_fs   (graphics) that in place of the lit image
+//
+// Half size cannot hold the edge of what is only a little out of focus: its steps are as wide as
+// the blur. So the layers take over from COARSE_FROM to COARSE_TO, and what they leave of a
+// circle is blurred at full size, over the picture with the layers in it.
 //
 // A circle of confusion is a radius in half-size pixels: negative in front of the focus. By the
 // thin lens it is linear in the device depth (near / distance): far - slope * depth. A view may
@@ -28,6 +34,8 @@ pub const MAX_TAPS: u32 = 100;
 pub const FOCUS_TAPS: u32 = 64;   // the depths autofocus goes by: 8 x 8 in a square
 const FOCUS_SHARE: f32 = 0.06;    // its half side, of the view's height
 pub const LEAST: f32 = 0.25;      // half-size pixels: a circle smaller than this is sharp
+const COARSE_FROM: f32 = 1.0;     // half-size pixels: circles up to this are blurred at full size,
+const COARSE_TO: f32 = 1.5;       // from this on at half size, and between them by both
 pub const HISTORY: f32 = 16.0;    // frames a still pixel gathers
 
 // Host-written, per frame; `taps` follows.
@@ -128,6 +136,12 @@ spmd fn part(x: varying f32) -> varying f32 { return x - floor(x); }
 spmd fn blurred(c: varying f32) -> varying f32
 {
     return clamp((c - LEAST) / 0.5, 0.0, 1.0);
+}
+
+// How much of circle c's blur the half-size layers are: 0 to 1.
+spmd fn coarse(c: varying f32) -> varying f32
+{
+    return clamp((c - COARSE_FROM) / (COARSE_TO - COARSE_FROM), 0.0, 1.0);
 }
 
 // A texel's circle and how many quarters of it hold what is in front of the focus, in one
@@ -410,8 +424,8 @@ spmd fn ring_at(k: uniform u32, n: uniform f32, noise: varying f32) -> varying f
 }
 
 // This frame's two layers. In front: light, and how much of what is behind it hides. Behind:
-// light, and 1 where there is any. A tap is a texel spread over its circle, and it counts where
-// that reaches this pixel.
+// light, and how much it is this layer that blurs it, over 0 where there is any. A tap is a texel
+// spread over its circle, and it counts where that reaches this pixel.
 pub kernel dof_gather(
     s: *const Settings,
     taps: []const f32x4,
@@ -454,7 +468,7 @@ pub kernel dof_gather(
             let tiles = f32x2(f32(s.tiles.x), f32(s.tiles.y)) * f32(TILE);
             // the largest circle in front that reaches here
             let most = max(sample_lod(reach, smp, p / tiles, 0.0).x, LEAST);
-            nearest = in_front(own.w, most) * blurred(-own.w);
+            nearest = in_front(own.w, most) * coarse(-own.w);
             steep = 4.0 / most;
             // from its own surfaces, what is about as near as they are belongs to it too
             let mine = steep + (4.0 / max(-own.w, LEAST) - steep) * nearest;
@@ -478,6 +492,7 @@ pub kernel dof_gather(
                     let share = 1.0 / max(-c.w, 0.5);
                     let w = clamp(-c.w - away + 0.5, 0.0, 1.0)
                         * clamp(-c.w * steep - 1.4, 0.0, 1.0)
+                        * coarse(-c.w)
                         * held
                         * share
                         * share;
@@ -555,7 +570,9 @@ pub kernel dof_gather(
                 color = mean
                     + (guess - mean) * nearest * (1.0 - clamp(sum.w * 8.0 / count, 0.0, 1.0));
             }
-            behind = f32x4(color, 1.0);
+            // what full size blurs hardly counts where texels are averaged (dof_settle): it would
+            // leave a stepped fringe on what is blurred beside it
+            behind = f32x4(color, max(coarse(abs(own.w)), 0.02));
         }
     }
     store(far, h, behind);
@@ -663,6 +680,7 @@ pub vertex dof_blend_vs(
     s: *const Settings,
     depth: tex2d<f32>,
     reach: tex2d<f32x4>,
+    atlas: tex2d<f32x4>,
     far: tex2d<f32x4>,
     near: tex2d<f32x4>,
     smp: sampler,
@@ -671,11 +689,46 @@ pub vertex dof_blend_vs(
     return { clip = common.triangle(vertex_id) };
 }
 
+// The layer behind at pixel p with circle c, from the four half-size texels around it but for
+// those of another surface that full size blurs: their steps would show beside it. (Between two
+// that are blurred here, what the texels blend to is the softer edge.)
+spmd fn behind_at(
+    s: uniform *const Settings,
+    atlas: uniform tex2d<f32x4>,
+    far: uniform tex2d<f32x4>,
+    p: varying u32x2,
+    c: varying f32,
+) -> varying f32x4
+{
+    // p's middle, in half-size texels from the first one's middle
+    let q = f32x2(f32(p.x), f32(p.y)) * 0.5 - 0.25;
+    let first = floor(q);
+    let t = q - first;
+    let last = f32x2(f32(s.half_size.x), f32(s.half_size.y)) - 1.0;
+    let near_enough = 1.0 / (0.5 + 0.5 * abs(c));
+    var sum = f32x4(0.0);
+    var total = 0.0;
+    comptime for (k in u32(0)..4)
+    {
+        let o = f32x2(f32(k & 1), f32(k >> 1));
+        let at = clamp(first + o, f32x2(0.0), last);
+        let h = u32x2(u32(at.x), u32(at.y));
+        let share = (1.0 - t) + (2.0 * t - 1.0) * o;
+        let there = circle_of(load(atlas, h).w, s.largest);
+        let like = max(1.0 - abs(there - c) * near_enough, coarse(abs(there)));
+        let w = share.x * share.y * max(like, 0.001);
+        sum += load(far, h) * w;
+        total += w;
+    }
+    return sum / total;
+}
+
 // Blended with one, one_minus_src_alpha.
 pub fragment dof_blend_fs(
     s: *const Settings,
     depth: tex2d<f32>,
     reach: tex2d<f32x4>,
+    atlas: tex2d<f32x4>,
     far: tex2d<f32x4>,
     near: tex2d<f32x4>,
     smp: sampler,
@@ -687,9 +740,10 @@ pub fragment dof_blend_fs(
     if (max(around.x, abs(around.y)) <= LEAST) { discard; }
     let uv = input.clip.xy * 0.5 / f32x2(f32(s.half_size.x), f32(s.half_size.y));
     let front = sample_lod(near, smp, uv, 0.0);
-    let behind = sample_lod(far, smp, uv, 0.0);
     // the pixel's own depth says whether the sharp image or the blurred one is behind
-    let much = blurred(abs(circle(s, load(depth, p)))) * select(behind.w > 0.001, 1.0, 0.0);
+    let c = circle(s, load(depth, p));
+    let behind = behind_at(s, atlas, far, p, c);
+    let much = coarse(abs(c)) * select(behind.w > 0.001, 1.0, 0.0);
     let color = behind.xyz * (much / max(behind.w, 0.001));
     let rest = 1.0 - clamp(front.w, 0.0, 1.0);
     return { color = f32x4(front.xyz + color * rest, 1.0 - rest * (1.0 - much)) };
@@ -729,8 +783,7 @@ pub fragment dof_hair_fs(
     if (m.y <= 0.004 || m.y >= 0.996 || m.x <= 0.0) { discard; }
     let meters = m.x / m.y;
     // hair out of focus is blurred with the rest; far hair has air before it that `light` has not
-    let own = (1.0 - blurred(abs(circle(s, s.near / meters))))
-        * clamp(2.0 - meters / 6.0, 0.0, 1.0);
+    let own = (1.0 - coarse(abs(circle(s, s.near / meters)))) * clamp(2.0 - meters / 6.0, 0.0, 1.0);
     if (own <= 0.0) { discard; }
     // What is behind it: what is seen around it where there is less hair. Blurred, or as sharp as
     // the hair (a cheek): then the lit image is right as it is.
@@ -750,7 +803,7 @@ pub fragment dof_hair_fs(
         // (a pixel that is mostly hair has the hair's depth)
         if (open > 0.5)
         {
-            let b = blurred(circle(s, load(depth, q))) * open;
+            let b = coarse(circle(s, load(depth, q))) * open;
             let v = sample_lod(far, smp, at / size, 0.0);
             seen += open;
             soft += b;
@@ -765,6 +818,104 @@ pub fragment dof_hair_fs(
     return {
         color = f32x4((front.xyz + (common.soft4(light, p).xyz + behind) * rest) * much, much),
     };
+}
+
+const FINE: i32 = 2;   // pixels to either side: the most the layers leave of a circle is 2.2
+
+// What the half-size layers leave of a circle (in half-size pixels), in pixels. Where they are a
+// share h of the picture, the sharp rest of it needs nearly all of the circle still.
+spmd fn left_of(c: varying f32) -> varying f32
+{
+    let h = coarse(abs(c));
+    return abs(c) * 2.0 * sqrt(1.0 - h * h);
+}
+
+// The pixels a circle of radius r (in pixels) covers.
+spmd fn area(r: varying f32) -> varying f32 { return max(3.14159265 * r * r, 1.0); }
+
+// Whether a tile (dof_reach's) may hold small circles: not where all is sharp, nor where all is
+// blurred enough for half size.
+spmd fn small_in(around: varying f32x4) -> varying bool
+{
+    return max(around.x, abs(around.y)) > LEAST && -around.y * FLAT < COARSE_TO;
+}
+
+// The small circles, at full size, in the tiles that may have some: rgb, and 1 where there is
+// something to lay over the picture. Every texel around counts, so there is no noise. What is
+// before this pixel's surface is spread over it by its own circle; the rest is what this pixel's
+// circle sees.
+pub kernel dof_fine(
+    s: *const Settings,
+    hdr: tex2d<f32x4>,
+    depth: tex2d<f32>,
+    reach: tex2d<f32x4>,
+    dst: rwtex2d<f32x4>,
+) grid(2) group(64, 1)
+{
+    let p = u32x2(group_id.x, group_id.y) * 8 + u32x2(local_id.x & 7, local_id.x >> 3);
+    if (p.x >= s.size.x || p.y >= s.size.y) { return; }
+    var result = f32x4(0.0);
+    if (small_in(load(reach, p / (2 * TILE))))
+    {
+        let here = bitcast(i32x2, p);
+        let low = i32x2(i32(s.view.x * 2.0), i32(s.view.y * 2.0));
+        let high = i32x2(i32(s.view.z * 2.0), i32(s.view.w * 2.0)) - 1;
+        let own = circle(s, load(depth, p));
+        let mine = left_of(own);
+        let color = load(hdr, p).xyz;
+        var over = f32x4(0.0);
+        var rest = f32x4(color, 1.0);
+        for (y in -FINE..FINE + 1)
+        {
+            for (x in -FINE..FINE + 1)
+            {
+                if (x == 0 && y == 0) { continue; }
+                let away = sqrt(f32(x * x + y * y));
+                let q = bitcast(u32x2, clamp(here + i32x2(x, y), low, high));
+                let c = circle(s, load(depth, q));
+                let r = left_of(c);
+                // (circles grow with the distance: how much nearer that surface is)
+                let before = clamp((own - c) * 2.0 - 0.5, 0.0, 1.0);
+                let spread = clamp(r - away + 0.5, 0.0, 1.0) * before / area(r);
+                // (what the layers blurred is spread already, and counts: leaving it out would draw
+                // a sharp line along its outline)
+                let apart = before * (1.0 - coarse(abs(c)));
+                let seen = clamp(mine - away + 0.5, 0.0, 1.0) * (1.0 - apart);
+                if (spread + seen > 0.0)
+                {
+                    let light = f32x4(load(hdr, q).xyz, 1.0);
+                    over += light * spread;
+                    rest += light * seen;
+                }
+            }
+        }
+        if (over.w > 0.0 || rest.w > 1.0)
+        {
+            let cover = min(over.w, 1.0);
+            let front = over.xyz * (cover / max(over.w, 1.0e-4));
+            result = f32x4(front + rest.xyz / rest.w * (1.0 - cover), 1.0);
+        }
+        store(dst, p, result);
+    }
+}
+
+pub vertex dof_lay_vs(reach: tex2d<f32x4>, fine: tex2d<f32x4>) -> common.FullscreenVaryings
+{
+    return { clip = common.triangle(vertex_id) };
+}
+
+// Blended with one, one_minus_src_alpha: in place of what is there.
+pub fragment dof_lay_fs(
+    reach: tex2d<f32x4>,
+    fine: tex2d<f32x4>,
+    input: common.FullscreenVaryings,
+) -> common.FullscreenTargets
+{
+    let p = u32x2(u32(input.clip.x), u32(input.clip.y));
+    if (!small_in(load(reach, p / (2 * TILE)))) { discard; }
+    let c = load(fine, p);
+    if (c.w <= 0.0) { discard; }
+    return { color = c };
 }
 
 test "taps share the aperture evenly, whatever its blades"
