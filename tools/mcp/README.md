@@ -93,6 +93,7 @@ in step.
   game, for a `screenshot` of the shot, and returns the camera, the shots, the cues and the names the
   scene has no entity for ([eng.cine](../../eng/cine/README.md#in-the-editor)).
 - **Editing the scene:** `create_entity` (empty, cube, sphere, a project model, a light),
+  `make_prefab`, `place_prefab`, `update_prefab`, `revert_prefab`, `unlink_prefab`,
   `delete_entities`, `set_transform`, `rename_entity`, `set_parent`, `set_visible`, `set_casts_shadows`,
   `set_material`, `set_light`, `remove_light`, `set_component`, `remove_component`
   (gameplay components and the built-in `collider`, `body`, `sound`, `particles`, `dry_hull` and `animator`),

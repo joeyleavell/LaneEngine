@@ -1,0 +1,957 @@
+// Prefab files (.lprefab): a root entity and everything under it, saved from a scene and placed
+// in any scene. The file is a scene's JSON (io.lane) with one root, whose entities each have a
+// part number that stays theirs for good.
+//
+// A placed prefab (an instance) is ordinary entities holding their own values, so a game needs
+// nothing of this. Each also has a link (Components.link): the file's asset record, its part, and
+// which of its values are its own (`over`, OVER_* bits). follow_prefab brings an instance in line
+// with its file except for those; note_overrides works them out, by comparing with the file the
+// instance last followed, so it has to run before the file is read again and before a scene is
+// saved. Between the two nothing runs: no cost by frame.
+//
+// The links in Components go with undo, duplicates and snapshots.
+
+import std.bits;
+import std.mem;
+import std.str;
+import eng.asset.json;
+
+// Beside prefab.lane's bits (values[i] and the look), for a part of a file.
+pub const OVER_VALUES: u32 = 0xFFF;
+pub const OVER_PLACE: u32 = u32(1) << 27;   // position, rotation, bone and which part it is under
+pub const OVER_LIGHT: u32 = u32(1) << 28;
+pub const OVER_FOG: u32 = u32(1) << 29;
+pub const OVER_VISIBLE: u32 = u32(1) << 30;
+pub const OVER_NAME: u32 = u32(1) << 31;
+
+pub const MAX_PREFAB_PARTS: u32 = 4096;
+const MAX_PART_NUMBER: u32 = 65535;
+
+// What each part follows, in the order it is taken: the mesh before what sits on it.
+const PART_BITS: [20]u32 = [
+    OVER_MESH, OVER_MATERIAL, OVER_SCALE, OVER_COLLIDER, OVER_SOUND, OVER_ANIMATOR, OVER_EMITTER,
+    OVER_SHADOW, OVER_BODY, OVER_JOINT, OVER_NAV, OVER_RAGDOLL, OVER_DRY, OVER_HAIR, OVER_CLOTH,
+    OVER_PLACE, OVER_LIGHT, OVER_FOG, OVER_VISIBLE, OVER_NAME,
+];
+
+pub struct PrefabLink
+{
+    asset: u32,   // the scene's asset record of kind .prefab
+    part: u32,    // which of the file's entities: 1 the root, 0 none (not of a prefab)
+    over: u32,    // what is its own, as of the last note_overrides
+    last: u32,    // the root's: the highest part number of the file it last followed
+}
+
+// A .lprefab that was read.
+pub struct PrefabFile
+{
+    world: World,
+    root: Entity,
+    last: u32,           // the highest part number it ever gave
+    by_part: []Entity,   // by part number; NO_ENTITY: gone from the file
+}
+
+// ---------------------------------------------------------------------------
+// One world's records in another
+
+struct Transfer
+{
+    from: *const World,
+    to: *World,
+    // by record of `from`: 0 not looked at yet, else 1 + the record of `to`
+    assets: []u32,
+    meshes: []u32,
+    materials: []u32,
+}
+
+fn begin_transfer(arena: *mem.Arena, from: *const World, to: *World) -> Transfer
+{
+    let t = Transfer{
+        from = from,
+        to = to,
+        assets = mem.alloc(arena, u32, u64(from.asset_count) + 1),
+        meshes = mem.alloc(arena, u32, u64(from.mesh_count) + 1),
+        materials = mem.alloc(arena, u32, u64(from.material_count) + 1),
+    };
+    for (i in 0..len(t.assets)) { t.assets[i] = 0; }
+    for (i in 0..len(t.meshes)) { t.meshes[i] = 0; }
+    for (i in 0..len(t.materials)) { t.materials[i] = 0; }
+    return t;
+}
+
+fn carry_asset(t: *Transfer, id: u32) -> u32
+{
+    if (id >= t.from.asset_count) { return NONE; }
+    if (t.assets[id] != 0) { return t.assets[id] - 1; }
+    let a = t.from.assets[id];
+    var at = find_asset(t.to, a.kind, asset_path(t.from, id));
+    if (at == NONE)
+    {
+        let (made, ok) = add_asset_record(t.to, a.kind, asset_path(t.from, id), a.bounds);
+        if (!ok) { return NONE; }
+        at = made;
+    }
+    t.assets[id] = at + 1;
+    return at;
+}
+
+fn carry_mesh(t: *Transfer, id: u32) -> u32
+{
+    if (id >= t.from.mesh_count) { return NONE; }
+    if (t.meshes[id] != 0) { return t.meshes[id] - 1; }
+    let m = t.from.meshes[id];
+    let aid = carry_asset(t, m.asset);
+    if (aid == NONE) { return NONE; }       // of no file: nothing to name it by
+    var at = NONE;
+    for (i in 0..t.to.mesh_count)
+    {
+        if (t.to.meshes[i].asset == aid && t.to.meshes[i].asset_mesh == m.asset_mesh)
+        {
+            at = i;
+            break;
+        }
+    }
+    if (at == NONE)
+    {
+        let (made, ok) = add_mesh_record(t.to, aid, m.asset_mesh, NONE, m.bounds);
+        if (!ok) { return NONE; }
+        at = made;
+        t.to.assets[aid].mounted = false;   // the host has to give it its GPU mesh
+    }
+    t.meshes[id] = at + 1;
+    return at;
+}
+
+fn same_vec4(a: f32x4, b: f32x4) -> bool
+{
+    return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+}
+
+// Whether two worlds' materials say the same (their records' numbers differ).
+fn same_material(a: *const World, i: u32, b: *const World, k: u32) -> bool
+{
+    if (i >= a.material_count || k >= b.material_count) { return false; }
+    let x = a.materials[i];
+    let y = b.materials[k];
+    if ((x.asset == NONE) != (y.asset == NONE)) { return false; }
+    if (x.asset != NONE) { return str.equal(material_file(a, i), material_file(b, k)); }
+    if ((x.model == NONE) != (y.model == NONE)) { return false; }
+    if (x.model != NONE
+        && (x.model_material != y.model_material
+            || !str.equal(asset_path(a, x.model), asset_path(b, y.model))))
+    {
+        return false;
+    }
+    if (!str.equal(material_name(a, i), material_name(b, k))
+        || !same_vec4(x.base_color, y.base_color)
+        || x.roughness != y.roughness
+        || x.metallic != y.metallic
+        || x.emission_set != y.emission_set)
+    {
+        return false;
+    }
+    if (x.emission_set && !same_vec4(material_emission(a, i), material_emission(b, k)))
+    {
+        return false;
+    }
+    let p = &a.material_surfaces[i];
+    let q = &b.material_surfaces[k];
+    if (!str.equal(surface_name(p), surface_name(q))) { return false; }
+    if (p.name_len == 0) { return true; }
+    if (p.known != q.known) { return false; }
+    for (n in 0..len(p.params[..])) { if (p.params[n] != q.params[n]) { return false; } }
+    for (n in 0..MAX_SURFACE_TEXTURES)
+    {
+        if (!str.equal(surface_texture(a, i, n), surface_texture(b, k, n))) { return false; }
+    }
+    return true;
+}
+
+fn carry_material(t: *Transfer, id: u32) -> u32
+{
+    if (id >= t.from.material_count) { return NONE; }
+    if (t.materials[id] != 0) { return t.materials[id] - 1; }
+    let w = t.to;
+    let file = material_file(t.from, id);
+    let name = material_name(t.from, id);
+    var at = NONE;
+    if (len(file) > 0)
+    {
+        let (made, ok) = add_file_material(w, file, name);
+        if (!ok) { return NONE; }
+        at = made;
+    }
+    for (i in 0..w.material_count)
+    {
+        if (at != NONE) { break; }
+        if (same_material(t.from, id, w, i)) { at = i; }
+    }
+    if (at == NONE)
+    {
+        let m = t.from.materials[id];
+        let (made, ok) = add_material(w, name, m.base_color, m.roughness, m.metallic);
+        if (!ok) { return NONE; }
+        at = made;
+        if (m.emission_set)
+        {
+            let glow = material_emission(t.from, id);
+            set_material_emission(w, at, glow.xyz, glow.w);
+        }
+        if (m.model != NONE)
+        {
+            let model = carry_asset(t, m.model);
+            w.materials[at].model = model;
+            w.materials[at].model_material = m.model_material;
+            if (model != NONE) { w.assets[model].mounted = false; }   // its maps come with it
+        }
+        w.material_surfaces[at] = t.from.material_surfaces[id];
+        for (n in 0..MAX_SURFACE_TEXTURES)
+        {
+            let ref = t.from.material_surfaces[id].textures[n];
+            var tex = NONE;
+            if (ref != 0) { tex = carry_asset(t, ref - 1); }
+            w.material_surfaces[at].textures[n] = select(tex == NONE, u32(0), tex + 1);
+        }
+    }
+    t.materials[id] = at + 1;
+    return at;
+}
+
+// ---------------------------------------------------------------------------
+// One entity's values from another's (a in t.from, b in t.to)
+
+fn hair_across(t: *Transfer, a: Entity) -> Hair
+{
+    var h = t.from.hairs[a.index];
+    h.style = carry_asset(t, h.style);
+    h.map = carry_asset(t, h.map);
+    h.color = carry_asset(t, h.color);
+    return h;
+}
+
+fn cloth_across(t: *Transfer, a: Entity) -> Cloth
+{
+    var c = t.from.cloths[a.index];
+    c.map = carry_asset(t, c.map);
+    return c;
+}
+
+fn sound_across(t: *Transfer, a: Entity) -> SoundEmitter
+{
+    var s = t.from.sounds[a.index];
+    s.sound = carry_asset(t, s.sound);
+    return s;
+}
+
+fn emitter_across(t: *Transfer, a: Entity) -> Emitter
+{
+    var s = t.from.emitters[a.index];
+    s.effect = carry_asset(t, s.effect);
+    return s;
+}
+
+fn animator_across(t: *Transfer, a: Entity) -> Animator
+{
+    var k = t.from.animators[a.index];
+    for (i in 0..min(k.file_count, MAX_CLIP_FILES)) { k.files[i] = carry_asset(t, k.files[i]); }
+    k.machine = carry_asset(t, k.machine);
+    return k;
+}
+
+fn near_transform(a: Transform, b: Transform) -> bool
+{
+    let d = a.position - b.position;
+    let q = abs(dot(a.rotation, b.rotation));
+    return dot(d, d) < 1.0e-10 && q > 1.0 - 1.0e-6;
+}
+
+fn same_part(t: *Transfer, a: Entity, b: Entity, bit: u32) -> bool
+{
+    let f = t.from;
+    let w = t.to;
+    let i = a.index;
+    let s = b.index;
+    if (bit == OVER_MESH)
+    {
+        let has = bits.get(&f.has_mesh, i);
+        if (has != bits.get(&w.has_mesh, s)) { return false; }
+        return !has || carry_mesh(t, f.mesh[i]) == w.mesh[s];
+    }
+    if (bit == OVER_MATERIAL)
+    {
+        if (!bits.get(&f.has_mesh, i) || !bits.get(&w.has_mesh, s)) { return true; }
+        return same_material(f, f.material[i], w, w.material[s]);
+    }
+    if (bit == OVER_SHADOW) { return casts_shadows(f, a) == casts_shadows(w, b); }
+    if (bit == OVER_VISIBLE) { return get_visible(f, a) == get_visible(w, b); }
+    if (bit == OVER_NAME) { return str.equal(name_of(f, a), name_of(w, b)); }
+    if (bit == OVER_SCALE)
+    {
+        return abs(get_transform(f, a).scale - get_transform(w, b).scale) < 1.0e-6;
+    }
+    if (bit == OVER_PLACE)
+    {
+        let p = bone_of(f, a);
+        let q = bone_of(w, b);
+        return near_transform(get_transform(f, a), get_transform(w, b)) && same_bone(&p, &q);
+    }
+    if (bit == OVER_COLLIDER)
+    {
+        return same_collider_state(w, s, bits.get(&f.has_collider, i), f.colliders[i]);
+    }
+    if (bit == OVER_BODY) { return same_body_state(w, s, bits.get(&f.has_body, i), f.bodies[i]); }
+    if (bit == OVER_JOINT)
+    {
+        return same_joint_state(w, s, bits.get(&f.has_joint, i), f.joints[i]);
+    }
+    if (bit == OVER_RAGDOLL)
+    {
+        return same_ragdoll_state(w, s, bits.get(&f.has_ragdoll, i), f.ragdolls[i]);
+    }
+    if (bit == OVER_NAV) { return same_nav_state(w, s, bits.get(&f.has_nav, i), f.navs[i]); }
+    if (bit == OVER_DRY)
+    {
+        return same_dry_hull_state(w, s, bits.get(&f.has_dry, i), f.dry_hulls[i]);
+    }
+    if (bit == OVER_HAIR)
+    {
+        let has = bits.get(&f.has_hair, i);
+        if (!has) { return !bits.get(&w.has_hair, s); }
+        return same_hair_state(w, s, has, hair_across(t, a));
+    }
+    if (bit == OVER_CLOTH)
+    {
+        let has = bits.get(&f.has_cloth, i);
+        if (!has) { return !bits.get(&w.has_cloth, s); }
+        return same_cloth_state(w, s, has, cloth_across(t, a));
+    }
+    if (bit == OVER_SOUND)
+    {
+        let has = bits.get(&f.has_sound, i);
+        if (!has) { return !bits.get(&w.has_sound, s); }
+        return same_sound_state(w, s, has, sound_across(t, a));
+    }
+    if (bit == OVER_EMITTER)
+    {
+        let has = bits.get(&f.has_emitter, i);
+        if (!has) { return !bits.get(&w.has_emitter, s); }
+        return same_emitter_state(w, s, has, emitter_across(t, a));
+    }
+    if (bit == OVER_ANIMATOR)
+    {
+        let has = bits.get(&f.has_animator, i);
+        if (!has) { return !bits.get(&w.has_animator, s); }
+        let k = animator_across(t, a);
+        return same_animator_state(w, s, has, &k);
+    }
+    if (bit == OVER_LIGHT)
+    {
+        let has = bits.get(&f.has_light, i);
+        if (has != bits.get(&w.has_light, s)) { return false; }
+        return !has || same_light(f.lights[i], w.lights[s]);
+    }
+    if (bit == OVER_FOG)
+    {
+        let has = bits.get(&f.has_fog, i);
+        if (has != bits.get(&w.has_fog, s)) { return false; }
+        return !has || same_fog(fog_of(f, a), fog_of(w, b));
+    }
+    return true;
+}
+
+fn take_part(t: *Transfer, a: Entity, b: Entity, bit: u32)
+{
+    let f = t.from;
+    let w = t.to;
+    let i = a.index;
+    let s = b.index;
+    if (bit == OVER_MESH)
+    {
+        if (!bits.get(&f.has_mesh, i)) { clear_mesh(w, b); return; }
+        let mesh = carry_mesh(t, f.mesh[i]);
+        var mat = w.material[s];
+        if (!bits.get(&w.has_mesh, s)) { mat = carry_material(t, f.material[i]); }
+        if (mesh != NONE && mat != NONE) { set_mesh(w, b, mesh, mat); }
+    }
+    else if (bit == OVER_MATERIAL)
+    {
+        if (!bits.get(&f.has_mesh, i) || !bits.get(&w.has_mesh, s)) { return; }
+        let mat = carry_material(t, f.material[i]);
+        if (mat != NONE) { set_entity_material(w, b, mat); }
+    }
+    else if (bit == OVER_SHADOW)
+    {
+        set_casts_shadows(w, b, casts_shadows(f, a));
+    }
+    else if (bit == OVER_VISIBLE)
+    {
+        set_visible(w, b, get_visible(f, a));
+    }
+    else if (bit == OVER_NAME)
+    {
+        set_name(w, b, name_of(f, a));
+    }
+    else if (bit == OVER_SCALE)
+    {
+        set_scale(w, b, get_transform(f, a).scale);
+    }
+    else if (bit == OVER_PLACE)
+    {
+        var at = get_transform(f, a);
+        at.scale = get_transform(w, b).scale;
+        set_transform(w, b, at);
+        set_bone(w, b, bone_of(f, a));
+    }
+    else if (bit == OVER_COLLIDER)
+    {
+        if (bits.get(&f.has_collider, i))
+        {
+            set_collider(w, b, f.colliders[i]);
+        }
+        else
+        {
+            clear_collider(w, b);
+        }
+    }
+    else if (bit == OVER_BODY)
+    {
+        if (bits.get(&f.has_body, i)) { set_body(w, b, f.bodies[i]); } else { clear_body(w, b); }
+    }
+    else if (bit == OVER_JOINT)
+    {
+        if (bits.get(&f.has_joint, i)) { set_joint(w, b, f.joints[i]); } else { clear_joint(w, b); }
+    }
+    else if (bit == OVER_RAGDOLL)
+    {
+        if (bits.get(&f.has_ragdoll, i))
+        {
+            set_ragdoll(w, b, f.ragdolls[i]);
+        }
+        else
+        {
+            clear_ragdoll(w, b);
+        }
+    }
+    else if (bit == OVER_NAV)
+    {
+        if (bits.get(&f.has_nav, i)) { set_nav(w, b, f.navs[i]); } else { clear_nav(w, b); }
+    }
+    else if (bit == OVER_DRY)
+    {
+        if (bits.get(&f.has_dry, i))
+        {
+            set_dry_hull(w, b, f.dry_hulls[i]);
+        }
+        else
+        {
+            clear_dry_hull(w, b);
+        }
+    }
+    else if (bit == OVER_HAIR)
+    {
+        if (bits.get(&f.has_hair, i))
+        {
+            set_hair(w, b, hair_across(t, a));
+        }
+        else
+        {
+            clear_hair(w, b);
+        }
+    }
+    else if (bit == OVER_CLOTH)
+    {
+        if (bits.get(&f.has_cloth, i))
+        {
+            set_cloth(w, b, cloth_across(t, a));
+        }
+        else
+        {
+            clear_cloth(w, b);
+        }
+    }
+    else if (bit == OVER_SOUND)
+    {
+        if (bits.get(&f.has_sound, i))
+        {
+            set_sound(w, b, sound_across(t, a));
+        }
+        else
+        {
+            clear_sound(w, b);
+        }
+    }
+    else if (bit == OVER_EMITTER)
+    {
+        if (bits.get(&f.has_emitter, i))
+        {
+            set_emitter(w, b, emitter_across(t, a));
+        }
+        else
+        {
+            clear_emitter(w, b);
+        }
+    }
+    else if (bit == OVER_ANIMATOR)
+    {
+        if (bits.get(&f.has_animator, i))
+        {
+            set_animator(w, b, animator_across(t, a));
+        }
+        else
+        {
+            clear_animator(w, b);
+        }
+    }
+    else if (bit == OVER_LIGHT)
+    {
+        if (bits.get(&f.has_light, i)) { set_light(w, b, f.lights[i]); } else { clear_light(w, b); }
+    }
+    else if (bit == OVER_FOG)
+    {
+        if (bits.get(&f.has_fog, i)) { set_fog(w, b, fog_of(f, a)); } else { clear_fog(w, b); }
+    }
+}
+
+// b's gameplay values that are not a's, by slot. Another set of components is b's own as a whole.
+fn own_values(t: *const Transfer, a: Entity, b: Entity) -> u32
+{
+    let x = t.from.components[a.index];
+    let y = t.to.components[b.index];
+    if (x.mask != y.mask) { return OVER_VALUES; }
+    var over: u32 = 0;
+    for (i in 0..field_start(&t.to.schema, &y, t.to.schema.count))
+    {
+        if (x.values[i] != y.values[i]) { over |= u32(1) << i; }
+    }
+    return over;
+}
+
+// b takes a's components and values but for those in `over`, by b's slots. True: it changed.
+fn take_values(t: *Transfer, a: Entity, b: Entity, over: u32) -> bool
+{
+    if ((over & OVER_VALUES) == OVER_VALUES) { return false; }
+    let x = t.from.components[a.index];
+    let y = t.to.components[b.index];
+    let schema = &t.to.schema;
+    var next = x.values;
+    for (id in 0..schema.count)
+    {
+        let bit = u32(1) << id;
+        if ((x.mask & bit) == 0 || (y.mask & bit) == 0) { continue; }
+        let to = field_start(schema, &x, id);
+        let from = field_start(schema, &y, id);
+        for (i in 0..schema.types[id].count)
+        {
+            if ((over & (u32(1) << (from + i))) != 0) { next[to + i] = y.values[from + i]; }
+        }
+    }
+    let c = &t.to.components[b.index];
+    c.mask = x.mask;
+    c.values = next;
+    var changed = x.mask != y.mask;
+    for (i in 0..ENTITY_FIELDS) { changed = changed || next[i] != y.values[i]; }
+    return changed;
+}
+
+fn copy_entity(t: *Transfer, a: Entity, b: Entity)
+{
+    take_values(t, a, b, 0);
+    for (k in 0..len(PART_BITS)) { take_part(t, a, b, PART_BITS[k]); }
+}
+
+// ---------------------------------------------------------------------------
+// Instances
+
+// The root of the placed prefab e is part of, or NO_ENTITY.
+pub fn prefab_root_of(w: *const World, e: Entity) -> Entity
+{
+    var at = e;
+    while (is_alive(w, at))
+    {
+        let k = w.components[at.index].link;
+        if (k.part == 1 && is_prefab_asset(w, k.asset)) { return at; }
+        at = parent_of(w, at);
+    }
+    return NO_ENTITY;
+}
+
+pub fn is_prefab_asset(w: *const World, id: u32) -> bool
+{
+    return id < w.asset_count && w.assets[id].kind == .prefab;
+}
+
+// The file a placed prefab's root came from ("" for anything else).
+pub fn prefab_path(w: *const World, root: Entity) -> []const u8
+{
+    if (!is_alive(w, root)) { return ""; }
+    let k = w.components[root.index].link;
+    if (k.part == 0 || !is_prefab_asset(w, k.asset)) { return ""; }
+    return asset_path(w, k.asset);
+}
+
+// The asset record of the .lprefab at `path`: the one there is, else a new one; NONE: no room.
+pub fn add_prefab_asset(w: *World, path: []const u8) -> u32
+{
+    let found = find_asset(w, .prefab, path);
+    if (found != NONE) { return found; }
+    let (id, ok) = add_asset_record(w, .prefab, path, f32x4(0.0));
+    return select(ok, id, NONE);
+}
+
+fn after_subtree(w: *const World, e: Entity) -> Entity
+{
+    let depth = depth_of(w, e);
+    var at = next_in_tree(w, e);
+    while (is_valid(at) && depth_of(w, at) > depth) { at = next_in_tree(w, at); }
+    return at;
+}
+
+// Root and everything under it, in tree order. With `own` only the parts of this instance:
+// neither what was put under it nor another placed prefab of the same file.
+fn list_parts(arena: *mem.Arena, w: *const World, root: Entity, own: bool) -> []Entity
+{
+    let out = mem.alloc(arena, Entity, u64(w.count) + 1);
+    let asset = w.components[root.index].link.asset;
+    let end = after_subtree(w, root);
+    var n: u64 = 0;
+    var e = root;
+    while (is_valid(e) && !same(e, end))
+    {
+        let k = w.components[e.index].link;
+        if (own && k.part == 1 && !same(e, root))
+        {
+            e = after_subtree(w, e);
+            continue;
+        }
+        if (!own || (k.part != 0 && k.asset == asset))
+        {
+            out[n] = e;
+            n += 1;
+        }
+        e = next_in_tree(w, e);
+    }
+    return out[0..n];
+}
+
+fn part_in_file(d: *const PrefabFile, part: u32) -> Entity
+{
+    if (part == 0 || u64(part) >= len(d.by_part)) { return NO_ENTITY; }
+    return d.by_part[part];
+}
+
+fn part_number(w: *const World, e: Entity) -> u32
+{
+    if (!is_alive(w, e)) { return 0; }
+    return w.components[e.index].link.part;
+}
+
+// Works out what of the instance is its own, against the file it last followed.
+pub fn note_overrides(scratch: *mem.Arena, w: *World, root: Entity, d: *const PrefabFile)
+{
+    let mark = scratch.used;
+    var t = begin_transfer(scratch, &d.world, w);
+    let parts = list_parts(scratch, w, root, true);
+    for (i in 0..len(parts))
+    {
+        let e = parts[i];
+        let k = &w.components[e.index].link;
+        let from = part_in_file(d, k.part);
+        if (!is_valid(from)) { continue; }
+        var over = own_values(&t, from, e);
+        for (n in 0..len(PART_BITS))
+        {
+            let bit = PART_BITS[n];
+            if (k.part == 1 && (bit == OVER_PLACE || bit == OVER_NAME)) { continue; }
+            if (!same_part(&t, from, e, bit)) { over |= bit; }
+        }
+        if (k.part != 1
+            && part_number(&d.world, parent_of(&d.world, from)) != part_number(w, parent_of(w, e)))
+        {
+            over |= OVER_PLACE;
+        }
+        k.over = over;
+    }
+    scratch.used = mark;
+}
+
+// Brings the instance in line with its file except for what is its own (link.over): values that
+// changed, parts that are new, parts that are gone. Parts taken out of the instance stay out, and
+// what was put under a part that is gone stays where it is. True when it changed anything (then
+// update_transforms; new models have no GPU meshes yet: their asset records are not mounted).
+pub fn follow_prefab(scratch: *mem.Arena, w: *World, root: Entity, d: *const PrefabFile) -> bool
+{
+    let mark = scratch.used;
+    defer scratch.used = mark;
+    var changed = false;
+    var t = begin_transfer(scratch, &d.world, w);
+    let asset = w.components[root.index].link.asset;
+    let known = w.components[root.index].link.last;
+    let have = mem.alloc(scratch, Entity, u64(d.last) + 1);
+    for (i in 0..len(have)) { have[i] = NO_ENTITY; }
+    let parts = list_parts(scratch, w, root, true);
+    for (i in 0..len(parts))
+    {
+        let p = part_number(w, parts[i]);
+        if (p <= d.last && !is_valid(have[p])) { have[p] = parts[i]; }
+    }
+    // Parts the file got since, parents first.
+    var from = d.root;
+    while (is_valid(from))
+    {
+        let p = part_number(&d.world, from);
+        if (p > known && !is_valid(have[p]))
+        {
+            let above = have[part_number(&d.world, parent_of(&d.world, from))];
+            if (is_valid(above))
+            {
+                let (e, ok) = spawn(w, name_of(&d.world, from));
+                if (!ok) { break; }
+                set_parent(w, e, above);
+                copy_entity(&t, from, e);
+                w.components[e.index].link = { asset = asset, part = p, over = 0, last = 0 };
+                have[p] = e;
+                changed = true;
+            }
+        }
+        from = next_in_tree(&d.world, from);
+    }
+    for (i in 0..len(parts))
+    {
+        let e = parts[i];
+        let k = w.components[e.index].link;
+        let a = part_in_file(d, k.part);
+        if (!is_valid(a)) { continue; }
+        changed = take_values(&t, a, e, k.over) || changed;
+        for (n in 0..len(PART_BITS))
+        {
+            let bit = PART_BITS[n];
+            if ((k.over & bit) != 0) { continue; }
+            if (k.part == 1 && (bit == OVER_PLACE || bit == OVER_NAME)) { continue; }
+            if (same_part(&t, a, e, bit)) { continue; }
+            take_part(&t, a, e, bit);
+            changed = true;
+        }
+        if (k.part != 1 && (k.over & OVER_PLACE) == 0)
+        {
+            let p = part_number(&d.world, parent_of(&d.world, a));
+            if (is_valid(have[p]) && p != part_number(w, parent_of(w, e)))
+            {
+                changed = set_parent(w, e, have[p]) || changed;
+            }
+        }
+    }
+    // Parts the file no longer has.
+    update_transforms(w);
+    for (i in 0..len(parts))
+    {
+        let e = parts[i];
+        if (!is_alive(w, e) || is_valid(part_in_file(d, part_number(w, e)))) { continue; }
+        let above = parent_of(w, e);
+        var child = first_child_of(w, e);
+        while (is_valid(child))
+        {
+            let next = next_sibling_of(w, child);
+            let k = w.components[child.index].link;
+            if (k.part <= 1 || k.asset != asset || is_valid(part_in_file(d, k.part)))
+            {
+                let place = local_in(world_transform(w, above), world_transform(w, child));
+                if (set_parent(w, child, above)) { set_transform(w, child, place); }
+            }
+            child = next;
+        }
+        destroy(w, e);
+        changed = true;
+    }
+    w.components[root.index].link.last = d.last;
+    return changed;
+}
+
+// Places the prefab: its root at the scene's root with an identity transform but the file's scale.
+pub fn spawn_prefab(
+    scratch: *mem.Arena,
+    w: *World,
+    d: *const PrefabFile,
+    asset: u32,
+    name: []const u8,
+) -> (Entity, bool)
+{
+    if (d.world.count > w.cap - w.count) { return (NO_ENTITY, false); }
+    let (root, ok) = spawn(w, name);
+    if (!ok) { return (NO_ENTITY, false); }
+    w.components[root.index].link = { asset = asset, part = 1, over = 0, last = 1 };
+    follow_prefab(scratch, w, root, d);   // everything but the root is new to it
+    return (root, true);
+}
+
+// Makes `parts` (write_prefab's, with their numbers) the instance of the file `d` read back.
+pub fn link_prefab(
+    scratch: *mem.Arena,
+    w: *World,
+    parts: []const Entity,
+    numbers: []const u32,
+    asset: u32,
+    d: *const PrefabFile,
+)
+{
+    for (i in 0..len(parts))
+    {
+        let c = &w.components[parts[i].index];
+        c.has_base = false;                   // the file is what it follows now
+        c.over = 0;
+        c.link = { asset = asset, part = numbers[i], over = 0, last = d.last };
+    }
+    follow_prefab(scratch, w, parts[0], d);   // the file's rounding
+}
+
+// The instance's entities are ordinary ones from here on.
+pub fn unlink_prefab(scratch: *mem.Arena, w: *World, root: Entity)
+{
+    let mark = scratch.used;
+    let parts = list_parts(scratch, w, root, true);
+    for (i in 0..len(parts)) { w.components[parts[i].index].link = { .. }; }
+    scratch.used = mark;
+}
+
+// Every entity of the instance, what was put under it included.
+pub fn prefab_entities(arena: *mem.Arena, w: *const World, root: Entity) -> []Entity
+{
+    return list_parts(arena, w, root, false);
+}
+
+// ---------------------------------------------------------------------------
+// The file
+
+// Root and everything under it as a .lprefab's text, and the part number each of `parts`
+// (prefab_entities) gets: the one it has when it is a part of asset record `asset` already, else a
+// new one after `last`, the highest the file ever gave (0: a new file). Placed prefabs inside
+// become plain parts, and links to a scene's own prefabs are left out.
+pub fn write_prefab(
+    arena: *mem.Arena,
+    w: *const World,
+    parts: []const Entity,
+    numbers: []u32,
+    asset: u32,
+    last: u32,
+) -> ([]const u8, []const u8)
+{
+    if (len(parts) > u64(MAX_PREFAB_PARTS)) { return ("", "Too many entities for one prefab"); }
+    var top = max(last, u32(1));
+    let used = mem.alloc(arena, bool, u64(MAX_PART_NUMBER) + 1);
+    for (i in 0..len(used)) { used[i] = false; }
+    for (i in 0..len(parts))
+    {
+        numbers[i] = select(i == 0, u32(1), u32(0));
+        let k = w.components[parts[i].index].link;
+        if (i == 0 || last == 0 || k.asset != asset || k.part <= 1 || k.part > last) { continue; }
+        if (used[k.part]) { continue; }   // a duplicated part: the copy is a part of its own
+        used[k.part] = true;
+        numbers[i] = k.part;
+    }
+    for (i in 0..len(parts))
+    {
+        if (numbers[i] != 0) { continue; }
+        if (top >= MAX_PART_NUMBER) { return ("", "The prefab has used up its part numbers"); }
+        top += 1;
+        numbers[i] = top;
+    }
+    var f = create(
+        arena,
+        {
+            max_entities = trunc(u32, len(parts)),
+            max_meshes = max(w.mesh_count, u32(1)),
+            max_materials = max(w.material_count, u32(1)),
+            max_assets = max(w.asset_count, u32(1)),
+            ..
+        },
+    );
+    f.schema = w.schema;
+    f.material_library = w.material_library;
+    var t = begin_transfer(arena, w, &f);
+    let row = mem.alloc(arena, u32, u64(w.cap));
+    let made = mem.alloc(arena, Entity, len(parts));
+    for (i in 0..len(parts))
+    {
+        let e = parts[i];
+        row[e.index] = trunc(u32, i);
+        let (m, ok) = spawn(&f, name_of(w, e));
+        if (!ok) { return ("", "The prefab does not fit"); }
+        made[i] = m;
+        if (i > 0) { set_parent(&f, m, made[row[parent_of(w, e).index]]); }
+        copy_entity(&t, e, m);
+        f.components[m.index].link = { asset = NONE, part = numbers[i], over = 0, last = 0 };
+    }
+    var home = IDENTITY_TRANSFORM;        // where it stands is the instance's
+    home.scale = get_transform(&f, made[0]).scale;
+    set_transform(&f, made[0], home);
+    set_bone(&f, made[0], make_bone(""));
+    f.components[made[0].index].link.last = top;
+    update_transforms(&f);
+    return (write_json(arena, &f), "");
+}
+
+// Reads a .lprefab's text, everything of it into `arena`: a world of its own with `w`'s component
+// types and material library. The message says why not.
+pub fn read_prefab(
+    arena: *mem.Arena,
+    w: *const World,
+    text: []const u8,
+    d: *PrefabFile,
+) -> (bool, []const u8)
+{
+    let (j, ok) = json.parse(arena, text);
+    if (!ok || !json.is(&j, 0, .object)) { return (false, "It is not a prefab file (not JSON)"); }
+    var room: [4]u32 = [1, 1, 1, 1];
+    let lists: [4][]const u8 = ["entities", "meshes", "materials", "assets"];
+    for (i in 0..len(lists))
+    {
+        let list = json.get(&j, 0, lists[i]);
+        if (list != json.NONE && json.is(&j, list, .array))
+        {
+            room[i] = max(json.length(&j, list), u32(1));
+        }
+    }
+    if (room[0] > MAX_PREFAB_PARTS) { return (false, "It has too many entities for a prefab"); }
+    d.world = create(
+        arena,
+        {
+            max_entities = room[0],
+            max_meshes = room[1],
+            max_materials = room[2],
+            max_assets = room[3],
+            ..
+        },
+    );
+    d.world.schema = w.schema;
+    d.world.material_library = w.material_library;
+    let (err, why) = read_json(arena, &d.world, text);
+    if (err != .ok) { return (false, why); }
+    if (w.material_library != null) { bind_materials(&d.world, w.material_library); }
+    d.root = first_root(&d.world);
+    if (!is_valid(d.root) || is_valid(next_sibling_of(&d.world, d.root)))
+    {
+        return (false, "A prefab has one root entity");
+    }
+    if (part_number(&d.world, d.root) != 1) { return (false, "Its entities have no part numbers"); }
+    d.last = max(d.world.components[d.root.index].link.last, u32(1));
+    var e = d.root;
+    while (is_valid(e))
+    {
+        d.last = max(d.last, part_number(&d.world, e));
+        e = next_in_tree(&d.world, e);
+    }
+    if (d.last > MAX_PART_NUMBER) { return (false, "A part number is out of range"); }
+    d.by_part = mem.alloc(arena, Entity, u64(d.last) + 1);
+    for (i in 0..len(d.by_part)) { d.by_part[i] = NO_ENTITY; }
+    e = d.root;
+    while (is_valid(e))
+    {
+        let p = part_number(&d.world, e);
+        if (p == 0 || is_valid(d.by_part[p]))
+        {
+            return (false, "Two of its entities have one part number, or one has none");
+        }
+        d.by_part[p] = e;
+        e = next_in_tree(&d.world, e);
+    }
+    return (true, "");
+}

@@ -606,3 +606,14 @@ prefab.lane. set_prefab marks an entity as a definition others can be based on. 
 apply_prefabs tells an edit from a base change by what each instance last copied, World.seen, kept outside Components so snapshots and undo entries stay small. Put a whole Components back with set_components (undo, duplicate), which resyncs it; restore_snapshot and read_json resync too.
 
 In a file, a prefab has "prefab": true, and an instance has "base": the base's index in `entities` and "overrides": the bits above. Its components hold its values as last saved. A base that is not a prefab, out of range or in a cycle is bad_ref. Override bits are by packed slot, so changing a component's fields needs a schema version first.
+
+## Prefab files
+
+prefab_file.lane. A `.lprefab` is a scene file with one root whose entities each have a `"part"` number, theirs for good; the root's `"last_part"` is the highest ever given. A placed one is ordinary entities with their own values, so a game needs neither the file nor this code. Each has `Components.link`: the asset record (kind `prefab`), its part and, as OVER_* bits, what is its own.
+
+- `write_prefab` / `read_prefab`: a subtree to text and back. `spawn_prefab` places one, `link_prefab` makes the entities it was written from an instance.
+- `follow_prefab` brings an instance in line with its file, but for its own values: changed values, new parts, parts that are gone. Parts deleted from an instance stay deleted. The root's position, rotation and name are always its own.
+- `note_overrides` works out what is an instance's own, against the file it last followed. Run it before the file is read again and before a scene is saved.
+- In a scene file: `"link": { "prefab": 2, "part": 3, "overrides": 16384 }`.
+- Limits: a scene that was not opened and saved since its prefab changed has the old values in a game. Placed prefabs inside a new prefab become plain parts of it. A different set of components is an instance's own as a whole.
+
