@@ -4,7 +4,8 @@
 
 It writes data/human_long.hair.glb, human_short.hair.glb and human_tail.hair.glb. The styles are
 written in the measures of make.py's plain head, so the human one is stretched to those, combed,
-and stretched back with its hair.
+and stretched back with its hair. The long one then hangs by its weight until it lies on the head and
+shoulders (hung): the engine takes a style as how hair rests, and does not pull in what stands off.
 """
 
 import os
@@ -12,11 +13,12 @@ import sys
 
 import bmesh
 import bpy
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import make
 
+ROUNDS, FALL, GATHER, BEND = 320, 0.0015, 0.004, 0.12   # of hung: steps, meters a step, shares
 EYES = -0.024   # their height, on both heads
 
 
@@ -57,6 +59,44 @@ def shoulders(head):
     return placed("Shoulders", mesh)
 
 
+def hung(head, bust, guides):
+    """The guides as they hang: each falls by its weight, does not stretch, and comes to lie on the head,
+    the neck and the shoulders, what grows higher over what grows lower."""
+    out, step = [], make.STEP
+    for g in guides:
+        root, p = g[0], [q.copy() for q in g]
+        side = 1.0 if g[min(4, len(g) - 1)].x > 0.014 else -1.0
+        over = 0.004 + 0.018 * make.ease(-0.09, 0.09, root.z)
+        first = (g[1] - g[0]).normalized()
+        for turn in range(ROUNDS):
+            for k in range(1, len(p)):
+                q = p[k] + Vector((0, 0, -FALL))
+                if q.z < -0.03:
+                    # hair holds together: below the ears it goes in, to the neck
+                    q += (Vector((0.030 * side, 0.030, q.z)) - q) * GATHER
+                if q.y < -0.02 and q.z > -0.13:
+                    q += Vector((side * 0.3, 0.9, 0)) * FALL * 0.8   # away from the face
+                # it bends, but not at once
+                if k == 1:
+                    q += (root + first * step - q) * 0.5
+                else:
+                    q += (p[k - 1] * 2 - p[k - 2] - q) * BEND
+                lift = over * make.ease(0.0, 0.03, k * step)
+                q = make.out_of(head, q, lift)
+                if q.z < -0.10:
+                    q = make.out_of(bust, q, 0.004 + over * 0.6)
+                p[k] = p[k - 1] + (q - p[k - 1]).normalized() * step
+        out.append(p)
+    return out
+
+
+def standing(head, bust, guides):
+    """How far the hair is from what it lies on, in millimeters: the middle of all, and nine tenths are within."""
+    far = sorted(min((t.find_nearest(q)[0] - q).length for t in (head, bust)) * 1000 for g in guides for q in g[3:])
+    wide = max(abs(q.x) for g in guides for q in g) * 1000
+    return round(far[len(far) // 2], 1), round(far[len(far) * 9 // 10], 1), "widest", round(wide)
+
+
 def main():
     make.clear()
     plain, head = make.make_head(), human()
@@ -72,7 +112,12 @@ def main():
     for name, grow in (("long", make.long_hair), ("short", make.short_hair), ("tail", make.tail_hair)):
         scalp = make.scalp_of(head, "Scalp " + name)
         bpy.context.view_layer.update()
-        guides = make.lines("Guides " + name, grow(at_head, at_bust, scalp))
+        grown = grow(at_head, at_bust, scalp)
+        if name == "long":
+            print("as combed", standing(at_head, at_bust, grown))
+            grown = hung(at_head, at_bust, grown)
+            print("as it hangs", standing(at_head, at_bust, grown))
+        guides = make.lines("Guides " + name, grown)
         for o in (scalp, guides):
             o.data.transform(fit.inverted())
         make.save("human_" + name + ".hair", [scalp, guides])
