@@ -5,6 +5,7 @@
 It writes data/human_face.glb: the head and the water along its lids (make_wet_eyes.py), on one
 skeleton with the names that an animator's idle eyes look for (eng/scene/face.lane):
 
+    Chest, Neck, Head             for breath and for a head that turns: the foot of the bust stays
     Eye.L, Eye.R                  turn about the middle of the eyeball; the scene's eyes are on them
     LidUpper.L.1 ... LidUpper.L.4   a chain at that same place. Each turns a quarter of the way, so
                                   that skin that goes half the way still slides over the ball
@@ -27,6 +28,7 @@ from make_brows import BALL, EYE, MM, lids, seen, smoothed
 from make_wet_eyes import tears
 
 CLOSED, RAISED = 48.0, 5.0   # degrees, as face.lane has them
+CHEST, NECK, SKULL = Vector((0, 0.03, -0.25)), Vector((0, 0.045, -0.20)), Vector((0, 0.005, -0.075))
 OVER = 1.5                   # degrees that the upper lid goes past the lower one's edge
 LINKS = 4
 
@@ -119,6 +121,16 @@ def head_shares(o, opening):
     return [(share[ids[i]], p.x > 0) for i, p in enumerate(v)]
 
 
+def head_part(p):
+    """What of the skin at p goes with the bust's foot, the chest, the neck and the head."""
+    # from under the chin up to the nape
+    over = p.z - (-0.140 + (p.y + 0.06) * 0.385)
+    head = make.ease(-0.045, 0.002, over)
+    neck = make.ease(-0.232, -0.160, p.z)
+    foot = make.ease(-0.236, -0.264, p.z)
+    return {"Foot": foot * (1 - neck), "Chest": (1 - foot) * (1 - neck), "Neck": neck * (1 - head), "Head": neck * head}
+
+
 def bones():
     data = bpy.data.armatures.new("Face")
     rig = bpy.data.objects.new("Face", data)
@@ -132,7 +144,8 @@ def bones():
         b.parent = parent
         return b
 
-    head = bone("Head", Vector((0, 0, 0)), None)
+    foot = bone("Foot", Vector((0, 0, 0)), None)
+    head = bone("Head", SKULL, bone("Neck", NECK, bone("Chest", CHEST, foot)))
     for side, s in (("L", 1), ("R", -1)):
         at = Vector((EYE.x * s, EYE.y, EYE.z))
         bone(f"Eye.{side}", at, head)
@@ -148,7 +161,7 @@ def bind(o, rig, shares):
     groups = {b.name: o.vertex_groups.new(name=b.name) for b in rig.data.bones}
     for i, ((upper, lower), left) in enumerate(shares):
         side = "L" if left else "R"
-        w = {"Head": 1.0}
+        w = head_part(o.data.vertices[i].co)
         if upper > 0.001:
             t = min(upper, 1.0) * LINKS
             k = min(int(t), LINKS - 1)
