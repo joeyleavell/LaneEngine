@@ -9,6 +9,7 @@ import eng.render.shaders.deferred;
 const STEPS: u32 = 18;    // along the ray that leaves the glass, each GROWS times the last
 const GROWS: f32 = 1.45;
 const REFINE: u32 = 10;   // halvings of the last step: a lens magnifies what they leave
+const SAME: f32 = 0.01;   // a share of the distance: no farther behind a surface, the ray met it
 const EDGE: f32 = 0.06;   // of the picture's height: this near its edges the sky's probe takes over
 
 pub struct Bend
@@ -30,7 +31,8 @@ pub spmd fn curvature(input: varying deferred.GVaryings) -> varying f32
     return sqrt((dot(nx, nx) + dot(ny, ny)) / max(dot(px, px) + dot(py, py), 1.0e-12));
 }
 
-// Pixel (xy) and view depth (z) of a point; `w` 0: of a direction.
+// Pixel (xy, as rastered: with the frame's jitter) and view depth (z) of a point; `w` 0: of a
+// direction.
 spmd fn seen(
     l: uniform *const data.LightingHeader,
     view_proj: uniform f32x4x4,
@@ -40,7 +42,11 @@ spmd fn seen(
 {
     let c = view_proj * f32x4(p, w);
     let s = 0.5 / max(c.w, 1.0e-6);
-    return f32x3((c.x * s + 0.5) * f32(l.size.x), (c.y * s + 0.5) * f32(l.size.y), c.w);
+    return f32x3(
+        (c.x * s + 0.5) * f32(l.size.x) + l.jitter.x,
+        (c.y * s + 0.5) * f32(l.size.y) + l.jitter.y,
+        c.w,
+    );
 }
 
 spmd fn inside(l: uniform *const data.LightingHeader, p: varying f32x3) -> varying bool
@@ -60,6 +66,33 @@ spmd fn behind(
 {
     let q = min(u32x2(u32(max(p.x, 0.0)), u32(max(p.y, 0.0))), l.size - 1);
     return l.camera.w / max(load(depth, q), 1.0e-10);
+}
+
+// The same between pixels: the depth buffer's own values are linear over a plane, so a lens that
+// magnifies them shows no steps. At an outline, the nearest pixel's.
+spmd fn behind_smooth(
+    l: uniform *const data.LightingHeader,
+    depth: uniform tex2d<f32>,
+    p: varying f32x3,
+) -> varying f32
+{
+    let q = max(p.xy - 0.5, f32x2(0.0));
+    let base = floor(q);
+    let f = q - base;
+    let a = min(u32x2(u32(base.x), u32(base.y)), l.size - 1);
+    let b = min(a + 1, l.size - 1);
+    let d = f32x4(
+        load(depth, a),
+        load(depth, u32x2(b.x, a.y)),
+        load(depth, u32x2(a.x, b.y)),
+        load(depth, b),
+    );
+    let low = min(min(d.x, d.y), min(d.z, d.w));
+    let high = max(max(d.x, d.y), max(d.z, d.w));
+    if (high > low * 1.05) { return behind(l, depth, p); }
+    let top = d.x + (d.y - d.x) * f.x;
+    let bottom = d.z + (d.w - d.z) * f.x;
+    return l.camera.w / max(top + (bottom - top) * f.y, 1.0e-10);
 }
 
 // `n`: the surface's normal, toward the viewer at `v`; `curved`: curvature of the same surface.
@@ -91,49 +124,82 @@ pub spmd fn bend(
     let from = world + r * out.travel;
 
     let start = seen(l, view_proj, world, 1.0);
+    // The march, and in it the halving of a step that went behind something. Where the ray only
+    // passed behind an outline, it goes on: taken for a hit, outlines would fan out into streaks.
     var step = max(thick, start.z * 0.02) * 0.25;
     var s = 0.0;
-    var before = 0.0;
+    var steps: varying u32 = 0;
+    var halve: varying u32 = 0;
+    var low = 0.0;
+    var high = 0.0;
+    var hidden = false;     // behind something whose outline it passed
+    var deepest = 1.0e30;   // how far behind a thing it may be, to have gone through it
+    var gap = 0.0;
+    var last_z = start.z;
     var found = false;
     var gone = false;
     var at = seen(l, view_proj, from, 1.0);
-    for (k in 0..STEPS)
+    for (k in 0..STEPS + 4 * REFINE)
     {
-        if (!found && !gone)
+        let on = !found && !gone && (steps < STEPS || halve > 0);
+        if (!any(on)) { break; }
+        if (on && halve == 0)
         {
-            at = seen(l, view_proj, from + out.dir * s, 1.0);
-            if (!inside(l, at))
+            let p = seen(l, view_proj, from + out.dir * s, 1.0);
+            if (!inside(l, p))
             {
                 gone = true;
             }
             else
             {
                 // (what stands before the glass is not behind it)
-                let z = behind(l, depth, at);
-                if (z > start.z && at.z >= z)
+                let z = behind(l, depth, p);
+                let under = z > start.z && p.z >= z;
+                let through = abs(p.z - last_z) * 1.5 + p.z * SAME;
+                if (under && (!hidden || p.z - z <= through))
                 {
-                    found = true;
+                    high = s;
+                    at = p;
+                    gap = p.z - z;
+                    deepest = select(hidden, through, 1.0e30);
+                    halve = REFINE;
                 }
                 else
                 {
-                    before = s;
-                    s += step;
-                    step *= GROWS;
+                    hidden = under;
+                    low = s;
                 }
+                last_z = p.z;
+                s += step;
+                step *= GROWS;
+                steps += 1;
+            }
+        }
+        else if (on)
+        {
+            let mid = (low + high) * 0.5;
+            let p = seen(l, view_proj, from + out.dir * mid, 1.0);
+            let z = behind_smooth(l, depth, p);
+            if (z > start.z && p.z >= z && p.z - z <= deepest)
+            {
+                high = mid;
+                at = p;
+                gap = p.z - z;
+            }
+            else
+            {
+                low = mid;
+            }
+            halve -= 1;
+            if (halve == 0)
+            {
+                found = gap <= at.z * SAME;
+                hidden = !found;
+                low = s;
             }
         }
     }
-    if (found)
-    {
-        for (k in 0..REFINE)
-        {
-            let mid = (before + s) * 0.5;
-            let p = seen(l, view_proj, from + out.dir * mid, 1.0);
-            let z = behind(l, depth, p);
-            if (z > start.z && p.z >= z) { s = mid; at = p; } else { before = mid; }
-        }
-    }
-    else if (!gone)
+    if (!found && !gone)
     {
         // Nothing met: what is far away in that direction, if it is behind the glass.
         at = seen(l, view_proj, out.dir, 0.0);

@@ -151,15 +151,15 @@ behind it by its index of refraction. Without one it is a thin pane, as it alway
 
 - For each pixel the view ray is bent into the surface, goes through the thickness and out again: as out of a ball where the
   surface curves about as much as a ball that thick, parallel to itself where it is flat. The ray is then followed in 18 growing
-  steps until it goes behind something in the depth buffer, and that pixel is shown. A ball so turns the scene upside down.
-- The count pass writes how many pixels away that is (`glass_bend`, RG16F), and the classification fetches the background from
+  steps until it goes through something in the depth buffer, and that pixel is shown. A ball so turns the scene upside down.
+- The count pass writes how many pixels away that is (`glass_bend`, RGBA32F), and the classification fetches the background from
   there, frosted if the pane is.
 - What is outside the picture is not known: near its edges, and beyond, the sky's probe is shown.
-- What something hides is not known either: behind an object's edge its nearest visible pixel stands in.
+- What something hides is not known either. A ray that only passes behind an object goes on, and where it then meets nothing,
+  what is seen in its direction stands in: a hard edge can show between the two.
 - `depth` is how many meters of glass have the material's color: a longer way through is deeper, a shorter one paler. 0: the
   same color everywhere.
-- Glass is not seen bent through other glass: it stays where it is. Where bending panes overlap, their shifts are added, which can
-  look torn.
+- Glass is not seen bent through other glass: it stays where it is. Where bending panes overlap, the nearest one's bend shows.
 - Thickness is in meters of the world: an object's scale does not change it.
 
 ### Frost
