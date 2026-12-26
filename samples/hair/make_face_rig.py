@@ -13,6 +13,7 @@ skeleton with the names that an animator's idle eyes look for (eng/scene/face.la
     Jaw                           turns at the ears; LipLower is on it
     LipUpper, LipLower, LipCorner.L, Cheek.L, BrowIn.L, BrowOut.L
                                   shift the skin about them by a millimeter or two
+    Squint.L                      by the outer corner of the eye: only says how creased the skin is
 
 A lid is shut when its joints have turned CLOSED and RAISED. The weights say how far each part of
 the skin goes then: above every point of the lower lid's edge the upper one comes just down to it.
@@ -216,7 +217,9 @@ def face_shares(p, above, mouth):
     # (it ends below the lid)
     cheek = make.ease(26 * MM, 4 * MM, (at - Vector((0.040, -0.078, -0.064))).length)
     cheek *= make.ease(EYE.z - 11 * MM, EYE.z - 19 * MM, p.z)
-    out = [{"Jaw": jaw}, {"LipUpper": upper}, {"LipLower": lower}, {f"LipCorner.{side}": corner}, {f"Cheek.{side}": cheek}]
+    # (first: what moves the skin comes before it)
+    squint = 0.9 * make.ease(26 * MM, 8 * MM, (at - Vector((0.053, -0.062, -0.026))).length)
+    out = [{f"Squint.{side}": squint}, {"Jaw": jaw}, {"LipUpper": upper}, {"LipLower": lower}, {f"LipCorner.{side}": corner}, {f"Cheek.{side}": cheek}]
     # the brows and the forehead over them, up to the hair
     brow = make.ease(-15 * MM, -6 * MM, p.z) * make.ease(46 * MM, 8 * MM, p.z) * make.ease(-0.030, -0.055, p.y)
     outer = make.ease(20 * MM, 38 * MM, x)
@@ -256,6 +259,7 @@ def bones():
         bone(f"Cheek.{side}", Vector((s * 0.040, -0.078, -0.064)), head)
         bone(f"BrowIn.{side}", Vector((s * 0.017, -0.095, 0.0)), head)
         bone(f"BrowOut.{side}", Vector((s * 0.042, -0.080, 0.002)), head)
+        bone(f"Squint.{side}", Vector((s * 0.053, -0.062, -0.026)), head)
     bpy.ops.object.mode_set(mode="OBJECT")
     return rig
 

@@ -139,13 +139,14 @@ def half(a):
     return (a[::2, ::2] + a[1::2, ::2] + a[::2, 1::2] + a[1::2, 1::2]) / 4
 
 
-p, there, points = laid_out(SIZE)
-nose = points[np.argmin(points[:, 1])]
-rows, columns = np.nonzero(there)
-# (an ear has a piece of the picture to itself, at its left edge)
-of_ear = p[int(0.55 * SIZE):int(0.65 * SIZE), int(0.03 * SIZE):int(0.10 * SIZE)].reshape(-1, 3)
-ear = np.abs(np.median(of_ear, 0)) * (1, 0, 0) + np.median(of_ear, 0) * (0, 1, 1)
-print("NOSE", nose, "EAR", ear)
+if __name__ == "__main__":
+    p, there, points = laid_out(SIZE)
+    nose = points[np.argmin(points[:, 1])]
+    rows, columns = np.nonzero(there)
+    # (an ear has a piece of the picture to itself, at its left edge)
+    of_ear = p[int(0.55 * SIZE):int(0.65 * SIZE), int(0.03 * SIZE):int(0.10 * SIZE)].reshape(-1, 3)
+    ear = np.abs(np.median(of_ear, 0)) * (1, 0, 0) + np.median(of_ear, 0) * (0, 1, 1)
+    print("NOSE", nose, "EAR", ear)
 
 
 def paint(part):
@@ -224,28 +225,29 @@ def paint(part):
     return height, color, rough
 
 
-everywhere = p[there]
-parts = [slice(i, i + 150000) for i in range(0, len(everywhere), 150000)]
-with ThreadPoolExecutor(12) as pool:
-    done = list(pool.map(paint, parts))
+if __name__ == "__main__":
+    everywhere = p[there]
+    parts = [slice(i, i + 150000) for i in range(0, len(everywhere), 150000)]
+    with ThreadPoolExecutor(12) as pool:
+        done = list(pool.map(paint, parts))
 
 
-def whole(which, empty):
-    out = np.full((SIZE, SIZE) + np.shape(empty), empty, F)
-    out[there] = np.concatenate([d[which] for d in done])
-    return out
+    def whole(which, empty):
+        out = np.full((SIZE, SIZE) + np.shape(empty), empty, F)
+        out[there] = np.concatenate([d[which] for d in done])
+        return out
 
 
-height = whole(0, 0.0)
-slope = 0.5 * MM
-nx = -(np.roll(height, -1, 1) - np.roll(height, 1, 1)) * slope
-ny = -(np.roll(height, -1, 0) - np.roll(height, 1, 0)) * slope
-nx, ny = np.where(there, nx, 0), np.where(there, ny, 0)
-nz = 1 / np.sqrt(1 + nx * nx + ny * ny)
-write("skin_n", np.stack([nx * nz, ny * nz, nz], -1) * 0.5 + 0.5)
+    height = whole(0, 0.0)
+    slope = 0.5 * MM
+    nx = -(np.roll(height, -1, 1) - np.roll(height, 1, 1)) * slope
+    ny = -(np.roll(height, -1, 0) - np.roll(height, 1, 0)) * slope
+    nx, ny = np.where(there, nx, 0), np.where(there, ny, 0)
+    nz = 1 / np.sqrt(1 + nx * nx + ny * ny)
+    write("skin_n", np.stack([nx * nz, ny * nz, nz], -1) * 0.5 + 0.5)
 
-color = half(whole(1, (0.560, 0.345, 0.245)))
-write("skin_color", np.where(color < 0.0031308, color * 12.92, 1.055 * np.maximum(color, 1e-6) ** (1 / 2.4) - 0.055))
-rough = half(whole(2, 0.56))
-write("skin_mr", np.stack([np.ones_like(rough), rough, np.zeros_like(rough)], -1))
-print("DONE")
+    color = half(whole(1, (0.560, 0.345, 0.245)))
+    write("skin_color", np.where(color < 0.0031308, color * 12.92, 1.055 * np.maximum(color, 1e-6) ** (1 / 2.4) - 0.055))
+    rough = half(whole(2, 0.56))
+    write("skin_mr", np.stack([np.ones_like(rough), rough, np.zeros_like(rough)], -1))
+    print("DONE")
