@@ -455,3 +455,9 @@ From the LaneEngine root, run `powershell -ExecutionPolicy Bypass -File tools/re
 Open a system from the Inspector. For example, change the cooldown assignment in Arena's fire, then save in FastIDE. FastIDE notifies a running coordinator. From another tool run `lane request build` in the engine root. Watch for the gameplay step build number in the status bar. The editor polls once a second and installs compatible code before the next batch of fixed steps. A failed build keeps the last successful snapshot. An incompatible candidate leaves the active function untouched. Start a new snapshot editor for changed layouts, defaults, registration, rendering, the Inspector or compiler changes.
 
 Run `python tools/reload/check.py` for the native headless check in an isolated project. Use `-Frames 120` with the launcher for a short validation run.
+
+## Prefab files
+
+`prefab_files.lane` (make, place, update, revert, unlink, follow), `prefab_view.lane` (one open by itself), `commands_prefab.lane` (the tools'). The file format and what follows it: eng/scene's README.
+
+Double-click a `.lprefab` in Content, or Edit Prefab on a placed one. The scene is set aside in a snapshot with its undo steps and camera; Save writes the prefab, never the scene; Close Prefab (or Escape with nothing selected) puts the scene back, and its placed prefabs follow the file. Entities beside the root go under it on save, all but `Preview light (not saved)`. While one is open Play is off, and a rebuilt game loads only when it is closed: the scene in the snapshot has the old game's components. Whatever replaces the scene calls `leave_prefab_view` first.

@@ -1,0 +1,313 @@
+// editor: a prefab file open by itself (prefab_files.lane has the rest of prefabs).
+//
+// The scene is set aside in memory, whole, with its undo steps and camera: a snapshot of its own,
+// as Play has. The world then holds one instance of the file and a light that is never saved.
+// Saving writes the prefab, never the scene. Closing puts the scene back, and its placed prefabs
+// follow the file (load_prefab_files). What could replace the scene, its components or its file
+// meanwhile (Play, a rebuilt game, opening another) waits or asks first: leave_prefab_view.
+
+import std.mem;
+import std.str;
+import eng.project;
+import eng.scene;
+
+const PREVIEW_LIGHT: []const u8 = "Preview light (not saved)";
+
+struct PrefabView
+{
+    on: bool,
+    asking: bool,           // whether to save before it closes
+    made: bool,             // the fields below are allocated: with the first one opened
+    arena: mem.Arena,
+    snap: scene.Snapshot,   // the scene
+    history: History,       // the scene's while one is open
+    saved_serial: u32,
+    cam: EditorCamera,
+    asset: u32,             // the world's record of the file
+    root: scene.Entity,
+    path: [260]u8,          // relative to the project, as scenes have it
+    path_len: u64,
+}
+
+pub fn prefab_open(ed: *const Editor) -> bool
+{
+    return ed.prefab_files != null && ed.prefab_files.view.on;
+}
+
+fn viewed_path(ed: *const Editor) -> []const u8
+{
+    let v = &ed.prefab_files.view;
+    return v.path[0..v.path_len];
+}
+
+// What Save writes: the prefab's path, else the scene's.
+pub fn open_file_text(ed: *const Editor) -> []const u8
+{
+    if (prefab_open(ed)) { return viewed_path(ed); }
+    return scene_path_text(ed);
+}
+
+// Whether the scene set aside has changes of its own that are not saved.
+fn scene_waits_unsaved(ed: *const Editor) -> bool
+{
+    let v = &ed.prefab_files.view;
+    return v.on && v.history.serial != v.saved_serial;
+}
+
+fn swap_history(ed: *Editor)
+{
+    let v = &ed.prefab_files.view;
+    let other = v.history;
+    v.history = ed.history;
+    ed.history = other;
+    // a tool's command may have begun a step in one and end it in the other
+    v.history.group = 0;
+    ed.history.group = 0;
+}
+
+fn is_top(w: *const scene.World, e: scene.Entity) -> bool
+{
+    return scene.is_alive(w, e) && !scene.is_valid(scene.parent_of(w, e));
+}
+
+// The prefab's root in the world: undoing its deletion gives it another handle.
+fn viewed_root(ed: *Editor) -> scene.Entity
+{
+    let v = &ed.prefab_files.view;
+    let w = &ed.world;
+    if (!v.on) { return scene.NO_ENTITY; }
+    if (is_top(w, v.root)) { return v.root; }
+    var e = scene.first_root(w);
+    while (scene.is_valid(e))
+    {
+        let k = w.components[e.index].link;
+        if (is_top(w, e) && k.part == 1 && k.asset == v.asset) { v.root = e; return e; }
+        e = scene.next_in_tree(w, e);
+    }
+    return scene.NO_ENTITY;
+}
+
+// Opens the prefab at `path` (relative to the project) by itself. False: prefab_why.
+pub fn open_prefab_view(ed: *Editor, path: []const u8) -> bool
+{
+    var keep: [260]u8 = undefined;
+    if (len(path) > len(keep)) { prefab_problem(ed, path, "its path is too long"); return false; }
+    let to = keep[0..assetdb.copy_text(keep[..], path)];
+    if (ed.playing) { prefab_problem(ed, to, "stop Play first"); return false; }
+    if (prefab_open(ed) && str.equal(viewed_path(ed), to)) { return true; }
+    if (!leave_prefab_view(ed)) { return false; }
+    if (open_prefab(ed, to) == null) { return false; }
+    let v = &ed.prefab_files.view;
+    let w = &ed.world;
+    if (!v.made)
+    {
+        v.arena = mem.arena_reserve(u64(4) << 30);
+        v.snap = scene.alloc_snapshot(&v.arena, w);
+        v.history = create_history(&v.arena);
+        v.made = true;
+    }
+    close_cutscene(ed);
+    ed.pick.pending = false;
+    if (ed.ground.watch.land != null) { ground_edited(ed); }
+    stop_ground_edit(ed);
+    ed.ground.on = false;
+    // Which values are the scene's own, against the file as it is now: it may be saved over.
+    note_scene_prefabs(ed);
+    let asset = scene.add_prefab_asset(w, to);
+    if (asset == scene.NONE)
+    {
+        prefab_problem(ed, to, "the scene has no room for it");
+        return false;
+    }
+    scene.update_transforms(w);
+    var sun = scene.default_light(.directional);
+    var sun_place = scene.Transform{ position = f32x3(0.0), rotation = f32x4(0.0), scale = 1.0 };
+    sun_place.rotation = normalize(f32x4(-0.42, 0.25, 0.12, 0.86));
+    if (scene.is_alive(w, w.sun))
+    {
+        sun = scene.light_of(w, w.sun);
+        sun_place.rotation = scene.world_transform(w, w.sun).rotation;
+    }
+    if (!scene.capture_snapshot(&v.snap, w))
+    {
+        prefab_problem(ed, to, "the scene does not fit its snapshot");
+        return false;
+    }
+    v.saved_serial = ed.saved_serial;
+    v.cam = ed.cam;
+    v.asset = asset;
+    v.path_len = assetdb.copy_text(v.path[..], to);
+    v.asking = false;
+    v.on = true;
+    select_only(ed, scene.NO_ENTITY);
+    swap_history(ed);
+    history_clear(&ed.history);
+    var top = scene.first_root(w);
+    while (scene.is_valid(top)) { scene.destroy(w, top); top = scene.first_root(w); }
+    w.environment.terrain = { .. };
+
+    let k = open_prefab(ed, to);
+    var ok = k != null;
+    if (ok)
+    {
+        var arena = mem.arena_reserve(PREFAB_BYTES);
+        let name = scene.name_of(&k.file.world, k.file.root);
+        let (root, made) = scene.spawn_prefab(&arena, w, &k.file, asset, name);
+        mem.arena_release(&arena);
+        v.root = root;
+        ok = made;
+    }
+    if (!ok)
+    {
+        restore_scene(ed);
+        prefab_problem(ed, to, "it could not be opened");
+        return false;
+    }
+    w.assets[asset].mounted = true;
+    ed.prefab_files.mount = true;
+    var lit = false;
+    var lights = bits.iter(&w.has_light);
+    while (bits.next(&lights)) { if (w.lights[lights.index].kind == .directional) { lit = true; } }
+    if (!lit)
+    {
+        let (e, made) = scene.spawn(w, PREVIEW_LIGHT);
+        if (made)
+        {
+            scene.set_transform(w, e, sun_place);
+            scene.set_light(w, e, sun);
+        }
+    }
+    scene.update_transforms(w);
+    particles_restart(ed);
+    close_navigation(ed);
+    ed.saved_serial = ed.history.serial;
+    focus_camera(ed);
+    select_only(ed, v.root);
+    var line: [400]u8 = undefined;
+    var b = str.Builder{ buf = line[..], .. };
+    str.append(&b, "Editing ");
+    str.append(&b, project.file_name(to));
+    str.append(&b, ": Ctrl+S saves it, Close Prefab goes back to the scene");
+    set_status(ed, str.text(&b));
+    return true;
+}
+
+fn restore_scene(ed: *Editor)
+{
+    let v = &ed.prefab_files.view;
+    let w = &ed.world;
+    ed.pick.pending = false;
+    close_cutscene(ed);
+    stop_ground_edit(ed);
+    ed.ground.on = false;
+    // Meshes made meanwhile may name materials made meanwhile, and stay: so do those.
+    scene.keep_new_materials(&v.snap, w);
+    scene.restore_snapshot(w, &v.snap);
+    scene.update_transforms(w);
+    swap_history(ed);
+    ed.saved_serial = v.saved_serial;
+    ed.cam = v.cam;
+    ed.camera_cut = true;
+    v.on = false;
+    v.asking = false;
+    select_only(ed, scene.NO_ENTITY);
+    particles_restart(ed);
+    close_navigation(ed);
+    // Its placed prefabs follow their files, in the next frame.
+    for (ai in 0..w.asset_count)
+    {
+        if (w.assets[ai].kind == .prefab) { w.assets[ai].mounted = false; }
+    }
+}
+
+// Back to the scene. Changes that were not saved go.
+pub fn close_prefab_view(ed: *Editor)
+{
+    if (!prefab_open(ed) || ed.playing) { return; }
+    restore_scene(ed);
+    set_status(ed, "Back in the scene");
+}
+
+// The user wants back: asks first when there are changes.
+fn request_close_prefab(ed: *Editor)
+{
+    if (!prefab_open(ed)) { return; }
+    if (scene_dirty(ed)) { ed.prefab_files.view.asking = true; return; }
+    close_prefab_view(ed);
+}
+
+// Before the scene is replaced. False, said: the prefab has changes that are not saved.
+fn leave_prefab_view(ed: *Editor) -> bool
+{
+    if (!prefab_open(ed)) { return true; }
+    if (scene_dirty(ed))
+    {
+        prefab_problem(ed, viewed_path(ed), "save or close it first");
+        return false;
+    }
+    close_prefab_view(ed);
+    return true;
+}
+
+// Everything in the view but its light, as the file. What stands beside the root goes under it.
+fn save_prefab_view(ed: *Editor) -> bool
+{
+    let w = &ed.world;
+    var buf: [260]u8 = undefined;
+    let path = buf[0..assetdb.copy_text(buf[..], viewed_path(ed))];
+    let root = viewed_root(ed);
+    if (!scene.is_valid(root))
+    {
+        prefab_problem(
+            ed,
+            path,
+            "not saved: its first entity is gone or under another. Undo brings it back",
+        );
+        return false;
+    }
+    var arena = mem.arena_reserve(PREFAB_BYTES);
+    defer mem.arena_release(&arena);
+    scene.update_transforms(w);
+    let beside = mem.alloc(&arena, scene.Entity, u64(w.count) + 1);
+    var n: u64 = 0;
+    var e = scene.first_root(w);
+    while (scene.is_valid(e))
+    {
+        if (is_top(w, e) && !scene.same(e, root) && !str.equal(scene.name_of(w, e), PREVIEW_LIGHT))
+        {
+            beside[n] = e;
+            n += 1;
+        }
+        e = scene.next_in_tree(w, e);
+    }
+    if (n > 0)
+    {
+        begin_group(&ed.history);
+        for (i in 0..n) { put_under(ed, beside[i], root); }
+        end_group(&ed.history);
+        scene.update_transforms(w);
+    }
+    // The highest number given: the file's too, unless the file is gone.
+    var last = max(w.components[root.index].link.last, u32(1));
+    let k = open_prefab(ed, path);
+    if (k != null) { last = max(last, k.file.last); }
+    if (!save_prefab(ed, &arena, root, path, last)) { return false; }
+    ed.saved_serial = ed.history.serial;
+    var line: [400]u8 = undefined;
+    var b = str.Builder{ buf = line[..], .. };
+    str.append(&b, "Saved ");
+    str.append(&b, project.file_name(path));
+    str.append(&b, ": the placed ones follow when you go back to the scene");
+    set_status(ed, str.text(&b));
+    return true;
+}
+
+// The prefab file at `file` (absolute) as scenes name it: relative to the project.
+fn prefab_name_of(ed: *const Editor, file: []const u8, out: []u8) -> []const u8
+{
+    var n: u64 = 0;
+    if (ed.assets.has_project) { n = project.relative(ed.assets.proj, file, out); }
+    if (n == 0) { return file; }
+    for (i in 0..n) { if (out[i] == '\\') { out[i] = '/'; } }
+    return out[0..n];
+}
