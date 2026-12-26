@@ -50,6 +50,10 @@ RIGHT = [
     ("Scatter", "0 to 12 mm", ramp("scatter", 0.0, 12.0, SKIN, roughness=0.45)),
     ("Transmission", "0 to 1", ramp("transmission", 0.0, 1.0, GLASS, roughness=0.05)),
     ("Frost", "0 to 1", ramp("frost", 0.0, 1.0, GLASS, roughness=0.15, transmission=0.95)),
+    ("Glass, index of refraction", "1 to 2.4", ramp("ior", 1.0, 2.4, (1.0, 1.0, 1.0), roughness=0.05, transmission=1.0,
+                                                     thickness=2 * RADIUS)),
+    ("Glass, color depth", "2 to 0.2 m", ramp("depth", 2.0, 0.2, (0.15, 0.55, 0.3), roughness=0.05, transmission=1.0,
+                                             thickness=2 * RADIUS)),
     ("Emission", "0 to 20000 nits", ramp("nits", 0.0, 20000.0, (0.02, 0.02, 0.02), roughness=0.5)),
 ]
 
@@ -74,6 +78,8 @@ def lmat(m):
         out["fuzz"] = {"weight": m["fuzz"], "color": m["fuzz_color"], "roughness": m.get("fuzz_roughness", 0.5)}
     if "specular" in m or "ior" in m:
         out["specular"] = {"weight": m.get("specular", 1.0), "color": [1, 1, 1], "ior": m.get("ior", 1.5)}
+    if "thickness" in m:
+        out["glass"] = {"thickness": m["thickness"], "depth": m.get("depth", 0.0)}
     if "coat" in m:
         out["coat"] = {"weight": m["coat"], "color": [1, 1, 1], "roughness": m.get("coat_roughness", 0.0)}
     return out
@@ -147,7 +153,7 @@ def main():
     # (small blocks: the editor opens as far away as the scene is large)
     ground = add("Floor", (0, 0, 0))
     for x in range(-4, 5):
-        for z in range(-4, 2):
+        for z in range(-5, 2):
             add("Floor block", (x * 2, -1.1, z * 2), 1.0, 0, floor, ground)
     for side, rows in ((-1, LEFT), (1, RIGHT)):
         first = side * 3.6 - 2.5

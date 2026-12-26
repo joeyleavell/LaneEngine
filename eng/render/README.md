@@ -141,8 +141,26 @@ radiance L and front fog (F, f), it composes `f L + (1 - T) F + T B`.
   lamps behind it shine through as through a leaf (`deferred.sheer`), spread out and in its
   color, strongest looking toward the light. The sky's light from behind is not added.
 * Transparent surfaces do not write opaque velocity or depth, cast shadows,
-  receive local shadow maps, or refract. The transmission texture is retained
+  or receive local shadow maps. The transmission texture is retained
   on glTF model materials. Standalone `.lmat` files expose the factor.
+
+### Glass that bends what is behind it
+
+A transmitting material with a thickness (`data.finish_glass`; `glass` in an `.lmat`, "Thickness m" in the editor) bends what is
+behind it by its index of refraction. Without one it is a thin pane, as it always was, at no cost. Code: `shaders/frost/bend.lane`.
+
+- For each pixel the view ray is bent into the surface, goes through the thickness and out again: as out of a ball where the
+  surface curves about as much as a ball that thick, parallel to itself where it is flat. The ray is then followed in 18 growing
+  steps until it goes behind something in the depth buffer, and that pixel is shown. A ball so turns the scene upside down.
+- The count pass writes how many pixels away that is (`glass_bend`, RG16F), and the classification fetches the background from
+  there, frosted if the pane is.
+- What is outside the picture is not known: near its edges, and beyond, the sky's probe is shown.
+- What something hides is not known either: behind an object's edge its nearest visible pixel stands in.
+- `depth` is how many meters of glass have the material's color: a longer way through is deeper, a shorter one paler. 0: the
+  same color everywhere.
+- Glass is not seen bent through other glass: it stays where it is. Where bending panes overlap, their shifts are added, which can
+  look torn.
+- Thickness is in meters of the world: an object's scale does not change it.
 
 ### Frost
 
