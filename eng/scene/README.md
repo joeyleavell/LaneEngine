@@ -537,7 +537,8 @@ unknown kind loads as a point light).
 
 **Emission.** `set_material_emission(w, id, color, intensity)` makes a material give off light;
 the file then has `"emissive": [r, g, b], "emissive_intensity": n` (linear, left out when never
-set, and a model's material keeps the model's emission until it is). `copy_material` copies one
+set, and a model's material keeps the model's emission until it is). `set_material_fuzz(w, id, color,
+weight, roughness)` lays fine fibers over one, as on cloth: `"fuzz": { "weight", "color", "roughness" }`. `copy_material` copies one
 with its maps and surface, `material_users` counts the entities drawing with one, and
 `set_material_asset` hands one to a `.lmat` or back.
 
