@@ -839,6 +839,12 @@ of its far part); green gets 0.3 and blue 0.05 times as far. The paper gives its
 choose: 1 to 4 for a face. Only opaque and cut out Standard Surface materials have it. Metalness does not count there. In the
 G-buffer the width stands where a metalness would, as with leaves, in steps of 0.1 mm up to 12 (the codes above are eyes).
 
+**How it takes a light** (`deferred.skin_lobes`): four numbers of `Lighting`, "Skin" in Render Settings, after the hand-made
+curves of The Callisto Protocol's faces. `skin_oil` is the share of a second, tighter highlight; `skin_edge` darkens
+glancing angles; `skin_back` brightens them when the light is behind the camera; `skin_soft` fades light out sooner before
+the shadow side. All at 0, or `skin_shading` off, it is Lambert and one GGX lobe. They act on the sun and lamps, not on
+the sky's light, reflections or the path tracer.
+
 **The passes** run only for 16 x 16 tiles with skin whose blur is large enough to show. `skin_light` lights the skin once
 more, with everything compose uses, but keeps only the light that goes into the surface, before the
 surface's own color (and without its reflections). Two blurs spread that, one along each axis. The change alone is added to the
@@ -1317,7 +1323,7 @@ and TAA both off there is no previous depth, so the resolve filters spatially on
 `samples/sponza --noise` measures it against the reference (README: Stochastic history).
 See the [Sponza comparison](../../README.md#stochastic-local-light-benchmark).
 
-**Shading** (`compose`, one fragment per pixel): the world position from the depth (the inverse view-projection), the cluster from the pixel and the view depth (`near / depth`), then GGX specular (height-correlated Smith visibility, Schlick Fresnel) and Lambert diffuse, with roughness and metalness from the G-buffer. Lights fall off as the inverse square, windowed to zero at their radius; spots by their cone. The lighting pass and bloom use linear R11G11B10F by default. Set `Desc.rgba16f` to use RGBA16F for both. The probe also uses packed RGB by default. Set `Desc.float_probe` to retain RGBA32F for the probe. Only the indirect term receives ambient occlusion.
+**Shading** (`compose`, one fragment per pixel): the world position from the depth (the inverse view-projection), the cluster from the pixel and the view depth (`near / depth`), then GGX specular (height-correlated Smith visibility, Schlick Fresnel) and energy-preserving Oren-Nayar diffuse (`matte_diffuse`; `Lighting.rough_diffuse` off: Lambert), with roughness and metalness from the G-buffer. Lights fall off as the inverse square, windowed to zero at their radius; spots by their cone. The lighting pass and bloom use linear R11G11B10F by default. Set `Desc.rgba16f` to use RGBA16F for both. The probe also uses packed RGB by default. Set `Desc.float_probe` to retain RGBA32F for the probe. Only the indirect term receives ambient occlusion.
 
 ### Contact shadows
 
@@ -1540,7 +1546,7 @@ lane-out/voxels/voxels.exe --model Sponza.glb --eye -9.6,1.6,-0.3 --target 4,2.4
 ![Sponza as voxels: color, normals, what a random ray from each pixel hits, and the error](voxels.jpg)
 
 **Grids.** Five levels of 128 x 128 x 128 voxels around the camera, 20 cm at the finest and
-twice that at each next: 25.6 m to 410 m wide, so 205 m of reach. A filled voxel has
+twice that at each next: 25.6 m to 410 m wide, so 205 m of reach (`Lighting.voxel_size`: 0.025 for faces, which 20 cm leaves in dark patches). A filled voxel has
 two sides that look opposite ways; each keeps base color, emission, a normal and where along
 it the surface lies. Levels wrap around, so moving
 the camera redoes only the bricks (8 voxels a side) that come into view
