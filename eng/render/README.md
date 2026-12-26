@@ -280,6 +280,8 @@ dof_reach       compute    the largest circle in front that reaches each tile
 dof_gather      compute    what is in front of the focus and what is behind, blurred
 dof_settle      compute    both into their history
 dof_blend       graphics   over HDR
+dof_fine        compute    small circles, at full size
+dof_lay         graphics   those in place of HDR
 motion_setup    compute    `Lighting.motion_blur`: velocity and depth -> how things move while the shutter is open, tiles
 motion_reach    compute    the fastest motion that reaches each tile
 motion_gather   compute    the blur at half size
@@ -2339,6 +2341,14 @@ make. The focus is always in the range. `scene.bone_reach` says how far a charac
 Warfare](https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/)
 (2014): half size, a kernel per tile, and what is in front of the focus apart from what is behind it.
 The noise and the history are not from there.
+
+**Small circles** are blurred at full size (`dof_fine`), up to a radius of 2 pixels, and the half-size
+layers take over between 2 and 3. Half size cannot hold the edge of what is only a little out of
+focus: its steps are as wide as the blur, and show as stairs along a face. The pass goes over the
+picture with the layers in it, 5 x 5 texels a pixel without noise: what is nearer than the pixel is
+spread over it by its own circle, the rest is what the pixel's circle sees. Texels that full size
+blurs count for next to nothing where the half-size ones are averaged and scaled up, or their steps
+would show on the blurred background beside them.
 
 1. `dof_setup`: the lit image at half size with its circles, two coarser levels in the same image, and
    each 8 x 8 tile's extremes. Four texels become one with the weight on the nearest, and in front of
