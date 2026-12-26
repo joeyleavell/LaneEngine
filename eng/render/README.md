@@ -174,8 +174,8 @@ editor (**Frost**, with **Blend** or a transmission) and in `write_material`.
 In frames with a frosted row, glass and `Quality.frost_levels` above 0 (`frost.lane`):
 
 1. The glass's count pass also writes each frosted pane's mark (RGBA16F, blended with max): its
-   frost, the share of the background it blurs, and its view depth (the farthest frosted
-   pane's wins). Glass blurs all of the background; a blended cloth keeps (1 - opacity)^2 of it
+   frost, the share of the background it blurs, and 1 over its view depth (the nearest
+   frosted pane's wins). Glass blurs all of the background; a blended cloth keeps (1 - opacity)^2 of it
    sharp, the gaps between its threads.
 2. After the particles behind the glass, before its classification, a stack of the picture:
    level 0 at half size (each texel the mean of 2 x 2 pixels), each further one half of the last
@@ -208,7 +208,7 @@ measured yet on a quiet PC (samples/frost/bench.py); early, noisy runs at 2560 x
 0.04 to 0.09 ms for the whole stack.
 
 Known limits: see-through things do not see each other through the blur (the stack is of the
-picture before any of them); a pixel takes the most frost and the farthest pane of those over
+picture before any of them); a pixel takes the most frost and the nearest pane of those over
 it; the stack is made whenever a frosted material is in the scene, not only in view.
 
 ## The frame
