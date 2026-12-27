@@ -628,6 +628,18 @@ pub struct Shortfalls
     cut_short: u32,
 }
 
+// The mesh whose shape may change, and the room it has in the streams.
+struct EditedMesh
+{
+    mesh: u32,
+    vertex: u32,
+    index: u32,
+    color: u32,
+    vertices: u32,
+    indices: u32,
+    made: bool,
+}
+
 pub struct Renderer
 {
     dev: *gpu.Device,
@@ -916,6 +928,7 @@ pub struct Renderer
     // All the CPU knows about the scene.
     vertex_count: u32,
     painted_count: u32,       // of them, with colors
+    edited: EditedMesh,       // reserve_mesh
     index_count: u32,
     mesh_count: u32,
     material_count: u32,
@@ -4251,6 +4264,119 @@ pub fn add_mesh_lods(
     r.vertex_count += vertices;
     r.index_count += count;
     return (id, true);
+}
+
+// Room for a mesh that is edited (eng.model): empty until write_mesh. It is drawn like any other,
+// but rays pass through it.
+pub fn reserve_mesh(r: *Renderer, vertices: u32, indices: u32) -> (u32, bool)
+{
+    if (r.mesh_count >= data.MAX_MESHES
+        || vertices > data.MAX_MESH_VERTICES
+        || r.vertex_count + vertices > data.MAX_VERTICES
+        || r.painted_count + vertices > data.MAX_PAINTED
+        || r.index_count + indices > data.MAX_INDICES)
+    {
+        return (0, false);
+    }
+    let id = r.mesh_count;
+    let e = &r.edited;
+    slice(e, 1)[0] = {
+        mesh = id,
+        vertex = r.vertex_count,
+        index = r.index_count,
+        color = r.painted_count,
+        vertices = vertices,
+        indices = indices,
+        made = true,
+    };
+    r.rays.meshes[id] = { first_index = r.index_count, triangles = 0, vertex = r.vertex_count, .. };
+    r.mesh_count += 1;
+    r.vertex_count += vertices;
+    r.painted_count += vertices;
+    r.index_count += indices;
+    return (id, true);
+}
+
+// The reserved mesh's shape now, its colors multiplying the material's (data.TINTED). Waits for the
+// GPU: not between begin_frame and end_frame. Not `settled`, another write follows at once (a
+// drag), and the indirect light waits for the last. Returns its bounds; false: it has no room for
+// it.
+pub fn write_mesh(
+    r: *Renderer,
+    positions: []const f32x3,
+    attrs: []const data.VertexAttr,
+    colors: []const u32,
+    indices: []const u32,
+    settled: bool,
+) -> (f32x4, bool)
+{
+    let e = r.edited;
+    let n = len(positions);
+    if (!e.made || n == 0 || n > u64(e.vertices) || len(indices) > u64(e.indices))
+    {
+        return (f32x4(0.0), false);
+    }
+    let sphere = bounding_sphere(positions);
+    var mesh = data.Mesh{ bounds = f32x4(sphere.xyz, select(sphere.w > 0.0, sphere.w, 1.0)), .. };
+    mesh.info.vertex_offset = trunc(u24, e.vertex);
+    mesh.info.lod_count = 1;
+    mesh.lod0 = { first_index = e.index, index_count = trunc(u32, len(indices)), error = 0.0 };
+    mesh.colors = (e.color + 1) | data.TINTED;
+    let pos_bytes = n * size_of(u32x2);
+    let attr_at = pos_bytes;
+    let attr_bytes = n * size_of(data.VertexAttr);
+    let color_at = attr_at + attr_bytes;
+    let index_at = color_at + n * 4;
+    let index_bytes = len(indices) * size_of(u16);
+    let mesh_at = align_up(index_at + index_bytes, 16);
+    if (mesh_at + size_of(data.Mesh) > STAGING_SIZE || !wait(r, r.submitted))
+    {
+        return (f32x4(0.0), false);
+    }
+    var scratch = mem.arena_reserve(
+        tangent_bytes(n, len(indices)) + pos_bytes + index_bytes + 4096,
+    );
+    defer mem.arena_release(&scratch);
+    let quantized = mem.alloc(&scratch, u32x2, n);
+    for (i in 0..n) { quantized[i] = data.pack_position(positions[i], mesh.bounds); }
+    gpu.values(r.dev, r.mesh_boxes, picking.Box)[e.mesh] = mesh_box(quantized, mesh.bounds);
+    let corners = mem.alloc(&scratch, u16, len(indices));
+    for (i in 0..len(indices)) { corners[i] = trunc(u16, indices[i]); }
+    let room = tangent_room(&scratch, n, len(indices));
+    let places = place_vertices(&room, quantized, attrs, corners, mesh.bounds);
+    stage_bytes(r, 0, bytes_of(places.ptr, pos_bytes));
+    stage_bytes(r, attr_at, slice(ptr_cast(u8, attrs.ptr), attr_bytes));
+    stage_bytes(r, color_at, slice(ptr_cast(u8, colors.ptr), n * 4));
+    stage_bytes(r, index_at, slice(ptr_cast(u8, corners.ptr), index_bytes));
+    stage_bytes(r, mesh_at, slice(ptr_cast(u8, &mesh), size_of(data.Mesh)));
+    let t = r.tables;
+    if (!begin_load(r)) { return (f32x4(0.0), false); }
+    let from: [5]gpu.Buffer = [
+        gpu.range(r.staging, 0, pos_bytes),
+        gpu.range(r.staging, attr_at, attr_bytes),
+        gpu.range(r.staging, color_at, n * 4),
+        gpu.range(r.staging, index_at, index_bytes),
+        gpu.range(r.staging, mesh_at, size_of(data.Mesh)),
+    ];
+    let to: [5]gpu.Buffer = [
+        gpu.range(t.positions, u64(e.vertex) * size_of(u32x2), pos_bytes),
+        gpu.range(t.attrs, u64(e.vertex) * size_of(data.VertexAttr), attr_bytes),
+        gpu.range(t.colors, u64(e.color) * 4, n * 4),
+        gpu.range(t.indices, u64(e.index) * size_of(u16), index_bytes),
+        gpu.range(t.meshes, u64(e.mesh) * size_of(data.Mesh), size_of(data.Mesh)),
+    ];
+    for (i in 0..u64(5)) { gpu.copy_buffer(r.dev, r.load_cmd, from[i], to[i]); }
+    if (!end_load(r)) { return (f32x4(0.0), false); }
+    r.skinning.sources[e.mesh] = {
+        bounds = mesh.bounds,
+        vertex = e.vertex,
+        count = trunc(u32, n),
+        ..
+    };
+    // what was drawn into the shadow maps and voxels was another shape
+    r.local_reset = true;
+    if (settled) { reset_voxels(r); }
+    return (mesh.bounds, true);
 }
 
 // Many new rows at the end of the object table at once, at load time (not

@@ -1,0 +1,1160 @@
+// editor/modeling.lane: a .lmodel edited in the viewport (eng.model). Tab, with one selected.
+//
+// While it is open its entities draw a mesh of the renderer's that is written again after each
+// change (render.write_mesh); leaving writes the file, and the asset database converts it and
+// mounts it as it does any model that changed on disk. Every change is one undo step: the model
+// before and after it (history.lane).
+
+import std.cpu;
+import std.fs;
+import std.mem;
+import std.str;
+import eng.asset;
+import eng.assetdb;
+import eng.draw2d;
+import eng.model;
+import eng.platform.window;
+import eng.project;
+import eng.render;
+import eng.render.camera;
+import eng.render.data;
+import eng.scene;
+
+const VK_1: u32 = 0x31;
+const VK_2: u32 = 0x32;
+const VK_3: u32 = 0x33;
+const VK_B: u32 = 0x42;
+const VK_I: u32 = 0x49;
+const VK_J: u32 = 0x4A;
+const VK_K: u32 = 0x4B;
+const VK_M: u32 = 0x4D;
+const VK_P: u32 = 0x50;
+const VK_X: u32 = 0x58;
+
+pub enum ModelTool : u8
+{
+    none,
+    extrude,
+    inset,
+    bevel,
+    cut,
+}
+
+// A model in memory of its own.
+struct Held
+{
+    arena: mem.Arena,
+    mesh: model.Mesh,
+}
+
+pub struct Modeling
+{
+    open: bool,
+    changed: bool,          // since its file was written
+    dirty: bool,            // what the renderer draws is older
+    settled: bool,          // the last write was not in the middle of a drag
+    asset: u32,             // in the scene's world, as are the next two
+    record: u32,            // the mesh record
+    entity: scene.Entity,   // where it is edited
+    path: [520]u8,          // as the scene names it
+    path_len: u32,
+    live: u32,              // the renderer's mesh for it (scene.NONE: not reserved yet)
+    old_gpu: u32,           // what `record` drew before
+    old_bounds: f32x4,
+    now: Held,
+    base: Held,             // before the last change
+    start: Held,            // where a drag began (base, or faces just pulled out of it)
+    temp: mem.Arena,        // emptied by each tool
+    known: mem.Arena,       // topo's
+    topo: model.Topology,
+    pick: model.Pick,
+    xray: bool,
+    paint: bool,
+    color: u32,
+    snap_step: f32,
+    // the last tool, for its amount in the panel
+    tool: ModelTool,
+    amounts: [5]f32,
+    each: bool,
+    // the mouse
+    hover: u32,        // a point, an edge or a face, as `pick` says; model.NONE
+    press: f32x2,
+    pressing: bool,    // it went down on the viewport: a click, or a box
+    boxing: bool,
+    painting: bool,
+    dragging: bool,
+    middle: f32x3,     // the drag's pivot, in the model
+    clock: f32,
+    clicked_at: f32,
+    clicked_edge: u32,
+    want_shape: u32,   // model.Shape to make (the Add menu), scene.NONE
+    show_panel: bool,
+}
+
+fn new_modeling(arena: *mem.Arena) -> *Modeling
+{
+    let s = &mem.alloc(arena, Modeling, 1)[0];
+    let room = u64(1) << 30;   // address space; pages as used
+    slice(s, 1)[0] = {
+        live = scene.NONE,
+        old_gpu = scene.NONE,
+        record = scene.NONE,
+        pick = .faces,
+        color = 0xD9713C,
+        snap_step = 0.1,
+        amounts = [0.0, 0.25, 0.1, 0.05, 0.5],
+        hover = model.NONE,
+        want_shape = scene.NONE,
+        now = { arena = mem.arena_reserve(room), .. },
+        base = { arena = mem.arena_reserve(room), .. },
+        start = { arena = mem.arena_reserve(room), .. },
+        temp = mem.arena_reserve(room * 4),
+        known = mem.arena_reserve(room),
+        ..
+    };
+    return s;
+}
+
+fn model_path(s: *const Modeling) -> []const u8 { return s.path[0..u64(s.path_len)]; }
+
+// `m`, from another arena, held.
+fn hold(h: *Held, m: *const model.Mesh)
+{
+    h.arena.used = 0;
+    h.mesh = model.copy(&h.arena, m, 0, 0, 0);
+}
+
+fn show_now(s: *Modeling, m: *const model.Mesh)
+{
+    hold(&s.now, m);
+    model_moved(s);
+}
+
+// `now` changed in place.
+fn model_moved(s: *Modeling)
+{
+    s.known.used = 0;
+    s.topo = model.topology(&s.known, &s.now.mesh);
+    s.hover = model.NONE;
+    s.dirty = true;
+}
+
+// ---------------------------------------------------------------------------
+// Opening and closing
+
+// The part of `e` (itself, or under it) that draws a .lmodel.
+fn model_part(ed: *const Editor, e: scene.Entity) -> scene.Entity
+{
+    let w = &ed.world;
+    if (!scene.is_alive(w, e)) { return scene.NO_ENTITY; }
+    if (draws_model(ed, e)) { return e; }
+    var child = scene.first_child_of(w, e);
+    while (scene.is_valid(child))
+    {
+        if (draws_model(ed, child)) { return child; }
+        child = scene.next_sibling_of(w, child);
+    }
+    return scene.NO_ENTITY;
+}
+
+fn draws_model(ed: *const Editor, e: scene.Entity) -> bool
+{
+    let w = &ed.world;
+    if (!scene.has_mesh_of(w, e)) { return false; }
+    let a = w.meshes[w.mesh[e.index]].asset;
+    return w.assets[a].kind == .file && project.has_extension(scene.asset_path(w, a), ".lmodel");
+}
+
+// The model of `e` in edit mode; false: it has none, or its file does not read.
+fn open_model(ed: *Editor, e: scene.Entity) -> bool
+{
+    let s = ed.model;
+    let w = &ed.world;
+    let part = model_part(ed, e);
+    if (!scene.is_valid(part) || ed.playing || ed.assets == null) { return false; }
+    let record = w.mesh[part.index];
+    let asset_id = w.meshes[record].asset;
+    if (s.open)
+    {
+        if (s.asset == asset_id) { s.entity = part; return true; }
+        close_model(ed);
+    }
+    s.temp.used = 0;
+    var full: [520]u8 = undefined;
+    let n = resolve(ed.assets, scene.asset_path(w, asset_id), full[..]);
+    let (text, err) = fs.read_file(&s.temp, full[0..n]);
+    if (err != .ok) { set_status(ed, "The model's file could not be read"); return false; }
+    let (m, why) = model.read(&s.temp, text);
+    if (len(why) > 0) { set_status(ed, why); return false; }
+    // A model just left can still draw the live mesh, until its file is converted.
+    if (s.record != record
+        && s.record < w.mesh_count
+        && s.live != scene.NONE
+        && w.meshes[s.record].gpu_mesh == s.live)
+    {
+        w.meshes[s.record].gpu_mesh = s.old_gpu;
+        w.meshes[s.record].bounds = s.old_bounds;
+        scene.rebind_asset(w, w.meshes[s.record].asset);
+    }
+    show_now(s, &m);
+    s.path_len = trunc(u32, assetdb.copy_text(s.path[..], scene.asset_path(w, asset_id)));
+    s.asset = asset_id;
+    s.record = record;
+    s.entity = part;
+    s.open = true;
+    s.changed = false;
+    s.settled = false;
+    s.tool = .none;
+    s.pick = .faces;
+    s.paint = false;
+    s.pressing = false;
+    s.dragging = false;
+    s.painting = false;
+    s.show_panel = true;
+    ed.pick.pending = false;
+    ed.ground.on = false;
+    set_status(ed, "Editing the model: Tab or Esc to finish");
+    return true;
+}
+
+// Its file written, where it changed: "" or why not.
+fn save_model(ed: *Editor) -> []const u8
+{
+    let s = ed.model;
+    if (!s.open || !s.changed) { return ""; }
+    if (s.dragging || s.painting) { return ""; }   // (the step ends first)
+    s.temp.used = 0;
+    if (!write_model(ed, model_path(s), &s.now.mesh, &s.temp))
+    {
+        return "The model's file could not be written";
+    }
+    s.changed = false;
+    return "";
+}
+
+fn write_model(ed: *Editor, path: []const u8, m: *const model.Mesh, temp: *mem.Arena) -> bool
+{
+    var full: [540]u8 = undefined;
+    var part: [560]u8 = undefined;
+    let n = resolve(ed.assets, path, full[..]);
+    var b = str.Builder{ buf = part[..], .. };
+    str.append(&b, full[0..n]);
+    str.append(&b, ".partial");
+    return fs.write_file(str.text(&b), model.write(temp, m)) == .ok
+        && project.replace_file(str.text(&b), full[0..n]);
+}
+
+fn close_model(ed: *Editor)
+{
+    let s = ed.model;
+    if (!s.open) { return; }
+    let w = &ed.world;
+    end_model_drag(ed);
+    let edited = s.changed;
+    let why = save_model(ed);
+    s.open = false;
+    s.tool = .none;
+    if (!edited
+        && s.record < w.mesh_count
+        && s.live != scene.NONE
+        && w.meshes[s.record].gpu_mesh == s.live
+        && s.old_gpu != scene.NONE)
+    {
+        // As it was, without its selection's tint. (An edited one stays until it is converted.)
+        w.meshes[s.record].gpu_mesh = s.old_gpu;
+        w.meshes[s.record].bounds = s.old_bounds;
+        scene.rebind_asset(w, s.asset);
+    }
+    else
+    {
+        // drawn once more, with nothing selected
+        model.select_every(&s.temp, &s.now.mesh, false);
+        s.dirty = true;
+    }
+    set_status(ed, select(len(why) > 0, why, "Model saved"));
+}
+
+// Whether what was open is still in the scene (another may have been opened, or it was deleted).
+fn model_there(ed: *const Editor) -> bool
+{
+    let s = ed.model;
+    let w = &ed.world;
+    return s.asset < w.asset_count
+        && s.record < w.mesh_count
+        && w.meshes[s.record].asset == s.asset
+        && str.equal(scene.asset_path(w, s.asset), model_path(s));
+}
+
+// A new model's file, and an entity that draws it. False: the status says why.
+fn create_model(ed: *Editor, r: *render.Renderer, pool: *cpu.Pool, kind: model.Shape) -> bool
+{
+    let a = ed.assets;
+    if (a == null || !a.has_project)
+    {
+        set_status(ed, "Open a project first: a model is a file of it");
+        return false;
+    }
+    close_model(ed);
+    let s = ed.model;
+    s.temp.used = 0;
+    let names: [4][]const u8 = ["box", "cylinder", "sphere", "plane"];
+    var rel: [96]u8 = undefined;
+    var full: [520]u8 = undefined;
+    var path: []const u8 = "";
+    var file: []const u8 = "";
+    for (i in u32(1)..10000)
+    {
+        var b = str.Builder{ buf = rel[..], .. };
+        str.append(&b, f"assets/models/{names[bitcast(u8, kind)]}_{i}.lmodel");
+        path = str.text(&b);
+        file = full[0..project.absolute(a.proj, path, full[..])];
+        if (!project.exists(file)) { break; }
+    }
+    project.make_folders(project.parent_of(file));
+    let m = model.shape(&s.temp, kind);
+    if (!write_model(ed, path, &m, &s.temp))
+    {
+        set_status(ed, "The model's file could not be written");
+        return false;
+    }
+    // Converted here, where the database looks for it.
+    var dir: [520]u8 = undefined;
+    var cache: [600]u8 = undefined;
+    let dn = project.cache_path(a.proj, dir[..]);
+    project.make_folders(dir[0..dn]);
+    let cn = assetdb.cache_path_into(cache[..], dir[0..dn], file);
+    let loaded = asset.load_or_convert_to(&s.temp, pool, file, cache[0..cn]);
+    if (!loaded.ok) { set_status(ed, loaded.message); return false; }
+    let (id, mounted) = scene.mount_asset(&ed.world, r, path, &loaded.asset);
+    if (!mounted) { set_status(ed, "The scene has no room for another model"); return false; }
+    let (root, spawned) = scene.spawn_asset_instances(
+        &ed.world,
+        &loaded.asset,
+        id,
+        project.stem_of(path),
+        scene.IDENTITY_TRANSFORM,
+    );
+    if (!spawned) { set_status(ed, "The scene has no room for another entity"); return false; }
+    place_spawned(ed, root, ed.cam.target);
+    return open_model(ed, root);
+}
+
+// Before begin_frame: what the renderer draws follows the edits.
+fn model_upload(ed: *Editor, r: *render.Renderer)
+{
+    let s = ed.model;
+    let w = &ed.world;
+    if (!model_there(ed)) { s.dirty = false; return; }
+    if (!s.open && (s.live == scene.NONE || w.meshes[s.record].gpu_mesh != s.live)) { return; }
+    if (s.live == scene.NONE)
+    {
+        let (id, ok) = render.reserve_mesh(r, model.MAX_CORNERS, model.MAX_CORNERS * 3);
+        if (!ok)
+        {
+            close_model(ed);
+            set_status(ed, "The renderer has no room to edit a model");
+            return;
+        }
+        s.live = id;
+    }
+    let resting = !s.dragging && !s.painting;
+    if (s.dirty || (resting && !s.settled))
+    {
+        s.temp.used = 0;
+        var m = model.copy(&s.temp, &s.now.mesh, 0, 0, 0);
+        if (!s.paint && s.pick == .faces)
+        {
+            for (f in 0..m.face_count)
+            {
+                if (m.faces[f].on) { m.faces[f].color = mixed(m.faces[f].color, 0xFF9A2E); }
+            }
+        }
+        let (b, ok) = model.build(&s.temp, &m);
+        if (ok)
+        {
+            let attrs = mem.alloc(&s.temp, data.VertexAttr, u64(b.count));
+            for (i in 0..b.count)
+            {
+                attrs[i] = {
+                    normal = data.pack_normal(b.normals[i]),
+                    uv = data.pack_half2(b.uvs[i]),
+                };
+            }
+            let (bounds, wrote) = render.write_mesh(
+                r,
+                b.positions,
+                attrs,
+                b.colors,
+                b.indices[0..u64(b.index_count)],
+                resting,
+            );
+            if (wrote && w.meshes[s.record].gpu_mesh == s.live)
+            {
+                w.meshes[s.record].bounds = bounds;
+            }
+            if (wrote) { s.settled = resting; }
+        }
+        s.dirty = false;
+    }
+    if (s.open && w.meshes[s.record].gpu_mesh != s.live)
+    {
+        s.old_gpu = w.meshes[s.record].gpu_mesh;
+        s.old_bounds = w.meshes[s.record].bounds;
+        w.meshes[s.record].gpu_mesh = s.live;
+        scene.rebind_asset(w, s.asset);
+    }
+}
+
+fn mixed(a: u32, b: u32) -> u32
+{
+    var out: u32 = 0;
+    for (k in u32(0)..3)
+    {
+        let x = (a >> (k * 8)) & 255;
+        let y = (b >> (k * 8)) & 255;
+        out |= ((x * 55 + y * 45) / 100) << (k * 8);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Changes
+
+fn begin_model_edit(s: *Modeling) { hold(&s.base, &s.now.mesh); }
+
+// `now` is `base` changed: an undo step.
+fn end_model_edit(ed: *Editor)
+{
+    let s = ed.model;
+    s.changed = true;
+    s.dirty = true;
+    push_model_action(&ed.history, model_path(s), &s.base.mesh, &s.now.mesh);
+}
+
+fn edit_with(ed: *Editor, m: *const model.Mesh)
+{
+    let s = ed.model;
+    begin_model_edit(s);
+    show_now(s, m);
+    end_model_edit(ed);
+    s.tool = .none;
+}
+
+// Tool `t` on `base`; false: there was nothing for it.
+fn tool_result(s: *Modeling, t: ModelTool) -> (model.Mesh, bool)
+{
+    let amount = s.amounts[bitcast(u8, t)];
+    s.temp.used = 0;
+    let m = &s.base.mesh;
+    if (t == .extrude) { return (model.extrude(&s.temp, m, amount, 0.0, s.each), true); }
+    if (t == .inset) { return (model.extrude(&s.temp, m, 0.0, amount, s.each), true); }
+    if (t == .bevel) { return model.bevel(&s.temp, m, amount); }
+    return model.loop_cut(&s.temp, m, amount);
+}
+
+pub fn run_model_tool(ed: *Editor, t: ModelTool) -> bool
+{
+    let s = ed.model;
+    if (!s.open || s.dragging || s.painting) { return false; }
+    let by_faces = t == .extrude || t == .inset;
+    if (by_faces && model.faces_on(&s.now.mesh) == 0)
+    {
+        set_status(ed, "Select faces first");
+        return false;
+    }
+    if (!by_faces && s.now.mesh.on_count == 0)
+    {
+        set_status(ed, "Select edges first");
+        return false;
+    }
+    begin_model_edit(s);
+    let (m, ok) = tool_result(s, t);
+    if (!ok || !fits(ed, &m)) { return false; }
+    show_now(s, &m);
+    end_model_edit(ed);
+    s.tool = t;
+    if (by_faces) { s.pick = .faces; }
+    if (t == .cut) { s.pick = .edges; }
+    if (t == .bevel) { s.pick = .faces; }
+    ed.gizmo.mode = .translate;
+    return true;
+}
+
+fn fits(ed: *Editor, m: *const model.Mesh) -> bool
+{
+    var corners = m.corner_count;
+    for (k in u32(0)..3) { if ((m.mirror & (u32(1) << k)) != 0) { corners *= 2; } }
+    if (corners <= model.MAX_CORNERS) { return true; }
+    set_status(ed, "A model can have 60,000 corners, its mirror image included");
+    return false;
+}
+
+// The last tool again with its amount as it is now, in the same undo step.
+fn rerun_model_tool(ed: *Editor)
+{
+    let s = ed.model;
+    let (m, ok) = tool_result(s, s.tool);
+    if (!ok) { return; }
+    show_now(s, &m);
+    s.changed = true;
+    if (!amend_model_action(&ed.history, &s.now.mesh)) { s.tool = .none; }
+}
+
+pub fn delete_in_model(ed: *Editor)
+{
+    let s = ed.model;
+    s.temp.used = 0;
+    let m = model.remove(&s.temp, &s.now.mesh, s.pick);
+    if (m.face_count == s.now.mesh.face_count) { return; }
+    if (m.face_count == 0) { set_status(ed, "A model needs a face"); return; }
+    edit_with(ed, &m);
+}
+
+pub fn fill_in_model(ed: *Editor)
+{
+    let s = ed.model;
+    s.temp.used = 0;
+    let (m, why) = model.fill(&s.temp, &s.now.mesh, s.pick);
+    if (len(why) > 0) { set_status(ed, why); return; }
+    edit_with(ed, &m);
+    s.pick = .faces;
+}
+
+pub fn merge_in_model(ed: *Editor)
+{
+    let s = ed.model;
+    let (n, _) = model.selected_middle(&s.now.mesh);
+    if (n < 2) { set_status(ed, "Select two points or more to merge"); return; }
+    s.temp.used = 0;
+    let m = model.merge(&s.temp, &s.now.mesh);
+    if (m.face_count == 0) { set_status(ed, "A model needs a face"); return; }
+    edit_with(ed, &m);
+    s.pick = .points;
+}
+
+pub fn soften_in_model(ed: *Editor, smooth: bool)
+{
+    let s = ed.model;
+    s.temp.used = 0;
+    let m = model.soften(&s.temp, &s.now.mesh, smooth);
+    edit_with(ed, &m);
+}
+
+// The selected faces in `color`.
+pub fn color_in_model(ed: *Editor, color: u32)
+{
+    let s = ed.model;
+    if (model.faces_on(&s.now.mesh) == 0) { return; }
+    begin_model_edit(s);
+    for (f in 0..s.now.mesh.face_count)
+    {
+        if (s.now.mesh.faces[f].on) { s.now.mesh.faces[f].color = color; }
+    }
+    end_model_edit(ed);
+    s.tool = .none;
+}
+
+fn set_model_pick(ed: *Editor, pick: model.Pick)
+{
+    let s = ed.model;
+    s.pick = pick;
+    s.paint = false;
+    s.temp.used = 0;
+    // (points selected one by one are no edge: what stays is what the new way can say)
+    model.sync(&s.temp, &s.now.mesh, pick);
+    model_moved(s);
+}
+
+// An undo or redo of a model (history.lane): into the open one, else into its file.
+fn model_history(ed: *Editor)
+{
+    let h = &ed.history;
+    if (h.model_apply == null) { return; }
+    let s = ed.model;
+    let m = h.model_apply;
+    h.model_apply = null;
+    if (s.open && str.equal(h.model_name, model_path(s)))
+    {
+        show_now(s, m);
+        s.changed = true;
+        s.tool = .none;
+        s.dragging = false;
+        s.painting = false;
+        return;
+    }
+    s.temp.used = 0;
+    let ok = ed.assets != null && write_model(ed, h.model_name, m, &s.temp);
+    set_status(ed, select(ok, "Model restored", "The model's file could not be written"));
+}
+
+// ---------------------------------------------------------------------------
+// The mouse and the keys
+
+struct Sight
+{
+    vp: f32x4x4,
+    size: f32x2,
+    eye: f32x3,   // in the model
+    place: scene.Transform,
+}
+
+fn to_world(p: scene.Transform, v: f32x3) -> f32x3
+{
+    return p.position + scene.quat_rotate(p.rotation, v) * p.scale;
+}
+
+fn way_to_model(p: scene.Transform, v: f32x3) -> f32x3
+{
+    return scene.quat_rotate(scene.quat_conjugate(p.rotation), v) / max(p.scale, 1.0e-6);
+}
+
+fn sight_of(ed: *const Editor, vp: f32x4x4, width: f32, height: f32) -> Sight
+{
+    let place = scene.world_transform(&ed.world, ed.model.entity);
+    return {
+        vp = vp,
+        size = f32x2(width, height),
+        eye = way_to_model(place, camera_eye(&ed.cam) - place.position),
+        place = place,
+    };
+}
+
+fn seen_at(v: *const Sight, p: f32x3) -> (f32x2, bool)
+{
+    return project_point(v.vp, v.size.x, v.size.y, to_world(v.place, p));
+}
+
+// The nearest face a ray meets from its front (`any`: from either side): the face and how far.
+fn ray_face(m: *const model.Mesh, from: f32x3, dir: f32x3, any: bool) -> (u32, f32)
+{
+    var best = model.NONE;
+    var near: f32 = 1.0e30;
+    for (f in 0..m.face_count)
+    {
+        let n = model.face_normal(m, f);
+        let down = dot(n, dir);
+        if (abs(down) < 1.0e-7 || (!any && down > 0.0)) { continue; }
+        let t = dot(n, model.face_center(m, f) - from) / down;
+        if (t <= 1.0e-5 || t >= near) { continue; }
+        let p = from + dir * t;
+        // inside, seen along the axis it faces most
+        let a = abs(n);
+        var odd = false;
+        let k = m.faces[f];
+        for (c in k.first..k.first + k.count)
+        {
+            let x = flat(m.points[m.corners[c]] - p, a);
+            let y = flat(m.points[m.corners[model.next_corner(m, f, c)]] - p, a);
+            if ((x.y > 0.0) != (y.y > 0.0) && x.x + (y.x - x.x) * (-x.y / (y.y - x.y)) > 0.0)
+            {
+                odd = !odd;
+            }
+        }
+        if (odd) { near = t; best = f; }
+    }
+    return (best, near);
+}
+
+fn flat(p: f32x3, a: f32x3) -> f32x2
+{
+    if (a.x >= a.y && a.x >= a.z) { return p.yz; }
+    if (a.y >= a.z) { return f32x2(p.x, p.z); }
+    return p.xy;
+}
+
+// Whether nothing of the model is before `p`.
+fn in_sight(s: *const Modeling, eye: f32x3, p: f32x3) -> bool
+{
+    if (s.xray) { return true; }
+    let (f, t) = ray_face(&s.now.mesh, eye, p - eye, false);
+    return f == model.NONE || t > 0.999;
+}
+
+fn face_front(m: *const model.Mesh, f: u32, eye: f32x3) -> bool
+{
+    return dot(model.face_area(m, f), eye - model.face_center(m, f)) > 0.0;
+}
+
+// What is under the mouse, as `pick` says it.
+fn model_under(s: *const Modeling, v: *const Sight, mouse: f32x2, dir: f32x3) -> u32
+{
+    let m = &s.now.mesh;
+    if (s.pick == .faces || s.paint)
+    {
+        let (f, _) = ray_face(m, v.eye, dir, false);
+        return f;
+    }
+    // The nearest on the screen that is in sight: the next nearest when one is not.
+    var beyond: f32 = -1.0;
+    for (tries in u32(0)..8)
+    {
+        var best = model.NONE;
+        var near: f32 = 12.0;
+        var at = f32x3(0.0);
+        let count = select(s.pick == .points, m.point_count, s.topo.count);
+        for (i in 0..count)
+        {
+            var d: f32 = 1.0e30;
+            var p = f32x3(0.0);
+            if (s.pick == .points)
+            {
+                p = m.points[i];
+                let (px, ok) = seen_at(v, p);
+                if (ok) { d = length(px - mouse); }
+            }
+            else
+            {
+                let e = s.topo.edges[i].points;
+                let (a, a_ok) = seen_at(v, m.points[e.x]);
+                let (b, b_ok) = seen_at(v, m.points[e.y]);
+                if (a_ok && b_ok)
+                {
+                    d = point_to_segment_dist(mouse, a, b);
+                    let ab = b - a;
+                    let t = clamp(dot(mouse - a, ab) / max(dot(ab, ab), 1.0e-6), 0.05, 0.95);
+                    p = m.points[e.x] + (m.points[e.y] - m.points[e.x]) * t;
+                }
+            }
+            if (d < near && d > beyond) { near = d; best = i; at = p; }
+        }
+        if (best == model.NONE || in_sight(s, v.eye, at)) { return best; }
+        beyond = near;
+    }
+    return model.NONE;
+}
+
+fn clear_model_selection(s: *Modeling)
+{
+    let m = &s.now.mesh;
+    for (i in 0..m.point_count) { m.point_on[i] = false; }
+    for (f in 0..m.face_count) { m.faces[f].on = false; }
+    m.on_count = 0;
+}
+
+fn flip_model_part(s: *Modeling, i: u32)
+{
+    let m = &s.now.mesh;
+    if (s.pick == .points) { m.point_on[i] = !m.point_on[i]; }
+    if (s.pick == .faces) { m.faces[i].on = !m.faces[i].on; }
+    if (s.pick == .edges)
+    {
+        let e = s.topo.edges[i].points;
+        for (k in 0..m.on_count)
+        {
+            if (m.edges_on[k].x == e.x && m.edges_on[k].y == e.y)
+            {
+                m.on_count -= 1;
+                m.edges_on[k] = m.edges_on[m.on_count];
+                return;
+            }
+        }
+        m.edges_on[m.on_count] = e;
+        m.on_count += 1;
+    }
+}
+
+fn model_selected(s: *Modeling)
+{
+    s.temp.used = 0;
+    model.sync(&s.temp, &s.now.mesh, s.pick);
+    model_moved(s);
+    s.tool = .none;
+}
+
+// What a box on the screen holds, selected.
+fn select_box(s: *Modeling, v: *const Sight, a: f32x2, b: f32x2)
+{
+    let m = &s.now.mesh;
+    let lo = min(a, b);
+    let hi = max(a, b);
+    let count = select(
+        s.pick == .points,
+        m.point_count,
+        select(s.pick == .edges, s.topo.count, m.face_count),
+    );
+    for (i in 0..count)
+    {
+        var p = f32x3(0.0);
+        if (s.pick == .points) { p = m.points[i]; if (m.point_on[i]) { continue; } }
+        if (s.pick == .edges)
+        {
+            let e = s.topo.edges[i];
+            p = (m.points[e.points.x] + m.points[e.points.y]) * 0.5;
+            if (e.on) { continue; }
+        }
+        if (s.pick == .faces)
+        {
+            p = model.face_center(m, i);
+            if (m.faces[i].on || (!s.xray && !face_front(m, i, v.eye))) { continue; }
+        }
+        let (px, ok) = seen_at(v, p);
+        if (!ok || px.x < lo.x || px.y < lo.y || px.x > hi.x || px.y > hi.y) { continue; }
+        if (in_sight(s, v.eye, p)) { flip_model_part(s, i); }
+    }
+}
+
+// The rotation the handles are drawn along: the world's, or up from the selected faces.
+fn model_handles(ed: *const Editor) -> f32x4
+{
+    let s = ed.model;
+    let turn = scene.world_transform(&ed.world, s.entity).rotation;
+    if (!ed.gizmo.local) { return scene.QUAT_IDENTITY; }
+    var n = f32x3(0.0);
+    for (f in 0..s.now.mesh.face_count)
+    {
+        if (s.now.mesh.faces[f].on) { n += model.face_area(&s.now.mesh, f); }
+    }
+    let up = model.unit(n);
+    if (dot(up, up) < 0.5) { return turn; }
+    if (up.y < -0.9999) { return scene.quat_mul(turn, f32x4(1.0, 0.0, 0.0, 0.0)); }
+    let axis = cross(f32x3(0.0, 1.0, 0.0), up);
+    let q = f32x4(axis, 1.0 + up.y);
+    return scene.quat_mul(turn, q / length(q));
+}
+
+fn model_pivot(ed: *const Editor) -> (scene.Transform, bool)
+{
+    let s = ed.model;
+    let (n, middle) = model.selected_middle(&s.now.mesh);
+    let place = scene.world_transform(&ed.world, s.entity);
+    return (
+        { position = to_world(place, middle), rotation = model_handles(ed), scale = 1.0 },
+        n > 0 && !s.paint,
+    );
+}
+
+fn end_model_drag(ed: *Editor)
+{
+    let s = ed.model;
+    if (s.dragging || s.painting) { end_model_edit(ed); }
+    if (s.dragging) { ed.gizmo.dragging = false; ed.gizmo.active = .none; }
+    s.dragging = false;
+    s.painting = false;
+    s.pressing = false;
+}
+
+fn drag_model(ed: *Editor, w: *const window.Window, v: *const Sight, mouse: f32x2)
+{
+    let s = ed.model;
+    let g = &ed.gizmo;
+    var move = f32x3(0.0);
+    var turn = scene.QUAT_IDENTITY;
+    var size: f32 = 1.0;
+    let (px, seen) = project_point(v.vp, v.size.x, v.size.y, g.start_world_pos);
+    if (g.mode == .translate)
+    {
+        let (from, dir) = camera_ray_rect(&ed.cam, ed.viewport, mouse);
+        let (t, ok) = ray_axis_param(from, dir, g.start_world_pos, g.axis_dir);
+        if (!ok) { return; }
+        var along = t - g.start_param;
+        if (g.snap) { along = snapped(along, s.snap_step); }
+        move = way_to_model(v.place, g.axis_dir * along);
+    }
+    else if (g.mode == .rotate)
+    {
+        let rel = mouse - px;
+        if (!seen || dot(rel, rel) < 9.0) { return; }
+        var angle = (gizmo_atan2(rel.y, rel.x) - g.start_param) * g.rot_sign;
+        if (g.snap) { angle = snapped(angle, SNAP_TURN); }
+        let axis = model.unit(way_to_model(v.place, g.axis_dir));
+        turn = camera.quat_axis_angle(axis, angle);
+    }
+    else
+    {
+        size = max(1.0 + dot(mouse - g.start_mouse, g.screen_dir) * 0.008, 0.0);
+        if (g.snap) { size = snapped(size, SNAP_SCALE); }
+    }
+    let axis = model.unit(way_to_model(v.place, g.axis_dir));
+    let every = w.down[window.KEY_SHIFT];
+    let from = &s.start.mesh;
+    for (i in 0..from.point_count)
+    {
+        if (!from.point_on[i]) { continue; }
+        var d = scene.quat_rotate(turn, from.points[i] - s.middle);
+        if (every) { d *= size; } else { d += axis * (dot(d, axis) * (size - 1.0)); }
+        s.now.mesh.points[i] = s.middle + d + move;
+    }
+    s.dirty = true;
+}
+
+// The mouse and keys with a model open. `free`: the mouse is the viewport's.
+fn model_frame(ed: *Editor, w: *const window.Window, vp: f32x4x4, free: bool, keys: bool, dt: f32)
+{
+    let s = ed.model;
+    let focused = keys && (free || ed.viewport_focus) && !w.buttons[window.MOUSE_RIGHT];
+    s.clock += dt;
+    if (!s.open)
+    {
+        if (focused && w.pressed[window.KEY_TAB] && !ed.playing && !ed.game_view)
+        {
+            if (!open_model(ed, ed.selected) && !scene.is_valid(model_part(ed, ed.selected)))
+            {
+                set_status(ed, "Select a model made here to edit it (Add, Model box)");
+            }
+        }
+        return;
+    }
+    if (ed.playing || !model_there(ed) || !scene.is_alive(&ed.world, s.entity))
+    {
+        close_model(ed);
+        return;
+    }
+    let mouse = f32x2(f32(w.mouse.x), f32(w.mouse.y));
+    let v = sight_of(ed, vp, f32(max(w.width, 1)), f32(max(w.height, 1)));
+    let down = w.buttons[window.MOUSE_LEFT];
+    let shift = w.down[window.KEY_SHIFT];
+    let ctrl = w.down[window.KEY_CONTROL];
+    let g = &ed.gizmo;
+
+    if (s.dragging)
+    {
+        if (down) { drag_model(ed, w, &v, mouse); } else { end_model_drag(ed); model_moved(s); }
+        return;
+    }
+    let (_, world_dir) = camera_ray_rect(&ed.cam, ed.viewport, mouse);
+    let dir = way_to_model(v.place, world_dir);
+    if (s.painting)
+    {
+        let (f, _) = ray_face(&s.now.mesh, v.eye, dir, false);
+        if (down && f != model.NONE && s.now.mesh.faces[f].color != s.color)
+        {
+            s.now.mesh.faces[f].color = s.color;
+            s.dirty = true;
+        }
+        if (!down) { end_model_drag(ed); }
+        return;
+    }
+    if (s.pressing)
+    {
+        s.boxing = s.boxing || length(mouse - s.press) > 5.0;
+        if (down) { return; }
+        s.pressing = false;
+        if (!shift) { clear_model_selection(s); }
+        if (s.boxing)
+        {
+            // (the box counts what is on already by the topology's marks)
+            model_selected(s);
+            select_box(s, &v, s.press, mouse);
+        }
+        else
+        {
+            let i = model_under(s, &v, mouse, dir);
+            let twice = s.pick == .edges
+                && i != model.NONE
+                && i == s.clicked_edge
+                && s.clock - s.clicked_at < 0.35;
+            if (i != model.NONE) { flip_model_part(s, i); }
+            s.clicked_edge = i;
+            s.clicked_at = s.clock;
+            if (twice)
+            {
+                let e = s.topo.edges[i].points;
+                s.temp.used = 0;
+                model.select_loop(&s.temp, &s.now.mesh, e.x, e.y);
+            }
+        }
+        model_selected(s);
+        return;
+    }
+
+    s.hover = model.NONE;
+    g.hovered = .none;
+    if (free && !w.down[VK_ALT])
+    {
+        let (pivot, handles) = model_pivot(ed);
+        if (handles && !ctrl)
+        {
+            g.hovered = gizmo_hit_test(
+                g.mode,
+                vp,
+                v.size.x,
+                v.size.y,
+                &ed.cam,
+                pivot.position,
+                pivot.rotation,
+                mouse,
+            );
+        }
+        if (g.hovered == .none) { s.hover = model_under(s, &v, mouse, dir); }
+        if (w.clicked[window.MOUSE_LEFT])
+        {
+            if (g.hovered != .none)
+            {
+                start_model_drag(ed, &v, pivot, mouse, shift);
+            }
+            else if (s.paint && s.hover != model.NONE)
+            {
+                if (ctrl)
+                {
+                    s.color = s.now.mesh.faces[s.hover].color;
+                }
+                else if (s.now.mesh.faces[s.hover].color != s.color)
+                {
+                    begin_model_edit(s);
+                    s.painting = true;
+                    s.now.mesh.faces[s.hover].color = s.color;
+                    s.dirty = true;
+                    s.tool = .none;
+                }
+            }
+            else if (!s.paint)
+            {
+                s.pressing = true;
+                s.boxing = false;
+                s.press = mouse;
+            }
+            return;
+        }
+    }
+    if (!focused) { return; }
+    if (ctrl)
+    {
+        if (w.pressed[VK_A])
+        {
+            s.temp.used = 0;
+            model.select_every(&s.temp, &s.now.mesh, true);
+            model_moved(s);
+        }
+        return;
+    }
+    if (w.pressed[window.KEY_TAB]) { close_model(ed); return; }
+    if (w.pressed[VK_1]) { set_model_pick(ed, .points); }
+    if (w.pressed[VK_2]) { set_model_pick(ed, .edges); }
+    if (w.pressed[VK_3]) { set_model_pick(ed, .faces); }
+    if (w.pressed[VK_P]) { s.paint = !s.paint; s.dirty = true; }
+    if (w.pressed[VK_E] && shift) { run_model_tool(ed, .extrude); }
+    if (w.pressed[VK_I]) { run_model_tool(ed, .inset); }
+    if (w.pressed[VK_B]) { run_model_tool(ed, .bevel); }
+    if (w.pressed[VK_K]) { run_model_tool(ed, .cut); }
+    if (w.pressed[VK_J]) { fill_in_model(ed); }
+    if (w.pressed[VK_M]) { merge_in_model(ed); }
+    if (w.pressed[VK_X] || w.pressed[window.KEY_DELETE]) { delete_in_model(ed); }
+}
+
+// Shift with the move handles pulls new faces out of the selected ones.
+fn start_model_drag(ed: *Editor, v: *const Sight, pivot: scene.Transform, mouse: f32x2, shift: bool)
+{
+    let s = ed.model;
+    let g = &ed.gizmo;
+    begin_model_edit(s);
+    let (_, middle) = model.selected_middle(&s.now.mesh);
+    s.middle = middle;
+    if (shift && g.mode == .translate && model.faces_on(&s.now.mesh) > 0)
+    {
+        s.temp.used = 0;
+        let m = model.extrude(&s.temp, &s.now.mesh, 0.0, 0.0, false);
+        if (!fits(ed, &m)) { return; }
+        show_now(s, &m);
+        s.pick = .faces;
+    }
+    s.tool = .none;
+    s.dragging = true;
+    g.active = g.hovered;
+    g.dragging = true;
+    g.start_world_pos = pivot.position;
+    g.start_mouse = mouse;
+    g.axis_dir = scene.quat_rotate(pivot.rotation, axis_vec(g.active));
+    let (px, _) = project_point(v.vp, v.size.x, v.size.y, pivot.position);
+    if (g.mode == .translate)
+    {
+        let (from, dir) = camera_ray_rect(&ed.cam, ed.viewport, mouse);
+        let (t, _) = ray_axis_param(from, dir, pivot.position, g.axis_dir);
+        g.start_param = t;
+    }
+    else if (g.mode == .rotate)
+    {
+        let rel = mouse - px;
+        g.start_param = gizmo_atan2(rel.y, rel.x);
+        let near = normalize(camera_eye(&ed.cam) - pivot.position);
+        g.rot_sign = select(dot(g.axis_dir, near) >= 0.0, -1.0, 1.0);
+    }
+    else
+    {
+        let far = gizmo_world_length(&ed.cam, pivot.position);
+        let (tip, _) = project_point(v.vp, v.size.x, v.size.y, pivot.position + g.axis_dir * far);
+        let d = tip - px;
+        g.screen_dir = select(dot(d, d) > 1.0, normalize(d), f32x2(1.0, 0.0));
+    }
+    hold(&s.start, &s.now.mesh);
+}
+
+// ---------------------------------------------------------------------------
+// The lines over it
+
+fn draw_model(b: *draw2d.Batch, vp: f32x4x4, width: f32, height: f32, ed: *Editor)
+{
+    let s = ed.model;
+    if (!s.open || ed.game_view || !scene.is_alive(&ed.world, s.entity)) { return; }
+    let m = &s.now.mesh;
+    let v = sight_of(ed, vp, width, height);
+    let wire = draw2d.rgba(20, 24, 30, 190);
+    let hot = draw2d.rgb(255, 154, 46);
+    let light = draw2d.rgb(255, 232, 92);
+    for (i in 0..s.topo.count)
+    {
+        let e = s.topo.edges[i];
+        var front = s.xray || face_front(m, s.topo.face_of[e.corner0], v.eye);
+        if (e.corner1 != model.NONE)
+        {
+            front = front || face_front(m, s.topo.face_of[e.corner1], v.eye);
+        }
+        let on = e.on && !s.paint;
+        if (!front && !on) { continue; }
+        var color = select(on, hot, wire);
+        if (!front) { color = draw2d.fade(color, 0.35); }
+        if (s.pick == .edges && s.hover == i) { color = light; }
+        draw_segment_3d(
+            b,
+            vp,
+            width,
+            height,
+            to_world(v.place, m.points[e.points.x]),
+            to_world(v.place, m.points[e.points.y]),
+            select(on || (s.pick == .edges && s.hover == i), 2.4, 1.2),
+            color,
+        );
+    }
+    if ((s.pick == .faces || s.paint) && s.hover < m.face_count)
+    {
+        let k = m.faces[s.hover];
+        for (c in k.first..k.first + k.count)
+        {
+            draw_segment_3d(
+                b,
+                vp,
+                width,
+                height,
+                to_world(v.place, m.points[m.corners[c]]),
+                to_world(v.place, m.points[m.corners[model.next_corner(m, s.hover, c)]]),
+                2.0,
+                light,
+            );
+        }
+    }
+    if (s.pick == .points && !s.paint)
+    {
+        for (i in 0..m.point_count)
+        {
+            let (px, ok) = seen_at(&v, m.points[i]);
+            if (!ok) { continue; }
+            let color = select(s.hover == i, light, select(m.point_on[i], hot, wire));
+            draw2d.fill_circle(
+                b,
+                px.x,
+                px.y,
+                select(m.point_on[i] || s.hover == i, 4.5, 3.2),
+                color,
+            );
+        }
+    }
+    let (pivot, handles) = model_pivot(ed);
+    if (handles) { draw_handles(b, vp, width, height, &ed.cam, pivot, &ed.gizmo); }
+    if (s.pressing && s.boxing)
+    {
+        let to = f32x2(f32(ed.prev_mouse.x), f32(ed.prev_mouse.y));
+        let lo = min(s.press, to);
+        let size = max(s.press, to) - lo;
+        draw2d.fill_rect(b, lo.x, lo.y, size.x, size.y, draw2d.fade(hot, 0.15));
+        draw2d.stroke_rect(b, lo.x, lo.y, size.x, size.y, 0.0, 1.0, hot);
+    }
+}

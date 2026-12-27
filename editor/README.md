@@ -272,6 +272,29 @@ Biome layers match by slot. A painted slot can therefore look different after ap
 
 Profiles are versioned JSON authoring assets. The editor and the `material_profile` command use the same scene and terrain readers. Games still load the authored scene and terrain directly.
 
+### Modeling
+
+Low-poly models are made in the editor and kept as `.lmodel` files (`eng/model`): points, faces of
+any number of corners, a color a face. The asset database bakes them to `.lasset` as it does a
+`.glb`, so games and scenes use them like any other model.
+
+**Add > Model box** (or cylinder, sphere, plane) makes one in `assets/models` and opens it. **Tab**
+opens the selected one again, and Tab or Esc finishes and saves it (so do Ctrl+S, Play and quitting).
+While it is open:
+
+- **1 / 2 / 3** select points, edges or faces. Click, Shift+click to add, drag a box, Ctrl+A for
+  everything, double-click an edge for its loop.
+- The **W / E / R** handles move, turn and scale the selection (Shift with scale: every way). Shift
+  and drag a move handle to extrude.
+- **Shift+E** extrude, **I** inset, **B** bevel, **K** loop cut, **J** fill a hole or join two faces,
+  **M** merge points, **X** or Delete. The amount of the last one is in the **Modeling** panel:
+  change it and the tool runs again.
+- **P** paints faces with the panel's color. A click on the palette colors the selected faces.
+- The panel has smooth and hard edges, the live mirror, roughness and metalness too.
+
+The tool command `edit_model` runs the same tools. While a model is open rays (ray-traced shadows
+and reflections) pass through it, and bounced light does not see face colors.
+
 ### Terrain
 
 The **Terrain** tab beside **Content** makes a terrain for the scene, or opens a `.lterrain` file. The
