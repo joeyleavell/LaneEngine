@@ -278,22 +278,26 @@ Low-poly models are made in the editor and kept as `.lmodel` files (`eng/model`)
 any number of corners, a color a face. The asset database bakes them to `.lasset` as it does a
 `.glb`, so games and scenes use them like any other model.
 
-**Add > Model box** (or cylinder, sphere, plane) makes one in `assets/models` and opens it. **Tab**
-opens the selected one again, and Tab or Esc finishes and saves it (so do Ctrl+S, Play and quitting).
-While it is open:
+The **Modeling** window is a real window of its own, to put on any monitor. **Add > Model box** (or
+cylinder, sphere, plane) makes a model in `assets/models`, puts it in the scene and opens it there.
+**Tab** opens the selected one, a double-click in Content opens any `.lmodel`, and the window has
+**New Model** and **Open Model** too. The scene shows the file: it follows when the model is saved, by
+Ctrl+S, closing the window, opening another model, Play or quitting.
 
-- **1 / 2 / 3** select points, edges or faces. Click, Shift+click to add, drag a box, Ctrl+A for
-  everything, double-click an edge for its loop.
-- The **W / E / R** handles move, turn and scale the selection (Shift with scale: every way). Shift
-  and drag a move handle to extrude.
-- **Shift+E** extrude, **I** inset, **B** bevel, **K** loop cut, **J** fill a hole or join two faces,
-  **M** merge points, **X** or Delete. The amount of the last one is in the **Modeling** panel:
-  change it and the tool runs again.
-- **P** paints faces with the panel's color. A click on the palette colors the selected faces.
-- The panel has smooth and hard edges, the live mirror, roughness and metalness too.
+- The bar: save, undo and redo (the window's own steps, not the scene's), **Points / Edges / Faces**
+  (1, 2, 3), **See Through**, **Snap** (G), **Along Face** (N), **Frame** (F), **Place in Scene**.
+- The tools on the left: Select (Q), Move, Rotate, Scale (W, E, R), Extrude (Shift+E), Inset (I),
+  Bevel (B), Loop Cut (K), Fill or Join (J), Merge (M), Delete (X), Paint (P). A tool is dim until
+  something it works on is selected.
+- On the right: the last tool's amount (change it and the tool runs again), smooth and hard edges,
+  the face colors, the live mirror, roughness and metalness. A click on the palette colors the
+  selected faces.
+- The view: click to select, Shift to add, drag a box, double-click an edge for its loop. Shift and
+  drag a move handle to extrude. Drag with the right button (or Alt and the left) to orbit, with the
+  middle one to pan, and use the wheel to zoom.
 
-The tool command `edit_model` runs the same tools. While a model is open rays (ray-traced shadows
-and reflections) pass through it, and bounced light does not see face colors.
+The keys are the window's while the mouse is over it or it was clicked last. The tool command
+`edit_model` runs the same tools. Bounced light does not see face colors.
 
 ### Terrain
 
