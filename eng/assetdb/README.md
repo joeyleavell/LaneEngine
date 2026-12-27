@@ -204,7 +204,7 @@ With `Desc.procgen` (the editor sets it for a project whose `project.lane` build
 | `new_request(db, arena, id) -> *PreviewRequest`, `set_request_record(db, q, id)`, `preview_request(db, q)`, `preview_image(db) -> PreviewImage` | A live preview for a viewer (see Previews below): fill a request (record, `mode` lit/normals/wire, `shape` sphere/cube/plane, `channel`, `mip`, `linear`, `show_source`, `yaw`/`pitch`/`zoom`, the material being edited) and send it every frame; only a change is drawn. `PreviewImage{ texture, uv, ready, current, info }`: the image to draw, whether it shows the current request, and what the drawing found (meshes, LODs, materials, triangles, a texture level's size) |
 | `close(db)` | Stops the threads (a conversion under way finishes), saves the index, frees the GPU resources |
 
-No delete or rename yet. `db.stats`, `db.gpu.stats` and `db.sounds` have the counters the sample shows.
+Delete and rename are the editor's (`editor/moves.lane`; `move_file`, `copy_new_file`, `recycle` here). `db.stats`, `db.gpu.stats` and `db.sounds` have the counters the sample shows.
 
 ## How it works
 

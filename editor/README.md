@@ -400,6 +400,9 @@ duplicate or delete is one undo step.
 - `main.lane`: window/renderer bootstrap, builtin shapes, `.glb`/`.lasset`/`.lscene` loading, projects (open, New Project, recent), the default dock layout and its file, main loop, Play-mode preview. `--select name` selects an asset at startup (for checks of a viewer under validation).
 - `selection.lane` and `groups.lane`: ordered selection, filtered ranges and undoable group operations.
 - `picking.lane`: delayed viewport picks and validation of the entity handles for the submitted frame.
+- `moves.lane`: an asset or folder renamed with every project file that names it (JSON strings only;
+  Lane and Python source is listed, not changed). `asset_dialog.lane`: Rename, Duplicate, Delete (to
+  the Recycle Bin) and Find uses in the Content panel.
 - `state.lane`: `Editor` state, spawn/duplicate/delete, Play-in-Editor snapshot toggle (`toggle_play`).
 - `camera.lane`: unified fly/orbit/pan/zoom `EditorCamera`, `camera_frame`, `camera_ray`, and `camera_view_proj_rect`/`camera_ray_rect` for the docked viewport.
 - `overlay.lane`: near-plane-clipped 3D→2D projection helpers and the selection overlay via `eng.draw2d`. The ground grid is drawn by the renderer (`eng/render/shaders/ground`), hidden behind the scene by depth.
@@ -459,7 +462,7 @@ duplicate or delete is one undo step.
 - `titlebar.lane`: the title bar (menus, project and scene name, caption buttons) and what it tells the window for hit-testing (`window.set_title_bar`).
 - `toolbar.lane`: the tool row (Save, Play/Pause/Stop, + Add, settings), the Add menu, the viewport's floating tool bar and play mode's frame, the W/E/R/Space keys, recent scenes.
 - `panel_hierarchy.lane`: `draw_toolbar` (title bar, tool row, viewport bar), the File/Edit/Window menus, the hierarchy tree and the scene context menu shared with the viewport.
-- `panel_inspector.lane`: in-place entity name editing (`scene.name_buf`), visibility, vector rows for position/rotation/scale (`ui.drag_f32x3`, uniform scale behind the link), parent & world bounds readout.
+- `panel_inspector.lane`: only the components the entity has are listed; **Add component** (`panel_components.lane`) is a searched menu of the others; in-place entity name editing (`scene.name_buf`), visibility, vector rows for position/rotation/scale (`ui.drag_f32x3`, uniform scale behind the link), parent & world bounds readout.
 - `panel_rendering.lane`: the Inspector's Rendering section: the mesh, the material picker, where a material is kept and who uses it, Make Unique, Save as Asset, and a scene material's constants (`change_mesh`, `make_material_unique`, `save_material_asset`).
 - `panel_stats.lane`: FPS, CPU/GUI/GPU pass timings (`render.pass_ns`), `DrawStats`, and culling toggles.
 - `workspace.lane`: the open project and its asset database (`Assets`), opening a project, scene assets loaded from the database's cache, `.lmat` materials bound to shared rows, drop handling (`ground_point`, `place_spawned`, `assign_file_material`) and hot reload (`follow_changes`).
@@ -504,4 +507,6 @@ Run `python tools/reload/check.py` for the native headless check in an isolated 
 
 `prefab_files.lane` (make, place, update, revert, unlink, follow), `prefab_view.lane` (one open by itself), `commands_prefab.lane` (the tools'). The file format and what follows it: eng/scene's README.
 
-Double-click a `.lprefab` in Content, or Edit Prefab on a placed one. The scene is set aside in a snapshot with its undo steps and camera; Save writes the prefab, never the scene; Close Prefab (or Escape with nothing selected) puts the scene back, and its placed prefabs follow the file. Entities beside the root go under it on save, all but `Preview light (not saved)`. While one is open Play is off, and a rebuilt game loads only when it is closed: the scene in the snapshot has the old game's components. Whatever replaces the scene calls `leave_prefab_view` first.
+Double-click a `.lprefab` in Content, or Edit Prefab on a placed one: it opens in a window of its own (`prefab_window.lane`), and the scene stays open in the first. That window is another editor process on the same project, started with `--prefab PATH` and `--prefab-light SCENE` (whose environment, post processing and sun it borrows; none of its entities or models load). Saving writes the file, which the scene's placed prefabs follow as any change on disk. Opening a prefab that has a window brings that forward. Closing the window asks when there are unsaved changes. Its panel layout is `prefab_layout.txt` in the project's cache folder. It keeps the game's components as they were when it opened: reopen it after a build changes them.
+
+In an editor that tools drive or nobody watches (`--pipe`, `--commands`, `--unattended`), and through the `open_prefab` command, a prefab opens in place. The scene is set aside in a snapshot with its undo steps and camera; Save writes the prefab, never the scene; Close Prefab (or Escape with nothing selected) puts the scene back, and its placed prefabs follow the file. Entities beside the root go under it on save, all but `Preview light (not saved)`. While one is open Play is off, and a rebuilt game loads only when it is closed: the scene in the snapshot has the old game's components. Whatever replaces the scene calls `leave_prefab_view` first.
