@@ -1,0 +1,228 @@
+// Decals: pictures projected onto what is there (shaders/decals): dirt, cracks, signs. The scene's
+// are set each frame (set_decals); the pass is made the first time there is one.
+
+import std.gpu;
+import std.mem;
+import eng.render.data;
+import eng.render.frame;
+import eng.render.shaders.decals as decal_shaders;
+
+pub const MAX_DECALS: u32 = 4096;   // at once; the first decal_shaders.MAX_SEEN in view are drawn
+
+// One: a box, its picture seen from its +z side and going through it.
+pub struct Decal
+{
+    center: f32x3,
+    x: f32x3,        // unit, world: the picture's right,
+    y: f32x3,        // its up,
+    z: f32x3,        // and out of it
+    size: f32x3,     // whole, along those
+    material: u32,   // a row of the material table; its color map's alpha is the picture's shape
+    opacity: f32,
+    turned: f32,     // the cosine of the angle from which a surface shows nothing of it
+}
+
+struct Decals
+{
+    list: []Decal,
+    count: u32,
+    ready: bool,
+    failed: bool,
+    pipeline: gpu.Pipeline,
+    buffer: gpu.Buffer,   // for each frame slot: the tiles, the decals, the textures' sizes
+    masks: []u32,         // by tile of the screen, WORDS each
+    seen: u32,            // this frame's
+    tiles: u32,
+}
+
+const DECALS_AT: u64 = u64(decal_shaders.MAX_TILES) * size_of(decal_shaders.Tile);
+const DECAL_TEXELS_AT: u64 = DECALS_AT + u64(decal_shaders.MAX_SEEN) * size_of(decal_shaders.Seen);
+const DECAL_SLOT: u64 = DECAL_TEXELS_AT + u64(decal_shaders.TEXTURES) * 4;
+
+fn create_decals(r: *Renderer, arena: *mem.Arena)
+{
+    r.decals = &mem.alloc(arena, Decals, 1)[0];
+    r.decals.list = mem.alloc(arena, Decal, u64(MAX_DECALS));
+    r.decals.masks = mem.alloc(arena, u32, u64(decal_shaders.MAX_TILES) * u64(decal_shaders.WORDS));
+}
+
+// The frame's decals; where two overlap the later one is on top. Those past MAX_DECALS are left
+// out.
+pub fn set_decals(r: *Renderer, list: []const Decal)
+{
+    let n = min(len(list), u64(MAX_DECALS));
+    for (i in 0..n) { r.decals.list[i] = list[i]; }
+    r.decals.count = trunc(u32, n);
+}
+
+// How many are set, and how many of them the last frame had in view.
+pub fn decal_counts(r: *const Renderer) -> (u32, u32)
+{
+    return (r.decals.count, select(r.graph_cfg.decals, r.decals.seen, u32(0)));
+}
+
+fn make_decals(r: *Renderer) -> bool
+{
+    let v = r.decals;
+    v.failed = true;
+    let (pipeline, e) = gpu.create_compute_pipeline(
+        r.dev,
+        {
+            code = gpu.spirv(decal_shaders.decals),
+            info = gpu.kernel_info(decal_shaders.decals),
+            ..
+        },
+    );
+    if (!ok(r.dev, e, "decals")) { return false; }
+    let (buffer, eb) = gpu.create_buffer(
+        r.dev,
+        {
+            size = u64(data.FRAMES) * DECAL_SLOT,
+            usage = { storage = 1, .. },
+            memory = .upload,
+            name = "decals",
+            ..
+        },
+    );
+    if (!ok(r.dev, eb, "decals")) { return false; }
+    v.pipeline = pipeline;
+    v.buffer = buffer;
+    v.failed = false;
+    v.ready = true;
+    return true;
+}
+
+// Whether this frame has the pass.
+fn ensure_decals(r: *Renderer) -> bool
+{
+    let v = r.decals;
+    return r.has_scene && v.count > 0 && !v.failed && (v.ready || make_decals(r));
+}
+
+// The decals in view and the tiles they may reach.
+fn write_decals(r: *Renderer, view: data.View, near: f32)
+{
+    let v = r.decals;
+    let part = gpu.range(v.buffer, u64(slot(r)) * DECAL_SLOT, DECAL_SLOT);
+    let out = gpu.values(
+        r.dev,
+        gpu.range(part, DECALS_AT, DECAL_TEXELS_AT - DECALS_AT),
+        decal_shaders.Seen,
+    );
+    let columns = (r.width + decal_shaders.TILE - 1) / decal_shaders.TILE;
+    let rows = min(
+        (r.height + decal_shaders.TILE - 1) / decal_shaders.TILE,
+        decal_shaders.MAX_TILES / max(columns, 1),
+    );
+    let words = decal_shaders.WORDS;
+    for (i in 0..columns * rows * words) { v.masks[i] = 0; }
+    v.seen = 0;
+    for (i in 0..v.count)
+    {
+        if (v.seen == decal_shaders.MAX_SEEN) { break; }
+        let c = v.list[i];
+        let (lo, hi, there) = decal_rect(r, view.view_proj, c, near);
+        if (!there) { continue; }
+        let k = v.seen;
+        v.seen += 1;
+        let away = view.camera_pos.xyz - c.center;
+        let size = max(c.size, f32x3(1.0e-4));
+        out[k] = {
+            x = f32x4(c.x, dot(c.x, away)) / size.x,
+            y = f32x4(c.y, dot(c.y, away)) / size.y,
+            z = f32x4(c.z, dot(c.z, away)) / size.z,
+            material = min(c.material, data.MAX_MATERIALS - 1),
+            opacity = c.opacity,
+            turned = c.turned,
+            _pad = 0,
+        };
+        for (y in lo.y / decal_shaders.TILE..min(hi.y / decal_shaders.TILE + 1, rows))
+        {
+            for (x in lo.x / decal_shaders.TILE..min(hi.x / decal_shaders.TILE + 1, columns))
+            {
+                v.masks[(y * columns + x) * words + k / 32] |= u32(1) << (k % 32);
+            }
+        }
+    }
+    let tiles = gpu.values(r.dev, gpu.range(part, 0, DECALS_AT), decal_shaders.Tile);
+    v.tiles = 0;
+    for (t in 0..columns * rows)
+    {
+        var any: u32 = 0;
+        for (w in 0..words) { any |= v.masks[t * words + w]; }
+        if (any == 0) { continue; }
+        var tile = decal_shaders.Tile{ at = t % columns | (t / columns << 16), .. };
+        for (w in 0..words) { tile.decals[w] = v.masks[t * words + w]; }
+        tiles[v.tiles] = tile;
+        v.tiles += 1;
+    }
+    if (v.tiles == 0) { return; }
+    // Every texture's size, whoever made it: by its index, as materials name them.
+    let texels = gpu.values(
+        r.dev,
+        gpu.range(part, DECAL_TEXELS_AT, u64(decal_shaders.TEXTURES) * 4),
+        u32,
+    );
+    let images = r.dev.images;
+    for (i in 0..min(len(images), u64(decal_shaders.TEXTURES)))
+    {
+        texels[i] = min(images[i].width, 0xFFFF) | (min(images[i].height, 0xFFFF) << 16);
+    }
+}
+
+// The pixels a decal's box may cover, first and last; false: it is out of view.
+fn decal_rect(r: *const Renderer, vp: f32x4x4, c: Decal, near: f32) -> (u32x2, u32x2, bool)
+{
+    var lo = f32x2(1.0e30);
+    var hi = f32x2(-1.0e30);
+    var behind: u32 = 0;
+    for (k in 0..u32(8))
+    {
+        let s = f32x3(
+            select((k & 1) != 0, 0.5, -0.5),
+            select((k & 2) != 0, 0.5, -0.5),
+            select((k & 4) != 0, 0.5, -0.5),
+        )
+            * c.size;
+        let p = vp * f32x4(c.center + c.x * s.x + c.y * s.y + c.z * s.z, 1.0);
+        if (p.w <= near) { behind += 1; continue; }
+        lo = min(lo, p.xy / p.w);
+        hi = max(hi, p.xy / p.w);
+    }
+    let last = f32x2(f32(r.width) - 1.0, f32(r.height) - 1.0);
+    if (behind == 8) { return (u32x2(0), u32x2(0), false); }
+    // (it goes past the camera: anywhere)
+    if (behind > 0) { return (u32x2(0), u32x2(u32(last.x), u32(last.y)), true); }
+    // (a pixel more: the frame's jitter)
+    let a = (lo * 0.5 + 0.5) * (last + 1.0) - 1.0;
+    let b = (hi * 0.5 + 0.5) * (last + 1.0) + 1.0;
+    if (b.x < 0.0 || b.y < 0.0 || a.x > last.x || a.y > last.y)
+    {
+        return (u32x2(0), u32x2(0), false);
+    }
+    let from = max(a, f32x2(0.0));
+    let to = min(b, last);
+    return (u32x2(u32(from.x), u32(from.y)), u32x2(u32(to.x), u32(to.y)), true);
+}
+
+fn record_decals(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, lights_header: gpu.Buffer)
+{
+    let v = r.decals;
+    if (v.tiles == 0) { return; }
+    let part = gpu.range(v.buffer, u64(s) * DECAL_SLOT, DECAL_SLOT);
+    gpu.bind_pipeline(r.dev, cmd, v.pipeline);
+    var push = gpu.push_constants(
+        decal_shaders.decals,
+        gpu.range(part, 0, DECALS_AT),
+        gpu.range(part, DECALS_AT, DECAL_TEXELS_AT - DECALS_AT),
+        gpu.range(part, DECAL_TEXELS_AT, u64(decal_shaders.TEXTURES) * 4),
+        r.tables.materials,
+        lights_header,
+        bitcast(tex2d<f32>, gpu.texture(target(r, .depth))),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .albedo))),
+        bitcast(rwtex2d<f32x2>, gpu.texture(target(r, .normal))),
+        bitcast(rwtex2d<f32x4>, gpu.texture(target(r, .material))),
+    );
+    gpu.push(r.dev, cmd, push[..]);
+    gpu.dispatch(r.dev, cmd, v.tiles * decal_shaders.BLOCKS, 1, 1);
+}

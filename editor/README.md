@@ -390,6 +390,7 @@ duplicate or delete is one undo step.
   motor, and why a joint does nothing). `commands_joint.lane`: `set_component "joint"` for tools. The
   eye menu's Colliders draws hulls by their edges and joints too: lines to what each joins, a hinge's axle, red when it does
   nothing.
+- `decals.lane`: [decals](../eng/scene/README.md#decals): the Inspector's Decal section, the box around a selected one and `set_component "decal"` for tools.
 - `cloth.lane`: [flags, banners and clothes](../eng/cloth/README.md): the Inspector's Cloth section and `set_component "cloth"` for tools.
 - `hair.lane`, `panel_hair.lane`, `commands_hair.lane`: [strands of hair](../eng/hair/README.md) (`.hair.glb`): the viewport's, read again
   when the file changes; the Inspector's Hair section, for fur too; `set_component "hair"` for tools.

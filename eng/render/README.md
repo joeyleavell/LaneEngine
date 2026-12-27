@@ -37,6 +37,7 @@ Code that runs only on the GPU lives under `shaders/`, in one folder (one Lane m
 | `shaders/screen_probes` | The off-screen scene's light, gathered at a probe per 16 x 16 pixels | yes, tested |
 | `shaders/ao` | Ground-truth ambient occlusion in `gtao.lane`, its prefiltered depth levels in `depth.lane` and history accumulation in `temporal.lane` | yes, projection tested |
 | `shaders/aa` | Spatial and temporal anti-aliasing in `fxaa.lane`, `smaa.lane` and `taa.lane` | yes |
+| `shaders/decals` | [Decals](../scene/README.md#decals): pictures projected onto what is in the G-buffer, in the 64x64 tiles they may reach; `decals.lane` lists those |  |
 | `shaders/skin` | Light that spreads under skin: the kernel in `skin.lane`, the passes in `blur.lane` (the light they spread is `shaders/deferred`'s `under.lane`) | yes, tested |
 | `shaders/dof` | Depth of field: circles and tiles, the gather, its history and the blend, in `dof.lane` | yes, taps tested |
 | `shaders/motion` | Motion blur: motion and tiles, the gather and the blend, in `motion_blur.lane` | yes, packing tested |
@@ -279,6 +280,7 @@ reflect_shade   compute    the light on what those rays hit
 ssr_resolve     compute    four nearby hits and the radiance pyramid -> radiance, confidence and distance
 ssr_temporal    compute    reproject, reject and clip history -> filtered half-resolution reflections
 ssr_composite   compute    replace specular IBL and generate next frame's radiance pyramid
+decals          compute    there are decals; after what is solid and before drift, plants and grass: over albedo, normal and material
 skin_find       compute    a loaded material has skin: the 16x16 tiles with skin that is near enough, listed
 skin_light      compute    those tiles only: the light that goes into the skin, without its color
 skin_across     compute    those tiles only: that, spread along one axis

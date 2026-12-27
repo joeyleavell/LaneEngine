@@ -1,0 +1,193 @@
+// Pass decals: pictures projected onto what is already in the G-buffer (eng.render's decals.lane).
+//
+// A decal is a box. Where a surface lies inside it, the material's picture is laid over the
+// surface's own, seen from the box's +z side, by the opacity its color map has there. The box is
+// looked up with the pixel's place, from its depth; so a decal needs no geometry and bends around
+// what it meets. Color, roughness, metalness, normal and occlusion are blended as what they are,
+// which blending by the hardware could not do with a folded normal or packed bits.
+//
+// The CPU lists the screen's tiles of TILE pixels that a decal may reach, and which decals do: only
+// those are dispatched, a workgroup for each of a tile's blocks of 8 by 8 pixels.
+
+import eng.render.data;
+import eng.render.shaders.common;
+import eng.render.shaders.deferred;
+
+pub const TILE: u32 = 64;
+pub const BLOCKS: u32 = 64;        // workgroups in a tile
+pub const MAX_SEEN: u32 = 256;     // decals in a frame
+pub const WORDS: u32 = MAX_SEEN / 32;
+pub const MAX_TILES: u32 = 8192;   // 7680 by 4320 pixels have 8040
+pub const TEXTURES: u32 = 4096;    // of `texels`
+
+// Across a surface seen at an angle, a texture is read this many times at most.
+const MAX_TAPS: f32 = 4.0;
+
+pub struct Seen
+{
+    // xyz: the box's axes over its sizes; w: where the camera is along them. A place, seen from the
+    // camera, is in the box where all three are from -0.5 to 0.5.
+    x: f32x4,
+    y: f32x4,
+    z: f32x4,
+    material: u32,   // a row of the material table
+    opacity: f32,
+    // the cosine of the angle between a surface and the picture from which nothing is left of it
+    turned: f32,
+    _pad: u32,
+}
+
+pub struct Tile
+{
+    at: u32,              // column, row << 16
+    _pad: [3]u32,
+    decals: [WORDS]u32,   // a bit for each that may reach it
+}
+
+// A material's map at uv, where a pixel is `right` and `down` large: read along its longer side.
+spmd fn read(
+    map: uniform u32,
+    m: uniform data.Material,
+    texels: uniform *const u32,
+    uv: varying f32x2,
+    right: varying f32x2,
+    down: varying f32x2,
+) -> varying f32x4
+{
+    let size = slice(texels, TEXTURES)[map & (TEXTURES - 1)];
+    let side = f32x2(f32(size & 0xFFFF), f32(size >> 16));
+    let a = length(right * side);
+    let b = length(down * side);
+    let most = max(max(a, b), 1.0e-6);
+    let taps = clamp(ceil(most / max(min(a, b), 1.0e-6)), 1.0, MAX_TAPS);
+    let along = select(a > b, right, down) / taps;
+    let lod = max(log(most / taps) * 1.442695, 0.0);
+    let texture = bitcast(tex2d<f32x4>, map);
+    let smp = bitcast(sampler, u32(m.params.sampler));
+    var sum = f32x4(0.0);
+    for (i in 0..u32(MAX_TAPS))
+    {
+        if (f32(i) < taps)
+        {
+            let off = f32(i) + 0.5 - taps * 0.5;
+            sum += sample_lod(texture, smp, uv + along * off, lod);
+        }
+    }
+    return sum / taps;
+}
+
+pub kernel decals(
+    tiles: *const Tile,
+    seen: *const Seen,
+    texels: *const u32,           // each texture's width and height << 16, by its index
+    materials: *const data.Material,
+    l: *const data.LightingHeader,
+    depth: tex2d<f32>,
+    albedo: rwtex2d<f32x4>,
+    normal: rwtex2d<f32x2>,
+    material: rwtex2d<f32x4>,
+) grid(1) group(64)
+{
+    let tile = &slice(tiles, MAX_TILES)[group_id.x / BLOCKS];
+    let block = group_id.x % BLOCKS;
+    let from = u32x2(
+        (tile.at & 0xFFFF) * TILE + (block & 7) * 8,
+        (tile.at >> 16) * TILE + (block >> 3) * 8,
+    );
+    let p = from + u32x2(local_id.x & 7, local_id.x >> 3);
+    let there = load(depth, p);   // (0 past the edge, and in the sky)
+    var surface = load(material, p);
+    let on = there > 0.0 && data.eye_iris(surface) < 0.0;
+    if (!any(on)) { return; }
+    let d = select(on, there, 1.0);
+
+    // Where the pixel is from the camera, and how far it is to the next ones on the same surface:
+    // of the two on either side, the one nearer in depth.
+    let at = f32x2(f32(p.x), f32(p.y)) + 0.5 - l.jitter.xy;
+    let near = l.camera.w;
+    let here = common.ray(l, at) * (near / d);
+    let d_right = load(depth, u32x2(p.x + 1, p.y));
+    let d_left = select(p.x > 0, load(depth, u32x2(max(p.x, 1) - 1, p.y)), 0.0);
+    let d_down = load(depth, u32x2(p.x, p.y + 1));
+    let d_up = select(p.y > 0, load(depth, u32x2(p.x, max(p.y, 1) - 1)), 0.0);
+    let on_right = abs(d_right - d) < abs(d_left - d);
+    let on_down = abs(d_down - d) < abs(d_up - d);
+    let sx = select(on_right, 1.0, -1.0);
+    let sy = select(on_down, 1.0, -1.0);
+    let beside = max(select(on_right, d_right, d_left), 1.0e-12);
+    let under = max(select(on_down, d_down, d_up), 1.0e-12);
+    let dx = (common.ray(l, at + f32x2(sx, 0.0)) * (near / beside) - here) * sx;
+    let dy = (common.ray(l, at + f32x2(0.0, sy)) * (near / under) - here) * sy;
+    let crossed = cross(dy, dx);
+    let face = crossed / max(length(crossed), 1.0e-20);
+
+    var paint = load(albedo, p);
+    var n = data.unfold_normal(load(normal, p));
+    let bits = u32(round(surface.x * 65535.0));
+    var metal = f32(bits & 255) / 255.0;
+    var open = f32((bits >> 8) & 127) / 127.0;
+    var touched = false;
+    for (w in 0..WORDS)
+    {
+        var left: uniform u32 = tile.decals[w];
+        while (left != 0)
+        {
+            let c = slice(seen, MAX_SEEN)[w * 32 + ctz(left)];
+            left &= left - 1;
+            let q = f32x3(
+                dot(c.x.xyz, here) + c.x.w,
+                dot(c.y.xyz, here) + c.y.w,
+                dot(c.z.xyz, here) + c.z.w,
+            );
+            let facing = normalize(c.z.xyz);
+            let some = clamp((dot(face, facing) - c.turned) * 6.0, 0.0, 1.0)
+                * clamp((0.5 - abs(q.z)) * 10.0, 0.0, 1.0)
+                * c.opacity;
+            if (on && abs(q.x) < 0.5 && abs(q.y) < 0.5 && some > 0.0)
+            {
+                let m = slice(materials, data.MAX_MATERIALS)[c.material];
+                // (a picture's v goes down)
+                let uv = f32x2(q.x + 0.5, 0.5 - q.y);
+                let right = f32x2(dot(c.x.xyz, dx), -dot(c.y.xyz, dx));
+                let down = f32x2(dot(c.x.xyz, dy), -dot(c.y.xyz, dy));
+                let base = read(u32(m.base_color_map), m, texels, uv, right, down);
+                let orm = read(u32(m.metal_rough_map), m, texels, uv, right, down);
+                let ts = read(u32(m.normal_map), m, texels, uv, right, down).xy;
+                let maps = deferred.MapSamples{
+                    base = base,
+                    emission = f32x3(0.0),
+                    occlusion = 1.0,
+                    rough_metal = orm.yz,
+                };
+                let o = deferred.standard_values(m, maps, n);
+                let a = clamp(o.opacity, 0.0, 1.0) * some;
+                paint = f32x4(
+                    paint.xyz + (o.base_color - paint.xyz) * a,
+                    paint.w + (o.roughness - paint.w) * a,
+                );
+                metal += (o.metalness - metal) * a;
+                // Its bumps, on the surface's own.
+                let bump = (ts * 2.0 - 1.0) * m.surface.normal_scale;
+                let along = normalize(c.x.xyz);
+                let up = normalize(c.y.xyz);
+                let t = along - n * dot(n, along);
+                let b = up - n * dot(n, up);
+                n = normalize(n + (t * bump.x + b * bump.y) * a);
+                touched = true;
+            }
+        }
+    }
+    // (what stands in the metalness's place of a leaf or skin stays)
+    let kept = select(
+        (bits & data.NOT_METAL) != 0,
+        bits,
+        u32(round(metal * 255.0)) | (u32(round(open * 127.0)) << 8),
+    );
+    surface.x = f32(kept) / 65535.0;
+    if (touched)
+    {
+        store(albedo, p, paint);
+        store(normal, p, data.fold_normal(n));
+        store(material, p, surface);
+    }
+}

@@ -2,8 +2,8 @@
 
 A row for each thing Standard Surface can do, five balls from little to much. To add one, add it to LEFT or RIGHT.
 """
-import json, os
-from PIL import Image, ImageDraw, ImageFont
+import json, math, os, random
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STEPS = 5
@@ -44,6 +44,9 @@ LEFT = [
     ("Anisotropy", "0 to 1", ramp("anisotropy", 0.0, 1.0, STEEL, roughness=0.45, metalness=1.0)),
     ("Anisotropy angle", "0 to 90", ramp("anisotropy_angle", 0.0, 90.0, STEEL, roughness=0.45, metalness=1.0,
                                           anisotropy=0.85)),
+    ("Decals", "dirt crack sign puddle gold", [
+        (n, {"base": CREAM, "roughness": 0.6, "decal": n.lower()})
+        for n in ("Dirt", "Crack", "Sign", "Puddle", "Gold")]),
 ]
 RIGHT = [
     ("Fuzz", "0 to 1", ramp("fuzz", 0.0, 1.0, BLUE, roughness=0.8, fuzz_color=(0.5, 0.65, 1.0))),
@@ -59,7 +62,16 @@ RIGHT = [
     ("Glass, color depth", "2 to 0.2 m", ramp("depth", 2.0, 0.2, (0.15, 0.55, 0.3), roughness=0.05, transmission=1.0,
                                              thickness=2 * RADIUS)),
     ("Emission", "0 to 20000 nits", ramp("nits", 0.0, 20000.0, (0.02, 0.02, 0.02), roughness=0.5)),
+    ("Decal opacity", "0 to 1", ramp("decal_opacity", 0.0, 1.0, RED, roughness=0.3, decal="dirt")),
 ]
+# A decal's material: its picture has the shape in its alpha
+DECALS = {
+    "dirt": {"base": (1, 1, 1), "roughness": 0.95},
+    "crack": {"base": (1, 1, 1), "roughness": 0.9, "bumps": "assets/textures/decal_crack_n.png"},
+    "sign": {"base": (1, 1, 1), "roughness": 0.35},
+    "puddle": {"base": (1, 1, 1), "roughness": 0.03},
+    "gold": {"base": (1, 1, 1), "roughness": 0.2, "metalness": 1.0},
+}
 
 
 def lmat(m):
@@ -68,7 +80,7 @@ def lmat(m):
     out = {
         "version": 1,
         "base_color": {"factor": [*m["base"], 1.0], "texture": m.get("label", map_of("bricks"))},
-        "normal": {"texture": map_of("bricks_n"), "scale": m.get("normal_scale", 1.0)},
+        "normal": {"texture": m.get("bumps", map_of("bricks_n")), "scale": m.get("normal_scale", 1.0)},
         "metal_rough": {"roughness": m.get("roughness", 1.0), "metalness": m.get("metalness", 0.0),
                         "texture": map_of("bricks_mr")},
         "emissive": {"factor": [1.0, 0.45, 0.1], "texture": "", "intensity": m.get("nits", 0.0)},
@@ -114,6 +126,71 @@ def label(path, name, under):
     im.transpose(Image.FLIP_TOP_BOTTOM).save(path)   # (a cube's faces have v going up)
 
 
+def noise(seed, cells, size=512):
+    """Soft gray noise, `cells` across at its coarsest."""
+    rand = random.Random(seed)
+    out = Image.new("L", (size, size), 128)
+    for k in range(4):
+        n = cells << k
+        layer = Image.frombytes("L", (n, n), bytes(rand.randrange(256) for _ in range(n * n)))
+        out = Image.blend(out, layer.resize((size, size), Image.BICUBIC), 0.6 if k == 0 else 0.3)
+    return out
+
+
+def decal_pictures(to):
+    size = 512
+    # how far inside the picture: 255 at its middle, 0 by its edge
+    inside = Image.radial_gradient("L").resize((size, size)).point(lambda v: max(0, 255 - v * 255 // 175))
+
+    def save(name, color, alpha):
+        color = color if isinstance(color, Image.Image) else Image.new("RGB", (size, size), color)
+        color.putalpha(alpha)
+        color.save(f"{to}/decal_{name}.png")
+
+    def blot(seed, cells, low, high):
+        x = ImageChops.add(noise(seed, cells), inside, 1, -128)
+        return x.point(lambda v: max(0, min(255, (v - low) * 255 // (high - low))))
+
+    speck = noise(5, 24)
+    save("dirt", Image.merge("RGB", [speck.point(lambda v, k=k: int(v * k)) for k in (0.62, 0.45, 0.28)]),
+         blot(1, 6, 60, 170))
+    save("puddle", (30, 27, 22), blot(3, 3, 80, 105))
+    save("gold", (255, 214, 120), blot(8, 5, 90, 98))
+
+    # A crack: walks out from the middle that fork; its bumps from how deep it is
+    rand = random.Random(11)
+    deep = Image.new("L", (size, size), 0)
+    d = ImageDraw.Draw(deep)
+
+    def walk(x, y, way, wide, steps):
+        while steps > 0 and wide > 1:
+            nx, ny = x + math.cos(way) * 16, y + math.sin(way) * 16
+            d.line((x, y, nx, ny), 255, round(wide))
+            x, y, way, wide, steps = nx, ny, way + rand.uniform(-0.55, 0.55), wide * 0.95, steps - 1
+            if rand.random() < 0.16:
+                walk(x, y, way + rand.choice((-0.9, 0.9)), wide * 0.7, steps * 2 // 3)
+
+    for i in range(5):
+        walk(size / 2, size / 2, i * 2 * math.pi / 5 + rand.uniform(-0.3, 0.3), 11, 14)
+    soft = deep.filter(ImageFilter.GaussianBlur(3))
+    save("crack", (22, 19, 17), ImageChops.lighter(deep.filter(ImageFilter.GaussianBlur(1)), soft))
+    high = ImageChops.invert(soft)
+    Image.merge("RGB", (
+        ImageChops.subtract(ImageChops.offset(high, 1, 0), ImageChops.offset(high, -1, 0), 0.6, 128),
+        ImageChops.subtract(ImageChops.offset(high, 0, -1), ImageChops.offset(high, 0, 1), 0.6, 128),
+        Image.new("L", (size, size), 255),
+    )).save(f"{to}/decal_crack_n.png")
+
+    # A sign, with letters: a mirrored or upside down one shows
+    shape = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(shape).polygon(((256, 40), (492, 460), (20, 460)), 255)
+    sign = Image.new("RGB", (size, size), (20, 18, 16))
+    d = ImageDraw.Draw(sign)
+    d.polygon(((256, 88), (452, 438), (60, 438)), (250, 190, 20))
+    d.text((256, 322), "LANE", (20, 18, 16), ImageFont.load_default(104), anchor="mm")
+    save("sign", sign, shape)
+
+
 def main():
     for d in ("materials", "textures"):
         os.makedirs(f"{HERE}/assets/{d}", exist_ok=True)
@@ -145,6 +222,8 @@ def main():
 
     floor = material("Floor", {"base": (0.22, 0.22, 0.23), "roughness": 0.9})
     step = material("Step", {"base": (0.32, 0.32, 0.33), "roughness": 0.85})
+    decal_pictures(f"{HERE}/assets/textures")
+    decals = {n: material(f"Decal {n}", {**m, "label": f"assets/textures/decal_{n}.png"}) for n, m in DECALS.items()}
     size = 64
     squares = Image.new("RGB", (size, size), (190, 190, 190))
     for x in range(size):
@@ -164,7 +243,7 @@ def main():
     for side, rows in ((-1, LEFT), (1, RIGHT)):
         first = side * 3.6 - 2.5
         for r, (name, under, balls) in enumerate(rows):
-            see_through = side > 0 and r >= 5   # the glass rows, and the one behind them
+            see_through = side > 0 and 5 <= r <= 9   # the glass rows, and the one behind them
             row = add(name, (first, r * RISE, -r * 2 * TILE))
             # (by number: a name with "roughness" in it would be read as data, not as a color)
             text = f"assets/textures/label_{len(rows) * (side > 0) + r + 1}.png"
@@ -174,8 +253,19 @@ def main():
             for i, (value, m) in enumerate(balls):
                 at = (1 + i) * 2 * TILE
                 add(f"{name} {value}", (at, RADIUS, 0), RADIUS, 1, material(f"{name} {value}", m), row)
+                if "decal" in m:
+                    # over the ball's front, a little from above
+                    e = entities[add(f"{name} {value} decal", (at, RADIUS + 0.09, RADIUS * 0.6), 1.0, None, None, row)]
+                    e["rotation"] = [-0.173648, 0, 0, 0.984808]
+                    e["decal"] = {"material": decals[m["decal"]], "size": [0.75, 0.75, RADIUS * 1.6],
+                                  "opacity": m.get("decal_opacity", 1.0), "angle": 85}
             for i in range(STEPS + 1):
                 add(f"{name} step", (i * 2 * TILE, -TILE, 0), TILE, 0, checker if see_through else step, row)
+    # Two on the floor, across its blocks
+    for name, x, size in (("Crack", -1.4, 1.8), ("Sign", 1.0, 1.2)):
+        e = entities[add(f"{name} on the floor", (x, -0.1, 1.4))]
+        e["rotation"] = [-0.707107, 0, 0, 0.707107]
+        e["decal"] = {"material": decals[name.lower()], "size": [size, size, 0.3], "opacity": 1, "angle": 75}
     scene = {
         "version": 1,
         "environment": {
