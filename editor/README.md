@@ -302,6 +302,14 @@ Ctrl+S, closing the window, opening another model, Play or quitting.
   middle one to pan, and use the wheel to zoom. Hold the right button and use W A S D, Q and E to fly,
   as in the scene view. Space goes from the move handles to rotate to scale.
 
+**Any model can be edited.** Tab on an object, or **Edit Model** in its menu, opens what it draws. For a
+`.glb`, `.fbx` or `.lasset` that is an editable copy, a `.lmodel` beside the original, which stays as it
+is; the object then draws the copy (one undo step; other objects with the original keep it).
+**Edit a Copy as Model** in Content makes the copy alone. Triangles are joined into four-cornered faces
+where they lie flat, and materials, `.lmat` files, vertex colors and textures become one color a face.
+Textures as such, skeletons and see-through surfaces are not kept, and 30,000 triangles is the most.
+A character in the scene stays as it is, since the copy could not move.
+
 The keys are the window's while the mouse is over it or it was clicked last. The tool command
 `edit_model` runs the same tools. Bounced light does not see face colors.
 

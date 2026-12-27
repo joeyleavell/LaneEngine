@@ -1,0 +1,343 @@
+// editor/modeling_import.lane: any model opened in the Modeling window. A .lmodel is edited as it
+// is; of another (.glb, .fbx, .lasset) an editable copy is made beside it (eng.asset.editable),
+// and an object of the scene is given the copy in place of the original, as one undo step.
+
+import std.cpu;
+import std.fs;
+import std.mem;
+import std.str;
+import eng.asset;
+import eng.assetdb;
+import eng.model;
+import eng.project;
+import eng.render;
+import eng.scene;
+
+const MAX_PIECES: u32 = 1024;
+
+// The file asset e draws, or something right under it; scene.NONE: none.
+fn drawn_file(ed: *const Editor, e: scene.Entity) -> u32
+{
+    let w = &ed.world;
+    if (!scene.is_alive(w, e)) { return scene.NONE; }
+    var at = e;
+    if (!scene.has_mesh_of(w, at)) { at = scene.first_child_of(w, e); }
+    while (scene.is_valid(at))
+    {
+        if (scene.has_mesh_of(w, at))
+        {
+            let a = w.meshes[w.mesh[at.index]].asset;
+            if (a != scene.NONE && w.assets[a].kind == .file) { return a; }
+        }
+        if (scene.same(at, e)) { return scene.NONE; }
+        at = scene.next_sibling_of(w, at);
+    }
+    return scene.NONE;
+}
+
+fn draws(ed: *const Editor, e: scene.Entity, a: u32) -> bool
+{
+    let w = &ed.world;
+    return scene.has_mesh_of(w, e) && w.meshes[w.mesh[e.index]].asset == a;
+}
+
+// Tab, or Edit Model: whether model_requests has something to open for e.
+fn can_edit(ed: *const Editor, e: scene.Entity) -> bool
+{
+    return !ed.playing
+        && scene.is_alive(&ed.world, e)
+        && (scene.is_valid(model_part(ed, e)) || drawn_file(ed, e) != scene.NONE);
+}
+
+// The converted file of the project's model at `path`, as the scene names it.
+fn load_model(
+    ed: *Editor,
+    temp: *mem.Arena,
+    pool: *cpu.Pool,
+    path: []const u8,
+) -> (asset.Asset, bool)
+{
+    var full: [1040]u8 = undefined;
+    let file = full[0..resolve(ed.assets, path, full[..])];
+    if (project.has_extension(path, ".lasset"))
+    {
+        let (a, e, _) = asset.load(temp, file);
+        return (a, e == .ok);
+    }
+    var dir: [520]u8 = undefined;
+    var cache: [1040]u8 = undefined;
+    let dn = project.cache_path(ed.assets.proj, dir[..]);
+    project.make_folders(dir[0..dn]);
+    let cn = assetdb.cache_path_into(cache[..], dir[0..dn], file);
+    let loaded = asset.load_or_convert_to(temp, pool, file, cache[0..cn]);
+    return (loaded.asset, loaded.ok);
+}
+
+// What the .lmat at `path` makes of a face; `was` where it cannot be read.
+fn lmat_paint(
+    ed: *Editor,
+    temp: *mem.Arena,
+    path: []const u8,
+    was: asset.FacePaint,
+) -> asset.FacePaint
+{
+    var full: [1040]u8 = undefined;
+    let (text, err) = fs.read_file(temp, full[0..resolve(ed.assets, path, full[..])]);
+    if (err != .ok) { return was; }
+    let m = &mem.alloc(temp, assetdb.Lmat, 1)[0];
+    let (ok, _) = assetdb.read_lmat(temp, text, m);
+    if (!ok) { return was; }
+    var out = asset.FacePaint{
+        color = m.base_color.xyz,
+        roughness = m.roughness,
+        metalness = m.metalness,
+        ..
+    };
+    // (factors times a map: what the map says is not one number)
+    let rough = &m.textures[u32(bitcast(u8, assetdb.Slot.metal_rough))];
+    if (rough.len > 0) { out.roughness = 0.8; out.metalness = 0.0; }
+    let base = &m.textures[u32(bitcast(u8, assetdb.Slot.base_color))];
+    let picture = base.path[0..u64(base.len)];
+    if (len(picture) == 0 || !ed.assets.has_db) { return out; }
+    let id = assetdb.find(ed.assets.db, full[0..resolve(ed.assets, picture, full[..])]);
+    if (id == assetdb.NONE) { return out; }
+    var cache: [1040]u8 = undefined;
+    let (t, e, _) = asset.load(temp, cache[0..assetdb.cache_path(ed.assets.db, id, cache[..])]);
+    if (e == .ok) { out.map = asset.texels(temp, &t, 1); }
+    return out;
+}
+
+// The model's materials: its own, or the .lmat files its .glb names.
+fn model_paints(
+    ed: *Editor,
+    temp: *mem.Arena,
+    path: []const u8,
+    a: *const asset.Asset,
+    more: u32,
+) -> []asset.FacePaint
+{
+    let out = asset.paints(temp, a, more);
+    if (!ed.assets.has_db) { return out; }
+    var full: [1040]u8 = undefined;
+    let id = assetdb.find(ed.assets.db, full[0..resolve(ed.assets, path, full[..])]);
+    if (id == assetdb.NONE) { return out; }
+    let files = assetdb.model_materials(ed.assets.db, temp, id);
+    for (i in 0..min(len(files), len(a.materials)))
+    {
+        if (len(files[i]) > 0) { out[i] = lmat_paint(ed, temp, files[i], out[i]); }
+    }
+    return out;
+}
+
+// A name no file has, beside `from` (in assets/models, where that is not in the project).
+fn copy_name(ed: *Editor, from: []const u8, out: []u8) -> []const u8
+{
+    var folder = project.parent_of(from);
+    let outside = len(from) > 1 && (from[1] == ':' || from[0] == '/' || from[0] == '\\');
+    if (outside) { folder = "assets/models"; }
+    var full: [1040]u8 = undefined;
+    for (i in u32(1)..10000)
+    {
+        var b = str.Builder{ buf = out, .. };
+        if (len(folder) > 0) { str.append(&b, f"{folder}/"); }
+        str.append(&b, project.stem_of(from));
+        if (i > 1) { str.append(&b, f"_{i}"); }
+        str.append(&b, ".lmodel");
+        let path = str.text(&b);
+        let file = full[0..project.absolute(ed.assets.proj, path, full[..])];
+        if (!project.exists(file))
+        {
+            project.make_folders(project.parent_of(file));
+            return path;
+        }
+    }
+    return "";
+}
+
+fn ready_to_copy(ed: *Editor) -> bool
+{
+    if (ed.assets == null || !ed.assets.has_project)
+    {
+        say(ed, "Open a project first: a model is a file of it");
+        return false;
+    }
+    close_model(ed);
+    return !ed.model.open;   // else its file could not be written, and the note says so
+}
+
+// The project's model at `path` for editing: itself, or an editable copy of it.
+fn edit_file(ed: *Editor, pool: *cpu.Pool, path: []const u8) -> bool
+{
+    if (project.has_extension(path, ".lmodel")) { return open_model(ed, path); }
+    if (!ready_to_copy(ed)) { return false; }
+    var temp = mem.arena_reserve(u64(1) << 34);
+    defer mem.arena_release(&temp);
+    let (a, ok) = load_model(ed, &temp, pool, path);
+    if (!ok) { say(ed, "That model could not be read"); return false; }
+    let (m, why) = asset.editable(
+        &temp,
+        pool,
+        &a,
+        asset.placed_pieces(&temp, &a),
+        model_paints(ed, &temp, path, &a, 0),
+    );
+    if (len(why) > 0) { say(ed, why); return false; }
+    var name: [1040]u8 = undefined;
+    let copy = copy_name(ed, path, name[..]);
+    if (len(copy) == 0 || !write_model(ed, copy, &m, &temp))
+    {
+        say(ed, "The model's file could not be written");
+        return false;
+    }
+    if (!open_model(ed, copy)) { return false; }
+    say(ed, copied_note(&a));
+    return true;
+}
+
+fn copied_note(a: *const asset.Asset) -> []const u8
+{
+    if (len(a.anim.joints) > 0)
+    {
+        return "This is an editable copy, without the skeleton and animations. The original is unchanged";
+    }
+    if (len(a.textures) > 0)
+    {
+        return "This is an editable copy: its textures became face colors. The original is unchanged";
+    }
+    return "This is an editable copy. The original file is unchanged";
+}
+
+// What object `e` of the scene draws, for editing. Its pieces, where the scene has them, become
+// one model, and it draws that.
+fn edit_object(ed: *Editor, r: *render.Renderer, pool: *cpu.Pool, e: scene.Entity) -> bool
+{
+    if (scene.is_valid(model_part(ed, e))) { return open_model_of(ed, e); }
+    let w = &ed.world;
+    let aid = drawn_file(ed, e);
+    if (ed.playing || aid == scene.NONE) { return false; }
+    if (!ready_to_copy(ed)) { return false; }
+    var temp = mem.arena_reserve(u64(1) << 34);
+    defer mem.arena_release(&temp);
+    let path = scene.asset_path(w, aid);
+    let (a, ok) = load_model(ed, &temp, pool, path);
+    if (!ok) { say(ed, "That model could not be read"); return false; }
+    if (len(a.anim.joints) > 0)
+    {
+        // In its place it would stand still.
+        if (!edit_file(ed, pool, path)) { return false; }
+        say(ed, "This is a copy without the skeleton. The character in the scene stays as it was");
+        return true;
+    }
+
+    // A piece as the model was placed (sync.lane's inst_ names) stands for all of it.
+    var root = e;
+    let above = scene.parent_of(w, e);
+    if (draws(ed, e, aid) && scene.is_valid(above) && str.starts_with(scene.name_of(w, e), "inst_"))
+    {
+        root = above;
+    }
+    let parts = mem.alloc(&temp, scene.Entity, u64(MAX_PIECES));
+    let list = mem.alloc(&temp, asset.Placed, u64(MAX_PIECES));
+    let paints = model_paints(ed, &temp, path, &a, MAX_PIECES);
+    var n: u32 = 0;
+    var at = root;
+    while (scene.is_valid(at) && n < MAX_PIECES)
+    {
+        if (draws(ed, at, aid))
+        {
+            let mesh = w.meshes[w.mesh[at.index]].asset_mesh;
+            // What it is painted with here: the model's, or what it was given since.
+            let row = w.material[at.index];
+            let made_of = w.materials[row];
+            var paint = a.meshes[mesh].material;
+            if (made_of.model == aid && u64(made_of.model_material) < len(a.materials))
+            {
+                paint = made_of.model_material;
+            }
+            else
+            {
+                paint = trunc(u32, len(a.materials)) + n;
+                paints[paint] = {
+                    color = made_of.base_color.xyz,
+                    roughness = made_of.roughness,
+                    metalness = made_of.metallic,
+                    ..
+                };
+                let file = scene.material_file(w, row);
+                if (len(file) > 0) { paints[paint] = lmat_paint(ed, &temp, file, paints[paint]); }
+            }
+            var t = scene.IDENTITY_TRANSFORM;
+            if (!scene.same(at, root)) { t = scene.get_transform(w, at); }
+            parts[n] = at;
+            list[n] = {
+                mesh = mesh,
+                paint = paint,
+                position = t.position,
+                rotation = t.rotation,
+                scale = t.scale,
+            };
+            n += 1;
+        }
+        at = select(
+            scene.same(at, root),
+            scene.first_child_of(w, root),
+            scene.next_sibling_of(w, at),
+        );
+    }
+    if (n == 0) { return false; }
+    let (m, why) = asset.editable(&temp, pool, &a, list[0..n], paints);
+    if (len(why) > 0) { say(ed, why); return false; }
+    var name: [1040]u8 = undefined;
+    let copy = copy_name(ed, path, name[..]);
+    if (len(copy) == 0 || !write_model(ed, copy, &m, &temp))
+    {
+        say(ed, "The model's file could not be written");
+        return false;
+    }
+    let (b, converted) = load_model(ed, &temp, pool, copy);
+    if (!converted || len(b.instances) == 0)
+    {
+        say(ed, "The copy could not be converted");
+        return false;
+    }
+    let (bid, mounted) = scene.mount_asset(w, r, copy, &b);
+    if (!mounted) { say(ed, "The scene has no room for another model"); return false; }
+
+    begin_group(&ed.history);
+    let first = parts[0];
+    if (!scene.same(first, root))
+    {
+        let was = scene.get_transform(w, first);
+        scene.set_transform(w, first, scene.IDENTITY_TRANSFORM);
+        push_transform_action(&ed.history, first, was, scene.IDENTITY_TRANSFORM);
+    }
+    let mesh = scene.mesh_of_asset(w, &b, bid, b.instances[0].mesh);
+    let material = scene.material_of_asset(w, bid, b.instances[0].material);
+    let old_mesh = w.mesh[first.index];
+    let old_material = w.material[first.index];
+    scene.set_mesh(w, first, mesh, material);
+    history_push(
+        &ed.history,
+        {
+            kind = .entity_mesh,
+            entity = first,
+            before_u32 = old_mesh,
+            after_u32 = mesh,
+            before_material = old_material,
+            after_material = material,
+            ..
+        },
+    );
+    if (n > 1)
+    {
+        select_only(ed, scene.NO_ENTITY);
+        for (i in 1..n) { append_selection(ed, parts[i]); }
+        delete_selected(ed);
+    }
+    end_group(&ed.history);
+    scene.update_transforms(w);
+    select_only(ed, root);
+    if (!open_model(ed, copy)) { return false; }
+    say(ed, copied_note(&a));
+    return true;
+}

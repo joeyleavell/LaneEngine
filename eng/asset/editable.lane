@@ -1,0 +1,428 @@
+// An asset as a mesh the Modeling window edits (eng.model): its triangles welded where they touch,
+// put back together in pairs where two make a flat four-cornered face, and one color a face: the
+// material's, the vertices' and the texture's under it together. What eng.model has no place for
+// is left out: textures as such, UVs, skeletons, what is see-through.
+
+import std.mem;
+import std.cpu;
+import eng.asset.bc;
+import eng.render.data;
+import eng.model;
+
+// A mesh of the asset, and where it goes.
+pub struct Placed
+{
+    mesh: u32,
+    paint: u32,   // which of the paints it has: the asset's materials first
+    position: f32x3,
+    rotation: f32x4,
+    scale: f32,
+}
+
+// Its instances as the file places them.
+pub fn placed_pieces(arena: *mem.Arena, a: *const Asset) -> []Placed
+{
+    let out = mem.alloc(arena, Placed, len(a.instances));
+    for (i in 0..len(a.instances))
+    {
+        let k = a.instances[i];
+        out[i] = {
+            mesh = k.mesh,
+            paint = k.material,
+            position = k.pos_scale.xyz,
+            rotation = unit_quat(k.rotation),
+            scale = k.pos_scale.w,
+        };
+    }
+    return out;
+}
+
+fn unit_quat(v: u32x2) -> f32x4
+{
+    let q = f32x4(low16(v.x), low16(v.x >> 16), low16(v.y), low16(v.y >> 16));
+    return q / max(length(q), 1.0e-6);
+}
+
+fn low16(v: u32) -> f32 { return max(f32(bitcast(i32, v << 16) >> 16) / 32767.0, -1.0); }
+
+fn turned(q: f32x4, v: f32x3) -> f32x3
+{
+    let t = cross(q.xyz, v) * 2.0;
+    return v + t * q.w + cross(q.xyz, t);
+}
+
+// What a material makes of a face.
+pub struct FacePaint
+{
+    color: f32x3,   // linear
+    roughness: f32,
+    metalness: f32,
+    map: Texels,    // its texture, times the color; size 0: none
+}
+
+// The asset's own materials, with room for `more`.
+pub fn paints(arena: *mem.Arena, a: *const Asset, more: u32) -> []FacePaint
+{
+    let out = mem.alloc(arena, FacePaint, len(a.materials) + u64(more));
+    for (i in 0..len(a.materials))
+    {
+        let k = &a.materials[i];
+        out[i] = {
+            color = bytes_color(k.base_color),
+            roughness = f32(u32(k.params.roughness)) / 255.0,
+            metalness = f32(u32(k.params.metalness)) / 255.0,
+            map = texels(arena, a, u32(k.base_color_map)),
+        };
+        // (factors times a map: what the map says is not one number)
+        if (k.metal_rough_map != 0) { out[i].roughness = 0.8; out[i].metalness = 0.0; }
+    }
+    return out;
+}
+
+struct Tri
+{
+    normals: [3]f32x3,   // of its corners
+    normal: f32x3,
+    area: f32,
+    color: f32x3,        // linear
+    paint: u32,
+    textured: bool,
+}
+
+const SAMPLED: u32 = 128;   // the side of a texture's level that colors are taken from, at most
+
+pub struct Texels
+{
+    size: u32x2,
+    at: []u32,
+}
+
+// Texture `map` - 1 of the asset, small.
+pub fn texels(arena: *mem.Arena, a: *const Asset, map: u32) -> Texels
+{
+    let none = Texels{ .. };
+    if (map == 0 || u64(map) > len(a.textures)) { return none; }
+    let t = &a.textures[map - 1];
+    if (t.format != .bc7_srgb && t.format != .bc7_unorm) { return none; }
+    var mip: u32 = 0;
+    while (mip + 1 < t.mip_count && max(t.width >> mip, t.height >> mip) > SAMPLED) { mip += 1; }
+    let e = mip_extent(t, mip);
+    let blocks = mip_data(a.bytes, t, mip);
+    let out = mem.alloc(arena, u32, u64(e.x) * u64(e.y));
+    bc.decode_level(.bc7, slice(ptr_cast(u32x4, blocks.ptr), len(blocks) / 16), e.x, e.y, out);
+    return { size = e, at = out };
+}
+
+fn from_srgb(c: f32) -> f32
+{
+    if (c <= 0.04045) { return c / 12.92; }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn to_srgb(c: f32) -> u32
+{
+    let v = clamp(c, 0.0, 1.0);
+    let s = select(v <= 0.0031308, v * 12.92, 1.055 * pow(max(v, 1.0e-6), 1.0 / 2.4) - 0.055);
+    return u32(s * 255.0 + 0.5);
+}
+
+fn bytes_color(c: u32) -> f32x3
+{
+    return f32x3(f32(c & 255), f32((c >> 8) & 255), f32((c >> 16) & 255)) / 255.0;
+}
+
+fn sampled(t: *const Texels, uv: f32x2) -> f32x3
+{
+    let u = uv - floor(uv);
+    let x = min(u32(u.x * f32(t.size.x)), t.size.x - 1);
+    let y = min(u32(u.y * f32(t.size.y)), t.size.y - 1);
+    let c = bytes_color(t.at[u64(y) * u64(t.size.x) + u64(x)]);
+    return f32x3(from_srgb(c.x), from_srgb(c.y), from_srgb(c.z));
+}
+
+// Points by where they are.
+struct Welder
+{
+    cell: f32,
+    heads: []u32,
+    next: []u32,
+}
+
+fn cell_hash(c: i32x3, n: u64) -> u64
+{
+    let h = (bitcast(u32, c.x) * 73856093)
+        ^ (bitcast(u32, c.y) * 19349663)
+        ^ (bitcast(u32, c.z) * 83492791);
+    return u64(h) % n;
+}
+
+fn cell_of(p: f32x3, cell: f32) -> i32x3
+{
+    let c = floor(p / cell);
+    return i32x3(i32(c.x), i32(c.y), i32(c.z));
+}
+
+fn welded(w: *Welder, m: *model.Mesh, p: f32x3) -> u32
+{
+    let at = cell_of(p, w.cell);
+    for (k in 0..27)
+    {
+        let by = i32x3(i32(k % 3) - 1, i32(k / 3 % 3) - 1, i32(k / 9) - 1);
+        var i = w.heads[cell_hash(at + by, len(w.heads))];
+        while (i != model.NONE)
+        {
+            if (length(m.points[i] - p) <= w.cell) { return i; }
+            i = w.next[i];
+        }
+    }
+    let i = model.add_point(m, p);
+    let h = cell_hash(at, len(w.heads));
+    w.next[i] = w.heads[h];
+    w.heads[h] = i;
+    return i;
+}
+
+// "" or why there is none.
+pub fn editable(
+    arena: *mem.Arena,
+    pool: *cpu.Pool,
+    a: *const Asset,
+    list: []const Placed,
+    paint: []const FacePaint,
+) -> (model.Mesh, []const u8)
+{
+    let empty = model.create(arena, 0, 0, 0);
+    var most: u32 = 0;
+    var reach: f32 = 0.0;
+    for (i in 0..len(list))
+    {
+        let k = &a.meshes[list[i].mesh];
+        most += k.lods[0].index_count / 3;
+        let middle = list[i].position + turned(list[i].rotation, k.bounds.xyz * list[i].scale);
+        reach = max(reach, length(middle) + k.bounds.w * abs(list[i].scale));
+        if (most > model.MAX_CORNERS / 2)
+        {
+            return (empty, "That model is too detailed to edit: 30,000 triangles at most");
+        }
+    }
+    if (most == 0) { return (empty, "That model has no triangles"); }
+    var m = model.create(arena, most * 3, most * 3, most);
+    var w = Welder{
+        cell = max(reach * 5.0e-6, 1.0e-9),
+        heads = mem.alloc(arena, u32, u64(most) * 2 + 1),
+        next = mem.alloc(arena, u32, u64(most) * 3),
+    };
+    for (i in 0..len(w.heads)) { w.heads[i] = model.NONE; }
+    let tris = mem.alloc(arena, Tri, u64(most));
+    let areas = mem.alloc(arena, f32, len(paint));
+    for (i in 0..len(paint)) { areas[i] = 0.0; }
+    for (i in 0..len(list))
+    {
+        add_placed(arena, pool, a, &list[i], &paint[list[i].paint], &m, &w, tris, areas);
+    }
+    if (m.face_count == 0) { return (empty, "That model has no triangles"); }
+
+    var o = paired(arena, &m, tris);
+    // One surface for the whole model: what covers the most of it.
+    var main: u64 = 0;
+    for (i in 1..len(paint)) { if (areas[i] > areas[main]) { main = i; } }
+    o.roughness = paint[main].roughness;
+    o.metalness = paint[main].metalness;
+    let r = model.tidy(arena, &o, []);
+    if (r.corner_count > model.MAX_CORNERS)
+    {
+        return (empty, "That model is too detailed to edit: 60,000 corners at most");
+    }
+    return (r, "");
+}
+
+fn add_placed(
+    arena: *mem.Arena,
+    pool: *cpu.Pool,
+    a: *const Asset,
+    piece: *const Placed,
+    paint: *const FacePaint,
+    m: *model.Mesh,
+    w: *Welder,
+    tris: []Tri,
+    areas: []f32,
+)
+{
+    let k = &a.meshes[piece.mesh];
+    let n = u64(k.vertex_count);
+    let from = u64(k.vertex_offset);
+    let p = mem.alloc(arena, f32x3, n);
+    let up = mem.alloc(arena, f32x3, n);
+    let uv = mem.alloc(arena, f32x2, n);
+    cpu.dispatch(
+        pool,
+        decode_vertices,
+        k.vertex_count,
+        a.positions[from..from + n],
+        a.attrs[from..from + n],
+        k.bounds,
+        p,
+        up,
+        uv,
+    );
+    let point = mem.alloc(arena, u32, n);
+    for (i in 0..n)
+    {
+        let at = piece.position + turned(piece.rotation, p[i] * piece.scale);
+        point[i] = welded(w, m, at);
+        up[i] = turned(piece.rotation, up[i]);
+    }
+    let map = &paint.map;
+    for (t in 0..k.lods[0].index_count / 3)
+    {
+        let at = k.lods[0].first_index + t * 3;
+        let i0 = u32(a.indices[at]);
+        let i1 = u32(a.indices[at + 1]);
+        let i2 = u32(a.indices[at + 2]);
+        let loop: [3]u32 = [point[i0], point[i1], point[i2]];
+        if (loop[0] == loop[1] || loop[1] == loop[2] || loop[2] == loop[0]) { continue; }
+        let area = cross(
+            m.points[loop[1]] - m.points[loop[0]],
+            m.points[loop[2]] - m.points[loop[0]],
+        );
+        var color = paint.color;
+        if (map.size.x > 0)
+        {
+            // In the middle, and half way from there to each corner.
+            let c = (uv[i0] + uv[i1] + uv[i2]) / 3.0;
+            color *= (sampled(map, c)
+                + sampled(map, (c + uv[i0]) * 0.5)
+                + sampled(map, (c + uv[i1]) * 0.5)
+                + sampled(map, (c + uv[i2]) * 0.5))
+                * 0.25;
+        }
+        if (k.colors != 0)
+        {
+            let c = k.colors - 1;
+            color *= (bytes_color(a.colors[c + i0])
+                + bytes_color(a.colors[c + i1])
+                + bytes_color(a.colors[c + i2]))
+                / 3.0;
+        }
+        tris[m.face_count] = {
+            normals = [up[i0], up[i1], up[i2]],
+            normal = model.unit(area),
+            area = length(area) * 0.5,
+            color = color,
+            paint = piece.paint,
+            textured = map.size.x > 0,
+        };
+        areas[piece.paint] += length(area) * 0.5;
+        model.add_face(m, loop[..], 0, false);
+    }
+}
+
+fn hex_color(c: f32x3) -> u32
+{
+    return (to_srgb(c.x) << 16) | (to_srgb(c.y) << 8) | to_srgb(c.z);
+}
+
+// How far from a rectangle's the four corners are, 0 to 1; 2: no such face.
+fn squareness(q: [4]f32x3, normal: f32x3) -> f32
+{
+    var worst: f32 = 0.0;
+    for (i in 0..4)
+    {
+        let before = model.unit(q[i] - q[(i + 3) % 4]);
+        let after = model.unit(q[(i + 1) % 4] - q[i]);
+        if (dot(cross(before, after), normal) < 0.05) { return 2.0; }
+        worst = max(worst, abs(dot(before, after)));
+    }
+    return worst;
+}
+
+// Triangles in twos where they make a flat face, the squarest first; and which edges are smooth:
+// those both sides of which have the same normals.
+fn paired(arena: *mem.Arena, m: *const model.Mesh, tris: []const Tri) -> model.Mesh
+{
+    let t = model.topology(arena, m);
+    let score = mem.alloc(arena, u32, u64(t.count));
+    let mate = mem.alloc(arena, u32, u64(m.face_count));   // the edge it is joined over
+    for (f in 0..m.face_count) { mate[f] = model.NONE; }
+    for (i in 0..t.count)
+    {
+        score[i] = model.NONE;
+        let e = t.edges[i];
+        if (e.faces != 2) { continue; }
+        let x = &tris[t.face_of[e.corner0]];
+        let y = &tris[t.face_of[e.corner1]];
+        if (x.paint != y.paint || dot(x.normal, y.normal) < 0.9998) { continue; }
+        let d = abs(x.color - y.color);
+        if (!x.textured && max(d.x, max(d.y, d.z)) > 0.02) { continue; }
+        if (m.corners[e.corner0] == m.corners[e.corner1]) { continue; }   // one is inside out
+        let s = squareness(
+            [
+                m.points[m.corners[e.corner0]],
+                m.points[across(m, &t, e.corner1)],
+                m.points[m.corners[e.corner1]],
+                m.points[across(m, &t, e.corner0)],
+            ],
+            x.normal,
+        );
+        if (s < 0.95) { score[i] = u32(s * 255.0); }
+    }
+    for (pass in u32(0)..256)
+    {
+        for (i in 0..t.count)
+        {
+            if (score[i] != pass) { continue; }
+            let x = t.face_of[t.edges[i].corner0];
+            let y = t.face_of[t.edges[i].corner1];
+            if (mate[x] != model.NONE || mate[y] != model.NONE) { continue; }
+            mate[x] = i;
+            mate[y] = i;
+        }
+    }
+    var o = model.copy(arena, m, 0, 0, 0);
+    o.face_count = 0;
+    o.corner_count = 0;
+    for (f in 0..m.face_count)
+    {
+        let first = m.faces[f].first;
+        if (mate[f] == model.NONE)
+        {
+            model.add_face(&o, m.corners[first..first + 3], hex_color(tris[f].color), false);
+            continue;
+        }
+        let e = t.edges[mate[f]];
+        if (t.face_of[e.corner0] != f) { continue; }
+        let g = t.face_of[e.corner1];
+        let quad: [4]u32 = [
+            m.corners[e.corner0],
+            across(m, &t, e.corner1),
+            m.corners[e.corner1],
+            across(m, &t, e.corner0),
+        ];
+        let all = max(tris[f].area + tris[g].area, 1.0e-20);
+        let color = (tris[f].color * tris[f].area + tris[g].color * tris[g].area) / all;
+        model.add_face(&o, quad[..], hex_color(color), false);
+    }
+    for (i in 0..t.count)
+    {
+        let e = t.edges[i];
+        if (e.faces != 2 || m.corners[e.corner0] == m.corners[e.corner1]) { continue; }
+        let f = t.face_of[e.corner0];
+        let g = t.face_of[e.corner1];
+        if (mate[f] == i || dot(tris[f].normal, tris[g].normal) > 0.9999) { continue; }
+        let c0 = e.corner0 - m.faces[f].first;
+        let c1 = e.corner1 - m.faces[g].first;
+        let same0 = dot(tris[f].normals[c0], tris[g].normals[(c1 + 1) % 3]);
+        let same1 = dot(tris[f].normals[(c0 + 1) % 3], tris[g].normals[c1]);
+        if (min(same0, same1) < 0.999) { continue; }
+        o.soft[o.soft_count] = e.points;
+        o.soft_count += 1;
+    }
+    return o;
+}
+
+// The point of corner c's triangle that is not on the edge from c.
+fn across(m: *const model.Mesh, t: *const model.Topology, c: u32) -> u32
+{
+    let first = m.faces[t.face_of[c]].first;
+    return m.corners[first + (c - first + 2) % 3];
+}
