@@ -285,10 +285,15 @@ cylinder, sphere, plane) makes a model in `assets/models`, puts it in the scene 
 Ctrl+S, closing the window, opening another model, Play or quitting.
 
 - The bar: save, undo and redo (the window's own steps, not the scene's), **Points / Edges / Faces**
-  (1, 2, 3), **See Through**, **Snap** (G), **Along Face** (N), **Frame** (F), **Place in Scene**.
-- The tools on the left: Select (Q), Move, Rotate, Scale (W, E, R), Extrude (Shift+E), Inset (I),
-  Bevel (B), Loop Cut (K), Fill or Join (J), Merge (M), Delete (X), Paint (P). A tool is dim until
-  something it works on is selected.
+  (1, 2, 3), **See Through** (Alt+Z), **Snap** (Shift+Tab), **Along Face** (N), **Frame** (Home),
+  **Place in Scene**.
+- The keys are Blender's. **G / R / S** move, turn and scale with the mouse, no button held: X, Y or Z
+  keeps to an axis (again: the face's own), Shift+X, Y or Z to the other two, Ctrl goes in steps. A
+  click or Enter keeps it, a right click or Esc puts it back.
+- The tools on the left follow the mouse the same way, from the key or the button: Extrude (E),
+  Inset (I), Bevel (Ctrl+B), Loop Cut (Ctrl+R: point at an edge, click, slide, click). Also Fill or
+  Join (F), Merge (M), Delete (X), Paint (P), Select without handles (W). A tool is dim until
+  something it works on is selected. A selects all, Alt+A none.
 - On the right: the last tool's amount (change it and the tool runs again), smooth and hard edges,
   the face colors, the live mirror, roughness and metalness. A click on the palette colors the
   selected faces.
