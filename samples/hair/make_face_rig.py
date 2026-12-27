@@ -39,6 +39,8 @@ CHEST, NECK, SKULL = Vector((0, 0.03, -0.25)), Vector((0, 0.045, -0.20)), Vector
 JAW = Vector((0, -0.005, -0.055))
 OVER = 1.5                   # degrees that the upper lid goes past the lower one's edge
 LINKS = 4
+# From the nose down past the mouth, x and z in mm: a cheek that rises folds over it (make_creases.py paints it there).
+FOLD = [(15, -62), (18, -70), (25, -76.5), (31, -86), (35, -96), (36, -108)]
 
 
 def up_angle(y, z):
@@ -247,6 +249,19 @@ class Mouth:
         return jaw, lip if above else 0.0, 0.0 if above else lip
 
 
+def past_fold(x, z):
+    """How far x, z is to the outside of FOLD, in meters; less than 0: on the mouth's side."""
+    best = None
+    for (ax, az), (bx, bz) in zip(FOLD, FOLD[1:]):
+        a, way = Vector((ax, az)) * MM, Vector((bx - ax, bz - az)) * MM
+        t = min(max((Vector((x, z)) - a).dot(way) / way.dot(way), 0.0), 1.0)
+        off = Vector((x, z)) - a - way * t
+        side = off.x * -way.y + off.y * way.x
+        if best is None or off.length < abs(best):
+            best = math.copysign(off.length, side)
+    return best
+
+
 def face_shares(p, above, mouth):
     """The joints of the lower face and the brows that p goes with: shares, each step's of what the ones before leave."""
     x, side = abs(p.x), "L" if p.x > 0 else "R"
@@ -254,8 +269,10 @@ def face_shares(p, above, mouth):
     at = Vector((x, p.y, p.z))
     corner = make.ease(22 * MM, 3 * MM, (at - mouth.at).length)
     # (it ends below the lid)
-    cheek = make.ease(26 * MM, 4 * MM, (at - Vector((0.040, -0.078, -0.064))).length)
-    cheek *= make.ease(EYE.z - 11 * MM, EYE.z - 19 * MM, p.z)
+    off = at - Vector((0.037, -0.080, -0.072))
+    cheek = make.ease(36 * MM, 15 * MM, Vector((off.x, off.y, off.z * 0.9)).length)
+    cheek *= make.ease(EYE.z - 10 * MM, EYE.z - 24 * MM, p.z)
+    cheek *= make.ease(-1.5 * MM, 3.5 * MM, past_fold(x, p.z)) * make.ease(-0.030, -0.050, p.y)
     # (first: what moves the skin comes before it)
     squint = 0.9 * make.ease(26 * MM, 8 * MM, (at - Vector((0.053, -0.062, -0.026))).length)
     out = [{f"Squint.{side}": squint}, {"Jaw": jaw}, {"LipUpper": upper}, {"LipLower": lower}, {f"LipCorner.{side}": corner}, {f"Cheek.{side}": cheek}]
