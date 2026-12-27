@@ -1,0 +1,303 @@
+// Panels dragged out of the editor's window: a real window each, on any monitor (eng.ui's hosts,
+// eng.platform.window's satellites). This is what joins the two: a surface, a swapchain and a 2D
+// canvas for each window, drawn on the renderer's device.
+//
+//   popouts_begin    before ui.begin: last frame's moves and sizes, and a batch for each window
+//   popouts_end      after ui.end: windows for panels that came out, none for those that went back
+//   popouts_submit   before render.end_frame: draws and shows them
+//
+// They are submitted before the frame they belong to. Its timeline then covers them too: a frame
+// slot that is free again is free of them, and a texture kept until a frame is done outlives
+// them. A window is kept, hidden, when its panel goes back: the next to come out takes it.
+
+import std.gpu;
+import std.io;
+import eng.platform.window;
+import eng.draw2d;
+import eng.render;
+import eng.render.data;
+import eng.ui;
+
+const POPOUT_SHAPES: u32 = 32768;
+const POPOUT_IMAGES: u32 = 8;   // at most, in a swapchain
+
+struct Popout
+{
+    open: bool,                   // everything below is made
+    drawn: bool,                  // it has this frame's batch
+    stale: bool,                  // the swapchain no longer fits the window
+    asked: u32x2,                 // the window's size
+    size: u32x2,                  // the swapchain's
+    surface: gpu.Surface,
+    swapchain: gpu.Swapchain,
+    canvas: draw2d.Canvas,
+    cmds: [data.FRAMES]gpu.CommandBuffer,
+    acquired: [data.FRAMES]gpu.Semaphore,
+    rendered: [8]gpu.Semaphore,   // one for each swapchain image
+    rendered_count: u32,
+}
+
+struct Popouts
+{
+    on: bool,
+    list: [6]Popout,   // ui.MAX_HOSTS
+    origin: i32x2,     // where the main window's client area was on the screen
+    has_origin: bool,
+}
+
+fn popout_ok(r: *render.Renderer, e: gpu.Error, what: []const u8) -> bool
+{
+    if (e == .ok) { return true; }
+    io.print("editor: a panel's window: ");
+    io.print(what);
+    io.print(": ");
+    io.print(gpu.message(r.dev));
+    io.print("\n");
+    return false;
+}
+
+// Without windows of their own, panels float inside the main one.
+fn popouts_off(p: *Popouts, gui: *ui.Context)
+{
+    p.on = false;
+    gui.hosting = false;
+    for (i in 0..ui.MAX_HOSTS) { gui.hosts[i].batch = null; }
+}
+
+fn popout_swapchain(o: *Popout, r: *render.Renderer) -> bool
+{
+    let (sc, e) = gpu.create_swapchain(
+        r.dev,
+        {
+            surface = o.surface,
+            width = o.asked.x,
+            height = o.asked.y,
+            format = .bgra8_srgb,
+            old = o.swapchain,
+            ..
+        },
+    );
+    if (!popout_ok(r, e, "swapchain")) { return false; }
+    o.swapchain = sc;
+    o.size = gpu.swapchain_size(r.dev, sc);
+    o.stale = false;
+    let count = trunc(u32, len(gpu.swapchain_images(r.dev, sc)));
+    if (count > POPOUT_IMAGES) { return false; }
+    while (o.rendered_count < count)
+    {
+        let (s, se) = gpu.create_binary(r.dev);
+        if (!popout_ok(r, se, "semaphore")) { return false; }
+        o.rendered[o.rendered_count] = s;
+        o.rendered_count += 1;
+    }
+    return true;
+}
+
+fn make_popout(o: *Popout, i: u32, w: *window.Window, r: *render.Renderer, size: u32x2) -> bool
+{
+    let (hwnd, opened) = window.open_satellite(w, i, size.x, size.y);
+    if (!opened) { return false; }
+    o.asked = size;
+    let (surface, e) = gpu.create_surface_win32(r.dev, w.instance, hwnd);
+    if (!popout_ok(r, e, "surface")) { return false; }
+    o.surface = surface;
+    if (!popout_swapchain(o, r)) { return false; }
+    let (canvas, made) = draw2d.create(
+        r.dev,
+        {
+            format = gpu.swapchain_format(r.dev, o.swapchain),
+            frames = data.FRAMES,
+            max_shapes = POPOUT_SHAPES,
+        },
+    );
+    if (!made) { return false; }
+    o.canvas = canvas;
+    for (s in 0..data.FRAMES)
+    {
+        let (cmd, ce) = gpu.create_command_buffer(r.dev);
+        let (sem, se) = gpu.create_binary(r.dev);
+        if (!popout_ok(r, ce, "command buffer") || !popout_ok(r, se, "semaphore")) { return false; }
+        o.cmds[s] = cmd;
+        o.acquired[s] = sem;
+    }
+    o.open = true;
+    return true;
+}
+
+fn frame_slot(r: *const render.Renderer) -> u32
+{
+    return trunc(u32, r.frame % u64(data.FRAMES));
+}
+
+fn corner(rect: f32x4) -> i32x2 { return i32x2(i32(rect.x), i32(rect.y)); }
+
+// After render.begin_frame (the frame slot is free), before ui.begin.
+fn popouts_begin(p: *Popouts, gui: *ui.Context, w: *window.Window, r: *render.Renderer)
+{
+    if (!p.on) { return; }
+    // Panels are placed from the main window's corner: when that moves, they stay on the screen.
+    let (origin, known) = window.origin(w);
+    var by = f32x2(0.0, 0.0);
+    if (known)
+    {
+        if (p.has_origin)
+        {
+            by = f32x2(f32(p.origin.x - origin.x), f32(p.origin.y - origin.y));
+        }
+        p.origin = origin;
+        p.has_origin = true;
+    }
+    for (i in u32(0)..ui.MAX_HOSTS)
+    {
+        let o = &p.list[i];
+        let h = &gui.hosts[i];
+        h.batch = null;
+        o.drawn = false;
+        let closing = window.satellite_closing(i);
+        if (ui.host_in_use(gui, i))
+        {
+            if (by.x != 0.0 || by.y != 0.0) { ui.host_move(gui, i, by); }
+            if (closing) { ui.host_close(gui, i); }
+            // Its title on no monitor (one was unplugged, or the layout is another desk's): back
+            // over the main window.
+            let wide = i32(h.rect.z - h.rect.x);
+            if (known
+                && !w.buttons[window.MOUSE_LEFT]
+                && !window.on_a_monitor(w, corner(h.rect), wide, 24))
+            {
+                ui.host_move(gui, i, f32x2(80.0, 80.0) - h.rect.xy);
+            }
+            if (known)
+            {
+                let (at, to) = window.work_area(w, corner(h.rect), wide, i32(h.rect.w - h.rect.y));
+                h.work = f32x4(f32(at.x), f32(at.y), f32(to.x), f32(to.y));
+            }
+            let size = u32x2(u32(h.rect.z - h.rect.x), u32(h.rect.w - h.rect.y));
+            if (o.open && (size.x != o.asked.x || size.y != o.asked.y))
+            {
+                o.asked = size;
+                o.stale = true;
+                window.place_satellite(w, i, corner(h.rect), size.x, size.y, false);
+            }
+        }
+        if (!o.open) { continue; }
+        if (o.stale)
+        {
+            if (!popout_ok(r, gpu.wait_idle(r.dev), "wait") || !popout_swapchain(o, r))
+            {
+                popouts_off(p, gui);
+                return;
+            }
+        }
+        h.batch = draw2d.begin(&o.canvas, frame_slot(r), o.size.x, o.size.y);
+        o.drawn = true;
+    }
+}
+
+// After ui.end. A window is shown from its first picture on, in the frame after it is made.
+fn popouts_end(p: *Popouts, gui: *ui.Context, w: *window.Window, r: *render.Renderer)
+{
+    for (i in u32(0)..ui.MAX_HOSTS)
+    {
+        if (!p.on || !ui.host_in_use(gui, i))
+        {
+            window.hide_satellite(w, i);
+            continue;
+        }
+        let o = &p.list[i];
+        let rect = gui.hosts[i].rect;
+        if (!o.open)
+        {
+            let size = u32x2(u32(rect.z - rect.x), u32(rect.w - rect.y));
+            if (!make_popout(o, i, w, r, size))
+            {
+                popouts_off(p, gui);
+                window.hide_satellite(w, i);
+                continue;
+            }
+        }
+        window.place_satellite(w, i, corner(rect), o.asked.x, o.asked.y, o.drawn);
+    }
+}
+
+// Draws and presents the windows with a panel in them. Before render.end_frame.
+fn popouts_submit(p: *Popouts, gui: *ui.Context, r: *render.Renderer)
+{
+    if (!p.on) { return; }
+    for (i in u32(0)..ui.MAX_HOSTS)
+    {
+        let o = &p.list[i];
+        if (o.drawn && ui.host_in_use(gui, i) && !draw_popout(o, r))
+        {
+            popouts_off(p, gui);
+            return;
+        }
+    }
+}
+
+fn draw_popout(o: *Popout, r: *render.Renderer) -> bool
+{
+    let dev = r.dev;
+    let s = frame_slot(r);
+    draw2d.finish(&o.canvas);
+    let (image, got) = gpu.acquire(dev, o.swapchain, o.acquired[s]);
+    if (got == gpu.Acquire.out_of_date)
+    {
+        o.stale = true;   // made again in the next frame
+        return true;
+    }
+    if (got != gpu.Acquire.ok && got != gpu.Acquire.suboptimal)
+    {
+        io.print("editor: a panel's window: acquire failed\n");
+        return false;
+    }
+    if (got == gpu.Acquire.suboptimal) { o.stale = true; }
+    let target = gpu.swapchain_images(dev, o.swapchain)[image];
+    let cmd = o.cmds[s];
+    if (!popout_ok(r, gpu.begin(dev, cmd, .once), "begin")) { return false; }
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            {
+                image = target,
+                src_stages = { color_output = 1, .. },
+                dst_stages = { color_output = 1, .. },
+                dst_access = { color_read = 1, color_write = 1, .. },
+                old_layout = .discard,
+                new_layout = .target,
+                ..
+            },
+        ],
+    );
+    let colors: [1]gpu.Attachment = [{ image = target, clear = f32x4(0.0, 0.0, 0.0, 1.0), .. }];
+    gpu.begin_rendering(dev, cmd, { width = o.size.x, height = o.size.y, colors = colors[..], .. });
+    gpu.set_viewport(dev, cmd, { width = f32(o.size.x), height = f32(o.size.y), .. });
+    gpu.set_scissor(dev, cmd, 0, 0, o.size.x, o.size.y);
+    draw2d.record(&o.canvas, cmd, s);
+    gpu.end_rendering(dev, cmd);
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            {
+                image = target,
+                src_stages = { color_output = 1, .. },
+                src_access = { color_write = 1, .. },
+                old_layout = .target,
+                new_layout = .present,
+                ..
+            },
+        ],
+    );
+    if (!popout_ok(r, gpu.end(dev, cmd), "end")) { return false; }
+    let waits: [1]gpu.Wait = [{ semaphore = o.acquired[s], stages = { color_output = 1, .. } }];
+    let signals: [1]gpu.Signal = [{ semaphore = o.rendered[image] }];
+    if (!popout_ok(r, gpu.submit(dev, cmd, waits[..], signals[..]), "submit")) { return false; }
+    let shown = gpu.present(dev, o.swapchain, image, o.rendered[image]);
+    if (shown == gpu.Acquire.failed) { return false; }
+    if (shown != gpu.Acquire.ok) { o.stale = true; }
+    return true;
+}

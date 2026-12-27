@@ -100,6 +100,10 @@ window.set_cursor(&w, ui.cursor(&gui));                 // resize arrows over th
   the whole, the panel's own width). The one under the mouse shows a
   translucent preview of where the panel would go; letting go there docks it
   (at the next `dock_space`), anywhere else leaves it floating.
+- **Real windows**: with `gui.hosting` set, a floating panel is drawn into a window that
+  the program makes for it (`gui.hosts`, `hosts.lane`), so it can leave the main one;
+  while it is dragged over the dock space it is drawn in the main window, under the
+  targets. `editor/popouts.lane` makes the windows. Without it panels float inside.
 - **Closing**: a closed panel's `begin_dock_panel` returns false.
   `dock_is_open`, `dock_open` (back where it was: floating, its old leaf, or
   else beside the document) and `dock_close` are what a Window menu needs.

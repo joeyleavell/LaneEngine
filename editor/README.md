@@ -71,11 +71,10 @@ right, with a splitter between them (its place is kept with the layout):
   All the entities using a `.lmat` share its GPU row, so an edit shows on all
   of them at once;
 - **double-click a scene** to open it (asking to save the current one when it
-  has unsaved changes); double-click another asset to open the larger Viewer
-  tab beside the Inspector.
+  has unsaved changes); double-click another asset to show it in Details.
 
-**Viewers** (`editor/viewers`), the same widget in Details and in the Viewer
-tab, drawn from `eng.assetdb`'s live preview:
+**Viewers** (`editor/viewers`), the preview at the top of Details. It grows with the panel: for
+a large view make Details larger, or drag its tab out to a window of its own. Drawn from `eng.assetdb`'s live preview:
 - **model:** orbit (drag; wheel zooms), lit, normals or wireframe, its meshes
   and their LODs, the materials it uses;
 - **texture:** zoom about the cursor and pan, mip level, channel (RGBA, R, G,
@@ -170,8 +169,10 @@ delete, the gizmo, drops and the Inspector (`--play` starts in play mode). Start
 with --light for the light theme. The panels dock around the
 3D viewport (`eng.ui`'s dock space): at first Hierarchy over View & Stats on the left
 Content and Details under the viewport, and Inspector
-(with Render Settings and the Viewer behind it) on the right. Drag the edges between them (double-click one to put it
-back), drag tabs to reorder them or out to float them, and drag a floating panel onto
+(with Render Settings behind it) on the right. Drag the edges between them (double-click one to put it
+back), and drag tabs to reorder them. A tab dragged out becomes a window of its own, which can
+go anywhere, on another monitor too (`popouts.lane`; six at most, more float inside the editor).
+Resize it by its bottom right corner. Drag it by its title over the editor's window and onto
 the targets that appear to dock it as a tab or beside a panel. The toolbar's Window
 menu opens closed panels and resets the layout. In a project the layout is
 kept in the project's `editor.layout` file (`.cache\editor_layout.txt`);
@@ -349,7 +350,7 @@ duplicate or delete is one undo step.
 | `Delete` | Delete selection |
 | `Ctrl + S` | Save current `.lscene` |
 | `LMB` drag (Assets grid) | Drag a model into the viewport, or a material onto an entity |
-| Double-click (Assets grid) | Open a scene; open the Viewer tab for any other asset |
+| Double-click (Assets grid) | Open a scene; show any other asset in Details |
 | `LMB` drag / wheel (a viewer) | Orbit a model or a material's shape / zoom; pan / zoom a texture |
 | `Esc` | Clear selection (or exit when nothing is selected) |
 
@@ -421,7 +422,8 @@ duplicate or delete is one undo step.
 - `panel_rendering.lane`: the Inspector's Rendering section: the mesh, the material picker, where a material is kept and who uses it, Make Unique, Save as Asset, and a scene material's constants (`change_mesh`, `make_material_unique`, `save_material_asset`).
 - `panel_stats.lane`: FPS, CPU/GUI/GPU pass timings (`render.pass_ns`), `DrawStats`, and culling toggles.
 - `workspace.lane`: the open project and its asset database (`Assets`), opening a project, scene assets loaded from the database's cache, `.lmat` materials bound to shared rows, drop handling (`ground_point`, `place_spawned`, `assign_file_material`) and hot reload (`follow_changes`).
-- `panel_assets.lane`: the Content, Details and Viewer panels, the drag ghost and the save prompt.
+- `popouts.lane`: the windows of panels dragged out of the editor's.
+- `panel_assets.lane`: the Content and Details panels, the drag ghost and the save prompt.
 - `viewers/viewers.lane`: the viewer widget for each kind (`editor.viewers`); `viewers/effect.lane`: the effect editor.
 - `dialogs.lane`: the Windows open and save dialogs.
 - `tests.lane`, `tests_lights.lane`: `lane test editor`.
