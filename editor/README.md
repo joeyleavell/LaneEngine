@@ -279,14 +279,14 @@ any number of corners, a color a face. The asset database bakes them to `.lasset
 `.glb`, so games and scenes use them like any other model.
 
 The **Modeling** window is a real window of its own, to put on any monitor. **New > Model** in
-Content makes a box in that folder and opens it; **Add > Model** makes one in `assets/models` and puts it
+Content makes an empty model in that folder, asks for its name and opens it, to add shapes to; **Add > Model** makes a box in `assets/models` and puts it
 in the scene too. **Starting Shape**, on the right until the first change, makes it a cylinder, sphere or plane.
 **Tab** opens the selected one, a double-click in Content opens any `.lmodel`, and the window has
 **New Model** and **Open Model** too. The scene shows the file: it follows when the model is saved, by
 Ctrl+S, closing the window, opening another model, Play or quitting.
 
 - The bar: save, undo and redo (the window's own steps, not the scene's), **Points / Edges / Faces**
-  (1, 2, 3), **See Through** (Alt+Z), **Snap** (Shift+Tab), **Along Face** (N), **Frame** (Home; `.` frames the selection, which the camera then orbits),
+  (1, 2, 3), **See Through** (Alt+Z), **Wireframe** (Shift+Z: every edge and no faces), **Snap** (Shift+Tab), **Along Face** (N), **Frame** (Home; `.` frames the selection, which the camera then orbits),
   **Place in Scene**.
 - The keys are Blender's. **G / R / S** move, turn and scale with the mouse, no button held: X, Y or Z
   keeps to an axis (again: the face's own), Shift+X, Y or Z to the other two, Ctrl goes in steps. A
@@ -304,8 +304,8 @@ Ctrl+S, closing the window, opening another model, Play or quitting.
   as in the scene view. Space goes from the move handles to rotate to scale.
 
 **A model can have several objects**, up to 64, listed under **Objects** on the right. One is worked on; a
-click on another, in the list or the view, changes to it. **Add** puts a box beside them, with the same
-choice of starting shape. Duplicate, delete, **Separate** (the selected faces as an object) and, in a row's
+click on another, in the list or the view, changes to it. **Add** (Shift+A) puts a box, cylinder,
+sphere or plane beside them, selected. Duplicate, delete, **Separate** (the selected faces as an object) and, in a row's
 menu, **Join**. The eye hides one in this window only. Each has its own mirror; roughness and metalness
 are the model's. To the engine it stays one model: one asset, one entity. Files with more than one object
 say `"lane_model": 2`, which older editors refuse rather than lose objects.
