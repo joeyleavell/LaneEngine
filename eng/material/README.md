@@ -55,6 +55,47 @@ A texture parameter is always a valid texture (the host fills a zero image with 
 inside a varying `if` is sampled on every lane on the GPU, so the handle must be valid on the
 lanes that do not take the branch too (eng/render's README, Materials and textures).
 
+## Layers
+
+A generated surface can take other materials of the project as parameters and blend them its own way. A `material.Layer` field is
+picked in the editor like a texture, and its file is a `.lmat` of Standard Surface. The shade function then takes the
+material table as a third argument, which the generator notices:
+
+```lane
+// @material(surface, "Mossy")
+pub struct Mossy
+{
+    rock: material.Layer,
+    moss: material.Layer,
+}
+
+pub spmd fn shade_Mossy(
+    s: varying material.SurfaceInput,
+    p: varying Mossy,
+    materials: uniform []const data.Material,
+) -> varying material.SurfaceOutput
+{
+    let rock = deferred.sample_sides(materials, p.rock, s);
+    let moss = deferred.sample_above(materials, p.moss, s);
+    return material.height_blend(rock, moss, material.facing_up(s.normal, 0.4, 0.8), 0.15);
+}
+```
+
+| Function | |
+|---|---|
+| `deferred.sample_material(materials, layer, s)` | The layer's color, normal, roughness and so on, by the mesh's UVs |
+| `deferred.sample_material_at(..., uv)` | The same by other UVs |
+| `deferred.sample_sides`, `sample_above` | By place in the world: from three sides, or once from above |
+| `material.blend(a, b, share)` | a, and b over a share of it |
+| `material.height_blend(a, b, mask, soft)` | b fills the low places of a first. A material's height is the alpha of its color texture |
+| `material.height_share`, `facing_up` | The share alone; a mask by how much a normal points up |
+
+The mask is any number from 0 to 1 that the shader comes up with. The blending is all in the G-buffer pass: lighting sees one
+surface. A definition has at most four textures and layers together. What only a material's row says (coat, fuzz, scatter,
+specular, creases) does not come through a layer; its detail maps do. A layer that is itself of a custom surface, or none, is
+plain white. Reflections, rays and the voxels' light take the first layer's color, roughness and metalness.
+[Layered.lane](../../samples/surfaces/src/shaders/Layered.lane) is one to copy.
+
 ## Generated surface tables
 
 `material.table_surface` registers a generated stage. The draw's first instance selects

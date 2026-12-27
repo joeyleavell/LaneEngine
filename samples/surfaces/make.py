@@ -3,7 +3,7 @@
 A row for each thing Standard Surface can do, five balls from little to much. To add one, add it to LEFT or RIGHT.
 """
 import json, math, os, random, struct
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STEPS = 5
@@ -71,6 +71,10 @@ RIGHT = [
         (f"{k + 1}", {"base": (1, 1, 1), "roughness": 0.9, "label": "assets/textures/rock.png",
                       "bumps": "assets/textures/rock_n.png", "rock": k,
                       **({"triplanar": 0.3, "repeat": 1.5} if k else {})}) for k in range(5)]),
+    # (the project's own shader, src/shaders/Layered.lane)
+    ("Layers", "moss on rock, 0 to 1", [
+        (f"{c}", {"base": (1, 1, 1), "rock": (1, 2, 3, 1, 4)[k], "layered": {"cover": c}})
+        for k, c in enumerate((0.0, 0.2, 0.35, 0.5, 1.0))]),
     ("Scatter color", "none skin wax jade marble", [
         (n, {"base": b, "roughness": 0.35, "bumps": "assets/textures/rock_n.png",
              **({"scatter": 50.0, "scatter_color": c} if c else {})})
@@ -102,6 +106,9 @@ def lmat(m):
         "scatter": m.get("scatter", 0.0),
         "frost": m.get("frost", 0.0),
     }
+    if "layered" in m:
+        out["surface"] = {"material": "Layered", "values": m["layered"], "textures": {
+            "under": "assets/materials/one_rock_texture_2.lmat", "over": "assets/materials/moss.lmat"}}
     if "scatter_color" in m:
         out["scatter_color"] = m["scatter_color"]
     if "triplanar" in m:
@@ -186,8 +193,17 @@ def rock_pictures(to):
     high = repeating(5, 512, ((5, 0.9), (11, 0.45), (23, 0.4), (60, 0.3), (128, 0.25)))
     ramps = [[round(a + (b - a) * max(0, min(1, (v - 70) / 120))) for v in range(256)]
              for a, b in ((58, 158), (54, 146), (50, 128))]
-    Image.merge("RGB", [high.point(r) for r in ramps]).save(f"{to}/rock.png")
+    # (its height in the alpha, for shaders that blend it with another)
+    Image.merge("RGBA", [high.point(r) for r in ramps] + [ImageOps.autocontrast(high)]).save(f"{to}/rock.png")
     bumps(high, 0.25).save(f"{to}/rock_n.png")
+
+
+def moss_pictures(to):
+    high = repeating(8, 512, ((9, 0.8), (40, 0.5), (90, 0.5), (170, 0.45)))
+    ramps = [[round(a + (b - a) * max(0, min(1, (v - 70) / 120))) for v in range(256)]
+             for a, b in ((38, 116), (56, 138), (16, 44))]
+    Image.merge("RGBA", [high.point(r) for r in ramps] + [ImageOps.autocontrast(high)]).save(f"{to}/moss.png")
+    bumps(high, 0.35).save(f"{to}/moss_n.png")
 
 
 def rock(path, seed, size):
@@ -335,6 +351,7 @@ def main():
     floor = material("Floor", {"base": (0.22, 0.22, 0.23), "roughness": 0.9})
     step = material("Step", {"base": (0.32, 0.32, 0.33), "roughness": 0.85})
     rock_pictures(f"{HERE}/assets/textures")
+    moss_pictures(f"{HERE}/assets/textures")
     detail_pictures(f"{HERE}/assets/textures")
     decal_pictures(f"{HERE}/assets/textures")
     rocks = []
@@ -343,6 +360,8 @@ def main():
         rock(f"{HERE}/{path}", max(k, 1), half)   # (the first two are the same)
         assets.append({"kind": "model", "path": path, "bounds": [0, 0, 0, max(half) * 1.8]})
         rocks.append((2 + k, half[1], {"asset": len(assets) - 1, "asset_mesh": 0, "bounds": [0, 0, 0, max(half) * 1.8]}))
+    material("Moss", {"base": (1, 1, 1), "roughness": 0.95, "label": "assets/textures/moss.png",
+                      "bumps": "assets/textures/moss_n.png"})
     decals = {n: material(f"Decal {n}", {**m, "label": f"assets/textures/decal_{n}.png"}) for n, m in DECALS.items()}
     size = 64
     squares = Image.new("RGB", (size, size), (190, 190, 190))
