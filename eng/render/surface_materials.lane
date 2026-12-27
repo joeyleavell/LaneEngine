@@ -17,7 +17,11 @@ pub struct SurfaceState
     // are written; each bucket's key is slot * 2 + coverage.
     view_bucket_keys: [data.MAX_BUCKETS]u8,
     view_bucket_count: u32,
-    key_bucket: [65]u8,   // 0xFF: none yet
+    key_bucket: [KEYS]u8,   // 0xFF: none yet
+    // Standard Surface with its maps from three sides (triplanar_pipeline), by coverage; made when
+    // first drawn
+    triplanar: [2]gpu.Pipeline,
+    triplanar_failed: bool,
     // a material library's surface stages, by slot: back faces culled, and not (masked)
     surface_opaque: [32]gpu.Pipeline,
     surface_masked: [32]gpu.Pipeline,
@@ -36,12 +40,14 @@ pub struct SurfaceState
 // Keys 0..63 are surface slots times two plus coverage. Standard
 // transparency gets its own forward pass, independent of coverage.
 const GLASS_KEY: u32 = 64;
+const SIDES_KEY: u32 = 66;   // data.finish_triplanar's, plus coverage
+const KEYS: u32 = 68;
 
 fn reset_view_buckets(r: *Renderer)
 {
     for (i in 0..data.MAX_MATERIALS) { r.surf.rows[i].row.flags = 0; }
     invalidate_tables(r);
-    for (k in 0..65) { r.surf.key_bucket[k] = 0xFF; }
+    for (k in 0..KEYS) { r.surf.key_bucket[k] = 0xFF; }
     // Standard Surface's opaque bucket is always 0
     r.surf.key_bucket[0] = 0;
     r.surf.view_bucket_keys[0] = 0;
@@ -54,11 +60,9 @@ fn assign_bucket(r: *Renderer, m: *data.Material)
 {
     let row = slice(m, 1)[0];
     let slot = data.surface_slot(row);
-    let key = select(
-        (u32(row.flags) & data.TRANSPARENT) != 0,
-        GLASS_KEY,
-        slot * 2 + select(data.is_masked(row), u32(1), u32(0)),
-    );
+    var key = slot * 2 + select(data.is_masked(row), u32(1), u32(0));
+    if ((u32(row.flags) & data.TRANSPARENT) != 0) { key = GLASS_KEY; }
+    if (data.is_triplanar(row)) { key = SIDES_KEY + (key & 1); }
     var b = u32(r.surf.key_bucket[key]);
     if (b == 0xFF)
     {
@@ -87,10 +91,31 @@ fn view_bucket_pipeline(r: *Renderer, b: u32) -> gpu.Pipeline
     let key = u32(r.surf.view_bucket_keys[b]);
     // Opaque fallback for debug views, unsupported GPUs and allocation failures.
     if (key == GLASS_KEY) { return r.gbuffer_masked; }
+    if (key >= SIDES_KEY) { return triplanar_pipeline(r, key - SIDES_KEY); }
     let slot = key / 2;
     let masked = (key & 1) != 0;
     if (slot == 0) { return select(masked, r.gbuffer_masked, r.gbuffer); }
     return select(masked, r.surf.surface_masked[slot], r.surf.surface_opaque[slot]);
+}
+
+// Where their stage cannot be made, such surfaces take their maps by their UVs.
+fn triplanar_pipeline(r: *Renderer, coverage: u32) -> gpu.Pipeline
+{
+    let s = r.surf;
+    if (s.triplanar[0].handle == 0 && !s.triplanar_failed)
+    {
+        let (made, good) = surface_pipelines(
+            r,
+            gpu.spirv(deferred.triplanar_vs),
+            gpu.stage_info(deferred.triplanar_vs).name,
+            gpu.spirv(deferred.triplanar_fs),
+            gpu.stage_info(deferred.triplanar_fs).name,
+        );
+        s.triplanar_failed = !good;
+        if (good) { s.triplanar = made; }
+    }
+    if (s.triplanar_failed) { return select(coverage != 0, r.gbuffer_masked, r.gbuffer); }
+    return s.triplanar[coverage];
 }
 
 // Surface slot `slot`'s G-buffer stage from a material library (its SPIR-V and entry
@@ -100,22 +125,44 @@ fn view_bucket_pipeline(r: *Renderer, b: u32) -> gpu.Pipeline
 pub fn set_surface_stage(r: *Renderer, slot: u32, code: []const u32, entry: []const u8) -> bool
 {
     if (slot == 0 || slot >= 32) { return false; }
+    let (made, good) = surface_pipelines(
+        r,
+        gpu.spirv(deferred.gbuffer_vs),
+        gpu.stage_info(deferred.gbuffer_vs).name,
+        code,
+        entry,
+    );
+    if (!good) { return false; }
+    retire_pipeline(r, r.surf.surface_opaque[slot]);
+    retire_pipeline(r, r.surf.surface_masked[slot]);
+    r.surf.strides[slot] = 0;
+    r.surf.surface_opaque[slot] = made[0];
+    r.surf.surface_masked[slot] = made[1];
+    return true;
+}
+
+// A pair of G-buffer pipelines: back faces culled, and not.
+fn surface_pipelines(
+    r: *Renderer,
+    vs: []const u32,
+    vs_entry: []const u8,
+    code: []const u32,
+    entry: []const u8,
+) -> ([2]gpu.Pipeline, bool)
+{
     let targets: [4]gpu.ColorTarget = [
         { format = ALBEDO_FORMAT, .. },
         { format = NORMAL_FORMAT, .. },
         { format = MATERIAL_FORMAT, .. },
         { format = gpu.Format.rg16_float, .. },
     ];
-    var made: [2]gpu.Pipeline = undefined;
+    var made: [2]gpu.Pipeline = [{ handle = 0 }, { handle = 0 }];
     for (k in 0..2)
     {
         let (p, e) = gpu.create_graphics_pipeline(
             r.dev,
             {
-                vs = {
-                    code = gpu.spirv(deferred.gbuffer_vs),
-                    entry = gpu.stage_info(deferred.gbuffer_vs).name,
-                },
+                vs = { code = vs, entry = vs_entry },
                 fs = { code = code, entry = entry },
                 colors = targets[..],
                 cull = select(k == 0, gpu.Cull.back, gpu.Cull.none),
@@ -131,16 +178,11 @@ pub fn set_surface_stage(r: *Renderer, slot: u32, code: []const u32, entry: []co
         if (!ok(r.dev, e, "surface material"))
         {
             if (k == 1) { gpu.destroy_pipeline(r.dev, made[0]); }
-            return false;
+            return (made, false);
         }
         made[k] = p;
     }
-    retire_pipeline(r, r.surf.surface_opaque[slot]);
-    retire_pipeline(r, r.surf.surface_masked[slot]);
-    r.surf.strides[slot] = 0;
-    r.surf.surface_opaque[slot] = made[0];
-    r.surf.surface_masked[slot] = made[1];
-    return true;
+    return (made, true);
 }
 
 pub fn clear_surface_stages(r: *Renderer)
