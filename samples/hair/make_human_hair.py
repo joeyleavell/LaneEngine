@@ -90,6 +90,11 @@ def hung(head, bust, guides):
     return out
 
 
+def over_face(guide):
+    """Whether a guide (on the human head) hangs before the forehead or the eyes."""
+    return any(p.y < -0.058 and p.z < 0.035 and abs(p.x) < 0.066 for p in guide)
+
+
 def standing(head, bust, guides):
     """How far the hair is from what it lies on, in millimeters: the middle of all, and nine tenths are within."""
     far = sorted(min((t.find_nearest(q)[0] - q).length for t in (head, bust)) * 1000 for g in guides for q in g[3:])
@@ -124,6 +129,10 @@ def main():
             print("as combed", standing(at_head, at_bust, grown))
             grown = hung(at_head, at_bust, grown)
             print("as it hangs", standing(at_head, at_bust, grown))
+            # (hair there goes with the guides beside them)
+            many, back = len(grown), fit.inverted()
+            grown = [g for g in grown if not over_face([back @ q for q in g])]
+            print("over the face", many - len(grown))
         guides = make.lines("Guides " + name, grown)
         for o in (scalp, guides):
             o.data.transform(fit.inverted())

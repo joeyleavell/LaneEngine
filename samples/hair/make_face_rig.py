@@ -61,13 +61,50 @@ class Opening:
         found = [(i, e) for i, e in found if e]
         self.xs = [EYE.x + i * 0.25 * MM for i, _ in found]
         # (past what is seen of the ball: the pink corner by the nose, and the skin where the lids meet)
-        self.ends = (self.xs[0] - 3.6 * MM, self.xs[-1] + 2.4 * MM)
+        self.ends = (self.xs[0] - 3.6 * MM, self.xs[-1] + 2.4 * MM)   # (pocket finds the first)
         edges = []
         for k, way in ((0, -1), (1, 1)):
             z = smoothed([e[k] for _, e in found])
             edges.append(smoothed([edge_angle(tree, x, h, way) for x, h in zip(self.xs, z)]))
         self.low, self.high = edges
+        self.pocket(tree)
         print("OPEN", max(h - l for l, h in zip(self.low, self.high)))
+
+    def pocket(self, tree):
+        """Goes on toward the nose, where no ball is seen: the pink corner lies in a pocket, and the lids
+        go around it, lower than by the ball."""
+        def rim(x):
+            row = [(seen(tree, x, z * 0.05 * MM)[0], z * 0.05 * MM) for z in range(-640, -470)]
+            row = [(p.y, z) for p, z in row if p]
+            inside = [k for k, (_, z) in enumerate(row) if -30 * MM < z < -25.5 * MM]
+            k = max(inside, key=lambda k: row[k][0])
+            deep = row[k][0]
+            if deep + 84.35 * MM < 0.35 * MM:
+                return None
+            out = []
+            for way in (-1, 1):
+                j = k
+                while 0 < j < len(row) - 1 and row[j][0] > deep - 0.75 * (deep + 84.35 * MM):
+                    j += way
+                out.append(up_angle(*row[j]) + way)
+            return out
+
+        step, first = 0.25 * MM, self.xs[0]
+        # (over the first of the ball the one goes over into the other)
+        low, high = rim(first - step)
+        for k in range(10):
+            self.low[k] = min(self.low[k], low + (self.low[10] - low) * k / 10)
+            self.high[k] = max(self.high[k], high + (self.high[10] - high) * k / 10)
+        k = 1
+        while (found := rim(first - k * step)) and k < 24:
+            self.xs.insert(0, first - k * step)
+            self.low.insert(0, found[0])
+            self.high.insert(0, found[1])
+            k += 1
+        self.low, self.high = smoothed(self.low), smoothed(self.high)
+        self.ends = (self.xs[0] - 0.8 * MM, self.ends[1])
+        for x, l, h in list(zip(self.xs, self.low, self.high))[:30:2]:
+            print("POCKET", round(x / MM, 2), round(l, 1), round(h, 1))
 
     def at(self, x):
         """The lower edge, the upper one, and how much of the way they go to shut."""
