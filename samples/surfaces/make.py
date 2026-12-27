@@ -47,6 +47,7 @@ LEFT = [
     ("Decals", "dirt crack sign puddle gold", [
         (n, {"base": CREAM, "roughness": 0.6, "decal": n.lower()})
         for n in ("Dirt", "Crack", "Sign", "Puddle", "Gold")]),
+    ("Detail maps", "0 to 2", ramp("detail", 0.0, 2.0, (1.0, 1.0, 1.0), bricks=True, tiling=6)),
 ]
 RIGHT = [
     ("Fuzz", "0 to 1", ramp("fuzz", 0.0, 1.0, BLUE, roughness=0.8, fuzz_color=(0.5, 0.65, 1.0))),
@@ -63,6 +64,7 @@ RIGHT = [
                                              thickness=2 * RADIUS)),
     ("Emission", "0 to 20000 nits", ramp("nits", 0.0, 20000.0, (0.02, 0.02, 0.02), roughness=0.5)),
     ("Decal opacity", "0 to 1", ramp("decal_opacity", 0.0, 1.0, RED, roughness=0.3, decal="dirt")),
+    ("Detail tiling", "1 to 21", ramp("tiling", 1.0, 21.0, CREAM, roughness=0.55, detail=1.0)),
 ]
 # A decal's material: its picture has the shape in its alpha
 DECALS = {
@@ -88,6 +90,10 @@ def lmat(m):
         "scatter": m.get("scatter", 0.0),
         "frost": m.get("frost", 0.0),
     }
+    if "detail" in m:
+        out["detail"] = {"tiling": m["tiling"],
+                         "color": {"texture": "assets/textures/grit.png", "strength": m["detail"]},
+                         "normal": {"texture": "assets/textures/grit_n.png", "strength": m["detail"]}}
     if "diffuse_roughness" in m:
         out["diffuse_roughness"] = m["diffuse_roughness"]
     if "fuzz" in m:
@@ -137,6 +143,29 @@ def noise(seed, cells, size=512):
     return out
 
 
+def bumps(high, by):
+    """The normal map of heights, which repeat."""
+    def slope(ax, ay):
+        return ImageChops.subtract(ImageChops.offset(high, ax, ay), ImageChops.offset(high, -ax, -ay), by, 128)
+    return Image.merge("RGB", (slope(1, 0), slope(0, -1), Image.new("L", high.size, 255)))
+
+
+def detail_pictures(to):
+    """Pits and grains around middle gray, which repeat."""
+    size, rand = 256, random.Random(21)
+    high = Image.new("L", (size, size), 128)
+    for n, much in ((16, 0.5), (32, 0.5), (64, 0.4)):
+        cells = Image.frombytes("L", (n, n), bytes(rand.randrange(256) for _ in range(n * n)))
+        wide = Image.new("L", (3 * n, 3 * n))
+        for x in range(3):
+            for y in range(3):
+                wide.paste(cells, (x * n, y * n))
+        layer = wide.resize((3 * size, 3 * size), Image.BICUBIC).crop((size, size, 2 * size, 2 * size))
+        high = Image.blend(high, layer, much)
+    high.point(lambda v: max(0, min(255, round(128 + (v - 128) * 0.9)))).convert("RGB").save(f"{to}/grit.png")
+    bumps(high, 0.35).save(f"{to}/grit_n.png")
+
+
 def decal_pictures(to):
     size = 512
     # how far inside the picture: 255 at its middle, 0 by its edge
@@ -174,12 +203,7 @@ def decal_pictures(to):
         walk(size / 2, size / 2, i * 2 * math.pi / 5 + rand.uniform(-0.3, 0.3), 11, 14)
     soft = deep.filter(ImageFilter.GaussianBlur(3))
     save("crack", (22, 19, 17), ImageChops.lighter(deep.filter(ImageFilter.GaussianBlur(1)), soft))
-    high = ImageChops.invert(soft)
-    Image.merge("RGB", (
-        ImageChops.subtract(ImageChops.offset(high, 1, 0), ImageChops.offset(high, -1, 0), 0.6, 128),
-        ImageChops.subtract(ImageChops.offset(high, 0, -1), ImageChops.offset(high, 0, 1), 0.6, 128),
-        Image.new("L", (size, size), 255),
-    )).save(f"{to}/decal_crack_n.png")
+    bumps(ImageChops.invert(soft), 0.6).save(f"{to}/decal_crack_n.png")
 
     # A sign, with letters: a mirrored or upside down one shows
     shape = Image.new("L", (size, size), 0)
@@ -222,6 +246,7 @@ def main():
 
     floor = material("Floor", {"base": (0.22, 0.22, 0.23), "roughness": 0.9})
     step = material("Step", {"base": (0.32, 0.32, 0.33), "roughness": 0.85})
+    detail_pictures(f"{HERE}/assets/textures")
     decal_pictures(f"{HERE}/assets/textures")
     decals = {n: material(f"Decal {n}", {**m, "label": f"assets/textures/decal_{n}.png"}) for n, m in DECALS.items()}
     size = 64
