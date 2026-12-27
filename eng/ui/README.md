@@ -194,7 +194,8 @@ driven by the mouse frame by frame (`lane test eng/ui`).
     (same control with up to six decimal places), `input_text(buf, *length)`, and the vector and
     colour rows (see Value fields);
   - display: `progress`, `plot` (a line of values over a grid);
-  - sections: `header` (a collapsible section, open or shut at first).
+  - sections: `header` (a collapsible section, open or shut at first); `fold_buttons`
+    expands or collapses all of a panel's.
   - grids: `image_tile(label, texture, uv, w, caption, detail, selected)`, a
     square picture (a draw2d texture and a uv rectangle) over a caption and a
     dim second line, text cut with "..."; `content_width` and `tile_height`
