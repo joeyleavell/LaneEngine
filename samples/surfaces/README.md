@@ -24,6 +24,7 @@ Select a row in the scene tree and press F to go to it.
 | Decals: dirt, a crack, a sign, a puddle, gold leaf | How opaque a decal is |
 | Detail maps: grit over bricks, more and more | How finely it is tiled |
 | Triplanar bricks, sharper to softer between sides | One rock texture: by a shape's UVs, then triplanar on four shapes |
+| Depth: one cobble texture, flat to deep (and the strip of floor in front) | |
 | | Layers: more and more moss on rock, by the project's own shader ([Layered](src/shaders/Layered.lane)) |
 | | Painted: the same moss on five rocks, only where their vertex colors are red |
 | | Scatter color: none, skin, wax, jade, marble |

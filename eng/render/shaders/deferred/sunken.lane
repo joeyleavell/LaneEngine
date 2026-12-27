@@ -1,0 +1,196 @@
+// The G-buffer stage of surfaces with depth (data.finish_depth; parallax occlusion mapping): the
+// pixel's ray goes on through the surface until it meets the heights in the base color map's alpha,
+// and every map is read there. The triangles stay where they are, and so do their outlines, their
+// depth and the shadows on them. Those draws have buckets of their own, so that no other pays.
+
+import eng.render.data;
+import eng.material;
+
+const MOST_STEPS: f32 = 40.0;
+
+pub fragment sunken_fs(
+    frame: *const data.FrameHeader,
+    positions: []const u32x2,
+    attrs: []const data.VertexAttr,
+    meshes: []const data.Mesh,
+    objects: []const data.Object,
+    materials: []const data.Material,
+    draw: u32,
+    input: GVaryings,
+) -> GTargets
+{
+    let m = gather(materials, input.material & 0x7FFFFFFF);
+    let n = normalize(select(front_facing, input.normal, -input.normal));
+    let met = sink(m, input, n, normalize(frame.view.camera_pos.xyz - input.world));
+    var o = standard_at(m, input, n, met);
+    // (less light from around gets down there)
+    o.occlusion *= 1.0 - 0.7 * met.deep * min(data.depth_of(m) * 20.0, 1.0);
+    if (data.coated(m)) { o.roughness = f32((m.finish.coat >> 8) & 255) / 255.0; }   // (surface)
+    return kind_targets(frame, input, o, u32(0), f32x4(0.0));
+}
+
+// Where a ray meets the heights: the mesh's UV there, how far down it is, 0 to 1, and the level of
+// detail for a texture the base color map's size.
+struct Met
+{
+    uv: f32x2,
+    deep: f32,
+    level: f32,
+}
+
+spmd fn sink(
+    m: varying data.Material,
+    input: varying GVaryings,
+    n: varying f32x3,
+    view: varying f32x3,
+) -> varying Met
+{
+    let high = bitcast(tex2d<f32x4>, u32(m.base_color_map));
+    let smp = bitcast(sampler, u32(m.params.sampler));
+    let place = m.surface.base_uv;
+    // How the UVs change over the surface: along these, by 1 in 1 / their length
+    let dpx = ddx(input.world);
+    let dpy = ddy(input.world);
+    let px = cross(dpy, n);
+    let py = cross(n, dpx);
+    let area = dot(dpx, px);
+    let ok = abs(area) > 1.0e-20;
+    let inv = select(ok, 1.0 / select(ok, area, 1.0), 0.0);
+    let du = (px * ddx(input.uv.x) + py * ddy(input.uv.x)) * inv;
+    let dv = (px * ddx(input.uv.y) + py * ddy(input.uv.y)) * inv;
+    // Its depth is a share of a repeat of the map
+    let tiles = data.mapped_uv(place, input.uv);
+    let tx = ddx(tiles);
+    let ty = ddy(tiles);
+    let repeats = sqrt(abs(tx.x * ty.y - tx.y * ty.x) * abs(inv));
+    let texels = f32(data.height_size(m));
+    let level = max(
+        0.5 * log_two(max(abs(tx.x * ty.y - tx.y * ty.x), 1.0e-20)) + log_two(texels),
+        0.0,
+    );
+    // The way the ray goes over the surface on its way down (at a glance no farther than that)
+    let facing = max(dot(view, n), 0.12);
+    let deep = select(repeats > 1.0e-6, data.depth_of(m) / max(repeats, 1.0e-6), 0.0);
+    let along = (n * dot(view, n) - view) * (deep / facing);
+    let way = f32x2(dot(du, along), dot(dv, along));
+    // A step a texel, as large as they are from here
+    let from = data.mapped_uv(place, input.uv);
+    let to = data.mapped_uv(place, input.uv + way);
+    let far = length(to - from) * texels / exp(level * 0.6931472);
+    let steps = clamp(ceil(far), 4.0, MOST_STEPS);
+    var t: varying f32 = 0.0;
+    if (far > 0.5)
+    {
+        var above: varying f32 = 1.0 - sample_lod(high, smp, from, level).w;
+        var before: varying f32 = above;
+        var k: varying f32 = 0.0;
+        while (k < steps && above > 0.0)
+        {
+            k += 1.0;
+            before = above;
+            t = k / steps;
+            above = 1.0 - sample_lod(high, smp, from + (to - from) * t, level).w - t;
+        }
+        // Between the last two, then once more by what is there
+        if (k > 0.0)
+        {
+            var lo: varying f32 = (k - 1.0) / steps;
+            var hi: varying f32 = t;
+            let mid = lo + (hi - lo) * before / max(before - above, 1.0e-6);
+            let at = 1.0 - sample_lod(high, smp, from + (to - from) * mid, level).w - mid;
+            let first = at > 0.0;
+            let a = select(first, at, before);
+            let b = select(first, above, at);
+            lo = select(first, mid, lo);
+            hi = select(first, hi, mid);
+            t = lo + (hi - lo) * a / max(a - b, 1.0e-6);
+        }
+    }
+    return { uv = input.uv + way * t, deep = t, level = level };
+}
+
+// One map at a place the ray met. Where the ones of the pixels next to it are far off, behind an
+// edge, what they say of its size is wrong: the surface's own then.
+spmd fn seen_at(
+    image: varying u32,
+    smp: varying sampler,
+    uv: varying f32x2,
+    jump: varying bool,
+    level: varying f32,
+) -> varying f32x4
+{
+    let t = bitcast(tex2d<f32x4>, image);
+    var c = sample(t, smp, uv);
+    if (jump) { c = sample_lod(t, smp, uv, level); }
+    return c;
+}
+
+// Standard Surface (standard), its maps read where the ray met it.
+spmd fn standard_at(
+    m: varying data.Material,
+    input: varying GVaryings,
+    n: varying f32x3,
+    met: varying Met,
+) -> varying material.SurfaceOutput
+{
+    let s = m.surface;
+    let smp = bitcast(sampler, u32(m.params.sampler));
+    let flat = max(length(ddx(input.uv)), length(ddy(input.uv)));
+    let jump = max(length(ddx(met.uv)), length(ddy(met.uv))) > flat * 2.0;
+    let base_uv = data.mapped_uv(s.base_uv, met.uv);
+    let detail = data.detail_of(m);
+    let fine = base_uv * detail.tiling;
+    let finer_level = met.level + log_two(max(detail.tiling, 1.0e-3));
+    let base = seen_at(u32(m.base_color_map), smp, base_uv, jump, met.level);
+    let over = seen_at(
+        select(detail.color != 0, detail.color, u32(m.base_color_map)),
+        smp,
+        fine,
+        jump,
+        finer_level,
+    );
+    let em = seen_at(
+        u32(s.emissive_map),
+        smp,
+        data.mapped_uv(s.emissive_uv, met.uv),
+        jump,
+        met.level,
+    );
+    let ao = seen_at(u32(s.occlusion_map), smp, data.mapped_uv(s.ao_uv, met.uv), jump, met.level);
+    let mr = seen_at(u32(m.metal_rough_map), smp, data.mapped_uv(s.mr_uv, met.uv), jump, met.level);
+    let maps = MapSamples{
+        // (its alpha is the height)
+        base = f32x4(data.detailed(detail, base.xyz, over.xyz), 1.0),
+        emission = em.xyz,
+        occlusion = ao.x,
+        rough_metal = mr.yz,
+    };
+    let uv = data.mapped_uv(s.normal_uv, met.uv);
+    let ts = seen_at(u32(m.normal_map), smp, uv, jump, met.level).xy;
+    let own = data.mapped_uv(s.normal_uv, input.uv);
+    let dpx = ddx(input.world);
+    let dpy = ddy(input.world);
+    let bent = perturb(n, input.world, uv, ts, s.normal_scale, dpx, dpy, ddx(own), ddy(own));
+    let bumps = seen_at(
+        select(detail.normal != 0, detail.normal, u32(m.normal_map)),
+        smp,
+        fine,
+        jump,
+        finer_level,
+    );
+    let turned = data.mapped_uv(s.base_uv, input.uv);
+    let finer = perturb(
+        bent,
+        input.world,
+        fine,
+        bumps.xy,
+        detail.bump,
+        dpx,
+        dpy,
+        ddx(turned),
+        ddy(turned),
+    );
+    return standard_values(m, maps, select(detail.normal != 0, finer, bent));
+}
+
+spmd fn log_two(x: varying f32) -> varying f32 { return log(x) * 1.4426950; }

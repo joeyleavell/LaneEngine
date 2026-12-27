@@ -49,6 +49,8 @@ LEFT = [
         for n in ("Dirt", "Crack", "Sign", "Puddle", "Gold")]),
     ("Detail maps", "0 to 2", ramp("detail", 0.0, 2.0, (1.0, 1.0, 1.0), bricks=True, tiling=6)),
     ("Triplanar", "blend 0 to 1", ramp("triplanar", 0.0, 1.0, (1.0, 1.0, 1.0), bricks=True, repeat=2.5)),
+    ("Depth", "0 to 0.12", ramp("depth", 0.0, 0.12, (1.0, 1.0, 1.0), cube=True, label="assets/textures/stones.png",
+                               bumps="assets/textures/stones_n.png", roughness=0.85)),
 ]
 # Where moss is painted on a rock: x, y, z the way out from its middle, 1 long
 PAINTS = {
@@ -124,6 +126,8 @@ def lmat(m):
             "under": "assets/materials/one_rock_texture_2.lmat", "over": "assets/materials/moss.lmat"}}
     if "scatter_color" in m:
         out["scatter_color"] = m["scatter_color"]
+    if m.get("depth"):
+        out["depth"] = m["depth"]
     if "triplanar" in m:
         out["triplanar"] = {"space": "world", "blend": m["triplanar"]}
         out["uv"] = {"scale": [m["repeat"], m["repeat"]], "offset": [0, 0], "rotation": 0}
@@ -209,6 +213,36 @@ def rock_pictures(to):
     # (its height in the alpha, for shaders that blend it with another)
     Image.merge("RGBA", [high.point(r) for r in ramps] + [ImageOps.autocontrast(high)]).save(f"{to}/rock.png")
     bumps(high, 0.25).save(f"{to}/rock_n.png")
+
+
+def stone_pictures(to):
+    """Cobbles, which repeat, with their height in the alpha."""
+    rand, size, n = random.Random(4), 512, 6
+    at = [[(x + rand.uniform(0.15, 0.85), y + rand.uniform(0.15, 0.85), rand.uniform(0.75, 1.0)) for x in range(n)] for y in range(n)]
+    high, tint = Image.new("L", (size, size)), Image.new("L", (size, size))
+    hp, tp = high.load(), tint.load()
+    for j in range(size):
+        for i in range(size):
+            u, v = i / size * n, j / size * n
+            near = []
+            for y in range(int(v) - 1, int(v) + 2):
+                for x in range(int(u) - 1, int(u) + 2):
+                    px, py, top = at[y % n][x % n]
+                    near.append((math.hypot(px + x - x % n - u, py + y - y % n - v), top))
+            near.sort()
+            edge = min(max((near[1][0] - near[0][0] - 0.05) / 0.4, 0), 1)
+            hp[i, j] = round(255 * near[0][1] * math.sqrt(1 - (1 - edge) ** 2))   # (round shoulders)
+            tp[i, j] = round(255 * (near[0][1] - 0.75) * 4)
+    grain = repeating(12, size, ((40, 0.5), (90, 0.5), (200, 0.4)))
+    high = Image.blend(high, ImageChops.multiply(high, grain), 0.25)
+    joints = high.point(lambda v: min(255, v * 4))
+    look = Image.blend(tint, grain, 0.6)
+    ramps = [[round(a + (b - a) * v / 255) for v in range(256)] for a, b in ((86, 176), (82, 164), (78, 150))]
+    earth = [grain.point([round(c * (0.6 + 0.6 * v / 255)) for v in range(256)]) for c in (58, 47, 36)]
+    rgb = [Image.composite(look.point(r), e, joints) for r, e in zip(ramps, earth)]
+    high = ImageOps.autocontrast(high)
+    Image.merge("RGBA", rgb + [high]).save(f"{to}/stones.png")
+    bumps(high, 0.35).save(f"{to}/stones_n.png")
 
 
 def moss_pictures(to):
@@ -376,6 +410,7 @@ def main():
     floor = material("Floor", {"base": (0.22, 0.22, 0.23), "roughness": 0.9})
     step = material("Step", {"base": (0.32, 0.32, 0.33), "roughness": 0.85})
     rock_pictures(f"{HERE}/assets/textures")
+    stone_pictures(f"{HERE}/assets/textures")
     moss_pictures(f"{HERE}/assets/textures")
     detail_pictures(f"{HERE}/assets/textures")
     decal_pictures(f"{HERE}/assets/textures")
@@ -422,6 +457,9 @@ def main():
             for i, (value, m) in enumerate(balls):
                 at = (1 + i) * 2 * TILE
                 look = material(f"{name} {value}", m)
+                if m.get("cube"):
+                    add(f"{name} {value}", (at, RADIUS * 0.8, 0), RADIUS * 0.8, 0, look, row)
+                    continue
                 if "rock" in m:
                     mesh, high, _ = rocks[m["rock"]]
                     add(f"{name} {value}", (at, high * 0.8, 0), 1.0, mesh, look, row)
@@ -435,6 +473,10 @@ def main():
                                   "opacity": m.get("decal_opacity", 1.0), "angle": 85}
             for i in range(STEPS + 1):
                 add(f"{name} step", (i * 2 * TILE, -TILE, 0), TILE, 0, checker if see_through else step, row)
+    cobbles = material("Cobbles", {"base": (1, 1, 1), "roughness": 0.85, "depth": 0.06,
+                                   "label": "assets/textures/stones.png", "bumps": "assets/textures/stones_n.png"})
+    for x in (-1, 0, 1):
+        add("Cobbles", (x * 2, -1.1, 4), 1.0, 0, cobbles, ground)
     # Two on the floor, across its blocks
     for name, x, size in (("Crack", -1.4, 1.8), ("Sign", 1.0, 1.2)):
         e = entities[add(f"{name} on the floor", (x, -0.1, 1.4))]
