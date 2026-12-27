@@ -55,6 +55,7 @@ Open the linked project in the editor. Use View & Stats > GPU profiler. Compare 
 | [Eye](eye/Eye.lproject), [Frost](frost/Frost.lproject) | Move across a highlight or past a pane | Swimming highlights, halos on objects touching glass |
 | [Parade](games/parade/Parade.lproject) | Inspect different rigs on stairs and during recovery | Foot slide, broken hand contact, snapping between poses |
 | [Throng](games/throng/Throng.lproject), [Tumble](games/tumble/Tumble.lproject) | Observe a busy doorway or wake a sleeping stack | Jams, tunnelling, unstable contacts and frame spikes |
+| [Joyride](games/joyride/Joyride.lproject) | Drive each vehicle over the bumps, the jump and the bridge; park on the hill; change springs and grip in the Inspector while driving | Wheels that sink in or float, a parked car that creeps, a car that tips in a bend |
 | [Outdoor](outdoor/README.md) | Bake first, then fly from waterfall to treeline | Water seams, foliage popping, terrain cracks and overdraw |
 | [Sky](sky/Sky.lproject), [Reflections](reflections/Reflections.lproject) | Pan across the horizon or the edge of a reflection | Temporal trails and sudden loss of detail |
 | [Light Lab](lightlab/LightLab.lproject) | Switch diffuse and specular methods separately | Color leaks, reflection noise and ghosting |
