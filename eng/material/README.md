@@ -98,6 +98,13 @@ specular, creases) does not come through a layer; its detail maps do. A layer th
 plain white. Reflections, rays and the voxels' light take the first layer's color, roughness and metalness.
 [Layered.lane](../../samples/surfaces/src/shaders/Layered.lane) is one to copy.
 
+## Vertex colors
+
+`s.color` is the color painted on the mesh there: glTF's `COLOR_0`, linear, between the vertices blended. A shader uses it for what it
+likes: a mask between layers, a tint, wind. A mesh without any is white, so a mask by it is 1 there. Only painted meshes store
+colors, 4 bytes a vertex in a table of their own (`data.Mesh.colors`; `data.MAX_PAINTED` vertices in all); a level of detail shares its
+mesh's. Standard Surface does not use them.
+
 ## Generated surface tables
 
 `material.table_surface` registers a generated stage. The draw's first instance selects

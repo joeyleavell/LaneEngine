@@ -25,6 +25,7 @@ Select a row in the scene tree and press F to go to it.
 | Detail maps: grit over bricks, more and more | How finely it is tiled |
 | Triplanar bricks, sharper to softer between sides | One rock texture: by a shape's UVs, then triplanar on four shapes |
 | | Layers: more and more moss on rock, by the project's own shader ([Layered](src/shaders/Layered.lane)) |
+| | Painted: the same moss on five rocks, only where their vertex colors are red |
 | | Scatter color: none, skin, wax, jade, marble |
 
 Double-click a ball's material in Content and drag its values to see what else they do.

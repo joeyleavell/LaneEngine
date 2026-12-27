@@ -90,7 +90,7 @@ The first three are the renderer's vertex and index streams byte for byte (`eng.
 
 **3. indices**: `u16` per index, relative to the mesh's first vertex (the draw's `vertex_offset` adds it), so a mesh has at most 65536 vertices. Every mesh's index range starts at an even index: after a mesh with an odd count comes one pad index (0), not part of any mesh.
 
-**4. meshes**: 96 bytes per mesh: one glTF primitive, or one piece of a primitive with more than 65536 vertices.
+**4. meshes**: 100 bytes per mesh: one glTF primitive, or one piece of a primitive with more than 65536 vertices.
 
 | Offset | Type | Field | |
 |---|---|---|---|
@@ -104,6 +104,7 @@ The first three are the renderer's vertex and index streams byte for byte (`eng.
 | 40 | u32 | skin | the skin that moves it + 1, 0: static |
 | 44 | u32 | first_weight | skinned: vertex 0's in the weights section |
 | 48 | `data.Lod` × 4 | lods | each 12 bytes: first_index (u32, in the index section), index_count (u32), error (f32: object-space geometric error; 0 for LOD 0). Entries past lod_count are zero |
+| 96 | u32 | colors | painted: 1 + vertex 0's in the colors section, 0: not |
 
 **5. materials**: `data.Material` (112 bytes) per material, the renderer's row with the asset's own references in the map and sampler fields (`render.add_asset` rewrites them to bindless indices):
 
@@ -165,6 +166,9 @@ Level m is `max(width >> m, 1)` × `max(height >> m, 1)` texels: `ceil(w / 4) ×
 | 15 vectors | `f32x3` | translations and scales |
 
 The names of joints and clips are in section **16 names** (bytes).
+
+**17. colors**: `u32` per vertex of a painted mesh: `COLOR_0`, RGB or RGBA, as unorm8 x 4 (linear, R in bits 0–7). Other meshes, and those white
+all over, take no space here nor on the GPU.
 
 ### Loading and validation
 

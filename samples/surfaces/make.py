@@ -50,6 +50,15 @@ LEFT = [
     ("Detail maps", "0 to 2", ramp("detail", 0.0, 2.0, (1.0, 1.0, 1.0), bricks=True, tiling=6)),
     ("Triplanar", "blend 0 to 1", ramp("triplanar", 0.0, 1.0, (1.0, 1.0, 1.0), bricks=True, repeat=2.5)),
 ]
+# Where moss is painted on a rock: x, y, z the way out from its middle, 1 long
+PAINTS = {
+    "side": lambda x, y, z: 0.5 - 2.5 * x,
+    "ring": lambda x, y, z: 2.0 - 6 * abs(y - 0.1),
+    "spiral": lambda x, y, z: 0.5 + 2.5 * math.sin(math.atan2(z, x) + 7 * y),
+    "spots": lambda x, y, z: 6 * math.sin(5 * x + 1) * math.sin(5 * y) * math.sin(5 * z) - 0.5,
+    "drips": lambda x, y, z: 2.5 * (y - 0.35 + 0.5 * math.cos(6 * math.atan2(z, x))),
+}
+
 RIGHT = [
     ("Fuzz", "0 to 1", ramp("fuzz", 0.0, 1.0, BLUE, roughness=0.8, fuzz_color=(0.5, 0.65, 1.0))),
     ("Fuzz roughness", "0.1 to 1", ramp("fuzz_roughness", 0.1, 1.0, RED, roughness=0.8, fuzz=1.0,
@@ -75,6 +84,10 @@ RIGHT = [
     ("Layers", "moss on rock, 0 to 1", [
         (f"{c}", {"base": (1, 1, 1), "rock": (1, 2, 3, 1, 4)[k], "layered": {"cover": c}})
         for k, c in enumerate((0.0, 0.27, 0.34, 0.42, 1.0))]),
+    # (one material on them all: the meshes' vertex colors say where)
+    ("Painted", "one moss, by vertex", [
+        (n, {"base": (1, 1, 1), "rock": 5 + k, "layered": {"cover": 0.75}})
+        for k, n in enumerate(PAINTS)]),
     ("Scatter color", "none skin wax jade marble", [
         (n, {"base": b, "roughness": 0.35, "bumps": "assets/textures/rock_n.png",
              **({"scatter": 50.0, "scatter_color": c} if c else {})})
@@ -206,7 +219,7 @@ def moss_pictures(to):
     bumps(high, 0.35).save(f"{to}/moss_n.png")
 
 
-def rock(path, seed, size):
+def rock(path, seed, size, paint=None):
     """A lumpy ball with a globe's UVs, stretched to `size` (half its width, height and depth)."""
     rand, across, down = random.Random(seed), 64, 40
     cuts = []
@@ -248,13 +261,25 @@ def rock(path, seed, size):
     for p in parts:
         views.append({"buffer": 0, "byteOffset": start, "byteLength": len(p)})
         start += len(p)
+    if paint:   # how much of it, 0 to 1, by the way out from the middle: in the vertex colors' red
+        data = b""
+        for u, v in grid:
+            a, b = u * 2 * math.pi, v * math.pi
+            much = min(max(paint(math.sin(b) * math.cos(a), math.cos(b), math.sin(b) * math.sin(a)), 0), 1)
+            data += struct.pack("<4B", round(much * 255), 0, 0, 255)
+        views.append({"buffer": 0, "byteOffset": start + -start % 4, "byteLength": len(data)})
+        parts += [bytes(-start % 4), data]
     kinds = ((5126, len(grid), "VEC3"), (5126, len(grid), "VEC3"), (5126, len(grid), "VEC2"), (5123, len(index), "SCALAR"))
     accessors = [{"bufferView": k, "componentType": t, "count": n, "type": kind} for k, (t, n, kind) in enumerate(kinds)]
+    names = {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}
+    if paint:
+        names["COLOR_0"] = 4
+        accessors.append({"bufferView": 4, "componentType": 5121, "normalized": True, "count": len(grid), "type": "VEC4"})
     accessors[0].update(min=[min(c) for c in zip(*points)], max=[max(c) for c in zip(*points)])
     data = b"".join(parts)
     data += bytes(-len(data) % 4)
     text = json.dumps({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
-                       "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3}]}],
+                       "meshes": [{"primitives": [{"attributes": names, "indices": 3}]}],
                        "accessors": accessors, "bufferViews": views, "buffers": [{"byteLength": len(data)}]}).encode()
     text += b" " * (-len(text) % 4)
     with open(path, "wb") as f:
@@ -360,6 +385,11 @@ def main():
         rock(f"{HERE}/{path}", max(k, 1), half)   # (the first two are the same)
         assets.append({"kind": "model", "path": path, "bounds": [0, 0, 0, max(half) * 1.8]})
         rocks.append((2 + k, half[1], {"asset": len(assets) - 1, "asset_mesh": 0, "bounds": [0, 0, 0, max(half) * 1.8]}))
+    for k, (name, paint) in enumerate(PAINTS.items()):
+        path = f"assets/models/rock_{name}.glb"
+        rock(f"{HERE}/{path}", 1, (0.42, 0.4, 0.42), paint)
+        assets.append({"kind": "model", "path": path, "bounds": [0, 0, 0, 0.76]})
+        rocks.append((7 + k, 0.4, {"asset": len(assets) - 1, "asset_mesh": 0, "bounds": [0, 0, 0, 0.76]}))
     material("Moss", {"base": (1, 1, 1), "roughness": 0.95, "label": "assets/textures/moss.png",
                       "bumps": "assets/textures/moss_n.png"})
     decals = {n: material(f"Decal {n}", {**m, "label": f"assets/textures/decal_{n}.png"}) for n, m in DECALS.items()}
