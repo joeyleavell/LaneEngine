@@ -172,6 +172,38 @@ if (physics.joint_force(&w, j) > 5000.0) { physics.remove_joint(&w, j); }   // i
   gives, up to centimetres, and comes back.
 - `Desc.joints` is the room for them; `stats.joints_lost` counts those that found none.
 
+## Vehicles
+
+```lane
+let wheels: [4]physics.WheelDesc = [
+    { at = f32x3(-0.8, -0.3, -1.3), steer = 1.0, .. },              // from the chassis' centre, as it stands
+    { at = f32x3(0.8, -0.3, -1.3), steer = 1.0, .. },
+    { at = f32x3(-0.8, -0.3, 1.3), drive = 1.0, handbrake = 1.0, axle = 1, .. },
+    { at = f32x3(0.8, -0.3, 1.3), drive = 1.0, handbrake = 1.0, axle = 1, .. },
+];
+var car = physics.make_vehicle(&w, chassis, { bounce = 1.9, .. }, wheels[..]);
+physics.drive_vehicle(&w, &level, &car, { go = 1.0, steer = -0.3, .. }, dt);    // before step
+```
+
+A vehicle ([vehicle.lane](vehicle.lane)) is one body on up to 8 wheels, which are rays and not bodies. It drives on the
+level, terrain and other bodies, which feel its weight and its push. x is right, -z ahead.
+
+- **In a scene** ([stage/vehicle.lane](stage/vehicle.lane)): `stage.make_ride` takes the chassis' entity and its wheels'
+  (children, placed as it stands), `stage.drive` steps it, `stage.pose_ride` turns, steers and springs the wheels.
+  [Joyride](../../samples/games/joyride/README.md) is a game with three.
+- **Springs** are a frequency (`bounce`) and a damping (`damping`), so the same numbers suit any weight. `travel` ends in
+  a hard stop, and `anti_roll` ties the wheels of an `axle`.
+- **Tyres** hold `grip` times their load, `slide` of that once they slide, and share it between ahead and
+  sideways: a handbrake or too much throttle lets the tail go. They are solved together with the chassis, so it
+  stands still on a slope and falls asleep there. The ground's friction counts: 0.5 is a road, 0.05 is ice.
+- **Engine:** a torque curve, an automatic gearbox, wheelspin and a partly locked differential. `go` -1 brakes, and
+  once it stands goes back.
+- **What to read:** `speed`, `rpm`, `gear`, `on_ground`, `in_air`, and each wheel's `slip` (over 1 it slides),
+  `force`, `point` and `owner`, for sounds, smoke and marks.
+- **State:** a `Vehicle` is plain data. Copy it beside `save` to go back.
+- **Not there:** tracks, trailers as such (a `point` joint between two chassis may do; not tried), tyres with a width, a
+  clutch or gears by hand. A wheel is lifted by a kerb but not held back by it.
+
 ## How a step goes
 
 | Stage | What | File |
@@ -311,8 +343,6 @@ Joints (ours / Jolt):
 - No rolling friction: a ball on a flat floor is stopped only by its damping.
 
 ## What comes next fits here
-
-**Vehicles** are casts and `add_force`, or joints with motors.
 
 **Networking.** The server steps the world and is right; a client steps only what it touches
 ([the design](../../docs/networking/DESIGN.md)).
