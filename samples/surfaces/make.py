@@ -71,6 +71,12 @@ RIGHT = [
         (f"{k + 1}", {"base": (1, 1, 1), "roughness": 0.9, "label": "assets/textures/rock.png",
                       "bumps": "assets/textures/rock_n.png", "rock": k,
                       **({"triplanar": 0.3, "repeat": 1.5} if k else {})}) for k in range(5)]),
+    ("Scatter color", "none skin wax jade marble", [
+        (n, {"base": b, "roughness": 0.35, "bumps": "assets/textures/rock_n.png",
+             **({"scatter": 50.0, "scatter_color": c} if c else {})})
+        for n, b, c in (("None", (0.75, 0.6, 0.35), None), ("Skin", SKIN, (1, 0.3, 0.05)),
+                        ("Wax", (0.75, 0.6, 0.35), (1, 0.6, 0.3)), ("Jade", (0.12, 0.42, 0.2), (0.35, 1, 0.45)),
+                        ("Marble", (0.78, 0.77, 0.75), (1, 0.9, 0.75)))]),
 ]
 # A decal's material: its picture has the shape in its alpha
 DECALS = {
@@ -96,6 +102,8 @@ def lmat(m):
         "scatter": m.get("scatter", 0.0),
         "frost": m.get("frost", 0.0),
     }
+    if "scatter_color" in m:
+        out["scatter_color"] = m["scatter_color"]
     if "triplanar" in m:
         out["triplanar"] = {"space": "world", "blend": m["triplanar"]}
         out["uv"] = {"scale": [m["repeat"], m["repeat"]], "offset": [0, 0], "rotation": 0}

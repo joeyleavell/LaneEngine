@@ -857,9 +857,16 @@ on a face is soft and reddish, and small wrinkles are not as dark as in stone. T
 
 **A material** has it with `data.scatter(&row, millimeters)`: "Scatter mm" in the editor, `scatter` in an `.lmat`, a
 material's `extras` with `"scatter"` in glTF (a custom property in Blender). It is how far red light gets (the standard deviation
-of its far part); green gets 0.3 and blue 0.05 times as far. The paper gives its profiles no unit, so the width is the artist's to
+of its far part); green gets 0.3 and blue 0.05 times as far, unless the material says otherwise (below). The paper gives its profiles no unit, so the width is the artist's to
 choose: 1 to 4 for a face. Only opaque and cut out Standard Surface materials have it. Metalness does not count there. The
-G-buffer says only that it is skin; the width is read from the material's row, in steps of 0.1 mm up to 12.
+G-buffer says only that it is skin; the width is read from the material's row, in steps of 0.1 mm up to 12 and of 0.8 up to 120.
+
+**Its color** (`data.scatter_color`; `scatter_color` in an `.lmat`, "Scatter color" in the editor) is how far red, green and blue
+go, 0 to 1 of the width each. Skin is (1, 0.3, 0.05), what a material without one has; wax about (1, 0.6, 0.3), jade
+(0.35, 1, 0.45), marble (1, 0.9, 0.75). The taps lie where they do for skin; a table made with them has their weights for 32
+distances, and each color of a pixel reads its row. That costs about 0.3 ms more where such a surface or skin fills the picture, and
+nothing until a material has a color of its own. Things larger than a face want a larger width too: a head-sized
+lump of wax 20 mm or more.
 
 **How it takes a light** (`deferred.skin_lobes`): four numbers of the material (`data.skin_look`; `skin` in an `.lmat`, under
 "Scatter mm" in the editor), 0 to 1, after the hand-made curves of The Callisto Protocol's faces. `oil` is the share of a second,
