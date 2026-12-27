@@ -392,6 +392,9 @@ duplicate or delete is one undo step.
 - `main.lane`: window/renderer bootstrap, builtin shapes, `.glb`/`.lasset`/`.lscene` loading, projects (open, New Project, recent), the default dock layout and its file, main loop, Play-mode preview. `--select name` selects an asset at startup (for checks of a viewer under validation).
 - `selection.lane` and `groups.lane`: ordered selection, filtered ranges and undoable group operations.
 - `picking.lane`: delayed viewport picks and validation of the entity handles for the submitted frame.
+- `moves.lane`: an asset or folder renamed with every project file that names it (JSON strings only;
+  Lane and Python source is listed, not changed). `asset_dialog.lane`: Rename, Duplicate, Delete (to
+  the Recycle Bin) and Find uses in the Content panel.
 - `state.lane`: `Editor` state, spawn/duplicate/delete, Play-in-Editor snapshot toggle (`toggle_play`).
 - `camera.lane`: unified fly/orbit/pan/zoom `EditorCamera`, `camera_frame`, `camera_ray`, and `camera_view_proj_rect`/`camera_ray_rect` for the docked viewport.
 - `overlay.lane`: near-plane-clipped 3D→2D projection helpers and the selection overlay via `eng.draw2d`. The ground grid is drawn by the renderer (`eng/render/shaders/ground`), hidden behind the scene by depth.
