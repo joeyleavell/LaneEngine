@@ -299,7 +299,8 @@ Ctrl+S, closing the window, opening another model, Play or quitting.
   selected faces.
 - The view: click to select, Shift to add, drag a box, double-click an edge for its loop. Shift and
   drag a move handle to extrude. Drag with the right button (or Alt and the left) to orbit, with the
-  middle one to pan, and use the wheel to zoom.
+  middle one to pan, and use the wheel to zoom. Hold the right button and use W A S D, Q and E to fly,
+  as in the scene view. Space goes from the move handles to rotate to scale.
 
 The keys are the window's while the mouse is over it or it was clicked last. The tool command
 `edit_model` runs the same tools. Bounced light does not see face colors.
