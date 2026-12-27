@@ -278,8 +278,9 @@ Low-poly models are made in the editor and kept as `.lmodel` files (`eng/model`)
 any number of corners, a color a face. The asset database bakes them to `.lasset` as it does a
 `.glb`, so games and scenes use them like any other model.
 
-The **Modeling** window is a real window of its own, to put on any monitor. **Add > Model box** (or
-cylinder, sphere, plane) makes a model in `assets/models`, puts it in the scene and opens it there.
+The **Modeling** window is a real window of its own, to put on any monitor. **New > Model** in
+Content makes a box in that folder and opens it; **Add > Model** makes one in `assets/models` and puts it
+in the scene too. **Starting Shape**, on the right until the first change, makes it a cylinder, sphere or plane.
 **Tab** opens the selected one, a double-click in Content opens any `.lmodel`, and the window has
 **New Model** and **Open Model** too. The scene shows the file: it follows when the model is saved, by
 Ctrl+S, closing the window, opening another model, Play or quitting.
@@ -301,6 +302,13 @@ Ctrl+S, closing the window, opening another model, Play or quitting.
   drag a move handle to extrude. Drag with the right button (or Alt and the left) to orbit, with the
   middle one to pan, and use the wheel to zoom. Hold the right button and use W A S D, Q and E to fly,
   as in the scene view. Space goes from the move handles to rotate to scale.
+
+**A model can have several objects**, up to 64, listed under **Objects** on the right. One is worked on; a
+click on another, in the list or the view, changes to it. **Add** puts a box beside them, with the same
+choice of starting shape. Duplicate, delete, **Separate** (the selected faces as an object) and, in a row's
+menu, **Join**. The eye hides one in this window only. Each has its own mirror; roughness and metalness
+are the model's. To the engine it stays one model: one asset, one entity. Files with more than one object
+say `"lane_model": 2`, which older editors refuse rather than lose objects.
 
 **Any model can be edited.** Tab on an object, or **Edit Model** in its menu, opens what it draws. For a
 `.glb`, `.fbx` or `.lasset` that is an editable copy, a `.lmodel` beside the original, which stays as it

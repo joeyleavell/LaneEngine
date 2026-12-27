@@ -36,6 +36,14 @@ struct Held
     mesh: model.Mesh,
 }
 
+// A model's objects in memory of their own: an undo step, or those beside `now`.
+struct Shelf
+{
+    arena: mem.Arena,
+    list: []model.Object,
+    active: u32,   // of an undo step
+}
+
 pub struct Modeling
 {
     open: bool,
@@ -49,9 +57,18 @@ pub struct Modeling
     known: mem.Arena,   // topo's
     topo: model.Topology,
     // undo: what it was after each step, and which of them it is
-    steps: [64]Held,
+    steps: [64]Shelf,
     step_count: u32,
     step_at: u32,
+    // its objects (modeling_objects.lane): what is on a shelf in active's place is old, `now` it is
+    shelves: [2]Shelf,   // one is in use, the other for the next change
+    shelf: u32,
+    active: u32,
+    over: u32,           // another object under the mouse; model.NONE
+    starting: bool,      // the active one was just added: its shape can be another
+    start_at: f32x3,     // where
+    menu_object: u32,
+    menu_asked: bool,
     // the tools
     pick: model.Pick,
     xray: bool,
@@ -133,6 +150,11 @@ fn new_modeling(arena: *mem.Arena) -> *Modeling
         now = { arena = mem.arena_reserve(room), .. },
         base = { arena = mem.arena_reserve(room), .. },
         start = { arena = mem.arena_reserve(room), .. },
+        shelves = [
+            { arena = mem.arena_reserve(room), .. },
+            { arena = mem.arena_reserve(room), .. },
+        ],
+        over = model.NONE,
         temp = mem.arena_reserve(room * 4),
         known = mem.arena_reserve(room),
         drawn = mem.arena_reserve(room),
@@ -213,9 +235,12 @@ fn open_model(ed: *Editor, path: []const u8) -> bool
     let n = resolve(ed.assets, path, full[..]);
     let (text, err) = fs.read_file(&s.temp, full[0..n]);
     if (err != .ok) { say(ed, "The model's file could not be read"); return false; }
-    let (m, why) = model.read(&s.temp, text);
+    let (list, why) = model.read_all(&s.temp, text);
     if (len(why) > 0) { say(ed, why); return false; }
-    show_now(s, &m);
+    set_objects(s, list, 0);
+    s.temp.used = 0;
+    s.start_at = f32x3(0.0);
+    s.starting = len(list) == 1 && is_new_box(&s.temp, &s.now.mesh);
     s.path_len = trunc(u32, assetdb.copy_text(s.path[..], path));
     s.open = true;
     s.windowed = false;
@@ -249,7 +274,7 @@ fn save_model(ed: *Editor) -> []const u8
     cancel_grab(s);
     if (!s.changed) { return ""; }
     s.temp.used = 0;
-    if (!write_model(ed, model_path(s), &s.now.mesh, &s.temp))
+    if (!write_model(ed, model_path(s), objects_now(s, &s.temp), &s.temp))
     {
         s.note = "The model's file could not be written";
         return s.note;
@@ -258,7 +283,7 @@ fn save_model(ed: *Editor) -> []const u8
     return "";
 }
 
-fn write_model(ed: *Editor, path: []const u8, m: *const model.Mesh, temp: *mem.Arena) -> bool
+fn write_model(ed: *Editor, path: []const u8, list: []const model.Object, temp: *mem.Arena) -> bool
 {
     var full: [540]u8 = undefined;
     var part: [560]u8 = undefined;
@@ -266,7 +291,7 @@ fn write_model(ed: *Editor, path: []const u8, m: *const model.Mesh, temp: *mem.A
     var b = str.Builder{ buf = part[..], .. };
     str.append(&b, full[0..n]);
     str.append(&b, ".partial");
-    return fs.write_file(str.text(&b), model.write(temp, m)) == .ok
+    return fs.write_file(str.text(&b), model.write_all(temp, list)) == .ok
         && project.replace_file(str.text(&b), full[0..n]);
 }
 
@@ -297,20 +322,20 @@ fn create_model(ed: *Editor, kind: model.Shape) -> bool
     close_model(ed);
     if (s.open) { return false; }
     s.temp.used = 0;
-    let names: [4][]const u8 = ["box", "cylinder", "sphere", "plane"];
     var rel: [96]u8 = undefined;
     var full: [520]u8 = undefined;
     var path: []const u8 = "";
     for (i in u32(1)..10000)
     {
         var b = str.Builder{ buf = rel[..], .. };
-        str.append(&b, f"assets/models/{names[bitcast(u8, kind)]}_{i}.lmodel");
+        str.append(&b, f"assets/models/model_{i}.lmodel");
         path = str.text(&b);
         if (!project.exists(full[0..project.absolute(a.proj, path, full[..])])) { break; }
     }
     project.make_folders(project.parent_of(full[0..project.absolute(a.proj, path, full[..])]));
     let m = model.shape(&s.temp, kind);
-    if (!write_model(ed, path, &m, &s.temp))
+    let one: [1]model.Object = [model.object(SHAPE_NAMES[bitcast(u8, kind)], m)];
+    if (!write_model(ed, path, one[..], &s.temp))
     {
         say(ed, "The model's file could not be written");
         return false;
@@ -405,7 +430,7 @@ fn model_requests(ed: *Editor, gui: *ui.Context, r: *render.Renderer, pool: *cpu
 // ---------------------------------------------------------------------------
 // Changes and undo
 
-fn drop_step(h: *Held)
+fn drop_step(h: *Shelf)
 {
     if (h.arena.base != null) { mem.arena_release(&h.arena); }
     slice(h, 1)[0] = { .. };
@@ -421,9 +446,11 @@ fn clear_steps(s: *Modeling)
 fn keep_step(s: *Modeling, i: u32)
 {
     drop_step(&s.steps[i]);
-    var arena = mem.arena_reserve(model.bytes(&s.now.mesh) + 4096);
-    let m = model.copy(&arena, &s.now.mesh, 0, 0, 0);
-    slice(&s.steps[i], 1)[0] = { arena = arena, mesh = m };
+    s.temp.used = 0;
+    let list = objects_now(s, &s.temp);
+    var arena = mem.arena_reserve(model.objects_bytes(list) + 4096);
+    let kept = model.copy_objects(&arena, list);
+    slice(&s.steps[i], 1)[0] = { arena = arena, list = kept, active = s.active };
 }
 
 // The model as it is now, after the step it was at.
@@ -458,6 +485,7 @@ fn end_model_edit(ed: *Editor)
     s.changed = true;
     s.dirty = true;
     s.note = "";
+    s.starting = false;
     push_step(s);
 }
 
@@ -474,8 +502,9 @@ fn model_step_to(ed: *Editor, i: u32)
     let s = ed.model;
     if (!s.open || s.grab != .none || s.dragging || s.painting || i >= s.step_count) { return; }
     s.step_at = i;
-    show_now(s, &s.steps[i].mesh);
+    set_objects(s, s.steps[i].list, s.steps[i].active);
     s.changed = true;
+    s.starting = false;
     s.tool = .none;
     s.pressing = false;
 }
@@ -532,10 +561,8 @@ pub fn run_model_tool(ed: *Editor, t: ModelTool) -> bool
 
 fn fits(ed: *Editor, m: *const model.Mesh) -> bool
 {
-    var corners = m.corner_count;
-    for (k in u32(0)..3) { if ((m.mirror & (u32(1) << k)) != 0) { corners *= 2; } }
-    if (corners <= model.MAX_CORNERS) { return true; }
-    say(ed, "A model can have 60,000 corners, its mirror image included");
+    if (model.built_corners(m) + other_corners(ed.model) <= model.MAX_CORNERS) { return true; }
+    say(ed, "A model can have 60,000 corners, its mirror images included");
     return false;
 }
 
@@ -545,7 +572,13 @@ pub fn delete_in_model(ed: *Editor)
     s.temp.used = 0;
     let m = model.remove(&s.temp, &s.now.mesh, s.pick);
     if (m.face_count == s.now.mesh.face_count) { return; }
-    if (m.face_count == 0) { say(ed, "A model needs a face"); return; }
+    if (m.face_count == 0)
+    {
+        // (all of an object: the object)
+        if (object_count(s) > 1) { delete_object(ed, s.active); return; }
+        say(ed, "A model needs a face");
+        return;
+    }
     edit_with(ed, &m);
 }
 
