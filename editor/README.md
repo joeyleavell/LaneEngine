@@ -303,10 +303,13 @@ Ctrl+S, closing the window, opening another model, Play or quitting.
   middle one to pan, and use the wheel to zoom. Hold the right button and use W A S D, Q and E to fly,
   as in the scene view. Space goes from the move handles to rotate to scale.
 
-**A model can have several objects**, up to 64, listed under **Objects** on the right. One is worked on; a
-click on another, in the list or the view, changes to it. **Add** puts a box beside them, with the same
-choice of starting shape. Duplicate, delete, **Separate** (the selected faces as an object) and, in a row's
-menu, **Join**. The eye hides one in this window only. Each has its own mirror; roughness and metalness
+**A model can have several objects**, up to 64, in the **Hierarchy** pane beside the view. **Objects** (4, or
+Tab to and fro) selects whole objects: click, Shift+click, a box; G, R, S and the handles then move all of
+them, X deletes them, a color paints them. In the other modes one object is worked on; a click on another,
+in the pane or the view, changes to it. Shift+D duplicates the selected objects, or faces, and moves the
+copy. **Add** puts a box beside them, with the same choice of starting shape. **Separate Selected Faces**
+makes them an object; a row's menu has **Join**. A mirrored object mirrors around the model's middle, also
+when it is moved. The eye hides one in this window only. Each has its own mirror; roughness and metalness
 are the model's. To the engine it stays one model: one asset, one entity. Files with more than one object
 say `"lane_model": 2`, which older editors refuse rather than lose objects.
 
