@@ -2,7 +2,7 @@
 
 A row for each thing Standard Surface can do, five balls from little to much. To add one, add it to LEFT or RIGHT.
 """
-import json, math, os, random
+import json, math, os, random, struct
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -48,6 +48,7 @@ LEFT = [
         (n, {"base": CREAM, "roughness": 0.6, "decal": n.lower()})
         for n in ("Dirt", "Crack", "Sign", "Puddle", "Gold")]),
     ("Detail maps", "0 to 2", ramp("detail", 0.0, 2.0, (1.0, 1.0, 1.0), bricks=True, tiling=6)),
+    ("Triplanar", "blend 0 to 1", ramp("triplanar", 0.0, 1.0, (1.0, 1.0, 1.0), bricks=True, repeat=2.5)),
 ]
 RIGHT = [
     ("Fuzz", "0 to 1", ramp("fuzz", 0.0, 1.0, BLUE, roughness=0.8, fuzz_color=(0.5, 0.65, 1.0))),
@@ -65,6 +66,11 @@ RIGHT = [
     ("Emission", "0 to 20000 nits", ramp("nits", 0.0, 20000.0, (0.02, 0.02, 0.02), roughness=0.5)),
     ("Decal opacity", "0 to 1", ramp("decal_opacity", 0.0, 1.0, RED, roughness=0.3, decal="dirt")),
     ("Detail tiling", "1 to 21", ramp("tiling", 1.0, 21.0, CREAM, roughness=0.55, detail=1.0)),
+    # (one material on five shapes: by their UVs the first, by where they are the rest)
+    ("One rock texture", "by UV, then triplanar", [
+        (f"{k + 1}", {"base": (1, 1, 1), "roughness": 0.9, "label": "assets/textures/rock.png",
+                      "bumps": "assets/textures/rock_n.png", "rock": k,
+                      **({"triplanar": 0.3, "repeat": 1.5} if k else {})}) for k in range(5)]),
 ]
 # A decal's material: its picture has the shape in its alpha
 DECALS = {
@@ -90,6 +96,9 @@ def lmat(m):
         "scatter": m.get("scatter", 0.0),
         "frost": m.get("frost", 0.0),
     }
+    if "triplanar" in m:
+        out["triplanar"] = {"space": "world", "blend": m["triplanar"]}
+        out["uv"] = {"scale": [m["repeat"], m["repeat"]], "offset": [0, 0], "rotation": 0}
     if "detail" in m:
         out["detail"] = {"tiling": m["tiling"],
                          "color": {"texture": "assets/textures/grit.png", "strength": m["detail"]},
@@ -150,11 +159,11 @@ def bumps(high, by):
     return Image.merge("RGB", (slope(1, 0), slope(0, -1), Image.new("L", high.size, 255)))
 
 
-def detail_pictures(to):
-    """Pits and grains around middle gray, which repeat."""
-    size, rand = 256, random.Random(21)
+def repeating(seed, size, layers):
+    """Gray noise that repeats: (cells across, how much of it) for each layer."""
+    rand = random.Random(seed)
     high = Image.new("L", (size, size), 128)
-    for n, much in ((16, 0.5), (32, 0.5), (64, 0.4)):
+    for n, much in layers:
         cells = Image.frombytes("L", (n, n), bytes(rand.randrange(256) for _ in range(n * n)))
         wide = Image.new("L", (3 * n, 3 * n))
         for x in range(3):
@@ -162,6 +171,77 @@ def detail_pictures(to):
                 wide.paste(cells, (x * n, y * n))
         layer = wide.resize((3 * size, 3 * size), Image.BICUBIC).crop((size, size, 2 * size, 2 * size))
         high = Image.blend(high, layer, much)
+    return high
+
+
+def rock_pictures(to):
+    high = repeating(5, 512, ((5, 0.9), (11, 0.45), (23, 0.4), (60, 0.3), (128, 0.25)))
+    ramps = [[round(a + (b - a) * max(0, min(1, (v - 70) / 120))) for v in range(256)]
+             for a, b in ((58, 158), (54, 146), (50, 128))]
+    Image.merge("RGB", [high.point(r) for r in ramps]).save(f"{to}/rock.png")
+    bumps(high, 0.25).save(f"{to}/rock_n.png")
+
+
+def rock(path, seed, size):
+    """A lumpy ball with a globe's UVs, stretched to `size` (half its width, height and depth)."""
+    rand, across, down = random.Random(seed), 64, 40
+    cuts = []
+    for _ in range(9):   # flat faces
+        d = [rand.gauss(0, 1) for _ in range(3)]
+        n = math.sqrt(sum(x * x for x in d))
+        cuts.append(([x / n for x in d], rand.uniform(0.62, 0.9)))
+    waves = [([rand.uniform(-5, 5) for _ in range(3)], rand.uniform(0, 6.3)) for _ in range(6)]
+
+    def at(u, v):
+        a, b = u * 2 * math.pi, v * math.pi
+        d = (math.sin(b) * math.cos(a), math.cos(b), math.sin(b) * math.sin(a))
+        # (the nearest of them, with rounded edges)
+        r = (1 + sum((max(sum(x * y for x, y in zip(d, c)), 0) / far) ** 18 for c, far in cuts)) ** (-1 / 18)
+        r += sum(0.012 * math.sin(sum(x * y for x, y in zip(d, w)) + p) for w, p in waves)
+        return [x * r * s for x, s in zip(d, size)]
+
+    def normal(u, v):
+        e, v = 0.004, min(max(v, 0.006), 0.994)
+        a, b, c, d = at(u + e, v), at(u - e, v), at(u, v + e), at(u, v - e)
+        s, t = [x - y for x, y in zip(a, b)], [x - y for x, y in zip(c, d)]
+        n = [s[1] * t[2] - s[2] * t[1], s[2] * t[0] - s[0] * t[2], s[0] * t[1] - s[1] * t[0]]
+        out = sum(x * y for x, y in zip(n, at(u, v)))
+        k = math.copysign(math.sqrt(sum(x * x for x in n)), out) or 1.0
+        return [x / k for x in n]
+
+    grid = [(i / across, j / down) for j in range(down + 1) for i in range(across + 1)]
+    points = [at(*g) for g in grid]
+    index = []
+    for j in range(down):
+        for i in range(across):
+            a, b = j * (across + 1) + i, (j + 1) * (across + 1) + i
+            index += [a, a + 1, b, a + 1, b + 1, b]
+    parts = [b"".join(struct.pack("<3f", *p) for p in points),
+             b"".join(struct.pack("<3f", *normal(*g)) for g in grid),
+             b"".join(struct.pack("<2f", *g) for g in grid),
+             b"".join(struct.pack("<H", k) for k in index)]
+    views, start = [], 0
+    for p in parts:
+        views.append({"buffer": 0, "byteOffset": start, "byteLength": len(p)})
+        start += len(p)
+    kinds = ((5126, len(grid), "VEC3"), (5126, len(grid), "VEC3"), (5126, len(grid), "VEC2"), (5123, len(index), "SCALAR"))
+    accessors = [{"bufferView": k, "componentType": t, "count": n, "type": kind} for k, (t, n, kind) in enumerate(kinds)]
+    accessors[0].update(min=[min(c) for c in zip(*points)], max=[max(c) for c in zip(*points)])
+    data = b"".join(parts)
+    data += bytes(-len(data) % 4)
+    text = json.dumps({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                       "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3}]}],
+                       "accessors": accessors, "bufferViews": views, "buffers": [{"byteLength": len(data)}]}).encode()
+    text += b" " * (-len(text) % 4)
+    with open(path, "wb") as f:
+        f.write(struct.pack("<4sII", b"glTF", 2, 28 + len(text) + len(data)))
+        f.write(struct.pack("<I4s", len(text), b"JSON") + text)
+        f.write(struct.pack("<I4s", len(data), b"BIN\0") + data)
+
+
+def detail_pictures(to):
+    """Pits and grains around middle gray, which repeat."""
+    high = repeating(21, 256, ((16, 0.5), (32, 0.5), (64, 0.4)))
     high.point(lambda v: max(0, min(255, round(128 + (v - 128) * 0.9)))).convert("RGB").save(f"{to}/grit.png")
     bumps(high, 0.35).save(f"{to}/grit_n.png")
 
@@ -216,7 +296,7 @@ def decal_pictures(to):
 
 
 def main():
-    for d in ("materials", "textures"):
+    for d in ("materials", "models", "textures"):
         os.makedirs(f"{HERE}/assets/{d}", exist_ok=True)
     os.makedirs(f"{HERE}/scenes", exist_ok=True)
     for f in ("bricks", "bricks_n", "bricks_mr"):
@@ -246,8 +326,15 @@ def main():
 
     floor = material("Floor", {"base": (0.22, 0.22, 0.23), "roughness": 0.9})
     step = material("Step", {"base": (0.32, 0.32, 0.33), "roughness": 0.85})
+    rock_pictures(f"{HERE}/assets/textures")
     detail_pictures(f"{HERE}/assets/textures")
     decal_pictures(f"{HERE}/assets/textures")
+    rocks = []
+    for k, half in enumerate(((0.42, 0.4, 0.42), (0.42, 0.4, 0.42), (0.3, 0.62, 0.3), (0.46, 0.22, 0.4), (0.24, 0.24, 0.24))):
+        path = f"assets/models/rock_{k + 1}.glb"
+        rock(f"{HERE}/{path}", max(k, 1), half)   # (the first two are the same)
+        assets.append({"kind": "model", "path": path, "bounds": [0, 0, 0, max(half) * 1.8]})
+        rocks.append((2 + k, half[1], {"asset": len(assets) - 1, "asset_mesh": 0, "bounds": [0, 0, 0, max(half) * 1.8]}))
     decals = {n: material(f"Decal {n}", {**m, "label": f"assets/textures/decal_{n}.png"}) for n, m in DECALS.items()}
     size = 64
     squares = Image.new("RGB", (size, size), (190, 190, 190))
@@ -277,7 +364,12 @@ def main():
             add(f"{name} label", (0, 0.4, 0), 0.4, 0, sign, row)
             for i, (value, m) in enumerate(balls):
                 at = (1 + i) * 2 * TILE
-                add(f"{name} {value}", (at, RADIUS, 0), RADIUS, 1, material(f"{name} {value}", m), row)
+                look = material(f"{name} {value}", m)
+                if "rock" in m:
+                    mesh, high, _ = rocks[m["rock"]]
+                    add(f"{name} {value}", (at, high * 0.8, 0), 1.0, mesh, look, row)
+                    continue
+                add(f"{name} {value}", (at, RADIUS, 0), RADIUS, 1, look, row)
                 if "decal" in m:
                     # over the ball's front, a little from above
                     e = entities[add(f"{name} {value} decal", (at, RADIUS + 0.09, RADIUS * 0.6), 1.0, None, None, row)]
@@ -301,7 +393,7 @@ def main():
         "assets": assets,
         "materials": materials,
         "meshes": [{"asset": 0, "asset_mesh": 0, "bounds": [0, 0, 0, 1.732051]},
-                   {"asset": 1, "asset_mesh": 0, "bounds": [0, 0, 0, 1]}],
+                   {"asset": 1, "asset_mesh": 0, "bounds": [0, 0, 0, 1]}] + [r[2] for r in rocks],
         "entities": entities,
     }
     with open(f"{HERE}/scenes/surfaces.lscene", "w", newline="\n") as f:

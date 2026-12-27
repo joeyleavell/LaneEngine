@@ -23,6 +23,7 @@ Select a row in the scene tree and press F to go to it.
 | Anisotropy, which way they stretch | Emission |
 | Decals: dirt, a crack, a sign, a puddle, gold leaf | How opaque a decal is |
 | Detail maps: grit over bricks, more and more | How finely it is tiled |
+| Triplanar bricks, sharper to softer between sides | One rock texture: by a shape's UVs, then triplanar on four shapes |
 
 Double-click a ball's material in Content and drag its values to see what else they do.
 
