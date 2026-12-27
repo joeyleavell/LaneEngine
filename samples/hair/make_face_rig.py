@@ -2,8 +2,9 @@
 
     blender -b --factory-startup --disable-autoexec -P samples/hair/make_face_rig.py
 
-It writes data/human_face.glb: the head and the water along its lids (make_wet_eyes.py), on one
-skeleton with the names that an animator's idle eyes look for (eng/scene/face.lane):
+It writes data/human_face.glb: the head, the water along its lids (make_wet_eyes.py) and the
+inside of its mouth (make_teeth.py), on one skeleton with the names that an animator's idle eyes
+look for (eng/scene/face.lane):
 
     Chest, Neck, Head             for breath and for a head that turns: the foot of the bust stays
     Eye.L, Eye.R                  turn about the middle of the eyeball; the scene's eyes are on them
@@ -30,6 +31,7 @@ from mathutils import Vector
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import make
 from make_brows import BALL, EYE, MM, lids, seen, smoothed
+from make_teeth import mouth as inside_of_mouth
 from make_wet_eyes import tears
 
 CLOSED, RAISED = 48.0, 5.0   # degrees, as face.lane has them
@@ -351,8 +353,15 @@ def main():
         much = opening.at(abs(p.x))[2]
         shares.append(((0.0, much) if i < half else (much, 0.0), p.x > 0))
     bind(water, rig, shares)
+    inside = inside_of_mouth()
+    for o, skull in inside:
+        count = len(o.data.vertices)
+        o.vertex_groups.new(name="Head").add(range(skull), 1.0, "REPLACE")
+        o.vertex_groups.new(name="Jaw").add(range(skull, count), 1.0, "REPLACE")
+        o.parent = rig
+        o.modifiers.new("Face", "ARMATURE").object = rig
     bpy.ops.object.select_all(action="DESELECT")
-    for o in (rig, head, water):
+    for o in (rig, head, water, *(o for o, _ in inside)):
         o.select_set(True)
     bpy.context.view_layer.objects.active = rig
     bpy.ops.export_scene.gltf(
