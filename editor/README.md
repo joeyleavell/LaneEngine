@@ -307,7 +307,7 @@ Ctrl+S, closing the window, opening another model, Play or quitting.
 the right; drag it by its title to below them, to either side of the view, or over the view, where it
 floats. It stays in the window, and where it is is kept in the project's cache. **Objects** (4, or
 Tab to and fro) selects whole objects: click, Shift+click, a box; G, R, S and the handles then move all of
-them, X deletes them, a color paints them. In the other modes one object is worked on; a click on another,
+them, X deletes them, all of them too, a color paints them. In the other modes one object is worked on; a click on another,
 in the pane or the view, changes to it. Shift+D duplicates the selected objects, or faces, and moves the
 copy. **Add** (Shift+A) puts a box, cylinder, sphere or plane beside them, selected. **Separate Selected Faces**
 makes them an object; a row's menu has **Join**. A mirrored object mirrors around the model's middle, also
