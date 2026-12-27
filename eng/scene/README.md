@@ -435,6 +435,10 @@ scene.set_animator(&w, character, a);
   `watches_viewer`: it looks at whoever is before it; `lively` 0 to 2; `blinks` a minute. Hosts call
   `step_faces(w, eye, dt)` each frame; the editor does while editing too. A ragdoll's joints are left alone. Lashes and brows
   come along if their hair has `on_skin`. In files: `"idle_face": true, "watches_viewer": true, "lively": 1, "blinks": 14`.
+  `smile`, `frown`, `surprise` and `sad`, 0 to 1 each, are what the face shows meanwhile. They mix, and the face goes
+  there by itself in a third of a second or so: a game sets them with `set_expression` when something happens. They
+  need the joints of the mouth and brows, and crease the skin as those do. Lips open on nothing: a head needs teeth
+  of its own for more than a slightly open mouth.
 - **Drawing.** `sync_render` tells the renderer what the animators that changed and can be seen
   play; the GPU animates them ([skinned meshes](../render/README.md#skinned-meshes)). A
   paused or hidden character costs nothing. Each skinned entity has its own skinned vertices, and
