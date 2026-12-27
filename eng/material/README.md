@@ -77,7 +77,7 @@ pub spmd fn shade_Mossy(
 {
     let rock = deferred.sample_sides(materials, p.rock, s);
     let moss = deferred.sample_above(materials, p.moss, s);
-    return material.height_blend(rock, moss, material.facing_up(s.normal, 0.4, 0.8), 0.15);
+    return material.height_blend(rock, moss, material.facing_up(rock.normal, 0.4, 0.8), 0.15);
 }
 ```
 
@@ -90,7 +90,9 @@ pub spmd fn shade_Mossy(
 | `material.height_blend(a, b, mask, soft)` | b fills the low places of a first. A material's height is the alpha of its color texture |
 | `material.height_share`, `facing_up` | The share alone; a mask by how much a normal points up |
 
-The mask is any number from 0 to 1 that the shader comes up with. The blending is all in the G-buffer pass: lighting sees one
+The mask is any number from 0 to 1 that the shader comes up with. `rock.normal` has the rock's normal map in it and `s.normal`
+is only the mesh's: a mask by the first follows the bumps. The height counts only where the mask is between 0 and 1, so for moss that
+runs down the crevices the mask needs it as well (Layered.lane's `crevices`). The blending is all in the G-buffer pass: lighting sees one
 surface. A definition has at most four textures and layers together. What only a material's row says (coat, fuzz, scatter,
 specular, creases) does not come through a layer; its detail maps do. A layer that is itself of a custom surface, or none, is
 plain white. Reflections, rays and the voxels' light take the first layer's color, roughness and metalness.

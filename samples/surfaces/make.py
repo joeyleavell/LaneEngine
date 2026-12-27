@@ -74,7 +74,7 @@ RIGHT = [
     # (the project's own shader, src/shaders/Layered.lane)
     ("Layers", "moss on rock, 0 to 1", [
         (f"{c}", {"base": (1, 1, 1), "rock": (1, 2, 3, 1, 4)[k], "layered": {"cover": c}})
-        for k, c in enumerate((0.0, 0.2, 0.35, 0.5, 1.0))]),
+        for k, c in enumerate((0.0, 0.27, 0.34, 0.42, 1.0))]),
     ("Scatter color", "none skin wax jade marble", [
         (n, {"base": b, "roughness": 0.35, "bumps": "assets/textures/rock_n.png",
              **({"scatter": 50.0, "scatter_color": c} if c else {})})
