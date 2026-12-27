@@ -285,7 +285,7 @@ cylinder, sphere, plane) makes a model in `assets/models`, puts it in the scene 
 Ctrl+S, closing the window, opening another model, Play or quitting.
 
 - The bar: save, undo and redo (the window's own steps, not the scene's), **Points / Edges / Faces**
-  (1, 2, 3), **See Through** (Alt+Z), **Snap** (Shift+Tab), **Along Face** (N), **Frame** (Home),
+  (1, 2, 3), **See Through** (Alt+Z), **Snap** (Shift+Tab), **Along Face** (N), **Frame** (Home; `.` frames the selection, which the camera then orbits),
   **Place in Scene**.
 - The keys are Blender's. **G / R / S** move, turn and scale with the mouse, no button held: X, Y or Z
   keeps to an axis (again: the face's own), Shift+X, Y or Z to the other two, Ctrl goes in steps. A
