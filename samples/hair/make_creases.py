@@ -89,8 +89,12 @@ def paint(p):
     for far, deep in ((16.0, 0.07), (18.4, 0.10), (21.2, 0.09)):
         a += deep * groove(r - far, 0.5) * below * broken
     # from the nose down past the mouth
-    d, t = along(x, z, curve(((18, -70), (25, -76), (33, -88), (36, -103))))
-    a += 0.62 * soft(d, 2.6) * ends(t, 0.4, 0.75) * (0.8 + 0.2 * broken) * front
+    # (and the cheek that bulges over it: joints that shift skin do not turn its normals, so that is here)
+    line = curve(((17, -66), (24, -75), (33, -86), (36, -106)))
+    d, t = along(x, z, line)
+    past = np.where(x > np.interp(z, [q[1] for q in line[::-1]], [q[0] for q in line[::-1]]), d, -d)
+    a += 2.0 * soft(past, 1.9) * ends(t, 0.4, 0.6) * (0.8 + 0.2 * broken) * front
+    a += 3.2 * smooth(-3, 12, past) * smooth(34, 12, past) * ends(t, 0.3, 0.6) * smooth(-40, -56, z) * front
     d, t = along(x, z, curve(((29.5, -93), (32, -97), (31.5, -105))))
     a += 0.20 * soft(d, 1.0) * ends(t, 0.5, 0.5) * front
     # across the lips
