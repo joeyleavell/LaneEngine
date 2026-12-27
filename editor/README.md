@@ -286,7 +286,7 @@ in the scene too. **Starting Shape**, on the right until the first change, makes
 Ctrl+S, closing the window, opening another model, Play or quitting.
 
 - The bar: save, undo and redo (the window's own steps, not the scene's), **Points / Edges / Faces**
-  (1, 2, 3), **See Through** (Alt+Z), **Wireframe** (Shift+Z: every edge and no faces), **Snap** (Shift+Tab), **Along Face** (N), **Frame** (Home; `.` frames the selection, which the camera then orbits),
+  (1, 2, 3), **See Through** (Alt+Z), **Wireframe** (Shift+Z: every edge and no faces), **Snap** (Shift+Tab; Ctrl held switches it for one drag, here and in the scene view), **Along Face** (N), **Frame** (Home; `.` frames the selection, which the camera then orbits),
   **Place in Scene**.
 - The keys are Blender's. **G / R / S** move, turn and scale with the mouse, no button held: X, Y or Z
   keeps to an axis (again: the face's own), Shift+X, Y or Z to the other two, Ctrl goes in steps. A
