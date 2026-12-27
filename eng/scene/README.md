@@ -293,6 +293,21 @@ locks are and `h.look` its colors and shape (start from `scene.default_hair()` a
   `h.edge_color`; Edge light in the Inspector). In a file: `"hair": { "fur": true, "coat_map": 3, "coat": 40, ... }`.
 - `eng.hair.stage` reads the styles and draws them, in the editor and in games.
 
+## Decals
+
+Pictures projected onto what is there: dirt, cracks, signs (Add > Decal, the Inspector's Decal section, `scene.set_decal(&w, e, d)`).
+The picture is upright in the entity's x and y, is seen from its +z side and goes through its box along z: turn it -90 degrees about x
+to lay it on the ground.
+
+- **Material.** Any Standard Surface one. Its color map's alpha is the picture's shape; its color, roughness, metalness and normal map
+  go over the surface's own. A decal does not glow.
+- **Angle**: how far a surface may be turned from the picture and still show it, so that a sign on a wall does not smear over its edges.
+- **Where not.** It lies on all that is solid in its box, characters too, but not on glass, grass, plants or eyes. The path tracer,
+  voxel light and what is reflected from off the screen do not have it.
+- Of two on one place, the later entity's is on top. `render.MAX_DECALS` at once, of which 256 in view are drawn.
+- **Prefabs.** A part's decal and its fog volume are one override: with either changed, both are the scene's own.
+- **Files.** `"decal": { "material": 3, "size": [1, 1, 0.5], "opacity": 1, "angle": 75 }`.
+
 ## Cloth
 
 Flags, banners and clothes that move ([eng.cloth](../cloth/README.md)): `scene.set_cloth(&w, e, c)`, or the Inspector's
