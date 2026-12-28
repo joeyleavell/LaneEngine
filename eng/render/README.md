@@ -626,6 +626,11 @@ the same outlines (`shaders/plants/leaf.lane`), so nothing changes shape between
 Pictures are drawn twice, first depth alone with the cut, then color where the depth is equal: no pixel is
 shaded for a leaf that another hides.
 
+**Kinds with a leaf picture of their own** show it on the model's cards at every distance until the whole plant is a picture,
+and their far pictures hold colors too. They have no hull behind the leaves: fewer cards farther off are larger ones
+instead. The smaller mips of a cut-out picture keep as much of it as the first one has (`bc.keep_cover`), so crowns do not
+thin with distance; pictures imported before that get it when they are next converted.
+
 **The pictures of plants** (`impostors.lane`, `shaders/plants/far.lane`): each shape seen from 7 x 7 ways over the upper half of
 a sphere, 128 texels a tile (64 for what is under 5 m, 32 under 1.2), made on the GPU from the plant's own wood and leaves when kinds
 are set. They hold normals, how open a place is to the sky, coverage, depth and what is leaf: no color and no light, so

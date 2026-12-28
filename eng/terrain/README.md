@@ -72,7 +72,7 @@ Ground and map revisions select tiles for procedural growth. Hand placement, rem
 undo steps also invalidate affected tiles without reloading models. The mount publishes changed
 [plant ranges](../plants/README.md#editing-a-stand) to rendering and collision together.
 
-`plants` of the file are up to 16 sets, 32 kinds in all ([eng.plants](../plants/README.md)): where they grow, by slope, height,
+`plants` of the file are up to 32 sets, 128 kinds in all ([eng.plants](../plants/README.md)): where they grow, by slope, height,
 patches and ground material, and which models, how many of each, how large and in what colors.
 
 ```json
@@ -84,7 +84,8 @@ patches and ground material, and which models, how many of each, how large and i
 `on` names layers by number. A set that grows on one layer only follows it: paint forest floor, and the
 wood grows there; paint a path, and it makes way. `tints` are the colors a tree's leaves lie
 between, another for each tree. `leaves` is their shape: `oval` (when it is left out), `oak`, `maple`, `birch`, `needles`,
-`daisy`, `poppy` or `spike`; conifers want `needles`. A set's `drifts` (0 to 1) keeps its kinds to patches of their own,
+`daisy`, `poppy` or `spike`; conifers want `needles`. `"picture": "assets/materials/oak leaves.lmat"` puts that cut-out material on
+the model's leaf cards instead; a model whose material 1 is a cut-out has it without being told. `"give": 0` is a plant no wind moves. A set's `drifts` (0 to 1) keeps its kinds to patches of their own,
 as flowers grow. `solid` (default true): its trunk stands in the way.
 
 [Sizes by place](../plants/README.md#where-they-stand): a set's `"stretches": 0.6, "stretch_width": 200` makes parts of a wood old and tall and others

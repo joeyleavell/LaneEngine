@@ -336,6 +336,11 @@ Ctrl+S, closing the window, opening another model, Play or quitting.
   amounts and Ctrl for steps. The right button moves the picture, the wheel zooms, Home shows all of it, `.` the
   selection. **Pack** puts every piece in the picture, none over another, as large beside each other as they are;
   **Same Scale** makes them as large as they are on the model. In Objects mode Pack takes all selected objects.
+- **Painting and holes.** An object with a cut-out material keeps its holes when it is painted, and the saved material is a
+  cut-out too. A **Holes** layer (+ in Layers) changes what is there and no color: the brush cuts, **Torn** frays the edge,
+  **Mend** (E) puts back, also where the material itself has a hole. Hide or delete the layer and all is as before. A material
+  layer with **Cut out** has its own material's holes. Paintings without holes are saved as they always were; one with holes
+  cannot be opened by an older editor.
 - Under **Whole Model**: what lies at 0, 0, 0, where the scene turns the model around. Copies that are in a
   scene already move by as much.
 - On the right: the last tool's amount (change it and the tool runs again), smooth and hard edges,

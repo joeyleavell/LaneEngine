@@ -38,8 +38,14 @@ pictures of whole plants by itself ([how](../render/README.md#trees-and-plants))
 
 **Flowers** are plants like others: stems and blades are the wood, each head is a leaf, and petals make a cup.
 
-A model whose leaves are cards with pictures of twigs shows as cards without the picture: use leaves that
-are geometry, as the [sample's recipes](../../samples/outdoor/assets/recipes/plants.lane) make them.
+**Leaves with a picture of their own.** Where material 1 of a model is a cut-out, or its kind names a `picture`, the model's own
+cards are drawn with it: each keeps its place, its size and its part of the picture. So a kind takes any cut-out material, and
+two kinds of one model may have two. Without one, cards are shown as the built-in shapes above.
+
+**Solid parts** may have up to 4 materials (wood, fruit, caps, dead wood), cut-outs among them. A plant with none but these is
+drawn as itself until it is small on the screen. `give` 0 keeps a kind still in any wind: stones, mushrooms, cacti.
+
+A land has at most 128 kinds (`MAX_KINDS`) in 32 sets (`MAX_SETS`).
 
 A crown with more than 8,192 leaves is thinned to that. The trunk's radius and height, for collision, are
 measured from the wood a stride over the ground.
