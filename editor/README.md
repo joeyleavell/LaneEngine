@@ -314,6 +314,11 @@ makes them an object; a row's menu has **Join**. A mirrored object mirrors aroun
 when it is moved. The eye hides one in this window only. Each has its own mirror; roughness and metalness
 are the model's. To the engine it stays one model: one asset, one entity. Files with more than one object
 say `"lane_model": 2`, which older editors refuse rather than lose objects.
+- Objects can be under one another: drag a row onto another in the Hierarchy (onto no row: out again), or
+  Ctrl+P puts the selected ones under the one selected last, Alt+P takes them out. What is under an object
+  moves, turns, scales and is duplicated with it; deleting it moves them up. Each has an **Origin**, the dot,
+  which it turns around and where its mirror stands: type it, or put it at the object's **Middle**, **Bottom**
+  or the **Selection** (a hinge's edge).
 
 **Any model can be edited.** Tab on an object, or **Edit Model** in its menu, opens what it draws. For a
 `.glb`, `.fbx` or `.lasset` that is an editable copy, a `.lmodel` beside the original, which stays as it
