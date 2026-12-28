@@ -286,14 +286,14 @@ in the scene too. **Starting Shape**, on the right until the first change, makes
 Ctrl+S, closing the window, opening another model, Play or quitting.
 
 - The bar: save, undo and redo (the window's own steps, not the scene's), **Points / Edges / Faces**
-  (1, 2, 3), **See Through** (Alt+Z), **Wireframe** (Shift+Z: every edge and no faces), **Snap** (Shift+Tab; Ctrl held switches it for one drag, here and in the scene view), **Along Face** (N), **Frame** (Home; `.` frames the selection, which the camera then orbits),
+  (1, 2, 3), **See Through** (Alt+Z), **Wireframe** (Shift+Z: every edge and no faces), **Snap** (Shift+Tab; Ctrl held switches it for one drag, here and in the scene view), **Along Face** (N), **View** (a menu, also at the mouse with `` ` `` above Tab),
   **Fly** (Shift+F: how the right button moves the camera), **Place** (in the scene).
 - The keys are Blender's. **G / R / S** move, turn and scale with the mouse, no button held: X, Y or Z
   keeps to an axis (again: the face's own), Shift+X, Y or Z to the other two, Ctrl goes in steps. A
   click or Enter keeps it, a right click or Esc puts it back.
 - A number typed meanwhile is the exact amount, in place of the mouse's: meters for a move (along X until
   an axis is chosen), degrees for a turn, times for a scale. So G X 2 Enter moves by 2 m along X. - turns
-  it the other way (not for a scale), Backspace takes a digit off; without any, the mouse has it again. The
+  it the other way (a scale by less than 0 mirrors, and the faces still look outward), Backspace takes a digit off; without any, the mouse has it again. The
   tools below take one too: Extrude, Inset and Bevel in meters, a sliding Loop Cut from 0 to 1.
 - The tools on the left follow the mouse the same way, from the key or the button: Extrude (E),
   Inset (I), Bevel (Ctrl+B), Loop Cut (Ctrl+R: point at an edge, click, slide, click). Also Fill or
@@ -304,6 +304,23 @@ Ctrl+S, closing the window, opening another model, Play or quitting.
 - **H** hides what is selected, Shift+H everything else, Alt+H shows it all again: faces, or whole objects.
   What is hidden cannot be clicked, painted or selected. It is hidden in this window only: the scene has it,
   and so does the model when it is opened again.
+- **View** looks from the front, back, right, left, top or bottom, without perspective (Ctrl+1, 3 and 7, with
+  Shift the opposite side; Ctrl+5 switches the perspective by itself). Orbiting out of a side brings the
+  perspective back. Home shows the whole model, `.` the selection, which the camera then orbits. **Lengths of
+  Selected Edges** writes them in the view.
+- **Snap to** steps, points, edges or faces (Ctrl+Shift+Tab, or under Moving): with Snap on or Ctrl held, a move,
+  a dragged arrow or an extrude ends at what the mouse points at, on any object. The nearest moving point goes there.
+- **Turn around** the middle, the 3D cursor, what was selected last, or each piece or object by itself
+  (Ctrl+.). C puts the 3D cursor under the mouse, Shift+C at 0, 0, 0.
+- **Falloff** (O): what is near comes along with the selection, less the farther it is. The wheel changes how far
+  while it moves.
+- The wheel gives a loop cut more cuts and a bevel more segments, while they follow the mouse. With points
+  selected, Bevel cuts off the corners. **G G** slides along the edges beside the selection.
+- Under **Edit**: Connect (J: cut a face between two points), Rip (V: tear apart, the side at the mouse
+  follows it), Dissolve (Ctrl+X: take out, no hole), Merge Close (Shift+M), Subdivide, Triangles (Ctrl+T), Quads
+  (Alt+J), Flip (Alt+N), Face Outward (Shift+N). Fill (F) also bridges two borders with different numbers of edges.
+- Under **Whole Model**: what lies at 0, 0, 0, where the scene turns the model around. Copies that are in a
+  scene already move by as much.
 - On the right: the last tool's amount (change it and the tool runs again), smooth and hard edges,
   the face colors, the live mirror, roughness and metalness. A click on the palette colors the
   selected faces.
@@ -319,7 +336,8 @@ floats. It stays in the window, and where it is is kept in the project's cache. 
 Tab to and fro) selects whole objects: click, Shift+click, a box; G, R, S and the handles then move all of
 them, X deletes them, all of them too, a color paints them. In the other modes one object is worked on; a click on another,
 in the pane or the view, changes to it. Shift+D duplicates the selected objects, or faces, and moves the
-copy. **Add** (Shift+A) puts a box, cylinder, sphere or plane beside them, selected. **Separate Selected Faces**
+copy. **Add** (Shift+A) puts a box, cylinder, sphere, plane, cone, torus, ball or grid beside them, selected; until it is
+changed, **Starting Shape** has its number of sides. **Separate Selected Faces**
 makes them an object; a row's menu has **Join**. A mirrored object mirrors around the model's middle, also
 when it is moved. The eye hides one in this window only. Each has its own mirror; roughness and metalness
 are the model's. To the engine it stays one model: one asset, one entity. Files with more than one object

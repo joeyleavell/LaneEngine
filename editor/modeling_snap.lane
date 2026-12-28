@@ -1,0 +1,598 @@
+// editor/modeling_snap.lane: moving exactly, in the Modeling window: what a move snaps to, what
+// parts turn around, falling off around the selection, sliding along edges, and the 3D cursor.
+
+import std.mem;
+import eng.draw2d;
+import eng.model;
+import eng.render.camera;
+import eng.scene;
+import eng.ui;
+
+pub enum SnapTo : u8
+{
+    steps,
+    points,
+    edges,
+    faces,
+}
+
+pub enum PivotAt : u8
+{
+    middle,
+    cursor,
+    last,   // what was selected last
+    each,   // each piece, or object, around its own
+}
+
+const SNAP_NAMES: [4][]const u8 = ["Steps", "Points", "Edges", "Faces"];
+const PIVOT_NAMES: [4][]const u8 = ["Middle", "3D Cursor", "Last Selected", "Each by Itself"];
+const SNAP_PIXELS: f32 = 18.0;
+
+// What a drag needs to know once: made when it is first asked for, dropped when one begins.
+struct DragFacts
+{
+    far: []f32,          // by point: to the nearest selected one
+    middles: []f32x3,    // by point: of its selected piece
+    has_far: bool,
+    has_middles: bool,
+    has_still: bool,
+    still: model.Mesh,   // the faces that stay
+    points: []f32x3,     // the points that stay
+    ends: []f32x3,       // the edges that stay, two points each
+}
+
+// ---------------------------------------------------------------------------
+// What it turns around
+
+fn pivot_point(s: *const Modeling) -> (u32, f32x3)
+{
+    let (n, middle) = moving_middle(s);
+    if (s.pivot == .cursor) { return (n, s.cursor); }
+    if (s.pivot != .last) { return (n, middle); }
+    if (s.whole)
+    {
+        let on = s.shelves[s.shelf].list[s.active].on;
+        return (n, select(on, s.now.mesh.origin, middle));
+    }
+    let (at, there) = last_part(s);
+    return (n, select(there, at, middle));
+}
+
+// The middle of the point, edge or face that was selected last, while it still is.
+fn last_part(s: *const Modeling) -> (f32x3, bool)
+{
+    let m = &s.now.mesh;
+    let i = s.last;
+    if (s.pick == .points && i < m.point_count) { return (m.points[i], m.point_on[i]); }
+    if (s.pick == .faces && i < m.face_count) { return (model.face_center(m, i), m.faces[i].on); }
+    if (s.pick == .edges && i < s.topo.count)
+    {
+        let e = s.topo.edges[i];
+        return ((m.points[e.points.x] + m.points[e.points.y]) * 0.5, e.on);
+    }
+    return (f32x3(0.0), false);
+}
+
+// The topmost selected object that object i goes with.
+fn moving_root(s: *const Modeling, i: u32) -> u32
+{
+    let list = s.shelves[s.shelf].list;
+    var top = i;
+    var k = i;
+    for (step in 0..len(list))
+    {
+        if (list[k].on) { top = k; }
+        k = list[k].parent;
+        if (k == model.NONE) { break; }
+    }
+    return top;
+}
+
+fn piece_middles(s: *Modeling)
+{
+    if (s.facts.has_middles) { return; }
+    s.facts.middles = model.island_middles(&s.starts.arena, &s.start.mesh);
+    s.facts.has_middles = true;
+}
+
+fn point_distances(s: *Modeling)
+{
+    if (s.facts.has_far) { return; }
+    s.facts.far = model.selection_distances(&s.starts.arena, &s.start.mesh);
+    s.facts.has_far = true;
+}
+
+// How much of a move a point makes that is `far` from the selection.
+fn falloff_share(s: *const Modeling, far: f32) -> f32
+{
+    let t = clamp(1.0 - far / max(s.reach, 0.0001), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// A part of a move, `share` 0 to 1.
+fn placing_share(by: *const Placing, share: f32) -> Placing
+{
+    var q = by.turn;
+    if (q.w < 0.0) { q = -q; }
+    var turn = scene.QUAT_IDENTITY;
+    if (length(q.xyz) > 1.0e-6)
+    {
+        let angle = 2.0 * gizmo_atan2(length(q.xyz), q.w) * share;
+        turn = camera.quat_axis_angle(q.xyz, angle);
+    }
+    return {
+        turn = turn,
+        way = by.way,
+        along = 1.0 + (by.along - 1.0) * share,
+        across = 1.0 + (by.across - 1.0) * share,
+        move = by.move * share,
+    };
+}
+
+// The faces of `m` as `was` had them; `mirrored`: turned round, those that moved whole (`all`:
+// every one), for they were scaled inside out.
+fn place_corners(m: *model.Mesh, was: *const model.Mesh, mirrored: bool, all: bool)
+{
+    for (c in 0..was.corner_count) { m.corners[c] = was.corners[c]; }
+    if (!mirrored) { return; }
+    for (f in 0..was.face_count)
+    {
+        let k = was.faces[f];
+        var moved = true;
+        for (c in k.first..k.first + k.count) { moved = moved && was.point_on[was.corners[c]]; }
+        if (all || moved) { model.flip_face(m, f); }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapping
+
+// What stays where it is, of every object that is shown.
+fn find_still(s: *Modeling)
+{
+    if (s.facts.has_still) { return; }
+    let arena = &s.starts.arena;
+    let list = s.shelves[s.shelf].list;
+    if (s.falloff && !s.whole) { point_distances(s); }
+    s.temp.used = 0;
+    let stays = mem.alloc(&s.temp, model.Object, len(list));
+    var n: u64 = 0;
+    var points: u64 = 0;
+    var corners: u64 = 0;
+    for (i in 0..len(list))
+    {
+        if (list[i].hidden || (s.whole && model.moves_along(list, trunc(u32, i)))) { continue; }
+        let own = i == u64(s.active) && !s.whole;
+        var from = mesh_of(s, trunc(u32, i));
+        if (own) { from = &s.start.mesh; }
+        var m = model.copy(&s.temp, from, 0, 0, 0);
+        // (the images of what moves move too: only the half that is worked on counts)
+        if (own) { m.mirror = 0; } else { m = model.mirrored(&s.temp, &m); m.mirror = 0; }
+        stays[n] = model.object("", m);
+        n += 1;
+        points += u64(m.point_count);
+        corners += u64(m.corner_count);
+    }
+    s.facts.points = mem.alloc(arena, f32x3, points);
+    s.facts.ends = mem.alloc(arena, f32x3, corners * 2);
+    var np: u64 = 0;
+    var ne: u64 = 0;
+    for (i in 0..n)
+    {
+        let m = &stays[i].mesh;
+        let moves = mem.alloc(&s.temp, bool, u64(m.point_count));
+        let seen = mem.alloc(&s.temp, bool, u64(m.point_count));
+        let own = !s.whole && i == own_place(s);
+        for (p in 0..m.point_count)
+        {
+            seen[p] = false;
+            moves[p] = own && s.start.mesh.point_on[p];
+            if (own && s.falloff) { moves[p] = s.facts.far[p] < s.reach; }
+        }
+        let count = m.face_count;
+        m.face_count = 0;
+        for (f in 0..count)
+        {
+            let k = m.faces[f];
+            if (k.hidden) { continue; }
+            var stay = true;
+            for (c in k.first..k.first + k.count)
+            {
+                let a = m.corners[c];
+                let next = select(c + 1 == k.first + k.count, k.first, c + 1);
+                let b = m.corners[next];
+                stay = stay && !moves[a];
+                if (!moves[a] && !seen[a])
+                {
+                    seen[a] = true;
+                    s.facts.points[np] = m.points[a];
+                    np += 1;
+                }
+                if (!moves[a] && !moves[b])
+                {
+                    s.facts.ends[ne] = m.points[a];
+                    s.facts.ends[ne + 1] = m.points[b];
+                    ne += 2;
+                }
+            }
+            if (!stay) { continue; }
+            m.faces[m.face_count] = k;
+            m.face_count += 1;
+        }
+    }
+    s.facts.points = s.facts.points[0..np];
+    s.facts.ends = s.facts.ends[0..ne];
+    s.facts.still = model.joined(arena, stays[0..n], false);
+    s.facts.has_still = true;
+}
+
+// Where the active object is among those that are shown.
+fn own_place(s: *const Modeling) -> u64
+{
+    let list = s.shelves[s.shelf].list;
+    var n: u64 = 0;
+    for (i in 0..u64(s.active)) { n += u64(u1(!list[i].hidden)); }
+    return n;
+}
+
+// What a move to the mouse snaps to; false: nothing there.
+fn snap_target(s: *Modeling, v: *const Sight, mouse: f32x2) -> (f32x3, bool)
+{
+    find_still(s);
+    let still = &s.facts.still;
+    let (from, dir) = camera_ray_rect(&s.cam, s.rect, mouse);
+    if (s.snap_to == .faces)
+    {
+        let (f, t) = ray_face(still, from, dir, true);
+        return (from + dir * min(t, 1.0e6), f != model.NONE);
+    }
+    let by_edge = s.snap_to == .edges;
+    let count = select(by_edge, len(s.facts.ends) / 2, len(s.facts.points));
+    var beyond: f32 = -1.0;
+    for (tries in u32(0)..6)
+    {
+        var near = SNAP_PIXELS;
+        var best = f32x3(0.0);
+        var some = false;
+        for (i in 0..count)
+        {
+            var p = f32x3(0.0);
+            if (by_edge)
+            {
+                let a = s.facts.ends[i * 2];
+                let b = s.facts.ends[i * 2 + 1];
+                let (pa, a_ok) = seen_at(v, a);
+                let (pb, b_ok) = seen_at(v, b);
+                if (!a_ok || !b_ok || point_to_segment_dist(mouse, pa, pb) >= near) { continue; }
+                let long = length(b - a);
+                let (t, ok) = ray_axis_param(from, dir, a, model.unit(b - a));
+                if (!ok) { continue; }
+                var share = clamp(t / max(long, 1.0e-6), 0.0, 1.0);
+                // (its ends and its middle draw a little)
+                let wide = length(pb - pa);
+                if (abs(share - 0.5) * wide < 8.0) { share = 0.5; }
+                if (share * wide < 8.0) { share = 0.0; }
+                if ((1.0 - share) * wide < 8.0) { share = 1.0; }
+                p = a + (b - a) * share;
+            }
+            else
+            {
+                p = s.facts.points[i];
+            }
+            let (px, ok) = seen_at(v, p);
+            if (!ok) { continue; }
+            let d = length(px - mouse);
+            if (d < near && d > beyond) { near = d; best = p; some = true; }
+        }
+        if (!some) { return (best, false); }
+        if (s.xray || s.wire) { return (best, true); }
+        let (f, t) = ray_face(still, v.eye, best - v.eye, true);
+        if (f == model.NONE || t > 0.9995) { return (best, true); }
+        beyond = near;
+    }
+    return (f32x3(0.0), false);
+}
+
+// What `move` lacks to put the nearest of the moving points on what is under the mouse.
+fn snap_rest(s: *Modeling, v: *const Sight, mouse: f32x2, move: f32x3) -> (f32x3, bool)
+{
+    let (to, ok) = snap_target(s, v, mouse);
+    s.snapped = ok;
+    s.snap_at = to;
+    if (!ok) { return (f32x3(0.0), false); }
+    var rest = f32x3(0.0);
+    var near: f32 = 1.0e30;
+    let list = s.shelves[s.shelf].list;
+    for (i in 0..len(list))
+    {
+        let own = i == u64(s.active);
+        if (select(s.whole, !model.moves_along(list, trunc(u32, i)), !own)) { continue; }
+        var m = &s.start.mesh;
+        if (!own) { m = &s.starts.list[i].mesh; }
+        for (p in 0..m.point_count)
+        {
+            if (!s.whole && !m.point_on[p]) { continue; }
+            let d = to - (m.points[p] + move);
+            if (dot(d, d) < near) { near = dot(d, d); rest = d; }
+        }
+    }
+    return (rest, true);
+}
+
+fn snaps_to_parts(s: *const Modeling, steps: bool) -> bool { return steps && s.snap_to != .steps; }
+
+// ---------------------------------------------------------------------------
+// Sliding: points along the edges beside the selection
+
+fn begin_slide(s: *Modeling)
+{
+    let (left, right) = model.slide_rails(&s.starts.arena, &s.start.mesh);
+    s.slide_left = left;
+    s.slide_right = right;
+    s.slide_from = model.NONE;
+}
+
+// How far: 1 to the points on one side, -1 to those on the other.
+fn slide_share(s: *Modeling, v: *const Sight, mouse: f32x2, steps: bool) -> f32
+{
+    let m = &s.start.mesh;
+    if (is_typed(s)) { return clamp(typed_amount(s), -1.0, 1.0); }
+    if (s.slide_from == model.NONE)
+    {
+        var near: f32 = 1.0e30;
+        for (i in 0..m.point_count)
+        {
+            if (!m.point_on[i]) { continue; }
+            if (s.slide_left[i] == model.NONE && s.slide_right[i] == model.NONE) { continue; }
+            let (px, ok) = seen_at(v, m.points[i]);
+            if (ok && length(px - s.grab_mouse) < near)
+            {
+                near = length(px - s.grab_mouse);
+                s.slide_from = i;
+            }
+        }
+    }
+    if (s.slide_from == model.NONE) { return 1.0; }
+    let i = s.slide_from;
+    let (at, _) = seen_at(v, m.points[i]);
+    let there = s.slide_left[i] != model.NONE;
+    let to = select(there, s.slide_left[i], s.slide_right[i]);
+    let (end, _) = seen_at(v, m.points[to]);
+    let d = select(there, end - at, at - end);
+    var t = clamp(dot(mouse - s.grab_mouse, d) / max(dot(d, d), 100.0), -1.0, 1.0);
+    if (steps) { t = snapped(t, 0.1); }
+    return t;
+}
+
+fn grab_slide(s: *Modeling, v: *const Sight, mouse: f32x2, steps: bool)
+{
+    let m = &s.start.mesh;
+    let share = slide_share(s, v, mouse, steps);
+    s.dirty = true;
+    for (i in 0..m.point_count)
+    {
+        s.now.mesh.points[i] = m.points[i];
+        if (!m.point_on[i]) { continue; }
+        let l = s.slide_left[i];
+        let r = s.slide_right[i];
+        var to = select(share > 0.0, l, r);
+        var by = abs(share);
+        if (l == model.NONE && r == model.NONE)
+        {
+            // No selected edge there: along the edge that the mouse went.
+            let (edge, along) = edge_toward(s, v, i, mouse - s.grab_mouse);
+            to = edge;
+            if (!is_typed(s)) { by = select(steps, snapped(along, 0.1), along); }
+        }
+        if (to == model.NONE) { continue; }
+        s.now.mesh.points[i] = m.points[i] + (m.points[to] - m.points[i]) * by;
+    }
+}
+
+// The point at the other end of the edge at `p` that goes most like `by` on the screen, and how
+// much of the way there `by` is.
+fn edge_toward(s: *const Modeling, v: *const Sight, p: u32, by: f32x2) -> (u32, f32)
+{
+    let m = &s.start.mesh;
+    let long = length(by);
+    let (at, _) = seen_at(v, m.points[p]);
+    var best = model.NONE;
+    var most: f32 = 0.0;
+    var share: f32 = 0.0;
+    if (long < 1.0) { return (best, share); }
+    for (i in 0..s.topo.count)
+    {
+        let e = s.topo.edges[i].points;
+        if (e.x != p && e.y != p) { continue; }
+        let q = select(e.x == p, e.y, e.x);
+        let (end, ok) = seen_at(v, m.points[q]);
+        let d = end - at;
+        let wide = length(d);
+        if (!ok || wide < 1.0 || m.point_on[q]) { continue; }
+        let like = dot(d, by) / (wide * long);
+        if (like > most)
+        {
+            most = like;
+            best = q;
+            share = clamp(dot(d, by) / (wide * wide), 0.0, 1.0);
+        }
+    }
+    return (best, share);
+}
+
+// ---------------------------------------------------------------------------
+// The 3D cursor
+
+// Where the mouse meets the model, or the ground, or beside the model.
+fn under_mouse(s: *const Modeling) -> f32x3
+{
+    let (from, dir) = camera_ray_rect(&s.cam, s.rect, s.last_mouse);
+    let list = s.shelves[s.shelf].list;
+    var near: f32 = 1.0e30;
+    for (i in 0..object_count(s))
+    {
+        if (!list[i].hidden) { near = min(near, ray_object(mesh_of(s, i), from, dir)); }
+    }
+    let (forward, _, _) = camera_basis(&s.cam);
+    if (near > 1.0e29 && dir.y < -0.02) { near = -from.y / dir.y; }
+    if (near > 1.0e29 || near < 0.0)
+    {
+        near = dot(s.cam.target - from, forward) / max(dot(dir, forward), 0.01);
+    }
+    return from + dir * near;
+}
+
+fn cursor_to_mouse(ed: *Editor)
+{
+    let s = ed.model;
+    s.cursor = under_mouse(s);
+    s.cursor_shown = true;
+    say(ed, "The 3D cursor is here. Ctrl+. (period) chooses what parts turn around");
+}
+
+fn cursor_to_selection(ed: *Editor)
+{
+    let s = ed.model;
+    let (n, middle) = moving_middle(s);
+    if (n == 0) { say(ed, "Select something first"); return; }
+    s.cursor = middle;
+    s.cursor_shown = true;
+}
+
+fn cursor_to_zero(s: *Modeling)
+{
+    s.cursor = f32x3(0.0);
+    s.cursor_shown = s.pivot == .cursor;
+}
+
+fn set_pivot(s: *Modeling, to: PivotAt)
+{
+    s.pivot = to;
+    if (to == .cursor) { s.cursor_shown = true; }
+}
+
+// The cursor, what a move snapped to, and how far a move reaches.
+fn draw_snapping(b: *draw2d.Batch, s: *const Modeling, v: *const Sight)
+{
+    let light = draw2d.rgb(255, 232, 92);
+    if (s.cursor_shown)
+    {
+        let (px, ok) = seen_at(v, s.cursor);
+        if (ok)
+        {
+            draw2d.stroke_circle(b, px.x, px.y, 8.0, 2.0, draw2d.rgb(255, 255, 255));
+            draw2d.stroke_circle(b, px.x, px.y, 8.0, 1.0, draw2d.rgb(235, 70, 70));
+            for (i in u32(0)..4)
+            {
+                let way = f32x2(
+                    select(i == 0, 1.0, select(i == 1, -1.0, 0.0)),
+                    select(i == 2, 1.0, select(i == 3, -1.0, 0.0)),
+                );
+                let p = px + way * 5.0;
+                let q = px + way * 13.0;
+                draw2d.line(b, p.x, p.y, q.x, q.y, 1.4, draw2d.rgb(20, 22, 26));
+            }
+        }
+    }
+    let moves = s.dragging || (s.grab != .none && !s.grab_new);
+    if (!moves) { return; }
+    if (s.snapped)
+    {
+        let (px, ok) = seen_at(v, s.snap_at);
+        if (ok) { draw2d.stroke_circle(b, px.x, px.y, 7.0, 2.2, light); }
+    }
+    if (!s.falloff || s.whole || s.grab == .tool || s.grab == .slide) { return; }
+    // A ring that faces the eye.
+    let (_, right, up) = camera_basis(&s.cam);
+    let (_, middle) = model.selected_middle(&s.now.mesh);
+    var from = middle + right * s.reach;
+    for (i in u32(1)..49)
+    {
+        let a = f32(i) / 48.0 * 6.28318530718;
+        let to = middle + (right * cos(a) + up * sin(a)) * s.reach;
+        model_line(b, v, from, to, 1.3, draw2d.rgba(235, 238, 245, 170));
+        from = to;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Among the options
+
+fn draw_moving_options(ed: *Editor, gui: *ui.Context)
+{
+    let s = ed.model;
+    if (!ui.header(gui, "Moving", true)) { return; }
+    let snaps = SNAP_NAMES;
+    var to = u32(bitcast(u8, s.snap_to));
+    if (ui.combo(gui, "Snap to", snaps[..], &to))
+    {
+        s.snap_to = bitcast(SnapTo, trunc(u8, to));
+        s.gizmo.snap = true;
+    }
+    ui.tooltip(
+        gui,
+        "What moves meet with Snap on (Shift+Tab), or while Ctrl is held. Point at it as you move (Ctrl+Shift+Tab)",
+    );
+    if (s.snap_to == .steps)
+    {
+        ui.drag_f32(gui, "Snap step", &s.snap_step, 0.01, 0.01, 10.0);
+        ui.tooltip(gui, "Meters a move steps by, with Snap on");
+    }
+    let pivots = PIVOT_NAMES;
+    var at = u32(bitcast(u8, s.pivot));
+    if (ui.combo(gui, "Turn around", pivots[..], &at))
+    {
+        set_pivot(s, bitcast(PivotAt, trunc(u8, at)));
+    }
+    ui.tooltip(gui, "What the selection turns and scales around (Ctrl and . period)");
+    ui.checkbox(gui, "Falloff", &s.falloff);
+    ui.tooltip(gui, "What is near the selection comes along, less the farther it is (O)");
+    if (s.falloff)
+    {
+        ui.drag_f32(gui, "Reach", &s.reach, 0.01, 0.01, 1000.0);
+        ui.tooltip(gui, "How far, in meters. The wheel changes it during a move");
+    }
+    if (ui.drag_f32x3(gui, "3D Cursor", &s.cursor, 0.01, 0.0, 0.0)) { s.cursor_shown = true; }
+    ui.tooltip(gui, "A place to turn around. C puts it under the mouse, Shift+C back at 0, 0, 0");
+    let half = floor((ui.content_width(gui) - gui.style.spacing_x) * 0.5);
+    ui.push_id(gui, "cursor");
+    ui.next_width(gui, half);
+    if (ui.button(gui, "To Selection")) { cursor_to_selection(ed); }
+    ui.tooltip(gui, "The 3D cursor to the middle of what is selected");
+    ui.same_line(gui);
+    ui.next_width(gui, half);
+    if (ui.button(gui, "To Zero")) { cursor_to_zero(s); }
+    ui.tooltip(gui, "The 3D cursor back to 0, 0, 0 (Shift+C)");
+    ui.pop_id(gui);
+}
+
+// The menus that Ctrl+. and Ctrl+Shift+Tab open at the mouse.
+fn draw_moving_menus(ed: *Editor, gui: *ui.Context)
+{
+    let s = ed.model;
+    if (s.pivots_asked) { s.pivots_asked = false; ui.open_popup_at_mouse(gui, "##model_pivots"); }
+    if (s.snaps_asked) { s.snaps_asked = false; ui.open_popup_at_mouse(gui, "##model_snaps"); }
+    if (!s.open) { return; }
+    if (ui.begin_popup(gui, "##model_pivots"))
+    {
+        for (i in u32(0)..4)
+        {
+            let to = bitcast(PivotAt, trunc(u8, i));
+            if (ui.menu_item(gui, PIVOT_NAMES[i], s.pivot == to)) { set_pivot(s, to); }
+        }
+        ui.end_popup(gui);
+    }
+    if (ui.begin_popup(gui, "##model_snaps"))
+    {
+        for (i in u32(0)..4)
+        {
+            let to = bitcast(SnapTo, trunc(u8, i));
+            if (ui.menu_item(gui, SNAP_NAMES[i], s.snap_to == to))
+            {
+                s.snap_to = to;
+                s.gizmo.snap = true;
+            }
+        }
+        ui.end_popup(gui);
+    }
+}
