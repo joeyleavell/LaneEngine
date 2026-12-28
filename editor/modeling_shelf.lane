@@ -1,0 +1,391 @@
+// editor/modeling_shelf.lane: the materials under the Modeling window's view, as pictures: those in
+// the project, and the library (eng.procgen.materials). A click puts one on the selected faces, or
+// on the paint layer in hand. One of the library is copied into the project first, as a .lproc of
+// its own to adjust.
+
+import std.cpu;
+import std.fmt;
+import std.fs;
+import std.gpu;
+import std.mem;
+import std.str;
+import eng.assetdb;
+import eng.draw2d;
+import eng.model;
+import eng.procgen as pg;
+import eng.procgen.bake;
+import eng.procgen.materials as matter;
+import eng.project;
+import eng.render;
+import eng.ui;
+
+const BALL: u32 = 96;   // a picture's side, in pixels
+const BALLS_ACROSS: u32 = 20;
+const SHELF_MIN_H: f32 = 120.0;
+const TILE_W: f32 = 92.0;
+const IN_PROJECT: []const u8 = "In Project";
+const EVERYTHING: []const u8 = "Library";
+
+const BALL_THREADS: u32 = 6;
+
+// One thread's part of the pictures: every sixth.
+struct BallShare
+{
+    of: *Library,
+    first: u32,
+}
+
+struct Library
+{
+    looks: *matter.Looks,   // null until the shelf is first shown
+    registry: *pg.Registry,
+    pixels: []u32,
+    width: u32,
+    height: u32,
+    threads: [6]cpu.Thread,
+    shares: [6]BallShare,
+    running: bool,
+    done: u32,              // how many threads are (atomic)
+    texture: u32,           // 0: no pictures yet
+    group: []const u8,
+    text: [48]u8,
+    text_len: u32,
+    list: ui.Region,
+    tall: f32,
+}
+
+fn default_library() -> Library { return { group = EVERYTHING, tall = 200.0, .. }; }
+
+fn draw_balls(share: *BallShare)
+{
+    let l = share.of;
+    var arena = mem.arena_reserve(1 << 28);
+    var i = share.first;
+    while (i < l.looks.count)
+    {
+        arena.used = 0;
+        let look = &l.looks.items[i];
+        let rec = pg.find(l.registry, look.recipe);
+        let x = i % BALLS_ACROSS * BALL;
+        let y = i / BALLS_ACROSS * BALL;
+        if (rec != null)
+        {
+            matter.preview_ball(&arena, rec, look, l.pixels, l.width, x, y, BALL);
+        }
+        i += BALL_THREADS;
+    }
+    mem.arena_release(&arena);
+    cpu.atomic_add(&l.done, 1, .acq_rel);
+}
+
+// The library read, and its pictures begun, the first time; taken once they are made.
+fn ready_library(ed: *Editor, r: *render.Renderer)
+{
+    let l = &ed.model.library;
+    if (l.looks == null)
+    {
+        var arena = mem.arena_reserve(1 << 28);
+        l.looks = &mem.alloc(&arena, matter.Looks, 1)[0];
+        l.registry = &mem.alloc(&arena, pg.Registry, 1)[0];
+        matter.library(l.looks);
+        matter.register(l.registry);
+        l.width = BALLS_ACROSS * BALL;
+        l.height = max((l.looks.count + BALLS_ACROSS - 1) / BALLS_ACROSS, u32(1)) * BALL;
+        l.pixels = mem.alloc(&arena, u32, u64(l.width) * u64(l.height));
+        for (i in 0..BALL_THREADS)
+        {
+            l.shares[i] = { of = l, first = i };
+            l.threads[i] = cpu.spawn(&arena, draw_balls, &l.shares[i]);
+        }
+        l.running = true;
+    }
+    if (!l.running || cpu.atomic_load(&l.done, .acquire) < BALL_THREADS) { return; }
+    for (i in 0..BALL_THREADS) { cpu.join(l.threads[i]); }
+    l.running = false;
+    let bytes = slice(ptr_cast(u8, &l.pixels[0]), len(l.pixels) * 4);
+    let (image, ok) = draw2d.create_texture(&r.canvas, l.width, l.height, .rgba8_srgb, bytes);
+    if (ok) { l.texture = gpu.texture(image); }
+}
+
+fn ball_uv(l: *const Library, i: u32) -> f32x4
+{
+    let w = f32(BALL) / f32(l.width);
+    let h = f32(BALL) / f32(l.height);
+    let x = f32(i % BALLS_ACROSS) * w;
+    let y = f32(i / BALLS_ACROSS) * h;
+    return f32x4(x, y, x + w, y + h);
+}
+
+// A .lproc of `text` in assets/materials called `name`, or "name 2" ... `share`: one there that
+// says the same already will do. The .lmat it bakes, into `out`; "": it could not be written.
+fn put_adjustable(
+    ed: *Editor,
+    name: []const u8,
+    text: []const u8,
+    share: bool,
+    out: []u8,
+) -> []const u8
+{
+    let a = ed.assets;
+    var arena = mem.arena_reserve(1 << 22);
+    defer mem.arena_release(&arena);
+    var path: [520]u8 = undefined;
+    var full: [1040]u8 = undefined;
+    for (i in u32(1)..200)
+    {
+        var b = str.Builder{ buf = path[..], .. };
+        str.append(&b, "assets/materials/");
+        str.append(&b, name);
+        if (i > 1) { str.append(&b, f" {i}"); }
+        let stem = b.len;
+        str.append(&b, ".lmat");
+        let made = assetdb.copy_text(out, str.text(&b));
+        let baked = project.exists(full[0..resolve(a, str.text(&b), full[..])]);
+        b.len = stem;
+        str.append(&b, ".lproc");
+        let to = full[0..resolve(a, str.text(&b), full[..])];
+        if (project.exists(to))
+        {
+            if (!share) { continue; }
+            arena.used = 0;
+            let (old, e) = fs.read_file(&arena, to);
+            if (e == .ok && str.equal(old, text)) { return out[0..made]; }
+            continue;
+        }
+        if (baked) { continue; }
+        project.make_folders(project.parent_of(to));
+        if (fs.write_file(to, text) != .ok) { break; }
+        assetdb.rescan(a.db);
+        return out[0..made];
+    }
+    say(ed, "The material could not be written");
+    return "";
+}
+
+// What a new material of look i says.
+fn look_text(l: *const Library, i: u32, out: []u8) -> []const u8
+{
+    let look = &l.looks.items[i];
+    let rec = pg.find(l.registry, look.recipe);
+    if (rec == null) { return ""; }
+    var b = str.Builder{ buf = out, .. };
+    bake.write(&b, look.recipe, 0, 0, .auto, rec, look.params[..]);
+    return str.text(&b);
+}
+
+// The .lmat in use, on the first selected face or the layer in hand; "": none.
+fn material_in_hand(s: *Modeling) -> []const u8
+{
+    if (s.paint)
+    {
+        let p = painting_here(s);
+        if (p == null) { return ""; }
+        let l = layer_in_hand(p);
+        if (l == null || l.kind != .material || l.look == PLAIN) { return ""; }
+        return look_path(&s.painter, l.look);
+    }
+    let (first, some) = first_chosen(s);
+    if (!some || first.material == 0) { return ""; }
+    return model.material_path(&s.materials, first.material - 1);
+}
+
+// Whether a material picked now has somewhere to go; else the note says what to do first.
+fn can_take_material(ed: *Editor) -> bool
+{
+    let s = ed.model;
+    if (!objects_free(s)) { return false; }
+    if (s.paint)
+    {
+        if (painting_here(s) != null) { return true; }
+        say(ed, "Set the object up for painting first, on the right");
+        return false;
+    }
+    let (_, some) = first_chosen(s);
+    if (!some) { say(ed, "Select the faces it goes on first (A: all of them)"); }
+    return some;
+}
+
+// The .lmat at `path` ("": none) where a click on the shelf puts it.
+fn take_material(ed: *Editor, path: []const u8)
+{
+    let s = ed.model;
+    if (!can_take_material(ed)) { return; }
+    if (!s.paint) { paint_with(ed, path); return; }
+    let q = &s.painter;
+    let p = painting_here(s);
+    var look = PLAIN;
+    if (len(path) > 0) { look = look_of(q, path); }
+    if (look == LOOKS) { say(ed, "Too many materials: save, and open the model again"); return; }
+    let l = layer_in_hand(p);
+    if (l == null || l.kind != .material)
+    {
+        if (!put_layer(s, p, .material, look)) { say(ed, "No more than 8 layers"); return; }
+        say(ed, "A new layer of it: brush it on, or Cover All");
+    }
+    else if (l.look == look)
+    {
+        return;
+    }
+    else
+    {
+        l.look = look;
+    }
+    if (look != PLAIN) { q.last_look = look; }
+    layers_changed(ed, p);
+}
+
+fn take_look(ed: *Editor, i: u32)
+{
+    let l = &ed.model.library;
+    if (!can_take_material(ed)) { return; }
+    var text: [4096]u8 = undefined;
+    var out: [540]u8 = undefined;
+    let says = look_text(l, i, text[..]);
+    if (len(says) == 0) { return; }
+    let path = put_adjustable(ed, l.looks.items[i].name, says, true, out[..]);
+    if (len(path) > 0) { take_material(ed, path); }
+}
+
+// A copy of the adjustable material in hand, for what is selected alone.
+fn make_unique(ed: *Editor, id: u32)
+{
+    let a = ed.assets;
+    let (rec, ok) = assetdb.get(a.db, id);
+    if (!ok || !can_take_material(ed)) { return; }
+    var arena = mem.arena_reserve(1 << 22);
+    defer mem.arena_release(&arena);
+    let (text, e) = fs.read_file(&arena, rec.path);
+    if (e != .ok) { say(ed, "The material could not be read"); return; }
+    var out: [540]u8 = undefined;
+    let path = put_adjustable(ed, rec.stem, text, false, out[..]);
+    if (len(path) == 0) { return; }
+    take_material(ed, path);
+    say(ed, "It has a material of its own now");
+}
+
+fn group_button(gui: *ui.Context, l: *Library, name: []const u8)
+{
+    flow(gui, button_w(gui, name));
+    if (ui.button_active(gui, name, str.equal(l.group, name))) { l.group = name; }
+}
+
+// Under the view, wide x tall at the next widget's place.
+fn draw_shelf(ed: *Editor, gui: *ui.Context, wide: f32, tall: f32)
+{
+    let s = ed.model;
+    let l = &s.library;
+    let a = ed.assets;
+    ui.begin_region(gui, &l.list, "##shelf", wide, tall);
+    defer ui.end_region(gui, &l.list);
+    if (a == null || !a.has_db || l.looks == null)
+    {
+        ui.label_dim(gui, "Open a project to use materials");
+        return;
+    }
+    ui.icon(gui, .search);
+    ui.same_line(gui);
+    ui.next_width(gui, 150.0);
+    ui.input_text(gui, "##find", l.text[..], &l.text_len);
+    let find = l.text[0..u64(l.text_len)];
+    group_button(gui, l, IN_PROJECT);
+    group_button(gui, l, EVERYTHING);
+    for (i in 0..l.looks.count)
+    {
+        let g = l.looks.items[i].group;
+        if (i == 0 || !str.equal(g, l.looks.items[i - 1].group)) { group_button(gui, l, g); }
+    }
+    let now = material_in_hand(s);
+    var first = true;
+    var rel: [1040]u8 = undefined;
+    // (a search goes through everything)
+    if (len(find) > 0 || str.equal(l.group, IN_PROJECT))
+    {
+        var filter = assetdb.Filter{ text = find, kind = .material, .. };
+        let ids = assetdb.view(a.db, &filter);
+        for (i in 0..len(ids))
+        {
+            let (rec, ok) = assetdb.get(a.db, ids[i]);
+            if (!ok || !project.has_extension(rec.path, ".lmat")) { continue; }
+            let name = asset_name(a, rec.path, rel[..]);
+            if (is_painted_file(name)) { continue; }
+            let t = assetdb.thumbnail(a.db, rec.id);
+            let on = len(now) > 0 && project.same_path(now, name);
+            if (!first) { flow(gui, TILE_W); }
+            first = false;
+            ui.push_id_u32(gui, rec.id);
+            if (ui.image_tile(gui, "##own", t.texture, t.uv, TILE_W, rec.stem, "", on))
+            {
+                take_material(ed, name);
+            }
+            ui.tooltip(gui, name);
+            ui.pop_id(gui);
+        }
+        if (first && len(find) == 0)
+        {
+            ui.label_dim(gui, "No materials in the project yet. Pick a group above to add some");
+        }
+    }
+    if (len(find) == 0 && str.equal(l.group, IN_PROJECT)) { return; }
+    ui.push_id(gui, "library");
+    for (i in 0..l.looks.count)
+    {
+        let look = &l.looks.items[i];
+        let here = str.equal(l.group, EVERYTHING) || str.equal(l.group, look.group);
+        let found = ui.contains_text(look.name, find) || ui.contains_text(look.group, find);
+        if (!select(len(find) > 0, found, here)) { continue; }
+        if (!first) { flow(gui, TILE_W); }
+        first = false;
+        ui.push_id_u32(gui, i);
+        let uv = ball_uv(l, i);
+        if (ui.image_tile(gui, "##look", l.texture, uv, TILE_W, look.name, look.group, false))
+        {
+            take_look(ed, i);
+        }
+        ui.tooltip(gui, "From the library: a copy goes into your project, to adjust");
+        ui.pop_id(gui);
+    }
+    ui.pop_id(gui);
+    if (first) { ui.label_dim(gui, "Nothing of that name"); }
+}
+
+// What is in hand: its picture and name, and whether it is one's own to change.
+fn draw_material_card(ed: *Editor, gui: *ui.Context, path: []const u8)
+{
+    let a = ed.assets;
+    if (a == null || !a.has_db) { return; }
+    let r = ui.area(gui, "##card", 0.0, 60.0).rect;
+    let b = &gui.batch;
+    let st = &gui.style;
+    let wide = r.z - r.x;
+    draw2d.framed_rect(b, r.x, r.y, wide, 60.0, st.rounding, st.field, st.button_border, 1.0);
+    var full: [540]u8 = undefined;
+    let id = assetdb.find(a.db, full[0..resolve(a, path, full[..])]);
+    if (len(path) > 0 && id != assetdb.NONE)
+    {
+        let t = assetdb.thumbnail(a.db, id);
+        draw2d.image(b, t.texture, r.x + 5.0, r.y + 5.0, 50.0, 50.0, t.uv, 0xFFFFFFFF, false);
+    }
+    let own = select(len(path) > 0, recipe_behind(a, path), assetdb.NONE);
+    let name: []const u8 = select(len(path) > 0, project.stem_of(path), "No material");
+    var what: []const u8 = "Pick one below the view";
+    if (len(path) > 0) { what = "Fixed: from its own textures"; }
+    if (len(path) > 0 && id == assetdb.NONE) { what = "Baking..."; }
+    if (own != assetdb.NONE && id != assetdb.NONE) { what = "Adjustable"; }
+    draw2d.text(b, gui.fonts.bold, r.x + 64.0, r.y + 11.0, name, st.text);
+    draw2d.text(b, gui.fonts.small, r.x + 64.0, r.y + 33.0, what, st.text_dim);
+    if (len(path) == 0) { return; }
+    let half = floor((ui.content_width(gui) - st.spacing_x) * 0.5);
+    if (own != assetdb.NONE)
+    {
+        ui.next_width(gui, half);
+        if (ui.button(gui, "Make Unique")) { make_unique(ed, own); }
+        ui.tooltip(
+            gui,
+            "A copy for what is selected. Until then the sliders change it everywhere it is used",
+        );
+        ui.same_line(gui);
+    }
+    ui.next_width(gui, half);
+    if (ui.button(gui, "Remove")) { take_material(ed, ""); }
+    ui.tooltip(gui, "No material here, only a color");
+}

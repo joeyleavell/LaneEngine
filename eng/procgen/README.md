@@ -131,9 +131,12 @@ with `--gpu`:
 ## The engine's own materials (`eng.procgen.materials`)
 
 Every project has these recipes in the editor, beside its own (whose names go first): it needs no
-`build.dll("procgen", ...)` for them. `worn_metal` is metal, bare or painted, with scratches,
-dents, rust and dirt. New, Material in Content makes one, or New in the Modeling window's
-materials. To add one, register it in `materials.lane` and list it in `OFFERS`.
+`build.dll("procgen", ...)` for them. A file for each family (`metal.lane`,
+`wood.lane`, `building.lane` ..) has its recipes, registered in `<family>_register`, and their
+ready-made looks in `<family>_looks`: `looks.lane` is the library that the Modeling window's shelf
+shows, `wear.lane` what they share (scratches, dents, dirt, moss). A `u32` whose label is like
+"Weave: plain, twill" is a choice of those. `matview <out.png> [text]` (tools/matview) draws the
+looks: tiled, on a ball and close up.
 
 ## Texture recipes
 
