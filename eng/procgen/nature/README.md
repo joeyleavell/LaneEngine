@@ -41,6 +41,8 @@ what the file is about (`oak_`, `cliff_`).
   In each cell the stem comes in at the middle of the lower edge (v largest) and grows up to smaller v; nothing touches the cell's
   edge. The color goes on under what is cut away, so that edges have no dark rim. The picture has `opacity` in its channels, and its
   `.lmat` comes out as cut-out and two-sided.
+- **A leaf picture's size in life** is its recipe's `span` ("Twig: Size, m"): what one cell shows, in meters. A card as large as
+  that has leaves of the right size; `leaf_span(name)` gives it for a look.
 - **Normals of leaves** point as the crown's surface does (`quad_lit`), not as each card does: a crown is lit as one soft thing.
 - **Bark** has UVs in meters (`uv_scale` or `quad_uv`), v along the branch, and goes a whole number of times around.
 - **Budgets**, closest view: pebble 50 to 200 triangles, boulder 1,500 to 5,000, cliff piece 5,000 to 20,000, flower or fern 50 to 400,
