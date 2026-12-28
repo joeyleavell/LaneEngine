@@ -1,0 +1,48 @@
+# eng.procgen.nature
+
+Trees, plants and rocks from sliders, with their pictures. A **recipe** makes a mesh or a picture from numbers; a
+**preset** is a recipe with its sliders set, a seed, and a look for each of the mesh's materials. The Nature shelf, the
+agents' tools and `natview` all read the same list (`nature.presets`).
+
+```
+lane build --target natview
+lane-out\natview\natview.exe out.png oak birch --post --seeds 3        what they look like, without a window
+lane-out\natview\natview.exe out.png "mossy boulder" --view close --light behind --set moss 0.8
+lane-out\matview\matview.exe out.png "oak leaves"                      a picture by itself
+```
+
+## Files
+
+| | |
+|---|---|
+| `nature.lane` | `Preset`, `add_preset`, and the lists |
+| `leaves*.lane` | Pictures of leaves and twigs |
+| `trees*.lane` | Trees, and barks |
+| `rocks*.lane` | Rocks, boulders, cliffs |
+| `flora*.lane` | Bushes, flowers, grasses, mushrooms, cacti, crops |
+
+All files of the folder are one module: a function's name must be the only one of its kind, so start private names with
+what the file is about (`oak_`, `cliff_`).
+
+## Rules
+
+- **Meters, y up**, the foot at the origin, on the ground y = 0; what goes into the ground reaches below it. Life size.
+- **The seed is the .lproc's**: `m.seed` (`job.seed` in a shape field). It is not a slider. Another seed is another one of
+  the same kind, never a broken one; the same seed is the same mesh on every machine.
+- **At most 48 sliders** and 240 bytes for a mesh, 24 numbers and 88 bytes for a picture. Each has `@range` and `@label`, and
+  labels that belong together start with their group and a colon: `"Shape: Height"`, `"Leaves: Size"`. Group words: Shape, Trunk,
+  Branches, Roots, Leaves, Bark, Flowers, Surface, Detail.
+- **A `simplify` slider**, 0 to 1 (`"Detail: Simplify"`), wherever it makes sense: 0 realistic, 1 low-poly.
+- **Slots.** A tree's or plant's materials: 0 wood or stems, 1 leaf cards, 2 and 3 other solid parts (petals, fruit, caps, dead
+  wood). A rock's: 0 its stone, 1 what lies on it.
+- **A leaf card** is a separate piece of one or two quads (4 triangles at the most), sharing no vertices with another, with UVs on one cell of
+  the picture. Whoever draws plants by the thousand takes these out of the mesh and draws them its own way.
+- **A leaf picture is an atlas of 2 x 2 cells**, four different ones of the same kind (a twig with leaves, a frond, one large leaf).
+  In each cell the stem comes in at the middle of the lower edge (v largest) and grows up to smaller v; nothing touches the cell's
+  edge. The color goes on under what is cut away, so that edges have no dark rim. The picture has `opacity` in its channels, and its
+  `.lmat` comes out as cut-out and two-sided.
+- **Normals of leaves** point as the crown's surface does (`quad_lit`), not as each card does: a crown is lit as one soft thing.
+- **Bark** has UVs in meters (`uv_scale` or `quad_uv`), v along the branch, and goes a whole number of times around.
+- **Budgets**, closest view: pebble 50 to 200 triangles, boulder 1,500 to 5,000, cliff piece 5,000 to 20,000, flower or fern 50 to 400,
+  bush 500 to 2,000 and leaves, tree 3,000 to 10,000 of wood and at most 8,192 leaf cards.
+- A mesh in under half a second, so that a slider can be dragged.
