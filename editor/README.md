@@ -287,21 +287,27 @@ Ctrl+S, closing the window, opening another model, Play or quitting.
 
 - The bar: save, undo and redo (the window's own steps, not the scene's), **Points / Edges / Faces**
   (1, 2, 3), **See Through** (Alt+Z), **Wireframe** (Shift+Z: every edge and no faces), **Snap** (Shift+Tab; Ctrl held switches it for one drag, here and in the scene view), **Along Face** (N), **Frame** (Home; `.` frames the selection, which the camera then orbits),
-  **Place in Scene**.
+  **Fly** (Shift+F: how the right button moves the camera), **Place** (in the scene).
 - The keys are Blender's. **G / R / S** move, turn and scale with the mouse, no button held: X, Y or Z
   keeps to an axis (again: the face's own), Shift+X, Y or Z to the other two, Ctrl goes in steps. A
   click or Enter keeps it, a right click or Esc puts it back.
 - The tools on the left follow the mouse the same way, from the key or the button: Extrude (E),
   Inset (I), Bevel (Ctrl+B), Loop Cut (Ctrl+R: point at an edge, click, slide, click). Also Fill or
   Join (F), Merge (M), Delete (X), Paint (P), Select without handles (W). A tool is dim until
-  something it works on is selected. A selects all, Alt+A none.
+  something it works on is selected. A selects all, Alt+A none, Ctrl+I what is not selected instead.
+- **L** selects all that hangs together with what is under the mouse, Ctrl+L with what is selected; Ctrl and
+  + or - (beside the zero, or on the number pad) add a ring of faces around the selection or take one off.
+- **H** hides what is selected, Shift+H everything else, Alt+H shows it all again: faces, or whole objects.
+  What is hidden cannot be clicked, painted or selected. It is hidden in this window only: the scene has it,
+  and so does the model when it is opened again.
 - On the right: the last tool's amount (change it and the tool runs again), smooth and hard edges,
   the face colors, the live mirror, roughness and metalness. A click on the palette colors the
   selected faces.
 - The view: click to select, Shift to add, drag a box, double-click an edge for its loop. Shift and
-  drag a move handle to extrude. Drag with the right button (or Alt and the left) to orbit, with the
-  middle one to pan, and use the wheel to zoom. Hold the right button and use W A S D, Q and E to fly,
-  as in the scene view. Space goes from the move handles to rotate to scale.
+  drag a move handle to extrude. Drag with Alt and the left button to orbit, with the middle one to pan,
+  and use the wheel to zoom. With **Fly** on, the right button looks around and W A S D, Q and E fly while
+  it is held, as in the scene view; off, it orbits until one of those keys is used. The project's cache
+  remembers which. Space goes from the move handles to rotate to scale.
 
 **A model can have several objects**, up to 64, in the **Hierarchy** pane. It is above the options on
 the right; drag it by its title to below them, to either side of the view, or over the view, where it
