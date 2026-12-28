@@ -362,8 +362,11 @@ open get new parts when they are opened, and keep them once saved. Files with an
 `.glb`, `.fbx` or `.lasset` that is an editable copy, a `.lmodel` beside the original, which stays as it
 is; the object then draws the copy (one undo step; other objects with the original keep it).
 **Edit a Copy as Model** in Content makes the copy alone. Triangles are joined into four-cornered faces
-where they lie flat, and materials, `.lmat` files, vertex colors and textures become one color a face.
-Textures as such, skeletons and see-through surfaces are not kept, and 30,000 triangles is the most.
+where they lie flat and their texture goes on over the edge. The copy keeps the UVs and the materials:
+`.lmat` files that the original names, and those it holds itself, which are written to a folder beside the
+copy (`tree_materials` for `tree.lmodel`) with their images as they were in it. A material that is only a color
+becomes face colors, and so do vertex colors, one a face. Skeletons are not kept; 32 materials and 30,000
+triangles are the most.
 A character in the scene stays as it is, since the copy could not move.
 
 The keys are the window's while the mouse is over it or it was clicked last. The tool command
