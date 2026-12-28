@@ -325,7 +325,8 @@ Ctrl+S, closing the window, opening another model, Play or quitting.
   and the line below says so. **Automatic Unwrap** cuts where the model bends most, whatever its seams; **Seams
   from Texture** then marks where that was, to change it. While faces are what is selected, only those are
   unwrapped; else the whole object, or all selected objects in one picture. **Show Checker** puts numbered-size
-  fields in place of the textures, in this window only: even squares lie well.
+  fields in place of the materials, in this window only: even squares lie well. **Hide Checker**, over the view, or
+  picking a material shows the materials again.
 - The **UV pane** (Shift+U, or under Unwrap) shows the pieces in their picture, over the texture or the checker. It
   splits the view; drag it by its title to another side, or its edge to size it. What is selected there is
   selected on the model, and the other way round. Click a piece, Shift+click for more, or drag a box; drag a piece to
