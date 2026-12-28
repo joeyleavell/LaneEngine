@@ -348,6 +348,16 @@ say `"lane_model": 2`, which older editors refuse rather than lose objects.
   which it turns around and where its mirror stands: type it, or put it at the object's **Middle**, **Bottom**
   or the **Selection** (a hinge's edge).
 
+**Materials.** Under **Material**, a click on one of the project's `.lmat` files gives it to the selected
+faces, or objects in the Objects mode; or drag one from Content onto a face. A color then tints it. The view
+shows its color and normal map. The texture lies flat on each face, a repeat a meter, and goes on straight
+in the next face and over what is cut, beveled or pulled out. **Size**, **Turn** and **Offset** change that.
+**Fit to Face** puts one repeat just over each face, which then has UVs of its own, that the tools carry
+along; **Lay Flat** goes back. A moved object takes its texture along. In the scene a model has a part for
+each of its materials (32 at most); one that was given another material there keeps it. Scenes that are not
+open get new parts when they are opened, and keep them once saved. Files with any of this say
+`"lane_model": 3`; the others are written as before.
+
 **Any model can be edited.** Tab on an object, or **Edit Model** in its menu, opens what it draws. For a
 `.glb`, `.fbx` or `.lasset` that is an editable copy, a `.lmodel` beside the original, which stays as it
 is; the object then draws the copy (one undo step; other objects with the original keep it).
