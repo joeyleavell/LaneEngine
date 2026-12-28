@@ -48,3 +48,23 @@ what the file is about (`oak_`, `cliff_`).
 - **Budgets**, closest view: pebble 50 to 200 triangles, boulder 1,500 to 5,000, cliff piece 5,000 to 20,000, flower or fern 50 to 400,
   bush 500 to 2,000 and leaves, tree 3,000 to 10,000 of wood and at most 8,192 leaf cards.
 - A mesh in under half a second, so that a slider can be dragged.
+
+## Trees
+
+One recipe, `tree`, makes them all; `Tree` in `trees.lane` has its sliders. What it grows (`Grows`):
+
+| | |
+|---|---|
+| to the light | A trunk, limbs, and twigs that grow to where there is light in the crown. `Goes through` low: the trunk parts early, into limbs without leaves up to the crown; 1: up to the top. Two trunks with a strong `Twist` wind about each other |
+| in tiers | Conifers. `Goes through` under 0.3: a crown of several leaders (cedar). `Twigs` 1: ropes with leaves all round (monkey puzzle). `Stilts` are knees |
+| from one crown | Palms, yuccas, dragon trees, mushrooms: a stem, or one that parts until there are as many crowns as `Twigs, or crowns` |
+| as canes | Bamboo |
+
+- **State**: alive, bare, dead, sawn stump, broken stump, sawn log, fallen log, from the same sliders and seed. `put_ages`
+  (`trees_set_common.lane`) makes a tree's sapling, young, old, bare and dead one, stumps and logs from its preset.
+- **Slot 2** holds what the tree needs: moss (`Fruit` none), fruit, flowers on upright cards (7), the bark of the upper trunk (6: birch,
+  Scots pine; slot 3 is then the bark of thin twigs instead of cut wood), or the dry skirt of a palm. So a tree has fruit or moss, not both.
+- **Moss** is a second skin over the wood (`trees_moss.lane`): closed where it is thick (v 0 to 0.42 of its picture), with a ragged
+  fringe at its edge (v 0.42 to 0.97).
+- **Fronds** are strips of several quads that share vertices, each on a part of one cell.
+- A preset has 17,000 to 40,000 triangles with its leaves; `Wood triangles` and `Simplify` bring it down.
