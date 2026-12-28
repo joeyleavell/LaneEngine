@@ -1,0 +1,401 @@
+// editor.studio: the making threads. Each turns what is wanted into a model and the materials it
+// wears, in memory, and hands both to the drawing thread.
+
+import std.cpu;
+import std.fs;
+import std.mem;
+import std.str;
+import std.time;
+import eng.asset;
+import eng.assetdb;
+import eng.procgen.bake;
+import eng.procgen.nature;
+import eng.render.data;
+
+@link("kernel32") extern "C" fn DeleteFileA(path: *const u8) -> i32;
+@link("kernel32") extern "C" fn RemoveDirectoryA(path: *const u8) -> i32;
+
+const FITS: u32 = 4096;   // points of a model that the camera is fitted to
+const LOOKS: u32 = 400;   // materials a maker keeps
+const MAPS: u32 = 4;      // color, normal, roughness and metal, light of its own
+
+// A material as the renderer takes it.
+struct Ready
+{
+    name: []const u8,
+    row: data.Material,   // without its textures
+    maps: [MAPS]asset.Asset,
+    has: [MAPS]bool,
+    ok: bool,
+}
+
+const FREE: u32 = 0;    // the maker's to fill
+const READY: u32 = 1;   // the drawing thread's
+const DRAWN: u32 = 2;   // it has it on its stage
+
+struct Made
+{
+    state: u32,    // (atomic)
+    preset: u32,   // whose picture (NONE: the live one)
+    serial: u32,
+    thing: u32,
+    order: u32,
+    asset: asset.Asset,
+    own: Ready,    // the material of a mesh with pictures of its own
+    has_own: bool,
+    looks: [SLOTS]*const Ready,
+    points: []f32x3,
+    size: f32x3,
+    triangles: u32,
+    rock: bool,
+    why: []const u8,
+    arena: mem.Arena,
+}
+
+struct Maker
+{
+    s: *Studio,
+    live: bool,
+    side: u32,         // of its materials' pictures
+    thread: cpu.Thread,
+    b: *bake.Baker,
+    pool: cpu.Pool,
+    held: mem.Arena,   // what stays: the baker, the materials
+    temp: mem.Arena,
+    looks: []Ready,
+    look_count: u32,
+    made: [2]Made,
+    order: u32,
+    dir: [640]u8,
+    dir_len: u32,
+}
+
+fn maker_loop(m: *Maker)
+{
+    let s = m.s;
+    m.held = mem.arena_reserve(u64(1) << 34);
+    m.temp = mem.arena_reserve(u64(1) << 33);
+    for (k in 0..2) { m.made[k].arena = mem.arena_reserve(u64(1) << 32); }
+    var done: u32 = 0;     // the serial made last
+    var drafted = false;   // and that was only quickly
+    var since: u64 = 0;
+    while (!quits(s))
+    {
+        if (!is_open(s)) { wait_event(select(m.live, s.wake_live, s.wake_makes), 100); continue; }
+        if (m.b == null) { begin_maker(m); }
+        if (!m.live)
+        {
+            let slot = free_slot(m);
+            if (slot == NONE) { wait_event(s.wake_makes, 20); continue; }
+            let i = take_next(s, MISSING, MAKING);
+            if (i == NONE) { wait_event(s.wake_makes, 200); continue; }
+            make_preset(m, &m.made[slot], i);
+            continue;
+        }
+        let serial = cpu.atomic_load(&s.serial, .acquire);
+        let settled = drafted && time.now_ns() - since > 350000000;
+        if (serial == done && !settled)
+        {
+            wait_event(s.wake_live, select(drafted, u32(50), 200));
+            continue;
+        }
+        let slot = free_slot(m);
+        if (slot == NONE) { wait_event(s.wake_live, 5); continue; }
+        var w = Wanted{ .. };
+        take_lock(s);
+        w = s.wanted;
+        let now = cpu.atomic_load(&s.serial, .acquire);
+        drop_lock(s);
+        let quick = now != done;
+        clean_temp(m);
+        let q = &m.made[slot];
+        q.arena.used = 0;
+        q.serial = now;
+        q.preset = NONE;
+        q.thing = w.thing;
+        // While it changes, a stone goes without pictures of its own; then it gets them.
+        drafted = make_one(m, q, &w, quick);
+        since = time.now_ns();
+        done = now;
+        hand_over(m, q);
+    }
+    if (m.b == null) { return; }
+    bake.destroy(m.b);
+    clean_folder(m);
+}
+
+// Its folder goes, with the few files that are ever in it.
+fn clean_folder(m: *Maker)
+{
+    let ends: [9][]const u8 = [
+        ".glb",
+        ".lproc",
+        ".lmat",
+        "_color.png",
+        "_n.png",
+        "_mr.png",
+        "_e.png",
+        "_grain_color.png",
+        "_grain_n.png",
+    ];
+    for (i in 0..len(ends))
+    {
+        DeleteFileA(ended(m, work_path(m, "one", ends[i])));
+        DeleteFileA(ended(m, work_path(m, "look", ends[i])));
+    }
+    RemoveDirectoryA(ended(m, m.dir[0..u64(m.dir_len)]));
+}
+
+// With the zero C wants.
+fn ended(m: *Maker, path: []const u8) -> *const u8
+{
+    let out = mem.alloc(&m.temp, u8, len(path) + 1);
+    for (i in 0..len(path)) { out[i] = path[i]; }
+    out[len(path)] = 0;
+    return out.ptr;
+}
+
+// (the generators count on memory that nobody has written to)
+fn clean_temp(m: *Maker)
+{
+    mem.arena_release(&m.temp);
+    m.temp = mem.arena_reserve(u64(1) << 33);
+}
+
+fn free_slot(m: *Maker) -> u32
+{
+    for (k in u32(0)..2) { if (cpu.atomic_load(&m.made[k].state, .acquire) == FREE) { return k; } }
+    return NONE;
+}
+
+fn hand_over(m: *Maker, q: *Made)
+{
+    let s = m.s;
+    m.order += 1;
+    q.order = m.order;
+    if (len(q.why) > 0)
+    {
+        if (q.preset != NONE) { cpu.atomic_store(&s.state[q.preset], FAILED, .release); return; }
+        take_lock(s);
+        let n = min(len(q.why), len(s.why));
+        for (i in 0..n) { s.why[i] = q.why[i]; }
+        s.why_len = trunc(u32, n);
+        drop_lock(s);
+        return;
+    }
+    cpu.atomic_store(&q.state, READY, .release);
+    set_event(s.wake_draw);
+}
+
+// Its generators, and a folder of its own to work in.
+fn begin_maker(m: *Maker)
+{
+    let s = m.s;
+    var b = str.Builder{ buf = m.dir[..], .. };
+    str.append(&b, dir_of(s));
+    str.append(&b, f"\\work{GetCurrentProcessId()}{select(m.live, "a", "b")}");
+    m.dir_len = trunc(u32, len(str.text(&b)));
+    asset.make_dirs(&m.temp, str.text(&b));
+    m.pool = cpu.create_pool(&m.held, { threads = select(m.live, u32(8), 4) });
+    m.b = bake.create(&m.held, { threads = select(m.live, u32(8), 4), .. });
+    bake.use_recipes(m.b, nature.register_all);
+    m.looks = mem.alloc(&m.held, Ready, u64(LOOKS));
+    if (m.live) { return; }
+    // Pictures by a generator that has changed since are made again.
+    for (i in 0..s.presets.count)
+    {
+        let rec = bake.find(m.b, s.presets.items[i].recipe);
+        if (rec == null) { continue; }
+        let code = bake.recipe_hash(m.b, rec);
+        let at = cpu.atomic_load(&s.state[i], .acquire);
+        if (s.code[i] != code && (at == SHOWN || at == PIXELS))
+        {
+            cpu.atomic_cas(&s.state[i], at, MISSING, .acq_rel);
+        }
+    }
+}
+
+fn make_preset(m: *Maker, q: *Made, i: u32)
+{
+    let s = m.s;
+    let p = &s.presets.items[i];
+    var w = Wanted{ seed = p.seed, params = p.params, looks = p.slots, .. };
+    w.recipe_len = trunc(u32, min(len(p.recipe), len(w.recipe)));
+    for (k in 0..u64(w.recipe_len)) { w.recipe[k] = p.recipe[k]; }
+    clean_temp(m);
+    q.arena.used = 0;
+    q.preset = i;
+    make_one(m, q, &w, true);
+    let rec = bake.find(m.b, p.recipe);
+    if (rec != null) { s.code[i] = bake.recipe_hash(m.b, rec); }
+    hand_over(m, q);
+}
+
+fn work_path(m: *Maker, name: []const u8, end: []const u8) -> []const u8
+{
+    var b = str.builder(&m.temp, u64(m.dir_len) + len(name) + len(end) + 2);
+    str.append(&b, m.dir[0..u64(m.dir_len)]);
+    str.append(&b, "\\");
+    str.append(&b, name);
+    str.append(&b, end);
+    return str.text(&b);
+}
+
+// True: it could have pictures of its own, and `quick` left them out.
+fn make_one(m: *Maker, q: *Made, w: *Wanted, quick: bool) -> bool
+{
+    q.why = "";
+    q.has_own = false;
+    let recipe = w.recipe[0..u64(w.recipe_len)];
+    let rec = bake.find(m.b, recipe);
+    if (rec == null) { q.why = "Its generator is not there"; return false; }
+    var plain = false;
+    for (i in 0..rec.param_count)
+    {
+        let p = &rec.params[i];
+        if (!same_text(p.name, "picture") || bake.get_u32(w.params[..], p.offset) == 0)
+        {
+            continue;
+        }
+        plain = quick;
+        bake.set_param_u32(w.params[..], p.offset, select(quick, u32(0), 1));
+    }
+    var b = str.builder(&m.temp, 16384);
+    bake.write(&b, recipe, 0, w.seed, .cpu, rec, w.params[..]);
+    let dir = m.dir[0..u64(m.dir_len)];
+    if (fs.write_file(work_path(m, "one", ".lproc"), str.text(&b)) != .ok)
+    {
+        q.why = "There is no room on the disk";
+        return false;
+    }
+    let done = bake.bake_file(m.b, &m.temp, dir, "one.lproc", [], "");
+    if (!done.ok) { q.why = bake.copy_text(&q.arena, done.message); return false; }
+    let (glb, e) = fs.read_file(&m.temp, work_path(m, "one", ".glb"));
+    if (e != .ok) { q.why = "It could not be read again"; return false; }
+    let got = asset.convert_with(&m.temp, &m.pool, glb, false);
+    if (!got.ok) { q.why = bake.copy_text(&q.arena, got.message); return false; }
+    let (a, bad) = asset.open(kept_bytes(&q.arena, got.bytes));
+    if (bad != .ok) { q.why = "It could not be converted"; return false; }
+    q.asset = a;
+    q.triangles = done.triangles;
+    q.rock = rec.mesh.sdf != null;
+    if (len(done.own) > 0)
+    {
+        read_ready(m, &q.arena, done.own, &q.own);
+        q.has_own = q.own.ok;
+    }
+    for (k in 0..u64(SLOTS))
+    {
+        q.looks[k] = null;
+        if (!q.has_own && len(w.looks[k]) > 0) { q.looks[k] = look_ready(m, w.looks[k]); }
+    }
+    pick_points(q);
+    return plain;
+}
+
+// A copy, at an address that is a multiple of 16.
+fn kept_bytes(arena: *mem.Arena, from: []const u8) -> []const u8
+{
+    let room = mem.alloc(arena, f32x4, len(from) / 16 + 1);
+    let to = slice(ptr_cast(u8, &room[0]), len(from));
+    for (i in 0..len(from)) { to[i] = from[i]; }
+    return to;
+}
+
+// Some of its points, spread over it, and how large it is.
+fn pick_points(q: *Made)
+{
+    let a = &q.asset;
+    let n = min(trunc(u32, len(a.positions)), FITS);
+    q.points = mem.alloc(&q.arena, f32x3, u64(max(n, 1)));
+    q.points[0] = f32x3(0.0);
+    var lo = f32x3(1.0e9);
+    var hi = f32x3(-1.0e9);
+    var count: u64 = 0;
+    let step = max(len(a.positions) / u64(max(n, 1)), 1);
+    for (i in 0..len(a.instances))
+    {
+        let inst = a.instances[i];
+        let k = &a.meshes[inst.mesh];
+        var v: u64 = 0;
+        while (v < u64(k.vertex_count))
+        {
+            // (they are not turned: the generators write one node)
+            let p = inst.pos_scale.xyz
+                + unpacked(a.positions[u64(k.vertex_offset) + v], k.bounds) * inst.pos_scale.w;
+            lo = min(lo, p);
+            hi = max(hi, p);
+            if (count < len(q.points)) { q.points[count] = p; count += 1; }
+            v += step;
+        }
+    }
+    q.points = q.points[0..max(count, 1)];
+    q.size = select(count > 0, hi - lo, f32x3(1.0));
+}
+
+// 21-bit cube coordinates in the mesh's bounds (data.decode_position).
+fn unpacked(p: u32x2, bounds: f32x4) -> f32x3
+{
+    let x = p.x & 0x1FFFFF;
+    let y = (p.x >> 21) | ((p.y & 0x3FF) << 11);
+    let z = (p.y >> 10) & 0x1FFFFF;
+    let t = f32x3(f32(x), f32(y), f32(z)) * (2.0 / 2097151.0) - 1.0;
+    return bounds.xyz + t * bounds.w;
+}
+
+// The look called `name`, made the first time. Null: there is none, or no more room.
+fn look_ready(m: *Maker, name: []const u8) -> *const Ready
+{
+    for (i in 0..m.look_count)
+    {
+        let r = &m.looks[i];
+        if (same_text(r.name, name)) { if (r.ok) { return r; } return null; }
+    }
+    if (m.look_count == LOOKS) { return null; }
+    let looks = m.s.looks;
+    let r = &m.looks[m.look_count];
+    r.name = name;
+    r.ok = false;
+    m.look_count += 1;
+    for (i in 0..looks.count)
+    {
+        let l = &looks.items[i];
+        if (!same_text(l.name, name)) { continue; }
+        let rec = bake.find(m.b, l.recipe);
+        if (rec == null) { return null; }
+        var b = str.builder(&m.temp, 16384);
+        bake.write(&b, l.recipe, m.side, 1, .cpu, rec, l.params[..]);
+        fs.write_file(work_path(m, "look", ".lproc"), str.text(&b));
+        let done = bake.bake_file(m.b, &m.temp, m.dir[0..u64(m.dir_len)], "look.lproc", [], "");
+        if (done.ok) { read_ready(m, &m.held, done.material, r); }
+        break;
+    }
+    if (r.ok) { return r; }
+    return null;
+}
+
+// The .lmat `rel` in the maker's folder with its textures, kept in `keep`.
+fn read_ready(m: *Maker, keep: *mem.Arena, rel: []const u8, out: *Ready)
+{
+    out.ok = false;
+    let l = assetdb.new_lmat(&m.temp);
+    let (loaded, _) = assetdb.load_lmat(&m.temp, work_path(m, rel, ""), l);
+    if (!loaded) { return; }
+    out.row = assetdb.material_factors(l);
+    let slots: [MAPS]assetdb.Slot = [.base_color, .normal, .metal_rough, .emissive];
+    let roles: [MAPS]asset.Role = [.color, .normal, .metal_rough, .color];
+    for (k in 0..u64(MAPS))
+    {
+        out.has[k] = false;
+        let file = assetdb.texture_of(l, slots[k]);
+        if (len(file) == 0) { continue; }
+        let (src, e) = fs.read_file(&m.temp, work_path(m, file, ""));
+        if (e != .ok) { continue; }
+        let c = asset.convert_image(&m.temp, &m.pool, src, roles[k]);
+        if (!c.ok) { continue; }
+        let (a, bad) = asset.open(kept_bytes(keep, c.bytes));
+        out.maps[k] = a;
+        out.has[k] = bad == .ok;
+    }
+    out.ok = true;
+}
