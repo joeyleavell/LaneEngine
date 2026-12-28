@@ -358,6 +358,20 @@ The baker samples it on the grid (the recipe's SPMD batch on 8 threads), then:
   squared size; vertices where materials meet stay, and no triangle may turn over;
 - `pg.either(a, b)` keeps each shape's material; `pg.without(a, d)` cuts one away.
 
+**Field recipes** (`pg.field_mesh`) are SDF recipes whose box and detail follow from their sliders. `prepare` fills a
+`pg.Frame` once a bake: the box, how many triangles the mesh may have (the grid's spacing follows from that), how `steep` the
+field is where it is no true distance, and a `state` of its own worked out from the sliders (in the arena it gets), which every
+batch is handed. `open` cuts the shape off exactly at the box's sides, for pieces that join. A batch gets `job.cell`, how far
+apart its points are, and leaves out what is finer.
+
+The mesh stays light; the field behind it has every crack. With `Frame.picture` above 0 the baker lays the mesh out on
+UVs of its own, follows the field from each texel to its true surface, and asks the recipe's `skin` what lies there, telling it
+which way the surface faces, how it bends (`bends` close by, `wides` over a wider area: edges above 0, cracks below) and how much
+it sees of its surroundings (`open`). It writes `<stem>_color.png`, `_n.png`, `_mr.png` (`_e.png` where the skin gives
+light) and `<stem>.lmat`, and the `.glb` names that `.lmat` for all of itself. A `grain` batch, if there is one, makes detail maps
+that tile, for looks closer than a texel. With `picture` 0 the mesh gets the `.lproc`'s materials by its slots, as any other.
+More triangles are only a matter of `Frame.triangles`: the same shape comes out with more of its detail as geometry.
+
 **Built recipes** (`pg.built_mesh`): an `fn` that emits triangles with a small library
 for low-poly architecture and props (at most 16 million vertices or triangles: a recipe
 that makes more fails its bake and says so):

@@ -48,3 +48,31 @@ what the file is about (`oak_`, `cliff_`).
 - **Budgets**, closest view: pebble 50 to 200 triangles, boulder 1,500 to 5,000, cliff piece 5,000 to 20,000, flower or fern 50 to 400,
   bush 500 to 2,000 and leaves, tree 3,000 to 10,000 of wood and at most 8,192 leaf cards.
 - A mesh in under half a second, so that a slider can be dragged.
+
+## Rocks
+
+| File | Recipe | What it makes |
+|---|---|---|
+| `rocks_stone.lane` | `stone` | One stone, from a pebble to a boulder |
+| `rocks_cliff.lane` | `cliff` | Walls in pieces that join: straight, corners, overhang, ledge, upper edge |
+| `rocks_columns.lane` | `rock_columns` | Basalt columns, broken off in steps |
+| `rocks_heap.lane` | `stone_heap` | Many stones: heaps and beds that fell and settled, cairns, rows, walls with mortar |
+| `rocks_land.lane` | `landmark` | Sea stack, arch, hoodoo, mesa, standing stone, cave, stalagmites, stalactites |
+| `rocks_crystal.lane` | `precious` | Crystals on a stone or in a hollow one; ore in veins, nodules or a seam |
+
+`rocks_form.lane` has the shapes they share, `rocks_wear.lane` what time does to any of them (it breaks along its joints, beds
+weather, cracks open, holes, roughness, then moss and snow on top), `rocks_skin.lane` the colors: the kind of stone, worn edges, dirt
+in hollows, streaks, lichen, earth, moss, water, snow. The `*_presets.lane` hold the presets.
+
+- **A new rock** is a plain form with a distance, given to `rock_wear`. Its distance must be true inside as well: moss and snow are
+  the bare shape moved down.
+- **Pictures or slots.** A rock has pictures of its own ("Detail: Picture": 0 none, 1 to 4: 512 to 4096 texels a side), painted by its
+  Surface sliders; the materials in its slots are then not used. At 0 it takes those: slot 0 its stone, slot 1 what lies on it.
+- **More triangles:** "Detail: Times doubled" n gives 2^n times "Detail: Triangles", of the same rock.
+- **Joining cliffs.** Pieces of the same recipe, width, height and sliders fit side by side and on top of each other, whatever their
+  seeds: toward its borders each fades into rock that is the same for all. Place them exactly one width and one height apart.
+  "Shape: Ends at the top" makes the uppermost. They are open behind. `natview --join 8 6` shows six together.
+- **Stalactites** hang from a piece of ceiling "Shape: Height" above the origin.
+- **To run against:** an entity's collider of shape Hull takes the convex hull of its mesh, right for one stone; Mesh takes
+  its triangles, for cliffs, arches and heaps that stand still. A `.glb` has no place for a simpler shape of its own. Until it
+  has: the same preset with 300 triangles and Picture 0 on a second entity, its collider's "unseen" set.

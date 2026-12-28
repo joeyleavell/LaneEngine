@@ -1,0 +1,850 @@
+// eng.procgen.bake: a shape's own pictures. The mesh is light; the field behind it has every crack
+// and grain. For each texel of the picture the field is followed from just outside the mesh in to
+// its true surface, and asked there which way it faces, how it bends (an edge, a crack) and how
+// much of the surroundings it sees. The recipe's skin says from that what lies there: its color,
+// roughness, metalness and a fine height of its own. Written as <stem>_color.png, _n.png and
+// _mr.png, with a <stem>.lmat that names them.
+
+import std.cpu;
+import std.mem;
+import std.str;
+import std.time;
+import eng.procgen as pg;
+
+const TEXEL_CHUNK: u64 = 1024;
+const AO_WAYS: u64 = 10;
+const AO_STEPS: u64 = 4;
+
+// What the picture's texels know of the mesh.
+struct Sheet
+{
+    side: u32,
+    meters: f32,        // across it
+    count: u64,         // texels that lie on the mesh
+    at: []u32,          // which texel each is
+    slot: []u32,        // by texel: which of those it is + 1
+    chart: []u32,       // by those: its piece of the surface
+    points: []f32x3,    // on the mesh, then on the field's surface
+    normals: []f32x3,   // the mesh's there, as the renderer has it
+    faces: []u32,       // the triangle
+}
+
+fn lay_out_texels(
+    arena: *mem.Arena,
+    m: *const RawMesh,
+    normals: []const f32x3,
+    c: *const Charts,
+    side: u32,
+) -> Sheet
+{
+    let n = u64(side) * u64(side);
+    var s = Sheet{
+        side = side,
+        meters = c.side,
+        count = 0,
+        at = mem.alloc(arena, u32, n),
+        slot = mem.alloc(arena, u32, n),
+        chart = mem.alloc(arena, u32, n),
+        points = mem.alloc(arena, f32x3, n),
+        normals = mem.alloc(arena, f32x3, n),
+        faces = mem.alloc(arena, u32, n),
+    };
+    let unit = f32(side) / c.side;
+    for (t in 0..u64(m.tri_count))
+    {
+        let item = &c.items[c.of[t]];
+        var q: [3]f32x2 = undefined;
+        var p: [3]f32x3 = undefined;
+        var w: [3]f32x3 = undefined;
+        for (k in 0..u64(3))
+        {
+            p[k] = m.positions[m.indices[t * 3 + k]];
+            w[k] = normals[t * 3 + k];
+            q[k] = (chart_uv(item, p[k])) * unit;
+        }
+        let area = (q[1].x - q[0].x) * (q[2].y - q[0].y) - (q[1].y - q[0].y) * (q[2].x - q[0].x);
+        if (abs(area) < 1e-9) { continue; }
+        let lo = max(floor(min(q[0], min(q[1], q[2])) - 0.5), f32x2(0.0));
+        let hi = min(ceil(max(q[0], max(q[1], q[2])) + 0.5), f32x2(f32(side - 1)));
+        // (half a texel over its edges, so that nothing between two triangles is missed: the
+        // field is followed from there as well)
+        let e = 0.5 / max(abs(area), 1e-6);
+        let wide0 = e * length(q[2] - q[1]);
+        let wide1 = e * length(q[0] - q[2]);
+        let wide2 = e * length(q[1] - q[0]);
+        for (y in u32(lo.y)..u32(hi.y) + 1)
+        {
+            for (x in u32(lo.x)..u32(hi.x) + 1)
+            {
+                let at = f32x2(f32(x) + 0.5, f32(y) + 0.5);
+                let a = side_area(q[1], q[2], at) / area;
+                let b = side_area(q[2], q[0], at) / area;
+                let g = 1.0 - a - b;
+                if (a < -wide0 || b < -wide1 || g < -wide2) { continue; }
+                let within = a >= 0.0 && b >= 0.0 && g >= 0.0;
+                let i = u64(y) * u64(side) + u64(x);
+                if (s.slot[i] != 0 && !within) { continue; }
+                var k = u64(s.slot[i]);
+                if (k == 0)
+                {
+                    s.count += 1;
+                    k = s.count;
+                    s.slot[i] = trunc(u32, k);
+                }
+                s.at[k - 1] = trunc(u32, i);
+                s.chart[k - 1] = c.of[t];
+                s.faces[k - 1] = trunc(u32, t);
+                s.points[k - 1] = p[0] * a + p[1] * b + p[2] * g;
+                let v = w[0] * a + w[1] * b + w[2] * g;
+                s.normals[k - 1] = v / max(length(v), 1e-20);
+            }
+        }
+    }
+    return s;
+}
+
+// Where p of a piece lies in the picture, in meters.
+fn chart_uv(item: *const Chart, p: f32x3) -> f32x2
+{
+    return f32x2(dot(p, item.u), dot(p, item.v)) - item.lo + item.place;
+}
+
+struct Followed
+{
+    asked: *const Asked,
+    sheet: *const Sheet,
+    first: u64,
+    last: u64,
+    reach: f32,         // how far the field's surface may be from the mesh, in meters
+    texel: f32,
+    wide: f32,          // the wider look for edges and hollows
+    points: []f32x3,
+    normals: []f32x3,   // the field's, unit
+    bends: []f32,
+    wides: []f32,
+    arena: mem.Arena,
+}
+
+spmd fn along(
+    out: uniform []f32x3,
+    from: uniform []const f32x3,
+    way: uniform []const f32x3,
+    t: uniform []const f32,
+)
+{
+    foreach (i in 0..len(t)) { out[i] = from[i] + way[i] * t[i]; }
+}
+
+// The first place to look from: far out, nearer where that is inside something else.
+spmd fn step_out(t: uniform []f32, d: uniform []const f32, less: uniform f32)
+{
+    foreach (i in 0..len(t)) { t[i] = select(d[i] < 0.0, t[i] * less, t[i]); }
+}
+
+spmd fn step_in(t: uniform []f32, d: uniform []const f32, share: uniform f32, reach: uniform f32)
+{
+    foreach (i in 0..len(t)) { t[i] = max(t[i] - d[i] * share, -reach); }
+}
+
+// Four points around each, on a tetrahedron's corners.
+spmd fn around(out: uniform []f32x3, from: uniform []const f32x3, e: uniform f32)
+{
+    let n = len(from);
+    let a = out[0..n];
+    let b = out[n..n * 2];
+    let c = out[n * 2..n * 3];
+    let q = out[n * 3..n * 4];
+    foreach (i in 0..n)
+    {
+        let p = from[i];
+        a[i] = p + f32x3(e, -e, -e);
+        b[i] = p + f32x3(-e, -e, e);
+        c[i] = p + f32x3(-e, e, -e);
+        q[i] = p + f32x3(e, e, e);
+    }
+}
+
+// From those four and the middle: the way the field grows, and how much its surface bends over e
+// (0 flat, 0.5 or so over a sharp edge, below 0 in a crack).
+spmd fn read_around(
+    d: uniform []const f32,
+    middle: uniform []const f32,
+    e: uniform f32,
+    ways: uniform []f32x3,
+    bends: uniform []f32,
+)
+{
+    let n = len(middle);
+    let da = d[0..n];
+    let db = d[n..n * 2];
+    let dc = d[n * 2..n * 3];
+    let dq = d[n * 3..n * 4];
+    let scale = 1.0 / (2.0 * e);
+    foreach (i in 0..n)
+    {
+        let a = da[i];
+        let b = db[i];
+        let c = dc[i];
+        let q = dq[i];
+        let v = f32x3(a - b - c + q, q + c - a - b, b + q - a - c);
+        let l = length(v);
+        ways[i] = select(l > 1.0e-20, v / max(l, 1.0e-20), f32x3(0.0, 1.0, 0.0));
+        // (in the field's own steepness: 4 e of growth is 1)
+        let steep = max(l / (4.0 * e), 0.1);
+        bends[i] = (a + b + c + q - 4.0 * middle[i]) * scale / steep;
+    }
+}
+
+fn follow_worker(w: *Followed)
+{
+    let arena = &w.arena;
+    let s = w.sheet;
+    let t = mem.alloc(arena, f32, TEXEL_CHUNK);
+    let d = mem.alloc(arena, f32, TEXEL_CHUNK);
+    let p = mem.alloc(arena, f32x3, TEXEL_CHUNK);
+    let four = mem.alloc(arena, f32x3, TEXEL_CHUNK * 4);
+    let d4 = mem.alloc(arena, f32, TEXEL_CHUNK * 4);
+    let mats = mem.alloc(arena, u32, TEXEL_CHUNK * 4);
+    let ways = mem.alloc(arena, f32x3, TEXEL_CHUNK);
+    var from = w.first;
+    while (from < w.last)
+    {
+        let n = min(w.last - from, TEXEL_CHUNK);
+        let base = s.points[from..from + n];
+        let out = s.normals[from..from + n];
+        for (i in 0..n) { t[i] = w.reach; }
+        for (_ in 0..2)
+        {
+            along(p[0..n], base, out, t[0..n]);
+            ask(w.asked, p[0..n], d[0..n], mats[0..n], w.texel);
+            step_out(t[0..n], d[0..n], 0.3);
+        }
+        for (k in 0..u32(7))
+        {
+            along(p[0..n], base, out, t[0..n]);
+            ask(w.asked, p[0..n], d[0..n], mats[0..n], w.texel);
+            step_in(t[0..n], d[0..n], select(k < 5, 0.9, 0.7), w.reach);
+        }
+        let to = w.points[from..from + n];
+        along(to, base, out, t[0..n]);
+        ask(w.asked, to, d[0..n], mats[0..n], w.texel);
+        let e = w.texel * 0.6;
+        around(four[0..n * 4], to, e);
+        ask(w.asked, four[0..n * 4], d4[0..n * 4], mats[0..n * 4], w.texel);
+        read_around(d4[0..n * 4], d[0..n], e, w.normals[from..from + n], w.bends[from..from + n]);
+        around(four[0..n * 4], to, w.wide);
+        ask(w.asked, four[0..n * 4], d4[0..n * 4], mats[0..n * 4], w.wide * 0.5);
+        read_around(d4[0..n * 4], d[0..n], w.wide, ways[0..n], w.wides[from..from + n]);
+        from += n;
+    }
+}
+
+struct Openness
+{
+    asked: *const Asked,
+    points: []const f32x3,
+    normals: []const f32x3,
+    out: []f32,
+    first: u64,
+    last: u64,
+    far: f32,
+    arena: mem.Arena,
+}
+
+// How much of what is around a point nothing stands before: rays into the half space over it, a few
+// steps each, which the field may shade a little or stop.
+fn open_worker(w: *Openness)
+{
+    let arena = &w.arena;
+    const MANY: u64 = 64;
+    let points = mem.alloc(arena, f32x3, MANY * AO_WAYS * AO_STEPS);
+    let d = mem.alloc(arena, f32, MANY * AO_WAYS * AO_STEPS);
+    let mats = mem.alloc(arena, u32, MANY * AO_WAYS * AO_STEPS);
+    let reach = [0.06, 0.18, 0.45, 1.0];
+    var from = w.first;
+    while (from < w.last)
+    {
+        let n = min(w.last - from, MANY);
+        var used: u64 = 0;
+        for (i in 0..n)
+        {
+            let nn = w.normals[from + i];
+            for (k in 0..AO_WAYS)
+            {
+                let way = over_half(nn, k);
+                for (j in 0..AO_STEPS)
+                {
+                    points[used] = w.points[from + i] + way * (reach[j] * w.far);
+                    used += 1;
+                }
+            }
+        }
+        ask(w.asked, points[0..used], d[0..used], mats[0..used], w.far * 0.05);
+        used = 0;
+        for (i in 0..n)
+        {
+            var sum: f32 = 0.0;
+            for (k in 0..AO_WAYS)
+            {
+                var clear: f32 = 1.0;
+                for (j in 0..AO_STEPS)
+                {
+                    // (a cone that half opens over 35 degrees)
+                    let room = d[used] / (reach[j] * w.far * 0.7);
+                    clear = min(clear, clamp(0.5 + 0.8 * room, 0.0, 1.0));
+                    used += 1;
+                }
+                sum += clear;
+            }
+            w.out[from + i] = clamp(sum / f32(AO_WAYS) * 1.05, 0.0, 1.0);
+        }
+        from += n;
+    }
+}
+
+// Direction k of AO_WAYS over the half space of n, more of them near n.
+fn over_half(n: f32x3, k: u64) -> f32x3
+{
+    let up = select(abs(n.y) < 0.9, f32x3(0.0, 1.0, 0.0), f32x3(1.0, 0.0, 0.0));
+    let a = normalize(cross(up, n));
+    let b = cross(n, a);
+    let share = (f32(k) + 0.5) / f32(AO_WAYS);
+    let out = sqrt(share);
+    let turn = f32(k) * 2.39996323;
+    return normalize(
+        a * (cos(turn) * out) + b * (sin(turn) * out) + n * sqrt(max(1.0 - share, 0.02)),
+    );
+}
+
+struct SkinWork
+{
+    f: fn (pg.SkinJob, *const void),
+    job: pg.SkinJob,
+    params: *const void,
+}
+
+fn skin_worker(w: *const SkinWork) { w.f(w.job, w.params); }
+
+struct TexelWork
+{
+    sheet: *const Sheet,
+    mesh: *const RawMesh,
+    charts: *const Charts,
+    texels: []const pg.Texel,
+    ways: []const f32x3,
+    open: []const f32,
+    relief: f32,
+    table: []const u8,
+    color: []u32,
+    normal: []u32,
+    orm: []u32,
+    first: u64,
+    last: u64,
+}
+
+// The texels as pixels: the normal, with the skin's own height, as the renderer will read it.
+fn texel_worker(w: *const TexelWork)
+{
+    let s = w.sheet;
+    let side = u64(s.side);
+    let per = w.relief / (s.meters / f32(s.side));   // height 1 in texels
+    for (i in w.first..w.last)
+    {
+        let at = u64(s.at[i]);
+        let x = at % side;
+        let y = at / side;
+        let item = &w.charts.items[s.chart[i]];
+        let tx = &w.texels[i];
+        let h = tx.height;
+        let l = beside_height(w, i, x > 0, at - select(x > 0, u64(1), u64(0)), h);
+        let r = beside_height(w, i, x + 1 < side, at + select(x + 1 < side, u64(1), u64(0)), h);
+        let a = beside_height(w, i, y > 0, at - select(y > 0, side, u64(0)), h);
+        let b = beside_height(w, i, y + 1 < side, at + select(y + 1 < side, side, u64(0)), h);
+        let slope = (item.u * (r - l) + item.v * (b - a)) * (0.5 * per);
+        var n = w.ways[i];
+        n = n - (slope - n * dot(n, slope));
+        n = n / max(length(n), 1e-20);
+        // the renderer's frame there: how u and v grow over the triangle
+        let t = u64(s.faces[i]) * 3;
+        let p0 = w.mesh.positions[w.mesh.indices[t]];
+        let p1 = w.mesh.positions[w.mesh.indices[t + 1]];
+        let p2 = w.mesh.positions[w.mesh.indices[t + 2]];
+        let q0 = f32x2(dot(p0, item.u), dot(p0, item.v));
+        let q1 = f32x2(dot(p1, item.u), dot(p1, item.v)) - q0;
+        let q2 = f32x2(dot(p2, item.u), dot(p2, item.v)) - q0;
+        let base = s.normals[i];
+        let e1 = cross(p2 - p0, base);
+        let e2 = cross(base, p1 - p0);
+        // (turned so that both go the way u and v grow)
+        let sign = select(dot(cross(p1 - p0, p2 - p0), base) < 0.0, -1.0, 1.0);
+        let gu = (e1 * q1.x + e2 * q2.x) * sign;
+        let gv = (e1 * q1.y + e2 * q2.y) * sign;
+        let most = sqrt(max(max(dot(gu, gu), dot(gv, gv)), 1e-30));
+        let (map, ok) = solve3(
+            [
+                f32x3(gu.x / most, -gv.x / most, base.x),
+                f32x3(gu.y / most, -gv.y / most, base.y),
+                f32x3(gu.z / most, -gv.z / most, base.z),
+            ],
+            n,
+        );
+        var v = select(ok, map, f32x3(0.0, 0.0, 1.0));
+        v.z = max(v.z, 0.05);
+        v = v / max(length(v), 1e-20);
+        w.normal[at] = pack(v.x * 0.5 + 0.5, v.y * 0.5 + 0.5, v.z * 0.5 + 0.5);
+        w.color[at] = pack_srgb(w.table, tx.base_color);
+        // (some light always finds its way in)
+        let dark = (1.0 - clamp(tx.occlusion, 0.0, 1.0) * (1.0 - w.open[i])) * 0.8 + 0.2;
+        w.orm[at] = pack(dark, tx.roughness, tx.metalness);
+    }
+}
+
+fn beside_height(w: *const TexelWork, i: u64, there: bool, at: u64, h: f32) -> f32
+{
+    if (!there) { return h; }
+    let k = w.sheet.slot[at];
+    if (k == 0 || w.sheet.chart[k - 1] != w.sheet.chart[i]) { return h; }
+    return w.texels[k - 1].height;
+}
+
+// Texels beside the mesh's pieces get the nearest piece's, so that no edge shows when the picture
+// is read smaller.
+fn spread_edges(arena: *mem.Arena, s: *const Sheet, maps: [3][]u32)
+{
+    let side = s.side;
+    let n = u64(side) * u64(side);
+    let from = mem.alloc(arena, u32, n);   // the texel to take, + 1
+    let off = mem.alloc(arena, u32, n);
+    for (i in 0..n)
+    {
+        from[i] = select(s.slot[i] != 0, trunc(u32, i) + 1, u32(0));
+        off[i] = select(s.slot[i] != 0, u32(0), u32(1) << 30);
+    }
+    for (y in 0..side)
+    {
+        for (x in 0..side)
+        {
+            if (x > 0) { nearer(from, off, side, x, y, x - 1, y); }
+            if (y > 0) { nearer(from, off, side, x, y, x, y - 1); }
+            if (x > 0 && y > 0) { nearer(from, off, side, x, y, x - 1, y - 1); }
+            if (x + 1 < side && y > 0) { nearer(from, off, side, x, y, x + 1, y - 1); }
+        }
+    }
+    for (k in 0..side)
+    {
+        let y = side - 1 - k;
+        for (j in 0..side)
+        {
+            let x = side - 1 - j;
+            if (x + 1 < side) { nearer(from, off, side, x, y, x + 1, y); }
+            if (y + 1 < side) { nearer(from, off, side, x, y, x, y + 1); }
+            if (x + 1 < side && y + 1 < side) { nearer(from, off, side, x, y, x + 1, y + 1); }
+            if (x > 0 && y + 1 < side) { nearer(from, off, side, x, y, x - 1, y + 1); }
+        }
+    }
+    for (i in 0..n)
+    {
+        if (s.slot[i] != 0 || from[i] == 0) { continue; }
+        for (k in 0..u64(3)) { maps[k][i] = maps[k][from[i] - 1]; }
+    }
+}
+
+fn nearer(from: []u32, off: []u32, side: u32, x: u32, y: u32, ox: u32, oy: u32)
+{
+    let i = u64(y) * u64(side) + u64(x);
+    if (off[i] == 0) { return; }
+    let k = from[u64(oy) * u64(side) + u64(ox)];
+    if (k == 0) { return; }
+    let dx = bitcast(i32, (k - 1) % side) - bitcast(i32, x);
+    let dy = bitcast(i32, (k - 1) / side) - bitcast(i32, y);
+    let d = bitcast(u32, dx * dx + dy * dy);
+    if (d < off[i]) { off[i] = d; from[i] = k; }
+}
+
+struct Pictures
+{
+    color: []u32,
+    normal: []u32,
+    orm: []u32,
+    glow: []u32,   // what gives light, 1 as bright as `glows`; empty: nothing does
+    glows: f32,
+    side: u32,
+    grain: Maps,   // the detail maps, where there are
+    has_grain: bool,
+}
+
+// The pictures of mesh `m`, laid out as `c` says; `normals`: its triangles' corners'.
+fn paint_own(
+    b: *Baker,
+    arena: *mem.Arena,
+    a: *const Asked,
+    frame: *const pg.Frame,
+    mf: *const pg.MeshFns,
+    m: *const RawMesh,
+    normals: []const f32x3,
+    c: *const Charts,
+) -> Pictures
+{
+    let side = frame.picture;
+    let sheet = lay_out_texels(arena, m, normals, c, side);
+    let n = sheet.count;
+    let threads = u64(max(b.desc.threads, u32(1)));
+    let handles = mem.alloc(arena, cpu.Thread, threads);
+    // the field's surface under every texel
+    let texel = c.side / f32(side);
+    var area: f32 = 0.0;
+    for (t in 0..u64(m.tri_count))
+    {
+        let p0 = m.positions[m.indices[t * 3]];
+        area += 0.5
+            * length(
+                cross(
+                    m.positions[m.indices[t * 3 + 1]] - p0,
+                    m.positions[m.indices[t * 3 + 2]] - p0,
+                ),
+            );
+    }
+    let edge = sqrt(area / f32(max(m.tri_count, u32(1))) * 2.3);
+    let points = mem.alloc(arena, f32x3, n + 1);
+    let ways = mem.alloc(arena, f32x3, n + 1);
+    let bends = mem.alloc(arena, f32, n + 1);
+    let wides = mem.alloc(arena, f32, n + 1);
+    let works = mem.alloc(arena, Followed, threads);
+    // (whole gangs, and rows' neighbors together)
+    let band = (n / threads + TEXEL_CHUNK) / TEXEL_CHUNK * TEXEL_CHUNK;
+    var used: u64 = 0;
+    let across = max(frame.half.x, max(frame.half.y, frame.half.z)) * 2.0;
+    for (k in 0..threads)
+    {
+        let lo = k * band;
+        if (lo >= n) { break; }
+        works[k] = {
+            asked = a,
+            sheet = &sheet,
+            first = lo,
+            last = min(lo + band, n),
+            reach = max(edge * 0.6, texel * 3.0),
+            texel = texel,
+            wide = max(across * 0.012, texel * 4.0),
+            points = points,
+            normals = ways,
+            bends = bends,
+            wides = wides,
+            arena = mem.arena_reserve(u64(1) << 28),
+        };
+        used += 1;
+    }
+    for (k in 1..used) { handles[k] = cpu.spawn(arena, follow_worker, &works[k]); }
+    if (used > 0) { follow_worker(&works[0]); }
+    for (k in 1..used) { cpu.join(handles[k]); }
+    for (k in 0..used) { mem.arena_release(&works[k].arena); }
+    // how open it lies, for every fourth texel each way, and between those by how near they are
+    let open = openness(b, arena, a, &sheet, points, ways, across * 0.35);
+    // the skin
+    let texels = mem.alloc(arena, pg.Texel, n + 1);
+    let skins = mem.alloc(arena, SkinWork, threads);
+    used = 0;
+    for (k in 0..threads)
+    {
+        let lo = k * band;
+        if (lo >= n) { break; }
+        skins[k] = {
+            f = mf.skin,
+            job = {
+                points = points,
+                normals = ways,
+                bends = bends,
+                wides = wides,
+                open = open,
+                out = texels,
+                first = trunc(u32, lo),
+                last = trunc(u32, min(lo + band, n)),
+                seed = a.seed,
+                cell = texel,
+                state = a.state,
+            },
+            params = a.params,
+        };
+        used += 1;
+    }
+    for (k in 1..used) { handles[k] = cpu.spawn(arena, skin_worker, &skins[k]); }
+    if (used > 0) { skin_worker(&skins[0]); }
+    for (k in 1..used) { cpu.join(handles[k]); }
+    let all = u64(side) * u64(side);
+    var out = Pictures{
+        color = mem.alloc(arena, u32, all),
+        normal = mem.alloc(arena, u32, all),
+        orm = mem.alloc(arena, u32, all),
+        side = side,
+        ..
+    };
+    let table = srgb_table(arena);
+    let pixels = mem.alloc(arena, TexelWork, threads);
+    used = 0;
+    for (k in 0..threads)
+    {
+        let lo = k * band;
+        if (lo >= n) { break; }
+        pixels[k] = {
+            sheet = &sheet,
+            mesh = m,
+            charts = c,
+            texels = texels,
+            ways = ways,
+            open = open,
+            relief = frame.relief,
+            table = table,
+            color = out.color,
+            normal = out.normal,
+            orm = out.orm,
+            first = lo,
+            last = min(lo + band, n),
+        };
+        used += 1;
+    }
+    for (k in 1..used) { handles[k] = cpu.spawn(arena, texel_worker, &pixels[k]); }
+    if (used > 0) { texel_worker(&pixels[0]); }
+    for (k in 1..used) { cpu.join(handles[k]); }
+    out.glows = brightest(texels[0..n]);
+    if (out.glows > 0.0)
+    {
+        out.glow = mem.alloc(arena, u32, all);
+        for (i in 0..all) { out.glow[i] = 0xFF000000; }
+        for (i in 0..n)
+        {
+            out.glow[u64(sheet.at[i])] = pack_srgb(table, texels[i].emissive * (1.0 / out.glows));
+        }
+    }
+    spread_edges(arena, &sheet, [out.color, out.normal, out.orm]);
+    if (mf.grain != null && frame.grain > 0.0)
+    {
+        // its detail maps are a texture recipe's
+        let rec = &mem.alloc(arena, pg.Recipe, 1)[0];
+        rec.cpu = mf.grain;
+        rec.depth = 0.012;
+        rec.param_size = 1;
+        let size = u32x2(GRAIN_SIDE, GRAIN_SIDE);
+        let grain = eval_cpu_at(b, arena, rec, a.params, size, a.seed);
+        out.grain = derive(b, arena, rec, grain, size);
+        out.has_grain = true;
+    }
+    return out;
+}
+
+fn brightest(texels: []const pg.Texel) -> f32
+{
+    var most: f32 = 0.0;
+    for (i in 0..len(texels))
+    {
+        let e = texels[i].emissive;
+        most = max(most, max(e.x, max(e.y, e.z)));
+    }
+    return most;
+}
+
+const GRAIN_SIDE: u32 = 512;
+
+fn openness(
+    b: *Baker,
+    arena: *mem.Arena,
+    a: *const Asked,
+    s: *const Sheet,
+    points: []const f32x3,
+    ways: []const f32x3,
+    far: f32,
+) -> []f32
+{
+    const EVERY: u32 = 4;
+    let small = s.side / EVERY;
+    let cells = u64(small) * u64(small);
+    let of = mem.alloc(arena, u32, cells);
+    let some = mem.alloc(arena, f32x3, cells + 1);
+    let some_ways = mem.alloc(arena, f32x3, cells + 1);
+    var n: u64 = 0;
+    for (y in 0..small)
+    {
+        for (x in 0..small)
+        {
+            for (k in 0..u32(4))
+            {
+                let at = u64(y * EVERY + 1 + (k >> 1)) * u64(s.side) + u64(x * EVERY + 1 + (k & 1));
+                let i = s.slot[at];
+                if (i == 0) { continue; }
+                some[n] = points[i - 1];
+                some_ways[n] = s.normals[i - 1] * 0.5 + ways[i - 1];
+                some_ways[n] = normalize(some_ways[n]);
+                n += 1;
+                of[u64(y) * u64(small) + u64(x)] = trunc(u32, n);
+                break;
+            }
+        }
+    }
+    let coarse = mem.alloc(arena, f32, n + 1);
+    let threads = u64(max(b.desc.threads, u32(1)));
+    let works = mem.alloc(arena, Openness, threads);
+    let handles = mem.alloc(arena, cpu.Thread, threads);
+    let band = (n + threads - 1) / threads;
+    var used: u64 = 0;
+    for (k in 0..threads)
+    {
+        let lo = k * band;
+        if (lo >= n) { break; }
+        works[k] = {
+            asked = a,
+            points = some,
+            normals = some_ways,
+            out = coarse,
+            first = lo,
+            last = min(lo + band, n),
+            far = far,
+            arena = mem.arena_reserve(1 << 26),
+        };
+        used += 1;
+    }
+    for (k in 1..used) { handles[k] = cpu.spawn(arena, open_worker, &works[k]); }
+    if (used > 0) { open_worker(&works[0]); }
+    for (k in 1..used) { cpu.join(handles[k]); }
+    for (k in 0..used) { mem.arena_release(&works[k].arena); }
+    let out = mem.alloc(arena, f32, s.count + 1);
+    for (i in 0..s.count)
+    {
+        let at = u64(s.at[i]);
+        let x = bitcast(i32, trunc(u32, at % u64(s.side)));
+        let y = bitcast(i32, trunc(u32, at / u64(s.side)));
+        let bx = (x - 2) >> 2;
+        let by = (y - 2) >> 2;
+        var sum: f32 = 0.0;
+        var weight: f32 = 0.0;
+        for (dy in 0..2)
+        {
+            for (dx in 0..2)
+            {
+                let cx = bx + dx;
+                let cy = by + dy;
+                if (cx < 0 || cy < 0) { continue; }
+                let ux = bitcast(u32, cx);
+                let uy = bitcast(u32, cy);
+                if (ux >= small || uy >= small) { continue; }
+                let k = of[u64(uy) * u64(small) + u64(ux)];
+                if (k == 0) { continue; }
+                let away = some[k - 1] - points[i];
+                let w = 1.0 / (dot(away, away) + 1e-9);
+                sum += coarse[k - 1] * w;
+                weight += w;
+            }
+        }
+        out[i] = select(weight > 0.0, sum / max(weight, 1e-20), 1.0);
+    }
+    return out;
+}
+
+// eval_cpu, for a batch that is no texture recipe's.
+fn eval_cpu_at(
+    b: *Baker,
+    arena: *mem.Arena,
+    rec: *const pg.Recipe,
+    params: *const void,
+    size: u32x2,
+    seed: u32,
+) -> []pg.Texel
+{
+    return eval_cpu(b, arena, rec, slice(ptr_cast(u8, params), 1), size, seed);
+}
+
+// Writes the pictures of <base> and its .lmat. How many files, and whether all are there.
+fn write_own(
+    arena: *mem.Arena,
+    base: []const u8,
+    folder: []const u8,
+    stem: []const u8,
+    frame: *const pg.Frame,
+    meters: f32,
+    p: *const Pictures,
+    stamp: []const u8,
+) -> (u32, bool)
+{
+    var suffixes: [6][]const u8 = [
+        "_color.png",
+        "_n.png",
+        "_mr.png",
+        "_grain_color.png",
+        "_grain_n.png",
+        "",
+    ];
+    var images: [6][]const u32 = [p.color, p.normal, p.orm, p.grain.color, p.grain.normal, []];
+    var count = select(p.has_grain, u64(5), u64(3));
+    let glows = len(p.glow) > 0;
+    if (glows) { suffixes[count] = "_e.png"; images[count] = p.glow; count += 1; }
+    let jobs = mem.alloc(arena, PngJob, count);
+    var threads: [6]cpu.Thread = undefined;
+    for (k in 0..count)
+    {
+        let side = select(k < 3 || (glows && k + 1 == count), p.side, GRAIN_SIDE);
+        jobs[k] = {
+            pixels = images[k],
+            side = side,
+            alpha = false,
+            arena = mem.arena_reserve(u64(side) * u64(side) * 32 + (1 << 20)),
+            out = "",
+        };
+        if (k > 0) { threads[k] = cpu.spawn(arena, png_worker, &jobs[k]); }
+    }
+    png_worker(&jobs[0]);
+    for (k in 1..count) { cpu.join(threads[k]); }
+    var ok = true;
+    for (k in 0..count)
+    {
+        ok = write_beside(arena, base, suffixes[k], jobs[k].out) && ok;
+        mem.arena_release(&jobs[k].arena);
+    }
+    var lm = str.builder(arena, 4096 + len(frame.lmat) + len(stamp));
+    str.append(
+        &lm,
+        "{\n  \"version\": 1,\n  \"base_color\": { \"factor\": [1, 1, 1, 1], \"texture\": \"",
+    );
+    append_rel(&lm, folder, stem, "_color.png");
+    str.append(&lm, "\" },\n  \"normal\": { \"texture\": \"");
+    append_rel(&lm, folder, stem, "_n.png");
+    str.append(
+        &lm,
+        "\", \"scale\": 1 },\n  \"metal_rough\": { \"roughness\": 1, \"metalness\": 1, \"texture\": \"",
+    );
+    append_rel(&lm, folder, stem, "_mr.png");
+    str.append(&lm, "\" },\n  \"occlusion\": { \"texture\": \"");
+    append_rel(&lm, folder, stem, "_mr.png");
+    str.append(
+        &lm,
+        "\" },\n  \"sampler\": { \"filter\": \"linear\", \"wrap_u\": \"repeat\", \"wrap_v\": \"repeat\" }",
+    );
+    if (glows)
+    {
+        let g = p.glows;
+        str.append(
+            &lm,
+            f",\n  \"emissive\": {{ \"factor\": [{g:.3}, {g:.3}, {g:.3}], \"texture\": \"",
+        );
+        append_rel(&lm, folder, stem, "_e.png");
+        str.append(&lm, "\" }");
+    }
+    if (p.has_grain)
+    {
+        let tiling = clamp(meters / frame.grain, 1.0, 511.0);
+        str.append(
+            &lm,
+            f",\n  \"detail\": {{ \"tiling\": {tiling:.3}, \"color\": {{ \"texture\": \"",
+        );
+        append_rel(&lm, folder, stem, "_grain_color.png");
+        str.append(&lm, "\", \"strength\": 1 },\n    \"normal\": { \"texture\": \"");
+        append_rel(&lm, folder, stem, "_grain_n.png");
+        str.append(&lm, "\", \"strength\": 1 } }");
+    }
+    str.append(&lm, frame.lmat);
+    if (len(stamp) > 0)
+    {
+        str.append(&lm, ",\n  ");
+        str.append(&lm, stamp);
+    }
+    str.append(&lm, "\n}\n");
+    ok = write_beside(arena, base, ".lmat", str.text(&lm)) && ok;
+    return (trunc(u32, count) + 1, ok);
+}
