@@ -103,8 +103,11 @@ in step.
   `open_scene` says which entity, component and field, or which count and limit, a scene
   failed on; `save_scene` adds a `warning` when the project's game is newer than the loaded
   one and has other components.
-- **Terrain:** `create_terrain` (a landscape from numbers: seed, hills, mountains, cliffs, a
-  level meadow, paths as lists of points, materials with rules), `set_terrain` (change them),
+- **Terrain:** `list_landscapes` (the presets by group, each kind's sliders with their ranges, the
+  stamps), `create_terrain` (`{"landscape": {"preset": "Fjord", "seed": 3}}` with its ground materials and
+  rivers, or plain numbers: hills, mountains, cliffs, a level meadow; paths as lists of points, materials
+  with rules), `set_terrain` (change them; `landscape: {sliders: {height: 900}}` changes one slider, `stamp:
+  {kind: "crater", x, z, size}` adds a stamp, `{index: 0, x: 40}` moves it; what was sculpted stays on top),
   `edit_terrain` (sculpt, paint, cut holes or lay a path, along points; `grow` and `thin` its trees, or
   `plant` single ones), `import_heightmap`, and
   `get_terrain`, whose `points` answer the ground's height, slope and material: place things with

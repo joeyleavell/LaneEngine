@@ -40,8 +40,38 @@ nearest the camera, and exactly what everything collides with.
 |---|---|
 | `eng.terrain.data` | The layout shared with shaders: `Grid`, sample addressing, slopes, the quadtree, the rules (`ground_at`) |
 | `eng.terrain` | `Field`: making one, `shape` (land from numbers), brushes, paths, `surface_at`, `layer_at`, the collision `Ground` |
+| `eng.terrain.scape` | Landscapes worn by water, their presets, stamps, and the rivers out of their drainage |
 | `eng.terrain.land` | A terrain as a file: text plus a file of heights and one of paint a tile; undo; heightmap import |
 | `eng.terrain.mount` | A scene's terrain (`environment.terrain`) loaded, given to the world and shown: the editor and the player |
+
+## Landscapes
+
+`eng.terrain.scape` makes land that water has worn: ridges with branching valleys, fans and flat
+floors, and what noise cannot do (dunes, canyons, volcanoes, fjords, deltas). A landscape is a kind,
+a seed and a few sliders (`Scape`); `presets` are named ones with the ground materials that suit them.
+The same numbers give the same land on every machine and any number of threads. A 4 x 4 km land takes
+5 to 15 seconds on all cores.
+
+In a `.lterrain` it stands in place of `shape`:
+
+    "landscape": {"preset": "Alpine peaks", "kind": "alpine", "seed": 7, "water": true,
+                  "sliders": {"height": 700, ...}},
+    "stamps": [{"kind": "crater", "x": 200, "z": -350, "turn": 0, "size": 1200, "height": 150,
+                "blend": 0.3, "level": 0.6, "seed": 1, "water": false}]
+
+**Stamps** (`mountain`, `ridge`, `hill`, `volcano`, `crater`, `mesa`, `cliff`, `cirque`, `lake`, `bend`)
+lie on any land, also on one from `shape`, and stay a list: move or turn one and the land is laid
+again. What was sculpted stays on top of both, as a difference to the land under it.
+
+**Ground that follows.** With a land come four masks, and a layer's `rule` can ask for them, each
+`[from, to]` with `mask_soft`: `wet` (near water, 1 in it), `silt` (what water laid down), `scree` (what
+fell from cliffs) and `patch` (the kind's own: a field, a band of rock, an old lava stream). Plants
+follow the layers they grow `on`. On other lands the masks are 0.
+
+With `water`, rivers and lakes come out of the drainage as the engine's own. They are marked
+`"made": true` and follow the land until one is changed by hand; then all are the user's.
+
+`tools/landview` makes pictures of a preset without a window: `landview sheet out.png "Fjord"`.
 
 ## Materials: rules, then paint
 
