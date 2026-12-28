@@ -128,6 +128,13 @@ with `--gpu`:
 - **SDFs:** known distances for every primitive (faces, edges, corners, inside), every
   operator, and a checksum of a displaced, twisted, bent scene, bit for bit on the GPU.
 
+## The engine's own materials (`eng.procgen.materials`)
+
+Every project has these recipes in the editor, beside its own (whose names go first): it needs no
+`build.dll("procgen", ...)` for them. `worn_metal` is metal, bare or painted, with scratches,
+dents, rust and dirt. New, Material in Content makes one, or New in the Modeling window's
+materials. To add one, register it in `materials.lane` and list it in `OFFERS`.
+
 ## Texture recipes
 
 A recipe is Lane code that makes an asset: an `spmd fn` from a texture coordinate to a
