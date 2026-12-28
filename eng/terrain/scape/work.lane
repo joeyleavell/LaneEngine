@@ -1,0 +1,308 @@
+// A land being made: a grid of heights that starts coarse and is halved until it is as fine as
+// wanted, and the tools that work on it. The grid reaches past the land on every side (MARGIN), so
+// that nothing of its edge shows.
+//
+// Everything here gives the same numbers for the same Scape on every machine: the kernels write
+// only their own cell, and what is done one after another is done in an order that the numbers
+// give.
+
+import std.cpu;
+import std.mem;
+import eng.procgen as pg;
+
+pub const MARGIN: f32 = 0.125;   // of the land's longer side, on each side
+pub const COARSE: u32 = 160;     // about how many cells a side the first grid has
+pub const FINEST: u32 = 2048;    // cells over the land's longer side at the most
+pub const DIAGONAL: f32 = 1.41421356;
+
+// Where the work is, for who waits. Written by the thread that works.
+pub struct Progress
+{
+    done: u32,   // thousandths
+    stop: u32,   // not 0: give up (what is made then is of no use)
+}
+
+pub struct Grid
+{
+    w: u32,
+    h: u32,
+    cell: f32,       // meters
+    corner: f32x2,   // world x and z of the corner of cell (0, 0); its middle is half a cell on
+}
+
+// One resolution. All of them w * h.
+pub struct Level
+{
+    g: Grid,
+    height: []f32,   // meters over the lowest that water runs to (or over the sea)
+    lift: []f32,     // meters a unit of time that the land rises
+    rock: []f32,     // how easily water cuts it; 1 is usual
+    steep: []f32,    // the steepest that it stands, rise over run
+    fixed: []u8,     // 1: water leaves the land here, and its height stays
+    area: []f32,     // square meters that drain through it
+    load: []f32,     // what was worn off upstream in the last step, meters times cells
+    down: []u32,     // the cell its water goes to; itself: none
+    order: []u32,    // cells, each after all that drain to it
+    count: []u32,
+}
+
+pub struct Work
+{
+    arena: *mem.Arena,   // for the finest grid, and what is made
+    pool: *cpu.Pool,
+    s: *const Scape,
+    spacing: f32,        // of the terrain's samples, meters
+    size: f32x2,         // of the land, meters
+    middle: f32x2,       // its middle, world x and z
+    l: Level,
+    seed: u32,
+    levels: u32,         // of the grid, coarse to fine
+    level: u32,          // which one `l` is
+    age: u32,            // steps taken (rain)
+    silt: []f32,         // meters of sand and mud on the finest grid
+    scree: []f32,        // meters of loose stone
+    patch: []f32,        // 0..1, what the kind says: a field, a band of rock
+    lakes: []f32,        // by cell the water's height, -1e9 where there is no lake
+    sea: bool,           // it lies in a sea whose surface is at 0
+    fine: Fine,          // a kind may set its rock, soil, bands and band
+    progress: *Progress,
+    from: u32,           // the thousandths that the tool in use goes between
+    to: u32,
+}
+
+pub fn stopped(w: *const Work) -> bool
+{
+    return w.progress != null && cpu.atomic_load(&w.progress.stop, .relaxed) != 0;
+}
+
+pub fn say(w: *Work, part: f32)
+{
+    if (w.progress == null) { return; }
+    let at = f32(w.from) + f32(w.to - w.from) * clamp(part, 0.0, 1.0);
+    cpu.atomic_store(&w.progress.done, u32(at), .relaxed);
+}
+
+pub fn cells(g: *const Grid) -> u32 { return g.w * g.h; }
+
+// The world x and z of cell i's middle.
+pub spmd fn place_of(g: uniform *const Grid, i: varying u32) -> varying f32x2
+{
+    let z = i / g.w;
+    let x = i - z * g.w;
+    return g.corner + f32x2(f32(x) + 0.5, f32(z) + 0.5) * g.cell;
+}
+
+pub spmd fn on_rim(g: uniform *const Grid, x: varying u32, z: varying u32) -> varying bool
+{
+    return x == 0 || z == 0 || x == g.w - 1 || z == g.h - 1;
+}
+
+fn new_level(arena: *mem.Arena, g: Grid) -> Level
+{
+    let n = u64(cells(&g));
+    // (all of it is written before it is read, but these)
+    let fixed = mem.alloc(arena, u8, n);
+    let load = mem.alloc(arena, f32, n);
+    let lift = mem.alloc(arena, f32, n);
+    for (i in 0..n) { fixed[i] = 0; load[i] = 0.0; lift[i] = 0.0; }
+    return {
+        g = g,
+        height = mem.alloc(arena, f32, n),
+        lift = lift,
+        rock = mem.alloc(arena, f32, n),
+        steep = mem.alloc(arena, f32, n),
+        fixed = fixed,
+        area = mem.alloc(arena, f32, n),
+        load = load,
+        down = mem.alloc(arena, u32, n),
+        order = mem.alloc(arena, u32, n),
+        count = mem.alloc(arena, u32, n),
+    };
+}
+
+pub fn level_bytes(n: u64) -> u64 { return n * 41 + 4096; }
+
+// The grid of level k of `levels`, the last being the finest.
+fn grid_of(w: *const Work, k: u32) -> Grid
+{
+    let longer = max(w.size.x, w.size.y);
+    let spacing = w.spacing;
+    let fine = max(longer / f32(FINEST), spacing);
+    let halvings = w.levels - 1 - k;
+    let unit = u32(1) << (w.levels - 1);
+    let reach = longer * MARGIN;
+    // (whole coarse cells, so that every grid has the same corners)
+    let nx = u32(ceil((w.size.x + reach * 2.0) / fine / f32(unit))) * unit;
+    let nz = u32(ceil((w.size.y + reach * 2.0) / fine / f32(unit))) * unit;
+    return {
+        w = nx >> halvings,
+        h = nz >> halvings,
+        cell = fine * f32(u32(1) << halvings),
+        corner = w.middle - f32x2(f32(nx), f32(nz)) * (fine * 0.5),
+    };
+}
+
+// Begins with the coarsest grid, everything 0, and rock and steep 1.
+pub fn begin(w: *Work)
+{
+    w.levels = 1;
+    let longer = max(w.size.x, w.size.y);
+    let fine = max(longer / f32(FINEST), w.spacing);
+    var across = longer * (1.0 + MARGIN * 2.0) / fine;
+    while (across >= f32(COARSE) * 1.5) { across *= 0.5; w.levels += 1; }
+    w.level = 0;
+    w.age = 0;
+    w.l = new_level(w.arena, grid_of(w, 0));
+    clear_level(&w.l);
+}
+
+fn clear_level(l: *Level)
+{
+    for (i in 0..len(l.rock)) { l.rock[i] = 1.0; l.steep[i] = 100.0; }
+}
+
+// Whether there is a finer grid than this one.
+pub fn finer(w: *const Work) -> bool { return w.level + 1 < w.levels; }
+
+// On to the next grid: heights and drainage as they were, everything else 0 (rock 1, no steepest).
+pub fn refine(w: *Work)
+{
+    let old = w.l;
+    w.level += 1;
+    w.l = new_level(w.arena, grid_of(w, w.level));
+    let n = cells(&w.l.g);
+    cpu.dispatch(
+        w.pool,
+        refine_height,
+        n,
+        &old.g,
+        &w.l.g,
+        old.height,
+        w.l.height,
+        w.seed + w.level,
+    );
+    cpu.dispatch(w.pool, refine_even, n, &old.g, &w.l.g, old.load, w.l.load);
+    clear_level(&w.l);
+    w.silt = finer_of(w, &old.g, w.silt);
+    w.scree = finer_of(w, &old.g, w.scree);
+    w.patch = finer_of(w, &old.g, w.patch);
+}
+
+fn finer_of(w: *Work, g: *const Grid, a: []const f32) -> []f32
+{
+    if (len(a) != u64(cells(g))) { return w.l.height[0..0]; }
+    let out = room(w);
+    cpu.dispatch(w.pool, refine_even, cells(&w.l.g), g, &w.l.g, a, out);
+    return out;
+}
+
+// Catmull-Rom's weights.
+spmd fn cubic(t: varying f32) -> varying f32x4
+{
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return f32x4(
+        t2 - (t3 + t) * 0.5,
+        t3 * 1.5 - t2 * 2.5 + 1.0,
+        t2 * 2.0 - t3 * 1.5 + t * 0.5,
+        (t3 - t2) * 0.5,
+    );
+}
+
+spmd fn cell_at(g: uniform *const Grid, x: varying i32, z: varying i32) -> varying u32
+{
+    let px = bitcast(u32, clamp(x, 0, bitcast(i32, g.w) - 1));
+    let pz = bitcast(u32, clamp(z, 0, bitcast(i32, g.h) - 1));
+    return pz * g.w + px;
+}
+
+// `a` at world x and z, smooth.
+pub spmd fn smooth_at(
+    g: uniform *const Grid,
+    a: uniform []const f32,
+    p: varying f32x2,
+) -> varying f32
+{
+    let q = (p - g.corner) * (1.0 / g.cell) - 0.5;
+    let ix = floor(q.x);
+    let iz = floor(q.y);
+    let u = cubic(q.x - ix);
+    let v = cubic(q.y - iz);
+    let x = i32(ix);
+    let z = i32(iz);
+    let r0 = cubic_row(g, a, x, z - 1, u);
+    let r1 = cubic_row(g, a, x, z, u);
+    let r2 = cubic_row(g, a, x, z + 1, u);
+    let r3 = cubic_row(g, a, x, z + 2, u);
+    return r0 * v.x + r1 * v.y + r2 * v.z + r3 * v.w;
+}
+
+spmd fn cubic_row(
+    g: uniform *const Grid,
+    a: uniform []const f32,
+    x: varying i32,
+    z: varying i32,
+    u: varying f32x4,
+) -> varying f32
+{
+    return gather(a, cell_at(g, x - 1, z)) * u.x
+        + gather(a, cell_at(g, x, z)) * u.y
+        + gather(a, cell_at(g, x + 1, z)) * u.z
+        + gather(a, cell_at(g, x + 2, z)) * u.w;
+}
+
+// `a` at world x and z, between its four nearest.
+pub spmd fn even_at(g: uniform *const Grid, a: uniform []const f32, p: varying f32x2) -> varying f32
+{
+    let q = (p - g.corner) * (1.0 / g.cell) - 0.5;
+    let ix = floor(q.x);
+    let iz = floor(q.y);
+    let x = i32(ix);
+    let z = i32(iz);
+    let north = pg.lerp(gather(a, cell_at(g, x, z)), gather(a, cell_at(g, x + 1, z)), q.x - ix);
+    let south = pg.lerp(
+        gather(a, cell_at(g, x, z + 1)),
+        gather(a, cell_at(g, x + 1, z + 1)),
+        q.x - ix,
+    );
+    return pg.lerp(north, south, q.y - iz);
+}
+
+// (Moved a little here and there: valleys that ran along the coarse grid wind now.)
+kernel refine_height(
+    from: *const Grid,
+    to: *const Grid,
+    a: []const f32,
+    out: []f32,
+    seed: u32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= to.w * to.h) { return; }
+    let p = place_of(to, i);
+    let q = p * pg.recip(from.cell * 7.0);
+    let dx = pg.fbm2(q, .simplex, 2, 2.3, 0.45, seed + 311);
+    let dz = pg.fbm2(q, .simplex, 2, 2.3, 0.45, seed + 733);
+    out[i] = smooth_at(from, a, p + f32x2(dx, dz) * (from.cell * 1.3));
+}
+
+kernel refine_even(from: *const Grid, to: *const Grid, a: []const f32, out: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= to.w * to.h) { return; }
+    out[i] = even_at(from, a, place_of(to, i));
+}
+
+pub fn copy(w: *Work, from: []const f32, to: []f32)
+{
+    cpu.dispatch(w.pool, copy_cells, trunc(u32, len(from)), from, to);
+}
+
+kernel copy_cells(from: []const f32, to: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(from)) { to[i] = from[i]; }
+}
+
+// Room that is given back when the caller is done with it (used = mark).
+pub fn room(w: *Work) -> []f32 { return mem.alloc(w.arena, f32, u64(cells(&w.l.g))); }

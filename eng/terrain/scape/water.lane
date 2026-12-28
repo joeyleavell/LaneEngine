@@ -1,0 +1,393 @@
+// Rain: where water runs, and what it does to the land. Every step the water of each cell goes to
+// one lower neighbour (chance has a say, so that no direction of the grid shows), hollows overflow
+// at their lowest rim, and the land wears by how much water runs how steeply: dh/dt = lift - rock *
+// sqrt(area) * slope. What was worn upstream comes down again where the water slows (sand).
+// Slopes steeper than the ground can stand slide to where it can.
+//
+// The step is solved from the outlets up, each cell from the new height of the one below it (Braun
+// and Willett 2013; Yuan et al. 2019 for the sand; Cordonnier et al. 2019 for the hollows): steps
+// may be long, and valleys grow at once from the edge to the crest.
+
+import std.cpu;
+import std.mem;
+import eng.procgen as pg;
+
+pub struct Rain
+{
+    steps: u32 = 20,
+    step: f32 = 0.15,    // of time: 1 cuts a valley of 1 square kilometer down by 1 km a km
+    sand: f32 = 0.4,     // how readily what was worn is dropped again
+    fill: f32 = 0.25,    // how much of a hollow fills in a step
+    round: f32 = 6.0,    // meters over which crests are round
+    wander: f32 = 0.6,   // chance in where water goes
+}
+
+const KM: f32 = 1000.0;   // (areas in square kilometers keep the numbers near 1)
+
+// `hook` (null: none) is called before each step, for rock that depends on the height.
+pub fn rain(w: *Work, r: Rain, hook: fn (*Work))
+{
+    let l = &w.l;
+    for (k in 0..r.steps)
+    {
+        if (stopped(w)) { return; }
+        say(w, f32(k) / f32(r.steps));
+        if (hook != null) { hook(w); }
+        route(w, r.wander);
+        wear(l, &r);
+        creep(w, r.round * r.round * r.step / (l.g.cell * l.g.cell));
+        w.age += 1;
+    }
+}
+
+// Where the water of each cell goes, and how much of it there is.
+pub fn route(w: *Work, wander: f32)
+{
+    let l = &w.l;
+    let n = cells(&l.g);
+    var pits: [1]u32 = [0];
+    cpu.dispatch(
+        w.pool,
+        send_down,
+        n,
+        &l.g,
+        l.height,
+        l.fixed,
+        l.down,
+        wander,
+        w.seed + w.age * 7919,
+        &pits,
+    );
+    if (pits[0] > 0) { drain_hollows(w); }
+    gather_water(l);
+}
+
+kernel send_down(
+    g: *const Grid,
+    height: []const f32,
+    fixed: []const u8,
+    down: []u32,
+    wander: f32,
+    seed: u32,
+    pits: *[1]u32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= g.w * g.h) { return; }
+    let z = i / g.w;
+    let x = i - z * g.w;
+    down[i] = i;
+    if (on_rim(g, x, z) || fixed[i] != 0) { return; }
+    let here = height[i];
+    var best: varying f32 = 0.0;
+    var to = i;
+    var chance = pg.hash2i(bitcast(i32, x), bitcast(i32, z), seed);
+    for (k in 0..u32(8))
+    {
+        // (the neighbours round about: 0..7 without the middle)
+        let c = select(k < 4, k, k + 1);
+        let dx = bitcast(i32, c % 3) - 1;
+        let dz = bitcast(i32, c / 3) - 1;
+        let at = bitcast(u32, bitcast(i32, i) + (dz * bitcast(i32, g.w) + dx));
+        let far = select(dx != 0 && dz != 0, 1.0 / DIAGONAL, 1.0);
+        let fall = (here - gather(height, at)) * far;
+        let luck = 1.0 + wander * (f32(chance & 1023) * (1.0 / 1023.0) - 0.5) * 2.0;
+        chance = chance * 1664525 + 1013904223;
+        chance ^= chance >> 15;
+        let v = fall * luck;
+        let more = v > best;
+        best = select(more, v, best);
+        to = select(more, at, to);
+    }
+    down[i] = to;
+    if (to == i) { atomic_add(&pits[0], 1, .device, .relaxed); }
+}
+
+// Cells in the order that water passes them, their area and load summed on the way.
+fn gather_water(l: *Level)
+{
+    let n = cells(&l.g);
+    let own = l.g.cell * l.g.cell / (KM * KM);
+    for (i in 0..n) { l.count[i] = 0; l.area[i] = own; }
+    for (i in 0..n) { if (l.down[i] != i) { l.count[l.down[i]] += 1; } }
+    var at: u32 = 0;
+    for (i in 0..n)
+    {
+        if (l.count[i] != 0) { continue; }
+        // from a source down, as far as all that comes in has been seen
+        var j = i;
+        while (true)
+        {
+            l.order[at] = j;
+            at += 1;
+            l.count[j] = 0xFFFFFFFF;
+            let to = l.down[j];
+            if (to == j) { break; }
+            l.area[to] += l.area[j];
+            l.load[to] += l.load[j];
+            l.count[to] -= 1;
+            if (l.count[to] != 0) { break; }
+            j = to;
+        }
+    }
+}
+
+fn wear(l: *Level, r: *const Rain)
+{
+    let n = cells(&l.g);
+    let g = &l.g;
+    let own = g.cell * g.cell / (KM * KM);
+    let straight = g.cell;
+    let slant = g.cell * DIAGONAL;
+    for (k in 0..n)
+    {
+        let i = l.order[n - 1 - k];
+        let to = l.down[i];
+        if (to == i) { l.load[i] = 0.0; continue; }
+        let from = l.height[i] + l.lift[i] * r.step;
+        let low = l.height[to];
+        let gap = select(to > i, to - i, i - to);
+        let far = select(gap == 1 || gap == g.w, straight, slant);
+        var now = from;
+        if (from <= low)
+        {
+            now = from + (low - from) * r.fill;
+        }
+        else
+        {
+            let cut = l.rock[i] * r.step * sqrt(l.area[i]) * KM / far;
+            let sand = max(l.load[i], 0.0) * own / l.area[i] * r.sand;
+            now = (from + low * cut + sand) / (1.0 + cut);
+            now = min(now, low + l.steep[i] * far);
+        }
+        l.height[i] = now;
+        l.load[i] = from - now;
+    }
+}
+
+// Rounds crests: what frost and roots do. `much`: 0.2 is a cell's worth.
+pub fn creep(w: *Work, much: f32)
+{
+    if (much <= 0.0005) { return; }
+    let times = min(u32(ceil(much / 0.2)), 40);
+    let mark = w.arena.used;
+    let b = room(w);
+    let part = min(much / f32(times), 0.2);
+    for (_ in 0..times)
+    {
+        cpu.dispatch(w.pool, creep_cells, cells(&w.l.g), &w.l.g, w.l.height, w.l.fixed, b, part);
+        copy(w, b, w.l.height);
+    }
+    w.arena.used = mark;
+}
+
+kernel creep_cells(
+    g: *const Grid,
+    a: []const f32,
+    fixed: []const u8,
+    out: []f32,
+    part: f32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= g.w * g.h) { return; }
+    let z = i / g.w;
+    let x = i - z * g.w;
+    let here = a[i];
+    if (on_rim(g, x, z) || fixed[i] != 0) { out[i] = here; return; }
+    let sides = a[i - 1] + a[i + 1] + a[i - g.w] + a[i + g.w];
+    let slants = a[i - 1 - g.w] + a[i + 1 - g.w] + a[i - 1 + g.w] + a[i + 1 + g.w];
+    out[i] = here + ((sides * 4.0 + slants) * 0.05 - here) * (part * 3.3333);
+}
+
+// ---------------------------------------------------------------------------
+// Hollows
+
+struct Rim
+{
+    a: u32,      // hollows; 0 is all land that drains
+    b: u32,
+    from: u32,   // the cells on both sides, in a and in b
+    to: u32,
+    over: f32,   // the height that water crosses at
+}
+
+// Makes the water of every hollow leave it over the lowest way out there is, through others if
+// need be: the least that all of them must rise (a minimal spanning tree of the hollows).
+fn drain_hollows(w: *Work)
+{
+    let l = &w.l;
+    let n = cells(&l.g);
+    let mark = w.arena.used;
+    defer w.arena.used = mark;
+    let of = zeros(w.arena, u64(n));
+    // (0 not seen yet)
+    let pits = mem.alloc(w.arena, u32, u64(n) / 2 + 2);
+    var count: u32 = 1;
+    for (i in 0..n)
+    {
+        if (l.down[i] != i) { continue; }
+        let z = i / l.g.w;
+        let x = i - z * l.g.w;
+        if (x == 0 || z == 0 || x == l.g.w - 1 || z == l.g.h - 1 || l.fixed[i] != 0)
+        {
+            of[i] = 1;
+        }
+        else
+        {
+            pits[count] = i;
+            count += 1;
+            of[i] = count;
+        }
+    }
+    if (count == 1) { return; }
+    for (i in 0..n)
+    {
+        if (of[i] != 0) { continue; }
+        var j = i;
+        while (of[j] == 0) { j = l.down[j]; }
+        let mine = of[j];
+        j = i;
+        while (of[j] == 0) { of[j] = mine; j = l.down[j]; }
+    }
+    // Rims between two, the lowest for each side of a cell.
+    var rims: u64 = 0;
+    let list = rims_of(w, of, &rims);
+    let head = mem.alloc(w.arena, u32, u64(count) + 1);
+    for (i in 0..count + 1) { head[i] = i; }
+    let best = mem.alloc(w.arena, u32, u64(count) + 1);
+    let tree = mem.alloc(w.arena, Rim, u64(count));
+    var in_tree: u32 = 0;
+    var left = rims;
+    while (left > 0)
+    {
+        for (i in 0..count + 1) { best[i] = 0xFFFFFFFF; }
+        var kept: u64 = 0;
+        for (k in 0..left)
+        {
+            var e = list[k];
+            let a = root_of(head, e.a);
+            let b = root_of(head, e.b);
+            if (a == b) { continue; }
+            list[kept] = e;
+            let at = trunc(u32, kept);
+            if (best[a] == 0xFFFFFFFF || lower_rim(&list[at], &list[best[a]])) { best[a] = at; }
+            if (best[b] == 0xFFFFFFFF || lower_rim(&list[at], &list[best[b]])) { best[b] = at; }
+            kept += 1;
+        }
+        left = kept;
+        for (i in 1..count + 1)
+        {
+            if (best[i] == 0xFFFFFFFF) { continue; }
+            let e = list[best[i]];
+            let a = root_of(head, e.a);
+            let b = root_of(head, e.b);
+            if (a == b) { continue; }
+            head[max(a, b)] = min(a, b);
+            tree[in_tree] = e;
+            in_tree += 1;
+        }
+    }
+    // From the land that drains into the tree, each hollow's water turned to the rim it was met by.
+    let first = zeros(w.arena, u64(count) + 2);
+    for (k in 0..in_tree) { first[tree[k].a + 1] += 1; first[tree[k].b + 1] += 1; }
+    for (i in 1..count + 2) { first[i] += first[i - 1]; }
+    let fill = zeros(w.arena, u64(count) + 2);
+    let edges = mem.alloc(w.arena, u32, u64(in_tree) * 2 + 1);
+    for (k in 0..in_tree)
+    {
+        let a = tree[k].a;
+        let b = tree[k].b;
+        edges[first[a] + fill[a]] = k;
+        fill[a] += 1;
+        edges[first[b] + fill[b]] = k;
+        fill[b] += 1;
+    }
+    let queue = mem.alloc(w.arena, u32, u64(count) + 1);
+    let seen = mem.alloc(w.arena, bool, u64(count) + 1);
+    for (i in 0..count + 1) { seen[i] = false; }
+    queue[0] = 1;
+    seen[1] = true;
+    var put: u32 = 1;
+    var take: u32 = 0;
+    while (take < put)
+    {
+        let a = queue[take];
+        take += 1;
+        for (k in first[a]..first[a + 1])
+        {
+            let e = &tree[edges[k]];
+            let mine = e.a == a;
+            let b = select(mine, e.b, e.a);
+            if (seen[b]) { continue; }
+            seen[b] = true;
+            queue[put] = b;
+            put += 1;
+            var before = select(mine, e.from, e.to);
+            var j = select(mine, e.to, e.from);
+            while (true)
+            {
+                let next = l.down[j];
+                l.down[j] = before;
+                if (next == j) { break; }
+                before = j;
+                j = next;
+            }
+        }
+    }
+}
+
+// (an arena given back and used again is not cleared)
+fn zeros(arena: *mem.Arena, n: u64) -> []u32
+{
+    let a = mem.alloc(arena, u32, n);
+    for (i in 0..n) { a[i] = 0; }
+    return a;
+}
+
+fn root_of(head: []u32, i: u32) -> u32
+{
+    var j = i;
+    while (head[j] != j) { head[j] = head[head[j]]; j = head[j]; }
+    return j;
+}
+
+fn lower_rim(a: *const Rim, b: *const Rim) -> bool
+{
+    if (a.over != b.over) { return a.over < b.over; }
+    if (a.from != b.from) { return a.from < b.from; }
+    return a.to < b.to;
+}
+
+fn rims_of(w: *Work, of: []const u32, count: *u64) -> []Rim
+{
+    let l = &w.l;
+    let g = &l.g;
+    let list = mem.alloc(w.arena, Rim, u64(cells(g)) * 2);
+    var n: u64 = 0;
+    let steps: [4]u32 = [1, g.w - 1, g.w, g.w + 1];
+    for (z in 0..g.h - 1)
+    {
+        for (x in 1..g.w - 1)
+        {
+            let i = z * g.w + x;
+            let mine = of[i];
+            for (k in 0..u32(4))
+            {
+                let j = i + steps[k];
+                if (of[j] == mine) { continue; }
+                if (n >= len(list)) { break; }
+                list[n] = {
+                    a = mine,
+                    b = of[j],
+                    from = i,
+                    to = j,
+                    over = max(l.height[i], l.height[j]),
+                };
+                n += 1;
+            }
+        }
+    }
+    slice(count, 1)[0] = n;
+    return list;
+}
