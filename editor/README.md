@@ -103,6 +103,9 @@ their species. Pick one to turn it, change its sliders and materials, get **Anot
 several variations. The blue button puts it in the scene, plants it on the land with the brush, or
 adds it to the open model. **Edit by Hand** opens a copy as an ordinary model. The pictures are made
 the first time in the background and kept in `%LOCALAPPDATA%\LaneEngine\nature`.
+**Whole places**, on top of its list, are a land with its ground, plants, stones, light and weather in one
+go: into the open scene (one undo step), on the land you have, or as a new scene. The first time a
+project gets one, its files take a minute or two to make; you can go on working meanwhile.
 
 The Inspector's **Rendering** section shows the mesh an entity draws and a
 **Material** picker: the scene's own materials, then the project's `.lmat`

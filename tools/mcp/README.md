@@ -286,7 +286,11 @@ registers is a tool by its own name, with its sliders (`@range`, `@label`) as se
 {"tool": "make_variations", "settings": {"from": "pebble", "count": 5, "vary": 0.2, "then": "place"}}
 ```
 
-They write a `.lproc`, and those of the materials it needs, into the project, bake them, and answer once that is done.
+`{"tool": "use_place", "settings": {"place": "Oak wood"}}` makes a whole place (land, ground, plants, stones, light and
+weather) in the scene, on the terrain that is there (`own_land: false`) or as a new scene (`new_scene: true`);
+`list_tools` with `group: places` has their names. It answers once all its files are baked, which can take minutes.
+
+Generators write a `.lproc`, and those of the materials it needs, into the project, bake them, and answer once that is done.
 `then` puts a model into the scene (`place`), among the terrain's plants (`plant`), or opens an editable copy (`edit`);
 the generated one stays. `make` takes any of them by name, `use_made` does the same with one that is there already, and `change_made` changes the file and all that uses it. `bake_asset` with the `.lproc` shows
 pictures of it.

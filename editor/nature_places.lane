@@ -1,0 +1,430 @@
+// editor/nature_places.lane: whole places (eng.procgen.places) in the Nature shelf: land, ground,
+// trees, plants, stones, light and weather in one go, into the open scene or a new one. The files a
+// place needs are written into the project and baked, its land is made on the landscape's thread
+// (panel_landscape.lane), and when all of it is there it goes in at once, as one undo step. Then
+// it is an ordinary terrain with ordinary files: nothing remembers that it was a place.
+
+import std.fmt;
+import std.fs;
+import std.gpu;
+import std.mem;
+import std.str;
+import std.time;
+import eng.asset.image;
+import eng.assetdb;
+import eng.draw2d;
+import eng.procgen.places as whole;
+import eng.project;
+import eng.render;
+import eng.scene;
+import eng.terrain;
+import eng.terrain.land;
+
+const PLACE_STILL: u64 = 240000000000;   // nothing was baked for so long: it goes on without
+
+struct WholePlaces
+{
+    arena: mem.Arena,
+    shelf: *whole.Shelf,
+    pictures: [whole.MAX_PLACES]u32,   // 0: none (yet)
+    tried: u32,                        // the next one to be read
+    // the page
+    open: bool,
+    at: u32,
+    own_land: bool = true,
+    light: bool = true,
+    job: PlaceJob,
+    seen: [260]u8,    // the terrain that is looked at from the place's first view once it is there
+    seen_len: u32,
+    seen_at: u32,
+    scene: [520]u8,   // a scene that was written, to be opened
+    scene_len: u32,
+}
+
+// A place on its way.
+struct PlaceJob
+{
+    busy: bool,
+    at: u32,           // which
+    own_land: bool,
+    light: bool,
+    fresh: bool,       // into a scene of its own
+    of: *land.Land,    // whose ground it gets, when it keeps the land
+    files: [][]const u8,
+    done: []bool,
+    left: u32,
+    failed: u32,
+    looked: u64,       // when last
+    moved: u64,        // when one was last done
+    asked: u32,        // an agent's request, as MakeJob's; 0: the panel's
+    why: []const u8,   // it went wrong
+    land_name: [260]u8,
+    land_len: u32,
+}
+
+fn place_shelf(ed: *Editor) -> *whole.Shelf
+{
+    let q = &ed.nature.whole;
+    if (q.shelf == null)
+    {
+        q.arena = mem.arena_reserve(u64(1) << 30);
+        q.shelf = whole.shelf(&q.arena);
+    }
+    return q.shelf;
+}
+
+// The pictures that come with the engine, one a frame.
+fn ready_place_pictures(ed: *Editor, r: *render.Renderer)
+{
+    let q = &ed.nature.whole;
+    let s = place_shelf(ed);
+    if (q.tried >= s.places.count || ed.ground.pool == null) { return; }
+    let i = q.tried;
+    q.tried += 1;
+    var root: [520]u8 = undefined;
+    let n = engine_dir(root[..]);
+    if (n == 0) { return; }
+    var arena = mem.arena_reserve(u64(1) << 28);
+    defer mem.arena_release(&arena);
+    var path: [700]u8 = undefined;
+    let file = fmt.buf(path[..], f"{root[0..n]}/editor/places/{s.places.items[i].name}.jpg");
+    let (bytes, e) = fs.read_file(&arena, file);
+    if (e != fs.Error.ok) { return; }
+    let (img, bad) = image.decode(&arena, ed.ground.pool, bytes);
+    if (bad != .ok) { return; }
+    let texels = slice(ptr_cast(u8, &img.texels[0]), len(img.texels) * 4);
+    let (made, ok) = draw2d.create_texture(&r.canvas, img.width, img.height, .rgba8_srgb, texels);
+    if (ok) { q.pictures[i] = gpu.texture(made); }
+}
+
+// Whether the shelf shows place `i`: all of them, or what was searched for.
+fn place_shows(n: *const Nature, i: u32) -> bool
+{
+    if (n.inside) { return false; }   // (it is no part of a model)
+    let p = &n.whole.shelf.places.items[i];
+    let find = n.find[0..u64(n.find_len)];
+    if (len(find) == 0) { return n.group == NATURE_WHOLE; }
+    return ui.contains_text(p.name, find) || ui.contains_text(p.group, find);
+}
+
+fn open_place(ed: *Editor, i: u32)
+{
+    ed.nature.whole.open = true;
+    ed.nature.whole.at = i;
+    ed.nature.note_len = 0;
+}
+
+// Why a place cannot be used now ("": it can).
+fn place_problem(ed: *const Editor) -> []const u8
+{
+    if (ed.assets == null || !ed.assets.has_project || !ed.assets.has_db)
+    {
+        return "Open a project first: its files go into it";
+    }
+    if (ed.playing) { return "Stop Play first"; }
+    if (prefab_open(ed)) { return "Close the prefab first"; }
+    if (ed.nature.whole.job.busy) { return "A place is being made"; }
+    if (ed.ground.maker.running) { return "A land is being made: wait for it"; }
+    return "";
+}
+
+// Begins to put place `i` to use: with `fresh` as a scene of its own, else in the open one, on
+// `own_land` or on the land that is there. "" or why not.
+fn use_place(
+    ed: *Editor,
+    i: u32,
+    own_land: bool,
+    light: bool,
+    fresh: bool,
+    asked: u32,
+) -> []const u8
+{
+    let why = place_problem(ed);
+    if (len(why) > 0) { return why; }
+    let s = place_shelf(ed);
+    let q = &ed.nature.whole;
+    let p = &s.places.items[i];
+    let a = ed.assets;
+    let l = ground_land(ed);
+    let made = whole.write_files(s, p, project.dir_of(a.proj));
+    if (len(made.why) > 0) { return made.why; }
+    if (made.files > 0) { assetdb.rescan(a.db); }
+    let j = &q.job;
+    let files = whole.files(&q.arena, s, p);
+    slice(j, 1)[0] = {
+        busy = true,
+        at = i,
+        own_land = own_land || fresh || l == null,
+        light = light || fresh,
+        fresh = fresh,
+        of = l,
+        files = files,
+        done = mem.alloc(&q.arena, bool, len(files)),
+        left = trunc(u32, len(files)),
+        moved = time.now_ns(),
+        asked = asked,
+        why = "",
+        ..
+    };
+    for (k in 0..len(files)) { j.done[k] = false; }
+    if (j.own_land)
+    {
+        make_landscape(ed, null, whole.scape_of(s, p), 0, false, p.tiles);
+        ed.ground.maker.whole = true;
+    }
+    return "";
+}
+
+// The files go on being made: they are the project's now.
+fn stop_place(ed: *Editor)
+{
+    let j = &ed.nature.whole.job;
+    if (!j.busy) { return; }
+    if (j.own_land) { stop_landscape(ed); }
+    end_place(ed, "It was stopped");
+}
+
+fn end_place(ed: *Editor, why: []const u8)
+{
+    let j = &ed.nature.whole.job;
+    j.busy = false;
+    j.why = why;
+    if (len(why) == 0) { return; }
+    set_status(ed, why);
+    note_nature(ed.nature, why);
+}
+
+// What it is at, for people ("": nothing is being made).
+fn place_progress(ed: *const Editor, out: []u8) -> []const u8
+{
+    let j = &ed.nature.whole.job;
+    if (!j.busy) { return ""; }
+    let name = ed.nature.whole.shelf.places.items[j.at].name;
+    if (ed.playing) { return fmt.buf(out, f"{name} is ready: it comes when Play stops"); }
+    if (j.left == 0) { return fmt.buf(out, f"Making the land of {name}..."); }
+    return fmt.buf(out, f"Making {name}: {j.left} of {len(j.files)} files to go...");
+}
+
+// Whether what is baked from the .lproc at `rel` is there, and whether that went wrong.
+fn place_made(a: *Assets, rel: []const u8) -> (bool, bool)
+{
+    var full: [1040]u8 = undefined;
+    let path = full[0..resolve(a, rel, full[..])];
+    let id = assetdb.find(a.db, path);
+    var mesh = !str.starts_with(rel, "assets/materials/");
+    if (id != assetdb.NONE)
+    {
+        let (rec, _) = assetdb.get(a.db, id);
+        if (rec.state == .failed) { return (true, true); }
+        if (rec.state != .ready || !rec.meta_valid) { return (false, false); }
+        mesh = rec.proc.mesh;
+    }
+    var made: [1040]u8 = undefined;
+    let out = assetdb.find(a.db, assetdb.proc_output(path, mesh, false, made[..]));
+    if (out == assetdb.NONE) { return (false, false); }
+    let (rec, _) = assetdb.get(a.db, out);
+    return (rec.state == .ready || rec.state == .failed, rec.state == .failed);
+}
+
+// Each frame, before the ground.
+fn place_frame(ed: *Editor)
+{
+    let q = &ed.nature.whole;
+    look_at_place(ed);
+    let j = &q.job;
+    if (!j.busy) { return; }
+    let a = ed.assets;
+    if (a == null || !a.has_db) { end_place(ed, "The project was closed"); return; }
+    let now = time.now_ns();
+    if (j.left > 0 && now - j.looked > 250000000)
+    {
+        j.looked = now;
+        for (k in 0..len(j.files))
+        {
+            if (j.done[k]) { continue; }
+            let (done, failed) = place_made(a, j.files[k]);
+            if (!done) { continue; }
+            j.done[k] = true;
+            j.left -= 1;
+            j.failed += u32(u1(failed));
+            j.moved = now;
+        }
+        if (j.left > 0 && now - j.moved > PLACE_STILL) { j.failed += j.left; j.left = 0; }
+    }
+    // (with a land of its own landscape_frame goes on, when that is made)
+    if (j.left > 0 || j.own_land || ed.playing || prefab_open(ed)) { return; }
+    if (j.of != ground_land(ed)) { end_place(ed, "The scene has another land now"); return; }
+    dress_as_place(ed);
+}
+
+// The ground and plants of the land that is there, and the light: one undo step.
+fn dress_as_place(ed: *Editor)
+{
+    let q = &ed.nature.whole;
+    let j = &q.job;
+    let p = &q.shelf.places.items[j.at];
+    let l = j.of;
+    begin_group(&ed.history);
+    if (ground_edit(ed))
+    {
+        land.touch(&ed.ground.watch, terrain.whole(&l.field));
+        land.touch_maps(&ed.ground.watch);
+        while (l.set_count > 0) { land.remove_set(l, l.set_count - 1); }
+        whole.lay(q.shelf, p, l, false);
+        land.use_rules(l);
+        ed.ground.brush.layer = 0;
+        ed.ground.set = 0;
+        ed.ground.kind = 0;
+        ground_edited(ed);
+    }
+    if (j.light) { light_as_place(ed, p, ""); }
+    end_group(&ed.history);
+    place_is_there(ed, p);
+}
+
+// The place's own land is made: into this scene, or a new one.
+fn lay_place(ed: *Editor, base: *land.Base)
+{
+    let q = &ed.nature.whole;
+    let j = &q.job;
+    let p = &q.shelf.places.items[j.at];
+    var scratch = mem.arena_reserve(u64(1) << 21);
+    defer mem.arena_release(&scratch);
+    let l = &mem.alloc(&scratch, land.Land, 1)[0];
+    whole.whole_land(q.shelf, p, l);
+    var file: [260]u8 = undefined;
+    let name = free_file(ed, "assets/terrain", p.name, ".lterrain", file[..]);
+    if (len(name) == 0) { end_place(ed, "There are too many lands of that name"); return; }
+    var full: [1040]u8 = undefined;
+    let path = full[0..project.absolute(ed.assets.proj, name, full[..])];
+    project.make_folders(project.parent_of(path));
+    let why = land.write_file(l, path);
+    if (len(why) > 0) { end_place(ed, why); return; }
+    land.offer_base(base);
+    j.land_len = trunc(u32, copy_name_of(j.land_name[..], name));
+    if (j.fresh)
+    {
+        var other: [260]u8 = undefined;
+        let to = free_file(ed, "scenes", p.name, ".lscene", other[..]);
+        if (len(to) == 0) { end_place(ed, "There are too many scenes of that name"); return; }
+        let n = project.absolute(ed.assets.proj, to, q.scene[..]);
+        project.make_folders(project.parent_of(q.scene[0..n]));
+        let failed = whole.write_scene(p, name, q.scene[0..n]);
+        if (len(failed) > 0) { end_place(ed, failed); return; }
+        q.scene_len = trunc(u32, n);
+        assetdb.rescan(ed.assets.db);
+    }
+    else
+    {
+        begin_group(&ed.history);
+        if (j.light) { light_as_place(ed, p, name); } else { name_ground(ed, name); }
+        end_group(&ed.history);
+    }
+    q.seen_len = trunc(u32, copy_name_of(q.seen[..], name));
+    q.seen_at = j.at;
+    place_is_there(ed, p);
+}
+
+fn place_is_there(ed: *Editor, p: *const whole.Place)
+{
+    let q = &ed.nature.whole;
+    let failed = q.job.failed;
+    var text: [200]u8 = undefined;
+    var said = fmt.buf(text[..], f"{p.name} is in the scene. Undo takes it out again");
+    if (q.job.fresh) { said = fmt.buf(text[..], f"{p.name} is a new scene in scenes"); }
+    if (failed > 0)
+    {
+        said = fmt.buf(text[..], f"{p.name}: {failed} of its files could not be made");
+    }
+    end_place(ed, "");
+    set_status(ed, said);
+    note_nature(ed.nature, said);
+}
+
+// "assets/terrain/Oak wood.lterrain", or with a number where that is taken. "": all of them are.
+fn free_file(
+    ed: *Editor,
+    folder: []const u8,
+    stem: []const u8,
+    ext: []const u8,
+    out: []u8,
+) -> []const u8
+{
+    for (k in u32(1)..1000)
+    {
+        var name = fmt.buf(out, f"{folder}/{stem}{ext}");
+        if (k > 1) { name = fmt.buf(out, f"{folder}/{stem} {k}{ext}"); }
+        var full: [1040]u8 = undefined;
+        let n = project.absolute(ed.assets.proj, name, full[..]);
+        if (n > 0 && !project.exists(full[0..n])) { return name; }
+    }
+    return "";
+}
+
+// The scene's light and weather, and with `name` its terrain. A sun that is an object of the
+// scene goes before the environment's: it is turned and colored too.
+fn light_as_place(ed: *Editor, p: *const whole.Place, name: []const u8)
+{
+    let w = &ed.world;
+    let before = scene.environment(w);
+    var env = before;
+    whole.light(p, &env);
+    if (len(name) > 0) { scene.set_terrain_name(&env.terrain, name); }
+    scene.set_environment(w, env);
+    push_environment_action(&ed.history, before, env);
+    let sun = scene.active_sun(w);
+    if (!scene.is_valid(sun) || !scene.has_light_of(w, sun)) { return; }
+    let was = scene.light_of(w, sun);
+    var now = was;
+    now.color = env.sun_color;
+    now.intensity = env.sun_intensity;
+    scene.set_light(w, sun, now);
+    push_light_action(&ed.history, sun, true, was, true, now);
+    let stood = scene.get_transform(w, sun);
+    var stands = stood;
+    stands.rotation = scene.light_rotation_toward(-env.sun_toward);
+    let parent = scene.parent_of(w, sun);
+    if (scene.is_valid(parent))
+    {
+        let turned = scene.world_transform(w, parent).rotation;
+        stands.rotation = scene.quat_mul(scene.quat_conjugate(turned), stands.rotation);
+    }
+    scene.set_transform(w, sun, stands);
+    push_transform_action(&ed.history, sun, stood, stands);
+}
+
+// A new land of a place is seen first from where it looks best.
+fn look_at_place(ed: *Editor)
+{
+    let q = &ed.nature.whole;
+    let l = ground_land(ed);
+    if (q.seen_len == 0 || l == null || ed.playing) { return; }
+    let env = scene.environment(&ed.world);
+    if (!str.equal(scene.terrain_name(&env.terrain), q.seen[0..u64(q.seen_len)])) { return; }
+    if (!str.equal(scene.terrain_name(&ed.ground.mount.name), q.seen[0..u64(q.seen_len)]))
+    {
+        return;
+    }
+    q.seen_len = 0;
+    let p = &q.shelf.places.items[q.seen_at];
+    camera_stop(&ed.cam);
+    if (camera_look_at(&ed.cam, over_ground(l, p.eye), over_ground(l, p.look)))
+    {
+        ed.camera_cut = true;
+    }
+}
+
+// (over the sea where the ground is below it)
+fn over_ground(l: *const land.Land, at: f32x3) -> f32x3
+{
+    return f32x3(at.x, max(terrain.surface_at(&l.field, at.x, at.z).y, 0.0) + at.y, at.z);
+}
+
+// The scene that was written, once: main opens it as any other.
+fn written_scene(ed: *Editor, out: []u8) -> []const u8
+{
+    let q = &ed.nature.whole;
+    let n = assetdb.copy_text(out, q.scene[0..u64(q.scene_len)]);
+    q.scene_len = 0;
+    return out[0..n];
+}

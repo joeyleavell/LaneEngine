@@ -2,7 +2,7 @@
 
 Trees, plants and rocks from sliders, with their pictures. A **recipe** makes a mesh or a picture from numbers; a
 **preset** is a recipe with its sliders set, a seed, and a look for each of the mesh's materials. The Nature shelf, the
-agents' tools and `natview` all read the same list (`nature.presets`).
+agents' tools and `natview` all read the same list (`nature.presets`). Whole places made of them: `eng/procgen/places`.
 
 ```
 lane build --target natview
