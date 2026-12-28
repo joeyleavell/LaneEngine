@@ -387,7 +387,9 @@ triangles are the most.
 A character in the scene stays as it is, since the copy could not move.
 
 The keys are the window's while the mouse is over it or it was clicked last. The tool command
-`edit_model` runs the same tools. Bounced light does not see face colors.
+`edit_model` runs the same tools: with `watch` its steps show in the window one after another, each a
+`Ctrl+Z`, and `Esc` stops them. `get_model` says what a model is made of and `model_screenshot` shows it
+from any side, or the whole window. Bounced light does not see face colors.
 
 ### Terrain
 

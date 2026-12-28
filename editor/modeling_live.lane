@@ -1,0 +1,517 @@
+// The Modeling window's work with tools and agents (commands_model.lane has the commands): steps
+// that are shown one after another while the user watches, what a model is made of in words, and
+// pictures of it and of the window.
+
+import std.fmt;
+import std.gpu;
+import std.mem;
+import std.str;
+import std.time;
+import eng.asset.json;
+import eng.draw2d;
+import eng.model;
+import eng.model.view;
+import eng.render;
+import eng.render.data;
+import eng.scene;
+import eng.tooling;
+import eng.ui;
+
+// Steps that run while the window shows them.
+struct LiveSteps
+{
+    on: bool,
+    stopped: bool,      // the user pressed Esc
+    save: bool,
+    at: u32,            // how many are done
+    count: u32,
+    pause: u64,         // between them, in ns
+    next: u64,
+    held: u64,          // since when the user has something in hand; 0: they do not
+    entity: scene.Entity,
+    path: [520]u8,      // the model they are for
+    path_len: u32,
+    arena: mem.Arena,   // the steps' text: a request's own is gone in the next frame
+    steps: json.Json,
+}
+
+const LIVE_MOST: f64 = 60.0;              // seconds, all pauses of one call together
+const LIVE_PATIENCE: u64 = 30000000000;   // for the user to let go of what they hold
+const LIVE_OPENS: u64 = 5000000000;       // for the window
+
+fn start_live(
+    s: *Modeling,
+    text: []const u8,
+    count: u32,
+    pause: f64,
+    save: bool,
+    e: scene.Entity,
+) -> bool
+{
+    let l = &s.live;
+    if (l.arena.base == null) { l.arena = mem.arena_reserve(u64(1) << 28); }
+    l.arena.used = 0;
+    let kept = mem.alloc(&l.arena, u8, len(text));
+    for (i in 0..len(text)) { kept[i] = text[i]; }
+    let (j, ok) = json.parse(&l.arena, kept);
+    if (!ok) { return false; }
+    l.steps = j;
+    l.on = true;
+    l.stopped = false;
+    l.save = save;
+    l.at = 0;
+    l.count = count;
+    l.pause = u64(clamp(pause, 0.0, LIVE_MOST / f64(max(count, 1))) * 1.0e9);
+    l.next = 0;
+    l.held = 0;
+    l.entity = e;
+    l.path_len = s.path_len;
+    l.path = s.path;
+    return true;
+}
+
+fn is_live_path(s: *const Modeling) -> bool
+{
+    return s.open && str.equal(model_path(s), s.live.path[0..u64(s.live.path_len)]);
+}
+
+// The line under the view meanwhile.
+fn live_hint(s: *const Modeling, out: []u8) -> []const u8
+{
+    let l = &s.live;
+    var word: [32]u8 = undefined;
+    var what: []const u8 = "";
+    if (l.at < l.count)
+    {
+        what = text_arg(&l.steps, json.at(&l.steps, 0, l.at), "do", word[..]);
+    }
+    let n = min(l.at + 1, l.count);
+    return fmt.buf(out, f"An agent is modeling: step {n} of {l.count}, {what}    Esc: stop it");
+}
+
+// edit_model's wait (remote.poll_wait): its next step, once the last one has been seen.
+fn poll_model(c: *Ctx)
+{
+    let ed = c.ed;
+    let s = ed.model;
+    let l = &s.live;
+    let r = ed.remote;
+    let now = time.now_ns();
+    var why: []const u8 = "";
+    if (l.stopped) { why = "The user stopped it with Esc"; }
+    if (len(why) == 0 && !is_live_path(s)) { why = "The user closed the model"; }
+    if (len(why) > 0) { end_live(ed, why); return; }
+    if (!s.windowed)
+    {
+        if (now - r.wait_start > LIVE_OPENS) { end_live(ed, "The Modeling window did not open"); }
+        return;
+    }
+    if (l.next == 0) { l.next = now + l.pause; }   // (as it is before the first)
+    if (now < l.next) { return; }
+    if (!objects_free(s))
+    {
+        if (l.held == 0) { l.held = now; }
+        if (now - l.held > LIVE_PATIENCE) { end_live(ed, "The user is moving something in it"); }
+        return;
+    }
+    l.held = 0;
+    if (l.at < l.count)
+    {
+        let bad = model_step(ed, &l.steps, json.at(&l.steps, 0, l.at));
+        if (len(bad) > 0)
+        {
+            l.at += 1;
+            var text: [400]u8 = undefined;
+            let said = fmt.buf(text[..], f"Step {l.at}: {bad}");
+            l.at -= 1;
+            end_live(ed, said);
+            return;
+        }
+        l.at += 1;
+        l.next = now + l.pause;
+        if (l.at < l.count) { return; }
+    }
+    l.on = false;
+    r.waiting = .none;
+    if (l.save)
+    {
+        let failed = save_model(ed);
+        if (len(failed) > 0) { reply_error(r, r.wait_id, failed); return; }
+    }
+    var out = str.builder(&r.arena, 4096);
+    append_edited(&out, s, l.entity);
+    reply_ok(r, r.wait_id, str.text(&out), "");
+    log_line(r, "Tool: edit_model");
+}
+
+// Ended before the last step: the ones before it stay, each an undo step.
+fn end_live(ed: *Editor, why: []const u8)
+{
+    let l = &ed.model.live;
+    var text: [600]u8 = undefined;
+    let said = fmt.buf(
+        text[..],
+        f"{why}. {l.at} of {l.count} steps were done; they stay, and Ctrl+Z takes them back one by one",
+    );
+    cancel_wait(ed, said);   // (it ends them too)
+}
+
+// ---------------------------------------------------------------------------
+// In words
+
+// What edit_model answers.
+fn append_edited(out: *str.Builder, s: *const Modeling, e: scene.Entity)
+{
+    let m = &s.now.mesh;
+    str.append(out, "{\"path\":");
+    tooling.append_string(out, model_path(s));
+    if (scene.is_valid(e)) { str.append(out, ",\"entity\":"); append_entity(out, e); }
+    str.append(out, f",\"points\":{m.point_count},\"faces\":{m.face_count}");
+    str.append(out, f",\"edges\":{s.topo.count},\"selected_faces\":{model.faces_on(m)}");
+    str.append(out, f",\"unsaved\":{s.changed}}}");
+}
+
+fn append_color(out: *str.Builder, color: u32)
+{
+    let digits: []const u8 = "0123456789abcdef";
+    str.append(out, "\"#");
+    for (i in u32(0)..6) { str.append_byte(out, digits[(color >> (20 - i * 4)) & 15]); }
+    str.append(out, "\"");
+}
+
+fn append_field_vec3(out: *str.Builder, name: []const u8, v: f32x3)
+{
+    tooling.key(out, false, name);
+    tooling.append_vec3(out, floor(v * 10000.0 + 0.5) / 10000.0);
+}
+
+fn append_face(
+    out: *str.Builder,
+    s: *const Modeling,
+    m: *const model.Mesh,
+    f: u32,
+    piece: u32,
+    corners: bool,
+)
+{
+    let k = m.faces[f];
+    str.append(out, f"{{\"face\":{f}");
+    append_field_vec3(out, "center", model.face_center(m, f));
+    append_field_vec3(out, "normal", model.face_normal(m, f));
+    str.append(out, f",\"area\":{length(model.face_area(m, f)) * 0.5:.4},\"color\":");
+    append_color(out, k.color);
+    if (k.material > 0)
+    {
+        tooling.key(out, false, "material");
+        tooling.append_string(out, model.material_path(&s.materials, k.material - 1));
+    }
+    if (k.on) { str.append(out, ",\"selected\":true"); }
+    if (k.hidden) { str.append(out, ",\"hidden\":true"); }
+    if (piece != model.NONE) { str.append(out, f",\"uv_piece\":{piece}"); }
+    if (corners)
+    {
+        str.append(out, ",\"corners\":[");
+        for (i in k.first..k.first + k.count)
+        {
+            if (i > k.first) { str.append(out, ","); }
+            tooling.append_vec3(out, m.points[m.corners[i]]);
+        }
+        str.append(out, "]");
+        if (k.own)
+        {
+            str.append(out, ",\"uvs\":[");
+            for (i in k.first..k.first + k.count)
+            {
+                let uv = model.uv_of_corner(m, f, i);
+                if (i > k.first) { str.append(out, ","); }
+                str.append(out, f"[{uv.x:.4},{uv.y:.4}]");
+            }
+            str.append(out, "]");
+        }
+    }
+    str.append(out, "}");
+}
+
+// The open model for get_model. `which`: all, selected or none of the active object's faces, from
+// `from` on, `most` of them.
+fn append_model(
+    out: *str.Builder,
+    s: *Modeling,
+    which: []const u8,
+    from: u32,
+    most: u32,
+    corners: bool,
+)
+{
+    let m = &s.now.mesh;
+    let picks: [3][]const u8 = ["points", "edges", "faces"];
+    str.append(out, "{\"path\":");
+    tooling.append_string(out, model_path(s));
+    str.append(out, f",\"window\":{s.windowed},\"unsaved\":{s.changed}");
+    str.append(out, f",\"undo_steps\":{s.step_at},\"redo_steps\":{s.step_count - 1 - s.step_at}");
+    tooling.key(out, false, "selecting");
+    tooling.append_string(out, select(s.whole, "objects", picks[bitcast(u8, s.pick)]));
+    tooling.key(out, false, "view_mode");
+    tooling.append_string(out, SHADING_NAMES[bitcast(u8, s.shading)]);
+    str.append(out, f",\"uv_pane\":{s.uv.open}");
+    let (lo, hi) = objects_bounds(s, false);
+    append_field_vec3(out, "from", lo);
+    append_field_vec3(out, "to", hi);
+    str.append(out, ",\"objects\":[");
+    let list = s.shelves[s.shelf].list;
+    for (i in 0..len(list))
+    {
+        let k = mesh_of(s, trunc(u32, i));
+        str.append(out, select(i > 0, ",{\"name\":", "{\"name\":"));
+        tooling.append_string(out, list[i].name[0..u64(list[i].name_len)]);
+        str.append(out, f",\"points\":{k.point_count},\"faces\":{k.face_count}");
+        append_field_vec3(out, "origin", k.origin);
+        if (i == u64(s.active)) { str.append(out, ",\"active\":true"); }
+        if (s.whole && list[i].on) { str.append(out, ",\"selected\":true"); }
+        if (list[i].hidden) { str.append(out, ",\"hidden\":true"); }
+        str.append(out, "}");
+    }
+    str.append(out, "],\"materials\":[");
+    for (i in 0..s.materials.count)
+    {
+        if (i > 0) { str.append(out, ","); }
+        tooling.append_string(out, model.material_path(&s.materials, i));
+    }
+    let (points, middle) = model.selected_middle(m);
+    str.append(out, f"],\"active\":{{\"edges\":{s.topo.count},\"seams\":{m.seam_count}");
+    str.append(out, f",\"selected_points\":{points},\"selected_edges\":{m.on_count}");
+    str.append(out, f",\"selected_faces\":{model.faces_on(m)}");
+    if (points > 0) { append_field_vec3(out, "selection_middle", middle); }
+    s.temp.used = 0;
+    let (piece, pieces) = model.uv_pieces(&s.temp, m, &s.topo);
+    str.append(out, f",\"uv_pieces\":{pieces}");
+    if (!str.equal(which, "none"))
+    {
+        let only = str.equal(which, "selected");
+        str.append(out, ",\"faces\":[");
+        var told: u32 = 0;
+        var next = model.NONE;
+        for (f in from..max(m.face_count, from))
+        {
+            if (only && !m.faces[f].on) { continue; }
+            // (room for the rest of the reply always stays)
+            if (told == most || len(out.buf) - out.len < 8192) { next = f; break; }
+            if (told > 0) { str.append(out, ","); }
+            append_face(out, s, m, f, piece[f], corners);
+            told += 1;
+        }
+        str.append(out, "]");
+        if (next != model.NONE) { str.append(out, f",\"next_from\":{next}"); }
+    }
+    str.append(out, "}}");
+}
+
+// ---------------------------------------------------------------------------
+// Pictures
+
+// What pictures are made with, once one was asked for.
+struct Pictures
+{
+    view: view.View,
+    view_made: bool,
+    canvas: draw2d.Canvas,
+    canvas_made: bool,
+    cmd: gpu.CommandBuffer,
+}
+
+// An image's pixels (RGBA8, rows top to bottom). It is in `layout`; waits for the GPU.
+fn image_pixels(
+    dev: *gpu.Device,
+    cmd: gpu.CommandBuffer,
+    arena: *mem.Arena,
+    image: gpu.Image,
+    size: u32x2,
+    layout: gpu.Layout,
+) -> ([]const u32, bool)
+{
+    let n = u64(size.x) * u64(size.y);
+    let (back, e) = gpu.create_buffer(
+        dev,
+        {
+            size = n * 4,
+            usage = { copy_dst = 1, .. },
+            memory = .readback,
+            name = "model picture",
+            ..
+        },
+    );
+    if (e != .ok) { return ([], false); }
+    defer gpu.destroy_buffer(dev, back);
+    if (gpu.begin(dev, cmd, .once) != .ok) { return ([], false); }
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            {
+                image = image,
+                src_stages = { color_output = 1, fragment_shader = 1, .. },
+                src_access = { color_write = 1, .. },
+                dst_stages = { copy = 1, .. },
+                dst_access = { copy_read = 1, .. },
+                old_layout = layout,
+                new_layout = .copy_src,
+                ..
+            },
+        ],
+    );
+    gpu.copy_image_to_buffer(dev, cmd, image, back, { .. });
+    if (gpu.end(dev, cmd) != .ok || gpu.submit(dev, cmd, [], []) != .ok) { return ([], false); }
+    if (gpu.wait_idle(dev) != .ok) { return ([], false); }
+    let out = mem.alloc(arena, u32, n);
+    let from = gpu.values(dev, back, u32);
+    for (i in 0..n) { out[i] = from[i]; }
+    return (out, true);
+}
+
+fn picture_command(p: *Pictures, dev: *gpu.Device) -> bool
+{
+    if (p.cmd.handle != 0) { return true; }
+    let (cmd, e) = gpu.create_command_buffer(dev);
+    p.cmd = cmd;
+    return e == .ok;
+}
+
+// The model `size` large as the user sees it, or from one of SIDE_NAMES (6: from a corner). The
+// user's own view stays as it is. "": in `out` is the PNG, else why not.
+fn picture_of_model(
+    ed: *Editor,
+    r: *render.Renderer,
+    arena: *mem.Arena,
+    side: u32,
+    chosen: bool,
+    shading: Shading,
+    size: u32x2,
+    out: *[]const u8,
+) -> []const u8
+{
+    let s = ed.model;
+    let p = &s.pictures;
+    let dev = r.dev;
+    let failed: []const u8 = "The GPU made no picture";
+    if (!picture_command(p, dev)) { return failed; }
+    if (!p.view_made)
+    {
+        let (made, ok) = view.create(dev, 1);
+        if (!ok) { return failed; }
+        p.view = made;
+        p.view_made = true;
+    }
+    if (gpu.wait_idle(dev) != .ok || !view.fit(&p.view, size.x, size.y)) { return failed; }
+    let cam = s.cam;
+    let flat = s.flat;
+    let for_side = s.flat_for_side;
+    let was_side = s.side;
+    let was = s.shading;
+    if (side < 6) { look_from(s, side); }
+    if (side == 6)
+    {
+        left_side(s);
+        set_flat(s, false);
+        s.cam.yaw = 0.65;
+        s.cam.pitch = -0.45;
+    }
+    if (side <= 6) { if (chosen) { frame_selection(s); } else { frame_model(s); } }
+    if (was != shading) { s.shading = shading; s.dirty = true; }
+    if (s.dirty || s.version == 0) { build_shown(s); }
+    let drawn = draw_shown(ed, r, &p.view, 0);
+    if (was != shading) { s.shading = was; s.dirty = true; }
+    s.cam = cam;
+    s.flat = flat;
+    s.flat_for_side = for_side;
+    s.side = was_side;
+    if (!drawn) { return failed; }
+    let big = p.view.size * 2;
+    let (px, ok) = image_pixels(dev, p.cmd, arena, p.view.color, big, .read);
+    if (!ok) { return failed; }
+    slice(out, 1)[0] = tooling.encode_png(arena, px, big.x, big.y, big.x, 2, false);
+    return "";
+}
+
+// The whole Modeling window as it was last drawn, with its menus; at most `most` pixels wide.
+fn picture_of_window(
+    ed: *Editor,
+    gui: *ui.Context,
+    r: *render.Renderer,
+    arena: *mem.Arena,
+    most: u32,
+    out: *[]const u8,
+) -> ([]const u8, u32x2)
+{
+    let p = &ed.model.pictures;
+    let dev = r.dev;
+    let failed: []const u8 = "The GPU made no picture";
+    let none = u32x2(0);
+    let (rect, shown) = ui.panel_rect(gui, "Modeling");
+    if (!shown)
+    {
+        return (
+            "The Modeling window is not shown: the user has it closed, or behind another tab",
+            none,
+        );
+    }
+    let size = u32x2(u32(max(rect.z - rect.x, 1.0)), u32(max(rect.w - rect.y, 1.0)));
+    if (!picture_command(p, dev)) { return (failed, none); }
+    if (!p.canvas_made)
+    {
+        let (made, ok) = draw2d.create(
+            dev,
+            { format = .rgba8_srgb, frames = 1, max_shapes = MODEL_SHAPES * 2 },
+        );
+        if (!ok) { return (failed, none); }
+        p.canvas = made;
+        p.canvas_made = true;
+    }
+    render_model(ed, r, frame_slot(r));   // what the window shows of the model, as it is now
+    if (gpu.wait_idle(dev) != .ok) { return (failed, none); }
+    let (image, e) = gpu.create_image(
+        dev,
+        {
+            format = .rgba8_srgb,
+            usage = { color_target = 1, copy_src = 1, .. },
+            width = size.x,
+            height = size.y,
+            name = "modeling window picture",
+            ..
+        },
+    );
+    if (e != .ok) { return (failed, none); }
+    defer gpu.destroy_image(dev, image);
+    ui.copy_panel(gui, "Modeling", draw2d.begin(&p.canvas, 0, size.x, size.y));
+    draw2d.finish(&p.canvas);
+    let cmd = p.cmd;
+    if (gpu.begin(dev, cmd, .once) != .ok) { return (failed, none); }
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            {
+                image = image,
+                dst_stages = { color_output = 1, .. },
+                dst_access = { color_read = 1, color_write = 1, .. },
+                old_layout = .discard,
+                new_layout = .target,
+                ..
+            },
+        ],
+    );
+    let colors: [1]gpu.Attachment = [{ image = image, clear = f32x4(0.0, 0.0, 0.0, 1.0), .. }];
+    gpu.begin_rendering(dev, cmd, { width = size.x, height = size.y, colors = colors[..], .. });
+    gpu.set_viewport(dev, cmd, { width = f32(size.x), height = f32(size.y), .. });
+    gpu.set_scissor(dev, cmd, 0, 0, size.x, size.y);
+    draw2d.record(&p.canvas, cmd, 0);
+    gpu.end_rendering(dev, cmd);
+    if (gpu.end(dev, cmd) != .ok || gpu.submit(dev, cmd, [], []) != .ok) { return (failed, none); }
+    if (gpu.wait_idle(dev) != .ok) { return (failed, none); }
+    let (px, ok) = image_pixels(dev, cmd, arena, image, size, .target);
+    if (!ok) { return (failed, none); }
+    let scale = (size.x + most - 1) / most;
+    slice(out, 1)[0] = tooling.encode_png(arena, px, size.x, size.y, size.x, scale, false);
+    return ("", size / scale);
+}

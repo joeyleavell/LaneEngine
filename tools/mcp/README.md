@@ -120,6 +120,14 @@ in step.
   (`set_component` with `dry_hull` keeps the water out of a boat). `get_terrain`
   with `points` tells the water's surface, depth and flow there. See
   [eng.terrain](../../eng/terrain/README.md).
+- **Low-poly models** (`.lmodel`): `edit_model` runs the Modeling window's tools as a list of `steps` on a new
+  `shape`, an entity's model, a `path` or the open one. With `watch`, or when the user has the model open,
+  they see each step in the window, `pause` seconds apart, each one of their undo steps; the model stays
+  open and unsaved unless `save` is true, and `Esc` stops the steps. The window opens only for `watch`: ask
+  first. Another model that they have open is left alone unless `replace` is true. `get_model` tells
+  its objects, selection and faces by number (`select` takes the numbers), and
+  `model_screenshot` draws it from any `side` without moving the user's view, or their whole Modeling window
+  with `"of": "window"`
 - **Hidden land:** `hide_land` lays a bank of mist over a circle of the terrain or all of it, and
   rolls it back with `show`. To look at only: no scene file or undo has it.
 - **Collision:** `raycast` (a ray, or a sphere with `radius`, through the scene's
