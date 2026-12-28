@@ -1,0 +1,627 @@
+// eng.procgen.bake: a shape field's surface as triangles.
+//
+// The box is cut into bricks of 8 x 8 x 8 cells, and only those the surface may pass through are
+// sampled: a field says how far its surface is, so one point tells that of a whole brick. That is
+// what makes a fine grid cheap: twice as fine costs four times as much, not eight. Where the
+// surface crosses a cell's edges the field is asked again, for the exact place and the way it
+// faces there, and dual contouring puts a vertex in each cell where those planes meet, so sharp
+// edges stay sharp.
+
+import std.cpu;
+import std.mem;
+import eng.procgen as pg;
+
+const BRICK: u32 = 8;     // cells along a brick
+const LATTICE: u32 = 9;   // points along it
+const BRICK_CELLS: u64 = 512;
+const BRICK_POINTS: u64 = 729;
+const GROUP: u64 = 16;    // bricks sampled at once by a thread
+const NOWHERE: u32 = 0xFFFFFFFF;
+
+// A recipe's shape, with all it needs to be asked.
+struct Asked
+{
+    f: fn (pg.SdfJob, *const void),
+    params: *const void,
+    state: *const void,
+    seed: u32,
+}
+
+fn ask(a: *const Asked, points: []const f32x3, out: []f32, materials: []u32, cell: f32)
+{
+    if (len(points) == 0) { return; }
+    a.f(
+        {
+            points = points,
+            out = out,
+            materials = materials,
+            first = 0,
+            last = trunc(u32, len(points)),
+            seed = a.seed,
+            cell = cell,
+            state = a.state,
+        },
+        a.params,
+    );
+}
+
+struct Grid3
+{
+    bricks: u32x3,
+    origin: f32x3,
+    cell: f32,
+}
+
+fn grid_point(g: *const Grid3, p: u32x3) -> f32x3
+{
+    return g.origin + f32x3(f32(p.x), f32(p.y), f32(p.z)) * g.cell;
+}
+
+fn grid_for(frame: *const pg.Frame, cell: f32) -> Grid3
+{
+    let size = f32(BRICK) * cell;
+    let n = u32x3(
+        max(u32(ceil((frame.half.x * 2.0 + cell * 2.0) / size)), u32(1)),
+        max(u32(ceil((frame.half.y * 2.0 + cell * 2.0) / size)), u32(1)),
+        max(u32(ceil((frame.half.z * 2.0 + cell * 2.0) / size)), u32(1)),
+    );
+    return {
+        bricks = n,
+        origin = frame.center - f32x3(f32(n.x), f32(n.y), f32(n.z)) * (size * 0.5),
+        cell = cell,
+    };
+}
+
+// What a thread made of its bricks, one after another.
+struct Piece3
+{
+    verts: []f32x3,
+    where_: []u32x2,   // each vertex's brick (its place in the list) and its cell in it
+    edges: []u32x2,    // crossed edges: the brick, and point * 8 + axis * 2 + which way
+    edge_material: []u32,
+    wanted: []u32,     // bricks beside these that the surface goes on into
+    vert_count: u32,
+    edge_count: u32,
+    wanted_count: u32,
+}
+
+struct Sweep
+{
+    asked: *const Asked,
+    grid: Grid3,
+    list: []const u32x3,   // the bricks
+    slot: []const u32,     // by brick: its place in the list + 1
+    first: u64,
+    last: u64,
+    piece: Piece3,
+    arena: mem.Arena,
+}
+
+fn grown(comptime T: type, arena: *mem.Arena, old: []T, used: u64, more: u64) -> []T
+{
+    if (used + more <= len(old)) { return old; }
+    let out = mem.alloc(arena, T, max(len(old) * 2, used + more));
+    for (i in 0..used) { out[i] = old[i]; }
+    return out;
+}
+
+fn sweep_worker(w: *Sweep)
+{
+    let arena = &w.arena;
+    let g = &w.grid;
+    let points = mem.alloc(arena, f32x3, GROUP * BRICK_POINTS);
+    let d = mem.alloc(arena, f32, GROUP * BRICK_POINTS);
+    let mats = mem.alloc(arena, u32, GROUP * BRICK_POINTS);
+    let cap: u64 = GROUP * 1944;
+    let at = mem.alloc(arena, f32x3, cap);                            // where edges are crossed
+    let code = mem.alloc(arena, u32x2, cap);   // brick in the group, and the edge
+    let taps = mem.alloc(arena, f32x3, cap * 4);
+    let tapped = mem.alloc(arena, f32, cap * 4);
+    let tap_mats = mem.alloc(arena, u32, cap * 4);
+    let way = mem.alloc(arena, f32x3, cap);
+    let crossing = mem.alloc(arena, u32, GROUP * BRICK_POINTS * 3);   // by edge: which one + 1
+    var p = &w.piece;
+    p.verts = mem.alloc(arena, f32x3, 4096);
+    p.where_ = mem.alloc(arena, u32x2, 4096);
+    p.edges = mem.alloc(arena, u32x2, 4096);
+    p.edge_material = mem.alloc(arena, u32, 4096);
+    p.wanted = mem.alloc(arena, u32, 256);
+    var from = w.first;
+    while (from < w.last)
+    {
+        let many = min(w.last - from, GROUP);
+        for (b in 0..many)
+        {
+            let at0 = w.list[from + b] * BRICK;
+            var i = b * BRICK_POINTS;
+            for (z in 0..LATTICE)
+            {
+                for (y in 0..LATTICE)
+                {
+                    for (x in 0..LATTICE)
+                    {
+                        points[i] = grid_point(g, at0 + u32x3(x, y, z));
+                        i += 1;
+                    }
+                }
+            }
+        }
+        let total = many * BRICK_POINTS;
+        ask(w.asked, points[0..total], d[0..total], mats[0..total], g.cell);
+        for (i in 0..total * 3) { crossing[i] = 0; }
+        // every crossed edge of every brick
+        var n: u64 = 0;
+        let step = [u64(1), u64(LATTICE), u64(LATTICE) * u64(LATTICE)];
+        for (b in 0..many)
+        {
+            let base = b * BRICK_POINTS;
+            for (axis in 0..u32(3))
+            {
+                let nx = select(axis == 0, BRICK, LATTICE);
+                let ny = select(axis == 1, BRICK, LATTICE);
+                let nz = select(axis == 2, BRICK, LATTICE);
+                for (z in 0..nz)
+                {
+                    for (y in 0..ny)
+                    {
+                        let row = u64(LATTICE) * (u64(y) + u64(LATTICE) * u64(z));
+                        for (x in 0..nx)
+                        {
+                            let i = row + u64(x);
+                            let d0 = d[base + i];
+                            let d1 = d[base + i + step[axis]];
+                            if ((d0 < 0.0) == (d1 < 0.0)) { continue; }
+                            let t = clamp(d0 / (d0 - d1), 0.0, 1.0);
+                            let p0 = points[base + i];
+                            at[n] = p0 + (points[base + i + step[axis]] - p0) * t;
+                            code[n] = u32x2(
+                                trunc(u32, b),
+                                trunc(u32, i) * 8 + axis * 2 + select(d0 < 0.0, u32(1), u32(0)),
+                            );
+                            crossing[(base + i) * 3 + u64(axis)] = trunc(u32, n) + 1;
+                            n += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // the crossing's own distance, and the way the surface faces there
+        ask(w.asked, at[0..n], tapped[0..n], mats[0..n], g.cell);
+        for (i in 0..n)
+        {
+            let c = code[i];
+            let axis = (c.y >> 1) & 3;
+            // (a step along the edge toward where it is 0)
+            let k = u64(c.x) * BRICK_POINTS + u64(c.y >> 3);
+            let d0 = d[k];
+            let d1 = d[k + step[axis]];
+            var move = -tapped[i] / (d1 - d0);
+            let here = extent_along(at[i] - points[k], axis) / g.cell;
+            move = clamp(here + clamp(move, -0.3, 0.3), 0.0, 1.0);
+            at[i] = points[k] + (points[k + step[axis]] - points[k]) * move;
+        }
+        let e = g.cell * 0.2;
+        for (i in 0..n)
+        {
+            taps[i * 4] = at[i] + f32x3(e, -e, -e);
+            taps[i * 4 + 1] = at[i] + f32x3(-e, -e, e);
+            taps[i * 4 + 2] = at[i] + f32x3(-e, e, -e);
+            taps[i * 4 + 3] = at[i] + f32x3(e, e, e);
+        }
+        ask(w.asked, taps[0..n * 4], tapped[0..n * 4], tap_mats[0..n * 4], g.cell);
+        for (i in 0..n)
+        {
+            let a = tapped[i * 4];
+            let b = tapped[i * 4 + 1];
+            let c = tapped[i * 4 + 2];
+            let q = tapped[i * 4 + 3];
+            let v = f32x3(a - b - c + q, q + c - a - b, b + q - a - c);
+            let l = length(v);
+            way[i] = select(l > 1e-20, v / l, f32x3(0.0, 1.0, 0.0));
+        }
+        // a vertex in every cell with a crossed edge
+        for (b in 0..many)
+        {
+            let base = b * BRICK_POINTS;
+            let in_list = trunc(u32, from + b);
+            p.verts = grown(f32x3, arena, p.verts, u64(p.vert_count), BRICK_CELLS);
+            p.where_ = grown(u32x2, arena, p.where_, u64(p.vert_count), BRICK_CELLS);
+            for (z in 0..BRICK)
+            {
+                for (y in 0..BRICK)
+                {
+                    for (x in 0..BRICK)
+                    {
+                        let low = u64(x) + u64(LATTICE) * (u64(y) + u64(LATTICE) * u64(z));
+                        var hits: [12]u32 = undefined;
+                        var count: u32 = 0;
+                        for (k in 0..u64(4))
+                        {
+                            let one = k & 1;
+                            let two = k >> 1;
+                            let ex = low + one * step[1] + two * step[2];
+                            let ey = low + one * step[0] + two * step[2];
+                            let ez = low + one * step[0] + two * step[1];
+                            let hx = crossing[(base + ex) * 3];
+                            let hy = crossing[(base + ey) * 3 + 1];
+                            let hz = crossing[(base + ez) * 3 + 2];
+                            if (hx != 0) { hits[count] = hx - 1; count += 1; }
+                            if (hy != 0) { hits[count] = hy - 1; count += 1; }
+                            if (hz != 0) { hits[count] = hz - 1; count += 1; }
+                        }
+                        if (count == 0) { continue; }
+                        let lo = points[base + low];
+                        p.verts[p.vert_count] = meeting(at, way, hits[0..count], lo, g.cell);
+                        p.where_[p.vert_count] = u32x2(in_list, x + BRICK * (y + BRICK * z));
+                        p.vert_count += 1;
+                    }
+                }
+            }
+        }
+        // the edges that get a quad (each belongs to the brick with its low point inside), and
+        // the bricks beside these that they need
+        p.edges = grown(u32x2, arena, p.edges, u64(p.edge_count), n);
+        p.edge_material = grown(u32, arena, p.edge_material, u64(p.edge_count), n);
+        for (i in 0..n)
+        {
+            let c = code[i];
+            let axis = (c.y >> 1) & 3;
+            let q = place_in(c.y >> 3);
+            let brick = w.list[from + u64(c.x)];
+            // every brick this edge touches must be there
+            for (k in 0..u32(8))
+            {
+                var by = i32x3(0);
+                if ((k & 1) != 0) { by.x = side_of(q.x); }
+                if ((k & 2) != 0) { by.y = side_of(q.y); }
+                if ((k & 4) != 0) { by.z = side_of(q.z); }
+                if (axis == 0) { by.x = 0; }
+                if (axis == 1) { by.y = 0; }
+                if (axis == 2) { by.z = 0; }
+                let to = bitcast(i32x3, brick) + by;
+                let other = brick_number(g, to);
+                if (other == NOWHERE || w.slot[other] != 0) { continue; }
+                p.wanted = grown(u32, arena, p.wanted, u64(p.wanted_count), 1);
+                p.wanted[p.wanted_count] = other;
+                p.wanted_count += 1;
+            }
+            if (q.x >= BRICK || q.y >= BRICK || q.z >= BRICK) { continue; }
+            p.edges[p.edge_count] = u32x2(trunc(u32, from) + c.x, c.y);
+            p.edge_material[p.edge_count] = mats[i];
+            p.edge_count += 1;
+        }
+        from += many;
+    }
+}
+
+fn extent_along(v: f32x3, axis: u32) -> f32
+{
+    return select(axis == 0, v.x, select(axis == 1, v.y, v.z));
+}
+
+fn side_of(q: u32) -> i32 { return select(q == 0, i32(-1), select(q >= BRICK, i32(1), i32(0))); }
+
+fn place_in(i: u32) -> u32x3
+{
+    return u32x3(i % LATTICE, i / LATTICE % LATTICE, i / (LATTICE * LATTICE));
+}
+
+fn brick_number(g: *const Grid3, p: i32x3) -> u32
+{
+    if (p.x < 0 || p.y < 0 || p.z < 0) { return NOWHERE; }
+    let q = bitcast(u32x3, p);
+    if (q.x >= g.bricks.x || q.y >= g.bricks.y || q.z >= g.bricks.z) { return NOWHERE; }
+    return q.x + g.bricks.x * (q.y + g.bricks.y * q.z);
+}
+
+// Where the planes at a cell's crossed edges meet, as near as they do: the least squared distance
+// to all of them, pulled a little toward the crossings' middle.
+fn meeting(at: []const f32x3, way: []const f32x3, hits: []const u32, lo: f32x3, cell: f32) -> f32x3
+{
+    var mass = f32x3(0.0);
+    for (k in 0..len(hits)) { mass += at[hits[k]]; }
+    mass = mass / f32(len(hits));
+    let lambda = 0.03;
+    var a = [f32x3(lambda, 0.0, 0.0), f32x3(0.0, lambda, 0.0), f32x3(0.0, 0.0, lambda)];
+    var rhs = f32x3(0.0);
+    for (k in 0..len(hits))
+    {
+        let n = way[hits[k]];
+        a[0] += n * n.x;
+        a[1] += n * n.y;
+        a[2] += n * n.z;
+        rhs += n * dot(n, (at[hits[k]] - mass) / cell);
+    }
+    let (rel, ok) = solve3(a, rhs);
+    let v = mass + select(ok, rel * cell, f32x3(0.0));
+    return clamp(v, lo, lo + f32x3(cell));
+}
+
+// The bricks the surface may pass through, in the grid's order.
+fn near_bricks(
+    b: *Baker,
+    arena: *mem.Arena,
+    a: *const Asked,
+    g: *const Grid3,
+    steep: f32,
+    keep: []bool,
+)
+{
+    let n = g.bricks;
+    let total = u64(n.x) * u64(n.y) * u64(n.z);
+    // blocks of 8 x 8 x 8 bricks first, where there are many
+    let coarse = select(total > 32768, u32(8), u32(1));
+    let m = (n + u32x3(coarse - 1)) / coarse;
+    let blocks = u64(m.x) * u64(m.y) * u64(m.z);
+    let points = mem.alloc(arena, f32x3, blocks);
+    let d = mem.alloc(arena, f32, blocks);
+    let mats = mem.alloc(arena, u32, blocks);
+    let block = g.cell * f32(BRICK * coarse);
+    var i: u64 = 0;
+    for (z in 0..m.z)
+    {
+        for (y in 0..m.y)
+        {
+            for (x in 0..m.x)
+            {
+                points[i] = g.origin + (f32x3(f32(x), f32(y), f32(z)) + 0.5) * block;
+                i += 1;
+            }
+        }
+    }
+    ask_all(b, arena, a, points, d, mats, g.cell);
+    let reach = block * 0.8661 * steep + g.cell;
+    if (coarse == 1)
+    {
+        for (k in 0..blocks) { keep[k] = abs(d[k]) <= reach; }
+        return;
+    }
+    var many: u64 = 0;
+    for (k in 0..blocks) { if (abs(d[k]) <= reach) { many += 1; } }
+    let fine = mem.alloc(arena, f32x3, many * 512);
+    let number = mem.alloc(arena, u32, many * 512);
+    var used: u64 = 0;
+    let size = g.cell * f32(BRICK);
+    for (k in 0..blocks)
+    {
+        if (abs(d[k]) > reach) { continue; }
+        let q = trunc(u32, k);
+        let low = u32x3(q % m.x, q / m.x % m.y, q / (m.x * m.y)) * coarse;
+        for (z in low.z..min(low.z + coarse, n.z))
+        {
+            for (y in low.y..min(low.y + coarse, n.y))
+            {
+                for (x in low.x..min(low.x + coarse, n.x))
+                {
+                    fine[used] = g.origin + (f32x3(f32(x), f32(y), f32(z)) + 0.5) * size;
+                    number[used] = x + n.x * (y + n.y * z);
+                    used += 1;
+                }
+            }
+        }
+    }
+    let fd = mem.alloc(arena, f32, used);
+    let fm = mem.alloc(arena, u32, used);
+    ask_all(b, arena, a, fine[0..used], fd, fm, g.cell);
+    let near = size * 0.8661 * steep + g.cell;
+    for (k in 0..used) { keep[number[k]] = abs(fd[k]) <= near; }
+}
+
+struct AskPart
+{
+    asked: *const Asked,
+    points: []const f32x3,
+    out: []f32,
+    mats: []u32,
+    cell: f32,
+}
+
+fn ask_part(w: *const AskPart) { ask(w.asked, w.points, w.out, w.mats, w.cell); }
+
+// `ask`, over the baker's threads.
+fn ask_all(
+    b: *Baker,
+    arena: *mem.Arena,
+    a: *const Asked,
+    points: []const f32x3,
+    out: []f32,
+    mats: []u32,
+    cell: f32,
+)
+{
+    let n = len(points);
+    let threads = select(n < 2048, u64(1), u64(max(b.desc.threads, u32(1))));
+    let parts = mem.alloc(arena, AskPart, threads);
+    let handles = mem.alloc(arena, cpu.Thread, threads);
+    // (whole gangs of any width)
+    let band = (n / threads + 64) / 64 * 64;
+    var used: u64 = 0;
+    for (k in 0..threads)
+    {
+        let lo = k * band;
+        if (lo >= n) { break; }
+        let hi = min(lo + band, n);
+        parts[k] = {
+            asked = a,
+            points = points[lo..hi],
+            out = out[lo..hi],
+            mats = mats[lo..hi],
+            cell = cell,
+        };
+        used += 1;
+    }
+    for (k in 1..used) { handles[k] = cpu.spawn(arena, ask_part, &parts[k]); }
+    if (used > 0) { ask_part(&parts[0]); }
+    for (k in 1..used) { cpu.join(handles[k]); }
+}
+
+// The field's surface on a grid `cell` apart. The same triangles whatever the threads.
+fn surface_of(
+    b: *Baker,
+    arena: *mem.Arena,
+    a: *const Asked,
+    frame: *const pg.Frame,
+    cell: f32,
+) -> RawMesh
+{
+    let grid = grid_for(frame, cell);
+    let g = &grid;
+    let total = u64(g.bricks.x) * u64(g.bricks.y) * u64(g.bricks.z);
+    let keep = mem.alloc(arena, bool, total);
+    near_bricks(b, arena, a, g, max(frame.steep, 1.0), keep);
+    let threads = u64(max(b.desc.threads, u32(1)));
+    var sweeps = mem.alloc(arena, Sweep, 0);
+    var used: u64 = 0;
+    let slot = mem.alloc(arena, u32, total);
+    var list = mem.alloc(arena, u32x3, 0);
+    // (again with the bricks the surface went on into, where a field was steeper than it said)
+    for (round in 0..12)
+    {
+        var count: u64 = 0;
+        for (k in 0..total) { if (keep[k]) { count += 1; } }
+        list = mem.alloc(arena, u32x3, count);
+        var n: u32 = 0;
+        for (k in 0..total)
+        {
+            slot[k] = 0;
+            if (!keep[k]) { continue; }
+            let q = trunc(u32, k);
+            list[n] = u32x3(
+                q % g.bricks.x,
+                q / g.bricks.x % g.bricks.y,
+                q / (g.bricks.x * g.bricks.y),
+            );
+            n += 1;
+            slot[k] = n;
+        }
+        sweeps = mem.alloc(arena, Sweep, threads);
+        let handles = mem.alloc(arena, cpu.Thread, threads);
+        let band = (count + threads - 1) / threads;
+        used = 0;
+        for (k in 0..threads)
+        {
+            let lo = k * band;
+            if (lo >= count) { break; }
+            sweeps[k] = {
+                asked = a,
+                grid = grid,
+                list = list,
+                slot = slot,
+                first = lo,
+                last = min(lo + band, count),
+                piece = {
+                    verts = mem.alloc(arena, f32x3, 0),
+                    where_ = mem.alloc(arena, u32x2, 0),
+                    edges = mem.alloc(arena, u32x2, 0),
+                    edge_material = mem.alloc(arena, u32, 0),
+                    wanted = mem.alloc(arena, u32, 0),
+                    ..
+                },
+                arena = mem.arena_reserve(u64(1) << 33),
+            };
+            used += 1;
+        }
+        for (k in 1..used) { handles[k] = cpu.spawn(arena, sweep_worker, &sweeps[k]); }
+        if (used > 0) { sweep_worker(&sweeps[0]); }
+        for (k in 1..used) { cpu.join(handles[k]); }
+        var added = false;
+        for (k in 0..used)
+        {
+            let w = &sweeps[k].piece;
+            for (i in 0..w.wanted_count) { keep[w.wanted[i]] = true; added = true; }
+        }
+        if (!added || round == 11) { break; }
+        for (k in 0..used) { mem.arena_release(&sweeps[k].arena); }
+    }
+    // all threads' pieces, one after another: vertices, and which is in a brick's cell
+    var verts: u64 = 0;
+    var edges: u64 = 0;
+    for (k in 0..used)
+    {
+        verts += u64(sweeps[k].piece.vert_count);
+        edges += u64(sweeps[k].piece.edge_count);
+    }
+    let positions = mem.alloc(arena, f32x3, verts + 1);
+    let cells = mem.alloc(arena, u32, len(list) * BRICK_CELLS);   // the vertex + 1
+    var at: u32 = 0;
+    for (k in 0..used)
+    {
+        let w = &sweeps[k].piece;
+        for (i in 0..w.vert_count)
+        {
+            positions[at] = w.verts[i];
+            at += 1;
+            cells[u64(w.where_[i].x) * BRICK_CELLS + u64(w.where_[i].y)] = at;
+        }
+    }
+    let idx = mem.alloc(arena, u32, edges * 6 + 3);
+    let mats = mem.alloc(arena, u32, edges * 2 + 1);
+    var ni: u64 = 0;
+    for (k in 0..used)
+    {
+        let w = &sweeps[k].piece;
+        for (i in 0..w.edge_count)
+        {
+            let c = w.edges[i];
+            let q = place_in(c.y >> 3);
+            let axis = (c.y >> 1) & 3;
+            let low = list[c.x] * BRICK + q;
+            var v: [4]u32 = undefined;
+            var ok = true;
+            // the four cells around it: (-1, -1) (0, -1) (0, 0) (-1, 0) across the axis
+            for (s in 0..u32(4))
+            {
+                let du = select(s == 1 || s == 2, u32(0), u32(1));
+                let dv = select(s >= 2, u32(0), u32(1));
+                var back = u32x3(0);
+                if (axis == 0) { back = u32x3(0, du, dv); }
+                if (axis == 1) { back = u32x3(dv, 0, du); }
+                if (axis == 2) { back = u32x3(du, dv, 0); }
+                if (low.x < back.x || low.y < back.y || low.z < back.z) { ok = false; continue; }
+                let p = low - back;
+                let home = p / BRICK;
+                if (home.x >= g.bricks.x || home.y >= g.bricks.y || home.z >= g.bricks.z)
+                {
+                    ok = false;
+                    continue;
+                }
+                let s1 = slot[home.x + g.bricks.x * (home.y + g.bricks.y * home.z)];
+                if (s1 == 0) { ok = false; continue; }
+                let inside = p % BRICK;
+                let cell_at = inside.x + BRICK * (inside.y + BRICK * inside.z);
+                let one = cells[u64(s1 - 1) * BRICK_CELLS + u64(cell_at)];
+                if (one == 0) { ok = false; continue; }
+                v[s] = one - 1;
+            }
+            if (!ok) { continue; }
+            // counter-clockwise about +axis when the low end is inside
+            if ((c.y & 1) == 0)
+            {
+                let t = v[1];
+                v[1] = v[3];
+                v[3] = t;
+            }
+            let d02 = length(positions[v[0]] - positions[v[2]]);
+            let d13 = length(positions[v[1]] - positions[v[3]]);
+            let six = select(
+                d02 <= d13,
+                [v[0], v[1], v[2], v[0], v[2], v[3]],
+                [v[0], v[1], v[3], v[1], v[2], v[3]],
+            );
+            for (s in 0..u64(6)) { idx[ni + s] = six[s]; }
+            mats[ni / 3] = w.edge_material[i];
+            mats[ni / 3 + 1] = w.edge_material[i];
+            ni += 6;
+        }
+    }
+    for (k in 0..used) { mem.arena_release(&sweeps[k].arena); }
+    return {
+        positions = positions,
+        indices = idx,
+        tri_material = mats,
+        uvs = mem.alloc(arena, f32x2, 0),
+        normals = mem.alloc(arena, f32x3, 0),
+        vertex_count = at,
+        tri_count = trunc(u32, ni / 3),
+    };
+}
