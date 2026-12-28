@@ -286,9 +286,10 @@ in the scene too. **Starting Shape**, on the right until the first change, makes
 Ctrl+S, closing the window, opening another model, Play or quitting.
 
 - The bar: save, undo and redo (the window's own steps, not the scene's), **Points / Edges / Faces**
-  (1, 2, 3), **See Through** (Alt+Z), **Snap** (Shift+Tab; Ctrl held switches it for one drag, here and in the scene view), **Along Face** (N), **View** (a menu, also at the mouse with `` ` `` above Tab),
+  (1, 2, 3), **Snap** (Shift+Tab; Ctrl held switches it for one drag, here and in the scene view), **Along Face** (N), **View** (a menu, also at the mouse with `` ` `` above Tab),
   **Fly** (Shift+F: how the right button moves the camera), **Place** (in the scene).
-- The picker at the top right of the view says how it draws the model: **Materials**, **Checker** (squares in place
+- At the top right of the view: the eye is **See Through** (Alt+Z: clicks and boxes reach what the model hides). The
+  picker beside it says how the view draws the model: **Materials**, **Checker** (squares in place
   of the textures) or **Wireframe** (Shift+Z: every edge and no faces). Nothing else changes it.
 - The keys are Blender's. **G / R / S** move, turn and scale with the mouse, no button held: X, Y or Z
   keeps to an axis (again: the face's own), Shift+X, Y or Z to the other two, Ctrl goes in steps. A
@@ -328,7 +329,7 @@ Ctrl+S, closing the window, opening another model, Play or quitting.
   from Texture** then marks where that was, to change it. While faces are what is selected, only those are
   unwrapped; else the whole object, or all selected objects in one picture. The view's
   **Checker** mode shows how it lies: even squares lie well.
-- The **UV pane** (Shift+U, or under Unwrap) shows the pieces in their picture, over the texture or the checker. It
+- The **UV pane** (Shift+U, or in the View menu) shows the pieces in their picture, over the texture or the checker. It
   splits the view; drag it by its title to another side, or its edge to size it. What is selected there is
   selected on the model, and the other way round. Click a piece, Shift+click for more, or drag a box; drag a piece to
   move it, a corner of the box to scale it, the knob to turn it. **G / R / S** work there too, with X, Y, typed
