@@ -120,14 +120,12 @@ in step.
   (`set_component` with `dry_hull` keeps the water out of a boat). `get_terrain`
   with `points` tells the water's surface, depth and flow there. See
   [eng.terrain](../../eng/terrain/README.md).
-- **Low-poly models** (`.lmodel`): `edit_model` runs the Modeling window's tools as a list of `steps` on a new
-  `shape`, an entity's model, a `path` or the open one. With `watch`, or when the user has the model open,
-  they see each step in the window, `pause` seconds apart, each one of their undo steps; the model stays
-  open and unsaved unless `save` is true, and `Esc` stops the steps. The window opens only for `watch`: ask
-  first. Another model that they have open is left alone unless `replace` is true. `get_model` tells
-  its objects, selection and faces by number (`select` takes the numbers), and
-  `model_screenshot` draws it from any `side` without moving the user's view, or their whole Modeling window
-  with `"of": "window"`
+- **Models and everything that makes them:** `list_tools`, `describe_tool` and `run_tool` are one list of
+  every tool of the Modeling window and every generator there is. See
+  [Modeling with tools](#modeling-with-tools). `get_model` tells what a `.lmodel` is made of and what the window
+  is set to; `model_screenshot` draws it from any `side` without moving the user's view, or their whole Modeling
+  window with `"of": "window"`. `edit_model` is the older, shorter form: the same tools as `steps` of
+  `{"do": ...}`, each an undo step of its own, on a new `shape`, an entity's model, a `path` or the open one.
 - **Hidden land:** `hide_land` lays a bank of mist over a circle of the terrain or all of it, and
   rolls it back with `show`. To look at only: no scene file or undo has it.
 - **Collision:** `raycast` (a ray, or a sphere with `radius`, through the scene's
@@ -247,6 +245,82 @@ whole `batch`. Edits are refused in Play mode. Entities are named by id (from
 `list_entities`: the slot and its generation, so a deleted entity's id never names a
 new one) or by name. Rotations are in degrees, colors linear, positions local to the
 parent.
+
+## Modeling with tools
+
+`list_tools` tells the groups and the names in them; with `group` or `find` also what each does.
+`describe_tool` tells a tool's settings: type, range or choices, default, unit, meaning. `run_tool` uses it:
+
+```json
+{"shape": "box", "picture": "corner", "steps": [
+  {"tool": "select", "faces": "up"},
+  {"tool": "inset", "amount": 0.2},
+  {"tool": "extrude", "amount": 0.5},
+  {"tool": "material", "material": "Oak bark", "size": 2}
+]}
+```
+
+- **Which model:** `shape` for a new one (it goes into the scene at the end), `entity`, `path`, or none of these for the
+  one open in the Modeling window.
+- **One call is one undo step.** All steps are checked before the first one is done. If one fails, its reason says what
+  to change and the model is as it was before the call. `undo` and `redo` are tools too.
+- **Selection:** tools work on what is selected and select what they made. A model that is not open in the window is
+  saved and closed after each call, and its selection and undo steps are gone then: select and use in one call, or open it
+  for the user with `open_model`.
+- **Watching:** with `watch`, or when the user has the model in the window, they see each step there, `pause` seconds
+  apart. The model stays open and unsaved unless `save` is true. `Esc` stops it: the steps that are done stay, as one undo
+  step. The window opens only for `watch`, `keep_open` and the tools that open a model: ask first. Another model they have open
+  is left alone unless `replace` is true.
+- **Alone:** tools that `describe_tool` marks so (files, undo, generators) are the only step of a call.
+  `adjust_material` has to be the last. A call has at most 30 steps of painting.
+
+**Generators** are not listed anywhere by hand: every mesh, material and sound recipe that the engine or the project
+registers is a tool by its own name, with its sliders (`@range`, `@label`) as settings; so is every preset
+(`eng.procgen.nature`) and every look of the material library, which start from sliders of their own.
+
+```json
+{"tool": "Oak bark", "settings": {"moss": 0.6, "name": "Old oak"}}
+{"tool": "make_variations", "settings": {"from": "pebble", "count": 5, "vary": 0.2, "then": "place"}}
+```
+
+They write a `.lproc`, and those of the materials it needs, into the project, bake them, and answer once that is done.
+`then` puts a model into the scene (`place`), among the terrain's plants (`plant`), or opens an editable copy (`edit`);
+the generated one stays. `make` takes any of them by name, `use_made` does the same with one that is there already, and `change_made` changes the file and all that uses it. `bake_asset` with the `.lproc` shows
+pictures of it.
+
+What the window has, and the tool for it:
+
+| In the window | Tool |
+| --- | --- |
+| New, open, edit an entity's model, save, close, Place in Scene | `new_model`, `open_model`, `edit_entity`, `save_model`, `close_model`, `place_model` |
+| Undo, redo, the list of steps | `undo`, `redo` with `count` |
+| Points, Edges, Faces, Objects (1 to 4, Tab) | `pick_by` |
+| Click, Shift+click, a loop | `select`, `select_points`, `select_edges` (`loop`), `select_at` |
+| Dragging a box, see-through | `select_in_view` (`through`), `select_box` for a box in the model |
+| All, none, others, more, less, linked | `select_all`, `select_none`, `select_others`, `select_more`, `select_less`, `select_linked` |
+| Hide, hide the others, show all, an object's eye | `hide`, `hide_others`, `show_all`, `hide_object` |
+| Move, Rotate, Scale: the handles, G, R, S, typed amounts | `move`, `move_to`, `rotate`, `scale`, `place_points` |
+| Snap, its step and what it meets, turn around, falloff, local axes | settings of those (`snap`, `pivot`, `reach`, `local`); the user's own: `moving_options` |
+| The 3D cursor | `cursor` |
+| Extrude, Inset, Bevel, Loop Cut, Knife | `extrude`, `inset`, `bevel`, `cut`, `knife`, `knife_in_view` |
+| Weld, Merge, Subdivide, Fill or bridge, Dissolve, Connect | `weld`, `merge`, `subdivide`, `fill`, `dissolve`, `connect` |
+| Triangles, Quads, Smooth, Hard, Flip, Face Outward | `triangles`, `quads`, `smooth`, `hard`, `flip`, `face_outward` |
+| Slide, Rip, Separate, Duplicate, Delete | `slide`, `rip`, `separate`, `duplicate`, `delete` |
+| Add a shape and its sizes | `add_object`, `shape_size` |
+| Hierarchy: rename, duplicate, delete, join, put under, work on | `rename_object`, `duplicate_object`, `delete_object`, `join_objects`, `put_under`, `work_on`, `select_objects` |
+| Mirror, an object's origin, the model's | `mirror`, `origin`, `model_origin` |
+| Unwrap, seams, pack, same scale | `unwrap`, `seam`, `clear_seam`, `seams_by_uvs`, `pack`, `same_scale` |
+| The UV pane: pieces selected, moved, turned, sized; corners | `select_pieces`, `move_uvs`, `turn_uvs`, `scale_uvs`, `place_uvs` |
+| Colors, materials, the library, how a texture lies | `color`, `material`, `lay_texture` |
+| Roughness and metalness, a material's sliders, Make Unique | `surface`, `adjust_material`, `unique_material` |
+| Set Up for Painting, the picture's size | `set_up_paint` |
+| The brush, erasing, covering or clearing a layer, taking a color | `paint`, `paint_in_view`, `cover`, `take_color`; the user's own brush: `brush` |
+| Layers: add, worn edges, dirt, moss, mud, all sliders, order, hide, delete | `add_layer`, `edit_layer`, `move_layer`, `delete_layer` |
+| Saved stacks | `save_layers`, `add_layers` |
+| Views, perspective, wireframe, lengths, orbit or fly, panes, stages | `view` |
+
+A new tool of the window is one entry in `editor/modeling_tools_*.lane` with its settings and the function that the
+button calls too: agents have it then.
 
 ## Playing the game
 
