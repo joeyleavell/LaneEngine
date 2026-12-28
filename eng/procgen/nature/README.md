@@ -66,5 +66,8 @@ One recipe, `tree`, makes them all; `Tree` in `trees.lane` has its sliders. What
   Scots pine; slot 3 is then the bark of thin twigs instead of cut wood), or the dry skirt of a palm. So a tree has fruit or moss, not both.
 - **Moss** is a second skin over the wood (`trees_moss.lane`): closed where it is thick (v 0 to 0.42 of its picture), with a ragged
   fringe at its edge (v 0.42 to 0.97).
+- **Slot 3** is cut wood: a picture of a cut with its rings for what was sawn (`Cut wood`, or pale, pine, larch and gray ones), and
+  `Splintered wood`, fibers all over, for what broke.
+- **Leaves** of broadleaf trees are cards folded along their middle. Small ones look best: more, not larger, up to 8192.
 - **Fronds** are strips of several quads that share vertices, each on a part of one cell.
-- A preset has 17,000 to 40,000 triangles with its leaves; `Wood triangles` and `Simplify` bring it down.
+- A preset has 4,000 (a sapling) to 51,000 triangles with its leaves, grown broadleaf trees about 39,000; `Wood triangles` and `Simplify` bring it down.
