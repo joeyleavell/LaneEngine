@@ -76,3 +76,18 @@ in hollows, streaks, lichen, earth, moss, water, snow. The `*_presets.lane` hold
 - **To run against:** an entity's collider of shape Hull takes the convex hull of its mesh, right for one stone; Mesh takes
   its triangles, for cliffs, arches and heaps that stand still. A `.glb` has no place for a simpler shape of its own. Until it
   has: the same preset with 300 triangles and Picture 0 on a second entity, its collider's "unseen" set.
+
+## Flora
+
+Recipes: `flower`, `grass_tuft`, `fern`, `bush` (also hedges and trimmed forms), `climber` (over ground, walls, trunks, wires),
+`crop`, `cactus`, `rosette`, the mushrooms, litter and water plants. `flora_build.lane` has what they are made of: chance
+(`FlRng`), bending stems (`fl_grow`, `fl_tube`), petals and blades (`fl_sheet`), turned bodies (`fl_turn`), leaf cards (`fl_card`).
+The presets and their looks lie in the file of their group; pictures of petals, blades, disks, caps, skins and scales are the
+`flora_...` recipes of `flora_pictures*.lane`, and `flora_leaf_looks.lane` has pictures with one leaf to a cell.
+
+- **"Detail: Closeness"** (`close`): 0.2 is for a plant in a scene, 0.6 for one beside the path, 1 for a picture that it fills
+  (10 to 30 times the triangles). Far stems and blades are drawn wider than they are, or they would vanish between the pixels.
+- A spray of leaves is a flat card far off and a bent net (`fl_spray`) from closeness 0.35 on: then its leaves stand at depths of
+  their own. A narrow card (`leaf_wide` 0.4 to 0.7) reads as a twig from afar, a square one as one big leaf.
+- A hedge is a `bush` with "Shape: Length of a hedge": twigs and stems grow in number with it.
+- Several plants of a kind stand in one mesh ("Shape: Plants"): scatter clumps, not single stems.
