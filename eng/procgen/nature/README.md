@@ -91,3 +91,26 @@ The presets and their looks lie in the file of their group; pictures of petals, 
   their own. A narrow card (`leaf_wide` 0.4 to 0.7) reads as a twig from afar, a square one as one big leaf.
 - A hedge is a `bush` with "Shape: Length of a hedge": twigs and stems grow in number with it.
 - Several plants of a kind stand in one mesh ("Shape: Plants"): scatter clumps, not single stems.
+
+## Trees
+
+One recipe, `tree`, makes them all; `Tree` in `trees.lane` has its sliders. What it grows (`Grows`):
+
+| | |
+|---|---|
+| to the light | A trunk, limbs, and twigs that grow to where there is light in the crown. `Goes through` low: the trunk parts early, into limbs without leaves up to the crown; 1: up to the top. Two trunks with a strong `Twist` wind about each other |
+| in tiers | Conifers. `Goes through` under 0.3: a crown of several leaders (cedar). `Twigs` 1: ropes with leaves all round (monkey puzzle). `Stilts` are knees |
+| from one crown | Palms, yuccas, dragon trees, mushrooms: a stem, or one that parts until there are as many crowns as `Twigs, or crowns` |
+| as canes | Bamboo |
+
+- **State**: alive, bare, dead, sawn stump, broken stump, sawn log, fallen log, from the same sliders and seed. `put_ages`
+  (`trees_set_common.lane`) makes a tree's sapling, young, old, bare and dead one, stumps and logs from its preset.
+- **Slot 2** holds what the tree needs: moss (`Fruit` none), fruit, flowers on upright cards (7), the bark of the upper trunk (6: birch,
+  Scots pine; slot 3 is then the bark of thin twigs instead of cut wood), or the dry skirt of a palm. So a tree has fruit or moss, not both.
+- **Moss** is a second skin over the wood (`trees_moss.lane`): closed where it is thick (v 0 to 0.42 of its picture), with a ragged
+  fringe at its edge (v 0.42 to 0.97).
+- **Slot 3** is cut wood: a picture of a cut with its rings for what was sawn (`Cut wood`, or pale, pine, larch and gray ones), and
+  `Splintered wood`, fibers all over, for what broke.
+- **Leaves** of broadleaf trees are cards folded along their middle. Small ones look best: more, not larger, up to 8192.
+- **Fronds** are strips of several quads that share vertices, each on a part of one cell.
+- A preset has 4,000 (a sapling) to 51,000 triangles with its leaves, grown broadleaf trees about 39,000; `Wood triangles` and `Simplify` bring it down.
