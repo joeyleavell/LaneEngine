@@ -1,0 +1,208 @@
+// eng.plants: leaves that are pictures. A model's leaf cards become leaves (data.Leaf) that know
+// which part of the picture they show, so that an imported tree keeps its own.
+//
+// A card is a separate piece whose UVs lie on it as on a flat rectangle, or nearly: one quad, or
+// several that bend a little. What is no such thing (a cross, a bunch, a long frond) stays solid
+// and is cut out as it is.
+
+import std.mem;
+import eng.asset;
+import eng.plants.data;
+import eng.render.data as gpu_data;
+
+// What a model's material is to a plant.
+pub struct Use
+{
+    name: []const u8,   // its .lmat, or ""
+    cut: bool,          // its picture is cut out: what is in small pieces of it are leaf cards
+    solid: bool,        // never leaves, however small its pieces
+    both: bool,         // seen from both sides
+}
+
+const CARD: u32 = 32;     // triangles of a card, at most
+const BENT: f32 = 0.22;   // how far off the flat one it may be, of its length
+const SAME_CELL: f32 = 0.004;
+
+// A card, as its mesh has it. It is one if `long` is over 0.
+struct Card
+{
+    at: f32x3,
+    along: f32x3,   // from its stem, where v is largest
+    side: f32x3,    // where u grows
+    long: f32,      // halves
+    wide: f32,
+    cell: data.Cell,
+}
+
+// What the corners of a piece add up to.
+struct Sums
+{
+    n: f32,
+    uv: f32x2,
+    p: f32x3,
+    uu: f32x3,   // u u, u v, v v
+    pu: f32x3,
+    pv: f32x3,
+    lo: f32x2,
+    hi: f32x2,
+    // then
+    u: f32x3,   // how the place changes with u, and with v
+    v: f32x3,
+    off: f32,   // the farthest corner from there
+}
+
+spmd fn uv_from(v: uniform u32) -> uniform f32x2
+{
+    return broadcast_first(gpu_data.unpack_half2(v));
+}
+
+// The uses that the model itself tells of.
+pub fn uses_of(arena: *mem.Arena, a: *const asset.Asset) -> []Use
+{
+    let out = mem.alloc(arena, Use, len(a.materials));
+    for (i in 0..len(out))
+    {
+        let m = &a.materials[i];
+        let cut = m.params.alpha_cutoff != 0 && u32(m.base_color_map) != 0;
+        out[i] = {
+            name = "",
+            cut = cut,
+            solid = false,
+            both = cut || (u32(m.flags) & gpu_data.TWO_SIDED) != 0,
+        };
+    }
+    return out;
+}
+
+// The cards of a mesh, by the vertex that names their piece, and whether nearly all of it is some.
+fn cards_of(
+    scratch: *mem.Arena,
+    a: *const asset.Asset,
+    m: *const asset.Mesh,
+    piece: []const u32,
+    size: []const u32,
+) -> ([]Card, bool)
+{
+    let n = u64(m.vertex_count);
+    let sums = mem.alloc(scratch, Sums, n);
+    let out = mem.alloc(scratch, Card, n);
+    for (i in 0..n)
+    {
+        sums[i] = { lo = f32x2(1.0e9), hi = f32x2(-1.0e9), .. };
+        out[i] = { .. };
+    }
+    for (i in 0..n)
+    {
+        let from = u64(m.vertex_offset) + i;
+        let s = &sums[piece[i]];
+        let p = place_of(a.positions[from], m.bounds);
+        let t = uv_from(a.attrs[from].uv);
+        s.n += 1.0;
+        s.uv += t;
+        s.p += p;
+        s.uu += f32x3(t.x * t.x, t.x * t.y, t.y * t.y);
+        s.pu += p * t.x;
+        s.pv += p * t.y;
+        s.lo = min(s.lo, t);
+        s.hi = max(s.hi, t);
+    }
+    for (i in 0..n)
+    {
+        let s = &sums[i];
+        if (size[i] == 0 || size[i] > CARD || s.n < 3.0) { continue; }
+        let k = 1.0 / s.n;
+        let uu = s.uu - f32x3(s.uv.x * s.uv.x, s.uv.x * s.uv.y, s.uv.y * s.uv.y) * k;
+        let pu = s.pu - s.p * (s.uv.x * k);
+        let pv = s.pv - s.p * (s.uv.y * k);
+        let det = uu.x * uu.z - uu.y * uu.y;
+        if (!(det > 1.0e-4 * uu.x * uu.z) || uu.x * uu.z <= 0.0) { continue; }
+        s.u = (pu * uu.z - pv * uu.y) / det;
+        s.v = (pv * uu.x - pu * uu.y) / det;
+    }
+    for (i in 0..n)
+    {
+        let s = &sums[piece[i]];
+        let from = u64(m.vertex_offset) + i;
+        let t = uv_from(a.attrs[from].uv) - s.uv / max(s.n, 1.0);
+        let d = place_of(a.positions[from], m.bounds) - s.p / max(s.n, 1.0) - s.u * t.x - s.v * t.y;
+        s.off = max(s.off, dot(d, d));
+    }
+    var fine: u32 = 0;
+    var count: u32 = 0;
+    for (i in 0..n)
+    {
+        let s = &sums[i];
+        let across = s.hi - s.lo;
+        let long = length(s.v) * across.y;
+        let wide = length(s.u) * across.x;
+        if (size[i] == 0 || !(long > 0.0) || !(wide > 0.0)) { continue; }
+        if (sqrt(s.off) > BENT * max(long, wide)) { continue; }
+        let to = (s.lo + s.hi) * 0.5 - s.uv / s.n;
+        let along = s.v * (-across.y / long);
+        let slant = s.u - along * dot(s.u, along);
+        // (sheared to a line: no rectangle)
+        if (length(slant) < 0.3 * length(s.u)) { continue; }
+        out[i] = {
+            at = s.p / s.n + s.u * to.x + s.v * to.y,
+            along = along,
+            side = slant / length(slant),
+            long = long * 0.5,
+            wide = wide * 0.5,
+            cell = { lo = s.lo, hi = s.hi },
+        };
+        fine += size[i];
+        count += 1;
+    }
+    let triangles = m.lods[0].index_count / 3;
+    return (out, count >= 4 && fine * 10 >= triangles * 9);
+}
+
+fn cell_apart(a: data.Cell, b: data.Cell) -> f32
+{
+    let d = max(abs(a.lo - b.lo), abs(a.hi - b.hi));
+    return max(d.x, d.y);
+}
+
+// The number of a cell among those there are; a new one while there is room, else the nearest.
+fn cell_number(cells: []data.Cell, count: *u32, c: data.Cell) -> u32
+{
+    let have = slice(count, 1);
+    var best: u32 = 0;
+    var least: f32 = 1.0e30;
+    for (i in 0..have[0])
+    {
+        let d = cell_apart(cells[i], c);
+        if (d < least) { least = d; best = i; }
+    }
+    if (least <= SAME_CELL || u64(have[0]) == len(cells)) { return best; }
+    cells[have[0]] = c;
+    have[0] += 1;
+    return have[0] - 1;
+}
+
+fn gather_cards(
+    i: *const asset.Instance,
+    cards: []const Card,
+    cells: []data.Cell,
+    cell_count: *u32,
+    out: []Raw,
+) -> u64
+{
+    var made: u64 = 0;
+    for (k in 0..len(cards))
+    {
+        let c = &cards[k];
+        if (!(c.long > 0.0) || made == len(out)) { continue; }
+        let along = turned(i.rotation, c.along);
+        out[made] = {
+            at = in_model(i, c.at),
+            along = along,
+            face = cross(along, turned(i.rotation, c.side)),
+            long = c.long * i.pos_scale.w,
+            wide = c.wide * i.pos_scale.w,
+            cell = cell_number(cells, cell_count, c.cell),
+        };
+        made += 1;
+    }
+    return made;
+}
