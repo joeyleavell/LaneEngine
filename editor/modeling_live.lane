@@ -29,6 +29,7 @@ struct LiveSteps
     next: u64,
     held: u64,          // since when the user has something in hand; 0: they do not
     entity: scene.Entity,
+    run: ToolRun,       // run_tool's (commands_tools.lane)
     path: [520]u8,      // the model they are for
     path_len: u32,
     arena: mem.Arena,   // the steps' text: a request's own is gone in the next frame
@@ -51,6 +52,8 @@ fn start_live(
     let l = &s.live;
     if (l.arena.base == null) { l.arena = mem.arena_reserve(u64(1) << 28); }
     l.arena.used = 0;
+    l.run = { .. };
+    l.run.side = model.NONE;
     let kept = mem.alloc(&l.arena, u8, len(text));
     for (i in 0..len(text)) { kept[i] = text[i]; }
     let (j, ok) = json.parse(&l.arena, kept);
@@ -83,13 +86,14 @@ fn live_hint(s: *const Modeling, out: []u8) -> []const u8
     var what: []const u8 = "";
     if (l.at < l.count)
     {
-        what = text_arg(&l.steps, json.at(&l.steps, 0, l.at), "do", word[..]);
+        what = step_tool(&l.steps, json.at(&l.steps, 0, l.at), word[..]);
     }
     let n = min(l.at + 1, l.count);
     return fmt.buf(out, f"An agent is modeling: step {n} of {l.count}, {what}    Esc: stop it");
 }
 
-// edit_model's wait (remote.poll_wait): its next step, once the last one has been seen.
+// edit_model's and run_tool's wait (remote.poll_wait): the next step, once the last one has been
+// seen.
 fn poll_model(c: *Ctx)
 {
     let ed = c.ed;
@@ -117,14 +121,31 @@ fn poll_model(c: *Ctx)
     l.held = 0;
     if (l.at < l.count)
     {
-        let bad = model_step(ed, &l.steps, json.at(&l.steps, 0, l.at));
+        let t = json.at(&l.steps, 0, l.at);
+        var bad: []const u8 = "";
+        if (l.run.joined)
+        {
+            bad = joined_step(c, &l.run, &l.steps, t);
+        }
+        else
+        {
+            bad = model_step(c, &l.steps, t);
+        }
         if (len(bad) > 0)
         {
-            l.at += 1;
-            var text: [400]u8 = undefined;
-            let said = fmt.buf(text[..], f"Step {l.at}: {bad}");
-            l.at -= 1;
-            end_live(ed, said);
+            var said = str.builder(&r.arena, 5000);
+            append_step_why(&said, &l.steps, t, l.at, bad);
+            if (!l.run.joined) { end_live(ed, str.text(&said)); return; }
+            take_back(ed, &l.run.was);
+            str.append(
+                &said,
+                select(
+                    l.run.was.alone,
+                    ". The model is as it was before the call",
+                    ". The user changed the model meanwhile: only the steps since then were taken back",
+                ),
+            );
+            cancel_wait(ed, str.text(&said));
             return;
         }
         l.at += 1;
@@ -133,25 +154,35 @@ fn poll_model(c: *Ctx)
     }
     l.on = false;
     r.waiting = .none;
+    var out = str.builder(&r.arena, 1 << 16);
+    if (l.run.joined)
+    {
+        var png: []const u8 = "";
+        let failed = finish_run(c, &l.run, l.save, l.entity, l.count, &out, &png);
+        if (len(failed) > 0) { reply_error(r, r.wait_id, failed); return; }
+        reply_ok(r, r.wait_id, str.text(&out), png);
+        log_line(r, "Tool: run_tool");
+        return;
+    }
     if (l.save)
     {
         let failed = save_model(ed);
         if (len(failed) > 0) { reply_error(r, r.wait_id, failed); return; }
     }
-    var out = str.builder(&r.arena, 4096);
     append_edited(&out, s, l.entity);
     reply_ok(r, r.wait_id, str.text(&out), "");
     log_line(r, "Tool: edit_model");
 }
 
-// Ended before the last step: the ones before it stay, each an undo step.
+// Ended before the last step: the ones before it stay, each an undo step (run_tool's: all one).
 fn end_live(ed: *Editor, why: []const u8)
 {
     let l = &ed.model.live;
     var text: [600]u8 = undefined;
+    let how: []const u8 = select(l.run.joined, "all at once", "one by one");
     let said = fmt.buf(
         text[..],
-        f"{why}. {l.at} of {l.count} steps were done; they stay, and Ctrl+Z takes them back one by one",
+        f"{why}. {l.at} of {l.count} steps were done; they stay, and Ctrl+Z takes them back {how}",
     );
     cancel_wait(ed, said);   // (it ends them too)
 }
@@ -241,6 +272,8 @@ fn append_model(
     from: u32,
     most: u32,
     corners: bool,
+    dots: []const u8,   // the same words, "": none
+    lines: []const u8,
 )
 {
     let m = &s.now.mesh;
@@ -254,6 +287,7 @@ fn append_model(
     tooling.key(out, false, "view_mode");
     tooling.append_string(out, SHADING_NAMES[bitcast(u8, s.shading)]);
     str.append(out, f",\"uv_pane\":{s.uv.open}");
+    append_options(out, s);
     let (lo, hi) = objects_bounds(s, false);
     append_field_vec3(out, "from", lo);
     append_field_vec3(out, "to", hi);
@@ -266,6 +300,17 @@ fn append_model(
         tooling.append_string(out, list[i].name[0..u64(list[i].name_len)]);
         str.append(out, f",\"points\":{k.point_count},\"faces\":{k.face_count}");
         append_field_vec3(out, "origin", k.origin);
+        str.append(out, f",\"object\":{i}");
+        if (list[i].parent != model.NONE) { str.append(out, f",\"under\":{list[i].parent}"); }
+        if (k.mirror != 0)
+        {
+            tooling.key(out, false, "mirror");
+            str.append(out, "\"");
+            if ((k.mirror & model.MIRROR_X) != 0) { str.append(out, "x"); }
+            if ((k.mirror & model.MIRROR_Y) != 0) { str.append(out, "y"); }
+            if ((k.mirror & model.MIRROR_Z) != 0) { str.append(out, "z"); }
+            str.append(out, "\"");
+        }
         if (i == u64(s.active)) { str.append(out, ",\"active\":true"); }
         if (s.whole && list[i].on) { str.append(out, ",\"selected\":true"); }
         if (list[i].hidden) { str.append(out, ",\"hidden\":true"); }
@@ -303,7 +348,14 @@ fn append_model(
         str.append(out, "]");
         if (next != model.NONE) { str.append(out, f",\"next_from\":{next}"); }
     }
-    str.append(out, "}}");
+    if (len(dots) > 0)
+    {
+        append_parts(out, s, .points, str.equal(dots, "selected"), from, most);
+    }
+    if (len(lines) > 0) { append_parts(out, s, .edges, str.equal(lines, "selected"), from, most); }
+    str.append(out, "}");
+    append_painting(out, s);
+    str.append(out, "}");
 }
 
 // ---------------------------------------------------------------------------
