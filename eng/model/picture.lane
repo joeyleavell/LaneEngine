@@ -237,27 +237,38 @@ fn color_texel(c: f32x4) -> u32
 }
 
 // Between its texels, repeated; 0 to 255.
-fn level_color(l: *const Levels, level: u32, uv: f32x2) -> f32x4
+spmd fn level_color(t: uniform []const u32, size: uniform u32x2, uv: varying f32x2) -> varying f32x4
 {
-    let size = l.size[level];
     let part = uv - floor(uv);
     let x = part.x * f32(size.x) - 0.5;
     let y = part.y * f32(size.y) - 0.5;
     let x0 = floor(x);
     let y0 = floor(y);
-    let left = u32(x0 + f32(size.x)) % size.x;
-    let top = u32(y0 + f32(size.y)) % size.y;
-    let right = (left + 1) % size.x;
-    let down = u64((top + 1) % size.y) * u64(size.x);
-    let up = u64(top) * u64(size.x);
-    let t = l.texels[level];
-    let a = texel_color(t[up + u64(left)]);
-    let b = texel_color(t[up + u64(right)]);
-    let c = texel_color(t[down + u64(left)]);
-    let d = texel_color(t[down + u64(right)]);
+    let left = around(u32(x0 + f32(size.x)), size.x);
+    let top = around(u32(y0 + f32(size.y)), size.y);
+    let right = around(left + 1, size.x);
+    let up = top * size.x;
+    let down = around(top + 1, size.y) * size.x;
+    let a = texel_lanes(gather(t, up + left));
+    let b = texel_lanes(gather(t, up + right));
+    let c = texel_lanes(gather(t, down + left));
+    let d = texel_lanes(gather(t, down + right));
     let ab = a + (b - a) * (x - x0);
     let cd = c + (d - c) * (x - x0);
     return ab + (cd - ab) * (y - y0);
+}
+
+spmd fn around(v: varying u32, n: uniform u32) -> varying u32 { return select(v >= n, v - n, v); }
+
+spmd fn texel_lanes(c: varying u32) -> varying f32x4
+{
+    return f32x4(f32(c & 255), f32((c >> 8) & 255), f32((c >> 16) & 255), f32(c >> 24));
+}
+
+spmd fn lanes_texel(c: varying f32x4) -> varying u32
+{
+    let k = clamp(c, f32x4(0.0), f32x4(255.0)) + 0.5;
+    return u32(k.x) | (u32(k.y) << 8) | (u32(k.z) << 16) | (u32(k.w) << 24);
 }
 
 // How faces of one material looked: its numbers, times its maps where it has some.
@@ -313,8 +324,34 @@ fn shown_tone(t: *const Tones, v: f32) -> u32
     return u32(t.shown[u32(sqrt(clamp(v, 0.0, 1.0)) * 4095.0 + 0.5)]);
 }
 
+// One triangle of it, for the rows.
+struct Baking
+{
+    id: u32,
+    start: f32x2,      // where texel 0, 0 is in the maps, and how far each next one
+    du: f32x2,
+    dv: f32x2,
+    own: f32x3,        // linear
+    flat_color: u32,   // without a color map
+    as_is: bool,       // the map's color is not changed
+    raw: bool,         // its alpha is kept too
+    color_map: []const u32,
+    normal_map: []const u32,
+    surface_map: []const u32,
+    color_size: u32x2,
+    normal_size: u32x2,
+    surface_size: u32x2,
+    turn_x: f32x2,     // its bumps turn with it
+    turn_y: f32x2,
+    roughness: f32,
+    metalness: f32,
+    linear: []const f32,
+    tones: []const u8,
+}
+
 // Fills `color`, and `normal` and `surface` where there is room in them, with what the meshes
 // `was` (their faces as those of the map, their UVs as they lay) looked like; `looks`: by material.
+// `raw`: the color maps as they are, alpha too, and nothing where there is none.
 pub fn bake_before(
     temp: *mem.Arena,
     r: *const PictureMap,
@@ -323,13 +360,12 @@ pub fn bake_before(
     color: []u32,
     normal: []u32,
     surface: []u32,
+    raw: bool,
 )
 {
     let mark = temp.used;
     defer temp.used = mark;
     let t = tones(temp);
-    var sum = f32x4(0.0);
-    var count: f32 = 0.0;
     for (i in 0..len(r.spots))
     {
         let s = r.spots[i];
@@ -339,7 +375,6 @@ pub fn bake_before(
         let uv0 = in_maps(b, uv_of_corner(m, s.face, s.corners.x));
         let e1 = in_maps(b, uv_of_corner(m, s.face, s.corners.y)) - uv0;
         let e2 = in_maps(b, uv_of_corner(m, s.face, s.corners.z)) - uv0;
-        let start = uv0 + e1 * s.one.x + e2 * s.two.x;
         let du = e1 * s.one.y + e2 * s.two.y;
         let dv = e1 * s.one.z + e2 * s.two.z;
         let own = f32x3(
@@ -348,71 +383,160 @@ pub fn bake_before(
             t.linear[k.color & 255],
         )
             * b.color;
-        let color_level = level_for(&b.color_map, du, dv);
-        let normal_level = level_for(&b.normal_map, du, dv);
-        let surface_level = level_for(&b.surface_map, du, dv);
-        let as_is = min(own.x, min(own.y, own.z)) > 0.9999 && b.color_map.count > 0;
         let flat_color = shown_tone(t, own.x)
             | (shown_tone(t, own.y) << 8)
             | (shown_tone(t, own.z) << 16)
             | 0xFF000000;
-        // Its bumps turn with it: how the old x and y of the map lie in the new one's.
-        let across = 1.0 / max(du.x * dv.y - du.y * dv.x, 1.0e-20);
-        let back = 1.0 / min(du.x * dv.y - du.y * dv.x, -1.0e-20);
-        let inv = select(du.x * dv.y - du.y * dv.x > 0.0, across, back);
+        // How the old x and y of its bumps lie in the new ones.
+        let det = du.x * dv.y - du.y * dv.x;
+        let inv = 1.0 / select(det > 0.0, max(det, 1.0e-20), min(det, -1.0e-20));
         let old_u = unit((s.du * dv.y - s.dv * du.y) * inv);
         let old_v = unit((s.dv * du.x - s.du * dv.x) * inv);
         let new_u = unit(s.du);
         let new_v = unit(s.dv);
+        var j = Baking{
+            id = trunc(u32, i) + 1,
+            start = uv0 + e1 * s.one.x + e2 * s.two.x,
+            du = du,
+            dv = dv,
+            own = own,
+            flat_color = select(raw, 0, flat_color),
+            as_is = raw || min(own.x, min(own.y, own.z)) > 0.9999,
+            raw = raw,
+            turn_x = f32x2(dot(old_u, new_u), -dot(old_v, new_u)) * b.bump,
+            turn_y = f32x2(-dot(old_u, new_v), dot(old_v, new_v)) * b.bump,
+            roughness = b.roughness,
+            metalness = b.metalness,
+            linear = t.linear[..],
+            tones = t.shown[..],
+            ..
+        };
+        if (b.color_map.count > 0)
+        {
+            let l = level_for(&b.color_map, du, dv);
+            j.color_map = b.color_map.texels[l];
+            j.color_size = b.color_map.size[l];
+        }
+        if (b.normal_map.count > 0 && len(normal) > 0)
+        {
+            let l = level_for(&b.normal_map, du, dv);
+            j.normal_map = b.normal_map.texels[l];
+            j.normal_size = b.normal_map.size[l];
+        }
+        if (b.surface_map.count > 0)
+        {
+            let l = level_for(&b.surface_map, du, dv);
+            j.surface_map = b.surface_map.texels[l];
+            j.surface_size = b.surface_map.size[l];
+        }
         for (y in s.lo.y..s.hi.y)
         {
-            let row = u64(y) * u64(r.size);
-            for (x in s.lo.x..s.hi.x)
-            {
-                let at = row + u64(x);
-                if (r.owner[at] != trunc(u32, i) + 1) { continue; }
-                let uv = start + du * f32(x) + dv * f32(y);
-                var c = flat_color;
-                if (b.color_map.count > 0)
-                {
-                    let v = level_color(&b.color_map, color_level, uv);
-                    c = color_texel(v) | 0xFF000000;
-                    if (!as_is)
-                    {
-                        c = shown_tone(t, t.linear[c & 255] * own.x)
-                            | (shown_tone(t, t.linear[(c >> 8) & 255] * own.y) << 8)
-                            | (shown_tone(t, t.linear[(c >> 16) & 255] * own.z) << 16)
-                            | 0xFF000000;
-                    }
-                }
-                color[at] = c;
-                sum += texel_color(c);
-                count += 1.0;
-                if (len(normal) > 0 && b.normal_map.count > 0)
-                {
-                    let v = level_color(&b.normal_map, normal_level, uv).xy / 127.5 - 1.0;
-                    let way = (old_u * v.x - old_v * v.y) * b.bump;
-                    let n = f32x2(dot(way, new_u), -dot(way, new_v));
-                    let z = sqrt(max(1.0 - dot(n, n), 0.0));
-                    normal[at] = color_texel(f32x4(n.x, n.y, z, 1.0) * 127.5 + 127.5);
-                }
-                if (len(surface) > 0)
-                {
-                    var v = f32x4(255.0);
-                    if (b.surface_map.count > 0)
-                    {
-                        v = level_color(&b.surface_map, surface_level, uv);
-                    }
-                    surface[at] = color_texel(
-                        f32x4(255.0, v.y * b.roughness, v.z * b.metalness, 255.0),
-                    );
-                }
-            }
+            bake_row(&j, r.owner, r.size, s.lo.x, s.hi.x, y, color, normal, surface);
         }
     }
+    if (raw) { return; }
     // Between the pieces, what they have on average: it shows from far away.
+    var sum = f32x4(0.0);
+    var count: f32 = 0.0;
+    var at: u64 = 0;
+    while (at < len(r.owner))
+    {
+        if (r.owner[at] != 0) { sum += texel_color(color[at]); count += 1.0; }
+        at += 7;
+    }
     let mean = color_texel(sum / max(count, 1.0)) | 0xFF000000;
     for (i in 0..len(r.owner)) { if (r.owner[i] == 0) { color[i] = mean; } }
+}
+
+spmd fn bake_row(
+    j: uniform *const Baking,
+    owner: uniform []const u32,
+    size: uniform u32,
+    x0: uniform u32,
+    x1: uniform u32,
+    y: uniform u32,
+    color: uniform []u32,
+    normal: uniform []u32,
+    surface: uniform []u32,
+)
+{
+    let at = u64(y) * u64(size) + u64(x0);
+    let row = j.start + j.dv * f32(y);
+    foreach (i in 0..x1 - x0)
+    {
+        if (owner[at + u64(i)] != j.id) { continue; }
+        let uv = row + j.du * f32(x0 + i);
+        var c: varying u32 = j.flat_color;
+        if (len(j.color_map) > 0)
+        {
+            c = lanes_texel(level_color(j.color_map, j.color_size, uv));
+            if (!j.as_is)
+            {
+                let red = gather(j.linear, c & 255) * j.own.x;
+                let green = gather(j.linear, (c >> 8) & 255) * j.own.y;
+                let blue = gather(j.linear, (c >> 16) & 255) * j.own.z;
+                c = tone_lanes(j.tones, red)
+                    | (tone_lanes(j.tones, green) << 8)
+                    | (tone_lanes(j.tones, blue) << 16);
+            }
+            if (!j.raw) { c = c | 0xFF000000; }
+        }
+        color[at + u64(i)] = c;
+        if (len(j.normal_map) > 0)
+        {
+            let v = level_color(j.normal_map, j.normal_size, uv).xy / 127.5 - 1.0;
+            let nx = v.x * j.turn_x.x + v.y * j.turn_x.y;
+            let ny = v.x * j.turn_y.x + v.y * j.turn_y.y;
+            let nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.0));
+            normal[at + u64(i)] = lanes_texel(f32x4(nx, ny, nz, 1.0) * 127.5 + 127.5);
+        }
+        if (len(surface) > 0)
+        {
+            var v: varying f32x4 = f32x4(255.0);
+            if (len(j.surface_map) > 0) { v = level_color(j.surface_map, j.surface_size, uv); }
+            surface[at + u64(i)] = lanes_texel(
+                f32x4(255.0, v.y * j.roughness, v.z * j.metalness, 255.0),
+            );
+        }
+    }
+}
+
+spmd fn tone_lanes(t: uniform []const u8, v: varying f32) -> varying u32
+{
+    return u32(gather(t, u32(sqrt(clamp(v, 0.0, 1.0)) * 4095.0 + 0.5)));
+}
+
+// The paint of a layer, from where its faces lay (`was`) to where they are in the map: `looks` has
+// it as color maps, made with paint_levels.
+pub fn move_ink(
+    temp: *mem.Arena,
+    r: *const PictureMap,
+    was: []const *Mesh,
+    looks: []const *Before,
+    ink: []u32,
+)
+{
+    bake_before(temp, r, was, looks, ink, ink[0..0], ink[0..0], true);
+    for (i in 0..len(ink))
+    {
+        let c = texel_color(ink[i]);
+        if (c.w < 1.0) { ink[i] = 0; continue; }
+        let k = 255.0 / c.w;
+        ink[i] = color_texel(f32x4(c.x * k, c.y * k, c.z * k, c.w));
+    }
+}
+
+// Paint as move_ink takes it: its color times its alpha, so that none is mixed in from beside it.
+pub fn paint_levels(arena: *mem.Arena, ink: []const u32, size: u32) -> Levels
+{
+    let t = mem.alloc(arena, u32, len(ink));
+    for (i in 0..len(ink))
+    {
+        let c = texel_color(ink[i]);
+        let k = c.w / 255.0;
+        t[i] = color_texel(f32x4(c.x * k, c.y * k, c.z * k, c.w));
+    }
+    return levels_of(arena, t, u32x2(size));
 }
 
 fn in_maps(b: *const Before, uv: f32x2) -> f32x2
@@ -429,24 +553,122 @@ fn level_for(l: *const Levels, du: f32x2, dv: f32x2) -> u32
 }
 
 // ---------------------------------------------------------------------------
-// Strokes
+// Layers
 
-// A picture while it is painted: what it began with, the paint over that, and both together.
+// What a picture has: its color (sRGB), its bumps, and in green and blue how rough and metal it is.
+pub const SHEETS: u32 = 3;
+pub const PLAIN_NORMAL: u32 = 0xFFFF8080;
+
+// A picture while it is painted: what it began with, and that with its layers over it. The last
+// two sheets are empty where nothing has bumps, or roughness of its own.
 pub struct Picture
 {
     size: u32,
-    base: []u32,   // RGBA8, opaque
-    ink: []u32,    // the paint; its alpha: how much of it
-    shown: []u32,
-    mask: []u8,    // how much of the stroke in hand is where
-    slot: []u32,   // by tile: 1 + its place in the stroke's
+    base: [3][]u32,   // RGBA8, opaque
+    shown: [3][]u32,
+    mask: []u8,       // how much of the stroke in hand is where
+    slot: []u32,      // by tile: 1 + its place in the stroke's
 }
+
+// A layer over it, as it is seen.
+pub struct Cover
+{
+    ink: []const u32,       // its paint: the alpha says how much of the layer is there
+    all: bool,              // a material: every sheet of it. Else the paint's color alone
+    fill: [3][]const u32,   // the material laid over the whole model; empty: `plain`
+    plain: [3]u32,
+    strength: f32,
+}
+
+// Texels `part` of what is shown, made again of what is under it, the lowest of `list` first.
+pub fn compose(p: *Picture, list: []const Cover, part: Texels)
+{
+    if (part.hi.x <= part.lo.x) { return; }
+    let n = part.hi.x - part.lo.x;
+    for (k in u32(0)..SHEETS)
+    {
+        let to = p.shown[k];
+        if (len(to) == 0) { continue; }
+        for (y in part.lo.y..part.hi.y)
+        {
+            let at = u64(y) * u64(p.size) + u64(part.lo.x);
+            copy_row(to, p.base[k], at, n);
+            for (i in 0..len(list))
+            {
+                let c = &list[i];
+                if (k > 0 && !c.all) { continue; }
+                if (!c.all) { cover_row(to, c.ink, c.ink, at, n, c.strength); continue; }
+                if (len(c.fill[k]) > 0)
+                {
+                    cover_row(to, c.ink, c.fill[k], at, n, c.strength);
+                    continue;
+                }
+                cover_plain(to, c.ink, c.plain[k], at, n, c.strength);
+            }
+        }
+    }
+}
+
+spmd fn copy_row(to: uniform []u32, from: uniform []const u32, at: uniform u64, n: uniform u32)
+{
+    foreach (i in 0..n) { to[at + u64(i)] = from[at + u64(i)] | 0xFF000000; }
+}
+
+spmd fn cover_row(
+    to: uniform []u32,
+    ink: uniform []const u32,
+    with: uniform []const u32,
+    at: uniform u64,
+    n: uniform u32,
+    strength: uniform f32,
+)
+{
+    foreach (i in 0..n)
+    {
+        let a = ink[at + u64(i)] >> 24;
+        to[at + u64(i)] = mixed_texel(to[at + u64(i)], with[at + u64(i)], a, strength);
+    }
+}
+
+spmd fn cover_plain(
+    to: uniform []u32,
+    ink: uniform []const u32,
+    with: uniform u32,
+    at: uniform u64,
+    n: uniform u32,
+    strength: uniform f32,
+)
+{
+    foreach (i in 0..n)
+    {
+        let a = ink[at + u64(i)] >> 24;
+        to[at + u64(i)] = mixed_texel(to[at + u64(i)], with, a, strength);
+    }
+}
+
+spmd fn mixed_texel(
+    under: varying u32,
+    over: varying u32,
+    share: varying u32,
+    strength: uniform f32,
+) -> varying u32
+{
+    let a = f32(share) * (strength / 255.0);
+    let b = f32x3(f32(under & 255), f32((under >> 8) & 255), f32((under >> 16) & 255));
+    let c = f32x3(f32(over & 255), f32((over >> 8) & 255), f32((over >> 16) & 255));
+    let k = u32x3(b + (c - b) * a + 0.5);
+    return k.x | (k.y << 8) | (k.z << 16) | 0xFF000000;
+}
+
+// ---------------------------------------------------------------------------
+// Strokes
 
 // What was painted before a stroke, in the tiles it touched. swap_ink puts it back, and then holds
 // what the stroke made of it.
 pub struct Ink
 {
     arena: mem.Arena,
+    layer: u32,   // whose paint it is (the editor's)
     tiles: []u32,
     texels: []u32,
     count: u32,
@@ -456,17 +678,28 @@ pub fn new_picture(arena: *mem.Arena, size: u32) -> Picture
 {
     let n = u64(size) * u64(size);
     let tiles = u64(size / INK_TILE) * u64(size / INK_TILE);
-    let p = Picture{
+    var p = Picture{
         size = size,
-        base = mem.alloc(arena, u32, n),
-        ink = mem.alloc(arena, u32, n),
-        shown = mem.alloc(arena, u32, n),
         mask = mem.alloc(arena, u8, n),
         slot = mem.alloc(arena, u32, tiles),
+        ..
     };
-    for (i in 0..n) { p.ink[i] = 0; }
     for (i in 0..tiles) { p.slot[i] = 0; }
+    add_sheet(arena, &p, 0, 0xFFFFFFFF);
     return p;
+}
+
+// Room for sheet k, that is `plain` all over to begin with.
+pub fn add_sheet(arena: *mem.Arena, p: *Picture, k: u32, plain: u32)
+{
+    let n = u64(p.size) * u64(p.size);
+    p.base[k] = mem.alloc(arena, u32, n);
+    p.shown[k] = mem.alloc(arena, u32, n);
+    for (i in 0..n)
+    {
+        p.base[k][i] = plain;
+        p.shown[k][i] = plain;
+    }
 }
 
 pub fn new_ink(size: u32) -> Ink
@@ -476,7 +709,7 @@ pub fn new_ink(size: u32) -> Ink
     var arena = mem.arena_reserve(n * 4 + tiles * 4 + 65536);
     let t = mem.alloc(&arena, u32, tiles);
     let x = mem.alloc(&arena, u32, n);
-    return { arena = arena, tiles = t, texels = x, count = 0 };
+    return { arena = arena, tiles = t, texels = x, .. };
 }
 
 pub fn drop_ink(k: *Ink)
@@ -507,9 +740,11 @@ pub struct Dab
     soft: f32,    // 0: up to its edge; 1: weaker from its middle on
 }
 
-// A dab of the stroke on mesh `list` of the map. The texels it may have changed.
+// A dab of the stroke on mesh `list` of the map, for the layer with `ink`. The texels it may have
+// changed.
 pub fn put_dab(
     p: *Picture,
+    ink: []u32,
     r: *const PictureMap,
     stroke: *Ink,
     m: *const Mesh,
@@ -540,7 +775,7 @@ pub fn put_dab(
         let hi = min(ceil(middle + far) + 1.0, f32x2(f32(s.hi.x), f32(s.hi.y)));
         if (hi.x <= lo.x || hi.y <= lo.y) { continue; }
         let part = Texels{ lo = u32x2(u32(lo.x), u32(lo.y)), hi = u32x2(u32(hi.x), u32(hi.y)) };
-        hold_tiles(p, stroke, part);
+        hold_tiles(p, ink, stroke, part);
         // (an edge softer than a texel is, so that it shows no steps)
         let least = 1.2 * sqrt(max(uu, vv)) / d.radius;
         let soft = clamp(max(d.soft, least), 0.001, 1.0);
@@ -598,7 +833,7 @@ spmd fn dab_row(
 }
 
 // The tiles under `part` as they are, kept in the stroke that will change them.
-fn hold_tiles(p: *Picture, k: *Ink, part: Texels)
+fn hold_tiles(p: *Picture, ink: []const u32, k: *Ink, part: Texels)
 {
     let wide = p.size / INK_TILE;
     for (ty in part.lo.y / INK_TILE..(part.hi.y - 1) / INK_TILE + 1)
@@ -613,7 +848,7 @@ fn hold_tiles(p: *Picture, k: *Ink, part: Texels)
                 let from = u64(ty * INK_TILE + y) * u64(p.size) + u64(tx * INK_TILE);
                 for (x in 0..u64(INK_TILE))
                 {
-                    k.texels[to + u64(y * INK_TILE) + x] = p.ink[from + x];
+                    k.texels[to + u64(y * INK_TILE) + x] = ink[from + x];
                     p.mask[from + x] = 0;
                 }
             }
@@ -624,8 +859,26 @@ fn hold_tiles(p: *Picture, k: *Ink, part: Texels)
     }
 }
 
-// Its dabs so far, laid over what was there: `color` 0xRRGGBB (sRGB), or what is there taken away.
-pub fn lay_stroke(p: *Picture, k: *const Ink, part: Texels, color: u32, strength: f32, erase: bool)
+// A stroke that is everywhere.
+pub fn put_all(p: *Picture, ink: []const u32, stroke: *Ink) -> Texels
+{
+    let all = Texels{ lo = u32x2(0), hi = u32x2(p.size) };
+    hold_tiles(p, ink, stroke, all);
+    for (i in 0..len(p.mask)) { p.mask[i] = 255; }
+    return all;
+}
+
+// Its dabs so far, laid over what the layer had: `color` 0xRRGGBB (sRGB), or what is there taken
+// away.
+pub fn lay_stroke(
+    p: *const Picture,
+    ink: []u32,
+    k: *const Ink,
+    part: Texels,
+    color: u32,
+    strength: f32,
+    erase: bool,
+)
 {
     if (part.hi.x <= part.lo.x) { return; }
     let wide = p.size / INK_TILE;
@@ -641,13 +894,14 @@ pub fn lay_stroke(p: *Picture, k: *const Ink, part: Texels, color: u32, strength
             let held = u64(slot - 1) * u64(INK_TEXELS)
                 + u64(y % INK_TILE * INK_TILE + x0 - tx * INK_TILE);
             let at = u64(y) * u64(p.size) + u64(x0);
-            ink_row(p, k.texels, held, at, x1 - x0, c, strength, erase);
+            ink_row(ink, p.mask, k.texels, held, at, x1 - x0, c, strength, erase);
         }
     }
 }
 
 spmd fn ink_row(
-    p: uniform *Picture,
+    ink: uniform []u32,
+    mask: uniform []const u8,
     held: uniform []const u32,
     from: uniform u64,
     at: uniform u64,
@@ -660,47 +914,28 @@ spmd fn ink_row(
     foreach (i in 0..n)
     {
         let was = held[from + u64(i)];
-        let a = f32(u32(p.mask[at + u64(i)])) * (strength / 255.0);
+        let a = f32(u32(mask[at + u64(i)])) * (strength / 255.0);
         let old = f32(was >> 24) / 255.0;
         let left = old * (1.0 - a);
         let now = select(erase, left, left + a);
         let had = f32x3(f32(was & 255), f32((was >> 8) & 255), f32((was >> 16) & 255));
         let mixed = select(erase, had, (color * a + had * left) / max(now, 1.0e-4));
         let k = u32x3(clamp(mixed, f32x3(0.0), f32x3(255.0)) + 0.5);
-        let ink = k.x | (k.y << 8) | (k.z << 16) | (u32(clamp(now, 0.0, 1.0) * 255.0 + 0.5) << 24);
-        let next = select(a > 0.0, ink, was);
-        p.ink[at + u64(i)] = next;
-        p.shown[at + u64(i)] = over_base(p.base[at + u64(i)], next);
+        let next = k.x | (k.y << 8) | (k.z << 16) | (u32(clamp(now, 0.0, 1.0) * 255.0 + 0.5) << 24);
+        ink[at + u64(i)] = select(a > 0.0, next, was);
     }
-}
-
-spmd fn over_base(base: varying u32, ink: varying u32) -> varying u32
-{
-    let a = f32(ink >> 24) / 255.0;
-    let b = f32x3(f32(base & 255), f32((base >> 8) & 255), f32((base >> 16) & 255));
-    let c = f32x3(f32(ink & 255), f32((ink >> 8) & 255), f32((ink >> 16) & 255));
-    let k = u32x3(b + (c - b) * a + 0.5);
-    return k.x | (k.y << 8) | (k.z << 16) | 0xFF000000;
-}
-
-spmd fn show_row(p: uniform *Picture, at: uniform u64, n: uniform u32)
-{
-    foreach (i in 0..n)
-    {
-        p.shown[at + u64(i)] = over_base(p.base[at + u64(i)], p.ink[at + u64(i)]);
-    }
-}
-
-pub fn show_all_texels(p: *Picture)
-{
-    for (y in 0..p.size) { show_row(p, u64(y) * u64(p.size), p.size); }
 }
 
 // The stroke is done: what undoes it, in no more room than that takes. `k` is empty for the next.
 pub fn end_stroke(p: *Picture, k: *Ink) -> Ink
 {
     let n = u64(k.count) * u64(INK_TEXELS);
-    var r = Ink{ arena = mem.arena_reserve(n * 4 + u64(k.count) * 4 + 65536), count = k.count, .. };
+    var r = Ink{
+        arena = mem.arena_reserve(n * 4 + u64(k.count) * 4 + 65536),
+        layer = k.layer,
+        count = k.count,
+        ..
+    };
     r.tiles = mem.alloc(&r.arena, u32, u64(k.count));
     r.texels = mem.alloc(&r.arena, u32, n);
     for (i in 0..n) { r.texels[i] = k.texels[i]; }
@@ -713,8 +948,8 @@ pub fn end_stroke(p: *Picture, k: *Ink) -> Ink
     return r;
 }
 
-// What a stroke changed, back; and with the same again, there again.
-pub fn swap_ink(p: *Picture, k: *Ink) -> Texels
+// What a stroke changed of `ink`, back; and with the same again, there again.
+pub fn swap_ink(p: *const Picture, ink: []u32, k: *Ink) -> Texels
 {
     var all = Texels{ .. };
     let wide = p.size / INK_TILE;
@@ -727,11 +962,10 @@ pub fn swap_ink(p: *Picture, k: *Ink) -> Texels
             let held = u64(i) * u64(INK_TEXELS) + u64(y * INK_TILE);
             for (x in 0..u64(INK_TILE))
             {
-                let was = p.ink[at + x];
-                p.ink[at + x] = k.texels[held + x];
+                let was = ink[at + x];
+                ink[at + x] = k.texels[held + x];
                 k.texels[held + x] = was;
             }
-            show_row(p, at, INK_TILE);
         }
         all = joined_texels(all, { lo = lo, hi = lo + INK_TILE });
     }
