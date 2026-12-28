@@ -48,9 +48,10 @@ const FRAME_RESOLVES: u32 = 24;        // tiles a frame
 
 struct GroundCopy
 {
-    from: u64,   // in the upload
-    to: u64,     // in `data`
+    from: u64,     // in the upload
+    to: u64,       // in `data`
     size: u64,
+    masks: bool,   // into the masks, not into `data`
 }
 
 struct Resolve
@@ -81,6 +82,7 @@ struct GroundTables
     slots: gpu.Buffer,
     lists: gpu.Buffer,
     indices: gpu.Buffer,
+    masks: gpu.Buffer,    // the field's, when it has any
     upload: gpu.Buffer,   // per frame slot GROUND_SLOT: Frame, Rules, the changes
     far: [ground_shaders.FAR_LEVELS]gpu.Image,
 }
@@ -209,6 +211,7 @@ fn release_terrain(r: *Renderer)
     if (!wait(r, r.submitted)) { return; }
     forget_ray_ground(r);
     gpu.destroy_buffer(r.dev, t.t.data);
+    if (t.t.masks.size > 0) { gpu.destroy_buffer(r.dev, t.t.masks); }
     gpu.destroy_buffer(r.dev, t.t.lists);
     gpu.destroy_buffer(r.dev, t.t.indices);
     gpu.destroy_buffer(r.dev, t.t.upload);
@@ -424,6 +427,7 @@ fn make_ground_tables(r: *Renderer) -> bool
         lists = lists,
         indices = indices,
         upload = upload,
+        masks = { .. },
         far = far,
     };
     return true;
@@ -457,6 +461,28 @@ fn as_bytes(src: []const u16) -> []const u8
     return slice(ptr_cast(u8, src.ptr), len(src) * 2);
 }
 
+// Room for the field's masks: another buffer when there are more or fewer now.
+fn fit_masks(r: *Renderer) -> bool
+{
+    let t = r.terrain;
+    let f = t.field;
+    let bytes = len(f.masks) * 4;
+    if (t.t.masks.size == bytes) { return true; }
+    if (!wait(r, r.submitted)) { return false; }
+    if (t.t.masks.size > 0) { gpu.destroy_buffer(r.dev, t.t.masks); }
+    t.t.masks = { .. };
+    if (bytes == 0) { return true; }
+    let (b, e) = gpu.create_buffer(
+        r.dev,
+        { size = bytes, usage = { storage = 1, copy_dst = 1, .. }, name = "terrain masks", .. },
+    );
+    if (!ok(r.dev, e, "terrain masks")) { return false; }
+    t.t.masks = b;
+    f.waiting_masks = { from = 0, to = land.mask_side(&f.grid).y };
+    f.any_waiting = true;
+    return true;
+}
+
 // Takes what fits of the field's changes into the upload, and what it means for the GPU into
 // copies and resolves. Heights first: the ground is worked out from them.
 fn take_changes(r: *Renderer, room: *Room, most_resolves: u32)
@@ -482,7 +508,7 @@ fn take_changes(r: *Renderer, room: *Room, most_resolves: u32)
         }
         let first = u64(f.slots[i]) * u64(land.TILE_SAMPLES) + u64(rows.from * land.TILE);
         let from = upload_words(r, room, as_bytes(f.heights[first..first + bytes / 2]));
-        t.copies[t.copy_count] = { from = from, to = first * 2, size = bytes };
+        t.copies[t.copy_count] = { from = from, to = first * 2, size = bytes, masks = false };
         t.copy_count += 1;
         note_shape(t, i, rows);
         w.heights = { .. };
@@ -505,10 +531,36 @@ fn take_changes(r: *Renderer, room: *Room, most_resolves: u32)
                 from = from,
                 to = t.t.bounds_at + u64(first) * 4,
                 size = bytes,
+                masks = false,
             };
             t.copy_count += 1;
         }
         if (!left) { f.waiting_nodes = { .. }; }
+    }
+    let of = f.waiting_masks;
+    if (!left && of.from < of.to && t.t.masks.size > 0)
+    {
+        let row = u64(land.mask_side(&f.grid).x);
+        let fits = trunc(
+            u32,
+            min(select(room.end > room.at, room.end - room.at, 0) / (row * 4), 65536),
+        );
+        let to = min(of.to, of.from + fits);
+        if (to > of.from && t.copy_count < MAX_COPIES)
+        {
+            let src = f.masks[u64(of.from) * row..u64(to) * row];
+            let bytes = len(src) * 4;
+            let from = upload_words(r, room, slice(ptr_cast(u8, src.ptr), bytes));
+            t.copies[t.copy_count] = {
+                from = from,
+                to = u64(of.from) * row * 4,
+                size = bytes,
+                masks = true,
+            };
+            t.copy_count += 1;
+            f.waiting_masks.from = to;
+        }
+        left = f.waiting_masks.from < of.to;
     }
     if (left) { return; }
     for (i in 0..n)
@@ -604,7 +656,7 @@ fn record_changes(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer, rules: g
             r.dev,
             cmd,
             gpu.range(up, c.from, c.size),
-            gpu.range(t.t.data, c.to, c.size),
+            gpu.range(select(c.masks, t.t.masks, t.t.data), c.to, c.size),
         );
     }
     if (t.copy_count > 0) { gpu.barrier(r.dev, cmd, sync[..], []); }
@@ -622,6 +674,7 @@ fn record_changes(r: *Renderer, cmd: gpu.CommandBuffer, up: gpu.Buffer, rules: g
             t.t.heights,
             paint,
             t.t.ground,
+            select(t.t.masks.size > 0, t.t.masks, gpu.range(up, 0, 0)),
             v.tile,
             v.first,
             v.rows,
@@ -640,6 +693,7 @@ fn load_ground(r: *Renderer) -> bool
     let sources: [1]gpu.Buffer = [r.staging];
     var indices: [ground_shaders.PATCH_INDICES]u16 = undefined;
     ground_shaders.patch_indices(indices[..]);
+    if (!fit_masks(r)) { return false; }
     var first = true;
     while (first || f.any_waiting)
     {
@@ -770,6 +824,7 @@ fn write_terrain(r: *Renderer, s: u32)
         write_rules(r, gpu.range(slot, RULES_AT, size_of(ground_shaders.Rules)));
     }
     var room = Room{ buffer = slot, at = GROUND_AT, end = GROUND_SLOT };
+    fit_masks(r);
     take_changes(r, &room, FRAME_RESOLVES);
 
     // How high the camera is over the ground, smoothed (a cliff's edge would make the detail

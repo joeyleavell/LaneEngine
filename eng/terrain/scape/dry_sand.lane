@@ -1,0 +1,395 @@
+// Sand and wind. A sheet of sand on hard ground, on a grid of its own that is turned to the wind
+// and closed in itself (what blows out on one side comes in on the other). Every step the wind goes
+// along each row: it is faster where the surface rises and stands out, picks sand up while it
+// speeds up and drops it where it slows, and drops all of it in the still air behind a crest; what
+// is too steep slides. Dunes grow, wander, catch each other up and join (after Kroy, Sauermann and
+// Herrmann 2002, with the wind's speed over a hump from sums of running means).
+
+import std.cpu;
+import std.mem;
+import eng.procgen as pg;
+
+struct Sand
+{
+    n: u32,         // cells across the usual wind
+    m: u32,         // and along it (side by side in memory)
+    cell: f32,      // meters
+    along: f32x2,   // the usual wind, world x and z
+    middle: f32x2,
+    base: []f32,    // hard ground, by a * m + c
+    deep: []f32,    // sand on it, meters
+    next: []f32,    // as deep, for the step to come
+    room: []f32,
+    age: u32,
+}
+
+// Where a wind goes over the grid: `lines` lines, `steps` cells each; every cell is on one.
+struct Path
+{
+    steps: u32,
+    lines: u32,
+    wide: u32,
+    main: bool,   // mostly along n
+    back: bool,
+    skew: f32,    // cells aside for each cell on
+    phase: f32,
+    long: f32,    // meters from one cell to the next
+    warm: u32,    // cells walked before the first, for what the wind brings
+}
+
+struct Wind
+{
+    step: f32,   // of time: square meters of sand a meter
+    lag: f32,    // meters in which the wind takes up what it can carry
+    gain: f32,   // how much faster it is over a hump
+    lean: f32,   // how much more of that is before the crest
+    rest: f32,   // the slope sand stands at
+    slides: u32,
+}
+
+const WARM: u32 = 120;
+const STILL: f32 = 0.27;   // the still air behind a crest falls by 15 degrees
+
+spmd fn path_cell(p: uniform *const Path, line: varying u32, t: uniform i32) -> varying u32
+{
+    let n: uniform i32 = bitcast(i32, p.steps);
+    var a: uniform i32 = ((t % n) + n) % n;
+    if (p.back) { a = n - 1 - a; }
+    let m: uniform i32 = bitcast(i32, p.lines);
+    let s: uniform i32 = i32(floor(f32(t) * p.skew + p.phase));
+    let shift: uniform u32 = bitcast(u32, ((s % m) + m) % m);
+    let on = line + shift;
+    let c = select(on >= p.lines, on - p.lines, on);
+    let at: uniform u32 = bitcast(u32, a);
+    if (p.main) { return at * p.wide + c; }
+    return c * p.wide + at;
+}
+
+// Running means upwind over four lengths, each a fourth of the next; what stands out against them
+// feels the wind more.
+const SPANS: f32x4 = f32x4(1.5, 6.0, 24.0, 96.0);
+
+spmd fn spans_share() -> varying f32x4
+{
+    return f32x4(0.486583, 0.153518, 0.040811, 0.010363);
+}
+
+// The wind over eight lines or so at a time, from end to end and back: `room` holds what is known
+// of each cell of them on the way.
+kernel wind_over(
+    p: *const Path,
+    w: *const Wind,
+    base: []const f32,
+    deep: []const f32,
+    room_of: []f32,
+    out: []f32,
+) grid(1) group(64)
+{
+    let line = global_id.x;
+    if (line >= p.lines) { return; }
+    let share = spans_share();
+    let first: uniform u32 = reduce_min(line);
+    let long: uniform u32 = p.steps + 2 * p.warm;
+    let warm: uniform i32 = bitcast(i32, p.warm);
+    // (index: the lines side by side, three numbers a cell)
+    let here: uniform u32 = first * long * 3 - first;
+    let l1: uniform u32 = long * lane_count;
+    let l2: uniform u32 = l1 * 2;
+    // With the wind: the surface with the still air behind crests, and its running means.
+    let start_at = path_cell(p, line, -warm);
+    var top = gather(base, start_at) + gather(deep, start_at);
+    var mean = f32x4(top);
+    for (k in 0..long)
+    {
+        let i = path_cell(p, line, bitcast(i32, k) - warm);
+        let s = gather(deep, i);
+        let h = gather(base, i) + s;
+        top = max(h, top - STILL * p.long);
+        mean += (f32x4(top) - mean) * share;
+        let at: uniform u32 = here + k * lane_count;
+        room_of[line + at] = top;
+        room_of[line + at + l1] = dot(mean, 1.0 / SPANS);
+        // (in still air: under zero)
+        room_of[line + at + l2] = select(top > h + 0.03 * p.long, -1.0 - s, s);
+    }
+    // Against it: the means from the other side, and the pull.
+    mean = f32x4(top);
+    var on = top;
+    let all: uniform f32 = 1.0 / 1.5 + 1.0 / 6.0 + 1.0 / 24.0 + 1.0 / 96.0;
+    for (j in 1..long)
+    {
+        let k: uniform u32 = long - 1 - j;
+        let at: uniform u32 = here + k * lane_count;
+        let y = room_of[line + at];
+        mean += (f32x4(on) - mean) * share;
+        // (of the cell after k)
+        let next: uniform u32 = at + lane_count;
+        let out_by = on * all - 0.5 * (room_of[line + next + l1] + dot(mean, 1.0 / SPANS));
+        let v = 1.0 + (out_by * 0.88 + (on - y) * w.lean) * w.gain * (1.0 / p.long);
+        room_of[line + next + l1] = v;
+        on = y;
+    }
+    // And the sand.
+    var load: varying f32 = 0.7;
+    let much: uniform f32 = w.step / p.long;
+    let take: uniform f32 = 1.0 - exp(-p.long / w.lag);
+    for (k in 1..p.steps + p.warm)
+    {
+        let at: uniform u32 = here + k * lane_count;
+        let z = room_of[line + at + l2];
+        let calm = z < 0.0;
+        let s = select(calm, -1.0 - z, z);
+        let v = clamp(room_of[line + at + l1], 0.0, 3.0);
+        let can = max(v * sqrt(v) - 0.3, 0.0) * 1.42857;
+        var more = (select(calm, 0.0, can) - load) * select(calm, 0.45, take);
+        more = min(more, s / much);   // (no more than lies there)
+        load += more;
+        if (k >= p.warm)
+        {
+            scatter(out, path_cell(p, line, bitcast(i32, k) - warm), s - more * much);
+        }
+    }
+}
+
+// Sand steeper than it stands slides; a little creeps sideways.
+kernel sand_slide(
+    n: u32,
+    m: u32,
+    base: []const f32,
+    deep: []const f32,
+    out: []f32,
+    rest: f32,                  // meters from a cell to the next
+    aside: f32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= n * m) { return; }
+    let a = i / m;
+    let c = i - a * m;
+    let s = deep[i];
+    let h = base[i] + s;
+    let far: uniform f32 = rest * DIAGONAL;
+    var sum: varying f32 = 0.0;
+    var l: varying f32 = 0.0;   // what comes from both sides across the wind
+    if (all(a > 0 && a < n - 1 && c > 0 && c < m - 1))
+    {
+        sum = slid(base[i - m] + deep[i - m] - h, rest) + slid(base[i + m] + deep[i + m] - h, rest);
+        sum += slid(base[i - 1] + deep[i - 1] - h, rest)
+            + slid(base[i + 1] + deep[i + 1] - h, rest);
+        sum += (slid(base[i - m - 1] + deep[i - m - 1] - h, far)
+            + slid(base[i - m + 1] + deep[i - m + 1] - h, far)
+            + slid(base[i + m - 1] + deep[i + m - 1] - h, far)
+            + slid(base[i + m + 1] + deep[i + m + 1] - h, far))
+            * 0.7;
+        l = crept(base[i - m] + deep[i - m] - h, s, deep[i - m])
+            + crept(base[i + m] + deep[i + m] - h, s, deep[i + m]);
+    }
+    else
+    {
+        let up = select(a == 0, n - 1, a - 1) * m;
+        let on = select(a == n - 1, 0, a + 1) * m;
+        let left = select(c == 0, m - 1, c - 1);
+        let right = select(c == m - 1, 0, c + 1);
+        sum = slid(sand_top(base, deep, up + c) - h, rest)
+            + slid(sand_top(base, deep, on + c) - h, rest)
+            + slid(sand_top(base, deep, a * m + left) - h, rest)
+            + slid(sand_top(base, deep, a * m + right) - h, rest);
+        sum += (slid(sand_top(base, deep, up + left) - h, far)
+            + slid(sand_top(base, deep, up + right) - h, far)
+            + slid(sand_top(base, deep, on + left) - h, far)
+            + slid(sand_top(base, deep, on + right) - h, far))
+            * 0.7;
+        l = crept(sand_top(base, deep, up + c) - h, s, gather(deep, up + c))
+            + crept(sand_top(base, deep, on + c) - h, s, gather(deep, on + c));
+    }
+    out[i] = max(s + sum * 0.14 + l * aside, 0.0);
+}
+
+spmd fn sand_top(
+    base: uniform []const f32,
+    deep: uniform []const f32,
+    j: varying u32,
+) -> varying f32
+{
+    return gather(base, j) + gather(deep, j);
+}
+
+spmd fn slid(d: varying f32, rest: uniform f32) -> varying f32
+{
+    return max(d - rest, 0.0) - max(-d - rest, 0.0);
+}
+
+// (only sand creeps, from the higher)
+spmd fn crept(d: varying f32, here: varying f32, there: varying f32) -> varying f32
+{
+    return d * min(select(d > 0.0, there, here), 1.0);
+}
+
+// A wind that comes `turn` (radians) off the usual one.
+fn blow(w: *Work, s: *Sand, wind: *const Wind, turn: f32)
+{
+    let da = -sin(turn);
+    let dc = cos(turn);
+    let main = abs(da) >= abs(dc);
+    let on = select(main, da, dc);
+    let off = select(main, dc, da);
+    let k = s.age * 2654435 + w.seed;
+    let steps = select(main, s.n, s.m);
+    let p = Path{
+        steps = steps,
+        lines = select(main, s.m, s.n),
+        wide = s.m,
+        main = main,
+        back = on < 0.0,
+        skew = off / abs(on),
+        phase = f32((k ^ (k >> 13)) & 1023) / 1024.0,
+        long = s.cell / abs(on),
+        warm = min(steps, WARM),
+    };
+    cpu.dispatch(w.pool, wind_over, p.lines, &p, wind, s.base, s.deep, s.room, s.next);
+    swap_sand(s);
+    slide_sand(w, s, wind.rest, wind.slides, 0.07);
+    s.age += 1;
+}
+
+fn slide_sand(w: *Work, s: *Sand, rest: f32, times: u32, aside: f32)
+{
+    for (_ in 0..times)
+    {
+        let r = rest * s.cell;
+        cpu.dispatch(w.pool, sand_slide, s.n * s.m, s.n, s.m, s.base, s.deep, s.next, r, aside);
+        swap_sand(s);
+    }
+}
+
+fn swap_sand(s: *Sand)
+{
+    let b = s.deep;
+    s.deep = s.next;
+    s.next = b;
+}
+
+fn sand_room(w: *Work, s: *Sand)
+{
+    let n = u64(s.n) * u64(s.m);
+    s.base = mem.alloc(w.arena, f32, n);
+    s.deep = mem.alloc(w.arena, f32, n);
+    s.next = mem.alloc(w.arena, f32, n);
+    let long = max(n + 2 * WARM * u64(s.m), n + 2 * WARM * u64(s.n));
+    s.room = mem.alloc(w.arena, f32, long * 3);
+}
+
+// The world place of a cell.
+spmd fn sand_place(s: uniform *const Sand, i: varying u32) -> varying f32x2
+{
+    let a = i / s.m;
+    let c = i - a * s.m;
+    let u = (f32(a) + 0.5 - f32(s.n) * 0.5) * s.cell;
+    let v = (f32(c) + 0.5 - f32(s.m) * 0.5) * s.cell;
+    return s.middle + s.along * u + f32x2(-s.along.y, s.along.x) * v;
+}
+
+spmd fn sand_wrap(i: varying i32, n: uniform u32) -> varying u32
+{
+    let k: uniform i32 = bitcast(i32, n);
+    return bitcast(u32, ((i % k) + k) % k);
+}
+
+// `v` at (a, c) in cells, smooth and closed in itself.
+spmd fn sand_smooth(
+    n: uniform u32,
+    m: uniform u32,
+    v: uniform []const f32,
+    a: varying f32,
+    c: varying f32,
+) -> varying f32
+{
+    let fa = floor(a);
+    let fc = floor(c);
+    let wa = cubic(a - fa);
+    let wc = cubic(c - fc);
+    let ia = i32(fa);
+    let ic = i32(fc);
+    let c0 = sand_wrap(ic - 1, m);
+    let c1 = sand_wrap(ic, m);
+    let c2 = sand_wrap(ic + 1, m);
+    let c3 = sand_wrap(ic + 2, m);
+    var sum: varying f32 = 0.0;
+    for (k in 0..u32(4))
+    {
+        let r = sand_wrap(ia - 1 + bitcast(i32, k), n) * m;
+        let row = gather(v, r + c0) * wc.x
+            + gather(v, r + c1) * wc.y
+            + gather(v, r + c2) * wc.z
+            + gather(v, r + c3) * wc.w;
+        sum += row * select(k < 2, select(k == 0, wa.x, wa.y), select(k == 2, wa.z, wa.w));
+    }
+    return sum;
+}
+
+kernel sand_halve(n: u32, m: u32, from: []const f32, to: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= n * m * 4) { return; }
+    let a = i / (m * 2);
+    let c = i - a * (m * 2);
+    to[i] = max(sand_smooth(n, m, from, f32(a) * 0.5 - 0.25, f32(c) * 0.5 - 0.25), 0.0);
+}
+
+// On to cells of half the size. The old ones' room is not given back.
+fn finer_sand(w: *Work, s: *Sand)
+{
+    let old = slice(s, 1)[0];
+    s.n *= 2;
+    s.m *= 2;
+    s.cell *= 0.5;
+    sand_room(w, s);
+    cpu.dispatch(w.pool, sand_halve, s.n * s.m, old.n, old.m, old.base, s.base);
+    cpu.dispatch(w.pool, sand_halve, s.n * s.m, old.n, old.m, old.deep, s.deep);
+}
+
+// The height over the hard ground that only one part in a hundred of the sand is over.
+fn sand_height(s: *const Sand) -> f32
+{
+    var most: f32 = 0.001;
+    let n = u64(s.n) * u64(s.m);
+    for (i in 0..n) { most = max(most, s.deep[i]); }
+    var bins: [256]u32 = undefined;
+    for (i in 0..u32(256)) { bins[i] = 0; }
+    for (i in 0..n) { bins[min(u32(s.deep[i] / most * 255.0), 255)] += 1; }
+    var over: u64 = 0;
+    var k: u32 = 255;
+    while (k > 1)
+    {
+        over += u64(bins[k]);
+        if (over * 100 > n) { break; }
+        k -= 1;
+    }
+    return most * f32(k) / 255.0;
+}
+
+kernel sand_scale(deep: []f32, by: f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(deep)) { deep[i] *= by; }
+}
+
+// The sand's surface and its depth on the land's grid.
+kernel sand_to_land(
+    g: *const Grid,
+    s: *const Sand,
+    base: []const f32,
+    deep: []const f32,
+    height: []f32,
+    sand: []f32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= g.w * g.h) { return; }
+    let p = place_of(g, i) - s.middle;
+    let a = dot(p, s.along) * (1.0 / s.cell) + f32(s.n) * 0.5 - 0.5;
+    let c = (p.y * s.along.x - p.x * s.along.y) * (1.0 / s.cell) + f32(s.m) * 0.5 - 0.5;
+    let d = max(sand_smooth(s.n, s.m, deep, a, c), 0.0);
+    sand[i] = d;
+    height[i] = sand_smooth(s.n, s.m, base, a, c) + d;
+}
