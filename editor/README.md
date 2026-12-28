@@ -319,6 +319,13 @@ Ctrl+S, closing the window, opening another model, Play or quitting.
 - Under **Edit**: Connect (J: cut a face between two points), Rip (V: tear apart, the side at the mouse
   follows it), Dissolve (Ctrl+X: take out, no hole), Merge Close (Shift+M), Subdivide, Triangles (Ctrl+T), Quads
   (Alt+J), Flip (Alt+N), Face Outward (Shift+N). Fill (F) also bridges two borders with different numbers of edges.
+- **Unwrap** (U, or on the right) lays faces out flat, side by side in one picture, all at the same scale, so
+  that every spot has its own place in it. **Mark Seam** says where it is cut: along the selected edges, or
+  around the selected faces. Seams are red and are saved. What cannot lie flat between its seams is cut further,
+  and the line below says so. **Automatic Unwrap** cuts where the model bends most, whatever its seams; **Seams
+  from Texture** then marks where that was, to change it. While faces are what is selected, only those are
+  unwrapped; else the whole object, or all selected objects in one picture. **Show Checker** puts numbered-size
+  fields in place of the textures, in this window only: even squares lie well.
 - Under **Whole Model**: what lies at 0, 0, 0, where the scene turns the model around. Copies that are in a
   scene already move by as much.
 - On the right: the last tool's amount (change it and the tool runs again), smooth and hard edges,
