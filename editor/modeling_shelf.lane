@@ -28,13 +28,6 @@ const EVERYTHING: []const u8 = "Library";
 
 const BALL_THREADS: u32 = 6;
 
-// One thread's part of the pictures: every sixth.
-struct BallShare
-{
-    of: *Library,
-    first: u32,
-}
-
 struct Library
 {
     looks: *matter.Looks,   // null until the shelf is first shown
@@ -43,10 +36,11 @@ struct Library
     width: u32,
     height: u32,
     threads: [6]cpu.Thread,
-    shares: [6]BallShare,
     running: bool,
-    done: u32,              // how many threads are (atomic)
-    texture: u32,           // 0: no pictures yet
+    wanted: bool,           // they are to be made, whether or not the shelf is shown
+    next: u32,              // the next one to draw (atomic)
+    done: [20]u32,          // how many of each row are (atomic)
+    rows: [20]u32,          // each row's texture; 0: not there yet
     group: []const u8,
     text: [48]u8,
     text_len: u32,
@@ -56,13 +50,14 @@ struct Library
 
 fn default_library() -> Library { return { group = EVERYTHING, tall = 200.0, .. }; }
 
-fn draw_balls(share: *BallShare)
+// Draws pictures, the next that nobody has begun, until there are none.
+fn draw_balls(l: *Library)
 {
-    let l = share.of;
     var arena = mem.arena_reserve(1 << 28);
-    var i = share.first;
-    while (i < l.looks.count)
+    while (true)
     {
+        let i = cpu.atomic_add(&l.next, 1, .relaxed);
+        if (i >= l.looks.count) { break; }
         arena.used = 0;
         let look = &l.looks.items[i];
         let rec = pg.find(l.registry, look.recipe);
@@ -72,13 +67,12 @@ fn draw_balls(share: *BallShare)
         {
             matter.preview_ball(&arena, rec, look, l.pixels, l.width, x, y, BALL);
         }
-        i += BALL_THREADS;
+        cpu.atomic_add(&l.done[i / BALLS_ACROSS], 1, .acq_rel);
     }
     mem.arena_release(&arena);
-    cpu.atomic_add(&l.done, 1, .acq_rel);
 }
 
-// The library read, and its pictures begun, the first time; taken once they are made.
+// The library read, and its pictures begun, the first time; each row taken once it is made.
 fn ready_library(ed: *Editor, r: *render.Renderer)
 {
     let l = &ed.model.library;
@@ -92,28 +86,35 @@ fn ready_library(ed: *Editor, r: *render.Renderer)
         l.width = BALLS_ACROSS * BALL;
         l.height = max((l.looks.count + BALLS_ACROSS - 1) / BALLS_ACROSS, u32(1)) * BALL;
         l.pixels = mem.alloc(&arena, u32, u64(l.width) * u64(l.height));
-        for (i in 0..BALL_THREADS)
-        {
-            l.shares[i] = { of = l, first = i };
-            l.threads[i] = cpu.spawn(&arena, draw_balls, &l.shares[i]);
-        }
+        for (i in 0..BALL_THREADS) { l.threads[i] = cpu.spawn(&arena, draw_balls, l); }
         l.running = true;
     }
-    if (!l.running || cpu.atomic_load(&l.done, .acquire) < BALL_THREADS) { return; }
+    if (!l.running) { return; }
+    let row_texels = u64(l.width) * u64(BALL);
+    var missing = false;
+    for (k in 0..l.height / BALL)
+    {
+        if (l.rows[k] != 0) { continue; }
+        missing = true;
+        let first = k * BALLS_ACROSS;
+        let all = min(l.looks.count - min(first, l.looks.count), BALLS_ACROSS);
+        if (cpu.atomic_load(&l.done[k], .acquire) < all) { continue; }
+        let bytes = slice(ptr_cast(u8, &l.pixels[u64(k) * row_texels]), row_texels * 4);
+        let (image, ok) = draw2d.create_texture(&r.canvas, l.width, BALL, .rgba8_srgb, bytes);
+        if (!ok) { l.running = false; return; }
+        l.rows[k] = gpu.texture(image);
+        return;   // (one a frame)
+    }
+    if (missing) { return; }
     for (i in 0..BALL_THREADS) { cpu.join(l.threads[i]); }
     l.running = false;
-    let bytes = slice(ptr_cast(u8, &l.pixels[0]), len(l.pixels) * 4);
-    let (image, ok) = draw2d.create_texture(&r.canvas, l.width, l.height, .rgba8_srgb, bytes);
-    if (ok) { l.texture = gpu.texture(image); }
 }
 
 fn ball_uv(l: *const Library, i: u32) -> f32x4
 {
     let w = f32(BALL) / f32(l.width);
-    let h = f32(BALL) / f32(l.height);
     let x = f32(i % BALLS_ACROSS) * w;
-    let y = f32(i / BALLS_ACROSS) * h;
-    return f32x4(x, y, x + w, y + h);
+    return f32x4(x, 0.0, x + w, 1.0);
 }
 
 // A .lproc of `text` in assets/materials called `name`, or "name 2" ... `share`: one there that
@@ -234,6 +235,77 @@ fn take_material(ed: *Editor, path: []const u8)
     layers_changed(ed, p);
 }
 
+// The library's looks in `group` (EVERYTHING: all), or those `find` finds, after what is there
+// already (`first`: nothing). (the one clicked or NONE, whether there is any)
+fn look_tiles(
+    gui: *ui.Context,
+    l: *const Library,
+    group: []const u8,
+    find: []const u8,
+    first: bool,
+) -> (u32, bool)
+{
+    var picked = assetdb.NONE;
+    var none = first;
+    ui.push_id(gui, "library");
+    for (i in 0..l.looks.count)
+    {
+        let look = &l.looks.items[i];
+        let here = str.equal(group, EVERYTHING) || str.equal(group, look.group);
+        let found = ui.contains_text(look.name, find) || ui.contains_text(look.group, find);
+        if (!select(len(find) > 0, found, here)) { continue; }
+        if (!none) { flow(gui, TILE_W); }
+        none = false;
+        ui.push_id_u32(gui, i);
+        let row = l.rows[i / BALLS_ACROSS];
+        if (ui.image_tile(gui, "##look", row, ball_uv(l, i), TILE_W, look.name, look.group, false))
+        {
+            picked = i;
+        }
+        ui.tooltip(gui, "From the library: a copy goes into your project, to adjust");
+        ui.pop_id(gui);
+    }
+    ui.pop_id(gui);
+    return (picked, !none);
+}
+
+const PICKER: []const u8 = "##library_look";
+
+// Content's New, Material, From Library: a pop-up of the library. The picked one is made in the
+// folder shown.
+fn draw_library_picker(a: *Assets, gui: *ui.Context, act: *AssetsAction)
+{
+    let l = a.library;
+    if (l == null) { return; }
+    if (a.library_asked)
+    {
+        a.library_asked = false;
+        l.wanted = true;
+        a.library_text_len = 0;
+        ui.open_popup_at_mouse(gui, PICKER);
+    }
+    if (!ui.begin_popup_wide(gui, PICKER, 620.0)) { return; }
+    defer ui.end_popup(gui);
+    ui.icon(gui, .search);
+    ui.same_line(gui);
+    ui.input_text(gui, "##find_look", a.library_text[..], &a.library_text_len);
+    ui.begin_region(gui, &a.library_list, "##looks", 0.0, 380.0);
+    defer ui.end_region(gui, &a.library_list);
+    if (l.looks == null) { return; }
+    let find = a.library_text[0..u64(a.library_text_len)];
+    let (i, some) = look_tiles(gui, l, EVERYTHING, find, true);
+    if (!some) { ui.label_dim(gui, "Nothing of that name"); }
+    if (i == assetdb.NONE) { return; }
+    gui.popup = 0;
+    var text: [4096]u8 = undefined;
+    let says = look_text(l, i, text[..]);
+    if (len(says) == 0) { return; }
+    make_file(a, act, l.looks.items[i].name, ".lproc", says);
+    // (its sliders are shown; renamed now, it would have baked under both names)
+    if (a.naming != assetdb.NONE) { act.view = a.naming; }
+    a.naming = assetdb.NONE;
+}
+
 fn take_look(ed: *Editor, i: u32)
 {
     let l = &ed.model.library;
@@ -326,26 +398,9 @@ fn draw_shelf(ed: *Editor, gui: *ui.Context, wide: f32, tall: f32)
         }
     }
     if (len(find) == 0 && str.equal(l.group, IN_PROJECT)) { return; }
-    ui.push_id(gui, "library");
-    for (i in 0..l.looks.count)
-    {
-        let look = &l.looks.items[i];
-        let here = str.equal(l.group, EVERYTHING) || str.equal(l.group, look.group);
-        let found = ui.contains_text(look.name, find) || ui.contains_text(look.group, find);
-        if (!select(len(find) > 0, found, here)) { continue; }
-        if (!first) { flow(gui, TILE_W); }
-        first = false;
-        ui.push_id_u32(gui, i);
-        let uv = ball_uv(l, i);
-        if (ui.image_tile(gui, "##look", l.texture, uv, TILE_W, look.name, look.group, false))
-        {
-            take_look(ed, i);
-        }
-        ui.tooltip(gui, "From the library: a copy goes into your project, to adjust");
-        ui.pop_id(gui);
-    }
-    ui.pop_id(gui);
-    if (first) { ui.label_dim(gui, "Nothing of that name"); }
+    let (picked, some) = look_tiles(gui, l, l.group, find, first);
+    if (picked != assetdb.NONE) { take_look(ed, picked); }
+    if (!some) { ui.label_dim(gui, "Nothing of that name"); }
 }
 
 // What is in hand: its picture and name, and whether it is one's own to change.
