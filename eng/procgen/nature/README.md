@@ -59,4 +59,7 @@ The presets and their looks lie in the file of their group; pictures of petals, 
 
 - **"Detail: Closeness"** (`close`): 0.2 is for a plant in a scene, 0.6 for one beside the path, 1 for a picture that it fills
   (10 to 30 times the triangles). Far stems and blades are drawn wider than they are, or they would vanish between the pixels.
+- A spray of leaves is a flat card far off and a bent net (`fl_spray`) from closeness 0.35 on: then its leaves stand at depths of
+  their own. A narrow card (`leaf_wide` 0.4 to 0.7) reads as a twig from afar, a square one as one big leaf.
+- A hedge is a `bush` with "Shape: Length of a hedge": twigs and stems grow in number with it.
 - Several plants of a kind stand in one mesh ("Shape: Plants"): scatter clumps, not single stems.
