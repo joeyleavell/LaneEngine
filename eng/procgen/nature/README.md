@@ -48,3 +48,15 @@ what the file is about (`oak_`, `cliff_`).
 - **Budgets**, closest view: pebble 50 to 200 triangles, boulder 1,500 to 5,000, cliff piece 5,000 to 20,000, flower or fern 50 to 400,
   bush 500 to 2,000 and leaves, tree 3,000 to 10,000 of wood and at most 8,192 leaf cards.
 - A mesh in under half a second, so that a slider can be dragged.
+
+## Flora
+
+Recipes: `flower`, `grass_tuft`, `fern`, `bush` (also hedges and trimmed forms), `climber` (over ground, walls, trunks, wires),
+`crop`, `cactus`, `rosette`, the mushrooms, litter and water plants. `flora_build.lane` has what they are made of: chance
+(`FlRng`), bending stems (`fl_grow`, `fl_tube`), petals and blades (`fl_sheet`), turned bodies (`fl_turn`), leaf cards (`fl_card`).
+The presets and their looks lie in the file of their group; pictures of petals, blades, disks, caps, skins and scales are the
+`flora_...` recipes of `flora_pictures*.lane`, and `flora_leaf_looks.lane` has pictures with one leaf to a cell.
+
+- **"Detail: Closeness"** (`close`): 0.2 is for a plant in a scene, 0.6 for one beside the path, 1 for a picture that it fills
+  (10 to 30 times the triangles). Far stems and blades are drawn wider than they are, or they would vanish between the pixels.
+- Several plants of a kind stand in one mesh ("Shape: Plants"): scatter clumps, not single stems.
