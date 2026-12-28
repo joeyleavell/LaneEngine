@@ -286,8 +286,10 @@ in the scene too. **Starting Shape**, on the right until the first change, makes
 Ctrl+S, closing the window, opening another model, Play or quitting.
 
 - The bar: save, undo and redo (the window's own steps, not the scene's), **Points / Edges / Faces**
-  (1, 2, 3), **See Through** (Alt+Z), **Wireframe** (Shift+Z: every edge and no faces), **Snap** (Shift+Tab; Ctrl held switches it for one drag, here and in the scene view), **Along Face** (N), **View** (a menu, also at the mouse with `` ` `` above Tab),
+  (1, 2, 3), **See Through** (Alt+Z), **Snap** (Shift+Tab; Ctrl held switches it for one drag, here and in the scene view), **Along Face** (N), **View** (a menu, also at the mouse with `` ` `` above Tab),
   **Fly** (Shift+F: how the right button moves the camera), **Place** (in the scene).
+- The picker at the top right of the view says how it draws the model: **Materials**, **Checker** (squares in place
+  of the textures) or **Wireframe** (Shift+Z: every edge and no faces). Nothing else changes it.
 - The keys are Blender's. **G / R / S** move, turn and scale with the mouse, no button held: X, Y or Z
   keeps to an axis (again: the face's own), Shift+X, Y or Z to the other two, Ctrl goes in steps. A
   click or Enter keeps it, a right click or Esc puts it back.
@@ -324,9 +326,8 @@ Ctrl+S, closing the window, opening another model, Play or quitting.
   around the selected faces. Seams are red and are saved. What cannot lie flat between its seams is cut further,
   and the line below says so. **Automatic Unwrap** cuts where the model bends most, whatever its seams; **Seams
   from Texture** then marks where that was, to change it. While faces are what is selected, only those are
-  unwrapped; else the whole object, or all selected objects in one picture. **Show Checker** puts numbered-size
-  fields in place of the materials, in this window only: even squares lie well. **Hide Checker**, over the view, or
-  picking a material shows the materials again.
+  unwrapped; else the whole object, or all selected objects in one picture. The view's
+  **Checker** mode shows how it lies: even squares lie well.
 - The **UV pane** (Shift+U, or under Unwrap) shows the pieces in their picture, over the texture or the checker. It
   splits the view; drag it by its title to another side, or its edge to size it. What is selected there is
   selected on the model, and the other way round. Click a piece, Shift+click for more, or drag a box; drag a piece to
