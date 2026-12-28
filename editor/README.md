@@ -291,6 +291,10 @@ Ctrl+S, closing the window, opening another model, Play or quitting.
 - The keys are Blender's. **G / R / S** move, turn and scale with the mouse, no button held: X, Y or Z
   keeps to an axis (again: the face's own), Shift+X, Y or Z to the other two, Ctrl goes in steps. A
   click or Enter keeps it, a right click or Esc puts it back.
+- A number typed meanwhile is the exact amount, in place of the mouse's: meters for a move (along X until
+  an axis is chosen), degrees for a turn, times for a scale. So G X 2 Enter moves by 2 m along X. - turns
+  it the other way (not for a scale), Backspace takes a digit off; without any, the mouse has it again. The
+  tools below take one too: Extrude, Inset and Bevel in meters, a sliding Loop Cut from 0 to 1.
 - The tools on the left follow the mouse the same way, from the key or the button: Extrude (E),
   Inset (I), Bevel (Ctrl+B), Loop Cut (Ctrl+R: point at an edge, click, slide, click). Also Fill or
   Join (F), Merge (M), Delete (X), Paint (P), Select without handles (W). A tool is dim until
