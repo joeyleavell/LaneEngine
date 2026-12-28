@@ -1,0 +1,887 @@
+// The pictures the Modeling window paints on (eng.model has the texels, modeling_brush.lane the
+// brush). An object is set up for painting once: it is laid out flat in a picture of its own, that
+// starts with what it looked like. A picture is a material of the model, in the folder beside it:
+//
+//   box_materials/painted.lmat             what its faces have
+//   box_materials/painted_color.png        what is drawn; _normal and _surface where it has them
+//   box_materials/painted.lpaint           what it began with and the paint over that, apart
+//
+// They are written with the model. Until then, and while the model is open, the view draws them
+// from memory.
+
+import std.cpu;
+import std.fmt;
+import std.fs;
+import std.gpu;
+import std.mem;
+import std.str;
+import eng.asset.image;
+import eng.assetdb;
+import eng.model;
+import eng.project;
+import eng.render;
+import eng.render.data;
+import eng.tooling;
+
+const PAINTINGS: u32 = 8;              // of a model
+const MOST_SIDE: u32 = 2048;
+const HALVES: u32 = 12;                // of a picture of that size, itself with them
+const SLOT_TEXELS: u64 = u64(MOST_SIDE) * u64(MOST_SIDE) * 4 / 3 + 1024;
+const PAINT_MAGIC: u32 = 0x544E504C;   // "LPNT"
+
+struct Painting
+{
+    on: bool,
+    material: u32,           // what its faces say: 1 + its place in the model's materials
+    arena: mem.Arena,
+    picture: model.Picture,
+    halves: [12][]u32,       // of what it shows; the first is that
+    normal: []u32,           // empty: it has none
+    surface: []u32,
+    roughness: f32,          // without a surface map
+    metalness: f32,
+    base_file: []const u8,   // what it began with, as a PNG
+    kept: bool,              // the files that no stroke changes are written
+    changed: bool,           // the others are older than it
+    // where faces lie in it, for the model as it was at `mapped`
+    map: model.PictureMap,
+    map_arena: mem.Arena,
+    mapped: u32,
+    stroke: model.Ink,   // the one in hand
+    touched: model.Texels,
+    // on the GPU
+    stale: model.Texels,
+    bump_stale: bool,
+    image: gpu.Image,
+    bump: gpu.Image,
+    image_side: u32,     // 0: none yet
+    bump_side: u32,
+    image_empty: bool,   // nothing was sent to it since it was made
+    bump_empty: bool,
+    sent: bool,          // what this painting shows is in it
+}
+
+struct PictureUpload
+{
+    ready: bool,
+    failed: bool,
+    room: gpu.Buffer,   // SLOT_TEXELS for each frame
+    cmds: [4]gpu.CommandBuffer,
+}
+
+fn painting_of(s: *Modeling, material: u32) -> *Painting
+{
+    for (i in 0..PAINTINGS)
+    {
+        let p = &s.painter.list[i];
+        if (p.on && material > 0 && p.material == material) { return p; }
+    }
+    return null;
+}
+
+// Another number each time the model's shape may have changed.
+fn shape_stamp(s: *const Modeling) -> u32
+{
+    return select(s.dirty, s.version + 1, s.version) + 1;
+}
+
+// Where the model's faces lie in the painting now.
+fn picture_map(s: *Modeling, p: *Painting) -> *const model.PictureMap
+{
+    let now = shape_stamp(s);
+    if (p.mapped == now) { return &p.map; }
+    p.mapped = now;
+    p.map_arena.used = 0;
+    let list = mem.alloc(&p.map_arena, *model.Mesh, u64(object_count(s)));
+    for (i in 0..object_count(s))
+    {
+        list[i] = &s.shelves[s.shelf].list[i].mesh;
+        if (i == s.active) { list[i] = &s.now.mesh; }
+    }
+    p.map = model.map_picture(&p.map_arena, &s.temp, list, p.material, p.picture.size);
+    return &p.map;
+}
+
+// How many of the active object's faces cannot be painted: no picture has a place for them.
+fn unpainted_faces(s: *Modeling) -> u32
+{
+    let q = &s.painter;
+    let now = shape_stamp(s) + s.active * 65536;
+    if (q.counted == now) { return q.missing; }
+    q.counted = now;
+    q.missing = 0;
+    let m = &s.now.mesh;
+    for (f in 0..m.face_count)
+    {
+        if (painting_of(s, m.faces[f].material) == null || !in_square(m, f)) { q.missing += 1; }
+    }
+    return q.missing;
+}
+
+fn in_square(m: *const model.Mesh, f: u32) -> bool
+{
+    let k = m.faces[f];
+    if (!k.own) { return false; }
+    for (c in k.first..k.first + k.count)
+    {
+        let uv = model.uv_of_corner(m, f, c);
+        if (min(uv.x, uv.y) < -0.001 || max(uv.x, uv.y) > 1.001) { return false; }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Setting up
+
+// An image file of the project, or nothing.
+fn read_image(
+    ed: *Editor,
+    temp: *mem.Arena,
+    pool: *cpu.Pool,
+    path: []const u8,
+) -> (image.Image, bool)
+{
+    var none = image.Image{ .. };
+    if (len(path) == 0) { return (none, false); }
+    var full: [1040]u8 = undefined;
+    let (bytes, err) = fs.read_file(temp, full[0..resolve(ed.assets, path, full[..])]);
+    if (err != .ok) { return (none, false); }
+    let (img, e) = image.decode(temp, pool, bytes);
+    return (img, e == .ok && img.width > 0 && img.height > 0);
+}
+
+fn read_levels(
+    ed: *Editor,
+    temp: *mem.Arena,
+    pool: *cpu.Pool,
+    m: *const assetdb.Lmat,
+    slot: assetdb.Slot,
+    missed: *bool,
+) -> model.Levels
+{
+    let path = assetdb.texture_of(m, slot);
+    if (len(path) == 0) { return { .. }; }
+    let (img, ok) = read_image(ed, temp, pool, path);
+    if (!ok) { slice(missed, 1)[0] = true; return { .. }; }
+    return model.levels_of(temp, img.texels, u32x2(img.width, img.height));
+}
+
+// What material `i` of the model (from 1) makes of a face.
+fn look_before(
+    ed: *Editor,
+    temp: *mem.Arena,
+    pool: *cpu.Pool,
+    i: u32,
+    out: *model.Before,
+    missed: *bool,
+)
+{
+    let s = ed.model;
+    let p = painting_of(s, i);
+    if (p != null)
+    {
+        let side = u32x2(p.picture.size);
+        out.color_map = model.levels_of(temp, p.picture.shown, side);
+        out.roughness = p.roughness;
+        out.metalness = p.metalness;
+        if (len(p.normal) > 0) { out.normal_map = model.levels_of(temp, p.normal, side); }
+        if (len(p.surface) > 0) { out.surface_map = model.levels_of(temp, p.surface, side); }
+        return;
+    }
+    let m = assetdb.new_lmat(temp);
+    var full: [1040]u8 = undefined;
+    let path = model.material_path(&s.materials, i - 1);
+    let (ok, _) = assetdb.load_lmat(temp, full[0..resolve(ed.assets, path, full[..])], m);
+    if (!ok) { slice(missed, 1)[0] = true; return; }
+    out.color = m.base_color.xyz;
+    out.roughness = m.roughness;
+    out.metalness = m.metalness;
+    out.bump = m.normal_scale;
+    let c = cos(m.rotation);
+    let n = sin(m.rotation);
+    out.across = f32x2(c, n) * m.uv_scale.x;
+    out.down = f32x2(-n, c) * m.uv_scale.y;
+    out.shift = m.uv_offset;
+    out.color_map = read_levels(ed, temp, pool, m, .base_color, missed);
+    out.normal_map = read_levels(ed, temp, pool, m, .normal, missed);
+    out.surface_map = read_levels(ed, temp, pool, m, .metal_rough, missed);
+}
+
+// The active object in a picture of its own, `side` texels wide, that looks as it does now.
+fn set_up_painting(ed: *Editor, pool: *cpu.Pool)
+{
+    let s = ed.model;
+    let q = &s.painter;
+    if (!objects_free(s) || s.now.mesh.face_count == 0) { return; }
+    let side = u32(512) << min(q.side, 2);
+    s.temp.used = 0;
+    let temp = &s.temp;
+
+    // Its looks, by material.
+    let looks = mem.alloc(temp, *model.Before, u64(model.MAX_MATERIALS) + 1);
+    var used: [33]bool = undefined;
+    for (i in 0..u64(33)) { used[i] = false; }
+    let m = &s.now.mesh;
+    for (f in 0..m.face_count) { used[min(m.faces[f].material, 32)] = true; }
+    var missed = false;
+    var bumps = false;
+    var surfaces = false;
+    var first = model.NONE;
+    for (i in u32(0)..33)
+    {
+        looks[i] = &mem.alloc(temp, model.Before, 1)[0];
+        slice(looks[i], 1)[0] = model.plain_before(m.roughness, m.metalness);
+        if (!used[i]) { continue; }
+        if (i > 0) { look_before(ed, temp, pool, i, looks[i], &missed); }
+        if (first == model.NONE) { first = i; }
+        let k = looks[i];
+        bumps = bumps || k.normal_map.count > 0;
+        surfaces = surfaces
+            || k.surface_map.count > 0
+            || abs(k.roughness - looks[first].roughness) > 0.004
+            || abs(k.metalness - looks[first].metalness) > 0.004;
+    }
+
+    // A place for it.
+    var p: *Painting = null;
+    for (i in 0..PAINTINGS)
+    {
+        if (p == null && !q.list[i].on) { p = &q.list[i]; }
+    }
+    var name: [1040]u8 = undefined;
+    let path = painting_name(ed, name[..]);
+    if (p == null || len(path) == 0)
+    {
+        say(ed, "No more than 8 pictures can be painted on in one model");
+        return;
+    }
+    let material = model.add_material(&s.materials, path);
+    if (material == 0) { say(ed, "A model has no more than 32 materials"); return; }
+
+    // Laid out, unless it is already with no face over another.
+    var was = model.copy(temp, m, 0, 0, 0);
+    model.lay_uvs(temp, &was);
+    var now = model.copy(temp, m, 0, 0, 0);
+    var lies = true;
+    for (f in 0..now.face_count)
+    {
+        lies = lies && in_square(&now, f);
+        now.faces[f].material = material;
+        now.faces[f].color = 0xFFFFFF;
+    }
+    start_arena(&p.arena);
+    start_arena(&p.map_arena);
+    p.mapped = 0;
+    let list: [1]*model.Mesh = [&now];
+    if (lies)
+    {
+        p.map = model.map_picture(&p.map_arena, temp, list[..], material, side);
+        lies = p.map.shared * 100 <= p.map.used;
+    }
+    if (!lies)
+    {
+        let r = model.unwrap(temp, list[..], true, now.seam_count == 0);
+        if (r.pieces == 0) { say(ed, "Its faces have no area to paint on"); return; }
+        p.map_arena.used = 0;
+        p.map = model.map_picture(&p.map_arena, temp, list[..], material, side);
+    }
+
+    // What it looked like, there.
+    start_painting(p, material, side);
+    let texels = u64(side) * u64(side);
+    if (bumps)
+    {
+        p.normal = mem.alloc(&p.arena, u32, texels);
+        for (i in 0..texels) { p.normal[i] = 0xFFFF8080; }
+    }
+    if (surfaces)
+    {
+        p.surface = mem.alloc(&p.arena, u32, texels);
+        for (i in 0..texels) { p.surface[i] = 0xFF00CCFF; }
+    }
+    p.roughness = looks[first].roughness;
+    p.metalness = looks[first].metalness;
+    let before: [1]*model.Mesh = [&was];
+    model.bake_before(temp, &p.map, before[..], looks, p.picture.base, p.normal, p.surface);
+    show_painting(p);
+    p.changed = true;
+    p.bump_stale = bumps;
+    edit_with(ed, &now);
+    say(
+        ed,
+        select(
+            missed,
+            "Ready to paint. A texture it had could not be read: only its color is kept",
+            "Ready to paint: drag on the model",
+        ),
+    );
+}
+
+fn start_arena(a: *mem.Arena)
+{
+    if (a.base == null) { slice(a, 1)[0] = mem.arena_reserve(u64(1) << 30); }
+    a.used = 0;
+}
+
+fn start_painting(p: *Painting, material: u32, side: u32)
+{
+    p.on = true;
+    p.material = material;
+    p.picture = model.new_picture(&p.arena, side);
+    p.normal = p.picture.base[0..0];
+    p.surface = p.picture.base[0..0];
+    p.base_file = "";
+    p.kept = false;
+    p.changed = false;
+    p.mapped = 0;
+    p.sent = false;
+    p.stroke = { .. };
+    p.touched = { .. };
+    p.halves[0] = p.picture.shown;
+    for (i in u32(1)..HALVES)
+    {
+        let wide = u64(max(side >> i, 1));
+        p.halves[i] = mem.alloc(&p.arena, u32, wide * wide);
+    }
+}
+
+fn show_painting(p: *Painting)
+{
+    model.show_all_texels(&p.picture);
+    p.stale = { lo = u32x2(0), hi = u32x2(p.picture.size) };
+}
+
+// The folder of what belongs to the model alone.
+fn painting_folder(s: *const Modeling, b: *str.Builder)
+{
+    let path = model_path(s);
+    str.append(b, path[0..len(path) - 7]);   // without .lmodel
+    str.append(b, "_materials/");
+}
+
+// A name for another painting, that neither a file has nor one that is only in memory.
+fn painting_name(ed: *Editor, out: []u8) -> []const u8
+{
+    let s = ed.model;
+    var full: [1040]u8 = undefined;
+    for (n in u32(1)..1000)
+    {
+        var b = str.Builder{ buf = out, .. };
+        painting_folder(s, &b);
+        str.append(&b, "painted");
+        if (n > 1) { str.append(&b, f"_{n}"); }
+        str.append(&b, ".lmat");
+        let path = str.text(&b);
+        if (project.exists(full[0..resolve(ed.assets, path, full[..])])) { continue; }
+        var taken = false;
+        for (i in 0..s.materials.count)
+        {
+            taken = taken || project.same_path(model.material_path(&s.materials, i), path);
+        }
+        if (!taken) { return path; }
+    }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// Its files
+
+// `path` without .lmat and with `end`.
+fn beside_lmat(path: []const u8, end: []const u8, out: []u8) -> []const u8
+{
+    var b = str.Builder{ buf = out, .. };
+    str.append(&b, path[0..len(path) - 5]);
+    str.append(&b, end);
+    return str.text(&b);
+}
+
+// Written whole or not at all.
+fn write_beside(ed: *Editor, path: []const u8, end: []const u8, bytes: []const u8) -> bool
+{
+    var rel: [1040]u8 = undefined;
+    var full: [1040]u8 = undefined;
+    var part: [1060]u8 = undefined;
+    let to = full[0..resolve(ed.assets, beside_lmat(path, end, rel[..]), full[..])];
+    var b = str.Builder{ buf = part[..], .. };
+    str.append(&b, to);
+    str.append(&b, ".partial");
+    return fs.write_file(str.text(&b), bytes) == .ok && project.replace_file(str.text(&b), to);
+}
+
+// The paintings that faces have and that changed: before the model's file, which names them.
+fn save_paintings(ed: *Editor) -> bool
+{
+    let s = ed.model;
+    var used: [33]bool = undefined;
+    for (i in 0..u64(33)) { used[i] = false; }
+    for (i in 0..object_count(s))
+    {
+        let m = mesh_of(s, i);
+        for (f in 0..m.face_count) { used[min(m.faces[f].material, 32)] = true; }
+    }
+    for (i in 0..PAINTINGS)
+    {
+        let p = &s.painter.list[i];
+        if (!p.on || !p.changed || !used[min(p.material, 32)]) { continue; }
+        s.temp.used = 0;
+        if (!save_painting(ed, p, &s.temp)) { return false; }
+        p.changed = false;
+    }
+    return true;
+}
+
+fn save_painting(ed: *Editor, p: *Painting, temp: *mem.Arena) -> bool
+{
+    let path = model.material_path(&ed.model.materials, p.material - 1);
+    let side = p.picture.size;
+    var full: [1040]u8 = undefined;
+    if (!p.kept)
+    {
+        project.make_folders(project.parent_of(full[0..resolve(ed.assets, path, full[..])]));
+        let png = tooling.encode_png_small(temp, p.picture.base, side, side, false);
+        let kept = mem.alloc(&p.arena, u8, len(png));
+        for (i in 0..len(png)) { kept[i] = png[i]; }
+        p.base_file = kept;
+    }
+    let shown = tooling.encode_png_small(temp, p.picture.shown, side, side, false);
+    if (!write_beside(ed, path, "_color.png", shown)) { return false; }
+    let ink = tooling.encode_png_small(temp, p.picture.ink, side, side, true);
+    var b = str.builder(temp, len(ink) + len(p.base_file) + 64);
+    put_word(&b, PAINT_MAGIC);
+    put_word(&b, 1);   // version
+    put_word(&b, side);
+    put_word(&b, 2);   // images: what it began with, then the paint
+    put_word(&b, trunc(u32, len(p.base_file)));
+    str.append(&b, p.base_file);
+    put_word(&b, trunc(u32, len(ink)));
+    str.append(&b, ink);
+    if (!write_beside(ed, path, ".lpaint", str.text(&b))) { return false; }
+    if (p.kept) { return true; }
+
+    let l = assetdb.new_lmat(temp);
+    var rel: [1040]u8 = undefined;
+    assetdb.set_texture(l, .base_color, beside_lmat(path, "_color.png", rel[..]));
+    l.roughness = p.roughness;
+    l.metalness = p.metalness;
+    if (len(p.normal) > 0)
+    {
+        let png = tooling.encode_png_small(temp, p.normal, side, side, false);
+        if (!write_beside(ed, path, "_normal.png", png)) { return false; }
+        assetdb.set_texture(l, .normal, beside_lmat(path, "_normal.png", rel[..]));
+    }
+    if (len(p.surface) > 0)
+    {
+        let png = tooling.encode_png_small(temp, p.surface, side, side, false);
+        if (!write_beside(ed, path, "_surface.png", png)) { return false; }
+        assetdb.set_texture(l, .metal_rough, beside_lmat(path, "_surface.png", rel[..]));
+        l.roughness = 1.0;
+        l.metalness = 1.0;
+    }
+    if (!assetdb.save_lmat(temp, full[0..resolve(ed.assets, path, full[..])], l)) { return false; }
+    p.kept = true;
+    assetdb.rescan(ed.assets.db);
+    return true;
+}
+
+fn put_word(b: *str.Builder, v: u32)
+{
+    for (i in u32(0)..4) { str.append_byte(b, trunc(u8, v >> (i * 8))); }
+}
+
+fn word_at(bytes: []const u8, at: u64) -> u32
+{
+    if (at + 4 > len(bytes)) { return 0; }
+    return u32(bytes[at])
+        | (u32(bytes[at + 1]) << 8)
+        | (u32(bytes[at + 2]) << 16)
+        | (u32(bytes[at + 3]) << 24);
+}
+
+// The paintings that the open model's faces have, from their files, where they are not open yet.
+fn open_paintings(ed: *Editor, pool: *cpu.Pool)
+{
+    let s = ed.model;
+    if (!s.open) { return; }
+    var folder: [1040]u8 = undefined;
+    var b = str.Builder{ buf = folder[..], .. };
+    painting_folder(s, &b);
+    let mine = str.text(&b);
+    s.painter.counted = 0;
+    for (i in 0..object_count(s))
+    {
+        let m = mesh_of(s, i);
+        for (f in 0..m.face_count)
+        {
+            let k = m.faces[f].material;
+            if (k == 0 || painting_of(s, k) != null) { continue; }
+            if (f > 0 && m.faces[f - 1].material == k) { continue; }   // (it was tried)
+            let path = model.material_path(&s.materials, k - 1);
+            if (!str.starts_with(path, mine)) { continue; }
+            s.temp.used = 0;
+            open_painting(ed, pool, k, path);
+        }
+    }
+}
+
+fn open_painting(ed: *Editor, pool: *cpu.Pool, material: u32, path: []const u8) -> bool
+{
+    let s = ed.model;
+    let temp = &s.temp;
+    var rel: [1040]u8 = undefined;
+    var full: [1040]u8 = undefined;
+    let file = beside_lmat(path, ".lpaint", rel[..]);
+    let (bytes, err) = fs.read_file(temp, full[0..resolve(ed.assets, file, full[..])]);
+    if (err != .ok || word_at(bytes, 0) != PAINT_MAGIC || word_at(bytes, 4) != 1) { return false; }
+    let side = word_at(bytes, 8);
+    if ((side != 512 && side != 1024 && side != 2048) || word_at(bytes, 12) != 2) { return false; }
+    let base_len = u64(word_at(bytes, 16));
+    if (20 + base_len + 4 > len(bytes)) { return false; }
+    let ink_len = u64(word_at(bytes, 20 + base_len));
+    if (24 + base_len + ink_len > len(bytes)) { return false; }
+    let base_png = bytes[20..20 + base_len];
+    let (base, e0) = image.decode(temp, pool, base_png);
+    let (ink, e1) = image.decode(temp, pool, bytes[24 + base_len..24 + base_len + ink_len]);
+    if (e0 != .ok || e1 != .ok) { return false; }
+    if (base.width != side || base.height != side || ink.width != side || ink.height != side)
+    {
+        return false;
+    }
+    var p: *Painting = null;
+    for (i in 0..PAINTINGS)
+    {
+        if (p == null && !s.painter.list[i].on) { p = &s.painter.list[i]; }
+    }
+    if (p == null) { return false; }
+    start_arena(&p.arena);
+    start_arena(&p.map_arena);
+    start_painting(p, material, side);
+    let n = u64(side) * u64(side);
+    for (i in 0..n)
+    {
+        p.picture.base[i] = base.texels[i] | 0xFF000000;
+        p.picture.ink[i] = ink.texels[i];
+    }
+    show_painting(p);
+    let kept = mem.alloc(&p.arena, u8, base_len);
+    for (i in 0..base_len) { kept[i] = base_png[i]; }
+    p.base_file = kept;
+    p.kept = true;
+    // Somebody changed the picture elsewhere since: that is what it begins with now.
+    let (shown, ok) = read_image(ed, temp, pool, beside_lmat(path, "_color.png", rel[..]));
+    if (ok && shown.width == side && shown.height == side)
+    {
+        var same = true;
+        for (i in 0..n)
+        {
+            same = same && (shown.texels[i] | 0xFF000000) == p.picture.shown[i];
+        }
+        if (!same)
+        {
+            for (i in 0..n)
+            {
+                p.picture.base[i] = shown.texels[i] | 0xFF000000;
+                p.picture.ink[i] = 0;
+            }
+            show_painting(p);
+            let png = tooling.encode_png_small(temp, p.picture.base, side, side, false);
+            let again = mem.alloc(&p.arena, u8, len(png));
+            for (i in 0..len(png)) { again[i] = png[i]; }
+            p.base_file = again;
+        }
+    }
+    let (normal, has_normal) = read_image(
+        ed,
+        temp,
+        pool,
+        beside_lmat(path, "_normal.png", rel[..]),
+    );
+    if (has_normal && normal.width == side && normal.height == side)
+    {
+        p.normal = mem.alloc(&p.arena, u32, n);
+        for (i in 0..n) { p.normal[i] = normal.texels[i]; }
+        p.bump_stale = true;
+    }
+    let (rough, has_rough) = read_image(ed, temp, pool, beside_lmat(path, "_surface.png", rel[..]));
+    if (has_rough && rough.width == side && rough.height == side)
+    {
+        p.surface = mem.alloc(&p.arena, u32, n);
+        for (i in 0..n) { p.surface[i] = rough.texels[i]; }
+    }
+    let l = assetdb.new_lmat(temp);
+    let (read, _) = assetdb.load_lmat(temp, full[0..resolve(ed.assets, path, full[..])], l);
+    if (read) { p.roughness = l.roughness; p.metalness = l.metalness; }
+    return true;
+}
+
+// The model is closed. (Their images stay for the next one: a frame may still show them.)
+fn close_paintings(s: *Modeling)
+{
+    for (i in 0..PAINTINGS)
+    {
+        let p = &s.painter.list[i];
+        p.on = false;
+        p.stale = { .. };
+        p.bump_stale = false;
+        if (p.arena.base != null) { mem.arena_release(&p.arena); }
+        if (p.map_arena.base != null) { mem.arena_release(&p.map_arena); }
+        model.drop_ink(&p.stroke);
+        p.arena = { .. };
+        p.map_arena = { .. };
+        p.normal = p.normal[0..0];
+        p.surface = p.surface[0..0];
+    }
+    s.painter.counted = 0;
+    s.painter.want_open = false;
+    s.painter.want_setup = false;
+}
+
+// ---------------------------------------------------------------------------
+// On the GPU
+
+// What changed of the pictures since they were last drawn, sent before the view is.
+fn upload_paintings(ed: *Editor, r: *render.Renderer, slot: u32)
+{
+    let s = ed.model;
+    let up = &s.painter.upload;
+    let dev = r.dev;
+    var some = false;
+    for (i in 0..PAINTINGS)
+    {
+        let p = &s.painter.list[i];
+        some = some || (p.on && (p.stale.hi.x > p.stale.lo.x || p.bump_stale));
+    }
+    if (!some || up.failed) { return; }
+    if (!up.ready)
+    {
+        let (room, e) = gpu.create_buffer(
+            dev,
+            {
+                size = SLOT_TEXELS * 4 * u64(data.FRAMES),
+                usage = { copy_src = 1, .. },
+                memory = .upload,
+                name = "painted pictures",
+                ..
+            },
+        );
+        up.failed = e != .ok;
+        up.room = room;
+        for (i in 0..data.FRAMES)
+        {
+            let (cmd, e2) = gpu.create_command_buffer(dev);
+            up.cmds[i] = cmd;
+            up.failed = up.failed || e2 != .ok;
+        }
+        if (up.failed) { say(ed, "The GPU has no room for painted pictures"); return; }
+        up.ready = true;
+    }
+    let cmd = up.cmds[slot];
+    if (gpu.begin(dev, cmd, .once) != .ok) { return; }
+    let base = u64(slot) * SLOT_TEXELS * 4;
+    let to = gpu.values(dev, gpu.range(up.room, base, SLOT_TEXELS * 4), u32);
+    var at: u64 = 0;
+    for (i in 0..PAINTINGS)
+    {
+        let p = &s.painter.list[i];
+        if (!p.on) { continue; }
+        let side = p.picture.size;
+        if (p.stale.hi.x > p.stale.lo.x)
+        {
+            let (made, ok) = fit_picture(dev, &p.image, &p.image_side, side, .rgba8_srgb);
+            if (!ok) { up.failed = true; break; }
+            p.image_empty = p.image_empty || made;
+            if (p.image_empty) { p.stale = { lo = u32x2(0), hi = u32x2(side) }; }
+            let size = p.stale.hi - p.stale.lo;
+            if (at + u64(size.x + 8) * u64(size.y + 8) * 4 / 3 + 512 > SLOT_TEXELS && at > 0)
+            {
+                continue;               // with the next frame
+            }
+            at = send_levels(
+                dev,
+                cmd,
+                p.image,
+                p.image_empty,
+                p.halves[..],
+                side,
+                p.stale,
+                to,
+                at,
+                up,
+                base,
+            );
+            p.stale = { .. };
+            p.image_empty = false;
+            p.sent = true;
+        }
+        if (p.bump_stale && len(p.normal) > 0)
+        {
+            let (made, ok) = fit_picture(dev, &p.bump, &p.bump_side, side, .rgba8_unorm);
+            if (!ok) { up.failed = true; break; }
+            p.bump_empty = p.bump_empty || made;
+            if (at > 0) { continue; }   // (it is large: a frame of its own)
+            s.temp.used = 0;
+            var halves: [12][]u32 = undefined;
+            for (k in 0..u64(HALVES))
+            {
+                let wide = u64(max(side >> trunc(u32, k), 1));
+                halves[k] = p.normal;
+                if (k > 0) { halves[k] = mem.alloc(&s.temp, u32, wide * wide); }
+            }
+            let all = model.Texels{ lo = u32x2(0), hi = u32x2(side) };
+            at = send_levels(
+                dev,
+                cmd,
+                p.bump,
+                p.bump_empty,
+                halves[..],
+                side,
+                all,
+                to,
+                at,
+                up,
+                base,
+            );
+            p.bump_stale = false;
+            p.bump_empty = false;
+        }
+    }
+    if (gpu.end(dev, cmd) != .ok || gpu.submit(dev, cmd, [], []) != .ok) { up.failed = true; }
+}
+
+fn levels_in(side: u32) -> u32
+{
+    var n: u32 = 1;
+    while ((side >> n) > 0) { n += 1; }
+    return min(n, HALVES);
+}
+
+// An image for a picture `side` wide. (it is new, it is there)
+fn fit_picture(
+    dev: *gpu.Device,
+    img: *gpu.Image,
+    now: *u32,
+    side: u32,
+    format: gpu.Format,
+) -> (bool, bool)
+{
+    let image_at = slice(img, 1);
+    let side_at = slice(now, 1);
+    if (side_at[0] == side) { return (false, true); }
+    if (side_at[0] != 0)
+    {
+        if (gpu.wait_idle(dev) != .ok) { return (false, false); }
+        gpu.destroy_image(dev, image_at[0]);
+        side_at[0] = 0;
+    }
+    let (made, e) = gpu.create_image(
+        dev,
+        {
+            format = format,
+            usage = { sampled = 1, copy_dst = 1, .. },
+            width = side,
+            height = side,
+            mips = levels_in(side),
+            name = "painted picture",
+            ..
+        },
+    );
+    if (e != .ok) { return (false, false); }
+    image_at[0] = made;
+    side_at[0] = side;
+    return (true, true);
+}
+
+// A part of a picture and of its halves, made again for it. What of `to` is taken then.
+fn send_levels(
+    dev: *gpu.Device,
+    cmd: gpu.CommandBuffer,
+    img: gpu.Image,
+    fresh: bool,
+    halves: []const []u32,
+    side: u32,
+    part: model.Texels,
+    to: []u32,
+    from: u64,
+    up: *const PictureUpload,
+    base: u64,
+) -> u64
+{
+    let copy = gpu.Stages{ copy = 1, .. };
+    let shade = gpu.Stages{ fragment_shader = 1, .. };
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            {
+                image = img,
+                src_stages = shade,
+                dst_stages = copy,
+                dst_access = { copy_write = 1, .. },
+                old_layout = select(fresh, gpu.Layout.discard, .read),
+                new_layout = .copy_dst,
+                ..
+            },
+        ],
+    );
+    var at = from;
+    var lo = part.lo;
+    var hi = part.hi;
+    for (k in 0..levels_in(side))
+    {
+        let wide = side >> k;
+        if (k > 0)
+        {
+            lo = lo / 2;
+            hi = min((hi + 1) / 2, u32x2(wide));
+            model.halve(halves[k - 1], wide * 2, wide * 2, halves[k], wide, lo, hi);
+        }
+        let w = u64(hi.x - lo.x);
+        let h = u64(hi.y - lo.y);
+        for (y in 0..h)
+        {
+            let row = (u64(lo.y) + y) * u64(wide) + u64(lo.x);
+            for (x in 0..w) { to[at + y * w + x] = halves[k][row + x]; }
+        }
+        gpu.copy_buffer_to_image(
+            dev,
+            cmd,
+            gpu.range(up.room, base + at * 4, w * h * 4),
+            img,
+            { mip = k, x = lo.x, y = lo.y, width = trunc(u32, w), height = trunc(u32, h), .. },
+        );
+        at += w * h;
+    }
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            {
+                image = img,
+                src_stages = copy,
+                src_access = { copy_write = 1, .. },
+                dst_stages = shade,
+                dst_access = { sampled_read = 1, .. },
+                old_layout = .copy_dst,
+                new_layout = .read,
+                ..
+            },
+        ],
+    );
+    return at;
+}
+
+// What the view draws faces with material `i` + 1 with, where it is a painting; false: it is none,
+// or not on the GPU yet.
+fn painted_look(ed: *Editor, i: u32, plain: data.Material) -> (data.Material, bool)
+{
+    let p = painting_of(ed.model, i + 1);
+    if (p == null || !p.sent) { return (plain, false); }
+    var row = plain;
+    row.base_color_map = trunc(u16, gpu.texture(p.image));
+    if (len(p.normal) > 0 && p.bump_side == p.picture.size && !p.bump_stale)
+    {
+        row.normal_map = trunc(u16, gpu.texture(p.bump));
+    }
+    return (row, true);
+}
