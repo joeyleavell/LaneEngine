@@ -326,6 +326,13 @@ Ctrl+S, closing the window, opening another model, Play or quitting.
   from Texture** then marks where that was, to change it. While faces are what is selected, only those are
   unwrapped; else the whole object, or all selected objects in one picture. **Show Checker** puts numbered-size
   fields in place of the textures, in this window only: even squares lie well.
+- The **UV pane** (Shift+U, or under Unwrap) shows the pieces in their picture, over the texture or the checker. It
+  splits the view; drag it by its title to another side, or its edge to size it. What is selected there is
+  selected on the model, and the other way round. Click a piece, Shift+click for more, or drag a box; drag a piece to
+  move it, a corner of the box to scale it, the knob to turn it. **G / R / S** work there too, with X, Y, typed
+  amounts and Ctrl for steps. The right button moves the picture, the wheel zooms, Home shows all of it, `.` the
+  selection. **Pack** puts every piece in the picture, none over another, as large beside each other as they are;
+  **Same Scale** makes them as large as they are on the model. In Objects mode Pack takes all selected objects.
 - Under **Whole Model**: what lies at 0, 0, 0, where the scene turns the model around. Copies that are in a
   scene already move by as much.
 - On the right: the last tool's amount (change it and the tool runs again), smooth and hard edges,
