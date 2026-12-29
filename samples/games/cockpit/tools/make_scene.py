@@ -5,7 +5,7 @@ overwrites changes made in the editor.
 
 In metres, y up, -z ahead. The jet's own origin is on the cockpit's floor under the pilot's eyes.
 """
-import json, math, os, random, sys
+import json, math, os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GAME = os.path.dirname(HERE)
@@ -13,10 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(GAME)))
 sys.path.insert(0, os.path.join(ROOT, 'tools', 'assetc'))
 from make_test_glbs import Glb
 
-random.seed(11)
 MATERIALS = [
-    ('Grass', [0.10, 0.17, 0.06], 0.95, 0.0), ('Road', [0.30, 0.30, 0.29], 0.9, 0.0),
-    ('Concrete', [0.45, 0.43, 0.40], 0.85, 0.0), ('Rock', [0.22, 0.20, 0.18], 0.95, 0.0),
     ('Hull', [0.33, 0.36, 0.39], 0.45, 0.0), ('Tub', [0.06, 0.07, 0.08], 0.8, 0.0),
     ('Panel', [0.13, 0.14, 0.15], 0.6, 0.0), ('Screen', [0.02, 0.10, 0.06], 0.15, 0.0),
     ('Grip', [0.65, 0.22, 0.04], 0.5, 0.0), ('Glove', [0.62, 0.60, 0.55], 0.8, 0.0)]
@@ -78,30 +75,8 @@ def add(name, parent, part=None, material=None, at=(0, 0, 0), **more):
     return len(entities) - 1
 
 
-# The land: roads every 500 m, a town, hills around it
-R = 8000
-land = add('Land', -1)
-add('Ground', land, box(-R, -2, -R, R, 0, R), 'Grass')
-add('Roads', land, join(*[box(k * 500 - 5, 0, -R, k * 500 + 5, 0.4, R) for k in range(-15, 16)],
-                        *[box(-R, 0, k * 500 - 5, R, 0.3, k * 500 + 5) for k in range(-15, 16)]), 'Road')
-town = []
-for _ in range(260):
-    x, z = random.gauss(0, 900), random.gauss(-2600, 900)
-    if min(abs((c + 250) % 500 - 250) for c in (x, z)) < 40:
-        continue
-    w, d, h = random.uniform(10, 28), random.uniform(10, 28), random.uniform(8, 30) + max(0, random.gauss(0, 35))
-    town.append(box(x - w, 0, z - d, x + w, h, z + d))
-add('Town', land, join(*town), 'Concrete')
-hills = []
-for k in range(46):
-    a, far = k / 46 * math.tau, random.uniform(5200, 7200)
-    x, z, r, h = far * math.cos(a), far * math.sin(a), random.uniform(400, 900), random.uniform(180, 620)
-    t = r * random.uniform(0.05, 0.3)
-    hills.append(solid((x - r, z - r, x + r, z + r, -1), (x - t, z - t, x + t, z + t, h)))
-add('Hills', land, join(*hills), 'Rock')
-
 # The jet. The game moves it; everything under it is in the cockpit's own space.
-jet = add('Jet', -1, at=(0, 400, 1500), components={'jet': {}})
+jet = add('Jet', -1, at=(-2300, 900, 7400), components={'jet': {}})
 add('Tub', jet, join(box(-0.46, -0.06, -0.95, 0.46, 0.0, 0.62),
                      sides(lambda s: mirrored(s, 0.24, 0.0, -0.62, 0.42, 0.58, 0.45)),
                      box(-0.24, 0.0, 0.05, 0.24, 0.42, 0.40), box(-0.22, 0.42, 0.24, 0.22, 1.22, 0.38)), 'Tub')
@@ -127,9 +102,6 @@ lever = add('Throttle', jet, join(box(-0.03, -0.03, -0.05, 0.03, 0.03, 0.05), bo
 for name in ('Left hand', 'Right hand'):
     add(name, jet, join(box(-0.016, -0.05, -0.045, 0.016, 0.05, 0.045), box(-0.014, -0.14, -0.042, 0.014, -0.05, 0.042)), 'Glove')
 
-add('Sun', -1, light={'kind': 'directional', 'color': [1, 0.96, 0.9], 'intensity': 2.9, 'shadows': True})
-entities[-1]['rotation'] = [0.2369, 0, -0.2106, 0.9484]
-
 g = Glb()
 gm, nodes, bounds = [], [], []
 for name, (pos, nrm, idx), material in meshes:
@@ -145,11 +117,13 @@ g.write(os.path.join(GAME, 'assets', 'cockpit.glb'), {
     'scene': 0, 'scenes': [{'nodes': list(range(len(nodes)))}], 'nodes': nodes, 'meshes': gm,
     'materials': [{'name': n, 'pbrMetallicRoughness': {'baseColorFactor': [*c, 1.0], 'roughnessFactor': r, 'metallicFactor': m}}
                   for n, c, r, m in MATERIALS]})
-env = json.load(open(os.path.join(ROOT, 'samples', 'games', 'joyride', 'scenes', 'joyride.lscene'), encoding='utf-8'))['environment']
-env.update({'shadow_distance': 600.0})
+env = json.load(open(os.path.join(ROOT, 'samples', 'outdoor', 'scenes', 'outdoor.lscene'), encoding='utf-8'))['environment']
+env.update({'terrain': 'Alps.lterrain', 'ground_color': [0.20, 0.25, 0.17], 'shadow_distance': 600.0, 'ev100': 13.6, 'clouds': [
+    {'kind': 'cumulus', 'coverage': 0.33, 'density': 1.0, 'base': 2600.0, 'thickness': 1100.0, 'size': 0.6, 'detail': 1.0, 'wind': 8.0, 'wind_from': 250.0},
+    {'kind': 'cirrus', 'coverage': 0.35, 'density': 1.0, 'base': 8800.0, 'thickness': 500.0, 'size': 1.0, 'detail': 1.0, 'wind': 30.0, 'wind_from': 250.0}]})
 text = json.dumps({'version': 1, 'environment': env}, indent=2)[:-2]
 for key, table in (
-        ('assets', [{'kind': 'file', 'path': 'assets/cockpit.glb', 'bounds': [0, 0, 0, 12000]}]),
+        ('assets', [{'kind': 'file', 'path': 'assets/cockpit.glb', 'bounds': [0, 0, 0, 12]}]),
         ('materials', [{'name': n, 'base_color': [*c, 1.0], 'roughness': r, 'metallic': m, 'model': 0, 'model_material': i}
                        for i, (n, c, r, m) in enumerate(MATERIALS)]),
         ('meshes', [{'asset': 0, 'asset_mesh': i, 'bounds': b} for i, b in enumerate(bounds)]), ('entities', entities)):
