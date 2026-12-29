@@ -215,8 +215,10 @@ driven by the mouse frame by frame (`lane test eng/ui`).
   focus ring), disabled (`begin_disabled`/`end_disabled`: greyed, ignores the
   mouse).
 - **Text entry**: `input_text` takes the keyboard on a click, with its text
-  selected (typing or backspace replaces it); then backspace, Enter or Escape
-  to finish, and a caret that stays lit while typing and blinks when idle.
+  selected (typing or backspace replaces it); then the usual editing: arrows,
+  Home and End (Ctrl: by words, Shift: select), Backspace and Delete, Ctrl+A,
+  C, X and V, click, drag and double click (`textedit.lane`). Enter or Escape
+  finish. Typed values edit the same way.
 - **Sharing input with the game**: `wants_mouse` is true while the mouse is
   over a window, panel or bar, or dragging a widget. `wants_keyboard` is true
   while a text field has focus or a pop-up is open. Escape dismisses the
