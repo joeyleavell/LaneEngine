@@ -1,0 +1,559 @@
+// eng.xr: a headset, through OpenXR. The runtime's session, where the head is, and the images
+// its two eyes are drawn into, for eng.render. See README.md for the loop.
+
+import std.mem;
+import std.io;
+import std.str;
+import std.gpu;
+import eng.render;
+import eng.render.data;
+import eng.render.camera;
+import eng.xr.openxr;
+
+pub const EYES: u32 = 2;
+const MAX_IMAGES: u32 = 8;
+const NEAR: f32 = 0.05;
+const BGRA8_SRGB: i64 = 50;   // VK_FORMAT_B8G8R8A8_SRGB: render.LIT_FORMAT
+
+struct Eye
+{
+    swapchain: u64,
+    images: [MAX_IMAGES]gpu.Image,
+    count: u32,
+    pose: openxr.XrPosef,
+    fov: openxr.XrFovf,
+}
+
+pub struct Xr
+{
+    calls: openxr.Calls,
+    instance: u64,
+    system: u64,
+    session: u64,
+    space: u64,
+    space_y: f32,    // the space's zero above the floor
+    dev: *gpu.Device,
+    host: gpu.DeviceHost,
+    name: [256]u8,   // the headset's
+    name_len: u64,
+
+    width: u32,   // of an eye's image
+    height: u32,
+    eyes: [EYES]Eye,
+    tan_x: f32,   // half the width and the height of what both eyes draw, at distance 1
+    tan_y: f32,
+    angle_x: f32,
+    angle_y: f32,
+
+    running: bool,   // between xrBeginSession and xrEndSession: frames are due
+    focused: bool,   // and the user is in this program, not in the headset's menu
+    over: bool,      // the session is over: leave
+    located: bool,   // the frame's poses are known
+    display_time: i64,
+    drawn: bool,     // every eye of the frame got its picture
+}
+
+// Where the player's floor is in the world, and which way its forward (-z) points.
+pub struct Origin
+{
+    position: f32x3,
+    yaw: f32 = 0.0,   // radians, counterclockwise from above
+}
+
+fn good(r: i32, what: []const u8) -> bool
+{
+    if (r >= 0) { return true; }
+    io.print(f"xr: {what} failed ({r})\n");
+    return false;
+}
+
+fn put(out: []u8, text: []const u8)
+{
+    for (i in 0..min(len(text), len(out) - 1)) { out[i] = text[i]; }
+}
+
+// ---------------------------------------------------------------------------
+// Opening
+
+// The runtime and the headset, before the renderer: its device has to be made for them
+// (render.Desc.host = xr.host(x), .width and .height = x.width and x.height, .lit = true).
+// `scale` multiplies the width and height the headset recommends. False with a message printed:
+// no runtime, or no headset that is switched on. The Xr lives in `arena`.
+pub fn open(arena: *mem.Arena, title: []const u8, scale: f32) -> (*Xr, bool)
+{
+    let x = &mem.alloc(arena, Xr, 1)[0];   // zeroed
+    let c = &x.calls;
+    let (loaded, why) = openxr.load(arena, c);
+    if (!loaded) { io.print(f"xr: {why}\n"); return (x, false); }
+    var info = openxr.XrInstanceCreateInfo{ enabledExtensionCount = 1, .. };
+    let extensions: [1]*const u8 = ["XR_KHR_vulkan_enable".ptr];
+    info.enabledExtensionNames = &extensions[0];
+    put(info.applicationInfo.applicationName[..], title);
+    put(info.applicationInfo.engineName[..], "LaneEngine");
+    info.applicationInfo.apiVersion = openxr.XR_API_VERSION_1_0;
+    if (!good(c.create_instance(&info, &x.instance), "xrCreateInstance")) { return (x, false); }
+    if (!openxr.load_instance(c, x.instance))
+    {
+        io.print("xr: the runtime lacks a function\n");
+        return (x, false);
+    }
+    var runtime = openxr.XrInstanceProperties{ .. };
+    if (c.instance_properties(x.instance, &runtime) >= 0)
+    {
+        io.print(f"xr: runtime {text_of(runtime.runtimeName[..])}\n");
+    }
+    let want = openxr.XrSystemGetInfo{
+        formFactor = openxr.XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY,
+        ..
+    };
+    let got = c.get_system(x.instance, &want, &x.system);
+    if (got == openxr.XR_ERROR_FORM_FACTOR_UNAVAILABLE)
+    {
+        io.print("xr: no headset is connected (for a Quest: start Link, then try again)\n");
+        return (x, false);
+    }
+    if (!good(got, "xrGetSystem")) { return (x, false); }
+    var about = openxr.XrSystemProperties{ .. };
+    if (c.system_properties(x.instance, x.system, &about) >= 0)
+    {
+        let name = text_of(about.systemName[..]);
+        put(x.name[..], name);
+        x.name_len = len(name);
+    }
+
+    var sizes: [EYES]openxr.XrViewConfigurationView = [{ .. }, { .. }];
+    var count: u32 = 0;
+    let stereo = openxr.XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    if (!good(
+        c.view_sizes(x.instance, x.system, stereo, EYES, &count, &sizes[0]),
+        "xrEnumerateViewConfigurationViews",
+    ))
+    {
+        return (x, false);
+    }
+    // One renderer draws both, so both have one size.
+    for (e in 0..EYES)
+    {
+        let w = u32(f32(sizes[e].recommendedImageRectWidth) * scale);
+        let h = u32(f32(sizes[e].recommendedImageRectHeight) * scale);
+        x.width = max(x.width, min(w, sizes[e].maxImageRectWidth));
+        x.height = max(x.height, min(h, sizes[e].maxImageRectHeight));
+    }
+    x.width = max(x.width & ~u32(1), 64);
+    x.height = max(x.height & ~u32(1), 64);
+
+    // The runtime wants to be asked before the session is made.
+    var needs = openxr.XrGraphicsRequirementsVulkanKHR{ .. };
+    if (!good(c.vulkan_requirements(x.instance, x.system, &needs), "Vulkan requirements"))
+    {
+        return (x, false);
+    }
+    let (of_instance, ok_i) = names(arena, x, c.vulkan_instance_extensions);
+    let (of_device, ok_d) = names(arena, x, c.vulkan_device_extensions);
+    if (!ok_i || !ok_d) { return (x, false); }
+    x.host = {
+        instance_extensions = of_instance,
+        device_extensions = of_device,
+        pick = pick_gpu,
+        user = ptr_cast(void, x),
+    };
+    return (x, true);
+}
+
+fn text_of(c: []const u8) -> []const u8
+{
+    var n: u64 = 0;
+    while (n < len(c) && c[n] != 0) { n += 1; }
+    return c[0..n];
+}
+
+// A list of extensions the runtime gives as one string with spaces, as C strings.
+fn names(
+    arena: *mem.Arena,
+    x: *Xr,
+    ask: openxr.PFN_xrGetVulkanDeviceExtensionsKHR,
+) -> ([]const *const u8, bool)
+{
+    let out = mem.alloc(arena, *const u8, u64(gpu.MAX_HOST_EXTENSIONS));
+    var size: u32 = 0;
+    if (!good(ask(x.instance, x.system, 0, &size, null), "Vulkan extensions"))
+    {
+        return (out[0..0], false);
+    }
+    let text = mem.alloc(arena, u8, u64(size) + 1);
+    if (size > 0 && !good(ask(x.instance, x.system, size, &size, text.ptr), "Vulkan extensions"))
+    {
+        return (out[0..0], false);
+    }
+    var n: u64 = 0;
+    var fresh = true;
+    for (i in 0..len(text))
+    {
+        if (text[i] == ' ' || text[i] == 0) { text[i] = 0; fresh = true; continue; }
+        if (fresh)
+        {
+            if (n == len(out))
+            {
+                io.print("xr: too many Vulkan extensions\n");
+                return (out, false);
+            }
+            out[n] = &text[i];
+            n += 1;
+        }
+        fresh = false;
+    }
+    return (out[0..n], true);
+}
+
+fn pick_gpu(user: *void, vk_instance: u64) -> u64
+{
+    let x = ptr_cast(Xr, user);
+    var gpu_: u64 = 0;
+    if (!good(
+        x.calls.vulkan_device(x.instance, x.system, vk_instance, &gpu_),
+        "xrGetVulkanGraphicsDeviceKHR",
+    ))
+    {
+        return 0;
+    }
+    return gpu_;
+}
+
+pub fn host(x: *const Xr) -> *const gpu.DeviceHost { return &x.host; }
+
+pub fn headset(x: *const Xr) -> []const u8 { return x.name[0..x.name_len]; }
+
+// The session on the renderer's device, and the eyes' images.
+pub fn start(x: *Xr, arena: *mem.Arena, dev: *gpu.Device) -> bool
+{
+    let c = &x.calls;
+    x.dev = dev;
+    let native = gpu.native(dev);
+    let binding = openxr.XrGraphicsBindingVulkanKHR{
+        instance = native.instance,
+        physicalDevice = native.physical,
+        device = native.device,
+        queueFamilyIndex = native.family,
+        ..
+    };
+    let info = openxr.XrSessionCreateInfo{
+        next = ptr_cast(void, &binding),
+        systemId = x.system,
+        ..
+    };
+    if (!good(c.create_session(x.instance, &info, &x.session), "xrCreateSession")) { return false; }
+
+    // Standing on the floor of the room; a runtime without one starts at the head instead.
+    var space = openxr.XrReferenceSpaceCreateInfo{
+        referenceSpaceType = openxr.XR_REFERENCE_SPACE_TYPE_STAGE,
+        ..
+    };
+    space.poseInReferenceSpace.orientation.w = 1.0;
+    if (c.create_space(x.session, &space, &x.space) < 0)
+    {
+        space.referenceSpaceType = openxr.XR_REFERENCE_SPACE_TYPE_LOCAL;
+        x.space_y = 1.6;
+        if (!good(c.create_space(x.session, &space, &x.space), "xrCreateReferenceSpace"))
+        {
+            return false;
+        }
+    }
+
+    var count: u32 = 0;
+    if (!good(c.formats(x.session, 0, &count, null), "xrEnumerateSwapchainFormats"))
+    {
+        return false;
+    }
+    let formats = mem.alloc(arena, i64, u64(count));
+    if (!good(c.formats(x.session, count, &count, formats.ptr), "xrEnumerateSwapchainFormats"))
+    {
+        return false;
+    }
+    var offered = false;
+    for (i in 0..len(formats)) { if (formats[i] == BGRA8_SRGB) { offered = true; } }
+    if (!offered) { io.print("xr: the headset takes no BGRA8 sRGB images\n"); return false; }
+    for (e in 0..EYES) { if (!make_eye(x, &x.eyes[e])) { return false; } }
+    return true;
+}
+
+fn make_eye(x: *Xr, eye: *Eye) -> bool
+{
+    let c = &x.calls;
+    let info = openxr.XrSwapchainCreateInfo{
+        usageFlags = openxr.XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT,
+        format = BGRA8_SRGB,
+        sampleCount = 1,
+        width = x.width,
+        height = x.height,
+        faceCount = 1,
+        arraySize = 1,
+        mipCount = 1,
+        ..
+    };
+    if (!good(c.create_swapchain(x.session, &info, &eye.swapchain), "xrCreateSwapchain"))
+    {
+        return false;
+    }
+    var images: [MAX_IMAGES]openxr.XrSwapchainImageVulkanKHR = undefined;
+    for (i in 0..MAX_IMAGES) { images[i] = { .. }; }
+    var count: u32 = 0;
+    if (!good(
+        c.swapchain_images(eye.swapchain, MAX_IMAGES, &count, &images[0]),
+        "xrEnumerateSwapchainImages",
+    ))
+    {
+        return false;
+    }
+    for (i in 0..count)
+    {
+        let (image, e) = gpu.import_image(
+            x.dev,
+            images[i].image,
+            {
+                format = render.LIT_FORMAT,
+                usage = { color_target = 1, .. },
+                width = x.width,
+                height = x.height,
+                name = "eye",
+                ..
+            },
+        );
+        if (e != .ok) { io.print(f"xr: {gpu.message(x.dev)}\n"); return false; }
+        eye.images[i] = image;
+        eye.count = i + 1;
+    }
+    return true;
+}
+
+// Before the renderer goes, which has the device. The runtime itself stays loaded: close.
+pub fn stop(x: *Xr)
+{
+    let c = &x.calls;
+    if (x.session == 0) { return; }
+    gpu.wait_idle(x.dev);
+    for (e in 0..EYES)
+    {
+        let eye = &x.eyes[e];
+        for (i in 0..eye.count) { gpu.forget_image(x.dev, eye.images[i]); }
+        if (eye.swapchain != 0) { c.destroy_swapchain(eye.swapchain); }
+        eye.count = 0;
+        eye.swapchain = 0;
+    }
+    c.destroy_session(x.session);   // and its space
+    x.session = 0;
+    x.running = false;
+}
+
+// After the renderer.
+pub fn close(x: *Xr)
+{
+    if (x.instance != 0) { x.calls.destroy_instance(x.instance); }
+    x.instance = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Frames
+
+// What the runtime has to say, once per turn of the loop. While `x.running` frames are due;
+// `x.over`: leave.
+pub fn poll(x: *Xr)
+{
+    let c = &x.calls;
+    var event = openxr.XrEventDataBuffer{ .. };
+    while (c.poll_event(x.instance, &event) == openxr.XR_SUCCESS)
+    {
+        if (event.type_ == openxr.XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) { x.over = true; }
+        if (event.type_ == openxr.XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED)
+        {
+            let state = ptr_cast(openxr.XrEventDataSessionStateChanged, &event).state;
+            x.focused = state == openxr.XR_SESSION_STATE_FOCUSED;
+            if (state == openxr.XR_SESSION_STATE_READY)
+            {
+                let info = openxr.XrSessionBeginInfo{
+                    primaryViewConfigurationType = openxr.XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                    ..
+                };
+                x.running = good(c.begin_session(x.session, &info), "xrBeginSession");
+                if (!x.running) { x.over = true; }
+            }
+            if (state == openxr.XR_SESSION_STATE_STOPPING)
+            {
+                x.running = false;
+                good(c.end_session(x.session), "xrEndSession");
+            }
+            if (state == openxr.XR_SESSION_STATE_EXITING
+                || state == openxr.XR_SESSION_STATE_LOSS_PENDING)
+            {
+                x.running = false;
+                x.over = true;
+            }
+        }
+        event = { .. };
+    }
+}
+
+// Asks the runtime to end the session: `over` follows, a few polls later.
+pub fn leave(x: *Xr) { if (x.running) { x.calls.request_exit(x.session); } else { x.over = true; } }
+
+// Waits until the headset wants the next frame, and finds where the eyes will be when it is
+// shown. Draw both eyes when `draw`; end_frame either way. Not ok: the session failed.
+pub fn begin_frame(x: *Xr) -> (bool, bool)   // ok, draw
+{
+    let c = &x.calls;
+    let wait = openxr.XrFrameWaitInfo{ .. };
+    var state = openxr.XrFrameState{ .. };
+    if (!good(c.wait_frame(x.session, &wait, &state), "xrWaitFrame")) { return (false, false); }
+    let begin = openxr.XrFrameBeginInfo{ .. };
+    if (!good(c.begin_frame(x.session, &begin), "xrBeginFrame")) { return (false, false); }
+    x.display_time = state.predictedDisplayTime;
+    x.drawn = state.shouldRender != 0;
+    x.located = locate(x);
+    return (true, x.drawn && x.located);
+}
+
+fn locate(x: *Xr) -> bool
+{
+    let info = openxr.XrViewLocateInfo{
+        viewConfigurationType = openxr.XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+        displayTime = x.display_time,
+        space = x.space,
+        ..
+    };
+    var state = openxr.XrViewState{ .. };
+    var views: [EYES]openxr.XrView = [{ .. }, { .. }];
+    var count: u32 = 0;
+    if (!good(
+        x.calls.locate_views(x.session, &info, &state, EYES, &count, &views[0]),
+        "xrLocateViews",
+    ))
+    {
+        return false;
+    }
+    let need = openxr.XR_VIEW_STATE_ORIENTATION_VALID_BIT | openxr.XR_VIEW_STATE_POSITION_VALID_BIT;
+    if ((state.viewStateFlags & need) != need) { return false; }
+    // An eye sees farther outward than toward the nose, and the renderer's view space wants the
+    // middle of the picture straight ahead: each eye draws the wider side both ways, and the
+    // runtime is told so. (That costs pixels nobody sees; README.md.)
+    var ax: f32 = 0.0;
+    var ay: f32 = 0.0;
+    for (e in 0..EYES)
+    {
+        x.eyes[e].pose = views[e].pose;
+        let f = views[e].fov;
+        ax = max(ax, max(abs(f.angleLeft), abs(f.angleRight)));
+        ay = max(ay, max(abs(f.angleUp), abs(f.angleDown)));
+    }
+    x.angle_x = ax;
+    x.angle_y = ay;
+    x.tan_x = sin(ax) / cos(ax);
+    x.tan_y = sin(ay) / cos(ay);
+    return true;
+}
+
+fn turned(q: openxr.XrQuaternionf, v: f32x3) -> f32x3
+{
+    let a = f32x3(q.x, q.y, q.z);
+    let t = cross(a, v) * 2.0;
+    return v + t * q.w + cross(a, t);
+}
+
+// The view for render.end_frame of eye 0 (left) or 1, in this frame.
+pub fn view(x: *const Xr, eye: u32, origin: Origin) -> data.View
+{
+    let p = x.eyes[eye].pose;
+    let s = sin(origin.yaw);
+    let c = cos(origin.yaw);
+    let at = to_world(f32x3(p.position.x, p.position.y + x.space_y, p.position.z), s, c)
+        + origin.position;
+    let forward = to_world(turned(p.orientation, f32x3(0.0, 0.0, -1.0)), s, c);
+    let up = to_world(turned(p.orientation, f32x3(0.0, 1.0, 0.0)), s, c);
+    let projection = f32x4x4(
+        f32x4(1.0 / x.tan_x, 0.0, 0.0, 0.0),
+        f32x4(0.0, -1.0 / x.tan_y, 0.0, 0.0),
+        f32x4(0.0, 0.0, 0.0, -1.0),
+        f32x4(0.0, 0.0, NEAR, 0.0),
+    );
+    return {
+        view_proj = projection * camera.look_at(at, at + forward, up),
+        camera_pos = f32x4(at, 1.0),
+        size = u32x2(x.width, x.height),
+        frame = 0,
+        _pad = 0,
+    };
+}
+
+fn to_world(v: f32x3, s: f32, c: f32) -> f32x3
+{
+    return f32x3(c * v.x + s * v.z, v.y, c * v.z - s * v.x);
+}
+
+// The way the head looks, along the ground: what "forward" is for walking.
+pub fn heading(x: *const Xr, origin: Origin) -> f32x3
+{
+    let f = to_world(
+        turned(x.eyes[0].pose.orientation, f32x3(0.0, 0.0, -1.0)),
+        sin(origin.yaw),
+        cos(origin.yaw),
+    );
+    return normalize(f32x3(f.x, 0.0, f.z) + f32x3(0.0, 0.0, -1.0e-6));
+}
+
+// The image the eye's frame goes into (render.set_output). release it once that is submitted.
+pub fn acquire(x: *Xr, eye: u32) -> (gpu.Image, bool)
+{
+    let c = &x.calls;
+    var index: u32 = 0;
+    let take = openxr.XrSwapchainImageAcquireInfo{ .. };
+    let none = gpu.Image{ .. };
+    let swapchain = x.eyes[eye].swapchain;
+    if (!good(c.acquire_image(swapchain, &take, &index), "xrAcquireSwapchainImage"))
+    {
+        return (none, false);
+    }
+    let wait = openxr.XrSwapchainImageWaitInfo{ timeout = openxr.XR_INFINITE_DURATION, .. };
+    if (!good(c.wait_image(swapchain, &wait), "xrWaitSwapchainImage")) { return (none, false); }
+    return (x.eyes[eye].images[index], true);
+}
+
+pub fn release(x: *Xr, eye: u32) -> bool
+{
+    let info = openxr.XrSwapchainImageReleaseInfo{ .. };
+    return good(x.calls.release_image(x.eyes[eye].swapchain, &info), "xrReleaseSwapchainImage");
+}
+
+// Hands the frame to the headset.
+pub fn end_frame(x: *Xr) -> bool
+{
+    var views: [EYES]openxr.XrCompositionLayerProjectionView = [{ .. }, { .. }];
+    for (e in 0..EYES)
+    {
+        views[e].pose = x.eyes[e].pose;
+        views[e].fov = {
+            angleLeft = -x.angle_x,
+            angleRight = x.angle_x,
+            angleUp = x.angle_y,
+            angleDown = -x.angle_y,
+        };
+        views[e].subImage = {
+            swapchain = x.eyes[e].swapchain,
+            width = bitcast(i32, x.width),
+            height = bitcast(i32, x.height),
+            ..
+        };
+    }
+    let layer = openxr.XrCompositionLayerProjection{
+        space = x.space,
+        viewCount = EYES,
+        views = &views[0],
+        ..
+    };
+    let layers: [1]*const openxr.XrCompositionLayerProjection = [&layer];
+    let info = openxr.XrFrameEndInfo{
+        displayTime = x.display_time,
+        environmentBlendMode = openxr.XR_ENVIRONMENT_BLEND_MODE_OPAQUE,
+        layerCount = select(x.drawn && x.located, u32(1), u32(0)),
+        layers = &layers[0],
+        ..
+    };
+    return good(x.calls.end_frame(x.session, &info), "xrEndFrame");
+}
