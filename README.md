@@ -22,6 +22,11 @@ See the [sample review guide](samples/README.md) for side-by-side feature checks
 [eng.plants](eng/plants/README.md) the trees that stand on it, [eng.water](eng/water/README.md) its rivers,
 lakes and bays.
 
+## VR
+
+[eng.xr](eng/xr/README.md) shows a scene in a headset through OpenXR; `samples/vr` walks through
+one, with hands that pick things up and throw them.
+
 ## Sound
 
 [eng.audio](eng/audio/README.md) mixes 256 voices (3D: distance, pan, cones, Doppler) through

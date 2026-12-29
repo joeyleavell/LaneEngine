@@ -1,0 +1,248 @@
+// Edges with several samples a pixel (Desc.samples; eng.render's msaa.lane).
+//
+// The G-buffer is drawn with 2 or 4 samples a pixel. split_fs takes each pixel's nearest sample
+// into the G-buffer all other passes read, so a pixel is lit once, whatever its material. When the
+// picture is lit and the air is in it, blend_fs gives each pixel that more than one surface covers
+// their colors, by how many samples each has: its own for the nearest, and for one behind it that
+// of the neighbor which shows that surface (subpixel reconstruction, Chajdas 2011). The nearest
+// always has its own color, so a thing thinner than a pixel keeps its light.
+
+import eng.render.data;
+import eng.render.shaders.common;
+
+pub struct SplitTargets
+{
+    @target(0) albedo: f32x4,
+    @target(1) normal: f32x2,
+    @target(2) material: f32x4,
+    @target(3) velocity: f32x2,
+    @depth depth: f32,
+}
+
+pub vertex split_vs(
+    albedo: tex2dms<f32x4>,
+    normal: tex2dms<f32x2>,
+    material: tex2dms<f32x4>,
+    velocity: tex2dms<f32x2>,
+    depth: tex2dms<f32>,
+    samples: u32,
+) -> common.FullscreenVaryings
+{
+    return { clip = common.triangle(vertex_id) };
+}
+
+pub fragment split_fs(
+    albedo: tex2dms<f32x4>,
+    normal: tex2dms<f32x2>,
+    material: tex2dms<f32x4>,
+    velocity: tex2dms<f32x2>,
+    depth: tex2dms<f32>,
+    samples: u32,
+    input: common.FullscreenVaryings,
+) -> SplitTargets
+{
+    let p = u32x2(u32(input.clip.x), u32(input.clip.y));
+    var best: varying u32 = 0;
+    var near = load(depth, p, 0);
+    for (i in u32(1)..samples)
+    {
+        let d = load(depth, p, i);
+        if (d > near) { near = d; best = i; }   // reverse-Z
+    }
+    return {
+        albedo = load(albedo, p, best),
+        normal = load(normal, p, best),
+        material = load(material, p, best),
+        velocity = load(velocity, p, best),
+        depth = near,
+    };
+}
+
+pub struct FarTargets
+{
+    @depth depth: f32,
+}
+
+// The farthest sample's depth, for occlusion culling: what shows in one sample is not hidden.
+pub fragment far_fs(
+    albedo: tex2dms<f32x4>,
+    normal: tex2dms<f32x2>,
+    material: tex2dms<f32x4>,
+    velocity: tex2dms<f32x2>,
+    depth: tex2dms<f32>,
+    samples: u32,
+    input: common.FullscreenVaryings,
+) -> FarTargets
+{
+    let p = u32x2(u32(input.clip.x), u32(input.clip.y));
+    var far = load(depth, p, 0);
+    for (i in u32(1)..samples) { far = min(far, load(depth, p, i)); }
+    return { depth = far };
+}
+
+const DEEP: f32 = 0.03;   // apart by more of their depth: two surfaces
+const BENT: f32 = 0.9;    // turned by more (the cosine): two surfaces
+
+// How unlike a surface at depth `d` facing `n` a pixel's is.
+spmd fn unlike(
+    d: varying f32,
+    n: varying f32x3,
+    other: varying f32,
+    facing: varying f32x3,
+) -> varying f32
+{
+    let sky = d <= 0.0;
+    let open = other <= 0.0;
+    let apart = min(abs(d - other) / max(max(d, other), 1.0e-20) * 20.0, 4.0);
+    let score = apart + (1.0 - dot(n, facing)) * 2.0;
+    return select(sky && open, 0.0, select(sky || open, 8.0, score));
+}
+
+spmd fn weight_of(c: varying f32x3) -> varying f32
+{
+    // As the eye will see it: one bright sample does not make the whole pixel bright.
+    return 1.0 / (1.0 + dot(max(c, f32x3(0.0)), f32x3(0.2126, 0.7152, 0.0722)));
+}
+
+// One sample: its surface, and the color of the pixel around that shows it best.
+struct Sample
+{
+    d: f32,
+    n: f32x3,
+    unlike: f32,   // that pixel's; less than any: the pixel's own surface
+    color: f32x3,
+}
+
+spmd fn sample_of(
+    depths: uniform tex2dms<f32>,
+    normals: uniform tex2dms<f32x2>,
+    p: varying u32x2,
+    i: uniform u32,
+    d0: varying f32,
+    n0: varying f32x3,
+) -> varying Sample
+{
+    let d = load(depths, p, i);
+    let n = data.unfold_normal(load(normals, p, i));
+    let apart = abs(d - d0) > DEEP * max(d, d0);
+    let other = apart || (d0 > 0.0 && dot(n, n0) < BENT);
+    return { d = d, n = n, unlike = select(other, unlike(d, n, d0, n0), -1.0), color = f32x3(0.0) };
+}
+
+spmd fn compared(
+    s: varying Sample,
+    d: varying f32,
+    n: varying f32x3,
+    color: varying f32x3,
+    slant: uniform f32,
+) -> varying Sample
+{
+    let u = unlike(s.d, s.n, d, n) + slant;
+    let better = u < s.unlike;
+    return {
+        d = s.d,
+        n = s.n,
+        unlike = select(better, u, s.unlike),
+        color = select(better, color, s.color),
+    };
+}
+
+// The pixel whose light pixel `p` shows: outside the middle (headset.lane) 2x2 pixels share that of
+// the one just past their center, which their fragment read.
+spmd fn shown(p: varying u32x2, whole: uniform u32x4) -> varying u32x2
+{
+    return select(in_middle(p, whole), p, p | 1);
+}
+
+spmd fn in_middle(p: varying u32x2, whole: uniform u32x4) -> varying bool
+{
+    return p.x >= whole.x && p.y >= whole.y && p.x < whole.z && p.y < whole.w;
+}
+
+pub vertex blend_vs(
+    hdr: tex2d<f32x4>,
+    depth: tex2d<f32>,
+    normal: tex2d<f32x2>,
+    depths: tex2dms<f32>,
+    normals: tex2dms<f32x2>,
+    samples: u32,
+    size: u32x2,
+    whole: u32x4,
+) -> common.FullscreenVaryings
+{
+    return { clip = common.triangle(vertex_id) };
+}
+
+// Alpha 1: the pixel's color, blended. The others are left out (0).
+pub fragment blend_fs(
+    hdr: tex2d<f32x4>,
+    depth: tex2d<f32>,
+    normal: tex2d<f32x2>,
+    depths: tex2dms<f32>,
+    normals: tex2dms<f32x2>,
+    samples: u32,
+    size: u32x2,
+    whole: u32x4,
+    input: common.FullscreenVaryings,
+) -> common.FullscreenTargets
+{
+    let p = u32x2(u32(input.clip.x), u32(input.clip.y));
+    let middle = shown(p, whole);
+    let step = select(in_middle(p, whole), u32(1), u32(2));
+    let d0 = load(depth, middle);
+    let n0 = data.unfold_normal(load(normal, middle));
+    // (with two samples, each twice)
+    let last = samples - 1;
+    var a = sample_of(depths, normals, p, 0, d0, n0);
+    var b = sample_of(depths, normals, p, 1, d0, n0);
+    var c = sample_of(depths, normals, p, 2 & last, d0, n0);
+    var e = sample_of(depths, normals, p, 3 & last, d0, n0);
+    let near = max(max(a.d, b.d), max(c.d, e.d));
+    // (its depth is not a sample's: water or hair came over it, whose edges are their own)
+    let several = max(max(a.unlike, b.unlike), max(c.unlike, e.unlike)) >= 0.0;
+    if (!several || load(depth, p) != near) { discard; }
+    let own = load(hdr, middle).xyz;
+    a.color = own;
+    b.color = own;
+    c.color = own;
+    e.color = own;
+    comptime for (k in u32(0)..9)
+    {
+        comptime if (k != 4)
+        {
+            let slant: uniform f32 = select(k % 2 == 0, 0.02, 0.01);   // the four beside it first
+            let to = u32x2(k % 3, k / 3) * step;
+            let q = shown(clamp(p + to, u32x2(step), size - 1 + step) - step, whole);
+            let dq = load(depth, q);
+            let nq = data.unfold_normal(load(normal, q));
+            let color = load(hdr, q).xyz;
+            a = compared(a, dq, nq, color, slant);
+            b = compared(b, dq, nq, color, slant);
+            c = compared(c, dq, nq, color, slant);
+            e = compared(e, dq, nq, color, slant);
+        }
+    }
+    let wa = weight_of(a.color);
+    let wb = weight_of(b.color);
+    let wc = weight_of(c.color);
+    let we = weight_of(e.color);
+    let sum = a.color * wa + b.color * wb + c.color * wc + e.color * we;
+    let all = wa + wb + wc + we;
+    return { color = f32x4(sum / all, 1.0) };
+}
+
+pub vertex lay_vs(blended: tex2d<f32x4>) -> common.FullscreenVaryings
+{
+    return { clip = common.triangle(vertex_id) };
+}
+
+// The blended pixels, back into the picture.
+pub fragment lay_fs(
+    blended: tex2d<f32x4>,
+    input: common.FullscreenVaryings,
+) -> common.FullscreenTargets
+{
+    let c = load(blended, u32x2(u32(input.clip.x), u32(input.clip.y)));
+    if (c.w == 0.0) { discard; }
+    return { color = c };
+}

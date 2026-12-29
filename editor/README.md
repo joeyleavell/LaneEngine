@@ -553,6 +553,7 @@ duplicate or delete is one undo step.
   camera or its rails from outside, read again when it changes ([eng.cine](../eng/cine/README.md#in-the-editor));
   `preview_cutscene` for tools.
 - `titlebar.lane`: the title bar (menus, project and scene name, caption buttons) and what it tells the window for hit-testing (`window.set_title_bar`).
+- `in_headset.lane`: the **VR** button, Play in headset: the engine's player (`lane build --target player`) in a window of its own, with a copy of the scene as it is now in the project's cache (`headset.lscene`); why it stopped is in the status bar and `headset.log` beside it. Unsaved terrain edits are not in the copy.
 - `toolbar.lane`: the tool row (Save, Play/Pause/Stop, + Add, settings), the Add menu, the viewport's floating tool bar and play mode's frame, the W/E/R/Space keys, recent scenes.
 - `panel_hierarchy.lane`: `draw_toolbar` (title bar, tool row, viewport bar), the File/Edit/Window menus, the hierarchy tree and the scene context menu shared with the viewport.
 - `panel_inspector.lane`: only the components the entity has are listed; **Add component** (`panel_components.lane`) is a searched menu of the others; in-place entity name editing (`scene.name_buf`), visibility, vector rows for position/rotation/scale (`ui.drag_f32x3`, uniform scale behind the link), parent & world bounds readout.

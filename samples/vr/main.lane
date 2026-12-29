@@ -1,0 +1,459 @@
+// samples/vr: a project's scene in a headset, through eng.xr.
+//
+// The renderer draws each eye in turn, whole. Walk around the room, or with the controllers:
+//
+//   left stick    move, where the head looks (pressed in: faster)
+//   right stick   turn, 30 degrees a push
+//   grip          take what the hand is at; let go to drop or throw it (things.lane)
+//   A or X        everything back on the table
+//
+// and to try how it is drawn (a short buzz says it changed, the console what it is now):
+//
+//   right stick up, down      the pictures' size, a tenth more or less, and it stays
+//   right stick pressed in    the size that keeps the headset's pace, found by itself, or not
+//   B                         the middle that is lit pixel by pixel: all, 0.6, 0.5, 0.4, 0.3
+//   Y                         the next quality level, with its own values for both
+//
+// or from the keyboard, with the (empty) window in front:
+//
+//   W A S D   move      Q E   down, up      Left Right   turn      Shift   faster
+//   R         everything back on the table  Escape       end
+//   Up Down   size      T   by itself       F   middle   L   level
+//
+//   lane-out\vr\vr.exe [Project.lproject] [--scene FILE] [--scale S] [--fovea F]
+//                      [--quality low|medium|high|ultra] [--samples 1|2|4] [--at X,Y,Z] [--validation] [--frames N]
+//
+// Without a project: Sponza (python samples/sponza/fetch_sponza.py fetches it). --scale multiplies
+// the width and height the headset recommends: 0.7 draws half the pixels; without it the size is
+// found by itself. --fovea: the middle's share of the width and height. --samples: how many a
+// pixel, for smooth edges (4). --at: where you stand.
+
+import std.mem;
+import std.io;
+import std.os;
+import std.str;
+import std.cpu;
+import std.time;
+import eng.platform.window;
+import eng.render;
+import eng.render.shapes;
+import eng.asset;
+import eng.scene;
+import eng.project;
+import eng.xr;
+
+const TURN: f32 = 0.5235988;   // 30 degrees
+
+struct Options
+{
+    project: []const u8,
+    scene: []const u8,
+    scale: f32,     // 0: by itself
+    fovea: f32,     // less than 0: the level's
+    quality: render.QualityLevel,
+    at: f32x3,
+    validation: bool,
+    frames: u64,
+    samples: u32,   // a pixel
+}
+
+fn parse_point(text: []const u8) -> f32x3
+{
+    var v = f32x3(0.0);
+    var from: u64 = 0;
+    var k: u32 = 0;
+    for (i in 0..len(text) + 1)
+    {
+        if (i < len(text) && text[i] != ',') { continue; }
+        let (x, ok) = str.parse_float(text[from..i]);
+        if (ok && k < 3) { v[k] = f32(x); }
+        k += 1;
+        from = i + 1;
+    }
+    return v;
+}
+
+// The project's scene, with its meshes and materials in the renderer.
+fn load(
+    arena: *mem.Arena,
+    pool: *cpu.Pool,
+    r: *render.Renderer,
+    o: *const Options,
+    things: *Things,
+    origin: xr.Origin,
+) -> (*scene.World, bool)
+{
+    let w = &mem.alloc(arena, scene.World, 1)[0];
+    slice(w, 1)[0] = scene.create(
+        arena,
+        { max_entities = 8192, max_meshes = 512, max_materials = 256, max_assets = 64 },
+    );
+    let (p, opened, why) = project.open(arena, o.project);
+    if (!opened) { io.print(f"vr: cannot open {o.project}: {why}\n"); return (w, false); }
+    var path: [520]u8 = undefined;
+    var n = project.startup_path(p, path[..]);
+    if (len(o.scene) > 0) { n = project.absolute(p, o.scene, path[..]); }
+    let (err, message) = scene.load_file(arena, w, path[0..n]);
+    if (err != .ok) { io.print(f"vr: cannot load {path[0..n]}: {message}\n"); return (w, false); }
+    var cache: [520]u8 = undefined;
+    let cn = project.cache_path(p, cache[..]);
+    var full: [520]u8 = undefined;
+    let models = mem.alloc(arena, asset.Asset, 64);
+    for (ai in 0..w.asset_count)
+    {
+        let rec = w.assets[ai];
+        let name = scene.asset_path(w, ai);
+        if (rec.kind == .builtin)
+        {
+            var shape = shapes.cube(arena);
+            if (str.equal(name, "sphere")) { shape = shapes.sphere(arena, 24, 48); }
+            let (m, ok) = render.add_mesh(r, shape.positions, shape.attrs, shape.indices);
+            if (!ok) { return (w, false); }
+            for (mi in 0..w.mesh_count)
+            {
+                if (w.meshes[mi].asset == ai) { w.meshes[mi].gpu_mesh = m; }
+            }
+            w.assets[ai].mounted = true;
+            continue;
+        }
+        if (rec.kind != .file) { continue; }
+        let fn_ = project.absolute(p, name, full[..]);
+        let loaded = asset.load_or_convert_in(arena, pool, full[0..fn_], cache[0..cn]);
+        if (!loaded.ok)
+        {
+            io.print(f"vr: cannot load {full[0..fn_]}: {loaded.message}\n");
+            return (w, false);
+        }
+        scene.remount_asset(w, r, ai, &loaded.asset);
+        models[ai] = loaded.asset;
+    }
+    if (!make_things(things, arena, w, r, models, origin))
+    {
+        io.print("vr: no room for the table and its things\n");
+        return (w, false);
+    }
+    if (!scene.upload_materials(w, arena, r) || !scene.bind_render(w, r, arena))
+    {
+        io.print("vr: the renderer is out of room\n");
+        return (w, false);
+    }
+    return (w, true);
+}
+
+// What the sticks and the keys ask for this frame.
+struct Steps
+{
+    velocity: f32x3,   // m/s, of the floor the player stands on
+    turned: bool,
+}
+
+// Moves the floor the player stands on. `armed`: the right stick was let go since the last turn.
+fn steer(
+    w: *const window.Window,
+    x: *const xr.Xr,
+    origin: *xr.Origin,
+    armed: *bool,
+    dt: f32,
+) -> Steps
+{
+    var o = slice(origin, 1)[0];
+    let left = xr.hand(x, xr.LEFT, o);
+    let ahead = xr.heading(x, o);
+    let right = f32x3(-ahead.z, 0.0, ahead.x);
+    var move = f32x3(0.0);
+    if (w.down['W']) { move += ahead; }
+    if (w.down['S']) { move -= ahead; }
+    if (w.down['D']) { move += right; }
+    if (w.down['A']) { move -= right; }
+    if (w.down['E']) { move += f32x3(0.0, 1.0, 0.0); }
+    if (w.down['Q']) { move -= f32x3(0.0, 1.0, 0.0); }
+    let push = sqrt(dot(left.stick, left.stick));
+    if (push > 0.15)
+    {
+        // from nothing at the edge of the dead zone
+        let stick = left.stick * (min((push - 0.15) / 0.8, 1.0) / push);
+        move += ahead * stick.y + right * stick.x;
+    }
+    let quick = w.down[window.KEY_SHIFT] || left.stick_click;
+    var steps = Steps{ velocity = move * select(quick, f32(5.0), f32(1.8)), turned = false };
+    o.position += steps.velocity * dt;
+    // in steps: a smooth turn that the head does not make is sickening
+    let side = xr.hand(x, xr.RIGHT, o).stick.x;
+    var angle: f32 = 0.0;
+    if (abs(side) > 0.7 && slice(armed, 1)[0])
+    {
+        angle = select(side > 0.0, -TURN, TURN);
+        slice(armed, 1)[0] = false;
+    }
+    if (abs(side) < 0.3) { slice(armed, 1)[0] = true; }
+    if (w.pressed[window.KEY_LEFT]) { angle += TURN; }
+    if (w.pressed[window.KEY_RIGHT]) { angle -= TURN; }
+    if (angle != 0.0)
+    {
+        o = xr.turn(x, o, angle);
+        steps.turned = true;
+    }
+    slice(origin, 1)[0] = o;
+    return steps;
+}
+
+// How it is drawn, as the player tries it.
+struct Look
+{
+    level: render.QualityLevel,
+    fovea: f32,
+    scale: f32,
+    fits: bool,    // the size follows the GPU's time
+    ready: bool,   // the right stick was let go since the last change
+    held: bool,    // a button was down the frame before
+    spent: f64,    // nanoseconds of the GPU, both eyes, since `since`
+    frames: u32,
+    since: u64,
+}
+
+const LEAST: f32 = 0.4;
+
+fn tell(look: *const Look, x: *const xr.Xr)
+{
+    let how = select(look.fits, "found by itself", "kept");
+    io.print(
+        f"vr: --quality {render.level_name(look.level)} --scale {look.scale:.2} --fovea {look.fovea:.2}   ({x.width} x {x.height}, size {how})\n",
+    );
+}
+
+fn resize(look: *Look, x: *xr.Xr, r: *render.Renderer, scale: f32) -> bool
+{
+    if (!xr.set_scale(x, r, scale)) { return false; }
+    look.scale = xr.scale_of(x);
+    look.spent = 0.0;
+    look.frames = 0;
+    look.since = time.now_ns();
+    return true;
+}
+
+fn use_level(look: *Look, r: *render.Renderer, level: render.QualityLevel)
+{
+    let h = render.headset_preset(level);
+    look.level = level;
+    look.fovea = h.fovea;
+    render.set_quality(r, h.quality);
+    render.set_fovea(r, h.fovea);
+}
+
+// The buttons that change how it is drawn, and the size that follows the GPU. Between frames.
+fn adjust(
+    look: *Look,
+    w: *const window.Window,
+    x: *xr.Xr,
+    r: *render.Renderer,
+    origin: xr.Origin,
+) -> bool
+{
+    let left = xr.hand(x, xr.LEFT, origin);
+    let right = xr.hand(x, xr.RIGHT, origin);
+    let down = left.upper || right.upper || right.stick_click;
+    let fresh = down && !look.held;
+    look.held = down;
+    var up = w.pressed[window.KEY_UP];
+    var less = w.pressed[window.KEY_DOWN];
+    if (abs(right.stick.y) < 0.3) { look.ready = true; }
+    // (not while turning)
+    if (look.ready && abs(right.stick.y) > 0.8 && abs(right.stick.x) < 0.5)
+    {
+        look.ready = false;
+        up = up || right.stick.y > 0.0;
+        less = less || right.stick.y < 0.0;
+    }
+    var changed = false;
+    if (up || less)
+    {
+        look.fits = false;
+        let to = look.scale + select(up, f32(0.1), f32(-0.1));
+        if (!resize(look, x, r, max(to, LEAST))) { return false; }
+        changed = true;
+    }
+    if ((fresh && right.stick_click) || w.pressed['T'])
+    {
+        look.fits = !look.fits;
+        look.spent = 0.0;
+        look.frames = 0;
+        look.since = time.now_ns();
+        changed = true;
+    }
+    if ((fresh && right.upper) || w.pressed['F'])
+    {
+        let steps: [5]f32 = [1.0, 0.6, 0.5, 0.4, 0.3];
+        var next: f32 = 1.0;
+        for (i in 0..5) { if (steps[4 - i] < look.fovea - 0.01) { next = steps[4 - i]; } }
+        look.fovea = next;
+        render.set_fovea(r, next);
+        changed = true;
+    }
+    if ((fresh && left.upper) || w.pressed['L'])
+    {
+        let level = (u32(bitcast(u8, look.level)) + 1) % 4;
+        use_level(look, r, bitcast(render.QualityLevel, trunc(u8, level)));
+        if (look.fits && !resize(look, x, r, max(render.headset_preset(look.level).scale, LEAST)))
+        {
+            return false;
+        }
+        changed = true;
+    }
+    // (the first frames of a size have nothing measured yet)
+    if (look.fits && look.frames >= 30 && time.now_ns() - look.since > 1500000000)
+    {
+        let mean = look.spent / f64(look.frames);
+        let better = xr.better_scale(look.scale, mean, x.period, LEAST, 1.2);
+        look.spent = 0.0;
+        look.frames = 0;
+        look.since = time.now_ns();
+        if (abs(better - look.scale) > 0.02)
+        {
+            if (!resize(look, x, r, better)) { return false; }
+            tell(look, x);
+        }
+    }
+    if (changed)
+    {
+        tell(look, x);
+        xr.buzz(x, xr.RIGHT, 0.4, 0.03);
+    }
+    return true;
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(u64(8) << 30);
+    defer mem.arena_release(&arena);
+    var o = Options{
+        project = "samples\\sponza\\Sponza.lproject",
+        scene = "",
+        scale = 0.0,
+        fovea = -1.0,
+        quality = .medium,
+        at = f32x3(-6.0, 0.0, -0.3),
+        validation = false,
+        frames = 0,
+        samples = 4,
+    };
+    let args = os.args(&arena);
+    for (i in 0..len(args))
+    {
+        if (str.equal(args[i], "--validation")) { o.validation = true; }
+        if (str.ends_with(args[i], ".lproject")) { o.project = args[i]; o.at = f32x3(0.0); }
+    }
+    for (i in 1..len(args))
+    {
+        let value = args[i];
+        let (number, ok) = str.parse_float(value);
+        if (str.equal(args[i - 1], "--scene")) { o.scene = value; }
+        if (str.equal(args[i - 1], "--at")) { o.at = parse_point(value); }
+        if (str.equal(args[i - 1], "--scale") && ok) { o.scale = clamp(f32(number), 0.2, 2.0); }
+        if (str.equal(args[i - 1], "--fovea") && ok) { o.fovea = clamp(f32(number), 0.0, 1.0); }
+        if (str.equal(args[i - 1], "--samples") && ok) { o.samples = u32(number); }
+        if (str.equal(args[i - 1], "--frames") && ok) { o.frames = u64(number); }
+        if (str.equal(args[i - 1], "--quality"))
+        {
+            let (level, known) = render.level_named(value);
+            if (!known) { io.print("vr: --quality low|medium|high|ultra\n"); return 2; }
+            o.quality = level;
+        }
+    }
+
+    // The headset first: it says which GPU, and how large its pictures are.
+    let (x, there) = xr.open(&arena, "Lane VR", max(o.scale, 1.2));
+    defer xr.close(x);
+    if (!there) { return 1; }
+    io.print(f"vr: {xr.headset(x)}, {x.width} x {x.height} an eye\n");
+    let (made, ok) = render.create(
+        &arena,
+        {
+            width = x.width,
+            height = x.height,
+            validation = o.validation,
+            lit = true,
+            samples = o.samples,
+            host = xr.host(x),
+            ..
+        },
+    );
+    var r = made;
+    if (!ok) { io.print("vr: the renderer did not start\n"); return 1; }
+    defer render.destroy(&r);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    var origin = xr.Origin{ position = o.at, yaw = -1.5707963 };   // along +x, down Sponza's hall
+    let things = &mem.alloc(&arena, Things, 1)[0];
+    let (world, loaded) = load(&arena, &pool, &r, &o, things, origin);
+    if (!loaded) { return 1; }
+    if (!xr.start(x, &arena, r.dev)) { return 1; }
+    var look = Look{ fits = o.scale == 0.0, ready = true, .. };
+    use_level(&look, &r, o.quality);
+    if (o.fovea >= 0.0) { look.fovea = o.fovea; render.set_fovea(&r, o.fovea); }
+    let first = select(look.fits, render.headset_preset(o.quality).scale, o.scale);
+    if (!resize(&look, x, &r, first)) { return 1; }
+    tell(&look, x);
+    defer xr.stop(x);
+    let (opened, has_window) = window.open("Lane VR - put the headset on (Escape ends)", 640, 120);
+    var w = opened;
+    if (!has_window) { return 1; }
+    defer window.close(&w);
+
+    var armed = true;
+    var again = false;    // A or X, the frame before
+    var shown: i64 = 0;   // the display time of the frame before
+    var frames: u64 = 0;
+    var second = time.now_ns();
+    var in_second: u32 = 0;
+    while (window.pump(&w) && (o.frames == 0 || frames < o.frames))
+    {
+        if (w.pressed[window.KEY_ESCAPE]) { xr.leave(x); }
+        xr.poll(x);
+        if (x.over) { break; }
+        if (!x.running) { window.sleep_ms(10); continue; }
+        let (going, draw) = xr.begin_frame(x);
+        if (!going) { return 1; }
+        let now = time.now_ns();
+        if (draw)
+        {
+            // From picture to picture, not from turn to turn of this loop: hands and eyes are
+            // where they will be when it is shown.
+            let dt = clamp(f32(f64(x.display_time - shown) / 1.0e9), 0.004, 0.034);
+            shown = x.display_time;
+            let steps = steer(&w, x, &origin, &armed, dt);
+            let back = xr.hand(x, xr.LEFT, origin).lower || xr.hand(x, xr.RIGHT, origin).lower;
+            if ((back && !again) || w.pressed['R']) { put_back(things); }
+            again = back;
+            move_things(things, world, x, origin, steps.velocity, steps.turned, dt);
+            var spent: f64 = 0.0;
+            for (e in 0..xr.EYES)
+            {
+                let (image, got) = xr.acquire(x, e);
+                if (!got) { return 1; }
+                render.set_output(&r, image);
+                if (!render.begin_frame(&r)) { return 1; }
+                if (e == 0)
+                {
+                    scene.sync_render(world, &r);
+                    scene.apply_environment(world, &r);
+                }
+                render.eye(&r, e);
+                if (!render.end_frame(&r, xr.view(x, e, origin))) { return 1; }
+                if (!xr.release(x, e)) { return 1; }
+                spent += r.gpu_ns;   // (of the same eye, a picture ago)
+            }
+            in_second += 1;
+            if (spent > 0.0) { look.spent += spent; look.frames += 1; }
+        }
+        if (!xr.end_frame(x)) { return 1; }
+        frames += 1;
+        if (draw && !adjust(&look, &w, x, &r, origin)) { return 1; }
+        if (now - second >= 2000000000)
+        {
+            let fps = f64(in_second) * 1.0e9 / f64(now - second);
+            io.print(f"vr: {fps:.0} frames a second, GPU {r.gpu_ns / 1.0e6:.1} ms an eye\n");
+            second = now;
+            in_second = 0;
+        }
+    }
+    return 0;
+}
