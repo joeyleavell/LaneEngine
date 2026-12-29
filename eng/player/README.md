@@ -19,7 +19,7 @@ Scenes may use the built-in meshes and `.glb` or `.lasset` files: from `cooked/`
 
 ## In a headset
 
-`--vr` plays the project in a headset through [eng.xr](../xr/README.md), at its pace ([headset.lane](headset.lane)); the editor's **VR** button starts it. The window is only for the keyboard and to close. `--quality` is then a `render.headset_preset` (medium unless given), `--scale S` fixes the pictures' size (else it follows the GPU's time) and `--fovea F` the share that is lit pixel by pixel. Both sticks pressed: straight ahead is where the head looks now. While nobody wears the headset the game stands still.
+`--vr` plays the project in a headset through [eng.xr](../xr/README.md), at its pace ([headset.lane](headset.lane)); the editor's **VR** button starts it. The window is only for the keyboard and to close. `--quality` is then a `render.headset_preset` (medium unless given), the pictures have the size the headset asks for, always, or `--scale S` times that, and `--fovea F` the share that is lit pixel by pixel. Both sticks pressed: straight ahead is where the head looks now. While nobody wears the headset the game stands still.
 
 A game that does not know about headsets is shown from its camera, upright, and turned by the right stick as fast as the game turns: some people feel sick from that. Its camera's pitch, roll and zoom are not shown. What a game can do for a headset: [eng.game](../game/README.md#in-a-headset).
 
