@@ -7,8 +7,11 @@ does it, so there is no DLL to ship; API layers are not loaded.
 ```lane
 let (x, there) = xr.open(&arena, "My game", 1.0);     // false: no runtime, or no headset
 let (r, ok) = render.create(&arena, { width = x.width, height = x.height, lit = true, host = xr.host(x), .. });
-render.set_quality(&r, render.for_headset(render.quality_preset(.medium)));
+let h = render.headset_preset(.medium);
+render.set_quality(&r, h.quality);
+render.set_fovea(&r, h.fovea);                         // the share lit pixel by pixel
 xr.start(x, &arena, r.dev);
+xr.set_scale(x, &r, h.scale);                          // any time between frames, up to open's
 while (!x.over)
 {
     xr.poll(x);
@@ -52,6 +55,14 @@ origin = xr.turn(x, origin, angle);            // around the head, wherever in t
 - Step with the time between two `x.display_time`s, not between two turns of the loop: a hand and
   what it holds are then where they will be seen. The sample's `move_things` carries a held body by
   its velocity, so that it stays among the others and walls stop it.
+
+## The pictures' size
+
+`xr.set_scale` makes the eyes' pictures larger or smaller while it runs: the headset's images stay,
+the picture fills a corner of them. It makes the renderer's images again, so it is for now and then,
+not for every frame. `xr.better_scale` says what size would keep the headset's pace, from the GPU's
+time for both eyes; samples/vr follows it unless `--scale` or the right stick says otherwise, and
+has buttons for the level and the fovea too. It prints the choice as options to start with.
 
 ## What it is not yet
 
