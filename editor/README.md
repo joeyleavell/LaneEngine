@@ -97,6 +97,16 @@ a large view make Details larger, or drag its tab out to a window of its own. Dr
   rate and channels;
 - **scene:** its thumbnail, entity and asset counts, Open.
 
+**Nature** (Content: New, Nature...; in the Modeling window: Add, Nature...) has a picture of every tree,
+plant and rock the engine can make, by kind, with a search; saplings, stumps and autumn are under
+their species. Pick one to turn it, change its sliders and materials, get **Another One**, or make
+several variations. The blue button puts it in the scene, plants it on the land with the brush, or
+adds it to the open model. **Edit by Hand** opens a copy as an ordinary model. The pictures are made
+the first time in the background and kept in `%LOCALAPPDATA%\LaneEngine\nature`.
+**Whole places**, on top of its list, are a land with its ground, plants, stones, light and weather in one
+go: into the open scene (one undo step), on the land you have, or as a new scene. The first time a
+project gets one, its files take a minute or two to make; you can go on working meanwhile.
+
 The Inspector's **Rendering** section shows the mesh an entity draws and a
 **Material** picker: the scene's own materials, then the project's `.lmat`
 files. Below it says where the material is kept (this scene, a model or a

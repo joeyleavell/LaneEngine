@@ -1,0 +1,607 @@
+// editor.studio: the drawing thread. It has a renderer of its own, without a window, in which
+// either the live thing stands or one whose picture is taken: on ground that fades into an even
+// background, in soft daylight.
+
+import std.cpu;
+import std.mem;
+import std.time;
+import eng.asset;
+import eng.render;
+import eng.render.camera;
+import eng.render.data;
+import eng.render.shapes;
+
+const SHOT: u32 = PICTURE * 4;   // a picture is drawn larger, and shrunk
+const SHOT_FRAMES: u32 = 10;
+const LIVE_FRAMES: u32 = 40;     // until a still view has settled
+const FOV: f32 = 0.5;
+const GROUND_MARK: u8 = 3;       // the ground's metalness, which nothing else has
+const REST: u64 = 20000000000;   // closed for so long, the renderer goes (ns)
+const TURN: f32 = 0.6435;        // from where things are seen at first
+const TILT: f32 = 0.2;
+
+// What the camera stands before.
+struct Framed
+{
+    middle: f32x3,
+    away: f32,
+    aspect: f32,
+    thing: u32,
+}
+
+struct Stage
+{
+    r: render.Renderer,
+    made: bool,
+    failed: bool,
+    arena: mem.Arena,
+    q: *Made,      // on it now
+    live: *Made,   // the live one, kept while a picture is taken
+    framed: Framed,
+    back: u32,     // the background, as it comes out (BGRA)
+    sky: u32,      // the normal where there is nothing
+    flat: u32,     // the ground normal, as it comes out: it leans a little, as nothing else
+    frame: u32,
+    still: u32,    // frames since anything changed
+    camera: u32,   // the serial of the camera drawn last
+    moved: u64,    // when it moved last
+}
+
+fn draw_loop(s: *Studio)
+{
+    var own = mem.arena_reserve(1 << 20);
+    let st = &mem.alloc(&own, Stage, 1)[0];
+    slice(st, 1)[0] = { q = null, live = null, .. };
+    var open_at = time.now_ns();
+    var order: u32 = 0;
+    while (!quits(s))
+    {
+        let now = time.now_ns();
+        if (is_open(s)) { open_at = now; }
+        if (now - open_at > 0 && !is_open(s))
+        {
+            if (st.made && now - open_at > REST) { drop_stage(st); }
+            wait_event(s.wake_draw, 100);
+            continue;
+        }
+        if (!st.made)
+        {
+            if (st.failed || (ready_of(s, 0) == null && ready_of(s, 1) == null && st.live == null))
+            {
+                wait_event(s.wake_draw, 100);
+                continue;
+            }
+            if (!make_stage(s, st)) { st.failed = true; continue; }
+        }
+        let fresh = ready_of(s, 0);
+        if (fresh != null)
+        {
+            if (st.live != null) { cpu.atomic_store(&st.live.state, FREE, .release); }
+            cpu.atomic_store(&fresh.state, DRAWN, .release);
+            st.live = fresh;
+            st.still = 0;
+            set_stage(s, st, fresh);
+            set_event(s.wake_live);
+        }
+        let seen = cpu.atomic_load(&s.showing, .acquire) > 0 && st.live != null;
+        let at = cpu.atomic_load(&s.camera_serial, .acquire);
+        if (at != st.camera) { st.camera = at; st.still = 0; st.moved = now; }
+        if (seen && st.still < LIVE_FRAMES)
+        {
+            if (st.q != st.live) { set_stage(s, st, st.live); }
+            draw_live(s, st, &order);
+            continue;
+        }
+        // Pictures, while the live one rests.
+        let next = ready_of(s, 1);
+        if (next != null && (!seen || now - st.moved > 500000000))
+        {
+            set_stage(s, st, next);
+            take_shot(s, st, next);
+            st.q = null;
+            cpu.atomic_store(&next.state, FREE, .release);
+            set_event(s.wake_makes);
+            continue;
+        }
+        wait_event(s.wake_draw, 30);
+    }
+    drop_stage(st);
+}
+
+// The newest that maker k has ready; the older one is given back.
+fn ready_of(s: *Studio, k: u32) -> *Made
+{
+    var out: *Made = null;
+    for (i in 0..2)
+    {
+        let q = &s.makers[k].made[i];
+        if (cpu.atomic_load(&q.state, .acquire) != READY) { continue; }
+        if (out == null) { out = q; continue; }
+        // (of pictures the older one first: none is left out)
+        let newer = q.order > out.order;
+        if (k == 1) { if (!newer) { out = q; } continue; }
+        cpu.atomic_store(select(newer, &out.state, &q.state), FREE, .release);
+        if (newer) { out = q; }
+    }
+    return out;
+}
+
+fn drop_stage(st: *Stage)
+{
+    if (!st.made) { return; }
+    render.wait_idle(&st.r);
+    render.destroy(&st.r);
+    mem.arena_release(&st.arena);
+    st.made = false;
+    st.q = null;
+}
+
+const SKY_SIDE: u32 = 32;
+
+// An even light from all sides, more of it from above.
+fn even_sky(arena: *mem.Arena) -> render.Environment
+{
+    let out = mem.alloc(arena, f32x3, u64(SKY_SIDE) * u64(SKY_SIDE));
+    for (i in 0..len(out))
+    {
+        let p = (f32x2(f32(i % u64(SKY_SIDE)), f32(i / u64(SKY_SIDE))) + 0.5)
+            * (2.0 / f32(SKY_SIDE))
+            - 1.0;
+        let z = 1.0 - abs(p.x) - abs(p.y);
+        let t = max(-z, 0.0);
+        let n = normalize(
+            f32x3(p.x + select(p.x >= 0.0, -t, t), p.y + select(p.y >= 0.0, -t, t), z),
+        );
+        let up = clamp((n.y - 0.5) * 2.5, 0.0, 1.0);
+        let side = f32x3(0.42, 0.45, 0.48);
+        out[i] = side + (f32x3(1.0, 1.12, 1.3) - side) * up;
+    }
+    return { side = SKY_SIDE, pixels = out };
+}
+
+fn make_stage(s: *Studio, st: *Stage) -> bool
+{
+    st.arena = mem.arena_reserve(u64(1) << 30);
+    let (r, ok) = render.create(
+        &st.arena,
+        {
+            width = LIVE_W,
+            height = LIVE_H,
+            readback = true,
+            lit = true,
+            timestamps = false,
+            validation = s.validation,
+            shadow_size = 2048,
+            local_shadow_size = 0,
+            environment = even_sky(&st.arena),
+            ..
+        },
+    );
+    if (!ok) { mem.arena_release(&st.arena); return false; }
+    st.r = r;
+    st.made = true;
+    var l = render.Lighting{ .. };
+    l.wind = 0.0;
+    l.wind_leaves = 0.0;
+    l.wind_trails = 0.0;
+    l.butterflies = 0.0;
+    l.shadow_softness = 0.03;
+    l.bloom = 0.04;
+    render.set_sun(&st.r, normalize(f32x3(-0.25, 0.75, 0.75)), f32x3(1.0, 0.96, 0.9), 4.6);
+    render.set_lighting(&st.r, l);
+    render.set_quality(&st.r, render.quality_preset(.high));
+    // (nothing there: the background alone)
+    for (_ in 0..3)
+    {
+        let v = Seen{ way = f32x3(0.0, 0.0, 1.0), away = 3.0, w = 64, h = 64, .. };
+        if (!run_frame(st, &v)) { break; }
+    }
+    render.wait_idle(&st.r);
+    st.back = render.lit_pixels(&st.r)[0] | 0xFF000000;
+    st.sky = render.normal_pixels(&st.r)[0];
+    put_ground(&st.r, 30.0);
+    let down = Seen{ way = normalize(f32x3(0.1, 1.0, 0.0)), away = 3.0, w = 64, h = 64, .. };
+    for (_ in 0..3) { if (!run_frame(st, &down)) { break; } }
+    render.wait_idle(&st.r);
+    st.flat = render.normal_pixels(&st.r)[u64(LIVE_W) * 32 + 32];
+    return true;
+}
+
+fn texture_row(r: *render.Renderer, a: *const asset.Asset) -> u16
+{
+    let first = r.texture_count;
+    let (_, _, ok) = render.add_asset(r, a);
+    if (!ok || r.texture_count == first) { return 0; }
+    return trunc(u16, r.texture_index[first]);
+}
+
+fn add_ready(r: *render.Renderer, m: *const Ready) -> u32
+{
+    var maps: [MAPS]u16 = [0, 0, 0, 0];
+    for (k in 0..u64(MAPS)) { if (m.has[k]) { maps[k] = texture_row(r, &m.maps[k]); } }
+    var row = m.row;
+    row.base_color_map = maps[0];
+    row.normal_map = maps[1];
+    row.metal_rough_map = maps[2];
+    row.surface.occlusion_map = maps[2];
+    row.surface.emissive_map = maps[3];
+    let rows: [1]data.Material = [row];
+    let (at, ok) = render.add_materials(r, rows[..]);
+    return select(ok, at, 0);
+}
+
+// The stage cleared, and q on it.
+fn set_stage(s: *Studio, st: *Stage, q: *Made)
+{
+    let r = &st.r;
+    render.clear_scene(r);
+    render.camera_cut(r);
+    st.q = q;
+    st.still = 0;
+    let plain: [1]data.Material = [data.material(f32x4(0.4, 0.4, 0.38, 1.0), 0.9, 0.0)];
+    let (row, _) = render.add_materials(r, plain[..]);
+    // (as large as the thing asks for: its corners are only so exact)
+    put_ground(r, max(max(q.size.x, q.size.z), max(q.size.y, 0.01)) * 30.0);
+    let (mesh, _, there) = render.add_asset(r, &q.asset);
+    if (!there) { return; }
+    var rows: [SLOTS]u32 = [row, row, row, row];
+    if (q.has_own)
+    {
+        let one = add_ready(r, &q.own);
+        for (k in 0..u64(SLOTS)) { rows[k] = one; }
+    }
+    else
+    {
+        for (k in 0..u64(SLOTS))
+        {
+            if (q.looks[k] != null) { rows[k] = add_ready(r, q.looks[k]); }
+        }
+    }
+    for (i in 0..len(q.asset.instances))
+    {
+        let inst = q.asset.instances[i];
+        var o = data.Object{ pos_scale = inst.pos_scale, rotation = inst.rotation, .. };
+        o.refs.mesh = trunc(u13, mesh + inst.mesh);
+        o.refs.material = trunc(u13, rows[min(inst.material, SLOTS - 1)]);
+        o.refs.visible = 1;
+        let one: [1]data.Object = [o];
+        render.add_objects(r, one[..]);
+    }
+}
+
+fn put_ground(r: *render.Renderer, half: f32)
+{
+    var temp = mem.arena_reserve(1 << 22);
+    defer mem.arena_release(&temp);
+    let c = shapes.cube(&temp);
+    let (cube, _) = render.add_mesh(r, c.positions, c.attrs, c.indices);
+    let look_of: [1]data.Material = [data.material(f32x4(0.29, 0.295, 0.3, 1.0), 0.95, 0.0)];
+    let (row, _) = render.add_materials(r, look_of[..]);
+    var flat = data.Object{
+        pos_scale = f32x4(0.0, -half, 0.0, half),
+        rotation = data.pack_quat(normalize(f32x4(0.0004, 0.0, 0.0006, 1.0))),
+        ..
+    };
+    flat.refs.mesh = trunc(u13, cube);
+    flat.refs.material = trunc(u13, row);
+    flat.refs.visible = 1;
+    let one: [1]data.Object = [flat];
+    render.add_objects(r, one[..]);
+}
+
+// ---------------------------------------------------------------------------
+// The camera
+
+struct Seen
+{
+    middle: f32x3,
+    way: f32x3,   // from it to the camera, unit
+    away: f32,
+    w: u32,
+    h: u32,
+}
+
+struct Basis { right: f32x3, up: f32x3, }
+
+fn basis_of(way: f32x3) -> Basis
+{
+    let right = normalize(cross(f32x3(0.0, 1.0, 0.0), way));
+    return { right = right, up = cross(way, right) };
+}
+
+fn way_of(yaw: f32, pitch: f32) -> f32x3
+{
+    return f32x3(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch));
+}
+
+fn view_of(st: *const Stage, v: *const Seen) -> data.View
+{
+    let eye = v.middle + v.way * v.away;
+    let sx = f32(v.w) / f32(LIVE_W);
+    let sy = f32(v.h) / f32(LIVE_H);
+    // Clip space onto the picture's corner of the target.
+    let corner = f32x4x4(
+        f32x4(sx, 0.0, 0.0, 0.0),
+        f32x4(0.0, sy, 0.0, 0.0),
+        f32x4(0.0, 0.0, 1.0, 0.0),
+        f32x4(sx - 1.0, sy - 1.0, 0.0, 1.0),
+    );
+    return {
+        view_proj = corner
+            * camera.perspective(FOV, f32(v.w) / f32(v.h), v.away * 0.04)
+            * camera.look_at(eye, v.middle, f32x3(0.0, 1.0, 0.0)),
+        camera_pos = f32x4(eye, 1.0),
+        size = u32x2(LIVE_W, LIVE_H),
+        frame = st.frame,
+        _pad = 0,
+    };
+}
+
+// Where the camera stands so that q fills a picture of that shape, seen that way. `around`: from
+// every side at once, so that it stays in when it turns.
+fn fit(q: *const Made, way: f32x3, aspect: f32, around: bool) -> Framed
+{
+    let b = basis_of(way);
+    let ahead = normalize(f32x3(way.x, 0.0, way.z));
+    let ty = tan(FOV * 0.5) * 0.9;
+    let tx = ty * aspect;
+    var foot = f32x3(0.0);
+    if (around)
+    {
+        var lo = f32x3(1.0e9);
+        var hi = f32x3(-1.0e9);
+        for (i in 0..len(q.points)) { lo = min(lo, q.points[i]); hi = max(hi, q.points[i]); }
+        foot = f32x3((lo.x + hi.x) * 0.5, 0.0, (lo.z + hi.z) * 0.5);
+    }
+    var most = f32x4(-1.0e9);   // right, left, up, down: how far away each asks for
+    for (i in 0..len(q.points))
+    {
+        var p = q.points[i] - foot;
+        p.y = max(p.y, 0.0);
+        if (!around)
+        {
+            most = max(most, asks(p, way, b, tx, ty));
+            continue;
+        }
+        let far = length(p.xz);
+        let up = f32x3(0.0, p.y, 0.0);
+        most = max(most, asks(up + ahead * far, way, b, tx, ty));
+        most = max(most, asks(up - ahead * far, way, b, tx, ty));
+        most = max(most, asks(up + b.right * far, way, b, tx, ty));
+        most = max(most, asks(up - b.right * far, way, b, tx, ty));
+    }
+    let away = max(max((most.x + most.y) * 0.5, (most.z + most.w) * 0.5), 0.001);
+    let across = (most.x - most.y) * 0.5 * tx;
+    let up = (most.z - most.w) * 0.5 * ty;
+    if (around)
+    {
+        // (it turns around the middle of the thing: the same view, from a point right over it)
+        let over = up / length(way.xz);
+        return {
+            middle = foot + f32x3(0.0, over, 0.0),
+            away = max(away - over * way.y, away * 0.2),
+            aspect = aspect,
+            ..
+        };
+    }
+    return { middle = foot + b.right * across + b.up * up, away = away, aspect = aspect, .. };
+}
+
+fn asks(p: f32x3, way: f32x3, b: Basis, tx: f32, ty: f32) -> f32x4
+{
+    let x = dot(p, b.right) / tx;
+    let y = dot(p, b.up) / ty;
+    return f32x4(x, -x, y, -y) + dot(p, way);
+}
+
+// ---------------------------------------------------------------------------
+// Pictures of it
+
+// What the ground's pixels become, by where they are.
+struct Fade
+{
+    eye: f32x3,
+    ahead: f32x3,
+    right: f32x3,   // over half the picture's width
+    up: f32x3,
+    middle: f32x2,
+    near: f32,      // it is whole up to here, and gone at `far`
+    far: f32,
+}
+
+fn fade_of(q: *const Made, v: *const Seen) -> Fade
+{
+    let b = basis_of(v.way);
+    let ty = tan(FOV * 0.5);
+    var lo = f32x3(1.0e9);
+    var hi = f32x3(-1.0e9);
+    for (i in 0..len(q.points)) { lo = min(lo, q.points[i]); hi = max(hi, q.points[i]); }
+    let wide = length(hi.xz - lo.xz) * 0.5;
+    let near = wide * 0.7 + min((hi.y - lo.y) * 0.1, wide);
+    return {
+        eye = v.middle + v.way * v.away,
+        ahead = -v.way,
+        right = b.right * (ty * f32(v.w) / f32(v.h)),
+        up = b.up * ty,
+        middle = (lo.xz + hi.xz) * 0.5,
+        near = near,
+        far = near * 2.0 + wide * 0.6,
+    };
+}
+
+// The pixel's color over the background: the ground fades away.
+fn faded(f: *const Fade, color: u32, back: u32, x: f32, y: f32) -> u32
+{
+    let dir = f.ahead + f.right * x + f.up * y;
+    if (dir.y > -0.0001) { return back; }
+    let at = f.eye.xz + dir.xz * (f.eye.y / -dir.y);
+    let d = length(at - f.middle);
+    if (d >= f.far) { return back; }
+    let t = clamp((f.far - d) / (f.far - f.near), 0.0, 1.0);
+    let k = u32(t * t * (3.0 - 2.0 * t) * 256.0);
+    let a = ((color & 0xFF00FF) * k + (back & 0xFF00FF) * (256 - k)) >> 8;
+    let g = ((color & 0xFF00) * k + (back & 0xFF00) * (256 - k)) >> 8;
+    return (a & 0xFF00FF) | (g & 0xFF00) | 0xFF000000;
+}
+
+// The ground's normal, as near as it comes out twice.
+fn is_flat(flat: u32, n: u32) -> bool
+{
+    let x = (n & 0xFFFF) + 2 - (flat & 0xFFFF);
+    let y = (n >> 16) + 2 - (flat >> 16);
+    return x <= 4 && y <= 4;
+}
+
+// Whether nothing of the thing is there. (The far end of the ground comes out as neither the
+// ground nor the sky: that is what has one of them right over and right under it.)
+fn is_bare(st: *const Stage, marks: []const u32, at: u64) -> bool
+{
+    let n = marks[at];
+    if (is_flat(st.flat, n)) { return true; }
+    let row = u64(LIVE_W) * 2;
+    if (at < row || at + row >= len(marks)) { return false; }
+    return marks[at - row] == st.sky && is_flat(st.flat, marks[at + row]);
+}
+
+fn run_frame(st: *Stage, v: *const Seen) -> bool
+{
+    render.set_viewport(&st.r, f32x4(0.0, 0.0, f32(v.w), f32(v.h)));
+    if (!render.begin_frame(&st.r)) { return false; }
+    let fine = render.end_frame(&st.r, view_of(st, v));
+    st.frame += 1;
+    return fine;
+}
+
+fn draw_live(s: *Studio, st: *Stage, order: *u32)
+{
+    let q = st.live;
+    take_lock(s);
+    let c = s.camera;
+    drop_lock(s);
+    let w = clamp(c.width, 64, LIVE_W);
+    let h = clamp(c.height, 64, LIVE_H);
+    let aspect = f32(w) / f32(h);
+    let to = fit(q, way_of(TURN, TILT), aspect, true);
+    let f = &st.framed;
+    // (a slider that makes it larger is seen to: only what would not fit is framed anew)
+    let grown = to.away > f.away * 1.2 || to.away < f.away * 0.45;
+    if (f.thing != q.thing || grown || abs(f.aspect - aspect) > 0.02)
+    {
+        slice(f, 1)[0] = to;
+        f.thing = q.thing;
+    }
+    let way = way_of(c.yaw, c.pitch);
+    let b = basis_of(way);
+    let tall = tan(FOV * 0.5) * 2.0 * f.away * c.zoom;
+    var v = Seen{
+        middle = f.middle - (b.right * c.pan.x - b.up * c.pan.y) * tall,
+        way = way,
+        away = f.away * c.zoom,
+        w = w,
+        h = h,
+    };
+    // (the camera stays over the ground)
+    v.middle.y = max(v.middle.y, (0.02 - way.y) * v.away);
+    let t0 = time.now_ns();
+    if (!run_frame(st, &v)) { st.still = LIVE_FRAMES; return; }
+    st.still += 1;
+    let n = st.still;
+    let wants = n < 3 || n == 6 || n == 14 || n == LIVE_FRAMES;
+    if (!wants) { return; }
+    render.wait_idle(&st.r);
+    var slot: u32 = 2;
+    for (k in u32(0)..2)
+    {
+        if (cpu.atomic_load(&s.slot_state[k], .acquire) == SLOT_FREE) { slot = k; }
+    }
+    if (slot == 2)
+    {
+        // (the last of a still view has to be shown)
+        if (n == LIVE_FRAMES) { st.still -= 1; wait_event(s.wake_draw, 5); }
+        return;
+    }
+    let from = render.lit_pixels(&st.r);
+    let marks = render.normal_pixels(&st.r);
+    let fade = fade_of(q, &v);
+    let out = s.slot_pixels[slot];
+    for (y in 0..h)
+    {
+        let row = u64(y) * u64(LIVE_W);
+        let to_row = u64(y) * u64(w);
+        let py = 1.0 - (f32(y) + 0.5) * 2.0 / f32(h);
+        for (x in 0..w)
+        {
+            let p = from[row + u64(x)] | 0xFF000000;
+            if (!is_bare(st, marks, row + u64(x))) { out[to_row + u64(x)] = p; continue; }
+            let px = (f32(x) + 0.5) * 2.0 / f32(w) - 1.0;
+            out[to_row + u64(x)] = faded(&fade, p, st.back, px, py);
+        }
+    }
+    slice(order, 1)[0] += 1;
+    s.slot_info[slot] = {
+        width = w,
+        height = h,
+        order = slice(order, 1)[0],
+        thing = q.thing,
+        serial = q.serial,
+        triangles = q.triangles,
+        size = q.size,
+    };
+    s.draw_ns = time.now_ns() - t0;
+    cpu.atomic_store(&s.slot_state[slot], SLOT_WRITTEN, .release);
+}
+
+// Preset q.preset's picture, taken and kept.
+fn take_shot(s: *Studio, st: *Stage, q: *Made)
+{
+    // What lies flat is seen from higher up.
+    let low = q.size.y < max(q.size.x, q.size.z) * 0.3;
+    let way = way_of(TURN, select(low, 0.65, TILT));
+    let f = fit(q, way, 1.0, false);
+    let v = Seen{ middle = f.middle, way = way, away = f.away, w = SHOT, h = SHOT };
+    for (_ in 0..SHOT_FRAMES)
+    {
+        if (!run_frame(st, &v))
+        {
+            cpu.atomic_store(&s.state[q.preset], FAILED, .release);
+            return;
+        }
+    }
+    render.wait_idle(&st.r);
+    let from = render.lit_pixels(&st.r);
+    let marks = render.normal_pixels(&st.r);
+    let fade = fade_of(q, &v);
+    let out = s.pixels[u64(q.preset) * PICTURE_TEXELS..(u64(q.preset) + 1) * PICTURE_TEXELS];
+    let by = SHOT / PICTURE;
+    for (y in 0..PICTURE)
+    {
+        for (x in 0..PICTURE)
+        {
+            var sum = f32x3(0.0);
+            for (k in 0..by * by)
+            {
+                let qx = x * by + k % by;
+                let qy = y * by + k / by;
+                let at = u64(qy) * u64(LIVE_W) + u64(qx);
+                var p = from[at] | 0xFF000000;
+                if (is_bare(st, marks, at))
+                {
+                    let px = (f32(qx) + 0.5) * 2.0 / f32(SHOT) - 1.0;
+                    let py = 1.0 - (f32(qy) + 0.5) * 2.0 / f32(SHOT);
+                    p = faded(&fade, p, st.back, px, py);
+                }
+                let c = f32x3(f32((p >> 16) & 255), f32((p >> 8) & 255), f32(p & 255));
+                sum += c * c;
+            }
+            let c = sqrt(sum / f32(by * by)) + 0.5;
+            out[u64(y) * u64(PICTURE) + u64(x)] = (u32(c.x) << 16)
+                | (u32(c.y) << 8)
+                | u32(c.z)
+                | 0xFF000000;
+        }
+    }
+    var temp = mem.arena_reserve(1 << 24);
+    keep_picture(s, &temp, q.preset);
+    mem.arena_release(&temp);
+    cpu.atomic_store(&s.state[q.preset], PIXELS, .release);
+}

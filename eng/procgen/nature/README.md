@@ -2,7 +2,7 @@
 
 Trees, plants and rocks from sliders, with their pictures. A **recipe** makes a mesh or a picture from numbers; a
 **preset** is a recipe with its sliders set, a seed, and a look for each of the mesh's materials. The Nature shelf, the
-agents' tools and `natview` all read the same list (`nature.presets`).
+agents' tools and `natview` all read the same list (`nature.presets`). Whole places made of them: `eng/procgen/places`.
 
 ```
 lane build --target natview
@@ -100,7 +100,7 @@ One recipe, `tree`, makes them all; `Tree` in `trees.lane` has its sliders. What
 |---|---|
 | to the light | A trunk, limbs, and twigs that grow to where there is light in the crown. `Goes through` low: the trunk parts early, into limbs without leaves up to the crown; 1: up to the top. Two trunks with a strong `Twist` wind about each other |
 | in tiers | Conifers. `Goes through` under 0.3: a crown of several leaders (cedar). `Twigs` 1: ropes with leaves all round (monkey puzzle). `Stilts` are knees |
-| from one crown | Palms, yuccas, dragon trees, mushrooms: a stem, or one that parts until there are as many crowns as `Twigs, or crowns` |
+| from one crown | Palms, yuccas, dragon trees, mushrooms: a stem, or one that parts until there are as many crowns as `Twigs or crowns` |
 | as canes | Bamboo |
 
 - **State**: alive, bare, dead, sawn stump, broken stump, sawn log, fallen log, from the same sliders and seed. `put_ages`

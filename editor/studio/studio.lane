@@ -1,0 +1,596 @@
+// editor.studio: ready-made trees, plants and rocks shown before they are files of the project.
+//
+// Two things, both made on threads of their own, so the editor's frame never waits:
+//
+// - a picture of each preset (PICTURE pixels a side), kept on disk (`dir`) from one run to the
+//   next. Those asked for last, the ones on screen, are made first; a few a frame go to the GPU,
+//   into one sheet.
+// - one thing large and live: show() says what (a preset, or one with its sliders moved), look()
+//   from where. What was asked for last is made next, whatever was asked in between; the picture
+//   turns meanwhile. When nothing changes any more nothing is drawn.
+//
+//     let s = studio.create(r, presets, looks, dir);
+//     studio.picture(s, i)        // each frame it is in view: (texture, uv), texture 0: not yet
+//     studio.show(s, &wanted); studio.look(s, &camera);
+//     studio.poll(s);             // each frame, outside the renderer's
+//     studio.live(s)              // texture, uv, what it is
+//
+// Threads: loader_loop reads kept pictures; two of maker_loop make meshes and their materials
+// (make.lane), one for the live thing alone, one for pictures; draw_loop (draw.lane) draws both
+// with a renderer without a window. They sleep while nobody polls.
+
+import std.cpu;
+import std.gpu;
+import std.mem;
+import std.time;
+import eng.procgen.materials as matter;
+import eng.procgen.nature;
+import eng.render;
+
+pub const PICTURE: u32 = 160;
+pub const LIVE_W: u32 = 1600;
+pub const LIVE_H: u32 = 1120;
+const ACROSS: u32 = 24;   // pictures in a row of the sheet
+const PICTURE_TEXELS: u64 = u64(PICTURE) * u64(PICTURE);
+const LIVE_BYTES: u64 = u64(LIVE_W) * u64(LIVE_H) * 4;
+const BATCH: u32 = 6;     // pictures to the GPU in a frame, at most
+const PARAMS: u64 = 240;
+pub const SLOTS: u32 = 4;
+
+// Where a picture has got to (atomic).
+const NEW: u32 = 0;       // not looked for on disk
+const LOADING: u32 = 1;
+const MISSING: u32 = 2;   // to be made
+const MAKING: u32 = 3;
+const PIXELS: u32 = 4;    // to go to the GPU
+const SHOWN: u32 = 5;
+const FAILED: u32 = 6;
+
+const SLOT_FREE: u32 = 0;
+const SLOT_WRITTEN: u32 = 1;
+const SLOT_COPYING: u32 = 2;
+
+// Something to make: a mesh recipe with its sliders set.
+pub struct Wanted
+{
+    recipe: [64]u8,
+    recipe_len: u32,
+    seed: u32,
+    params: [PARAMS]u8,
+    // each slot's look by its name in the catalog, whose text it is ("": the recipe's own stone)
+    looks: [SLOTS][]const u8,
+    // a number of its own: the view goes back to fit it when that changes
+    thing: u32,
+}
+
+// From where the live one is seen.
+pub struct Look
+{
+    yaw: f32,
+    pitch: f32,
+    zoom: f32 = 1.0,   // 1: it fits
+    pan: f32x2,        // shares of the picture's height
+    width: u32,        // of the picture, at most LIVE_W x LIVE_H
+    height: u32,
+}
+
+pub struct Live
+{
+    texture: u32,      // 0: nothing yet
+    uv: f32x4,
+    thing: u32,        // whose it is
+    triangles: u32,
+    size: f32x3,       // width, height and depth, in meters
+    behind: bool,      // a newer one is being made
+    why: []const u8,   // it could not be made ("": it was)
+}
+
+struct Written
+{
+    width: u32,
+    height: u32,
+    order: u32,
+    thing: u32,
+    serial: u32,   // of the Wanted it shows
+    triangles: u32,
+    size: f32x3,
+}
+
+pub struct Studio
+{
+    presets: *const nature.Presets,
+    looks: *const matter.Looks,
+    dir: [600]u8,
+    dir_len: u32,
+    r: *render.Renderer,
+    validation: bool,
+    // main -> threads
+    quit: u32,
+    beat: u64,      // when it was last polled (ns, atomic)
+    wake_draw: u64,
+    wake_live: u64,
+    wake_makes: u64,
+    lock: u32,
+    wanted: Wanted,
+    serial: u32,    // of `wanted` (atomic); 0: none
+    showing: u32,   // the live one is on screen (atomic)
+    camera: Look,
+    camera_serial: u32,
+    // the pictures
+    state: []u32,
+    stamp: []u32,       // the frame it was last asked for in
+    clock: u32,
+    pixels: []u32,
+    keys: []u64,
+    code: []u64,        // the generator's (bake.recipe_hash) that made each
+    up: []bool,         // it has been on the GPU
+    sheet: gpu.Image,
+    sheet_size: u32x2,
+    sheet_ready: bool,
+    sheet_staging: gpu.Buffer,
+    sheet_at: [2]u64,   // the timeline's value each half is free at
+    // the live image
+    image: gpu.Image,
+    image_ready: bool,
+    staging: gpu.Buffer,
+    slot_pixels: [2][]u32,
+    slot_state: [2]u32,
+    slot_info: [2]Written,
+    slot_value: [2]u64,
+    shown: Written,
+    why: [160]u8,
+    why_len: u32,
+    // the main thread's commands
+    timeline: gpu.Semaphore,
+    submitted: u64,
+    cmds: [4]gpu.CommandBuffer,
+    cmd_at: u32,
+    cmd_value: [4]u64,
+    // the threads
+    makers: [2]Maker,
+    loader: cpu.Thread,
+    drawer: cpu.Thread,
+    running: bool,
+    // what the drawing thread says
+    draw_ns: u64,
+    failed: u32,
+    arena: mem.Arena,
+}
+
+// Its threads start with the first poll. Null: the GPU has no room.
+pub fn create(
+    r: *render.Renderer,
+    presets: *const nature.Presets,
+    looks: *const matter.Looks,
+    dir: []const u8,
+) -> *Studio
+{
+    var arena = mem.arena_reserve(u64(1) << 30);
+    let s = &mem.alloc(&arena, Studio, 1)[0];
+    s.arena = arena;
+    s.presets = presets;
+    s.looks = looks;
+    s.r = r;
+    s.dir_len = trunc(u32, min(len(dir), len(s.dir)));
+    for (i in 0..u64(s.dir_len)) { s.dir[i] = dir[i]; }
+    let n = u64(presets.count);
+    s.state = mem.alloc(&s.arena, u32, n);
+    s.stamp = mem.alloc(&s.arena, u32, n);
+    s.keys = mem.alloc(&s.arena, u64, n);
+    s.code = mem.alloc(&s.arena, u64, n);
+    s.up = mem.alloc(&s.arena, bool, n);
+    for (i in 0..n)
+    {
+        s.state[i] = NEW;
+        s.stamp[i] = 0;
+        s.code[i] = 0;
+        s.up[i] = false;
+        s.keys[i] = key_of(&presets.items[i]);
+    }
+    s.pixels = mem.alloc(&s.arena, u32, n * PICTURE_TEXELS);
+    s.camera = { zoom = 1.0, width = 800, height = 600, .. };
+    if (!make_images(s)) { return null; }
+    s.wake_draw = make_event();
+    s.wake_live = make_event();
+    s.wake_makes = make_event();
+    return s;
+}
+
+fn make_images(s: *Studio) -> bool
+{
+    let dev = s.r.dev;
+    let rows = (max(s.presets.count, 1) + ACROSS - 1) / ACROSS;
+    s.sheet_size = u32x2(ACROSS, rows) * PICTURE;
+    let (sheet, e1) = gpu.create_image(
+        dev,
+        {
+            format = .bgra8_srgb,
+            usage = { sampled = 1, copy_dst = 1, .. },
+            width = s.sheet_size.x,
+            height = s.sheet_size.y,
+            name = "nature pictures",
+            ..
+        },
+    );
+    let (image, e2) = gpu.create_image(
+        dev,
+        {
+            format = .bgra8_srgb,
+            usage = { sampled = 1, copy_dst = 1, .. },
+            width = LIVE_W,
+            height = LIVE_H,
+            name = "nature live",
+            ..
+        },
+    );
+    let (a, e3) = gpu.create_buffer(
+        dev,
+        {
+            size = u64(BATCH) * PICTURE_TEXELS * 8,
+            usage = { copy_src = 1, .. },
+            memory = .upload,
+            name = "nature pictures staging",
+        },
+    );
+    let (b, e4) = gpu.create_buffer(
+        dev,
+        {
+            size = LIVE_BYTES * 2,
+            usage = { copy_src = 1, .. },
+            memory = .upload,
+            name = "nature live staging",
+        },
+    );
+    let (timeline, e5) = gpu.create_timeline(dev, 0);
+    if (e1 != .ok || e2 != .ok || e3 != .ok || e4 != .ok || e5 != .ok) { return false; }
+    s.sheet = sheet;
+    s.image = image;
+    s.sheet_staging = a;
+    s.staging = b;
+    s.timeline = timeline;
+    for (k in u64(0)..4)
+    {
+        let (cmd, e) = gpu.create_command_buffer(dev);
+        if (e != .ok) { return false; }
+        s.cmds[k] = cmd;
+    }
+    for (k in u64(0)..2)
+    {
+        s.slot_pixels[k] = gpu.values(dev, gpu.range(b, k * LIVE_BYTES, LIVE_BYTES), u32);
+    }
+    return true;
+}
+
+// Stops the threads and gives everything back. The main renderer must be idle.
+pub fn destroy(s: *Studio)
+{
+    if (s.running)
+    {
+        cpu.atomic_store(&s.quit, 1, .release);
+        set_event(s.wake_draw);
+        set_event(s.wake_live);
+        set_event(s.wake_makes);
+        // (it draws what the makers made: first)
+        cpu.join(s.drawer);
+        cpu.join(s.loader);
+        cpu.join(s.makers[0].thread);
+        cpu.join(s.makers[1].thread);
+    }
+    let dev = s.r.dev;
+    gpu.wait(dev, s.timeline, s.submitted, 0xFFFFFFFFFFFFFFFF);
+    for (k in 0..4) { gpu.destroy_command_buffer(dev, s.cmds[k]); }
+    gpu.destroy_semaphore(dev, s.timeline);
+    gpu.destroy_buffer(dev, s.sheet_staging);
+    gpu.destroy_buffer(dev, s.staging);
+    gpu.destroy_image(dev, s.sheet);
+    gpu.destroy_image(dev, s.image);
+    var arena = s.arena;
+    mem.arena_release(&arena);
+}
+
+fn dir_of(s: *const Studio) -> []const u8 { return s.dir[0..u64(s.dir_len)]; }
+
+fn take_lock(s: *Studio)
+{
+    while (true)
+    {
+        let (_, got) = cpu.atomic_cas(&s.lock, 0, 1, .acq_rel);
+        if (got) { return; }
+    }
+}
+
+fn drop_lock(s: *Studio) { cpu.atomic_store(&s.lock, 0, .release); }
+
+// Someone polled it a moment ago.
+fn is_open(s: *Studio) -> bool
+{
+    let at = cpu.atomic_load(&s.beat, .acquire);
+    let now = time.now_ns();
+    return now < at || now - at < 1500000000;
+}
+
+fn quits(s: *Studio) -> bool { return cpu.atomic_load(&s.quit, .acquire) != 0; }
+
+// ---------------------------------------------------------------------------
+// What the main thread asks for
+
+// Preset i's picture, wanted now: its texture (0: not made yet) and its part of it.
+pub fn picture(s: *Studio, i: u32) -> (u32, f32x4)
+{
+    if (i >= s.presets.count) { return (0, f32x4(0.0)); }
+    s.stamp[i] = s.clock;
+    if (!s.up[i]) { return (0, f32x4(0.0)); }
+    let at = f32x2(f32(i % ACROSS), f32(i / ACROSS)) * f32(PICTURE);
+    let size = f32x2(f32(s.sheet_size.x), f32(s.sheet_size.y));
+    return (gpu.texture(s.sheet), f32x4(at / size, (at + f32(PICTURE)) / size));
+}
+
+// It cannot be made.
+pub fn picture_failed(s: *Studio, i: u32) -> bool
+{
+    return cpu.atomic_load(&s.state[i], .acquire) == FAILED;
+}
+
+// How many pictures are there, of how many.
+pub fn pictures_done(s: *Studio) -> (u32, u32)
+{
+    var n: u32 = 0;
+    for (i in 0..s.presets.count)
+    {
+        let at = cpu.atomic_load(&s.state[i], .relaxed);
+        n += u32(u1(at == SHOWN || at == FAILED));
+    }
+    return (n, s.presets.count);
+}
+
+fn same_wanted(a: *const Wanted, b: *const Wanted) -> bool
+{
+    var same = a.recipe_len == b.recipe_len && a.seed == b.seed && a.thing == b.thing;
+    for (i in 0..u64(min(a.recipe_len, b.recipe_len)))
+    {
+        same = same && a.recipe[i] == b.recipe[i];
+    }
+    for (i in 0..PARAMS) { same = same && a.params[i] == b.params[i]; }
+    for (k in 0..u64(SLOTS)) { same = same && same_text(a.looks[k], b.looks[k]); }
+    return same;
+}
+
+fn same_text(a: []const u8, b: []const u8) -> bool
+{
+    if (len(a) != len(b)) { return false; }
+    for (i in 0..len(a)) { if (a[i] != b[i]) { return false; } }
+    return true;
+}
+
+// What the live picture shows from now on.
+pub fn show(s: *Studio, w: *const Wanted)
+{
+    if (s.serial != 0 && same_wanted(&s.wanted, w)) { return; }
+    take_lock(s);
+    slice(&s.wanted, 1)[0] = slice(w, 1)[0];
+    s.why_len = 0;
+    drop_lock(s);
+    cpu.atomic_add(&s.serial, 1, .acq_rel);
+    set_event(s.wake_live);
+}
+
+// From where. Each frame the live picture is on screen.
+pub fn look(s: *Studio, c: *const Look)
+{
+    cpu.atomic_store(&s.showing, 2, .release);
+    let was = &s.camera;
+    let same = was.yaw == c.yaw
+        && was.pitch == c.pitch
+        && was.zoom == c.zoom
+        && was.pan.x == c.pan.x
+        && was.pan.y == c.pan.y
+        && was.width == c.width
+        && was.height == c.height;
+    if (same) { return; }
+    take_lock(s);
+    s.camera = slice(c, 1)[0];
+    drop_lock(s);
+    cpu.atomic_add(&s.camera_serial, 1, .acq_rel);
+    set_event(s.wake_draw);
+}
+
+pub fn live(s: *Studio) -> Live
+{
+    let w = &s.shown;
+    var out = Live{ why = "", thing = w.thing, triangles = w.triangles, size = w.size, .. };
+    out.behind = w.serial != s.serial;
+    take_lock(s);
+    if (s.why_len > 0) { out.why = s.why[0..u64(s.why_len)]; out.behind = false; }
+    drop_lock(s);
+    if (!s.image_ready || w.width == 0) { return out; }
+    out.texture = gpu.texture(s.image);
+    out.uv = f32x4(0.0, 0.0, f32(w.width) / f32(LIVE_W), f32(w.height) / f32(LIVE_H));
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Each frame: what the threads made goes to the GPU
+
+pub fn poll(s: *Studio)
+{
+    cpu.atomic_store(&s.beat, time.now_ns(), .release);
+    s.clock += 1;
+    let showing = cpu.atomic_load(&s.showing, .acquire);
+    // (look() says 2 each frame; without it the live one is not on screen)
+    if (showing > 0) { cpu.atomic_store(&s.showing, showing - 1, .release); }
+    if (!s.running)
+    {
+        s.running = true;
+        s.makers[0] = { s = s, live = true, side = 512, .. };
+        s.makers[1] = { s = s, live = false, side = 256, .. };
+        s.loader = cpu.spawn(&s.arena, loader_loop, s);
+        for (k in 0..2) { s.makers[k].thread = cpu.spawn(&s.arena, maker_loop, &s.makers[k]); }
+        s.drawer = cpu.spawn(&s.arena, draw_loop, s);
+    }
+    take_live(s);
+    take_pictures(s);
+}
+
+// A command buffer nobody uses, begun; false: all are on their way.
+fn begin_cmd(s: *Studio) -> (u32, bool)
+{
+    let dev = s.r.dev;
+    let k = s.cmd_at;
+    if (gpu.value(dev, s.timeline) < s.cmd_value[k]) { return (0, false); }
+    s.cmd_at = (k + 1) % 4;
+    gpu.begin(dev, s.cmds[k], .once);
+    return (k, true);
+}
+
+// Ended and sent: the timeline's value when it is done.
+fn end_cmd(s: *Studio, k: u32) -> u64
+{
+    let dev = s.r.dev;
+    gpu.end(dev, s.cmds[k]);
+    s.submitted += 1;
+    s.cmd_value[k] = s.submitted;
+    let signals: [1]gpu.Signal = [{ semaphore = s.timeline, value = s.submitted }];
+    gpu.submit(dev, s.cmds[k], [], signals[..]);
+    return s.submitted;
+}
+
+fn open_image(s: *Studio, k: u32, image: gpu.Image, held: bool)
+{
+    gpu.barrier(
+        s.r.dev,
+        s.cmds[k],
+        [],
+        [
+            {
+                image = image,
+                src_stages = { fragment_shader = 1, .. },
+                src_access = { sampled_read = 1, .. },
+                dst_stages = { copy = 1, .. },
+                dst_access = { copy_write = 1, .. },
+                old_layout = select(held, gpu.Layout.read, gpu.Layout.discard),
+                new_layout = .copy_dst,
+                ..
+            },
+        ],
+    );
+}
+
+fn shut_image(s: *Studio, k: u32, image: gpu.Image)
+{
+    gpu.barrier(
+        s.r.dev,
+        s.cmds[k],
+        [],
+        [
+            {
+                image = image,
+                src_stages = { copy = 1, .. },
+                src_access = { copy_write = 1, .. },
+                dst_stages = { fragment_shader = 1, .. },
+                dst_access = { sampled_read = 1, .. },
+                old_layout = .copy_dst,
+                new_layout = .read,
+                ..
+            },
+        ],
+    );
+}
+
+fn take_live(s: *Studio)
+{
+    let dev = s.r.dev;
+    let done = gpu.value(dev, s.timeline);
+    var newest: u32 = 2;
+    for (k in u32(0)..2)
+    {
+        let at = cpu.atomic_load(&s.slot_state[k], .acquire);
+        if (at == SLOT_COPYING && done >= s.slot_value[k])
+        {
+            cpu.atomic_store(&s.slot_state[k], SLOT_FREE, .release);
+            set_event(s.wake_draw);
+        }
+        if (at != SLOT_WRITTEN) { continue; }
+        if (newest == 2) { newest = k; continue; }
+        if (s.slot_info[k].order > s.slot_info[newest].order) { newest = k; }
+    }
+    if (newest == 2) { return; }
+    let other = 1 - newest;
+    if (cpu.atomic_load(&s.slot_state[other], .acquire) == SLOT_WRITTEN)
+    {
+        cpu.atomic_store(&s.slot_state[other], SLOT_FREE, .release);
+    }
+    let (k, free) = begin_cmd(s);
+    if (!free) { return; }
+    let info = s.slot_info[newest];
+    open_image(s, k, s.image, s.image_ready);
+    gpu.copy_buffer_to_image(
+        dev,
+        s.cmds[k],
+        gpu.range(s.staging, u64(newest) * LIVE_BYTES, u64(info.width) * u64(info.height) * 4),
+        s.image,
+        { width = info.width, height = info.height, depth = 1, .. },
+    );
+    shut_image(s, k, s.image);
+    s.slot_value[newest] = end_cmd(s, k);
+    s.image_ready = true;
+    s.shown = info;
+    cpu.atomic_store(&s.slot_state[newest], SLOT_COPYING, .release);
+}
+
+fn take_pictures(s: *Studio)
+{
+    let dev = s.r.dev;
+    var list: [BATCH]u32 = undefined;
+    var n: u32 = 0;
+    for (i in 0..s.presets.count)
+    {
+        if (n < BATCH && cpu.atomic_load(&s.state[i], .acquire) == PIXELS)
+        {
+            list[n] = i;
+            n += 1;
+        }
+    }
+    if (n == 0) { return; }
+    let done = gpu.value(dev, s.timeline);
+    var half: u32 = 2;
+    for (h in u32(0)..2) { if (done >= s.sheet_at[h]) { half = h; } }
+    if (half == 2) { return; }
+    let (k, free) = begin_cmd(s);
+    if (!free) { return; }
+    if (!s.sheet_ready)
+    {
+        open_image(s, k, s.sheet, false);
+        s.sheet_ready = true;
+    }
+    else
+    {
+        open_image(s, k, s.sheet, true);
+    }
+    let room = PICTURE_TEXELS * 4;
+    for (q in 0..n)
+    {
+        let i = list[q];
+        let at = (u64(half) * u64(BATCH) + u64(q)) * room;
+        let to = gpu.values(dev, gpu.range(s.sheet_staging, at, room), u32);
+        let from = s.pixels[u64(i) * PICTURE_TEXELS..(u64(i) + 1) * PICTURE_TEXELS];
+        for (t in 0..PICTURE_TEXELS) { to[t] = from[t]; }
+        gpu.copy_buffer_to_image(
+            dev,
+            s.cmds[k],
+            gpu.range(s.sheet_staging, at, room),
+            s.sheet,
+            {
+                x = i % ACROSS * PICTURE,
+                y = i / ACROSS * PICTURE,
+                width = PICTURE,
+                height = PICTURE,
+                depth = 1,
+                ..
+            },
+        );
+        s.up[i] = true;
+        cpu.atomic_store(&s.state[i], SHOWN, .release);
+    }
+    shut_image(s, k, s.sheet);
+    s.sheet_at[half] = end_cmd(s, k);
+}
