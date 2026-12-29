@@ -13,3 +13,5 @@ lane-out\cockpit\cockpit.exe Cockpit.lproject --vr
 How ([src/cockpit.lane](src/cockpit.lane)): `game.sit` each step remembers how the player sits, `game.seat_room` gives `View.room` for the jet as it is drawn between two steps, and the same with the jet at rest gives the hands in the cockpit's own space, where flying does not move them. Speed, roll and pitch are the `Jet` component's.
 
 [tools/make_scene.py](tools/make_scene.py) writes the meshes and the scene.
+
+Agents fly it without a headset: `play_step`'s `headset` and `eye` ([tools/mcp](../../../tools/mcp/README.md#playing-the-game)). The stick's grip is at `[0, -0.53, -0.36]` from the resting eyes.

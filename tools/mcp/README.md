@@ -352,6 +352,19 @@ An agent plays through three tools, deterministically:
   - Each step is also a frame to the game (its `frame` hook, 1/120 s, on the step), so its
     animation, camera and sounds go on as they do for a player.
   - The same steps from the same scene give the same state (`digest` says so).
+- **In a headset**, without one: an input's `headset` puts head and hands into the game
+  (`Input.headset`), and `eye` (`left`, `right`, `both` side by side) of `play_step` and `screenshot`
+  answers with what the eyes see, at the headset's level of the editor's quality.
+  - `{"input": {"headset": {}}}` first: worn, looking ahead. Games take the seat from that.
+  - `{"ticks": 60, "input": {"headset": {"right": {"at": [0, -0.53, -0.36], "squeeze": 1}}}, "eye": "both"}`:
+    `at` is `[right, up, back]` in meters from where the eyes rest, `turn` `[right, up, lean]` in degrees
+    from straight ahead with the thumb up. `head` and `turn` of `headset` itself are the head's.
+  - Head and hands glide there over the span; `trigger`, `squeeze`, `stick` and `press` (`stick`, `lower`,
+    `upper`, `menu`) are there at once. What is left out stays as it was, in later calls too. A hand that
+    is `false` is not tracked, `"headset": false` takes it off.
+  - The controllers are also the gamepad they are in the player. `game_state` has `headset`: head, where it
+    looks, and hands in the world. Such a Play is not kept for Replay.
+  - The pictures have one sample a pixel and no fovea, and say nothing about frame rate or comfort.
 - `game_command {"line": "go Forge"}` hands the game a line of text: what it offers is its own.
 - `play_run {"seconds": 2}` runs Play on real time, then pauses it again; with `"input": {"hold":
   ["w"], "look": [2, 0]}` it holds those through the run, `look` in mouse pixels each frame. That is
