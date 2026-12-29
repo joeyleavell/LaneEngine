@@ -35,7 +35,7 @@ xr.stop(x); render.destroy(&r); xr.close(x);
 ```
 
 `samples/vr` is that loop with a project's scene, hands, and things to pick up and throw. One unit is
-one meter; `Origin` is where the floor of the player's room is in the world.
+one meter; `Origin` is where the floor of the player's room is in the world, and how it is turned and tilted.
 
 ## Hands
 
