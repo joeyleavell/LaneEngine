@@ -21,7 +21,7 @@ while (!x.over)
             let (image, got) = xr.acquire(x, e);
             render.set_output(&r, image);
             render.begin_frame(&r);                    // the scene's changes: with eye 0 only
-            render.camera_cut(&r);
+            render.eye(&r, e);
             render.end_frame(&r, xr.view(x, e, origin));
             xr.release(x, e);
         }
@@ -55,11 +55,14 @@ origin = xr.turn(x, origin, angle);            // around the head, wherever in t
 
 ## What it is not yet
 
-- **Fast.** The renderer draws a whole frame for each eye: culling, shadows and all, twice.
+- **Fast.** The renderer draws a whole frame for each eye. Only the shadow maps are shared
+  (`render.eye`); culling, the solids and every pixel's light are done twice. Drawing the solids
+  for both eyes at once (multiview) would save little: they are a tenth of an eye's time, and the
+  rest goes by the number of pixels.
 - **Smooth where cut out.** Edges have 4 samples a pixel (`render.Desc.samples`, `--samples` in
-  samples/vr) and SMAA 1x after, but leaves cut out of a picture have only the latter. Nothing may be gathered over frames, as the
-  frame before was the other eye's (`render.for_headset`, `camera_cut`), so fog and clouds have no
-  history either.
+  samples/vr) and SMAA 1x after, but leaves cut out of a picture have only the latter. Nothing may
+  be gathered over frames, as the frame before was the other eye's (`render.for_headset`,
+  `render.eye`), so fog and clouds have no history either.
 - **Thrifty with pixels.** The renderer's view space needs the middle of the picture straight ahead,
   while an eye sees farther outward than toward the nose. Each eye draws the wider side both ways
   and `end_frame` tells the runtime so. The picture is spread over more than the eye sees, so it is
