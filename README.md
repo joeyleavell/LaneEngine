@@ -24,7 +24,8 @@ lakes and bays.
 
 ## VR
 
-[eng.xr](eng/xr/README.md) shows a scene in a headset through OpenXR; `samples/vr` walks through one.
+[eng.xr](eng/xr/README.md) shows a scene in a headset through OpenXR; `samples/vr` walks through
+one, with hands that pick things up and throw them.
 
 ## Sound
 

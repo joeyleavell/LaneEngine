@@ -31,8 +31,27 @@ while (!x.over)
 xr.stop(x); render.destroy(&r); xr.close(x);
 ```
 
-`samples/vr` is that loop with a project's scene. One unit is one meter; `Origin` is where the floor
-of the player's room is in the world.
+`samples/vr` is that loop with a project's scene, hands, and things to pick up and throw. One unit is
+one meter; `Origin` is where the floor of the player's room is in the world.
+
+## Hands
+
+`begin_frame` reads the controllers for the moment the frame is shown ([hands.lane](hands.lane)):
+
+```lane
+let h = xr.hand(x, xr.RIGHT, origin);          // in the world: position, rotation, velocity, spin, aim
+if (h.tracked && h.squeeze > 0.6) { ... }      // trigger, squeeze, stick, lower (A, X), upper (B, Y), menu
+xr.buzz(x, xr.RIGHT, 0.5, 0.04);               // strength, seconds
+origin.position += xr.heading(x, origin) * (h.stick.y * 1.8 * dt);   // walking
+origin = xr.turn(x, origin, angle);            // around the head, wherever in the room it is
+```
+
+- Touch, Index, Windows Mixed Reality and Khronos' simple controller have bindings (`suggest_all`);
+  for others the runtime maps one of these. The actions are the same few for every program.
+- While the headset's menu is open nothing is pressed and the hands may not be tracked.
+- Step with the time between two `x.display_time`s, not between two turns of the loop: a hand and
+  what it holds are then where they will be seen. The sample's `move_things` carries a held body by
+  its velocity, so that it stays among the others and walls stop it.
 
 ## What it is not yet
 
@@ -46,4 +65,5 @@ of the player's room is in the world.
   a little softer than the headset's recommended size would be.
 - **For characters and particles.** Meshes and lights are seen to work; what is set anew every frame
   (skinning, cloth, hair) has not been tried with two `begin_frame`s to a step.
-- Controllers, haptics, a picture in the PC's window, and the HUD (`render.canvas`).
+- **Complete.** No picture in the PC's window, no HUD (`render.canvas`), no finger tracking, and
+  nothing that keeps the player out of walls.
