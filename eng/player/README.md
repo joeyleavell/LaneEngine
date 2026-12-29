@@ -17,6 +17,12 @@ Scenes may use the built-in meshes and `.glb` or `.lasset` files: from `cooked/`
 
 **Quality options.** The player starts at `--quality`; the scene's own look never changes it. A game's options menu calls `render.set_quality(r, render.quality_preset(.medium))` from its `draw` hook, and can keep the choice with [eng.quality](../quality/README.md).
 
+## In a headset
+
+`--vr` plays the project in a headset through [eng.xr](../xr/README.md), at its pace ([headset.lane](headset.lane)); the editor's **VR** button starts it. The window is only for the keyboard and to close. `--quality` is then a `render.headset_preset` (medium unless given), `--scale S` fixes the pictures' size (else it follows the GPU's time) and `--fovea F` the share that is lit pixel by pixel. Both sticks pressed: straight ahead is where the head looks now. While nobody wears the headset the game stands still.
+
+A game that does not know about headsets is shown from its camera, upright, and turned by the right stick as fast as the game turns: some people feel sick from that. Its camera's pitch, roll and zoom are not shown. What a game can do for a headset: [eng.game](../game/README.md#in-a-headset).
+
 ## Several players
 
 For a networked game ([eng.game](../game/README.md#more-than-one-player)):

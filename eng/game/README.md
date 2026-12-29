@@ -56,6 +56,17 @@ fn inspect(p: *const void, v: *game.Values)
 - `View.menu`: Escape is the game's `MENU` instead of the host's. The game then ends with `View.quit` (the player closes, the editor stops Play).
 - `View.roll` and `View.exposure` are for a camera that leans or is brighter than the scene. Count `View.cuts` up when the camera jumps: the host then drops what the renderer kept of the last frames. [eng.cine](../cine/README.md) makes such cameras.
 
+## In a headset
+
+The player's `--vr` ([eng.player](../player/README.md#in-a-headset)) plays any game: the controllers are its gamepad (A `JUMP`, B `BACK`, X `USE`, Y `USE_BACK`, triggers, grips `PREVIOUS` and `NEXT`), the eyes are put where its camera is, upright, and its HUD hangs before the head. A game that knows about headsets ([headset.lane](headset.lane)) gets more:
+
+- `Input.headset` has the head and both hands in the player's room (null: nobody wears one): where the palm is and points, how fast it moves, what the fingers press. Recordings made in a headset have it too.
+- `View.room` says where the room's floor is in the game's world, and how it is turned; it points into the game's state. The game moves it to walk the player (`turn_room` turns them on the spot).
+- `placed(input.headset, room)` is head and hands in the world.
+- `Frame.headset` is where they will be when the picture is shown: draw hands from it.
+
+A scene without a game can be walked in: left stick moves, right stick turns, and goes up and down ([bodies.lane](bodies.lane) is the example). A networked game's commands are too small for hands yet.
+
 ## Files and saves
 
 [files.lane](files.lane), with the `Support` a game got in `bind_support`:
