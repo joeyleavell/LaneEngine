@@ -276,6 +276,9 @@ pub struct Desc
     // Without a window: light the frame into an image of its own (LIT, or with
     // readback LIT_READBACK: lit_pixels). In a window a 3D frame is always lit.
     lit: bool = false,
+    // Lit frames: how many samples a pixel the G-buffer is drawn with (1, 2 or 4), for edges that
+    // are smooth without the frames before (msaa.lane).
+    samples: u32 = 1,
     environment: Environment,
     // the lit image in packed RGB: half the memory, but soft gradients band
     packed_hdr: bool = false,
@@ -374,6 +377,9 @@ pub struct ViewPass
 }
 
 pub enum ToneMap : u8 { aces, reinhard, gt7, }
+
+// What the ambient occlusion's history was made with.
+struct AoShape { radius: f32, strength: f32, thin: f32, power: f32 }
 
 // The anti-aliasing after tone mapping (Quality.aa).
 pub enum AntiAliasing : u8 { none, fxaa, smaa, }
@@ -720,6 +726,8 @@ pub struct Renderer
     // Lighting (lit frames)
     hdr_format: gpu.Format,
     lit: bool,                    // the graph lights the frame
+    samples: u32,                 // a pixel of the G-buffer (Desc.samples)
+    msaa: *Msaa,
     look: Lighting,               // set_lighting: the scene's
     quality: Quality,             // set_quality: the user's
     lighting: FrameLighting,      // combine(look, quality): what the frame reads
@@ -872,10 +880,7 @@ pub struct Renderer
     prev_view_proj: f32x4x4,
     depth_valid: bool,   // the depth image holds the last frame's (prev_view_proj, prev_jitter)
     ao_valid: bool,
-    prev_radius: f32,
-    prev_strength: f32,
-    prev_thin: f32,
-    prev_power: f32,
+    prev_ao: AoShape,
     bloom: gpu.Pipeline,
     tonemap: gpu.Pipeline,
     tone_table: ToneTable,
@@ -1308,10 +1313,10 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
         {
             let load = select(arg == 1, gpu.Load.load, gpu.Load.clear);   // (cleared to zero)
             let colors: [4]gpu.Attachment = [
-                { image = target(r, .albedo), load = load, .. },
-                { image = target(r, .normal), load = load, .. },
-                { image = target(r, .material), load = load, .. },
-                { image = target(r, .velocity), load = load, .. },
+                { image = drawn(r, .albedo), load = load, .. },
+                { image = drawn(r, .normal), load = load, .. },
+                { image = drawn(r, .material), load = load, .. },
+                { image = drawn(r, .velocity), load = load, .. },
             ];
             gpu.begin_rendering(
                 dev,
@@ -1321,7 +1326,7 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
                     height = r.height,
                     colors = colors[..],
                     // reverse-Z: 0 is far
-                    depth = { image = target(r, .depth), load = load, clear_depth = 0.0, .. },
+                    depth = { image = drawn(r, .depth), load = load, clear_depth = 0.0, .. },
                     ..
                 },
             );
@@ -1603,6 +1608,9 @@ fn record_pass(r: *Renderer, cmd: gpu.CommandBuffer, s: u32, pass: frame.Pass, a
         case .water: { record_water(r, cmd, up, s); }
         case .hair_make: { record_hair_make(r, cmd, up, s, arg); }
         case .hair_draw: { record_hair_draw(r, cmd, s); }
+        case .msaa_split: { record_msaa_split(r, cmd, arg == 1); }
+        case .msaa_blend: { record_msaa_blend(r, cmd); }
+        case .msaa_lay: { record_msaa_lay(r, cmd); }
         case .hair_lay: { record_hair_lay(r, cmd, up); }
         case .skin_find, .skin_light, .skin_across, .skin_down:
         {
@@ -2485,6 +2493,7 @@ fn update_graph(r: *Renderer)
     let real_time = frame.Config{
         has_scene = r.has_scene,
         lit = lit,
+        msaa = lit && r.has_scene && r.samples > 1,
         presenting = r.presenting,
         editor = r.editor,
         readback = r.lit_readback,
@@ -2941,6 +2950,9 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
     r.has_scene = !presenting || desc.scene;
     r.hdr_format = select(desc.packed_hdr, BLOOM_FORMAT, gpu.Format.rgba16_float);
     r.lit = desc.lit || (presenting && desc.scene);
+    r.msaa = &mem.alloc(arena, Msaa, 1)[0];
+    r.samples = select(r.lit, select(desc.samples >= 4, u32(4), max(desc.samples, 1)), u32(1));
+    if (r.samples == 3) { r.samples = 2; }
     r.look = { .. };
     r.quality = quality_preset(.high);
     r.lighting = combine(r.look, r.quality);
@@ -3195,6 +3207,7 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
             depth_test = true,
             depth_write = true,
             depth_compare = .greater,
+            samples = r.samples,
             name = "g-buffer",
             ..
         },
@@ -3217,6 +3230,7 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
             depth_test = true,
             depth_write = true,
             depth_compare = .greater,
+            samples = r.samples,
             name = "g-buffer alpha-tested",
             ..
         },
@@ -3691,7 +3705,10 @@ pub fn create(arena: *mem.Arena, desc: Desc) -> (Renderer, bool)
 
     if (!make_targets(&r)) { return (r, false); }
     if (!make_defaults(&r)) { return (r, false); }
-    if (r.lit && (!make_stbn(&r) || !make_smaa_luts(&r))) { return (r, false); }
+    if (r.lit && (!make_stbn(&r) || !make_smaa_luts(&r) || !make_msaa_pipelines(&r)))
+    {
+        return (r, false);
+    }
     if (r.lit && !make_environment(&r, desc.environment, desc.float_probe)) { return (r, false); }
     return (r, true);
 }
@@ -3919,6 +3936,7 @@ fn make_targets(r: *Renderer) -> bool
     r.targets[bitcast(u8, frame.Res.normal)] = normal;
     r.targets[bitcast(u8, frame.Res.material)] = material;
     r.targets[bitcast(u8, frame.Res.depth)] = depth;
+    if (!make_msaa_images(r)) { return false; }
     // The atlas survives resize. All window-sized images are new.
     for (i in 0..frame.RESOURCE_COUNT)
     {
@@ -4104,6 +4122,7 @@ pub fn resize(r: *Renderer) -> bool
     release_motion(r);
     release_skin(r);
     release_reflections(r);
+    release_msaa(r);
     if (!make_swapchain(r) || !make_targets(r)) { return false; }
     camera_cut(r);   // the frames in flight covered another size
     return true;
@@ -5078,10 +5097,10 @@ fn write_lighting(r: *Renderer, up: *data.FrameUpload, view: data.View)
     flags.local_shadows = u1(r.graph_cfg.local_shadows);
     let reuse = r.ao_valid
         && l.temporal_ao
-        && l.ao_radius == r.prev_radius
-        && l.ao_strength == r.prev_strength
-        && l.ao_thin_occluders == r.prev_thin
-        && l.ao_power == r.prev_power;
+        && l.ao_radius == r.prev_ao.radius
+        && l.ao_strength == r.prev_ao.strength
+        && l.ao_thin_occluders == r.prev_ao.thin
+        && l.ao_power == r.prev_ao.power;
     // Only rasterization and reconstruction jitter. Culling, clusters and
     // shadow fitting keep the stable camera.
     let enabled = r.graph_cfg.taa;
@@ -5534,10 +5553,10 @@ pub fn end_frame(r: *Renderer, view: data.View) -> bool
         r.depth_valid = r.graph_cfg.has_scene;
         r.prev_count = r.object_count;
         r.taa_valid = up.lighting.flags.taa_enabled == 1;
-        r.prev_radius = r.lighting.ao_radius;
-        r.prev_strength = r.lighting.ao_strength;
-        r.prev_thin = r.lighting.ao_thin_occluders;
-        r.prev_power = r.lighting.ao_power;
+        r.prev_ao.radius = r.lighting.ao_radius;
+        r.prev_ao.strength = r.lighting.ao_strength;
+        r.prev_ao.thin = r.lighting.ao_thin_occluders;
+        r.prev_ao.power = r.lighting.ao_power;
         r.ao_valid = r.graph_cfg.ao && r.lighting.temporal_ao;
         r.gi_valid = r.graph_cfg.ssgi;
         // (what the probes saw before it was filled does not count)

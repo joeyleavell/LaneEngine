@@ -56,7 +56,8 @@ origin = xr.turn(x, origin, angle);            // around the head, wherever in t
 ## What it is not yet
 
 - **Fast.** The renderer draws a whole frame for each eye: culling, shadows and all, twice.
-- **Sharp at the edges.** SMAA 1x or FXAA, no MSAA. Nothing may be gathered over frames, as the
+- **Smooth where cut out.** Edges have 4 samples a pixel (`render.Desc.samples`, `--samples` in
+  samples/vr) and SMAA 1x after, but leaves cut out of a picture have only the latter. Nothing may be gathered over frames, as the
   frame before was the other eye's (`render.for_headset`, `camera_cut`), so fog and clouds have no
   history either.
 - **Thrifty with pixels.** The renderer's view space needs the middle of the picture straight ahead,
