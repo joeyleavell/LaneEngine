@@ -63,6 +63,7 @@ The player's `--vr` ([eng.player](../player/README.md#in-a-headset)) plays any g
 - `Input.headset` has the head and both hands in the player's room (null: nobody wears one): where the palm is and points, how fast it moves, what the fingers press. Recordings made in a headset have it too.
 - `View.room` says where the room's floor is in the game's world, and how it is turned; it points into the game's state. The game moves it to walk the player (`turn_room` turns them on the spot).
 - `placed(input.headset, room)` is head and hands in the world.
+- Someone who sits in what flies or drives pitches and rolls with it (`Room.tilt`): keep a `PilotSeat`, call `sit(&seat, input.headset)` in each step, and give `View.room` the `seat_room(&seat, eye, rotation)` of the vehicle as it is drawn. Pressing both sticks takes the seat again. [Cockpit](../../samples/games/cockpit/README.md) does that.
 - `Frame.headset` is where they will be when the picture is shown: draw hands from it.
 
 A scene without a game can be walked in: left stick moves, right stick turns, and goes up and down ([bodies.lane](bodies.lane) is the example). A networked game's commands are too small for hands yet.
