@@ -10,7 +10,7 @@ lane-out\cockpit\cockpit.exe Cockpit.lproject --vr
 ```
 
 - **In a headset:** sit, look straight ahead and press both sticks to take the seat. Close your right hand (grip) at the stick to hold it, then move the hand: sideways rolls, back pulls. The left hand holds the throttle on the left console the same way: forward is more, and it stays where you let go. The left thumbstick is the rudder and steers the nose wheel, A is the brakes. The gear's handle is on the left wall before the throttle: close the left hand on it and move it up or down; X and Y move the throttle too.
-- **On a monitor** (without `--vr`): A and D roll, W and S push and pull, E and Q more and less throttle, the left and right arrows the rudder and the nose wheel, the down and up arrows the gear, Space the brakes, the right mouse button drops a bomb, Shift locks the next target, Tab looks down at the screens and back, the mouse presses their buttons, R starts again. The keys 1, 2 and 3 start on the runway, on the way down to it, and in the valley.
+- **On a monitor** (without `--vr`): A and D roll, W and S push and pull, E and Q more and less throttle, the left and right arrows the rudder and the nose wheel, the down and up arrows the gear, Space the brakes, the right mouse button drops a bomb, Shift locks the next target, the mouse presses the screens' buttons, holding its left button anywhere else and moving it looks around, Tab brings the view back ahead or down to the screens and up again, R starts again. The keys 1, 2 and 3 start on the runway, on the way down to it, and in the valley.
 
 ## How it flies
 
