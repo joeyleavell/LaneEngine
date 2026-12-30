@@ -17,7 +17,7 @@ or open `DiscGolf.lproject` in the editor and press Play.
 | | |
 |---|---|
 | Throw | Hold the left mouse button, pull the mouse back (how far is how hard: a finger's width is a toss at one's feet), and flick it ahead. A flick to the side goes off line. Letting the button go instead puts the arm down |
-| Putt | Within 22 m of the basket with Pebble in the hand. Aim at the chains, hold the left mouse button, pull back, and let the button go. The farther back, the harder: the ring climbs from the ground before the basket up to the chains and over them. It is where the disc will come to at the basket, as large as the disc and green when that is in the chains; it sways more the longer the arm is held back, and the mouse to the sides still moves it. Pushed all the way ahead, letting go only puts the arm down. Gusts are not in it. Any other disc is thrown as always |
+| Putt | Within 22 m of the basket with Pebble in the hand. Aim at the chains, hold the left mouse button, pull back, and let the button go. The farther back, the harder: the ring climbs from the ground before the basket up to the chains and over them. It is where the disc will come to at the basket, as large as the disc and green when that is in the chains; it sways, more from farther away and the longer the arm is held back, so a long putt is let go of at the right moment, and the mouse to the sides still moves it. Pushed all the way ahead, letting go only puts the arm down. Gusts are not in it. Any other disc is thrown as always |
 | A, D | Tilt the disc: hyzer and anhyzer |
 | W, S | Nose down and up |
 | Q | Flat again |
