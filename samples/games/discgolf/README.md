@@ -37,7 +37,17 @@ On a controller the right stick is the mouse and the right trigger its left butt
 
 The round, the best at each hole, the best round and the longest throws on the range are kept in `Saved Games\DiscGolf\scores.txt`. In the editor there is no menu and nothing is kept.
 
-After 15 throws at a hole the disc is picked up. A disc in a pond, or off the land, costs one throw; from a pond one plays on where it crossed the shore. The stream is not a pond: play it as it lies. Where a disc lies against a tree one stands a step or a few aside, no nearer to the basket, for nothing. What the chains hold is in. Every hole has its own share of the wind, less in the woods and more on the ridges (`Tee`, Wind).
+After 15 throws at a hole the disc is picked up. These cost one throw each, and a card says so:
+
+- *Out of bounds*: a disc that comes to rest past the red and white stakes beside the hole. One plays on from a step inside of where it went out. Only where it ends counts, not where it flies.
+- *Water*: from where it crossed the pond's shore.
+- *Brambles*: patches of thorns beside some fairways, that also stop a disc. From beside them.
+- *Mandos*: on holes 3, 6, 8 and 13 a tree with a sign has to be passed on the side its arrow points to. From the drop zone before it, and a basket hit after missing it does not count. A disc that comes back over the line is good again.
+- *Off the land*: again from the same place.
+
+Both maps show the stakes, the brambles and the mandos.
+
+The stream is not a pond: play it as it lies. Where a disc lies against a tree one stands a step or a few aside, no nearer to the basket, for nothing. What the chains hold is in. Every hole has its own share of the wind, less in the woods and more on the ridges (`Tee`, Wind).
 
 ## Computer opponents
 
@@ -107,6 +117,7 @@ The numbers are the `Disc` component's: change them in the Inspector in Play and
 - What a disc comes down in matters (`turf_of` in [src/play.lane](src/play.lane)): it skips and slides on mown ground, is caught in knee-high meadow, and moss, the floor of the wood and the longer edge of the fairway are between. Grass also takes speed from a disc that comes in low through it.
 - Leaves (`brush_leaves`) drag on a disc, and twigs take a good part of its speed now and then. Where they are comes from the trees' own crowns (`collision.leaves_at`).
 - [src/course.lane](src/course.lane): a hole's way over its corners, where one looks along it, and the ponds.
+- [src/bounds.lane](src/bounds.lane): the stakes, the brambles and the mandos. [src/penalty.lane](src/penalty.lane): what is shown of them.
 - [src/hud.lane](src/hud.lane): what is written over the picture, with the hole's map and the card.
 - [src/putt.lane](src/putt.lane): putting.
 - [src/rivals.lane](src/rivals.lane): the computer's players.
@@ -117,7 +128,7 @@ For tools, `--command` (and the editor's `game_command`) takes `hole 1`, `disc 4
 
 ## The land
 
-[tools/holes.txt](tools/holes.txt) is the course: every hole's tee, corners and basket, its width, wind and name, and the ponds, mounds, trees and boulders. After a change to it:
+[tools/holes.txt](tools/holes.txt) is the course: every hole's tee, corners and basket, its width, wind, name and bounds, and the ponds, mandos, brambles, mounds, trees and boulders. After a change to it:
 
 ```
 lane-out\course\course.exe land
@@ -128,6 +139,5 @@ The first takes a few seconds: it makes the engine's "Oak wood", 1024 m a side, 
 
 ## Not there yet
 
-- There is no out of bounds beside the holes.
 - Players are simple figures: they do not walk, and only their arm moves.
 - The menu's own keys are the mouse, the arrows and E; a name can only be typed on a keyboard.

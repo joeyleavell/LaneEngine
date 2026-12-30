@@ -21,6 +21,7 @@ MATERIALS = [('Steel', [0.50, 0.51, 0.52], 0.38, 1.0), ('Yellow band', [0.85, 0.
 SHIRTS = [(.66, .05, .03), (.03, .17, .66), (.85, .43, .02), (.04, .33, .09), (.28, .08, .53), (.82, .20, .02), (.06, .46, .50), (.72, .72, .69)]
 MATERIALS += [('Shirt %d' % (i + 1), list(c), 0.85, 0.0) for i, c in enumerate(SHIRTS)]
 MATERIALS += [('Skin', [0.52, 0.31, 0.21], 0.6, 0.0), ('Trousers', [0.06, 0.07, 0.09], 0.9, 0.0)]
+MATERIALS += [('Mando orange', [0.90, 0.24, 0.02], 0.5, 0.0)]
 M = {m[0]: i for i, m in enumerate(MATERIALS)}
 
 
@@ -203,24 +204,57 @@ BAND, UNDER = mesh('Band', band, 'Yellow band'), mesh('Band inside', under, 'Ste
 PAD = mesh('Tee pad', box(-0.9, -0.35, -1.7, 0.9, 0.035, 1.7), 'Turf mat')
 EDGE = mesh('Tee edge', join(box(-1.0, -0.35, -1.8, -0.9, 0.06, 1.8), box(0.9, -0.35, -1.8, 1.0, 0.06, 1.8), box(-0.9, -0.35, 1.7, 0.9, 0.06, 1.8), box(-0.9, -0.35, -1.8, 0.9, 0.03, -1.7)), 'Wood')
 POST = mesh('Marker post', box(-0.04, -0.3, -0.04, 0.04, 1.5, 0.04), 'White')
+SIGN_POST = mesh('Sign post', box(-0.05, -0.4, -0.05, 0.05, 1.75, 0.05), 'Wood')
+SIGN = mesh('Sign', join(box(-0.62, 1.75, -0.03, 0.62, 2.35, 0.03)), 'Mando orange')
+
+
+def arrow(side):
+    """An arrow through the sign, seen on both of its faces."""
+    line = [(-0.45, 1.98), (0.08, 1.98), (0.08, 1.85), (0.47, 2.05), (0.08, 2.25), (0.08, 2.12), (-0.45, 2.12)]
+    if side < 0:
+        line = [(-x, y) for x, y in reversed(line)]
+    tris = [(0, 1, 5), (0, 5, 6), (2, 3, 4)] if side > 0 else [(6, 0, 1), (6, 1, 5), (2, 3, 4)]
+    pos, nrm, idx = [], [], []
+    for z, way in ((-0.036, -1), (0.036, 1)):
+        n = len(pos)
+        pos += [(x, y, z) for x, y in line]
+        nrm += [(0, 0, way)] * len(line)
+        for a, b, c in tris:
+            up = (line[b][0] - line[a][0]) * (line[c][1] - line[a][1]) - (line[b][1] - line[a][1]) * (line[c][0] - line[a][0])
+            idx += [n + a, n + b, n + c] if (up > 0) == (way > 0) else [n + a, n + c, n + b]
+    return pos, nrm, idx
+
+
+ARROWS = {1: mesh('Arrow right', arrow(1), 'White'), -1: mesh('Arrow left', arrow(-1), 'White')}
+STAKE = mesh('Stake', box(-0.035, -0.3, -0.035, 0.035, 1.05, 0.035), 'White')
+STAKE_CAP = mesh('Stake cap', box(-0.042, 0.80, -0.042, 0.042, 1.07, 0.042), 'Red')
 CAP = mesh('Marker cap', box(-0.046, 1.40, -0.046, 0.046, 1.46, 0.046), 'Red')
 add('Chain links', -1, mesh('Links', link, 'Steel'), (0, -50, 0))
 
-spots, stones = {}, []
+spots, stones, brambles = {}, [], []
 for line in open(os.path.join(HERE, 'spots.txt')):
     what, n, *at = line.split()
     at = tuple(map(float, at))
     if what == 'stone':
         stones.append((float(n), at))
+    elif what == 'bramble':
+        brambles.append((float(n), at))
     else:
         spots.setdefault((what, int(n)), []).append(at)
 # number: (par, wind, name, corners of another way)
 plan = {0: (3, 1.0, 'Practice range', [])}
+bounds_of = {0: 0.0}
+mando_side = {}
 for line in open(os.path.join(HERE, 'holes.txt'), encoding='utf-8'):
     head, _, tail = line.partition(':')
     w = head.split()
     if w[:1] == ['hole']:
         plan[int(w[1])] = (int(w[2]), float(w[3]), ' '.join(w[5:]), [])
+        bounds_of[int(w[1])] = float(w[4]) + 17.0
+    elif w[:1] == ['mando']:
+        mando_side[int(w[1])] = 1 if w[3] == 'right' else -1
+    elif w[:1] == ['bounds']:
+        bounds_of[int(w[1])] = float(w[2])
     elif w[:1] == ['side']:
         plan[int(w[1])][3].extend(tuple(map(float, p.split(','))) for p in tail.split()[1:-1])
 
@@ -236,18 +270,36 @@ for hole, (par, wind, name, side) in plan.items():
     tee, *corners, end = spots['hole', hole]
     to = corners[0] if corners else end
     yaw = math.atan2(-(to[0] - tee[0]), -(to[2] - tee[2]))
-    t = add(name, -1, None, (tee[0], tee[1] + 0.04, tee[2]), yaw, components={'tee': {'hole': hole, 'par': par, 'wind': wind}})
+    t = add(name, -1, None, (tee[0], tee[1] + 0.04, tee[2]), yaw, components={'tee': {'hole': hole, 'par': par, 'wind': wind, 'bounds': bounds_of[hole]}})
     add('Pad', t, PAD, (0, -0.04, 0))
     add('Edge', t, EDGE, (0, -0.04, 0))
     for k, at in enumerate(corners):
         add('Corner', -1, None, at, components={'corner': {'hole': hole, 'side': 0}})
     for x, z in side:
         add('Side corner', -1, None, (x, tee[1], z), components={'corner': {'hole': hole, 'side': 1}})
+    if hole in mando_side:
+        # Going past it is going as the hole does about there: from 12 m before to 12 m after
+        at, line = spots['mando', hole][0], []
+        for a, b in zip(spots['hole', hole], spots['hole', hole][1:]):
+            n = max(int(math.dist(a, b)), 1)
+            line += [[p + (q - p) * i / n for p, q in zip(a, b)] for i in range(n)]
+        k = min(range(len(line)), key=lambda i: math.hypot(line[i][0] - at[0], line[i][2] - at[2]))
+        a, b = line[max(k - 12, 0)], line[min(k + 12, len(line) - 1)]
+        turn = math.atan2(-(b[0] - a[0]), -(b[2] - a[2]))
+        m = add('Mando %d' % hole, -1, None, at, turn, components={'mando': {'hole': hole, 'side': mando_side[hole]}})
+        add('Post', m, SIGN_POST, (0, 0, 0.9))
+        add('Board', m, SIGN, (0, 0, 0.9))
+        add('Arrow', m, ARROWS[mando_side[hole]], (0, 0, 0.9))
     # the range's basket is a long putt away, the hole's at its end
     share = 0.12 if hole == 0 else 1.0
     basket([a + (b - a) * share for a, b in zip(tee, end)], hole)
 for r, at in stones:
     add('Stone', -1, None, at, components={'stone': {'radius': r}})
+for r, at in brambles:
+    add('Bramble', -1, None, at, components={'bramble': {'radius': r}})
+# The game puts them about the hole that is played (src/bounds.lane)
+for _ in range(120):
+    add('Cap', add('Stake', -1, STAKE, (0, -50, 0)), STAKE_CAP)
 # A red ring for every 25 m
 for k in range(1, 6):
     for at in spots['marker', k]:
