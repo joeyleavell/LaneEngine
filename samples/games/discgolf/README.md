@@ -41,7 +41,7 @@ After 15 throws at a hole the disc is picked up. A disc in a pond, or off the la
 
 ## Computer opponents
 
-Escape, Computer opponents: four who play the round with you, any of them at once. Moss is safe and steady, Juniper throws all out, Reed bends discs around things and Flint has a short arm but putts well. A click while they are at it hurries them. Who played last is there again the next time; on a round one goes on with, their card starts anew. They think with the guide's flight and then their hand shakes a little: how much, and all else that tells them apart, is in `style_of` ([src/rivals.lane](src/rivals.lane)).
+Escape, Computer opponents: four who play the round with you, any of them at once. Moss is safe and steady, Juniper throws all out, Reed bends discs around things and Flint has a short arm but putts well. The camera is with them for their turn (Shift stays with oneself). A click while they are at it hurries them. Who played last is there again the next time; on a round one goes on with, their card starts anew. They think with the guide's flight and then their hand shakes a little: how much, and all else that tells them apart, is in `style_of` ([src/rivals.lane](src/rivals.lane)).
 
 ## With others
 
