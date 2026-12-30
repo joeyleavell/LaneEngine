@@ -1,0 +1,832 @@
+// A land too large to have in memory whole ("streams": true in its file): a game has the tiles
+// around the camera, and coarser ones of every 2nd, 4th .. sample farther out.
+//
+//     load_streamed(&arena, &pool, path, l);          // the first time it makes the tiles' file
+//     stream_all(l, eye, cells, plants);              // before the first picture: waits for them
+//     stream_to(l, eye, cells, plants);               // each frame
+//     stream_near(l, at, reach);                      // before colliding there: waits if it must
+//
+// All tiles lie in one file (eng.kept's parts), made once of the whole land: heights, the ground
+// that the rules give, plants. The coarsest are always in memory, so a tile that is not there has
+// one over it that is (Field.slots says which, data.COARSE_SHIFT): what is late looks rough, and
+// nowhere is a hole. A thread of its own reads; the caller's publishes what it read.
+//
+// Only the ground is read: editing wants the land whole (load_kept), as the editor has it.
+
+import std.cpu;
+import std.fs;
+import std.mem;
+import eng.kept;
+import eng.plants;
+import eng.plants.data as plant_data;
+import eng.start;
+import eng.terrain;
+import eng.terrain.data;
+import eng.terrain.scape;
+import eng.water;
+
+// Goes up when the same land's file is another: also when the ground's rules (data/rules.lane) or
+// plants' growing give another result.
+const STREAM_LAYOUT: u32 = 1;
+const STREAM_MAGIC: u64 = 0x314D5254534E414C;   // "LANSTRM1"
+const COARSENESSES: u32 = 7;                    // a tile of MAX_SIDE tiles a side
+const TILE_BYTES: u64 = u64(data.TILE_SAMPLES) * 3;
+const ALWAYS: u32 = 90;                         // tiles that stay in memory, at most
+pub const FARTHEST: f32 = 6.0;                  // tiles around the camera, of each coarseness
+const AROUND: u32 = 138;                        // that many are, at most
+const SPARE: u32 = 24;
+const JOBS: u32 = 16;                           // tiles asked for at a time
+const BEHIND: u32 = 24;                         // tiles missing: more than flying on leaves
+const NOTHING_THERE: u32 = 0xFFFFFFFF;
+
+struct StreamHead
+{
+    magic: u64,
+    key: u64,
+    tiles: u32x2,
+    lowest: f32,
+    range: f32,
+    bounds: u32,        // how many
+    most_plants: u32,   // of a tile
+    greens_at: u64,     // where in the file, a Green a tile
+    bounds_at: u64,
+    holed_at: u64,
+    water_at: u64,
+    tiles_at: u64,      // TILE_BYTES each, the finest first
+    plants_at: u64,
+}
+
+// A tile's plants in the file.
+struct Green
+{
+    first: u64,
+    count: u64,
+}
+
+struct Job
+{
+    state: u32,    // atomic: 0 free, 1 to read, 2 read, 3 it could not be
+    order: u32,
+    number: u32,   // the tile's
+    slot: u32,
+}
+
+pub struct Stream
+{
+    file: u64,
+    head: StreamHead,
+    greens: []Green,
+    levels: u32,                    // coarsenesses there are
+    always: u32,                    // from this one on all tiles are there
+    first: [COARSENESSES + 1]u32,   // tiles' numbers: where each coarseness begins
+    sides: [COARSENESSES]u32x2,
+    slot_of: []u32,                 // by tile's number: NOTHING_THERE, or its slot
+    holds: []u32,                   // by slot: the tile's number, or NOTHING_THERE
+    ready: []bool,                  // by slot: it is read, and published
+    rooms: []plant_data.Plant,      // most_plants each
+    room_count: u32,
+    room_of: []u32,                 // by slot: its room, or NOTHING_THERE
+    room_used: []bool,
+    at: [2]f32x2,                   // the camera, and where something collides: in samples
+    here: [2]bool,
+    reach: [COARSENESSES]f32,       // tiles around those that are wanted, by coarseness
+    missing: u32,                   // of the wanted ones, when last looked
+    behind: bool,
+    plants_new: bool,
+    jobs: [JOBS]Job,
+    asked: u32,
+    late: u32,                      // tiles that something had to wait for
+    published: u32,
+    f: *terrain.Field,
+    wake: u64,
+    stop: u32,
+    thread: cpu.Thread,
+}
+
+@link("kernel32") extern "C" fn CreateEventA(
+    security: *void,
+    manual: i32,
+    set: i32,
+    name: *const u8,
+) -> u64;
+@link("kernel32") extern "C" fn SetEvent(h: u64) -> i32;
+@link("kernel32") extern "C" fn WaitForSingleObject(h: u64, ms: u32) -> u32;
+@link("kernel32") extern "C" fn CloseHandle(h: u64) -> i32;
+@link("kernel32") extern "C" fn Sleep(ms: u32);
+
+fn to_bytes(p: *void, n: u64) -> []u8 { return slice(ptr_cast(u8, p), n); }
+
+fn stream_key(path: []const u8, text: []const u8) -> u64
+{
+    var k = kept.key_of_any("streamed land", STREAM_LAYOUT);
+    kept.mix_number(&k, u64(scape.VERSION));
+    kept.mix_number(&k, size_of(water.Desc));
+    kept.mix(&k, text);
+    var p: [1100]u8 = undefined;
+    kept.mix_folder(&k, tile_path(path, 0, 0, "", p[..]));
+    let (by_hand, e) = read_placed_text(path);
+    kept.mix_number(&k, by_hand);
+    kept.mix_number(&k, u64(bitcast(u8, e)));
+    return k;
+}
+
+// The tiles of each coarseness, down to a single one.
+fn count_coarse(s: *Stream, tiles: u32x2)
+{
+    s.levels = 0;
+    var side = tiles;
+    var n: u32 = 0;
+    while (true)
+    {
+        s.first[s.levels] = n;
+        s.sides[s.levels] = side;
+        n += side.x * side.y;
+        s.levels += 1;
+        if ((side.x == 1 && side.y == 1) || s.levels == COARSENESSES) { break; }
+        side = (side + 1) / 2;
+    }
+    s.first[s.levels] = n;
+    s.always = s.levels - 1;
+    while (s.always > 0 && n - s.first[s.always - 1] <= ALWAYS) { s.always -= 1; }
+}
+
+// ---------------------------------------------------------------------------
+// Making the file
+
+kernel all_ground(
+    g: *const data.Grid,
+    slots: []const u32,
+    heights: []const u16,
+    rules: []const data.Rule,
+    masks: []const u32,
+    paint: []u8,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (u64(i) >= len(paint)) { return; }
+    let tile = i / data.TILE_SAMPLES;
+    let k = i % data.TILE_SAMPLES;
+    let x = bitcast(i32, (tile % g.tiles.x) * data.TILE + k % data.TILE);
+    let z = bitcast(i32, (tile / g.tiles.x) * data.TILE + k / data.TILE);
+    let own = u32(gather(paint, i));
+    let n: uniform u32 = trunc(u32, len(rules));
+    let b = data.ground_at(g, slots, heights, rules, n, masks, x, z, own);
+    // (a hole as paint has it: collision asks how firmly)
+    let hole = (own & 31) == data.HOLE && (own >> 5) >= 4;
+    scatter(paint, i, trunc(u8, select(hole, u32(255), b)));
+}
+
+// "" or why not.
+fn make_stream(pool: *cpu.Pool, path: []const u8, what: []const u8, key: u64) -> []const u8
+{
+    var room = mem.arena_reserve(u64(8) << 30);
+    defer mem.arena_release(&room);
+    let l = &mem.alloc(&room, Land, 1)[0];
+    let (ok, why) = load(&room, pool, path, l);
+    use_base(l, null);
+    if (!ok || len(why) > 0) { return why; }
+    let file = kept.begin_parts(what);
+    if (file == 0) { return "its tiles' file cannot be written"; }
+    let good = put_stream(&room, pool, l, file, key);
+    if (!kept.end_parts(file, what, good)) { return "its tiles' file could not be written"; }
+    return "";
+}
+
+fn put_stream(arena: *mem.Arena, pool: *cpu.Pool, l: *Land, file: u64, key: u64) -> bool
+{
+    let f = &l.field;
+    let n = len(f.slots);
+    let s = &mem.alloc(arena, Stream, 1)[0];
+    count_coarse(s, f.grid.tiles);
+    var h = StreamHead{
+        magic = STREAM_MAGIC,
+        key = key,
+        tiles = f.grid.tiles,
+        lowest = f.grid.origin.y,
+        range = f.range,
+        bounds = trunc(u32, len(f.bounds)),
+        greens_at = 4096,
+        ..
+    };
+    h.bounds_at = h.greens_at + n * size_of(Green);
+    h.holed_at = h.bounds_at + len(f.bounds) * 4;
+    h.water_at = h.holed_at + n;
+    h.tiles_at = (h.water_at + size_of(water.Desc) + 65535) / 65536 * 65536;
+    h.plants_at = h.tiles_at + u64(s.first[s.levels]) * TILE_BYTES;
+
+    // Plants first: they ask for the paint as it was painted.
+    let greens = mem.alloc(arena, Green, n);
+    var planted: u64 = 0;
+    let at_once: u32 = 16;   // rows of tiles
+    var row: u32 = 0;
+    while (row < f.grid.tiles.y && l.set_count > 0)
+    {
+        var grove = mem.arena_reserve(u64(8) << 30);
+        defer mem.arena_release(&grove);
+        var stand = plants.stand(&grove, f);
+        if (l.stand.arena != null)
+        {
+            for (k in 0..plants.MAX_SETS) { stand.maps[k] = l.stand.maps[k]; }
+        }
+        var sets: [plants.MAX_SETS]plants.Set = undefined;
+        for (k in 0..l.set_count) { sets[k] = set_of(l, k); }
+        let which = mem.alloc(&grove, bool, n);
+        for (t in 0..n)
+        {
+            let z = trunc(u32, t) / f.grid.tiles.x;
+            which[t] = z >= row && z < row + at_once;
+        }
+        var wet: *const water.Water = null;
+        if (!water.none(&l.wet)) { wet = &l.wet; }
+        plants.grow(
+            &stand,
+            f,
+            pool,
+            sets[0..l.set_count],
+            l.placed.list[0..l.placed.count],
+            which,
+            wet,
+        );
+        for (t in 0..n)
+        {
+            if (!which[t]) { continue; }
+            greens[t].first = planted;
+            for (k in 0..plants.MAX_SETS + 1)
+            {
+                let list = &stand.tiles[k][t];
+                if (list.count == 0) { continue; }
+                let bytes = u64(list.count) * size_of(plant_data.Plant);
+                let to = h.plants_at + planted * size_of(plant_data.Plant);
+                if (!kept.put_at(file, to, to_bytes(list.plants.ptr, bytes))) { return false; }
+                planted += u64(list.count);
+            }
+            greens[t].count = planted - greens[t].first;
+            h.most_plants = max(h.most_plants, trunc(u32, greens[t].count));
+        }
+        row += at_once;
+    }
+    start.part("  tiles' plants");
+    cpu.dispatch(
+        pool,
+        all_ground,
+        trunc(u32, len(f.paint)),
+        &f.grid,
+        f.slots,
+        f.heights,
+        f.rules[0..u64(f.layer_count)],
+        f.masks,
+        f.paint,
+    );
+    start.part("  tiles' ground");
+
+    let size = u64(data.TILE_SAMPLES);
+    let high = mem.alloc(arena, u16, size);
+    let ground = mem.alloc(arena, u8, size);
+    var to = h.tiles_at;
+    for (k in 0..s.levels)
+    {
+        for (i in 0..s.sides[k].x * s.sides[k].y)
+        {
+            var own = high;
+            var under = ground;
+            if (k == 0)
+            {
+                let at = u64(f.slots[i]) * size;
+                own = f.heights[at..at + size];
+                under = f.paint[at..at + size];
+            }
+            else
+            {
+                let corner = u32x2(i % s.sides[k].x, i / s.sides[k].x) * data.TILE;
+                for (z in 0..data.TILE)
+                {
+                    for (x in 0..data.TILE)
+                    {
+                        let from = terrain.row_of(f, (corner.x + x) << k, (corner.y + z) << k);
+                        high[z * data.TILE + x] = f.heights[from];
+                        ground[z * data.TILE + x] = f.paint[from];
+                    }
+                }
+            }
+            if (!kept.put_at(file, to, to_bytes(own.ptr, size * 2))) { return false; }
+            if (!kept.put_at(file, to + size * 2, under)) { return false; }
+            to += TILE_BYTES;
+        }
+    }
+    let good = kept.put_at(file, h.greens_at, to_bytes(greens.ptr, n * size_of(Green)))
+        && kept.put_at(file, h.bounds_at, to_bytes(f.bounds.ptr, len(f.bounds) * 4))
+        && kept.put_at(file, h.holed_at, to_bytes(f.holed.ptr, n))
+        && kept.put_at(file, h.water_at, to_bytes(&l.water, size_of(water.Desc)))
+        && kept.put_at(file, 0, to_bytes(&h, size_of(StreamHead)));
+    start.part("  tiles written");
+    return good;
+}
+
+// ---------------------------------------------------------------------------
+// Having it
+
+// Whether the land of file `path` asks to be read as one goes, and can be.
+pub fn asks_stream(path: []const u8) -> bool
+{
+    if (!kept.keeps()) { return false; }
+    var scratch = mem.arena_reserve(u64(1) << 26);
+    defer mem.arena_release(&scratch);
+    let (text, e) = fs.read_file(&scratch, path);
+    if (e != fs.Error.ok) { return false; }
+    let l = &mem.alloc(&scratch, Land, 1)[0];
+    let (ok, _) = read_text(&scratch, text, l);
+    return ok && l.streams;
+}
+
+// The land of `path`, its coarsest tiles in memory: (whether, why not).
+pub fn load_streamed(
+    arena: *mem.Arena,
+    pool: *cpu.Pool,
+    path: []const u8,
+    l: *Land,
+) -> (bool, []const u8)
+{
+    var scratch = mem.arena_reserve(u64(1) << 26);
+    defer mem.arena_release(&scratch);
+    let (text, e) = fs.read_file(&scratch, path);
+    if (e != fs.Error.ok) { return (false, fs.describe(e)); }
+    let (ok, why) = read_text(&scratch, text, l);
+    if (!ok) { return (false, why); }
+    let key = stream_key(path, text);
+    var name: [64]u8 = undefined;
+    let what = kept.named(&name, "tiles", path);
+    let s = &mem.alloc(arena, Stream, 1)[0];
+    if (!open_stream(s, what, key))
+    {
+        let bad = make_stream(pool, path, what, key);
+        if (len(bad) > 0) { return (false, bad); }
+        if (!open_stream(s, what, key)) { return (false, "its tiles' file cannot be read"); }
+    }
+    let h = &s.head;
+    count_coarse(s, h.tiles);
+    l.desc.tiles = h.tiles;
+    l.desc.origin.y = h.lowest;
+    l.desc.range = h.range;
+    let n = u64(h.tiles.x) * u64(h.tiles.y);
+    s.greens = mem.alloc(arena, Green, n);
+    let bounds = mem.alloc(arena, u32, u64(h.bounds));
+    let holed = mem.alloc(arena, bool, n);
+    let there = kept.get_at(s.file, h.greens_at, to_bytes(s.greens.ptr, n * size_of(Green)))
+        && kept.get_at(s.file, h.bounds_at, to_bytes(bounds.ptr, len(bounds) * 4))
+        && kept.get_at(s.file, h.holed_at, to_bytes(holed.ptr, n))
+        && kept.get_at(s.file, h.water_at, to_bytes(&l.water, size_of(water.Desc)));
+    if (!there) { kept.close_parts(s.file); return (false, "its tiles' file cannot be read"); }
+    let tiles = s.first[s.levels];
+    let room = min(tiles, tiles - s.first[s.always] + s.always * AROUND + SPARE);
+    l.field = terrain.stream_over(arena, l.desc, room, bounds, holed);
+    s.f = &l.field;
+    l.arena = arena;
+    l.pool = pool;
+    s.slot_of = mem.alloc(arena, u32, u64(tiles));
+    for (i in 0..tiles) { s.slot_of[i] = NOTHING_THERE; }
+    s.holds = mem.alloc(arena, u32, u64(room));
+    s.ready = mem.alloc(arena, bool, u64(room));
+    s.room_of = mem.alloc(arena, u32, u64(room));
+    for (i in 0..room)
+    {
+        s.holds[i] = NOTHING_THERE;
+        s.ready[i] = false;
+        s.room_of[i] = NOTHING_THERE;
+    }
+    s.room_count = min(AROUND + SPARE, trunc(u32, n));
+    s.rooms = mem.alloc(arena, plant_data.Plant, u64(s.room_count) * u64(h.most_plants));
+    s.room_used = mem.alloc(arena, bool, u64(s.room_count));
+    for (i in 0..s.room_count) { s.room_used[i] = false; }
+    l.stand = plants.stand(arena, &l.field);
+    l.stand.streamed = true;
+    l.stream = s;
+    // The coarsest first: the slots of all the rest point at it.
+    var i = tiles;
+    while (i > s.first[s.always])
+    {
+        i -= 1;
+        let slot = take_slot(l, 0.0);
+        s.slot_of[i] = slot;
+        s.holds[slot] = i;
+        if (!read_tile(s, i, slot))
+        {
+            end_stream(l);
+            return (false, "its tiles' file is cut short");
+        }
+        publish(l, slot);
+    }
+    use_rules(l);
+    use_water(l);
+    settle(l);
+    s.wake = CreateEventA(null, 0, 0, null);
+    s.thread = cpu.spawn(arena, read_on, s);
+    start.part("  land's tiles opened");
+    return (true, "");
+}
+
+fn open_stream(s: *Stream, what: []const u8, key: u64) -> bool
+{
+    s.file = kept.open_parts(what);
+    if (s.file == 0) { return false; }
+    let good = kept.get_at(s.file, 0, to_bytes(&s.head, size_of(StreamHead)))
+        && s.head.magic == STREAM_MAGIC
+        && s.head.key == key;
+    if (!good) { kept.close_parts(s.file); s.file = 0; }
+    return good;
+}
+
+fn end_stream(l: *Land)
+{
+    let s = l.stream;
+    if (s == null) { return; }
+    if (s.wake != 0)
+    {
+        cpu.atomic_store(&s.stop, 1, .release);
+        SetEvent(s.wake);
+        cpu.join(s.thread);
+        CloseHandle(s.wake);
+    }
+    kept.close_parts(s.file);
+    l.stream = null;
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+fn read_tile(s: *const Stream, number: u32, slot: u32) -> bool
+{
+    let size = u64(data.TILE_SAMPLES);
+    let at = u64(slot) * size;
+    let from = s.head.tiles_at + u64(number) * TILE_BYTES;
+    var good = kept.get_at(s.file, from, to_bytes(&s.f.heights[at], size * 2))
+        && kept.get_at(s.file, from + size * 2, s.f.paint[at..at + size]);
+    if (number < s.first[1] && s.room_of[slot] != NOTHING_THERE && s.greens[number].count > 0)
+    {
+        let each = size_of(plant_data.Plant);
+        good = good
+            && kept.get_at(
+                s.file,
+                s.head.plants_at + s.greens[number].first * each,
+                to_bytes(
+                    &s.rooms[u64(s.room_of[slot]) * u64(s.head.most_plants)],
+                    s.greens[number].count * each,
+                ),
+            );
+    }
+    return good;
+}
+
+// The thread that reads: what was asked for first, first.
+fn read_on(s: *Stream)
+{
+    while (cpu.atomic_load(&s.stop, .acquire) == 0)
+    {
+        var next: *Job = null;
+        for (i in 0..JOBS)
+        {
+            let j = &s.jobs[i];
+            if (cpu.atomic_load(&j.state, .acquire) != 1) { continue; }
+            if (next == null || j.order < next.order) { next = j; }
+        }
+        if (next == null) { WaitForSingleObject(s.wake, 1000); continue; }
+        let good = read_tile(s, next.number, next.slot);
+        cpu.atomic_store(&next.state, select(good, u32(2), 3), .release);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Which tiles are there
+
+fn level_of(s: *const Stream, number: u32) -> u32
+{
+    var k: u32 = 0;
+    while (number >= s.first[k + 1]) { k += 1; }
+    return k;
+}
+
+// How far tile (x, z) of coarseness k is from the nearer of the two places, in such tiles.
+fn tiles_away(s: *const Stream, k: u32, x: u32, z: u32) -> f32
+{
+    var least: f32 = 1.0e9;
+    let lo = f32x2(f32(x), f32(z));
+    for (i in 0..2)
+    {
+        if (!s.here[i]) { continue; }
+        let p = s.at[i] / f32(data.TILE << k);
+        let d = max(max(lo - p, p - lo - 1.0), f32x2(0.0));
+        least = min(least, sqrt(dot(d, d)));
+    }
+    return least;
+}
+
+fn number_away(s: *const Stream, number: u32) -> (u32, f32)
+{
+    let k = level_of(s, number);
+    let i = number - s.first[k];
+    return (k, tiles_away(s, k, i % s.sides[k].x, i / s.sides[k].x));
+}
+
+// The slots of the land's tiles under tile `number`, after it came or went.
+fn point_slots(l: *Land, number: u32)
+{
+    let s = l.stream;
+    let f = &l.field;
+    let k = level_of(s, number);
+    let i = number - s.first[k];
+    let x0 = (i % s.sides[k].x) << k;
+    let z0 = (i / s.sides[k].x) << k;
+    let size = u32(1) << k;
+    for (z in z0..min(z0 + size, f.grid.tiles.y))
+    {
+        for (x in x0..min(x0 + size, f.grid.tiles.x))
+        {
+            let t = z * f.grid.tiles.x + x;
+            for (m in 0..s.levels)
+            {
+                let slot = s.slot_of[s.first[m] + (z >> m) * s.sides[m].x + (x >> m)];
+                if (slot == NOTHING_THERE || !s.ready[slot]) { continue; }
+                let to = slot | (m << data.COARSE_SHIFT);
+                if (f.slots[t] != to) { f.slots[t] = to; f.revisions[t] += 1; }
+                break;
+            }
+        }
+    }
+    f.slots_changed = true;
+}
+
+fn publish(l: *Land, slot: u32)
+{
+    let s = l.stream;
+    let f = &l.field;
+    let number = s.holds[slot];
+    s.ready[slot] = true;
+    s.published += 1;
+    f.fresh[slot] = true;
+    f.any_fresh = true;
+    point_slots(l, number);
+    if (number >= s.first[1]) { return; }
+    let x = (number % f.grid.tiles.x) * data.TILE;
+    let z = (number / f.grid.tiles.x) * data.TILE;
+    f.arrived = terrain.cover(
+        f.arrived,
+        { x0 = x, z0 = z, x1 = x + data.TILE, z1 = z + data.TILE },
+    );
+    let r = s.room_of[slot];
+    if (r == NOTHING_THERE || s.greens[number].count == 0) { return; }
+    let from = u64(r) * u64(s.head.most_plants);
+    let list = &l.stand.tiles[0][number];
+    list.plants = s.rooms[from..from + s.greens[number].count];
+    list.count = trunc(u32, s.greens[number].count);
+    l.stand.ranges[number].dirty = true;
+    s.plants_new = true;
+}
+
+fn let_go(l: *Land, slot: u32)
+{
+    let s = l.stream;
+    let number = s.holds[slot];
+    s.holds[slot] = NOTHING_THERE;
+    s.ready[slot] = false;
+    s.slot_of[number] = NOTHING_THERE;
+    l.field.fresh[slot] = false;
+    point_slots(l, number);
+    let r = s.room_of[slot];
+    s.room_of[slot] = NOTHING_THERE;
+    if (r == NOTHING_THERE) { return; }
+    s.room_used[r] = false;
+    if (l.stand.tiles[0][number].count == 0) { return; }
+    // (they go with the next ones that come: these are too far away to be seen)
+    l.stand.tiles[0][number] = { .. };
+    l.stand.ranges[number].dirty = true;
+}
+
+// A free slot, or that of the tile that is wanted least, more than `margin` past its reach.
+fn take_slot(l: *Land, margin: f32) -> u32
+{
+    let s = l.stream;
+    var worst = NOTHING_THERE;
+    var most = margin;
+    for (i in 0..trunc(u32, len(s.holds)))
+    {
+        let number = s.holds[i];
+        if (number == NOTHING_THERE) { return i; }
+        if (!s.ready[i] || number >= s.first[s.always]) { continue; }
+        let (k, d) = number_away(s, number);
+        if (d - s.reach[k] > most) { most = d - s.reach[k]; worst = i; }
+    }
+    if (worst != NOTHING_THERE) { let_go(l, worst); }
+    return worst;
+}
+
+// Gives tile `number` a slot, and room for its plants. None: all are in use.
+fn seat(l: *Land, number: u32) -> u32
+{
+    let s = l.stream;
+    let slot = take_slot(l, 0.1);
+    if (slot == NOTHING_THERE) { return slot; }
+    if (number < s.first[1])
+    {
+        for (pass in 0..u32(2))
+        {
+            for (r in 0..s.room_count)
+            {
+                if (s.room_used[r]) { continue; }
+                s.room_of[slot] = r;
+                s.room_used[r] = true;
+                break;
+            }
+            if (s.room_of[slot] != NOTHING_THERE || pass == 1) { break; }
+            // (none: the farthest tile gives its)
+            var worst = NOTHING_THERE;
+            var most = s.reach[0];
+            for (i in 0..trunc(u32, len(s.holds)))
+            {
+                if (s.room_of[i] == NOTHING_THERE || !s.ready[i]) { continue; }
+                let (_, d) = number_away(s, s.holds[i]);
+                if (d > most) { most = d; worst = i; }
+            }
+            if (worst == NOTHING_THERE) { break; }
+            let_go(l, worst);
+        }
+        // (without plants it would stay without: rather not yet)
+        if (s.room_of[slot] == NOTHING_THERE) { return NOTHING_THERE; }
+    }
+    s.holds[slot] = number;
+    s.slot_of[number] = slot;
+    s.ready[slot] = false;
+    return slot;
+}
+
+fn finish_job(l: *Land, j: *Job)
+{
+    let good = cpu.atomic_load(&j.state, .acquire) == 2;
+    if (good) { publish(l, j.slot); } else { let_go(l, j.slot); }
+    cpu.atomic_store(&j.state, 0, .release);
+}
+
+// Asks for the missing tiles, the nearest first.
+fn ask(l: *Land)
+{
+    let s = l.stream;
+    var best: [JOBS]u32 = undefined;
+    var score: [JOBS]f32 = undefined;
+    var n: u32 = 0;
+    var free: u32 = 0;
+    for (i in 0..JOBS)
+    {
+        if (cpu.atomic_load(&s.jobs[i].state, .acquire) == 0) { free += 1; }
+    }
+    s.missing = 0;
+    for (k in 0..s.always)
+    {
+        let side = s.sides[k];
+        let p = s.at[0] / f32(data.TILE << k);
+        let r = s.reach[k];
+        let lo = max(floor(p - r), f32x2(0.0));
+        let hi = min(floor(p + r) + 1.0, f32x2(f32(side.x), f32(side.y)));
+        if (hi.x <= lo.x || hi.y <= lo.y) { continue; }
+        for (z in u32(lo.y)..u32(hi.y))
+        {
+            for (x in u32(lo.x)..u32(hi.x))
+            {
+                let number = s.first[k] + z * side.x + x;
+                let slot = s.slot_of[number];
+                if (slot != NOTHING_THERE && s.ready[slot]) { continue; }
+                let d = tiles_away(s, k, x, z);
+                if (d > r) { continue; }
+                s.missing += 1;
+                if (slot != NOTHING_THERE) { continue; }   // (asked for)
+                // a coarser one counts as nearer: it is there for four
+                let v = d - f32(k) * 1.5;
+                var at = n;
+                while (at > 0 && score[at - 1] > v)
+                {
+                    if (at < JOBS) { score[at] = score[at - 1]; best[at] = best[at - 1]; }
+                    at -= 1;
+                }
+                if (at == JOBS) { continue; }
+                score[at] = v;
+                best[at] = number;
+                n = min(n + 1, JOBS);
+            }
+        }
+    }
+    var next: u32 = 0;
+    for (i in 0..min(n, free))
+    {
+        let slot = seat(l, best[i]);
+        if (slot == NOTHING_THERE) { break; }
+        while (cpu.atomic_load(&s.jobs[next].state, .acquire) != 0) { next += 1; }
+        let j = &s.jobs[next];
+        s.asked += 1;
+        j.order = s.asked;
+        j.number = best[i];
+        j.slot = slot;
+        cpu.atomic_store(&j.state, 1, .release);
+    }
+    if (min(n, free) > 0) { SetEvent(s.wake); }
+}
+
+fn place_eye(l: *Land, i: u32, at: f32x3)
+{
+    let g = &l.field.grid;
+    l.stream.at[i] = (at.xz - g.origin.xz) * g.inv_spacing;
+    l.stream.here[i] = true;
+}
+
+// Once a frame: takes what was read, a bounded number of tiles, and asks for what the camera at
+// `eye` wants. `cells`: how many samples from it the finest ground is drawn (render.Quality's
+// terrain_range); `plants`: how many world units its plants are.
+pub fn stream_to(l: *Land, eye: f32x3, cells: f32, plants_reach: f32)
+{
+    let s = l.stream;
+    if (s == null) { return; }
+    let g = &l.field.grid;
+    let had = s.here[0];
+    let old = s.at[0];
+    place_eye(l, 0, eye);
+    let step = s.at[0] - old;
+    if (!had || dot(step, step) > f32(data.TILE * data.TILE)) { s.behind = true; }
+    // Patches of coarseness k + 1 ask for tiles of coarseness k, and lie within twice their own
+    // range, half a patch over; and a tile more, for the time that reading takes.
+    let ring = clamp(cells * 2.0 / f32(data.TILE) + 0.25, 2.0, 100.0) + 1.0;
+    let green = plants_reach * g.inv_spacing / f32(data.TILE) + 1.0;
+    for (k in 0..COARSENESSES)
+    {
+        s.reach[k] = min(select(k == 0, max(ring, green), ring), FARTHEST);
+    }
+    // One tile a frame while flying on; more after a jump.
+    var most: u32 = select(s.missing > BEHIND, u32(8), 1);
+    while (most > 0)
+    {
+        var next: *Job = null;
+        for (i in 0..JOBS)
+        {
+            let j = &s.jobs[i];
+            if (cpu.atomic_load(&j.state, .acquire) < 2) { continue; }
+            if (next == null || j.order < next.order) { next = j; }
+        }
+        if (next == null) { break; }
+        finish_job(l, next);
+        most -= 1;
+    }
+    ask(l);
+    // (the far map was filled while coarser tiles stood in: once more)
+    if (s.behind && s.missing == 0) { s.behind = false; l.field.far_again = true; }
+}
+
+// stream_to until all is there: before the first picture. Some tenths of a second.
+pub fn stream_all(l: *Land, eye: f32x3, cells: f32, plants_reach: f32)
+{
+    let s = l.stream;
+    if (s == null) { return; }
+    var tries: u32 = 0;
+    while (tries < 10000)
+    {
+        stream_to(l, eye, cells, plants_reach);
+        if (s.missing == 0) { break; }
+        if (cpu.atomic_load(&s.jobs[0].state, .acquire) == 1) { Sleep(1); tries += 1; }
+    }
+    start.part("  land's tiles around the camera");
+}
+
+// The land's own samples within `reach` world units of `at`, now: they are read here if the thread
+// has not yet. What collides there is then the same whatever was drawn before. True: some were.
+pub fn stream_near(l: *Land, at: f32x3, reach: f32) -> bool
+{
+    let s = l.stream;
+    if (s == null) { return false; }
+    place_eye(l, 1, at);
+    let r = tiles_near(l, at.xz, reach);
+    var some = false;
+    for (z in r.y..r.w)
+    {
+        for (x in r.x..r.z)
+        {
+            let number = z * s.sides[0].x + x;
+            var slot = s.slot_of[number];
+            if (slot != NOTHING_THERE && s.ready[slot]) { continue; }
+            some = true;
+            s.late += 1;
+            if (slot != NOTHING_THERE)
+            {
+                for (i in 0..JOBS)
+                {
+                    let j = &s.jobs[i];
+                    if (cpu.atomic_load(&j.state, .acquire) == 0 || j.number != number)
+                    {
+                        continue;
+                    }
+                    while (cpu.atomic_load(&j.state, .acquire) == 1) { Sleep(0); }
+                    finish_job(l, j);
+                    break;
+                }
+                continue;
+            }
+            slot = seat(l, number);
+            if (slot == NOTHING_THERE) { continue; }
+            if (read_tile(s, number, slot)) { publish(l, slot); } else { let_go(l, slot); }
+        }
+    }
+    return some;
+}

@@ -1,6 +1,7 @@
 # eng.terrain
 
-Land: hills, cliffs, meadows and paths, up to 16 x 16 km, as one field of heights that is
+Land: hills, cliffs, meadows and paths, up to 16 x 16 km in memory and 65 x 65 km
+read as one goes, as one field of heights that is
 drawn, walked on, sculpted and saved from the same numbers. `eng.render` draws it
 ([render's README](../render/README.md#terrain)), `eng.collision` answers rays and sweeps
 against it, the editor and its tools shape it.
@@ -29,7 +30,7 @@ steps of 8 mm.
 
 Samples lie in tiles of 256 x 256, each on its own: a table says which slot a tile is in, and
 nothing else knows. Only tiles that changed are sent to the GPU (the rows that changed) and
-saved. Loading tiles as one walks is not built; this is what it would stand on.
+saved. A land larger than memory reads its tiles as one goes ([Large lands](#large-lands)).
 
 The cell between four samples is two triangles, split along (0, 0)-(1, 1): what is drawn
 nearest the camera, and exactly what everything collides with.
@@ -165,6 +166,32 @@ it is sculpted away. Trees do not grow in water; grass does, unless `bed` names 
 `swell`, `swell_long` and `swell_from` give still water [waves](../water/README.md#swell) that lift what floats,
 and `wave_foam` [foam](../water/README.md#foam) on them, at the shore and round ships.
 `land.wet` is what to ask where water is.
+
+## Large lands
+
+With `"streams": true` in its `.lterrain`, a game has only the tiles around the camera in memory and
+on the GPU (`eng/terrain/land/stream.lane`). The editor still loads the land whole, so sculpting and saving
+are as with any other.
+
+- **The tiles' file.** The first start makes it from the whole land, in `.cache/kept/tiles-*.parts`:
+  every tile's heights, its ground with rules and paint worked out, and its plants, and the same of every
+  2nd, 4th .. 64th sample. It is made again when the land's file or its tiles change, not when the game
+  is built again. 64 x 64 tiles take 1.2 GB, 4 GB of memory while it is made, and about 4.5 minutes on 24
+  threads. The folder `.cache` is not in a package: a player's first start would make it too.
+- **What is there.** Each coarseness has the tiles within 3 to 6 of its own around the camera, by the quality;
+  the coarsest are always there. A tile that is not has a coarser one in its place (`Field.slots` says
+  which), so what is late looks rough and nowhere is a hole.
+- **When.** A thread reads. One tile a frame goes to the GPU, up to 8 after a jump; before the first
+  picture all of them are waited for (0.1 s).
+- **Collision** asks for the land's own samples with `collision.come_near(level, at, reach)` before its
+  queries, so they answer the same in every run. Further out it meets the coarser ones. Something that
+  asks far from the camera without it (navigation, a bullet's far end) gets those too.
+- **Plants** are on the finest tiles only, so none is further than about 6 km.
+- `"cell": 16` in `"landscape"` is the meters of the cells that it is worn in; without it a large land has
+  1/2048 of its side, too coarse for valleys.
+
+Not there: 16 rivers are the most for a whole land, however large. The world's origin does not move with
+the camera: 30 km from it positions are in steps of 2 mm.
 
 ## Files
 
