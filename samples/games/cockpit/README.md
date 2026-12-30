@@ -2,7 +2,7 @@
 
 A jet to fly from its cockpit, in a headset or on a monitor: the player tilts with it, and the cockpit stands still around them. It flies up a valley of a 16 x 16 km mountain land with about 800,000 trees and rocks. It starts on a runway south of the valley; hitting the ground starts it again. Trees don't stop it.
 
-Open `Cockpit.lproject` in the editor once: it bakes the land's materials, trees and rocks (290 MB) from the `.lproc` files. Then build and fly, here in this folder:
+Open `Cockpit.lproject` in the editor once: it bakes the land's materials, trees and rocks (290 MB) and the sounds from the `.lproc` files. Then build and fly, here in this folder:
 
 ```
 lane build --target cockpit
@@ -21,6 +21,14 @@ lane-out\cockpit\cockpit.exe Cockpit.lproject --vr
 - **Flight computer:** the stick asks for G and for a rate of roll, within the most G, least G and angle of attack of the `Jet` component. Let go, the jet keeps its path. It turns the jet with surfaces that are only as strong as the air over them, so a jet that is too slow does not answer: its nose falls until it is fast enough.
 
 Mass, thrust, limits and rate of roll are the `Jet` component's. Fuel, wind and hovering are not there yet.
+
+## The sounds
+
+[src/sounds.lane](src/sounds.lane) plays them from the jet's state, frame by frame; the recipes that make them are in [assets/recipes/sfx.lane](assets/recipes/sfx.lane), baked from `assets/sounds/*.lproc`. How loud each loop is stands in `mix`.
+
+- **Always there:** the engine's roar and whine, which follow its power, the afterburner, the air over the canopy, which grows with speed and with the gear out, the shaking near the stall, the wheels on the ground.
+- **Once:** the gear's pump and locks, tires at touchdown, a bomb let go and where it hits, a radar lock, the screens' buttons, a crash.
+- **Warnings**, the most pressing one at a time: rising whoops when the path meets the land within 3.5 seconds (not with the gear down), a fast warble from 20 degrees angle of attack, two slow notes when sinking low and slow with the wheels up.
 
 ## The HUD
 
