@@ -113,9 +113,9 @@ def on_dash(part):
 
 
 # The game draws the screens' pictures in front of these
-add('Screens', jet, on_dash(join(*[box(x - 0.105, -0.124, -0.02, x + 0.105, 0.102, 0.010) for x in (-0.24, 0.0, 0.24)])), 'Tub')
-add('Buttons', jet, on_dash(join(*[box(x + k * 0.036 - 0.014, -0.116, 0.0, x + k * 0.036 + 0.014, -0.098, 0.018)
-                                   for x in (-0.24, 0.0, 0.24) for k in range(-2, 3)])), 'Button')
+add('Screens', jet, on_dash(join(*[box(x - 0.105, -0.124, -0.02, x + 0.105, 0.124, 0.010) for x in (-0.24, 0.0, 0.24)])), 'Tub')
+add('Buttons', jet, on_dash(join(*[box(x + k * 0.036 - 0.014, y - 0.009, 0.0, x + k * 0.036 + 0.014, y + 0.009, 0.018)
+                                   for x in (-0.24, 0.0, 0.24) for k in range(-2, 3) for y in (-0.107, 0.107)])), 'Button')
 add('Hull', jet, join(
     sides(lambda s: mirrored(s, 0.42, -0.2, -1.0, 0.50, 0.80, 0.80)),
     solid((-0.22, -5.2, 0.22, -0.95, 0.10), (-0.10, -4.6, 0.10, -0.95, 0.42)),
