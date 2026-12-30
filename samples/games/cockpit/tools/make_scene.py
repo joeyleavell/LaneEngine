@@ -94,6 +94,10 @@ add('Hull', jet, join(
     # the canopy's frame
     sides(lambda s: solid((s * 0.46 - 0.02, -0.66, s * 0.46 + 0.02, -0.61, 0.80), (s * 0.27 - 0.02, -0.46, s * 0.27 + 0.02, -0.41, 1.50))),
     box(-0.29, 1.48, -0.46, 0.29, 1.52, -0.41)), 'Hull')
+# The HUD's glass is drawn by the game (src/glass.lane has the same corners); this holds it
+add('HUD frame', jet, join(
+    box(-0.10, 0.86, -0.90, 0.10, 0.93, -0.72),
+    sides(lambda s: solid((s * 0.198 - 0.004, -0.80, s * 0.198 + 0.004, -0.78, 0.87), (s * 0.198 - 0.004, -0.70, s * 0.198 + 0.004, -0.68, 1.33)))), 'Tub')
 stick = add('Stick', jet, join(box(-0.012, 0, -0.012, 0.012, 0.20, 0.012), box(-0.04, -0.02, -0.04, 0.04, 0.02, 0.04)),
             'Panel', at=(0, 0.42, -0.36))
 add('Stick grip', stick, solid((-0.018, -0.022, 0.018, 0.022, 0.18), (-0.024, -0.030, 0.024, 0.024, 0.32)), 'Grip')

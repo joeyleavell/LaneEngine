@@ -1,11 +1,10 @@
 # Cockpit
 
-A jet to fly from its cockpit, in a headset or on a monitor: the player tilts with it, and the cockpit stands still around them. It flies up a valley of a 16 x 16 km mountain land with half a million trees. No weapons, gear or runway yet: it starts in the air, and flying into the ground starts it again. Trees don't stop it.
+A jet to fly from its cockpit, in a headset or on a monitor: the player tilts with it, and the cockpit stands still around them. It flies up a valley of a 16 x 16 km mountain land with about 800,000 trees and rocks. No weapons, gear or runway yet: it starts in the air, and flying into the ground starts it again. Trees don't stop it.
 
-Bake the land's materials, trees and rocks once (290 MB, about a minute; the editor also does it when it opens the project), then build and fly, here in this folder:
+Open `Cockpit.lproject` in the editor once: it bakes the land's materials, trees and rocks (290 MB) from the `.lproc` files. Then build and fly, here in this folder:
 
 ```
-..\..\..\lane-out\procbake\procbake.exe .
 lane build --target cockpit
 lane-out\cockpit\cockpit.exe Cockpit.lproject --vr
 ```
@@ -22,6 +21,12 @@ lane-out\cockpit\cockpit.exe Cockpit.lproject --vr
 - **Flight computer:** the stick asks for G and for a rate of roll, within the most G, least G and angle of attack of the `Jet` component. Let go, the jet keeps its path. It turns the jet with surfaces that are only as strong as the air over them, so a jet that is too slow does not answer: its nose falls until it is fast enough.
 
 Mass, thrust, limits and rate of roll are the `Jet` component's. Fuel, wind, gear and hovering are not there yet.
+
+## The HUD
+
+[src/glass.lane](src/glass.lane): a glass on the dash whose picture is infinitely far away (`render.surface`), so the horizon line lies on the horizon and the circle with wings, the flight path marker, on the spot the jet flies to, wherever the head is. The small cross is the nose. Rungs are 5 degrees apart, dashed under the horizon. The marker is crossed out when the path is outside the glass.
+
+Left: speed (indicated, knots), `M` Mach, `G`, `A` angle of attack, `T` throttle in percent, with `AB` when the afterburner burns. Right: height over the sea and, up to 1500 m, `R` over the ground, both in feet.
 
 ## How the seat works
 
