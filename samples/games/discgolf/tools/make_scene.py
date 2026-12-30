@@ -1,5 +1,5 @@
 """Writes the course's models (assets/models/course.glb) and scene (scenes/course.lscene), from
-tools/spots.txt and scenes/light.lscene, which tools/course made. Running it again overwrites
+tools/holes.txt, and tools/spots.txt and scenes/light.lscene, which tools/course made. Running it again overwrites
 changes made to them in the editor.
 
     python samples/games/discgolf/tools/make_scene.py
@@ -169,10 +169,23 @@ EDGE = mesh('Tee edge', join(box(-1.0, -0.35, -1.8, -0.9, 0.06, 1.8), box(0.9, -
 POST = mesh('Marker post', box(-0.04, -0.3, -0.04, 0.04, 1.5, 0.04), 'White')
 CAP = mesh('Marker cap', box(-0.046, 1.40, -0.046, 0.046, 1.46, 0.046), 'Red')
 
-spots = {}
+spots, stones = {}, []
 for line in open(os.path.join(HERE, 'spots.txt')):
-    a, what, x, y, z = line.split()
-    spots.setdefault((a, what), []).append((float(x), float(y), float(z)))
+    what, n, *at = line.split()
+    at = tuple(map(float, at))
+    if what == 'stone':
+        stones.append((float(n), at))
+    else:
+        spots.setdefault((what, int(n)), []).append(at)
+# number: (par, wind, name, corners of another way)
+plan = {0: (3, 1.0, 'Practice range', [])}
+for line in open(os.path.join(HERE, 'holes.txt'), encoding='utf-8'):
+    head, _, tail = line.partition(':')
+    w = head.split()
+    if w[:1] == ['hole']:
+        plan[int(w[1])] = (int(w[2]), float(w[3]), ' '.join(w[5:]), [])
+    elif w[:1] == ['side']:
+        plan[int(w[1])][3].extend(tuple(map(float, p.split(','))) for p in tail.split()[1:-1])
 
 
 def basket(at, hole):
@@ -182,20 +195,27 @@ def basket(at, hole):
     add('Chains', b, CHAINS, (0, 1.39, 0))
 
 
-for hole, name in enumerate(('range', 'hole1')):
-    tee, end = spots[name, 'tee'][0], spots[name, 'end'][0]
-    yaw = math.atan2(-(end[0] - tee[0]), -(end[2] - tee[2]))
-    t = add('Tee %d' % hole, -1, None, (tee[0], tee[1] + 0.04, tee[2]), yaw, components={'tee': {'hole': hole, 'par': 3}})
+for hole, (par, wind, name, side) in plan.items():
+    tee, *corners, end = spots['hole', hole]
+    to = corners[0] if corners else end
+    yaw = math.atan2(-(to[0] - tee[0]), -(to[2] - tee[2]))
+    t = add(name, -1, None, (tee[0], tee[1] + 0.04, tee[2]), yaw, components={'tee': {'hole': hole, 'par': par, 'wind': wind}})
     add('Pad', t, PAD, (0, -0.04, 0))
     add('Edge', t, EDGE, (0, -0.04, 0))
+    for k, at in enumerate(corners):
+        add('Corner', -1, None, at, components={'corner': {'hole': hole, 'side': 0}})
+    for x, z in side:
+        add('Side corner', -1, None, (x, tee[1], z), components={'corner': {'hole': hole, 'side': 1}})
     # the range's basket is a long putt away, the hole's at its end
     share = 0.12 if hole == 0 else 1.0
     basket([a + (b - a) * share for a, b in zip(tee, end)], hole)
+for r, at in stones:
+    add('Stone', -1, None, at, components={'stone': {'radius': r}})
 # A red ring for every 25 m
-for side in ('left', 'right'):
-    for k, at in enumerate(spots[side, 'marker']):
-        p = add('%d m' % (25 * (k + 1)), -1, POST, at)
-        for j in range(k + 1):
+for k in range(1, 6):
+    for at in spots['marker', k]:
+        p = add('%d m' % (25 * k), -1, POST, at)
+        for j in range(k):
             add('Cap', p, CAP, (0, -0.12 * j, 0))
 
 for name, numbers, shape, material in (
