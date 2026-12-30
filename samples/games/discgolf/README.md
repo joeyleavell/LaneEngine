@@ -17,6 +17,7 @@ or open `DiscGolf.lproject` in the editor and press Play.
 | | |
 |---|---|
 | Throw | Hold the left mouse button, pull the mouse back (how far is how hard), and flick it ahead. A flick to the side goes off line. Letting the button go instead puts the arm down |
+| Putt | Within 22 m of the basket with Pebble in the hand. Aim at the chains, hold the left mouse button, pull back to the mark, and let the button go. The ring is where the hand points, and it sways more the longer it is held; the mouse to the sides still moves it. Pushed all the way ahead, letting go only puts the arm down. The mark is for still air. Any other disc is thrown as always |
 | A, D | Tilt the disc: hyzer and anhyzer |
 | W, S | Nose down and up |
 | Q | Flat again |
@@ -87,7 +88,7 @@ The first player decides on the hole, the range and a new round. Leaving a frien
 | Heron | 5 / 5 / -1 / 1 | Midrange: holds the line it is given |
 | Willow | 7 / 5 / -3 / 1 | Understable fairway driver: turns over to the right |
 | Rowan | 7 / 5 / 0 / 2 | Stable fairway driver: straight, then a little left |
-| Comet | 12 / 5 / -1 / 3 | Distance driver: out to the right, and hard back |
+| Comet | 12 / 5 / -1 / 3 | Distance driver: out to the right at full power, and hard back |
 | Boar | 12 / 3 / 0 / 4 | Overstable driver: for the wind and hard left bends |
 
 The numbers are the `Disc` component's: change them in the Inspector in Play and throw again.
@@ -106,6 +107,7 @@ The numbers are the `Disc` component's: change them in the Inspector in Play and
 - Leaves (`brush_leaves`) drag on a disc, and twigs take a good part of its speed now and then. Where they are comes from the trees' own crowns (`collision.leaves_at`).
 - [src/course.lane](src/course.lane): a hole's way over its corners, where one looks along it, and the ponds.
 - [src/hud.lane](src/hud.lane): what is written over the picture, with the hole's map and the card.
+- [src/putt.lane](src/putt.lane): putting.
 - [src/rivals.lane](src/rivals.lane): the computer's players.
 - [src/course_map.lane](src/course_map.lane): the map of the whole course.
 - [assets/recipes/sfx.lane](assets/recipes/sfx.lane): the sounds.
