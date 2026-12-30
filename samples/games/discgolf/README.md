@@ -1,6 +1,6 @@
 # Disc golf
 
-A course of 18 holes in an oak wood, par 64 and 2.6 km, and a practice range, with seven discs that fly as real ones do. It starts on hole 1.
+A course of 18 holes in an oak wood, par 64 and 2.6 km, and a practice range, with seven discs that fly as real ones do, for one player or up to eight.
 
 After a fresh clone, make what is not in the repository (trees, materials, sounds), here in this folder:
 
@@ -22,23 +22,40 @@ or open `DiscGolf.lproject` in the editor and press Play.
 | Q | Flat again |
 | E | Backhand or forehand: the disc spins the other way, and everything it does is mirrored |
 | 1 to 7, Up, Down | Another disc |
+| Shift (held) | Before a throw: fly along the hole. While another throws: stay where you stand |
 | Tab (held) | The card |
 | Left, Right | The hole before and after: any hole can be played alone |
 | Right mouse button | Look closer |
 | Space | The guide line on and off: a straight throw in still air, as hard as the arm is drawn |
 | M | The range, and back to the course; the card is kept |
 | R | This hole again |
+| Escape | The menu: go on with a round, a new one, the range, others, quit |
 
 On a controller the right stick is the mouse and the right trigger its left button.
 
-A disc in a pond, or off the land, costs one throw; from a pond one plays on where it crossed the shore. The stream is not a pond: play it as it lies. Every hole has its own share of the wind, less in the woods and more on the ridges (`Tee`, Wind).
+The round, the best at each hole, the best round and the longest throws on the range are kept in `Saved Games\DiscGolf\scores.txt`. In the editor there is no menu and nothing is kept.
+
+After 15 throws at a hole the disc is picked up. A disc in a pond, or off the land, costs one throw; from a pond one plays on where it crossed the shore. The stream is not a pond: play it as it lies. Every hole has its own share of the wind, less in the woods and more on the ridges (`Tee`, Wind).
+
+## With others
+
+Escape, Play with others:
+
+- **Let friends join from other PCs** opens the game to the network, then **Copy the join link** and send it. Windows may ask whether to allow it. From the internet the link needs your public address in place of the one it has, and the router has to send UDP port 27960 to this PC ([more](../../../eng/player/README.md#several-players)).
+- **Let others on this PC join** is for trying it out with a second window.
+- **Join a friend** takes the link from the clipboard. Everyone needs the same build of the game.
+- **Throws** is in turns, or all at once. In turns the best of the hole before begins at the tee, and then the one farthest from the basket throws; the camera goes with them. One who has not thrown for 45 seconds holds nobody up.
+
+The first player decides on the hole, the range and a new round. Leaving a friend's game brings back your own as it was.
+
+`discgolf.exe DiscGolf.lproject --server` is a server that nobody plays on, and `--join LINK --name Ann` joins from the command line.
 
 ## The course
 
 | Hole | Par | Meters | |
 |---|---|---|---|
 | 1 First Light | 3 | 85 | Down a meadow |
-| 2 The Nave | 3 | 75 | A tunnel of oaks |
+| 2 The Nave | 3 | 75 | Between two rows of birches |
 | 3 Left Elbow | 4 | 184 | Over a rise and left |
 | 4 Heron Corner | 3 | 95 | Across the lake, or around it to the right |
 | 5 The Pulpit | 3 | 70 | Up to a basket on a mound |
@@ -74,13 +91,17 @@ The numbers are the `Disc` component's: change them in the Inspector in Play and
 
 - [src/flight.lane](src/flight.lane): a disc is a spinning wing. Air lifts it, drags it and tips its nose; the spin turns that tip a quarter turn on, into a lean to one side. Turn, fade and the S-curve come out of that, nothing steers. `wing_of` is where a disc's four numbers become coefficients.
 - [src/basket.lane](src/basket.lane): chains slow a disc, most at the pole, and pull it in. A hard putt at the edge goes through; one that hits the tray, band or pole bounces off.
-- [src/discgolf.lane](src/discgolf.lane): the throw, the ground (skips, slides, rollers), trunks, the round and the camera. The wind in a step comes from the scene's wind and the clock alone, so replays hold; the gusts one sees in the grass are not the same ones.
+- [src/play.lane](src/play.lane): the round as the server has it: players, turns, the throw, the ground (skips, slides, rollers), trunks. The wind in a step comes from the scene's wind and the clock alone; the gusts one sees in the grass are not the same ones.
+- [src/hand.lane](src/hand.lane): a player's own aim and arm, worked out on their PC, so a slow line never makes aiming slow. [src/packets.lane](src/packets.lane): what goes between the two.
+- [src/view.lane](src/view.lane): the camera, the discs, the others, the flight over the hole. [src/around.lane](src/around.lane): wind, birds and the disc's whirr.
+- [src/menu.lane](src/menu.lane) and [src/save.lane](src/save.lane): the menu, and what is kept.
+- [src/discgolf.lane](src/discgolf.lane): what the scene has, and what tools see.
 - Leaves (`brush_leaves`) drag on a disc, and twigs take a good part of its speed now and then. Where they are comes from the trees' own crowns (`collision.leaves_at`).
 - [src/course.lane](src/course.lane): a hole's way over its corners, where one looks along it, and the ponds.
 - [src/hud.lane](src/hud.lane): what is written over the picture, with the hole's map and the card.
 - [assets/recipes/sfx.lane](assets/recipes/sfx.lane): the sounds.
 
-For tools, `--command` (and the editor's `game_command`) takes `hole 1`, `disc 4`, `aim -3 2` (degrees to the right and up) and `throw 80 10` (percent of power, degrees of hyzer).
+For tools, `--command` (and the editor's `game_command`) takes `hole 1`, `disc 4`, `aim -3 2` (degrees to the right and up) `throw 80 10` (percent of power, degrees of hyzer), `wait 5` (seconds) and `pick 2` (a line of the menu). Each waits for the one before, and a throw for one's turn.
 
 ## The land
 
@@ -96,4 +117,5 @@ The first takes a few seconds: it makes the engine's "Oak wood", 1024 m a side, 
 ## Not there yet
 
 - There is no out of bounds beside the holes.
-- A round is not saved when the game is closed.
+- Players are simple figures: they do not walk, and only their arm moves.
+- The menu's own keys are the mouse, the arrows and E; a name can only be typed on a keyboard.
