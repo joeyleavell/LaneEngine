@@ -18,7 +18,10 @@ MATERIALS = [
     ('Panel', [0.13, 0.14, 0.15], 0.6, 0.0), ('Button', [0.34, 0.35, 0.36], 0.6, 0.0),
     ('Grip', [0.65, 0.22, 0.04], 0.5, 0.0), ('Glove', [0.62, 0.60, 0.55], 0.8, 0.0),
     ('Olive', [0.10, 0.12, 0.06], 0.7, 0.0), ('Sand', [0.42, 0.36, 0.25], 0.9, 0.0),
-    ('Steel', [0.52, 0.53, 0.52], 0.4, 0.0), ('Concrete', [0.40, 0.39, 0.37], 0.9, 0.0)]
+    ('Steel', [0.52, 0.53, 0.52], 0.4, 0.0), ('Concrete', [0.40, 0.39, 0.37], 0.9, 0.0),
+    ('Asphalt', [0.075, 0.077, 0.080], 0.92, 0.0), ('Rubber', [0.030, 0.030, 0.032], 0.8, 0.0),
+    ('Paint', [0.72, 0.72, 0.70], 0.7, 0.0), ('Light white', [0.9, 0.9, 0.85], 0.5, 0.0), ('Light red', [0.6, 0.02, 0.01], 0.5, 0.0)]
+GLOWS = {'Light white': [1.0, 0.95, 0.8], 'Light red': [1.0, 0.05, 0.02]}
 M = {name: i for i, (name, *_) in enumerate(MATERIALS)}
 
 
@@ -98,7 +101,7 @@ def add(name, parent, part=None, material=None, at=(0, 0, 0), **more):
 
 
 # The jet. The game moves it; everything under it is in the cockpit's own space.
-jet = add('Jet', -1, at=(-2300, 900, 7400), components={'jet': {}})
+jet = add('Jet', -1, at=(1297, 339.7, 631), components={'jet': {}})
 add('Tub', jet, join(box(-0.46, -0.06, -0.95, 0.46, 0.0, 0.62),
                      sides(lambda s: mirrored(s, 0.24, 0.0, -0.62, 0.42, 0.58, 0.45)),
                      box(-0.24, 0.0, 0.05, 0.24, 0.42, 0.40), box(-0.22, 0.42, 0.24, 0.22, 1.22, 0.38)), 'Tub')
@@ -137,6 +140,13 @@ stick = add('Stick', jet, join(box(-0.012, 0, -0.012, 0.012, 0.20, 0.012), box(-
 add('Stick grip', stick, solid((-0.018, -0.022, 0.018, 0.022, 0.18), (-0.024, -0.030, 0.024, 0.024, 0.32)), 'Grip')
 lever = add('Throttle', jet, join(box(-0.03, -0.03, -0.05, 0.03, 0.03, 0.05), box(-0.008, -0.09, -0.012, 0.008, -0.03, 0.012)),
             'Grip', at=(-0.33, 0.67, -0.23))
+# src/gear.lane has the same places
+def wheel(r, w, x=0.0, y=0.0): return moved(tuple([[(p[2], p[1], p[0]) for p in q] if k < 2 else [i for t in range(0, len(q), 3) for i in (q[t], q[t + 2], q[t + 1])]
+                                                   for k, q in enumerate(spun([(-w, r * 0.8), (-w * 0.6, r), (w * 0.6, r), (w, r * 0.8)], 16))]), x, y, 0)
+add('Nose wheel', jet, join(box(-0.05, -1.35, -0.05, 0.05, 0.1, 0.05), wheel(0.27, 0.09, 0, -1.38)), 'Rubber', at=(0, -0.1, -1.6))
+for s in (-1, 1):
+    add('Main wheel', jet, join(box(-0.07, -1.30, -0.07, 0.07, 0.1, 0.07), wheel(0.34, 0.13, 0, -1.31)), 'Rubber', at=(1.3 * s, -0.1, 3.7))
+add('Gear handle', jet, join(box(-0.006, -0.006, 0, 0.006, 0.006, 0.075), wheel(0.022, 0.009), box(-0.02, -0.03, -0.012, 0.0, 0.03, 0.0)), 'Paint', at=(-0.40, 0.70, -0.50))
 for name in ('Left hand', 'Right hand'):
     add(name, jet, join(box(-0.016, -0.05, -0.045, 0.016, 0.05, 0.045), box(-0.014, -0.14, -0.042, 0.014, -0.05, 0.042)), 'Glove')
 
@@ -163,6 +173,56 @@ for name, part, material, at, turn, radius in (
     k = add(name, -1, part, material, at, components={'target': {'radius': radius}})
     entities[k]['rotation'] = [0, round(math.sin(math.radians(turn) / 2), 6), 0, round(math.cos(math.radians(turn) / 2), 6)]
 
+# The airfield, on a plain south of the targets: along -z from its start, x to the right
+LONG, HALF = 1342.0, 22.5
+FIELD, YAW = (1330.0, 338.0, 608.0), math.radians(125.0)
+
+
+def turned(a): return [0, round(math.sin(a / 2), 6), 0, round(math.cos(a / 2), 6)]
+def on_field(x, y, z):
+    s, c = math.sin(YAW), math.cos(YAW)
+    return (round(FIELD[0] + x * c + z * s, 3), round(FIELD[1] + y, 3), round(FIELD[2] - x * s + z * c, 3))
+def place(name, part, material, x, z, y=0.08, turn=0.0, **more):
+    entities[add(name, -1, part, material, on_field(x, y, z), **more)]['rotation'] = turned(YAW + math.radians(turn))
+def mark(x0, z0, x1, z1): return box(min(x0, x1), 0.0, min(z0, z1), max(x0, x1), 0.10, max(z0, z1))
+
+
+SEGMENTS = {'0': 'abcdef', '2': 'abged', '3': 'abgcd', '5': 'afgcd'}
+def digit(d, x, z, w=5.0, h=14.0, t=1.3):
+    """Seven strokes, read by one who looks along -z; its foot at z."""
+    bars = {'a': (x, z - h, x + w, z - h + t), 'g': (x, z - h / 2 - t / 2, x + w, z - h / 2 + t / 2), 'd': (x, z - t, x + w, z),
+            'f': (x, z - h, x + t, z - h / 2), 'b': (x + w - t, z - h, x + w, z - h / 2), 'e': (x, z - h / 2, x + t, z), 'c': (x + w - t, z - h / 2, x + w, z)}
+    return [bars[k] for k in SEGMENTS[d]]
+
+
+def one_end(number):
+    m = [(s * (3.0 + k * 4.4), -8.0, s * (5.2 + k * 4.4), -38.0) for s in (-1, 1) for k in range(4)]     # the threshold
+    m += digit(number[0], -6.4, -50.0) + digit(number[1], 1.4, -50.0)
+    return m + [(s * 6.0, -280.0, s * 13.0, -325.0) for s in (-1, 1)]                                    # where to aim
+
+
+marks = one_end('23') + [(-x0, -LONG - z0, -x1, -LONG - z1) for x0, z0, x1, z1 in one_end('05')]
+marks += [(-0.5, -80.0 - k * 50, 0.5, -110.0 - k * 50) for k in range(24)] + [(s * 21.2, -4, s * 22.0, -LONG + 4) for s in (-1, 1)]
+rubber = [(s * (2.2 + k * 1.1), z0, s * (2.9 + k * 1.1), z1) for s in (-1, 1) for k, (a, b) in enumerate(((250, 520), (290, 610), (270, 440)))
+          for z0, z1 in ((-a, -b), (-LONG + a, -LONG + b))]
+place('Runway', join(box(-HALF, -0.6, -LONG, HALF, 0.08, 0), box(-150, -0.6, -420, -HALF, 0.08, -230)), 'Asphalt', 0, 0, y=0.0)
+place('Runway paint', join(*[mark(*m) for m in marks]), 'Paint', 0, 0, y=0.0)
+place('Runway rubber', join(*[box(min(a, c), 0, min(b, d), max(a, c), 0.09, max(b, d)) for a, b, c, d in rubber]), 'Rubber', 0, 0, y=0.0)
+for z in (-275, -325, -375):
+    place('Shelter', hangar, 'Concrete', -132, z, turn=90)
+tower = join(box(-3.5, 0, -3.5, 3.5, 14, 3.5), solid((-3.5, -3.5, 3.5, 3.5, 14), (-5, -5, 5, 5, 15.2)), solid((-5, -5, 5, 5, 15.2), (-5.6, -5.6, 5.6, 5.6, 18.2)), box(-6, 18.2, -6, 6, 18.8, 6))
+place('Tower', tower, 'Sand', -128, -222)
+lamp = box(-1.5, 0.3, -0.35, 1.5, 2.1, 0.35)
+for name, material in (('Glide white', 'Light white'), ('Glide red', 'Light red')):
+    for k in range(4):
+        place(name, lamp, material, 34 + 7 * k, -LONG + 300)
+place('Runway start', None, None, 0, -40, y=1.68, components={'start': {'speed': 0.0, 'throttle': 0.0}})
+# On the way down to the runway from the valley, at 3.8 degrees
+down = add('Approach start', -1, at=on_field(0, 1.7 + 1900 * math.tan(math.radians(3.8)), -LONG + 300 - 1900), components={'start': {'speed': 84.0, 'throttle': 0.14}})
+half, dip = (YAW + math.pi) / 2, math.radians(-3.8) / 2
+entities[down]['rotation'] = [round(v, 6) for v in (math.cos(half) * math.sin(dip), math.sin(half) * math.cos(dip), -math.sin(half) * math.sin(dip), math.cos(half) * math.cos(dip))]
+add('Valley start', -1, at=(-2300, 900, 7400), components={'start': {'speed': 200.0, 'throttle': 0.6}})
+
 g = Glb()
 gm, nodes, bounds = [], [], []
 for name, (pos, nrm, idx), material in meshes:
@@ -185,7 +245,8 @@ env.update({'terrain': 'Alps.lterrain', 'ground_color': [0.20, 0.25, 0.17], 'sha
 text = json.dumps({'version': 1, 'environment': env}, indent=2)[:-2]
 for key, table in (
         ('assets', [{'kind': 'file', 'path': 'assets/cockpit.glb', 'bounds': [0, 0, 0, 30]}]),
-        ('materials', [{'name': n, 'base_color': [*c, 1.0], 'roughness': r, 'metallic': m, 'model': 0, 'model_material': i}
+        ('materials', [{'name': n, 'base_color': [*c, 1.0], 'roughness': r, 'metallic': m, 'model': 0, 'model_material': i,
+                        **({'emissive': GLOWS[n], 'emissive_intensity': 250000.0} if n in GLOWS else {})}
                        for i, (n, c, r, m) in enumerate(MATERIALS)]),
         ('meshes', [{'asset': 0, 'asset_mesh': i, 'bounds': b} for i, b in enumerate(bounds)]), ('entities', entities)):
     text += ',\n  "%s": [\n    ' % key + ',\n    '.join(json.dumps(r) for r in table) + '\n  ]'

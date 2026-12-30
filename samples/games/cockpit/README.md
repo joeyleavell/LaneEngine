@@ -1,6 +1,6 @@
 # Cockpit
 
-A jet to fly from its cockpit, in a headset or on a monitor: the player tilts with it, and the cockpit stands still around them. It flies up a valley of a 16 x 16 km mountain land with about 800,000 trees and rocks. No weapons, gear or runway yet: it starts in the air, and flying into the ground starts it again. Trees don't stop it.
+A jet to fly from its cockpit, in a headset or on a monitor: the player tilts with it, and the cockpit stands still around them. It flies up a valley of a 16 x 16 km mountain land with about 800,000 trees and rocks. It starts on a runway south of the valley; hitting the ground starts it again. Trees don't stop it.
 
 Open `Cockpit.lproject` in the editor once: it bakes the land's materials, trees and rocks (290 MB) from the `.lproc` files. Then build and fly, here in this folder:
 
@@ -9,8 +9,8 @@ lane build --target cockpit
 lane-out\cockpit\cockpit.exe Cockpit.lproject --vr
 ```
 
-- **In a headset:** sit, look straight ahead and press both sticks to take the seat. Close your right hand (grip) at the stick to hold it, then move the hand: sideways rolls, back pulls. The left hand holds the throttle on the left console the same way: forward is more, and it stays where you let go. The left thumbstick is the rudder; X and Y move the throttle too.
-- **On a monitor** (without `--vr`): A and D roll, W and S push and pull, E and Q more and less throttle, the arrows the rudder, Space the air brake, the right mouse button drops a bomb, Shift locks the next target, Tab looks down at the screens and back, the mouse presses their buttons, R starts again.
+- **In a headset:** sit, look straight ahead and press both sticks to take the seat. Close your right hand (grip) at the stick to hold it, then move the hand: sideways rolls, back pulls. The left hand holds the throttle on the left console the same way: forward is more, and it stays where you let go. The left thumbstick is the rudder and steers the nose wheel, A is the brakes. The gear's handle is on the left wall before the throttle: close the left hand on it and move it up or down; X and Y move the throttle too.
+- **On a monitor** (without `--vr`): A and D roll, W and S push and pull, E and Q more and less throttle, the left and right arrows the rudder and the nose wheel, the down and up arrows the gear, Space the brakes, the right mouse button drops a bomb, Shift locks the next target, Tab looks down at the screens and back, the mouse presses their buttons, R starts again. The keys 1, 2 and 3 start on the runway, on the way down to it, and in the valley.
 
 ## How it flies
 
@@ -20,13 +20,22 @@ lane-out\cockpit\cockpit.exe Cockpit.lproject --vr
 - **Engine:** takes seconds to follow the lever, weakens in thin air, and lights its afterburner over 85% throttle.
 - **Flight computer:** the stick asks for G and for a rate of roll, within the most G, least G and angle of attack of the `Jet` component. Let go, the jet keeps its path. It turns the jet with surfaces that are only as strong as the air over them, so a jet that is too slow does not answer: its nose falls until it is fast enough.
 
-Mass, thrust, limits and rate of roll are the `Jet` component's. Fuel, wind, gear and hovering are not there yet.
+Mass, thrust, limits and rate of roll are the `Jet` component's. Fuel, wind and hovering are not there yet.
 
 ## The HUD
 
 [src/glass.lane](src/glass.lane): a glass on the dash whose picture is infinitely far away (`render.surface`), so the horizon line lies on the horizon and the circle with wings, the flight path marker, on the spot the jet flies to, wherever the head is. The small cross is the nose. Rungs are 5 degrees apart, dashed under the horizon. The marker is crossed out when the path is outside the glass.
 
 Left: speed (indicated, knots), `M` Mach, `G`, `A` angle of attack, `T` throttle in percent, with `AB` when the afterburner burns. Right: height over the sea and, up to 1500 m, `R` over the ground, both in feet.
+
+## Gear and runway
+
+[src/gear.lane](src/gear.lane): three wheels on springs, with grip, rolling drag and brakes on the main ones. The flaps go out with the gear: more lift and a good deal of drag, so that 160 knots are enough. On its wheels the stick only lifts the nose. The gear takes two seconds, does not come up under a jet that stands, and breaks (a crash) at more than 7 m/s down. `GEAR` on the HUD means down; `NO GEAR` blinks when the jet is low, slow and sinking without it.
+
+- **Take off:** full throttle, pull at about 130 knots, gear up.
+- **Land:** gear down, about 160 knots, the flight path marker on the two white blocks. The four lights left of the runway show two white and two red on the right path; more white is too high, more red too low. Pull a little over the start of the runway, throttle back, then the brakes. Standing still on the paving for three seconds hangs the bombs on again.
+
+The runway, 1342 m long, lies on land that was levelled with the editor's terrain tools. Its model, the lights and the places to start from (entities with a Start component, in the order of the keys) come from `tools/make_scene.py`; `src/gear.lane` has the same sizes.
 
 ## Bombs and targets
 
