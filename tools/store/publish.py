@@ -3,9 +3,16 @@
     python tools/store/publish.py samples/games/breach/Breach.lproject --to D:/LaneStore --notes "Louder drones"
     python tools/store/publish.py --to D:/LaneStore --latest breach 2      # hand out version 2 again
     python tools/store/publish.py --to D:/LaneStore --list
+On the internet (add --upload to any of the above too):
+    python tools/store/publish.py --setup                                 # once
+    python tools/store/publish.py --to D:/LaneStore --upload
+    python tools/store/publish.py --invite ann                            # or --uninvite ann
+    python tools/store/publish.py --launcher LaneGames.zip                # what friends unpack and start
 """
-import argparse, datetime, hashlib, json, os, re, subprocess, sys, tempfile
+import argparse, datetime, hashlib, json, os, re, subprocess, sys, tempfile, zipfile
 from pathlib import Path
+
+import cloud
 
 ENGINE = Path(__file__).resolve().parents[2]
 
@@ -75,16 +82,43 @@ def publish(store, project, player, notes, about):
           f"of which {added / 1e6:.1f} MB new to the store")
 
 
+def zip_launcher(out):
+    exe = ENGINE / "lane-out/launcher/launcher.exe"
+    if not exe.exists():
+        sys.exit("Build the launcher first: lane build --target launcher")
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.write(exe, "Lane Games/Lane Games.exe")
+        z.writestr("Lane Games/store.txt", cloud.load()["url"] + "\n")
+    print(f"Wrote {out}: send it with an invite code")
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("project", nargs="?", type=Path, help="the game's .lproject")
-    a.add_argument("--to", type=Path, required=True, help="the store's folder")
+    a.add_argument("--to", type=Path, help="the store's folder")
     a.add_argument("--notes", default="", help="what is new, for the players")
     a.add_argument("--about", help="one line about the game; kept from version to version")
     a.add_argument("--player", type=Path, default=ENGINE / "lane-out/player/player.exe")
     a.add_argument("--latest", nargs=2, metavar=("GAME", "VERSION"), help="hand out an earlier version again")
     a.add_argument("--list", action="store_true")
+    a.add_argument("--upload", action="store_true", help="put the store on the internet, what is new of it")
+    a.add_argument("--setup", action="store_true", help="where on the internet: asks for the bucket and its key")
+    a.add_argument("--invite", metavar="NAME", help="make (or show) someone's invite code")
+    a.add_argument("--uninvite", metavar="NAME")
+    a.add_argument("--launcher", metavar="ZIP", type=Path, help="write a zip with the launcher for friends")
     o = a.parse_args()
+    if o.setup or o.invite or o.uninvite or o.launcher:
+        if o.setup:
+            cloud.setup()
+        if o.invite:
+            cloud.invite(o.invite)
+        if o.uninvite:
+            cloud.uninvite(o.uninvite)
+        if o.launcher:
+            zip_launcher(o.launcher)
+        return
+    if o.to is None:
+        a.error("name the store's folder: --to FOLDER")
     store = o.to.resolve()
     if o.latest or o.list:
         catalogue = read_json(store / "store.json", None)
@@ -101,10 +135,12 @@ def main():
             print(f"{g['id']}: {g['name']}, latest {g['latest']}")
             for v in g["versions"]:
                 print(f"  {v['version']}  {v['date']}  {v['bytes'] / 1e6:.1f} MB  {v['notes']}")
-    elif o.project is None:
-        a.error("name the game's .lproject")
-    else:
+    elif o.project is not None:
         publish(store, o.project.resolve(), o.player.resolve(), o.notes, o.about)
+    elif not o.upload:
+        a.error("name the game's .lproject")
+    if o.upload:
+        cloud.upload(store)
 
 
 main()
