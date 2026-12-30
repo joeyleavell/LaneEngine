@@ -38,6 +38,10 @@ The round, the best at each hole, the best round and the longest throws on the r
 
 After 15 throws at a hole the disc is picked up. A disc in a pond, or off the land, costs one throw; from a pond one plays on where it crossed the shore. The stream is not a pond: play it as it lies. Every hole has its own share of the wind, less in the woods and more on the ridges (`Tee`, Wind).
 
+## Computer opponents
+
+Escape, Computer opponents: four who play the round with you, any of them at once. Moss is safe and steady, Juniper throws all out, Reed bends discs around things and Flint has a short arm but putts well. A click while they are at it hurries them. Who played last is there again the next time; on a round one goes on with, their card starts anew. They think with the guide's flight and then their hand shakes a little: how much, and all else that tells them apart, is in `style_of` ([src/rivals.lane](src/rivals.lane)).
+
 ## With others
 
 Escape, Play with others:
@@ -102,6 +106,7 @@ The numbers are the `Disc` component's: change them in the Inspector in Play and
 - Leaves (`brush_leaves`) drag on a disc, and twigs take a good part of its speed now and then. Where they are comes from the trees' own crowns (`collision.leaves_at`).
 - [src/course.lane](src/course.lane): a hole's way over its corners, where one looks along it, and the ponds.
 - [src/hud.lane](src/hud.lane): what is written over the picture, with the hole's map and the card.
+- [src/rivals.lane](src/rivals.lane): the computer's players.
 - [src/course_map.lane](src/course_map.lane): the map of the whole course.
 - [assets/recipes/sfx.lane](assets/recipes/sfx.lane): the sounds.
 
