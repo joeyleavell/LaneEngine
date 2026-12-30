@@ -124,7 +124,7 @@ lane-out\course\course.exe land
 python tools/make_scene.py
 ```
 
-The first takes a few seconds: it makes the engine's "Oak wood", 1024 m a side, levels and mows the holes, lets clover, tired grass, worn paths and a longer edge into what is mown (`vary`), digs the ponds, and writes `Course.lterrain`, its tiles and `scenes/light.lscene`, and it paints the picture the maps are drawn on (`maps/course.png`; `course picture` paints only that). The second writes the models and `scenes/course.lscene`. Both write over what was changed by hand in those files.
+The first takes a few seconds: it makes the engine's "Oak wood", 1024 m a side, levels and mows the holes, lets clover, tired grass, worn paths and a longer edge into what is mown (`vary`), digs the ponds, and writes `Course.lterrain`, its tiles and `scenes/light.lscene`, and it paints the picture the maps are drawn on (`maps/course.png`; `course picture` paints only that). The second writes the models and `scenes/course.lscene`, and sets the light and the air: a low late sun, haze with sunbeams, mist in the hollows and light bounced off the ground (`env.update` in [tools/make_scene.py](tools/make_scene.py); it runs in a second, then start the game again). Both write over what was changed by hand in those files.
 
 ## Not there yet
 

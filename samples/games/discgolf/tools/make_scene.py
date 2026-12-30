@@ -328,6 +328,27 @@ g.write(os.path.join(GAME, 'assets', 'models', 'course.glb'), {
     'materials': [{'name': n, 'pbrMetallicRoughness': {'baseColorFactor': [*c, 1.0], 'roughnessFactor': r, 'metallicFactor': m}}
                   for n, c, r, m in MATERIALS]})
 env = json.load(open(os.path.join(GAME, 'scenes', 'light.lscene'), encoding='utf-8'))['environment']
+# The light and the air, over what the land's own scene has: a late afternoon. (Degrees: from 0
+# north over 90 east; up over the horizon.)
+SUN_FROM, SUN_UP = 285.0, 23.0
+turn, up = math.radians(SUN_FROM), math.radians(SUN_UP)
+env.update({
+    'sun_toward': [math.sin(turn) * math.cos(up), math.sin(up), -math.cos(turn) * math.cos(up)],
+    'sun_color': [1.0, 0.94, 0.84],   # (the air in front of it makes it warmer still)
+    'ev100': 12.6,                    # less is brighter
+    'air_mie': 1.8, 'air_distance': 1.4,
+    # A thin haze that the sun shines through between the trees, thinner up the hills. Its beams
+    # reach fog_distance; past that it is as at that distance
+    'fog_density': 0.0024, 'fog_height': 40.0, 'fog_falloff': 0.02, 'fog_distance': 110.0,
+    'fog_anisotropy': 0.6,
+    # And mist in the hollows, on the ponds and along the stream
+    'mist': True, 'mist_amount': 0.55, 'mist_level': 7.0, 'mist_softness': 0.85,
+    'mist_patches': 0.75, 'mist_patch_size': 420.0,
+    # What the sunlit ground and leaves give to the shade beside them (High and Ultra)
+    'diffuse_gi': 'screen',
+    'shadow_distance': 160.0,
+    'bloom': 0.07,
+})
 text = json.dumps({'version': 1, 'environment': env}, indent=2)[:-2]
 for key, table in (
         ('assets', [{'kind': 'file', 'path': 'assets/models/course.glb', 'bounds': [0, 0, 0, 3]}]),
