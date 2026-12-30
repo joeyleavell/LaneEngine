@@ -107,10 +107,16 @@ def read_model(path):
         a = j['accessors'][prim['attributes']['POSITION']]
         mid = [(x + y) / 2 for x, y in zip(a['min'], a['max'])]
         parts.setdefault(m['name'].split('.')[0], []).append((i, prim['material'], [round(c, 4) for c in mid] + [round(math.dist(a['max'], mid), 4)]))
-    return parts, j['materials']
+    controls = [n for n in j['nodes'] if 'mesh' not in n and n['name'].split()[0] in MOVES]
+    return parts, j['materials'], controls
 
 
-MODEL, MODEL_MATERIALS = read_model(os.path.join(GAME, 'assets', 'jet.glb'))
+# A control's kind: the parts of it that move, and where they turn (src/switches.lane)
+MOVES = {'Toggle': [('Bat', (0, 0.004, 0))], 'Guard': [('Bat', (0, 0.004, 0)), ('Lid', (0, 0.002, -0.013))],
+         'Knob': [('Knob', (0, 0, 0))], 'Button': [('Cap', (0, 0, 0))]}
+
+
+MODEL, MODEL_MATERIALS, CONTROLS = read_model(os.path.join(GAME, 'assets', 'jet.glb'))
 
 
 def modelled(name, parent, part=None, at=(0, 0, 0)):
@@ -136,6 +142,11 @@ modelled('Nose wheel', jet, at=(0, -0.1, -1.6))
 for s in (-1, 1):
     modelled('Main wheel', jet, at=(1.3 * s, -0.1, 3.7))
 modelled('Gear handle', jet, at=(-0.40, 0.70, -0.50))
+for n in CONTROLS:
+    e = add(n['name'], jet, at=[round(v, 5) for v in n.get('translation', (0, 0, 0))])
+    entities[e]['rotation'] = [round(v, 6) for v in n.get('rotation', (0, 0, 0, 1))]
+    for part, at in MOVES[n['name'].split()[0]]:
+        modelled(part, e, at=at)
 for side in ('Left', 'Right'):   # the game shows one of the two
     hand = add(side + ' hand', jet)
     modelled(side + ' open', hand, side + ' hand')

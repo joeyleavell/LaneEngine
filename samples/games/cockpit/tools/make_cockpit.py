@@ -295,28 +295,40 @@ def panel(part, name, at, corners=True):
         control(part, kind, stand @ shift(u - w / 2, 0, v - h / 2), i, words)
 
 
+KINDS = {panels.T: 'Toggle', panels.G: 'Guard', panels.K: 'Knob', panels.B: 'Button'}
+
+
 def control(part, kind, at, i, words):
+    """What stands still of a switch, and an empty where it is: make_scene.py puts the moving part there."""
     if kind == panels.T or kind == panels.G:
         turn(part, 'Metal', [(0, 0), (0.0062, 0), (0.0062, 0.0022), (0, 0.0022)], at, 6)
         turn(part, 'Metal', [(0, 0), (0.0042, 0), (0.0042, 0.0055), (0.0030, 0.0065), (0, 0.0065)], at, 12)
-        lean = at @ shift(0, 0.004, 0) @ Matrix.Rotation(rad(-22 if (i * 7 + len(words)) % 3 else 22), 4, 'X')
-        turn(part, 'Metal', [(0, 0), (0.0016, 0), (0.0026, 0.0125), (0.0027, 0.0150), (0.0018, 0.0168), (0, 0.0172)], lean, 10)
-    if kind == panels.G:
-        hood = [(0.0, -0.013), (0.0, 0.013), (0.010, 0.013), (0.0205, 0.006), (0.0225, -0.004), (0.0190, -0.013)]
-        rings = [[(x, y, z) for y, z in hood] for x in (-0.0085, 0.0085)]
-        loft(part, 'Red', rings, at=at @ shift(0, 0.001, 0), bevel=0.0018)
-    elif kind == panels.K:
-        turn(part, 'Black', [(0, 0), (0.0125, 0), (0.0125, 0.0025), (0.0100, 0.0040), (0.0092, 0.0145), (0.0080, 0.0158), (0, 0.0158)], at, 28)
-        mark = at @ Matrix.Rotation(rad(-135 + (i * 83 + len(words) * 31) % 270), 4, 'Y')
-        box(part, 'White', (-0.0007, 0.0150, -0.0088), (0.0007, 0.0162, -0.0015), 0, at=mark)
     elif kind == panels.B:
         box(part, 'Black', (-0.0092, 0, -0.0092), (0.0092, 0.0040, 0.0092), 0.0012, at=at)
-        box(part, 'Key', (-0.0072, 0.0030, -0.0072), (0.0072, 0.0072, 0.0072), 0.0016, at=at)
     elif kind == panels.W:
         box(part, 'Black', (-0.020, 0, -0.0100), (0.020, 0.0030, 0.0100), 0.0012, at=at)
         for k in range(4):
             wheel = at @ shift(-0.0135 + 0.009 * k, 0.0005, 0) @ Matrix.Rotation(rad(90), 4, 'Z')
             turn(part, 'White' if k == 3 else 'Key', [(0, -0.0036), (0.0068, -0.0036), (0.0072, -0.0026), (0.0072, 0.0026), (0.0068, 0.0036), (0, 0.0036)], wheel, 14)
+    if kind in KINDS:
+        place = bpy.data.objects.new(KINDS[kind] + ' ' + words, None)
+        assert place.name == KINDS[kind] + ' ' + words, 'two controls of a kind need two names'
+        SCENE.collection.objects.link(place)
+        place.matrix_world = at
+
+
+# The parts that move, one of each: y out of the panel, -z up it (src/switches.lane turns them)
+turn('Bat', 'Metal', [(0, 0), (0.0016, 0), (0.0026, 0.0125), (0.0027, 0.0150), (0.0018, 0.0168), (0, 0.0172)], shift(0, 0, 0), 10)
+turn('Knob', 'Black', [(0, 0), (0.0125, 0), (0.0125, 0.0025), (0.0100, 0.0040), (0.0092, 0.0145), (0.0080, 0.0158), (0, 0.0158)], shift(0, 0, 0), 28)
+box('Knob', 'White', (-0.0007, 0.0150, -0.0088), (0.0007, 0.0162, -0.0015), 0)
+box('Cap', 'Key', (-0.0072, 0.0030, -0.0072), (0.0072, 0.0072, 0.0072), 0.0016)
+# a guard, from its hinge: two cheeks and what joins them
+cheek = [(-0.001, 0.0), (-0.001, 0.026), (0.009, 0.026), (0.0195, 0.019), (0.0215, 0.009), (0.018, 0.0)]
+for s in (-1, 1):
+    loft('Lid', 'Red', [[(x, y, z) for y, z in cheek] for x in (s * 0.0085, s * 0.0072)], bevel=0.0004)
+over = [(0.018, 0.0), (0.0215, 0.009), (0.0195, 0.019), (0.009, 0.026), (-0.001, 0.026)]
+under = [(-0.001, 0.0246), (0.0084, 0.0246), (0.0184, 0.0181), (0.0201, 0.0089), (0.0166, 0.0004)]
+loft('Lid', 'Red', [[(x, y, z) for y, z in over + under] for x in (-0.0085, 0.0085)], bevel=0.0004)
 
 
 def flat(x, y, z): return shift(x, y, z) @ Matrix.Rotation(rad(-90), 4, 'X')   # a panel that lies, read from behind
@@ -727,6 +739,8 @@ tyre('Main wheel', 0.34, 0.13, shift(0, -1.31, 0) @ axle)
 groups = {}
 for o in list(SCENE.collection.objects):
     me = o.data
+    if me is None:                # (a control's place)
+        continue
     if len(me.materials) > 1:     # (the gloves)
         for i, m in enumerate(me.materials):
             q = o.copy()
