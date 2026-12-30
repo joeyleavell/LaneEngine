@@ -218,12 +218,12 @@ lamp = box(-1.5, 0.3, -0.35, 1.5, 2.1, 0.35)
 for name, material in (('Glide white', 'Light white'), ('Glide red', 'Light red')):
     for k in range(4):
         place(name, lamp, material, 34 + 7 * k, -LONG + 300)
-place('Runway start', None, None, 0, -40, y=1.68, components={'start': {'speed': 0.0, 'throttle': 0.0}})
+place('Runway start', None, None, 0, -40, y=1.68, components={'start': {'speed': 0.0, 'throttle': 0.0, 'fuel': 1.0}})
 # On the way down to the runway from the valley, at 3.8 degrees
-down = add('Approach start', -1, at=on_field(0, 1.7 + 1900 * math.tan(math.radians(3.8)), -LONG + 300 - 1900), components={'start': {'speed': 84.0, 'throttle': 0.14}})
+down = add('Approach start', -1, at=on_field(0, 1.7 + 1900 * math.tan(math.radians(3.8)), -LONG + 300 - 1900), components={'start': {'speed': 84.0, 'throttle': 0.14, 'fuel': 0.25}})
 half, dip = (YAW + math.pi) / 2, math.radians(-3.8) / 2
 entities[down]['rotation'] = [round(v, 6) for v in (math.cos(half) * math.sin(dip), math.sin(half) * math.cos(dip), -math.sin(half) * math.sin(dip), math.cos(half) * math.cos(dip))]
-add('Valley start', -1, at=(-2300, 900, 7400), components={'start': {'speed': 200.0, 'throttle': 0.6}})
+add('Valley start', -1, at=(-2300, 900, 7400), components={'start': {'speed': 200.0, 'throttle': 0.6, 'fuel': 0.7}})
 
 g = Glb()
 gm, nodes, bounds = [], [], []

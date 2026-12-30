@@ -18,9 +18,10 @@ lane-out\cockpit\cockpit.exe Cockpit.lproject --vr
 
 - **Wing:** lift grows with the angle of attack until the flow leaves it (20 to 35 degrees); past that it is a flat plate, mostly drag. Lift costs drag, and so does nearing the speed of sound.
 - **Engine:** takes seconds to follow the lever, weakens in thin air, and lights its afterburner over 85% throttle.
+- **Fuel** ([src/fuel.lane](src/fuel.lane)): 3000 kg when full, about half an hour at full power without the afterburner and ten minutes with it. The jet gets lighter as it burns, and the engine goes out when it is gone. Standing on the runway or its apron for three seconds starts filling the tank, 50 seconds from empty, as it hangs the bombs on again; an engine that went out has to be started then. How full each start is stands in its `Start` component.
 - **Flight computer:** the stick asks for G and for a rate of roll, within the most G, least G and angle of attack of the `Jet` component. Let go, the jet keeps its path. It turns the jet with surfaces that are only as strong as the air over them, so a jet that is too slow does not answer: its nose falls until it is fast enough.
 
-Mass, thrust, limits and rate of roll are the `Jet` component's. Fuel, wind and hovering are not there yet.
+Mass, fuel and how fast it burns, thrust, limits and rate of roll are the `Jet` component's. Wind and hovering are not there yet.
 
 ## The switches
 
@@ -43,14 +44,14 @@ A red guard opens first; closed again, it puts its switch back. A start sets all
 [src/sounds.lane](src/sounds.lane) plays them from the jet's state, frame by frame; the recipes that make them are in [assets/recipes/sfx.lane](assets/recipes/sfx.lane), baked from `assets/sounds/*.lproc`. How loud each loop is stands in `mix`.
 
 - **Always there:** the engine's roar and whine, which follow its power, the afterburner, the air over the canopy, which grows with speed and with the gear out, the shaking near the stall, the wheels on the ground.
-- **Once:** the gear's pump and locks, tires at touchdown, a bomb let go and where it hits, a radar lock, the screens' buttons, a crash.
+- **Once:** the gear's pump and locks, tires at touchdown, a bomb let go and where it hits, a radar lock, the switches and buttons, fuel under a fifth, a crash. The gear's pump also runs, softer, while the tank is filled.
 - **Warnings**, the most pressing one at a time: rising whoops when the path meets the land within 3.5 seconds (not with the gear down), a fast warble from 20 degrees angle of attack, two slow notes when sinking low and slow with the wheels up.
 
 ## The HUD
 
 [src/glass.lane](src/glass.lane): a glass on the dash whose picture is infinitely far away (`render.surface`), so the horizon line lies on the horizon and the circle with wings, the flight path marker, on the spot the jet flies to, wherever the head is. The small cross is the nose. Rungs are 5 degrees apart, dashed under the horizon. The marker is crossed out when the path is outside the glass.
 
-Left: speed (indicated, knots), `M` Mach, `G`, `A` angle of attack, `T` throttle in percent, with `AB` when the afterburner burns. Right: height over the sea and, up to 1500 m, `R` over the ground, both in feet.
+Left: speed (indicated, knots), `M` Mach, `G`, `A` angle of attack, `T` throttle in percent, with `AB` when the afterburner burns. Right: height over the sea and, up to 1500 m, `R` over the ground, both in feet; `F` the fuel in pounds, with `LOW` under a fifth and `FILL` while it is filled up.
 
 ## Gear and runway
 
@@ -82,7 +83,7 @@ The B button on the right controller, Shift, or `LCK` on the page locks the near
 - `ATT`: attitude, heading, speed, height and climb.
 - `MAP`: the land from above, the way the jet points up. `RNG` steps through 2, 4, 8 and 16 km to the outer ring. `TER` paints land as high as the jet red, and land less than 150 m under it amber.
 - `RDR`: what the radar sees, ahead is up. `RNG` steps through 4, 8 and 16 km, `LCK` locks the next target.
-- `ENG`: throttle and engine (the mark is where the afterburner lights), G with the most and least so far (`CLR` clears them), angle of attack, Mach and true speed.
+- `ENG`: throttle and engine (the mark is where the afterburner lights), G with the most and least so far (`CLR` clears them), the fuel, how fast it burns and how many minutes that leaves.
 
 The map's picture is made once, from the land as it is when the game starts. The screens are redrawn in turn, one a frame.
 
