@@ -1,0 +1,197 @@
+// Installing a version, on a thread of its own. All that is new is fetched and checked first, into
+// a folder beside the games; only then is the game changed. A game folder holds more than was
+// installed (its caches, its saves): only files that an earlier version brought are ever deleted.
+import std.cpu;
+import std.mem;
+import std.fs;
+import std.fmt;
+import std.str;
+import eng.project;
+
+const RUNNING: u32 = 1;
+const DONE: u32 = 2;
+const FAILED: u32 = 3;
+const FETCHED: []const u8 = ".download";
+
+struct Job
+{
+    source: []const u8,
+    root: []const u8,
+    id: [64]u8,
+    id_len: u64,
+    version: u32,
+    // between the threads
+    state: u32,
+    stop: u32,
+    done: u64,
+    total: u64,
+    why: [200]u8,   // once it has failed
+    why_len: u64,
+    thread: cpu.Thread,
+}
+
+fn job_id(j: *const Job) -> []const u8 { return j.id[0..j.id_len]; }
+fn job_why(j: *const Job) -> []const u8 { return j.why[0..j.why_len]; }
+
+fn prepare_job(j: *Job, s: *const Store, g: *const Game)
+{
+    j.source = s.source;
+    j.root = s.root;
+    j.id_len = len(g.id);
+    for (i in 0..len(g.id)) { j.id[i] = g.id[i]; }
+    j.version = g.latest;
+    j.stop = 0;
+    j.done = 0;
+    j.total = 0;
+    j.why_len = 0;
+    cpu.atomic_store(&j.state, RUNNING, .release);
+}
+
+fn run_job(j: *Job)
+{
+    var arena = mem.arena_reserve(1 << 28);
+    defer mem.arena_release(&arena);
+    let why = install(&arena, j);
+    j.why_len = min(len(why), u64(200));
+    for (i in 0..j.why_len) { j.why[i] = why[i]; }
+    cpu.atomic_store(&j.state, select(len(why) == 0, DONE, FAILED), .release);
+}
+
+fn has_sha(v: *const Version, it: *const Item) -> bool
+{
+    for (i in 0..len(v.items))
+    {
+        if (str.equal(v.items[i].path, it.path)) { return str.equal(v.items[i].sha, it.sha); }
+    }
+    return false;
+}
+
+fn has_path(v: *const Version, path: []const u8) -> bool
+{
+    for (i in 0..len(v.items))
+    {
+        if (str.equal(v.items[i].path, path)) { return true; }
+    }
+    return false;
+}
+
+// Is the file at `path` this one? By its contents.
+fn is_item(path: []const u8, it: *const Item, piece: []u8, stop: *const u32) -> bool
+{
+    let (size, there) = size_of_file(path);
+    if (!there || size != it.size) { return false; }
+    var sha: [64]u8 = undefined;
+    var passed: u64 = 0;
+    return pass_file(path, "", piece, &sha, &passed, stop) && str.equal(sha[..], it.sha);
+}
+
+// "" or why the game is not installed.
+fn install(arena: *mem.Arena, j: *Job) -> []const u8
+{
+    var name: [120]u8 = undefined;
+    let list = path_in(arena, j.source, fmt.buf(name[..], f"games/{job_id(j)}/{j.version}.json"));
+    let (text, e) = fs.read_file(arena, list);
+    if (e != .ok) { return "The store cannot be reached"; }
+    var v: Version = undefined;
+    let bad = read_version(arena, text, &v);
+    if (len(bad) > 0) { return bad; }
+    if (!str.equal(v.id, job_id(j)) || v.version != j.version)
+    {
+        return "The store has another game in this one's place";
+    }
+    cpu.atomic_store(&j.total, v.bytes, .relaxed);
+
+    let dir = path_in(arena, j.root, v.id);
+    let fetched = path_in(arena, j.root, FETCHED);
+    let record = path_in(arena, dir, RECORD);
+    if (!project.make_folders(dir) || !project.make_folders(fetched))
+    {
+        return "The folder for games cannot be made";
+    }
+
+    // What is there: as its record says, or, with none (an install that was cut short), by looking.
+    var old = Version{ id = "", name = "", version = 0, exe = "", items = [], bytes = 0 };
+    let (old_text, oe) = fs.read_file(arena, record);
+    let known = oe == .ok && len(read_version(arena, old_text, &old)) == 0;
+    if (!known) { old.items = []; old.exe = ""; }
+
+    let piece = mem.alloc(arena, u8, u64(PIECE));
+    let staged = mem.alloc(arena, []const u8, len(v.items));   // "": the game has it already
+    for (i in 0..len(v.items))
+    {
+        let it = &v.items[i];
+        let to = path_in(arena, dir, it.path);
+        if (len(to) == 0) { return "The folder for games has too long a name"; }
+        var same = false;
+        if (known)
+        {
+            let (size, there) = size_of_file(to);
+            same = there && size == it.size && has_sha(&old, it);
+        }
+        else
+        {
+            same = is_item(to, it, piece, &j.stop);
+        }
+        staged[i] = "";
+        if (same) { cpu.atomic_add(&j.done, it.size, .relaxed); continue; }
+        // (numbered: two files of a game may be the same)
+        var part_name: [100]u8 = undefined;
+        let part = path_in(arena, fetched, fmt.buf(part_name[..], f"{it.sha}-{i}"));
+        staged[i] = part;
+        if (is_item(part, it, piece, &j.stop))
+        {
+            cpu.atomic_add(&j.done, it.size, .relaxed);
+            continue;
+        }
+        var kept: [100]u8 = undefined;
+        let from = path_in(arena, j.source, fmt.buf(kept[..], f"files/{it.sha[0..2]}/{it.sha}"));
+        var sha: [64]u8 = undefined;
+        if (!pass_file(from, part, piece, &sha, &j.done, &j.stop))
+        {
+            if (cpu.atomic_load(&j.stop, .relaxed) != 0) { return "Stopped"; }
+            return "A file could not be copied: is the store there, and the disk not full?";
+        }
+        if (!str.equal(sha[..], it.sha))
+        {
+            delete_file(part);
+            return "A file arrived damaged: try again";
+        }
+    }
+    if (cpu.atomic_load(&j.stop, .relaxed) != 0) { return "Stopped"; }
+
+    // From here on the game changes. Without its record it is not playable, and the next install
+    // looks at every file.
+    let exe = path_in(arena, dir, v.exe);
+    if (project.exists(exe) && is_held(exe)) { return "The game is running: close it first"; }
+    let old_exe = path_in(arena, dir, old.exe);
+    if (known && project.exists(old_exe) && is_held(old_exe))
+    {
+        return "The game is running: close it first";
+    }
+    if (project.exists(record) && !delete_file(record))
+    {
+        return "The game's folder cannot be changed";
+    }
+    for (i in 0..len(old.items))
+    {
+        if (!has_path(&v, old.items[i].path))
+        {
+            delete_file(path_in(arena, dir, old.items[i].path));
+        }
+    }
+    for (i in 0..len(v.items))
+    {
+        if (len(staged[i]) == 0) { continue; }
+        let to = path_in(arena, dir, v.items[i].path);
+        if (!project.make_folders(project.parent_of(to)) || !project.replace_file(staged[i], to))
+        {
+            return "A file of the game cannot be replaced: close the game and try again";
+        }
+    }
+    let new_record = path_in(arena, fetched, "record");
+    if (fs.write_file(new_record, text) != .ok || !project.replace_file(new_record, record))
+    {
+        return "The game's folder cannot be changed";
+    }
+    return "";
+}

@@ -1,0 +1,279 @@
+// The launcher: the games of a store, to install, update and play.
+//
+//   launcher.exe [--store FOLDER] [--games FOLDER] [--install GAME] [--frames N]
+//
+//   --store     the store (tools/store/publish.py); default: the line in store.txt beside this
+//   --games     where games are installed; default: %LOCALAPPDATA%\LaneGames
+//   --install   installs or updates one game without a window
+import std.cpu;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.mem;
+import std.os;
+import std.str;
+import std.time;
+import eng.platform.window;
+import eng.project;
+import eng.render;
+import eng.ui;
+
+@link("kernel32") extern "C" fn GetModuleFileNameA(module: *void, out: *u8, size: u32) -> u32;
+
+struct Launcher
+{
+    store: Store,
+    job: Job,
+    note: [240]u8,   // what went wrong last
+    note_len: u64,
+}
+
+fn say(l: *Launcher, @fmt text: []const u8) { l.note_len = len(fmt.buf(l.note[..], text)); }
+
+// The line in store.txt beside this program, or "".
+fn named_store(arena: *mem.Arena) -> []const u8
+{
+    var exe: [520]u8 = undefined;
+    let n = GetModuleFileNameA(null, &exe[0], 520);
+    if (n == 0 || n >= 520) { return ""; }
+    let dir = project.parent_of(exe[0..u64(n)]);
+    let (text, e) = fs.read_file(arena, path_in(arena, dir, "store.txt"));
+    if (e != .ok) { return ""; }
+    let line = str.trim(text);
+    if (len(line) == 0) { return ""; }
+    return path_in(arena, dir, line);
+}
+
+fn start_install(arena: *mem.Arena, l: *Launcher, g: *const Game)
+{
+    l.note_len = 0;
+    prepare_job(&l.job, &l.store, g);
+    l.job.thread = cpu.spawn(arena, run_job, &l.job);
+}
+
+fn play(arena: *mem.Arena, l: *Launcher, g: *Game)
+{
+    l.note_len = 0;
+    let mark = arena.used;
+    defer arena.used = mark;
+    let dir = path_in(arena, l.store.root, g.id);
+    g.process = start_program(path_in(arena, dir, g.exe), dir);
+    if (g.process == 0) { say(l, f"{g.name} did not start"); }
+}
+
+fn draw_game(gui: *ui.Context, arena: *mem.Arena, l: *Launcher, g: *Game)
+{
+    ui.push_id(gui, g.id);
+    defer ui.pop_id(gui);
+    let j = &l.job;
+    let busy = j.state == RUNNING;
+    let mine = busy && str.equal(job_id(j), g.id);
+    var room: [400]u8 = undefined;
+    ui.heading(gui, g.name);
+    if (len(g.about) > 0) { ui.label(gui, g.about); }
+    let mb = f64(g.bytes) / 1.0e6;
+    if (g.installed == 0)
+    {
+        ui.label_dim(gui, fmt.buf(room[..], f"Version {g.latest}, {mb:.0} MB"));
+    }
+    else if (g.installed == g.latest)
+    {
+        ui.label_dim(gui, fmt.buf(room[..], f"Version {g.installed}, up to date"));
+    }
+    else
+    {
+        ui.label_dim(gui, fmt.buf(room[..], f"Version {g.installed}; version {g.latest} is out"));
+    }
+    if (len(g.notes) > 0)
+    {
+        ui.label_small(gui, fmt.buf(room[..], f"New in {g.latest}: {g.notes}"));
+    }
+    ui.spacing(gui, 4.0);
+
+    if (mine)
+    {
+        let total = max(cpu.atomic_load(&j.total, .relaxed), u64(1));
+        let share = min(f32(f64(cpu.atomic_load(&j.done, .relaxed)) / f64(total)), 1.0);
+        ui.progress(gui, share, fmt.buf(room[..], f"{share * 100.0:.0}%"));
+        if (ui.button(gui, "Cancel")) { cpu.atomic_store(&j.stop, u32(1), .relaxed); }
+    }
+    else if (g.process != 0)
+    {
+        ui.label_dim(gui, "Playing");
+    }
+    else
+    {
+        if (busy) { ui.begin_disabled(gui); }
+        if (g.installed != g.latest)
+        {
+            ui.next_width(gui, 110.0);
+            if (ui.button_active(gui, select(g.installed == 0, "Install", "Update"), true))
+            {
+                start_install(arena, l, g);
+            }
+        }
+        if (busy) { ui.end_disabled(gui); }
+        if (g.installed != 0)
+        {
+            if (g.installed != g.latest) { ui.same_line(gui); }
+            ui.next_width(gui, 110.0);
+            if (ui.button_active(gui, "Play", g.installed == g.latest)) { play(arena, l, g); }
+        }
+    }
+    ui.spacing(gui, 6.0);
+    ui.separator(gui);
+    ui.spacing(gui, 6.0);
+}
+
+fn install_unseen(l: *Launcher, id: []const u8) -> i32
+{
+    let s = &l.store;
+    if (len(s.why) > 0) { io.print(f"{s.why}\n"); return 1; }
+    for (i in 0..s.count)
+    {
+        let g = &s.games[i];
+        if (!str.equal(g.id, id)) { continue; }
+        prepare_job(&l.job, s, g);
+        run_job(&l.job);
+        if (l.job.state == FAILED) { io.print(f"{job_why(&l.job)}\n"); return 1; }
+        io.print(f"Installed {g.name} version {g.latest}\n");
+        return 0;
+    }
+    io.print(f"The store has no {id}\n");
+    return 1;
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(1 << 30);
+    defer mem.arena_release(&arena);
+    let l = &mem.alloc(&arena, Launcher, 1)[0];
+    let s = &l.store;
+    let args = os.args(&arena);
+    var only: []const u8 = "";
+    var frames: u64 = 0;
+    for (i in 0..len(args))
+    {
+        if (i + 1 >= len(args)) { break; }
+        let full = mem.alloc(&arena, u8, 520);
+        if (str.equal(args[i], "--store"))
+        {
+            s.source = full[0..project.full_path(args[i + 1], full)];
+        }
+        if (str.equal(args[i], "--games"))
+        {
+            s.root = full[0..project.full_path(args[i + 1], full)];
+        }
+        if (str.equal(args[i], "--install")) { only = args[i + 1]; }
+        if (str.equal(args[i], "--frames"))
+        {
+            let (n, _) = str.parse_uint(args[i + 1]);
+            frames = n;
+        }
+    }
+    if (len(s.source) == 0) { s.source = named_store(&arena); }
+    if (len(s.root) == 0)
+    {
+        let (local, ok) = os.env(&arena, "LOCALAPPDATA");
+        if (!ok || len(local) == 0) { io.print("No folder for games: use --games\n"); return 1; }
+        s.root = path_in(&arena, local, "LaneGames");
+    }
+    load_store(s);
+    if (len(only) > 0) { return install_unseen(l, only); }
+
+    let (opened, has_window) = window.open("Lane Games", 760, 640);
+    var w = opened;
+    if (!has_window) { io.print("No window\n"); return 1; }
+    defer window.close(&w);
+    let (created, made) = render.create(
+        &arena,
+        {
+            width = w.width,
+            height = w.height,
+            hinstance = w.instance,
+            hwnd = w.hwnd,
+            scene = false,
+            max_shapes = 16384,
+            ..
+        },
+    );
+    var r = created;
+    if (!made) { io.print("The graphics card could not be used\n"); return 1; }
+    defer render.destroy(&r);
+    let (fonts, has_fonts) = ui.load_fonts(&r.canvas, &arena, 15.0);
+    if (!has_fonts) { io.print("Cannot load Segoe UI\n"); return 1; }
+    let gui = &mem.alloc(&arena, ui.Context, 1)[0];
+    slice(gui, 1)[0] = ui.create_fonts(&arena, fonts);
+
+    let start = time.now_ns();
+    var frame: u64 = 0;
+    while (window.pump(&w))
+    {
+        if (frames != 0 && frame >= frames) { break; }
+        frame += 1;
+        if (w.width == 0 || w.height == 0) { window.sleep_ms(50); continue; }
+        if (w.resized && !render.resize(&r)) { return 1; }
+
+        // An install that has ended, and games that were closed.
+        let state = cpu.atomic_load(&l.job.state, .acquire);
+        if (state == DONE || state == FAILED)
+        {
+            cpu.join(l.job.thread);
+            if (state == FAILED) { say(l, f"{job_id(&l.job)}: {job_why(&l.job)}"); }
+            l.job.state = 0;
+            load_store(s);
+        }
+        for (i in 0..s.count)
+        {
+            let g = &s.games[i];
+            if (g.process != 0 && !is_running(g.process))
+            {
+                CloseHandle(g.process);
+                g.process = 0;
+            }
+        }
+
+        if (!render.begin_frame(&r)) { return 1; }
+        let seconds = f32(f64(time.now_ns() - start) / 1.0e9);
+        ui.begin(gui, render.canvas(&r), ui.input_of(&w, seconds));
+        let fw = f32(w.width);
+        let fh = f32(w.height);
+        ui.begin_bar(gui, "top", 0.0, 0.0, fw, 42.0);
+        if (ui.icon_button(gui, "Check for updates", .refresh, false) && l.job.state != RUNNING)
+        {
+            l.note_len = 0;
+            load_store(s);
+        }
+        if (l.note_len > 0)
+        {
+            ui.separator(gui);
+            ui.label(gui, l.note[0..l.note_len]);
+        }
+        ui.end_bar(gui);
+        if (ui.begin_panel(gui, "##games", 0.0, 41.0, fw, fh - 41.0))
+        {
+            if (len(s.why) > 0)
+            {
+                ui.label(gui, s.why);
+            }
+            else if (s.count == 0)
+            {
+                ui.label(gui, "There are no games in the store yet");
+            }
+            for (i in 0..s.count) { draw_game(gui, &arena, l, &s.games[i]); }
+        }
+        ui.end_panel(gui);
+        ui.end(gui);
+        window.set_cursor(&w, ui.cursor(gui));
+        if (!render.end_frame(&r, render.flat_view(&r))) { return 1; }
+        // Leaves the graphics card to the game when it is not in front.
+        window.sleep_ms(select(window.is_foreground(&w), u32(5), u32(60)));
+    }
+    if (l.job.state == RUNNING)
+    {
+        cpu.atomic_store(&l.job.stop, u32(1), .relaxed);
+        cpu.join(l.job.thread);
+    }
+    render.wait_idle(&r);
+    return 0;
+}
