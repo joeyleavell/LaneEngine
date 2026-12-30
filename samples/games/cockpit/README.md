@@ -66,7 +66,18 @@ The map's picture is made once, from the land as it is when the game starts. The
 
 [src/cockpit.lane](src/cockpit.lane): `game.sit` each step remembers how the player sits, `game.seat_room` gives `View.room` for the jet as it is drawn between two steps, and the same with the jet at rest gives the hands in the cockpit's own space, where flying does not move them.
 
-[tools/make_scene.py](tools/make_scene.py) writes the meshes and the scene.
+The hands close when you squeeze the grip. A hand that holds the stick or the throttle is drawn on it, wherever your own is.
+
+## The model
+
+The jet, its cockpit and the hands (`assets/jet.glb`) are a script, [tools/make_cockpit.py](tools/make_cockpit.py), that runs Blender without a window (`BLENDER` says where it is). [tools/panels.py](tools/panels.py) has what is on each switch panel, and draws the labels. [tools/make_scene.py](tools/make_scene.py) makes the other meshes and the scene, with an entity for each part of the model. After a change, here:
+
+```
+python tools\make_cockpit.py
+python tools\make_scene.py
+```
+
+The second overwrites changes made to the scene in the editor. The switches and knobs on the panels do nothing yet; the stick, the throttle, the gear's handle and the screens' buttons work, and their places are also in `src/`, as the top of the script says. There is no glass in the canopy.
 
 ## The land
 

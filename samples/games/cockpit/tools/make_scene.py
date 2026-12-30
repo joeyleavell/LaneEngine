@@ -14,9 +14,6 @@ sys.path.insert(0, os.path.join(ROOT, 'tools', 'assetc'))
 from make_test_glbs import Glb
 
 MATERIALS = [
-    ('Hull', [0.33, 0.36, 0.39], 0.45, 0.0), ('Tub', [0.06, 0.07, 0.08], 0.8, 0.0),
-    ('Panel', [0.13, 0.14, 0.15], 0.6, 0.0), ('Button', [0.34, 0.35, 0.36], 0.6, 0.0),
-    ('Grip', [0.65, 0.22, 0.04], 0.5, 0.0), ('Glove', [0.62, 0.60, 0.55], 0.8, 0.0),
     ('Olive', [0.10, 0.12, 0.06], 0.7, 0.0), ('Sand', [0.42, 0.36, 0.25], 0.9, 0.0),
     ('Steel', [0.52, 0.53, 0.52], 0.4, 0.0), ('Concrete', [0.40, 0.39, 0.37], 0.9, 0.0),
     ('Asphalt', [0.075, 0.077, 0.080], 0.92, 0.0), ('Rubber', [0.030, 0.030, 0.032], 0.8, 0.0),
@@ -100,55 +97,49 @@ def add(name, parent, part=None, material=None, at=(0, 0, 0), **more):
     return len(entities) - 1
 
 
+# The jet's model, from make_cockpit.py: its meshes are named "Part.Material"
+def read_model(path):
+    data = open(path, 'rb').read()
+    j = json.loads(data[20:20 + int.from_bytes(data[12:16], 'little')])
+    parts = {}
+    for i, m in enumerate(j['meshes']):
+        prim, = m['primitives']
+        a = j['accessors'][prim['attributes']['POSITION']]
+        mid = [(x + y) / 2 for x, y in zip(a['min'], a['max'])]
+        parts.setdefault(m['name'].split('.')[0], []).append((i, prim['material'], [round(c, 4) for c in mid] + [round(math.dist(a['max'], mid), 4)]))
+    return parts, j['materials']
+
+
+MODEL, MODEL_MATERIALS = read_model(os.path.join(GAME, 'assets', 'jet.glb'))
+
+
+def modelled(name, parent, part=None, at=(0, 0, 0)):
+    """An entity with the part's first mesh, and one under it for each more."""
+    first = None
+    for mesh, material, _ in MODEL[part or name]:
+        if first is None:
+            e = first = add(name, parent, at=at)
+        else:
+            e = add(name + ' ' + MODEL_MATERIALS[material]['name'].lower(), first)
+        entities[e].update(mesh=('jet', mesh), material=len(MATERIALS) + material)
+    return first
+
+
 # The jet. The game moves it; everything under it is in the cockpit's own space.
 jet = add('Jet', -1, at=(1297, 339.7, 631), components={'jet': {}})
-add('Tub', jet, join(box(-0.46, -0.06, -0.95, 0.46, 0.0, 0.62),
-                     sides(lambda s: mirrored(s, 0.24, 0.0, -0.62, 0.42, 0.58, 0.45)),
-                     box(-0.24, 0.0, 0.05, 0.24, 0.42, 0.40), box(-0.22, 0.42, 0.24, 0.22, 1.22, 0.38)), 'Tub')
-add('Dash', jet, solid((-0.42, -0.95, 0.42, -0.56, 0.35), (-0.36, -0.95, 0.36, -0.74, 0.88)), 'Panel')
-
-
-def on_dash(part):
-    """From (along, up the dash's face, out of it) to the cockpit: src/screens.lane has the same face."""
-    turn = lambda p: (p[0], p[1] * 0.9469 + p[2] * 0.3216, p[2] * 0.9469 - p[1] * 0.3216)
-    pos, nrm, idx = part
-    return [tuple(a + b for a, b in zip((0.0, 0.735, -0.6907), turn(p))) for p in pos], [turn(n) for n in nrm], idx
-
-
-# The game draws the screens' pictures in front of these
-add('Screens', jet, on_dash(join(*[box(x - 0.105, -0.124, -0.02, x + 0.105, 0.124, 0.010) for x in (-0.24, 0.0, 0.24)])), 'Tub')
-add('Buttons', jet, on_dash(join(*[box(x + k * 0.036 - 0.014, y - 0.009, 0.0, x + k * 0.036 + 0.014, y + 0.009, 0.018)
-                                   for x in (-0.24, 0.0, 0.24) for k in range(-2, 3) for y in (-0.107, 0.107)])), 'Button')
-add('Hull', jet, join(
-    sides(lambda s: mirrored(s, 0.42, -0.2, -1.0, 0.50, 0.80, 0.80)),
-    solid((-0.22, -5.2, 0.22, -0.95, 0.10), (-0.10, -4.6, 0.10, -0.95, 0.42)),
-    solid((-0.50, -2.6, 0.50, -0.95, -0.20), (-0.36, -2.2, 0.36, -0.95, 0.74)),
-    box(-0.50, -0.2, 0.62, 0.50, 1.05, 7.0),
-    sides(lambda s: solid(*[(min(s * 0.5, s * o), z0, max(s * 0.5, s * o), z1, y)
-                            for o, z0, z1, y in ((5.0, 2.6, 4.6, 0.16), (4.9, 2.7, 4.5, 0.28))])),
-    sides(lambda s: solid((s * 0.45 - 0.05, 5.2, s * 0.45 + 0.05, 7.4, 1.0), (s * 1.0 - 0.03, 6.4, s * 1.0 + 0.03, 7.6, 2.7))),
-    sides(lambda s: join(*[box(s * x - 0.04, -0.02, 2.9, s * x + 0.04, 0.20, 4.1) for x in (1.7, 2.6, 3.5)])),   # pylons
-    # the canopy's frame
-    sides(lambda s: solid((s * 0.46 - 0.02, -0.66, s * 0.46 + 0.02, -0.61, 0.80), (s * 0.27 - 0.02, -0.46, s * 0.27 + 0.02, -0.41, 1.50))),
-    box(-0.29, 1.48, -0.46, 0.29, 1.52, -0.41)), 'Hull')
-# The HUD's glass is drawn by the game (src/glass.lane has the same corners); this holds it
-add('HUD frame', jet, join(
-    box(-0.10, 0.86, -0.90, 0.10, 0.93, -0.72),
-    sides(lambda s: solid((s * 0.198 - 0.004, -0.80, s * 0.198 + 0.004, -0.78, 0.87), (s * 0.198 - 0.004, -0.70, s * 0.198 + 0.004, -0.68, 1.33)))), 'Tub')
-stick = add('Stick', jet, join(box(-0.012, 0, -0.012, 0.012, 0.20, 0.012), box(-0.04, -0.02, -0.04, 0.04, 0.02, 0.04)),
-            'Panel', at=(0, 0.42, -0.36))
-add('Stick grip', stick, solid((-0.018, -0.022, 0.018, 0.022, 0.18), (-0.024, -0.030, 0.024, 0.024, 0.32)), 'Grip')
-lever = add('Throttle', jet, join(box(-0.03, -0.03, -0.05, 0.03, 0.03, 0.05), box(-0.008, -0.09, -0.012, 0.008, -0.03, 0.012)),
-            'Grip', at=(-0.33, 0.67, -0.23))
-# src/gear.lane has the same places
-def wheel(r, w, x=0.0, y=0.0): return moved(tuple([[(p[2], p[1], p[0]) for p in q] if k < 2 else [i for t in range(0, len(q), 3) for i in (q[t], q[t + 2], q[t + 1])]
-                                                   for k, q in enumerate(spun([(-w, r * 0.8), (-w * 0.6, r), (w * 0.6, r), (w, r * 0.8)], 16))]), x, y, 0)
-add('Nose wheel', jet, join(box(-0.05, -1.35, -0.05, 0.05, 0.1, 0.05), wheel(0.27, 0.09, 0, -1.38)), 'Rubber', at=(0, -0.1, -1.6))
+# (the model has the places src/ knows: see make_cockpit.py)
+for name in ('Tub', 'Consoles', 'Dash', 'Buttons', 'Seat', 'Canopy', 'Hull'):
+    modelled(name, jet)
+modelled('Stick', jet, at=(0, 0.42, -0.36))
+modelled('Throttle', jet, at=(-0.33, 0.67, -0.23))
+modelled('Nose wheel', jet, at=(0, -0.1, -1.6))
 for s in (-1, 1):
-    add('Main wheel', jet, join(box(-0.07, -1.30, -0.07, 0.07, 0.1, 0.07), wheel(0.34, 0.13, 0, -1.31)), 'Rubber', at=(1.3 * s, -0.1, 3.7))
-add('Gear handle', jet, join(box(-0.006, -0.006, 0, 0.006, 0.006, 0.075), wheel(0.022, 0.009), box(-0.02, -0.03, -0.012, 0.0, 0.03, 0.0)), 'Paint', at=(-0.40, 0.70, -0.50))
-for name in ('Left hand', 'Right hand'):
-    add(name, jet, join(box(-0.016, -0.05, -0.045, 0.016, 0.05, 0.045), box(-0.014, -0.14, -0.042, 0.014, -0.05, 0.042)), 'Glove')
+    modelled('Main wheel', jet, at=(1.3 * s, -0.1, 3.7))
+modelled('Gear handle', jet, at=(-0.40, 0.70, -0.50))
+for side in ('Left', 'Right'):   # the game shows one of the two
+    hand = add(side + ' hand', jet)
+    modelled(side + ' open', hand, side + ' hand')
+    modelled(side + ' fist', hand)
 
 # src/bombs.lane puts these under the wings
 bomb = join(spun([(-1.12, 0.02), (-0.95, 0.07), (-0.6, 0.125), (-0.2, 0.137), (0.35, 0.13), (0.8, 0.075), (1.0, 0.06)], 10),
@@ -242,13 +233,22 @@ env = json.load(open(os.path.join(ROOT, 'samples', 'outdoor', 'scenes', 'outdoor
 env.update({'terrain': 'Alps.lterrain', 'ground_color': [0.20, 0.25, 0.17], 'shadow_distance': 600.0, 'ev100': 13.6, 'clouds': [
     {'kind': 'cumulus', 'coverage': 0.33, 'density': 1.0, 'base': 2600.0, 'thickness': 1100.0, 'size': 0.6, 'detail': 1.0, 'wind': 8.0, 'wind_from': 250.0},
     {'kind': 'cirrus', 'coverage': 0.35, 'density': 1.0, 'base': 8800.0, 'thickness': 500.0, 'size': 1.0, 'detail': 1.0, 'wind': 30.0, 'wind_from': 250.0}]})
+model_meshes = sorted(m for part in MODEL.values() for m in part)
+for e in entities:
+    if isinstance(e.get('mesh'), tuple):
+        e['mesh'] = len(meshes) + e['mesh'][1]
 text = json.dumps({'version': 1, 'environment': env}, indent=2)[:-2]
 for key, table in (
-        ('assets', [{'kind': 'file', 'path': 'assets/cockpit.glb', 'bounds': [0, 0, 0, 30]}]),
+        ('assets', [{'kind': 'file', 'path': 'assets/cockpit.glb', 'bounds': [0, 0, 0, 30]},
+                    {'kind': 'file', 'path': 'assets/jet.glb', 'bounds': [0, 0, 0, 10]}]),
         ('materials', [{'name': n, 'base_color': [*c, 1.0], 'roughness': r, 'metallic': m, 'model': 0, 'model_material': i,
                         **({'emissive': GLOWS[n], 'emissive_intensity': 250000.0} if n in GLOWS else {})}
-                       for i, (n, c, r, m) in enumerate(MATERIALS)]),
-        ('meshes', [{'asset': 0, 'asset_mesh': i, 'bounds': b} for i, b in enumerate(bounds)]), ('entities', entities)):
+                       for i, (n, c, r, m) in enumerate(MATERIALS)] + [
+                       {'name': 'Jet ' + m['name'].lower(), 'base_color': m['pbrMetallicRoughness'].get('baseColorFactor', [1, 1, 1, 1]),
+                        'roughness': m['pbrMetallicRoughness'].get('roughnessFactor', 1.0), 'metallic': m['pbrMetallicRoughness'].get('metallicFactor', 1.0),
+                        'model': 1, 'model_material': i} for i, m in enumerate(MODEL_MATERIALS)]),
+        ('meshes', [{'asset': 0, 'asset_mesh': i, 'bounds': b} for i, b in enumerate(bounds)] +
+                   [{'asset': 1, 'asset_mesh': i, 'bounds': b} for i, _, b in model_meshes]), ('entities', entities)):
     text += ',\n  "%s": [\n    ' % key + ',\n    '.join(json.dumps(r) for r in table) + '\n  ]'
 with open(os.path.join(GAME, 'scenes', 'cockpit.lscene'), 'w', encoding='utf-8', newline='\n') as f:
     f.write(text + '\n}\n')
