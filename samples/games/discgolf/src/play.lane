@@ -1,0 +1,620 @@
+// The round, as the server has it: who plays, whose turn it is, and every disc in the air. Players
+// only send where they aim and what they do (hand.lane); all of them see this (packets.lane).
+// Alone it is the same, with one player.
+import std.str;
+import eng.collision;
+import eng.game;
+import eng.gameplay;
+import eng.net;
+import eng.replay;
+
+const SEATS: u32 = 8;
+const NOBODY: u32 = SEATS;
+const MOST: u32 = 15;             // throws at one hole: then the disc is picked up
+const PATIENCE: u32 = 45 * 120;   // steps until the others need not wait for one who is away
+
+enum Phase : u8
+{
+    aim,
+    fly,
+    lies,   // the throw is over
+    holed,
+}
+
+// Why a throw cost another one.
+enum Fault : u8
+{
+    none,
+    water,
+    lost,
+    up,   // picked up: too many throws
+}
+
+// How the disc in the hand is held, and to where.
+struct Aim
+{
+    yaw: f32,
+    pitch: f32,
+    hyzer: f32,   // radians, left edge down
+    nose: f32,    // radians, up
+    kind: u32,
+    forehand: bool,
+}
+
+// What there is to hear. Each has a count that goes up when it happens, and how loud it was.
+enum Noise : u8
+{
+    threw,
+    ground,
+    trunk,
+    chains,
+    metal,
+    splash,
+    leaves,
+}
+const NOISES: u32 = 7;
+
+struct Heard
+{
+    count: [7]u32,
+    loud: [7]f32,
+    at: [7]u32,   // (the server's: the step it was last counted)
+}
+
+// A player in the round.
+struct Man
+{
+    here: bool,
+    name: [24]u8,
+    name_len: u32,
+    phase: Phase,
+    aim: Aim,
+    pull: f32,       // 0 to 1, how far the arm is back
+    stand: f32x3,    // the feet
+    placed: u32,     // times put somewhere: then their PC turns them to where the hole goes
+    f: Flight,
+    thrown: u32,     // the kind of disc
+    from: f32x3,
+    power: f32,
+    high: f32,
+    since: u32,      // steps in this phase
+    ground: bool,    // it has touched down
+    rolls: bool,
+    far: f32,        // the last throw's length
+    in_tray: u32,
+    chance: u32,     // the state of the dice for leaves
+    leaf_hits: u32,
+    landed: u32,     // throws that are over
+    strokes: u32,
+    card: [19]u32,   // throws by hole, 0: not played yet
+    fault: Fault,
+    lie: f32x3,      // where the next throw is from
+    dry: f32x3,      // the last place in flight with no pond under it
+    ready: bool,     // for the next hole
+    heard: Heard,
+    throws: u32,     // the counts of their commands that were used (packets.lane)
+    acts: u32,
+}
+
+struct Round
+{
+    men: [8]Man,
+    hole: u32,
+    tees: u32,     // times everyone went to a tee
+    turn: u32,     // whose throw it is; NOBODY: anyone's
+    waited: u32,   // steps for them
+    all_in: u32,   // steps since everyone's disc is in the basket
+    free: bool,    // everyone throws when they like
+    ticks: u32,
+}
+
+fn count_here(r: *const Round) -> u32
+{
+    var n: u32 = 0;
+    for (k in 0..SEATS) { if (r.men[k].here) { n += 1; } }
+    return n;
+}
+
+// Who decides where everyone goes: the first there is.
+fn captain(r: *const Round) -> u32
+{
+    for (k in 0..SEATS) { if (r.men[k].here) { return k; } }
+    return NOBODY;
+}
+
+// Whether the players take turns at this hole.
+fn by_turns(r: *const Round) -> bool { return r.hole > 0 && !r.free && count_here(r) > 1; }
+
+fn may_throw(r: *const Round, i: u32) -> bool
+{
+    if (r.men[i].phase != .aim) { return false; }
+    return !by_turns(r) || r.turn == i || r.waited > PATIENCE;
+}
+
+// Everything of one step, from every seat's command.
+pub fn net_step(p: *void, seats: []const game.Seat)
+{
+    let c = me(p);
+    let r = &c.r;
+    r.ticks += 1;
+    for (i in 0..SEATS)
+    {
+        let s = &r.men[i];
+        let there = i < len(seats) && seats[i].here;
+        if (!there)
+        {
+            if (s.here) { slice(s, 1)[0] = { .. }; }
+            continue;
+        }
+        if (!s.here) { come(c, i, seats[i].name); }
+        var a = Asked{ .. };
+        var t = game.read_command(&seats[i]);
+        command_fields(&a, &t);
+        s.since += 1;
+        s.aim = a.aim;
+        s.aim.kind = min(a.aim.kind, c.kind_count - 1);
+        s.pull = select(s.phase == .aim, a.pull, f32(0.0));
+        let throws = a.throws != s.throws;
+        let acts = a.acts != s.acts;
+        s.throws = a.throws;
+        s.acts = a.acts;
+        if (acts) { act(c, i, &a); }
+        if (throws && may_throw(r, i)) { throw_it(c, s, a.power, a.off_line); }
+        if (s.phase == .fly) { step_flight(c, s); }
+        if (s.phase == .lies && s.since > select(by_turns(r), u32(180), 300)) { go_on(c, i); }
+    }
+    take_turns(c);
+}
+
+fn come(c: *DiscGolf, i: u32, name: []const u8)
+{
+    let s = &c.r.men[i];
+    slice(s, 1)[0] = { here = true, chance = i * 7919 + 1, .. };
+    s.name_len = trunc(u32, min(len(name), u64(24)));
+    for (k in 0..s.name_len) { s.name[k] = name[k]; }
+    tee_up(c, i);
+}
+
+// Something a player asked for, once.
+fn act(c: *DiscGolf, i: u32, a: *const Asked)
+{
+    let r = &c.r;
+    let s = &r.men[i];
+    let leads = captain(r) == i;
+    switch (a.act)
+    {
+        case .none: {}
+        case .on:
+        {
+            if (s.phase == .lies && s.since > 50) { go_on(c, i); }
+            if (s.phase == .holed && s.since > 90) { s.ready = true; }
+        }
+        case .hole: { if (leads && a.arg < HOLES && c.starts[a.arg].here) { go_to(c, a.arg); } }
+        case .round: { if (leads) { new_round(c); } }
+        case .turns: { if (leads) { r.free = a.arg != 0; r.turn = NOBODY; r.waited = 0; } }
+        case .resume:
+        {
+            if (!leads || count_here(r) != 1 || a.arg >= HOLES || !c.starts[a.arg].here) { return; }
+            for (k in 1..HOLES) { s.card[k] = a.card[k]; }
+            go_to(c, a.arg);
+        }
+    }
+}
+
+fn new_round(c: *DiscGolf)
+{
+    for (i in 0..SEATS)
+    {
+        for (k in 0..HOLES) { c.r.men[i].card[k] = 0; }
+    }
+    go_to(c, 1);
+}
+
+// The first hole after this one that is not on the captain's card yet; 0: the round is done.
+fn next_hole(c: *const DiscGolf, after: u32) -> u32
+{
+    let i = captain(&c.r);
+    if (i == NOBODY) { return 1; }
+    for (k in 0..HOLES)
+    {
+        let h = (after + k) % HOLES;
+        if (h > 0 && c.starts[h].here && c.r.men[i].card[h] == 0) { return h; }
+    }
+    return 0;
+}
+
+// Everyone to a hole's tee, with every disc back in the bag.
+fn go_to(c: *DiscGolf, hole: u32)
+{
+    let r = &c.r;
+    r.hole = hole;
+    r.tees += 1;
+    r.turn = NOBODY;
+    r.waited = 0;
+    r.all_in = 0;
+    for (i in 0..SEATS) { if (r.men[i].here) { tee_up(c, i); } }
+}
+
+// Where player i stands at the tee: `up`, on it to throw; else behind it, beside the others.
+fn tee_spot(c: *const DiscGolf, i: u32, up: bool) -> f32x3
+{
+    let r = &c.r;
+    let t = &c.starts[r.hole];
+    if (up && by_turns(r)) { return t.at; }
+    var before: u32 = 0;
+    for (k in 0..i) { if (r.men[k].here) { before += 1; } }
+    let side = select(before % 2 == 1, f32(1.0), -1.0) * f32((before + 1) / 2) * 1.5;
+    let back = select(up, f32(0.0), 3.4);
+    let right = f32x3(cos(t.yaw), 0.0, sin(t.yaw));
+    var at = t.at + right * side - facing(t.yaw, 0.0) * back;
+    if (before > 0 || !up) { at.y -= over(c, at); }
+    return at;
+}
+
+fn tee_up(c: *DiscGolf, i: u32)
+{
+    let s = &c.r.men[i];
+    s.strokes = 0;
+    s.card[c.r.hole] = 0;
+    s.fault = .none;
+    s.ready = false;
+    s.stand = tee_spot(c, i, !by_turns(&c.r));
+    aim_again(s);
+}
+
+fn aim_again(s: *Man)
+{
+    s.phase = .aim;
+    s.since = 0;
+    s.placed += 1;
+}
+
+// Who throws next: at the tee the one who was best at the hole before, then the farthest from the
+// basket. And on to the next hole when all are done.
+fn take_turns(c: *DiscGolf)
+{
+    let r = &c.r;
+    let n = count_here(r);
+    if (n == 0 || r.hole == 0) { return; }
+    var done: u32 = 0;
+    var ready: u32 = 0;
+    var busy = false;
+    for (i in 0..SEATS)
+    {
+        let s = &r.men[i];
+        if (!s.here) { continue; }
+        done += select(s.phase == .holed, u32(1), 0);
+        ready += select(s.phase == .holed && s.ready, u32(1), 0);
+        busy = busy || s.phase == .fly || s.phase == .lies;
+    }
+    if (done == n)
+    {
+        r.all_in += 1;
+        if (ready < n && (n == 1 || r.all_in < 20 * 120)) { return; }
+        let next = next_hole(c, r.hole + 1);
+        if (next == 0) { new_round(c); } else { go_to(c, next); }
+        return;
+    }
+    r.waited += 1;
+    if (!by_turns(r) || busy) { return; }
+    if (r.turn < SEATS && r.men[r.turn].here && r.men[r.turn].phase == .aim) { return; }
+    var best: u32 = NOBODY;
+    var rank: f32 = 1.0e9;
+    for (i in 0..SEATS)
+    {
+        let s = &r.men[i];
+        if (!s.here || s.phase != .aim) { continue; }
+        var k = -length((c.starts[r.hole].basket - s.stand).xz);
+        // (everyone tees off before anyone goes on)
+        if (s.strokes == 0)
+        {
+            let last = select(r.hole > 1, s.card[r.hole - 1], u32(0));
+            k = f32(select(last == 0, MOST, last)) - 1.0e6;
+        }
+        if (k < rank) { rank = k; best = i; }
+    }
+    r.turn = best;
+    r.waited = 0;
+    if (best == NOBODY || r.men[best].strokes > 0) { return; }
+    r.men[best].stand = tee_spot(c, best, true);
+    r.men[best].placed += 1;
+}
+
+fn sound(c: *DiscGolf, s: *Man, n: Noise, loud: f32)
+{
+    if (loud <= 0.0) { return; }
+    let k = u32(bitcast(u8, n));
+    let h = &s.heard;
+    // (one that goes on for many steps is one)
+    if (h.count[k] > 0 && c.r.ticks - h.at[k] < 10)
+    {
+        h.loud[k] = max(h.loud[k], loud);
+        return;
+    }
+    h.count[k] += 1;
+    h.at[k] = c.r.ticks;
+    h.loud[k] = loud;
+}
+
+// Chains ring once a visit: the disc is in them for many steps.
+fn chime(c: *DiscGolf, s: *Man, into: f32)
+{
+    let h = &s.heard;
+    if (h.count[3] > 0 && c.r.ticks - h.at[3] < 90)
+    {
+        h.loud[3] = max(h.loud[3], into);
+        return;
+    }
+    sound(c, s, .chains, max(into, 0.1));
+}
+
+fn facing(yaw: f32, pitch: f32) -> f32x3
+{
+    let k = cos(pitch);
+    return f32x3(sin(yaw) * k, sin(pitch), -cos(yaw) * k);
+}
+
+// The wind a game steps with: the scene's own, its gusts from the clock alone.
+fn breeze(c: *const DiscGolf, tick: u32, height: f32) -> f32x3
+{
+    let t = f32(tick) * gameplay.DT;
+    let gust = 0.55 * sin(t * 0.41) + 0.3 * sin(t * 0.93 + 1.3) + 0.15 * sin(t * 2.3 + 0.4);
+    let speed = c.wind
+        * c.starts[c.r.hole].wind
+        * (1.0 + 0.7 * c.gusts * gust)
+        * (0.55 + 0.45 * clamp(height / 9.0, 0.0, 1.0));
+    let a = c.wind_from * 0.01745329 + 0.12 * sin(t * 0.23);
+    return f32x3(-sin(a), 0.0, cos(a)) * speed;
+}
+
+fn over(c: *const DiscGolf, p: f32x3) -> f32
+{
+    let (h, on) = collision.over_ground(&c.level.ground, p);
+    return select(on, h, f32(1000.0));
+}
+
+// The disc as it would leave the hand.
+fn launch(c: *const DiscGolf, stand: f32x3, a: *const Aim, power: f32, off_line: f32) -> Flight
+{
+    let w = &c.kinds[a.kind].wing;
+    let yaw = a.yaw + off_line;
+    let lift = a.pitch + LOFT;
+    let way = facing(yaw, lift);
+    let right = f32x3(cos(yaw), 0.0, sin(yaw));
+    let flat = cross(right, facing(yaw, lift + a.nose));
+    let speed = w.top * (0.28 + 0.72 * power);
+    return {
+        at = stand + f32x3(0.0, HAND, 0.0) + facing(yaw, 0.0) * 0.55,
+        v = way * speed,
+        up = normalize(flat * cos(a.hyzer) - right * sin(a.hyzer)),
+        spin = spin_of(w, speed),
+        sense = select(a.forehand, f32(-1.0), 1.0),
+        turned = 0.0,
+    };
+}
+
+// Lets go of the disc in the hand.
+fn throw_it(c: *DiscGolf, s: *Man, power: f32, off_line: f32)
+{
+    s.power = power;
+    s.f = launch(c, s.stand, &s.aim, power, off_line);
+    s.phase = .fly;
+    s.since = 0;
+    s.pull = 0.0;
+    s.from = s.stand;
+    s.thrown = s.aim.kind;
+    s.high = 0.0;
+    s.ground = false;
+    s.rolls = false;
+    s.in_tray = 0;
+    s.leaf_hits = 0;
+    s.strokes += 1;
+    s.fault = .none;
+    s.dry = s.from;
+    sound(c, s, .threw, 0.4 + 0.6 * power);
+}
+
+fn step_flight(c: *DiscGolf, s: *Man)
+{
+    let w = &c.kinds[s.thrown].wing;
+    let t = &c.starts[c.r.hole];
+    // Close to the chains in small steps: a hard throw goes 20 cm in one
+    var parts: u32 = 1;
+    if (t.has_basket && length(s.f.at - t.basket - f32x3(0.0, 1.0, 0.0)) < 1.6) { parts = 8; }
+    let dt = gameplay.DT / f32(parts);
+    let blow = breeze(c, c.r.ticks, over(c, s.f.at));
+    for (k in 0..parts)
+    {
+        let was = s.f.at;
+        if (s.rolls || (s.ground && over(c, was) < BALL + 0.02))
+        {
+            slide(c, s, dt);
+        }
+        else
+        {
+            fly(&s.f, w, blow, dt);
+        }
+        go(c, s, dt);
+        if (t.has_basket)
+        {
+            let into = length(s.f.v);
+            let touch = meet_basket(&s.f, was, t.basket, dt);
+            if (touch.chains) { chime(c, s, into); }
+            if (touch.metal > 0.5) { sound(c, s, .metal, touch.metal); }
+            if (touch.lies) { s.in_tray += 1; }
+        }
+    }
+    if (!s.ground) { brush_leaves(c, s); }
+    s.high = max(s.high, s.f.at.y - s.from.y);
+    let pond = pond_at(c.water, s.f.at);
+    if (pond < -1.0e20)
+    {
+        s.dry = s.f.at;
+    }
+    else if (s.f.at.y < pond && s.in_tray == 0)
+    {
+        sound(c, s, .splash, 0.35 + 0.05 * length(s.f.v));
+        s.f.at.y = pond + 0.01;
+        s.f.up = f32x3(0.0, 1.0, 0.0);
+        s.fault = .water;
+        finish(c, s, false);
+        return;
+    }
+    if (s.in_tray > 240) { finish(c, s, true); return; }
+    let slow = length(s.f.v) < 0.25 && s.ground && s.in_tray == 0;
+    let height = over(c, s.f.at);
+    if (height > 900.0 || height < -3.0) { s.fault = .lost; }
+    if (slow || s.since > 120 * 30 || s.fault == .lost) { finish(c, s, false); }
+}
+
+fn dice(s: *Man) -> f32
+{
+    s.chance = s.chance * 1664525 + 1013904223;
+    return f32(s.chance >> 8) / 16777216.0;
+}
+
+// Through a crown: many small leaves drag, and now and then a twig takes a good part of the speed,
+// tips the disc and sends it a little aside. Some throws come through, most do not go far.
+fn brush_leaves(c: *DiscGolf, s: *Man)
+{
+    let f = &s.f;
+    let speed = length(f.v);
+    if (speed < 1.0) { return; }
+    let dense = min(collision.leaves_at(&c.level.ground, f.at), 1.2);
+    if (dense <= 0.0) { return; }
+    let way = speed * gameplay.DT;
+    f.v *= exp(-way * dense * 0.10);
+    if (dice(s) > way * dense * 0.55) { return; }
+    let hard = 0.12 + 0.38 * dice(s);
+    let aside = f32x3(dice(s) - 0.5, dice(s) - 0.5, dice(s) - 0.5);
+    f.v = f.v * (1.0 - hard) + aside * (speed * hard * 0.7);
+    f.spin *= 1.0 - hard * 0.6;
+    f.up = normalize(f.up + aside * (hard * 1.1));
+    s.leaf_hits += 1;
+    sound(c, s, .leaves, hard * clamp(speed / 14.0, 0.3, 1.4));
+}
+
+// On by v * dt, or as far as what is in the way.
+fn go(c: *DiscGolf, s: *Man, dt: f32)
+{
+    let f = &s.f;
+    let motion = f.v * dt;
+    let hit = collision.sweep(
+        &c.level,
+        f.at,
+        motion,
+        collision.sphere_shape(BALL),
+        collision.SOLID,
+    );
+    if (hit.prim == collision.NONE)
+    {
+        f.at += motion;
+        // (never through the ground)
+        let h = over(c, f.at);
+        if (h < BALL * 0.5) { f.at.y += BALL - h; }
+        return;
+    }
+    let n = hit.normal;
+    f.at += motion * max(hit.t - 0.01, 0.0) + n * 0.001;
+    let into = -dot(f.v, n);
+    if (into <= 0.0) { return; }
+    if (collision.is_trunk(hit.prim) || n.y < 0.5)
+    {
+        sound(c, s, .trunk, into);
+        f.v = (f.v + n * (into * 1.35)) * 0.6;
+        f.spin *= 0.55;
+        // it is knocked over some way, out of the trunk
+        f.up = normalize(f.up + n * (0.05 * into) + f32x3(0.0, 0.3, 0.0));
+        return;
+    }
+    if (into > 1.0) { sound(c, s, .ground, into); }
+    s.ground = true;
+    let level = abs(dot(f.up, n));
+    let speed = length(f.v);
+    if (level < 0.55 && speed > 3.0)
+    {
+        // on its edge: it rolls
+        s.rolls = true;
+        f.v = f.v + n * into;
+        return;
+    }
+    let along = f.v + n * into;
+    let hop = select(into > 1.6, into * 0.24, f32(0.0));
+    f.v = along * select(into > 1.6, f32(0.68), 1.0) + n * hop;
+    f.spin *= 0.7;
+    let flat = select(dot(f.up, n) < 0.0, -n, n);
+    f.up = normalize(f.up + (flat - f.up) * 0.45);
+}
+
+// On the ground: a disc on its belly drags to a stop; one on its edge rolls on, leans and falls.
+fn slide(c: *DiscGolf, s: *Man, dt: f32)
+{
+    let f = &s.f;
+    let ahead = f.at + f32x3(0.15, 0.0, 0.0);
+    let beside = f.at + f32x3(0.0, 0.0, 0.15);
+    // the slope, from three heights
+    let h = over(c, f.at);
+    let n = normalize(f32x3(over(c, ahead) - h, 0.15, over(c, beside) - h));
+    let speed = length(f.v);
+    f.v.y -= GRAVITY * dt;
+    let into = -dot(f.v, n);
+    if (into > 0.0 && h < BALL + 0.02) { f.v += n * into; }
+    let grip = select(s.rolls, f32(1.1), 6.5);
+    let after = length(f.v);
+    if (after > 1.0e-4) { f.v = f.v * (max(after - grip * dt, 0.0) / after); }
+    let flat = select(dot(f.up, n) < 0.0, -n, n);
+    if (s.rolls)
+    {
+        // it turns to the side it leans to, the more the slower it is
+        let lean = dot(f.up, n);
+        let side = f.up - n * lean;
+        f.v += side * (lean * 5.0 * dt);
+        f.turned += speed / 0.105 * f.sense * dt;
+        f.up = normalize(f.up + flat * (dt * 0.9 * clamp(3.0 / max(speed, 0.5), 0.2, 4.0)));
+        if (abs(dot(f.up, n)) > 0.7 || speed < 1.2) { s.rolls = false; }
+        return;
+    }
+    f.up = normalize(f.up + (flat - f.up) * min(10.0 * dt, 1.0));
+    f.spin *= exp(-2.5 * dt);
+    f.turned += f.spin * f.sense * dt;
+}
+
+fn finish(c: *DiscGolf, s: *Man, holed: bool)
+{
+    let hole = c.r.hole;
+    let way = s.f.at - s.from;
+    s.far = length(way.xz);
+    s.landed += 1;
+    s.lie = s.f.at;
+    if (s.fault != .none && hole > 0) { s.strokes += 1; }
+    if (s.fault == .lost) { s.lie = s.from; }
+    if (s.fault == .water)
+    {
+        // A step back from where it crossed the shore, unless that is wet too
+        let back = s.dry - way / max(length(way), 0.01) * 1.5;
+        s.lie = select(is_pond(c.water, back), s.dry, back);
+    }
+    s.f.v = f32x3(0.0);
+    s.phase = .lies;
+    s.since = 0;
+    s.ready = false;
+    if (hole == 0) { return; }
+    if (!holed && s.strokes < MOST) { return; }
+    if (!holed) { s.fault = .up; }
+    s.strokes = min(s.strokes, MOST);
+    s.phase = .holed;
+    s.card[hole] = s.strokes;
+}
+
+// After a throw: back to the range's mat, or to where the disc lies.
+fn go_on(c: *DiscGolf, i: u32)
+{
+    let s = &c.r.men[i];
+    if (c.r.hole > 0)
+    {
+        let to = ahead_of(&c.starts[c.r.hole], s.lie) - s.lie;
+        s.stand = s.lie - f32x3(to.x, 0.0, to.z) / max(length(to.xz), 0.01) * 0.4;
+        s.stand.y -= over(c, s.stand);
+    }
+    aim_again(s);
+}
