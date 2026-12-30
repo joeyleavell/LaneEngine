@@ -10,7 +10,7 @@ lane-out\cockpit\cockpit.exe Cockpit.lproject --vr
 ```
 
 - **In a headset:** sit, look straight ahead and press both sticks to take the seat. Close your right hand (grip) at the stick to hold it, then move the hand: sideways rolls, back pulls. The left hand holds the throttle on the left console the same way: forward is more, and it stays where you let go. The left thumbstick is the rudder; X and Y move the throttle too.
-- **On a monitor** (without `--vr`): A and D roll, W and S push and pull, E and Q more and less throttle, the arrows the rudder, Space the air brake, Tab looks down at the screens and back, the mouse presses their buttons, R starts again.
+- **On a monitor** (without `--vr`): A and D roll, W and S push and pull, E and Q more and less throttle, the arrows the rudder, Space the air brake, the right mouse button drops a bomb, Tab looks down at the screens and back, the mouse presses their buttons, R starts again.
 
 ## How it flies
 
@@ -27,6 +27,14 @@ Mass, thrust, limits and rate of roll are the `Jet` component's. Fuel, wind, gea
 [src/glass.lane](src/glass.lane): a glass on the dash whose picture is infinitely far away (`render.surface`), so the horizon line lies on the horizon and the circle with wings, the flight path marker, on the spot the jet flies to, wherever the head is. The small cross is the nose. Rungs are 5 degrees apart, dashed under the horizon. The marker is crossed out when the path is outside the glass.
 
 Left: speed (indicated, knots), `M` Mach, `G`, `A` angle of attack, `T` throttle in percent, with `AB` when the afterburner burns. Right: height over the sea and, up to 1500 m, `R` over the ground, both in feet.
+
+## Bombs and targets
+
+[src/bombs.lane](src/bombs.lane): six unguided 227 kg bombs under the wings. Pull the trigger while your hand holds the stick; each pull drops one. They weigh on the jet until they are gone.
+
+The HUD draws a line down from the flight path marker to a circle on the spot where the next bomb would hit the ground. With only the line in sight the spot is under the glass: dive, and it comes up. The mark is the bomb's own fall run ahead, so it is right for the way the jet moves now. It looks at the ground only, so a tree in the way takes the bomb first. `B` on the HUD is what is left, and `S` the seconds until the last one hits.
+
+Four sites stand along the road up the valley: trucks, fuel tanks and a store, a radar, a hangar. They are the blue squares on `MAP`, with how many are left. Any entity with a Target component is one ("Destroyed within" is how near a bomb has to hit). R brings bombs and targets back; a crash brings back the bombs only.
 
 ## The screens
 

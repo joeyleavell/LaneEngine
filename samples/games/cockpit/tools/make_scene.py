@@ -16,7 +16,9 @@ from make_test_glbs import Glb
 MATERIALS = [
     ('Hull', [0.33, 0.36, 0.39], 0.45, 0.0), ('Tub', [0.06, 0.07, 0.08], 0.8, 0.0),
     ('Panel', [0.13, 0.14, 0.15], 0.6, 0.0), ('Button', [0.34, 0.35, 0.36], 0.6, 0.0),
-    ('Grip', [0.65, 0.22, 0.04], 0.5, 0.0), ('Glove', [0.62, 0.60, 0.55], 0.8, 0.0)]
+    ('Grip', [0.65, 0.22, 0.04], 0.5, 0.0), ('Glove', [0.62, 0.60, 0.55], 0.8, 0.0),
+    ('Olive', [0.10, 0.12, 0.06], 0.7, 0.0), ('Sand', [0.42, 0.36, 0.25], 0.9, 0.0),
+    ('Steel', [0.52, 0.53, 0.52], 0.4, 0.0), ('Concrete', [0.40, 0.39, 0.37], 0.9, 0.0)]
 M = {name: i for i, (name, *_) in enumerate(MATERIALS)}
 
 
@@ -63,14 +65,34 @@ def mirrored(s, x0, y0, z0, x1, y1, z1):
     return box(a, y0, z0, b, y1, z1)
 
 
-meshes, entities = [], []
+def spun(rings, n=12, axis=2, at=(0, 0, 0)):
+    """A round thing: rings of (place along the axis, radius), closed at both ends."""
+    def p(k, along, r):
+        a = k / n * math.tau
+        q = [r * math.cos(a), r * math.sin(a)]
+        q.insert(axis, along)
+        return tuple(x + y for x, y in zip(q, at))
+    sign = -1 if axis == 1 else 1
+    faces = [[p(k, *rings[0]) for k in range(n)][::-1], [p(k, *rings[-1]) for k in range(n)]]
+    for a, b in zip(rings, rings[1:]):
+        faces += [[p(k, *a), p(k + 1, *a), p(k + 1, *b), p(k, *b)] for k in range(n)]
+    return flat([f[::sign] for f in faces])
+
+
+def moved(part, x, y, z):
+    return [(p[0] + x, p[1] + y, p[2] + z) for p in part[0]], part[1], part[2]
+
+
+meshes, entities, shared = [], [], {}
 
 
 def add(name, parent, part=None, material=None, at=(0, 0, 0), **more):
     e = {'name': name, 'parent': parent, 'visible': True, 'position': list(at), 'rotation': [0, 0, 0, 1], 'scale': 1.0}
     if part:
-        meshes.append((name, part, M[material]))
-        e.update(mesh=len(meshes) - 1, material=M[material])
+        if name not in shared:   # (one mesh for all of a name)
+            shared[name] = len(meshes)
+            meshes.append((name, part, M[material]))
+        e.update(mesh=shared[name], material=M[material])
     entities.append({**e, **more})
     return len(entities) - 1
 
@@ -102,6 +124,7 @@ add('Hull', jet, join(
     sides(lambda s: solid(*[(min(s * 0.5, s * o), z0, max(s * 0.5, s * o), z1, y)
                             for o, z0, z1, y in ((5.0, 2.6, 4.6, 0.16), (4.9, 2.7, 4.5, 0.28))])),
     sides(lambda s: solid((s * 0.45 - 0.05, 5.2, s * 0.45 + 0.05, 7.4, 1.0), (s * 1.0 - 0.03, 6.4, s * 1.0 + 0.03, 7.6, 2.7))),
+    sides(lambda s: join(*[box(s * x - 0.04, -0.02, 2.9, s * x + 0.04, 0.20, 4.1) for x in (1.7, 2.6, 3.5)])),   # pylons
     # the canopy's frame
     sides(lambda s: solid((s * 0.46 - 0.02, -0.66, s * 0.46 + 0.02, -0.61, 0.80), (s * 0.27 - 0.02, -0.46, s * 0.27 + 0.02, -0.41, 1.50))),
     box(-0.29, 1.48, -0.46, 0.29, 1.52, -0.41)), 'Hull')
@@ -116,6 +139,29 @@ lever = add('Throttle', jet, join(box(-0.03, -0.03, -0.05, 0.03, 0.03, 0.05), bo
             'Grip', at=(-0.33, 0.67, -0.23))
 for name in ('Left hand', 'Right hand'):
     add(name, jet, join(box(-0.016, -0.05, -0.045, 0.016, 0.05, 0.045), box(-0.014, -0.14, -0.042, 0.014, -0.05, 0.042)), 'Glove')
+
+# src/bombs.lane puts these under the wings
+bomb = join(spun([(-1.12, 0.02), (-0.95, 0.07), (-0.6, 0.125), (-0.2, 0.137), (0.35, 0.13), (0.8, 0.075), (1.0, 0.06)], 10),
+            box(-0.19, -0.008, 0.68, 0.19, 0.008, 1.05), box(-0.008, -0.19, 0.68, 0.008, 0.19, 1.05))
+for _ in range(6):
+    add('Bomb', -1, bomb, 'Olive', at=(0, -50, 0))
+
+# What there is to bomb: four sites on the road up the valley, their ground levelled in Alps.tiles
+truck = join(box(-1.25, 0.9, -1.6, 1.25, 1.2, 4.2), solid((-1.2, -3.6, 1.2, -1.7, 0.7), (-1.1, -3.0, 1.1, -1.7, 2.7)), box(-1.25, 1.2, -1.4, 1.25, 3.1, 4.2),
+             *[box(s * 1.1 - 0.2, 0.0, z - 0.5, s * 1.1 + 0.2, 1.0, z + 0.5) for s in (-1, 1) for z in (-2.7, 1.6, 3.2)])
+tanks = join(*[spun([(0.0, 6.0), (8.0, 6.0), (9.2, 0.6)], 20, 1, (x, 0, z)) for x, z in ((-8, -7), (8, -7), (0, 8))])
+store = join(box(-9, 0, -16, 9, 5, 16), solid((-10, -17, 10, 17, 5), (-0.3, -17, 0.3, 17, 8.5)))
+radar = join(box(-4, 0, -4, 4, 3.2, 4), spun([(3.2, 1.1), (9.0, 0.8)], 10, 1), moved(spun([(-0.9, 1.2), (0.0, 4.6), (0.25, 4.6), (-0.5, 0.8)], 18), 0, 12.0, -0.8))
+arch = [(k / 14 * math.pi) for k in range(15)]
+hangar = flat([[(15 * math.cos(a), 11 * math.sin(a), -19), (15 * math.cos(b), 11 * math.sin(b), -19), (15 * math.cos(b), 11 * math.sin(b), 19), (15 * math.cos(a), 11 * math.sin(a), 19)][::-1]
+               for a, b in zip(arch, arch[1:])] + [[(15 * math.cos(a), 11 * math.sin(a), z) for a in (arch if z > 0 else arch[::-1])] for z in (-19, 19)])
+for name, part, material, at, turn, radius in (
+        ('Truck', truck, 'Olive', (-1762, 90.04, 5615), 20, 18), ('Truck', truck, 'Olive', (-1748, 90.04, 5596), 35, 18),
+        ('Truck', truck, 'Olive', (-1735, 90.04, 5578), 10, 18), ('Fuel tanks', tanks, 'Steel', (-1600, 109.8, 4640), 0, 32),
+        ('Store', store, 'Sand', (-1565, 109.8, 4590), 70, 28), ('Radar', radar, 'Steel', (-1300, 133.79, 3740), 200, 24),
+        ('Hangar', hangar, 'Concrete', (-640, 153.96, 2900), 25, 30)):
+    k = add(name, -1, part, material, at, components={'target': {'radius': radius}})
+    entities[k]['rotation'] = [0, round(math.sin(math.radians(turn) / 2), 6), 0, round(math.cos(math.radians(turn) / 2), 6)]
 
 g = Glb()
 gm, nodes, bounds = [], [], []
@@ -138,7 +184,7 @@ env.update({'terrain': 'Alps.lterrain', 'ground_color': [0.20, 0.25, 0.17], 'sha
     {'kind': 'cirrus', 'coverage': 0.35, 'density': 1.0, 'base': 8800.0, 'thickness': 500.0, 'size': 1.0, 'detail': 1.0, 'wind': 30.0, 'wind_from': 250.0}]})
 text = json.dumps({'version': 1, 'environment': env}, indent=2)[:-2]
 for key, table in (
-        ('assets', [{'kind': 'file', 'path': 'assets/cockpit.glb', 'bounds': [0, 0, 0, 12]}]),
+        ('assets', [{'kind': 'file', 'path': 'assets/cockpit.glb', 'bounds': [0, 0, 0, 30]}]),
         ('materials', [{'name': n, 'base_color': [*c, 1.0], 'roughness': r, 'metallic': m, 'model': 0, 'model_material': i}
                        for i, (n, c, r, m) in enumerate(MATERIALS)]),
         ('meshes', [{'asset': 0, 'asset_mesh': i, 'bounds': b} for i, b in enumerate(bounds)]), ('entities', entities)):
