@@ -16,8 +16,8 @@ or open `DiscGolf.lproject` in the editor and press Play.
 
 | | |
 |---|---|
-| Throw | Hold the left mouse button, pull the mouse back (how far is how hard), and flick it ahead. A flick to the side goes off line. Letting the button go instead puts the arm down |
-| Putt | Within 22 m of the basket with Pebble in the hand. Aim at the chains, hold the left mouse button, pull back to the mark, and let the button go. The ring is where the hand points, and it sways more the longer it is held; the mouse to the sides still moves it. Pushed all the way ahead, letting go only puts the arm down. The mark is for still air. Any other disc is thrown as always |
+| Throw | Hold the left mouse button, pull the mouse back (how far is how hard: a finger's width is a toss at one's feet), and flick it ahead. A flick to the side goes off line. Letting the button go instead puts the arm down |
+| Putt | Within 22 m of the basket with Pebble in the hand. Aim at the chains, hold the left mouse button, pull back, and let the button go. The farther back, the harder: the ring climbs from the ground before the basket up to the chains and over them. It is where the disc will come to at the basket, as large as the disc and green when that is in the chains; it sways more the longer the arm is held back, and the mouse to the sides still moves it. Pushed all the way ahead, letting go only puts the arm down. Gusts are not in it. Any other disc is thrown as always |
 | A, D | Tilt the disc: hyzer and anhyzer |
 | W, S | Nose down and up |
 | Q | Flat again |
@@ -28,7 +28,7 @@ or open `DiscGolf.lproject` in the editor and press Play.
 | Left, Right | The hole before and after: any hole can be played alone |
 | Right mouse button | Look closer |
 | Space | The guide on and off: where the throw goes as hard as the arm is drawn (at full power before that), in the steady wind. Its color is its height, from red at the ground over yellow, green and blue; a ring marks where the disc comes to rest, with the meters, and a cross a tree in the way. Gusts, leaves and a crooked flick are not in it |
-| M (held) | The map of the whole course: every hole, the water, where everyone is, and the holes played in the colors of the card. On a controller Back |
+| M (held) | The map of the whole course: the land from above with every hole, where everyone is, and the holes played in the colors of the card. On a controller Back |
 | Backspace | The range, and back to the course; the card is kept. On a controller it is in the menu |
 | R | This hole again |
 | Escape | The menu: go on with a round, a new one, the range, others, quit |
@@ -37,7 +37,7 @@ On a controller the right stick is the mouse and the right trigger its left butt
 
 The round, the best at each hole, the best round and the longest throws on the range are kept in `Saved Games\DiscGolf\scores.txt`. In the editor there is no menu and nothing is kept.
 
-After 15 throws at a hole the disc is picked up. A disc in a pond, or off the land, costs one throw; from a pond one plays on where it crossed the shore. The stream is not a pond: play it as it lies. Every hole has its own share of the wind, less in the woods and more on the ridges (`Tee`, Wind).
+After 15 throws at a hole the disc is picked up. A disc in a pond, or off the land, costs one throw; from a pond one plays on where it crossed the shore. The stream is not a pond: play it as it lies. Where a disc lies against a tree one stands a step or a few aside, no nearer to the basket, for nothing. What the chains hold is in. Every hole has its own share of the wind, less in the woods and more on the ridges (`Tee`, Wind).
 
 ## Computer opponents
 
@@ -123,7 +123,7 @@ lane-out\course\course.exe land
 python tools/make_scene.py
 ```
 
-The first takes a few seconds: it makes the engine's "Oak wood", 1024 m a side, levels and mows the holes, digs the ponds, and writes `Course.lterrain`, its tiles and `scenes/light.lscene`. The second writes the models and `scenes/course.lscene`. Both write over what was changed by hand in those files.
+The first takes a few seconds: it makes the engine's "Oak wood", 1024 m a side, levels and mows the holes, digs the ponds, and writes `Course.lterrain`, its tiles and `scenes/light.lscene`, and it paints the picture the maps are drawn on (`maps/course.png`; `course picture` paints only that). The second writes the models and `scenes/course.lscene`. Both write over what was changed by hand in those files.
 
 ## Not there yet
 
