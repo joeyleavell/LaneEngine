@@ -115,24 +115,56 @@ band = lathe([(0.283, 1.37), (0.29, 1.37), (0.29, 1.50), (0.283, 1.50), (0.0, 1.
 under = lathe([(0.0, 1.49), (0.283, 1.49), (0.283, 1.37)], 48)
 
 
-def strand(a, r, low, links=17):
-    """A chain from the band down to the pole, its links by turns seen from the front and the side."""
+def hung(r, low, n=9, slack=1.09):
+    """A strand at rest as (radius, height): the same weights on a line as src/chains.lane."""
+    a, b = (r, 1.385), (0.046, low)
+    long = math.dist(a, b) * slack / n
+    at = [[a[j] + (b[j] - a[j]) * k / n for j in (0, 1)] for k in range(n + 1)]
+    was = [p[:] for p in at]
+    for _ in range(1800):
+        for p, q in zip(at[1:-1], was[1:-1]):
+            old = p[:]
+            p[0] += (p[0] - q[0]) * (1 - 6 / 960)
+            p[1] += (p[1] - q[1]) * (1 - 6 / 960) - 9.81 / 960 ** 2
+            q[:] = old
+        for _ in range(4):
+            for k in range(n):
+                p, q = at[k], at[k + 1]
+                l = math.dist(p, q)
+                if l > long:
+                    u, v = float(k > 0), float(k + 1 < n)
+                    for j in (0, 1):
+                        by = (q[j] - p[j]) * (l - long) / (l * (u + v))
+                        p[j] += by * u
+                        q[j] -= by * v
+        for p in at[1:-1]:
+            p[0] = max(p[0], 0.032)
+    return at
+
+
+def links(p, q, side):
+    """Two links from p to q, one seen from the front and one from the side."""
+    d, l = unit(sub(q, p)), math.dist(p, q)
     parts = []
-    line = [(r * (1 - u) ** 0.8 * 0.97 + 0.034, 1.39 - (1.39 - low) * u) for u in (i / links for i in range(links + 1))]
-    for k, ((r0, y0), (r1, y1)) in enumerate(zip(line, line[1:])):
-        mid = ((r0 + r1) / 2 * math.cos(a), (y0 + y1) / 2, (r0 + r1) / 2 * math.sin(a))
-        d = unit(((r1 - r0) * math.cos(a), y1 - y0, (r1 - r0) * math.sin(a)))
-        side = (-math.sin(a), 0, math.cos(a))
-        w = side if k % 2 else cross(d, side)
-        l, wide = math.hypot(r1 - r0, y1 - y0) * 0.66, 0.0085
-        pts = [tuple(mid[j] + d[j] * l * math.cos(t) + w[j] * wide * math.sin(t) for j in range(3)) for t in (i / 7 * math.tau for i in range(7))]
-        parts.append(tube(pts, 0.0021, 4, True))
+    for k in (0, 1):
+        mid = tuple(p[j] + (q[j] - p[j]) * (0.25 + 0.5 * k) for j in range(3))
+        w = side if k else cross(d, side)
+        ring = [tuple(mid[j] + d[j] * l * 0.31 * math.cos(t) + w[j] * 0.0085 * l / 0.066 * math.sin(t) for j in range(3))
+                for t in (i / 8 * math.tau for i in range(8))]
+        parts.append(tube(ring, 0.0021 * l / 0.066, 4, True))
     return parts
 
 
-# (hung from the band: the game swings them about that height)
-chain = join(*[p for i in range(14) for p in strand(i / 14 * math.tau, 0.255, 0.86)], *[p for i in range(8) for p in strand((i + .5) / 8 * math.tau, 0.14, 0.90)])
-chain = ([(x, y - 1.39, z) for x, y, z in chain[0]], chain[1], chain[2])
+def strand(a, r, low):
+    line = [(x * math.cos(a), y, x * math.sin(a)) for x, y in hung(r, low)]
+    return [part for p, q in zip(line, line[1:]) for part in links(p, q, (-math.sin(a), 0, math.cos(a)))]
+
+
+# At rest, and one piece of it a meter long, which the game draws the hole's own with
+chain = join(*[p for i in range(12) for p in strand(i / 12 * math.tau, 0.262, 0.87)], *[p for i in range(8) for p in strand((i + .5) / 8 * math.tau, 0.15, 0.91)])
+link = join(*links((0, 0, 0), (0, 1, 0), (1, 0, 0)))
+gather = tube([(0.046 * math.cos(i / 16 * math.tau), 0.87, 0.046 * math.sin(i / 16 * math.tau)) for i in range(16)], 0.004, 6, True)
+tray = join(tray, gather)
 
 
 def disc(rim, tall, dome):
@@ -172,6 +204,7 @@ PAD = mesh('Tee pad', box(-0.9, -0.35, -1.7, 0.9, 0.035, 1.7), 'Turf mat')
 EDGE = mesh('Tee edge', join(box(-1.0, -0.35, -1.8, -0.9, 0.06, 1.8), box(0.9, -0.35, -1.8, 1.0, 0.06, 1.8), box(-0.9, -0.35, 1.7, 0.9, 0.06, 1.8), box(-0.9, -0.35, -1.8, 0.9, 0.03, -1.7)), 'Wood')
 POST = mesh('Marker post', box(-0.04, -0.3, -0.04, 0.04, 1.5, 0.04), 'White')
 CAP = mesh('Marker cap', box(-0.046, 1.40, -0.046, 0.046, 1.46, 0.046), 'Red')
+add('Chain links', -1, mesh('Links', link, 'Steel'), (0, -50, 0))
 
 spots, stones = {}, []
 for line in open(os.path.join(HERE, 'spots.txt')):
@@ -196,7 +229,7 @@ def basket(at, hole):
     b = add('Basket %d' % hole, -1, None, at, components={'basket': {'hole': hole}})
     for n, m in (('Pole', POLE), ('Tray', TRAY), ('Band', BAND), ('Band inside', UNDER)):
         add(n, b, m)
-    add('Chains', b, CHAINS, (0, 1.39, 0))
+    add('Chains', b, CHAINS)
 
 
 for hole, (par, wind, name, side) in plan.items():

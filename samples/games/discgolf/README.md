@@ -90,7 +90,8 @@ The numbers are the `Disc` component's: change them in the Inspector in Play and
 ## How it works
 
 - [src/flight.lane](src/flight.lane): a disc is a spinning wing. Air lifts it, drags it and tips its nose; the spin turns that tip a quarter turn on, into a lean to one side. Turn, fade and the S-curve come out of that, nothing steers. `wing_of` is where a disc's four numbers become coefficients.
-- [src/basket.lane](src/basket.lane): chains slow a disc, most at the pole, and pull it in. A hard putt at the edge goes through; one that hits the tray, band or pole bounces off.
+- [src/chains.lane](src/chains.lane): the basket's 20 strands, each a row of weights on a line that goes slack but does not stretch, 960 steps a second while a disc is near. The disc is a flat round body that meets each strand at its rim; nothing pulls it in. A putt in the middle stays because the chains are heavier than it is, one at the edge falls out. `NODE_MASS`, `LINKS_RUB` and `GRIP` are what to tune. A throw has chains of its own, on the server; the ones drawn follow the discs as shown.
+- [src/basket.lane](src/basket.lane): the pole, the tray and the band, which a disc bounces off.
 - [src/play.lane](src/play.lane): the round as the server has it: players, turns, the throw, the ground (skips, slides, rollers), trunks. The wind in a step comes from the scene's wind and the clock alone; the gusts one sees in the grass are not the same ones.
 - [src/hand.lane](src/hand.lane): a player's own aim and arm, worked out on their PC, so a slow line never makes aiming slow. [src/packets.lane](src/packets.lane): what goes between the two.
 - [src/view.lane](src/view.lane): the camera, the discs, the others, the flight over the hole. [src/around.lane](src/around.lane): wind, birds and the disc's whirr.
