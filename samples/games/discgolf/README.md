@@ -26,7 +26,7 @@ or open `DiscGolf.lproject` in the editor and press Play.
 | Tab (held) | The card |
 | Left, Right | The hole before and after: any hole can be played alone |
 | Right mouse button | Look closer |
-| Space | The guide line on and off: a straight throw in still air, as hard as the arm is drawn |
+| Space | The guide on and off: where the throw goes as hard as the arm is drawn (at full power before that), in the steady wind. Its color is its height, from red at the ground over yellow, green and blue; a ring marks where the disc comes to rest, with the meters, and a cross a tree in the way. Gusts, leaves and a crooked flick are not in it |
 | M | The range, and back to the course; the card is kept |
 | R | This hole again |
 | Escape | The menu: go on with a round, a new one, the range, others, quit |
@@ -95,6 +95,7 @@ The numbers are the `Disc` component's: change them in the Inspector in Play and
 - [src/play.lane](src/play.lane): the round as the server has it: players, turns, the throw, the ground (skips, slides, rollers), trunks. The wind in a step comes from the scene's wind and the clock alone; the gusts one sees in the grass are not the same ones.
 - [src/hand.lane](src/hand.lane): a player's own aim and arm, worked out on their PC, so a slow line never makes aiming slow. [src/packets.lane](src/packets.lane): what goes between the two.
 - [src/view.lane](src/view.lane): the camera, the discs, the others, the flight over the hole. [src/around.lane](src/around.lane): wind, birds and the disc's whirr.
+- [src/guide.lane](src/guide.lane): the guide, worked out with the throw's own steps, and its colors.
 - [src/menu.lane](src/menu.lane) and [src/save.lane](src/save.lane): the menu, and what is kept.
 - [src/discgolf.lane](src/discgolf.lane): what the scene has, and what tools see.
 - Leaves (`brush_leaves`) drag on a disc, and twigs take a good part of its speed now and then. Where they are comes from the trees' own crowns (`collision.leaves_at`).
