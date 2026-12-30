@@ -36,6 +36,12 @@ Left: speed (indicated, knots), `M` Mach, `G`, `A` angle of attack, `T` throttle
 
 ## The land
 
-[Alps.lterrain](Alps.lterrain): the "Alpine peaks" landscape over 16 x 16 tiles with a sample every 4 m, with the ground and trees of the "Alpine forest" place. Trees stand further apart and are larger than in a land to walk in, so that one land holds them all (at most a million plants). The first start shapes the land, which takes about half a minute; later ones read it from `.cache`. It is loaded whole: there is no streaming yet, and past its edge is only haze.
+[Alps.lterrain](Alps.lterrain): the "Alpine peaks" landscape over 16 x 16 tiles with a sample every 4 m, with the ground and trees of the "Alpine forest" place. Trees stand further apart and are larger than in a land to walk in, so that one land holds them all (at most a million plants). The first start shapes the land, which takes about half a minute; later ones read it from `.cache`. It is loaded whole, and past its edge is only haze.
+
+[Wide Alps.lterrain](Wide%20Alps.lterrain) is the same over 64 x 64 tiles, 65 x 65 km, of which only the part around the jet is in memory ([Large lands](../../../eng/terrain/README.md#large-lands)). Its first start takes about 5 minutes and 1.2 GB in `.cache`, later ones seconds. The jet starts at the south edge, 2600 m up and facing north:
+
+```
+lane-out\cockpit\cockpit.exe Cockpit.lproject --scene scenes\wide.lscene --vr
+```
 
 Agents fly it without a headset: `play_step`'s `headset` and `eye` ([tools/mcp](../../../tools/mcp/README.md#playing-the-game)). From the resting eyes the stick's grip is at `[0, -0.53, -0.36]`, and the throttle's at `[-0.33, -0.53, -0.10 - 0.22 * throttle]`.
