@@ -141,6 +141,18 @@ With `session.online = make_online(arena)`, set before `begin`:
 
 Recordings hold every seat's commands as the server used them, so a Play with others replays without them.
 
+### From a game's own menu
+
+A host may lend a game a [`Lobby`](lobby.lane) (`Support.lobby`; the player does in a window, the editor does not and has its Players menu). The game writes a `wish` into it in a step, and the host does it between two frames:
+
+| Wish | |
+|---|---|
+| `.host` | Others may join this game at `link`; with `network` from other PCs too. Only when a person chose it |
+| `.join`, `.leave` | To the game at `link`, and back. One's own game stands still meanwhile and goes on where it was |
+| `.copy`, `.paste` | The link to the clipboard, and from it: anything else there is refused and not shown |
+
+`name` is who plays here, `typed` the letters typed since the game set `typed_size` to 0 (for asking a name), `why` what did not work. [Disc golf's menu.lane](../../samples/games/discgolf/src/menu.lane) uses all of it.
+
 ## Sound
 
 A game makes sound through the `game.Audio` its host hands it once (`Game.bind_audio`, set
