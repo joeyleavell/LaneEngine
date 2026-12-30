@@ -104,6 +104,7 @@ The numbers are the `Disc` component's: change them in the Inspector in Play and
 - [src/guide.lane](src/guide.lane): the guide, worked out with the throw's own steps, and its colors.
 - [src/menu.lane](src/menu.lane) and [src/save.lane](src/save.lane): the menu, and what is kept.
 - [src/discgolf.lane](src/discgolf.lane): what the scene has, and what tools see.
+- What a disc comes down in matters (`turf_of` in [src/play.lane](src/play.lane)): it skips and slides on mown ground, is caught in knee-high meadow, and moss and the floor of the wood are between. Grass also takes speed from a disc that comes in low through it.
 - Leaves (`brush_leaves`) drag on a disc, and twigs take a good part of its speed now and then. Where they are comes from the trees' own crowns (`collision.leaves_at`).
 - [src/course.lane](src/course.lane): a hole's way over its corners, where one looks along it, and the ponds.
 - [src/hud.lane](src/hud.lane): what is written over the picture, with the hole's map and the card.
