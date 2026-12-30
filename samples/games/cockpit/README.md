@@ -10,7 +10,7 @@ lane-out\cockpit\cockpit.exe Cockpit.lproject --vr
 ```
 
 - **In a headset:** sit, look straight ahead and press both sticks to take the seat. Close your right hand (grip) at the stick to hold it, then move the hand: sideways rolls, back pulls. The left hand holds the throttle on the left console the same way: forward is more, and it stays where you let go. The left thumbstick is the rudder; X and Y move the throttle too.
-- **On a monitor** (without `--vr`): A and D roll, W and S push and pull, E and Q more and less throttle, the arrows the rudder, Space the air brake, the right mouse button drops a bomb, Tab looks down at the screens and back, the mouse presses their buttons, R starts again.
+- **On a monitor** (without `--vr`): A and D roll, W and S push and pull, E and Q more and less throttle, the arrows the rudder, Space the air brake, the right mouse button drops a bomb, Shift locks the next target, Tab looks down at the screens and back, the mouse presses their buttons, R starts again.
 
 ## How it flies
 
@@ -34,14 +34,21 @@ Left: speed (indicated, knots), `M` Mach, `G`, `A` angle of attack, `T` throttle
 
 The HUD draws a line down from the flight path marker to a circle on the spot where the next bomb would hit the ground. With only the line in sight the spot is under the glass: dive, and it comes up. The mark is the bomb's own fall run ahead, so it is right for the way the jet moves now. It looks at the ground only, so a tree in the way takes the bomb first. `B` on the HUD is what is left, and `S` the seconds until the last one hits.
 
-Four sites stand along the road up the valley: trucks, fuel tanks and a store, a radar, a hangar. They are the blue squares on `MAP`, with how many are left. Any entity with a Target component is one ("Destroyed within" is how near a bomb has to hit). R brings bombs and targets back; a crash brings back the bombs only.
+Four sites stand along the road up the valley: trucks, fuel tanks and a store, a radar, a hangar. Once the radar has found them they are the blue squares on `MAP`, with how many are left. Any entity with a Target component is one ("Destroyed within" is how near a bomb has to hit). R brings bombs and targets back; a crash brings back the bombs only.
+
+## The radar
+
+[src/radar.lane](src/radar.lane): a beam sweeps 60 degrees to each side in a second and a half and finds the targets within its range that no land hides (trees do not hide them). The green picture is what the land sends back, painted as the beam goes by; behind a hill it stays black. A target that is not seen again leaves the page after five seconds.
+
+The B button on the right controller, Shift, or `LCK` on the page locks the nearest target; each press goes on to the next one farther away, and after the last there is no lock. The locked one has a box on the HUD, or a line from the nose toward it while it is off the glass, with its distance in kilometers (`L`), and a ring on `RDR` and `MAP`. A lock is lost after two seconds without sight of the target.
 
 ## The screens
 
-[src/screens.lane](src/screens.lane): three on the dash, each with five buttons under it. The first three choose its page, the others belong to the page. Press them with a finger, or point at one with an empty hand and pull the trigger; the name of the button you are at lights up.
+[src/screens.lane](src/screens.lane): three on the dash, each with five buttons over it and five under it. The upper ones choose its page, the lower ones belong to the page. Press them with a finger, or point at one with an empty hand and pull the trigger; the name of the button you are at lights up.
 
 - `ATT`: attitude, heading, speed, height and climb.
 - `MAP`: the land from above, the way the jet points up. `RNG` steps through 2, 4, 8 and 16 km to the outer ring. `TER` paints land as high as the jet red, and land less than 150 m under it amber.
+- `RDR`: what the radar sees, ahead is up. `RNG` steps through 4, 8 and 16 km, `LCK` locks the next target.
 - `ENG`: throttle and engine (the mark is where the afterburner lights), G with the most and least so far (`CLR` clears them), angle of attack, Mach and true speed.
 
 The map's picture is made once, from the land as it is when the game starts. The screens are redrawn in turn, one a frame.
