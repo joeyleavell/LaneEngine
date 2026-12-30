@@ -16,7 +16,8 @@ MATERIALS = [('Steel', [0.50, 0.51, 0.52], 0.38, 1.0), ('Yellow band', [0.85, 0.
              ('Turf mat', [0.05, 0.14, 0.06], 0.95, 0.0), ('Wood', [0.27, 0.17, 0.09], 0.8, 0.0),
              ('White', [0.8, 0.8, 0.78], 0.6, 0.0), ('Red', [0.70, 0.05, 0.04], 0.45, 0.0),
              ('Putter plastic', [0.90, 0.88, 0.80], 0.40, 0.0), ('Mid plastic', [0.02, 0.32, 0.72], 0.32, 0.0),
-             ('Fairway plastic', [0.88, 0.22, 0.02], 0.28, 0.0), ('Driver plastic', [0.75, 0.02, 0.22], 0.25, 0.0)]
+             ('Fairway plastic', [0.88, 0.22, 0.02], 0.28, 0.0), ('Approach plastic', [0.10, 0.42, 0.16], 0.40, 0.0),
+             ('Stable plastic', [0.90, 0.62, 0.03], 0.28, 0.0), ('Heavy plastic', [0.24, 0.05, 0.42], 0.25, 0.0), ('Driver plastic', [0.75, 0.02, 0.22], 0.25, 0.0)]
 M = {m[0]: i for i, m in enumerate(MATERIALS)}
 
 
@@ -219,8 +220,10 @@ for k in range(1, 6):
             add('Cap', p, CAP, (0, -0.12 * j, 0))
 
 for name, numbers, shape, material in (
-        ('Pebble', (2, 3, 0, 1), (0.010, 0.021, 0.002), 'Putter plastic'), ('Heron', (5, 5, -1, 1), (0.013, 0.019, 0.003), 'Mid plastic'),
-        ('Willow', (7, 5, -3, 1), (0.016, 0.017, 0.003), 'Fairway plastic'), ('Comet', (12, 5, -1, 3), (0.022, 0.0155, 0.003), 'Driver plastic')):
+        ('Pebble', (2, 3, 0, 1), (0.010, 0.021, 0.002), 'Putter plastic'), ('Badger', (4, 2, 0, 3), (0.012, 0.020, 0.0015), 'Approach plastic'),
+        ('Heron', (5, 5, -1, 1), (0.013, 0.019, 0.003), 'Mid plastic'), ('Willow', (7, 5, -3, 1), (0.016, 0.017, 0.003), 'Fairway plastic'),
+        ('Rowan', (7, 5, 0, 2), (0.016, 0.017, 0.0025), 'Stable plastic'), ('Comet', (12, 5, -1, 3), (0.022, 0.0155, 0.003), 'Driver plastic'),
+        ('Boar', (12, 3, 0, 4), (0.022, 0.0160, 0.002), 'Heavy plastic')):
     m = mesh(name, disc(*shape), material)
     for _ in range(4):
         add(name, -1, m, (0, -50, 0), components={'disc': dict(zip(('speed', 'glide', 'turn', 'fade'), numbers))})
