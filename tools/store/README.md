@@ -10,6 +10,7 @@ lane-out\launcher\launcher.exe --store D:\LaneStore
 ```
 
 - **Versions** count up by themselves. `--to D:/LaneStore --list` shows them; `--latest breach 2` hands out version 2 again, and players get it as an update.
+- **The cover** is `--cover PICTURE`, else `cover.png` or `cover.jpg` beside the project, else the one the game has, else a picture taken of the game as it starts (a window opens behind the others). `--art breach PICTURE` changes it without a new version. Covers need Pillow.
 - **The launcher's store** is `--store` with a folder or an https address, else the line in a `store.txt` beside `launcher.exe`. Games go into `%LOCALAPPDATA%\LaneGames`, or `--games FOLDER`. `--install breach` installs one without a window.
 
 ## On the internet

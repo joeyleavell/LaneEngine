@@ -9,7 +9,7 @@ On the internet (add --upload to any of the above too):
     python tools/store/publish.py --invite ann                            # or --uninvite ann
     python tools/store/publish.py --launcher LaneGames.zip                # what friends unpack and start
 """
-import argparse, datetime, hashlib, json, os, re, subprocess, sys, tempfile, zipfile
+import argparse, ctypes, datetime, hashlib, io, json, os, re, struct, subprocess, sys, tempfile, zipfile
 from pathlib import Path
 
 import cloud
@@ -40,7 +40,35 @@ def find_exe(package):
     return exes[0]
 
 
-def publish(store, project, player, notes, about):
+def put_cover(store, entry, picture):
+    """A picture of any size as the game's cover: 1280 x 720, its middle, as a JPEG the launcher reads."""
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        print("No cover: that needs Pillow (python -m pip install pillow)")
+        return
+    out = io.BytesIO()
+    with Image.open(picture) as i:
+        ImageOps.fit(ImageOps.exif_transpose(i).convert("RGB"), (1280, 720)).save(out, "JPEG", quality=90)
+    data = out.getvalue()
+    sha = hashlib.sha256(data).hexdigest()
+    if not (store / "files" / sha[:2] / sha).exists():
+        put(store / "files" / sha[:2] / sha, data)
+    entry["cover"] = {"sha256": sha, "size": len(data)}
+
+
+def take_picture(exe, to):
+    """The game's own start, for a game that came without a cover."""
+    print("Taking a picture of the game for its cover")
+    try:
+        subprocess.run([str(exe), "--unattended", "--size", "1280", "720", "--frames", "240", "--screenshot", str(to)],
+                       cwd=exe.parent, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return to if to.exists() else None
+
+
+def publish(store, project, player, notes, about, cover):
     name = json.loads(project.read_text(encoding="utf-8-sig")).get("name") or project.stem
     game = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
     if not game:
@@ -63,11 +91,18 @@ def publish(store, project, player, notes, about):
                 added += len(data)
             files.append({"path": p.relative_to(package).as_posix(), "size": len(data), "sha256": sha})
 
-    catalogue = read_json(store / "store.json", {"store": 1, "games": []})
-    entry = next((g for g in catalogue["games"] if g["id"] == game), None)
-    if entry is None:
-        entry = {"id": game, "name": name, "about": "", "latest": 0, "versions": []}
-        catalogue["games"].append(entry)
+        catalogue = read_json(store / "store.json", {"store": 1, "games": []})
+        entry = next((g for g in catalogue["games"] if g["id"] == game), None)
+        if entry is None:
+            entry = {"id": game, "name": name, "about": "", "latest": 0, "versions": []}
+            catalogue["games"].append(entry)
+        beside = [project.parent / f"cover.{e}" for e in ("png", "jpg", "jpeg")]
+        cover = cover or next((c for c in beside if c.exists()), None)
+        if cover is None and "cover" not in entry:   # (last: the game may write into its folder)
+            cover = take_picture(package / exe, Path(t) / "cover.png")
+        if cover:
+            put_cover(store, entry, cover)
+
     version = max((v["version"] for v in entry["versions"]), default=0) + 1
     size = sum(f["size"] for f in files)
     put_json(store / "games" / game / f"{version}.json",
@@ -82,12 +117,36 @@ def publish(store, project, player, notes, about):
           f"of which {added / 1e6:.1f} MB new to the store")
 
 
+def set_icon(exe, ico):
+    """Gives a program the icon that Explorer shows."""
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.BeginUpdateResourceW.restype = ctypes.c_void_p
+    k.UpdateResourceW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ushort,
+                                  ctypes.c_char_p, ctypes.c_uint]
+    k.EndUpdateResourceW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    data = ico.read_bytes()
+    count = struct.unpack_from("<H", data, 4)[0]
+    group, h = data[:6], k.BeginUpdateResourceW(str(exe), False)
+    ok = bool(h)
+    for i in range(count):
+        head, size, at = data[6 + 16 * i:18 + 16 * i - 4], *struct.unpack_from("<II", data, 6 + 16 * i + 8)
+        ok = ok and k.UpdateResourceW(h, 3, i + 1, 0, data[at:at + size], size)              # RT_ICON
+        group += head + struct.pack("<IH", size, i + 1)
+    ok = ok and k.UpdateResourceW(h, 14, 1, 0, group, len(group))                            # RT_GROUP_ICON
+    if not ok or not k.EndUpdateResourceW(h, 0):
+        sys.exit(f"The launcher's icon could not be set (Windows error {ctypes.get_last_error()})")
+
+
 def zip_launcher(out):
     exe = ENGINE / "lane-out/launcher/launcher.exe"
     if not exe.exists():
         sys.exit("Build the launcher first: lane build --target launcher")
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        z.write(exe, "Lane Games/Lane Games.exe")
+    with tempfile.TemporaryDirectory(prefix="lane-launcher-") as t, \
+         zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        copy = Path(t) / "Lane Games.exe"
+        copy.write_bytes(exe.read_bytes())
+        set_icon(copy, ENGINE / "docs/branding/lane-games.ico")
+        z.write(copy, "Lane Games/Lane Games.exe")
         z.writestr("Lane Games/store.txt", cloud.load()["url"] + "\n")
     print(f"Wrote {out}: send it with an invite code")
 
@@ -98,6 +157,9 @@ def main():
     a.add_argument("--to", type=Path, help="the store's folder")
     a.add_argument("--notes", default="", help="what is new, for the players")
     a.add_argument("--about", help="one line about the game; kept from version to version")
+    a.add_argument("--cover", type=Path, help="a picture for the launcher; default: cover.png or cover.jpg beside the "
+                   "project, else the one it has, else one taken of the game")
+    a.add_argument("--art", nargs=2, metavar=("GAME", "PICTURE"), help="another cover for a published game")
     a.add_argument("--player", type=Path, default=ENGINE / "lane-out/player/player.exe")
     a.add_argument("--latest", nargs=2, metavar=("GAME", "VERSION"), help="hand out an earlier version again")
     a.add_argument("--list", action="store_true")
@@ -120,7 +182,7 @@ def main():
     if o.to is None:
         a.error("name the store's folder: --to FOLDER")
     store = o.to.resolve()
-    if o.latest or o.list:
+    if o.latest or o.list or o.art:
         catalogue = read_json(store / "store.json", None)
         if catalogue is None:
             sys.exit(f"No store in {store}")
@@ -131,12 +193,18 @@ def main():
                 sys.exit(f"The store has no {game} version {version}")
             entry["latest"] = version
             put_json(store / "store.json", catalogue)
+        if o.art:
+            entry = next((g for g in catalogue["games"] if g["id"] == o.art[0]), None)
+            if entry is None:
+                sys.exit(f"The store has no {o.art[0]}")
+            put_cover(store, entry, o.art[1])
+            put_json(store / "store.json", catalogue)
         for g in catalogue["games"]:
             print(f"{g['id']}: {g['name']}, latest {g['latest']}")
             for v in g["versions"]:
                 print(f"  {v['version']}  {v['date']}  {v['bytes'] / 1e6:.1f} MB  {v['notes']}")
     elif o.project is not None:
-        publish(store, o.project.resolve(), o.player.resolve(), o.notes, o.about)
+        publish(store, o.project.resolve(), o.player.resolve(), o.notes, o.about, o.cover)
     elif not o.upload:
         a.error("name the game's .lproject")
     if o.upload:
