@@ -1,19 +1,21 @@
-"""Writes the course's models (assets/models/course.glb) and scene (scenes/course.lscene), from
+"""Writes the course's models (assets/models/course.glb), its boards and signs (assets/timber) and scene (scenes/course.lscene), from
 tools/holes.txt, and tools/spots.txt and scenes/light.lscene, which tools/course made. Running it again overwrites
 changes made to them in the editor.
 
     python samples/games/discgolf/tools/make_scene.py
 """
-import json, math, os, sys
+import json, math, os, sys, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GAME = os.path.dirname(HERE)
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(GAME)))
 sys.path.insert(0, os.path.join(ROOT, 'tools', 'assetc'))
 from make_test_glbs import Glb
+import random
+import timber
 
 MATERIALS = [('Steel', [0.50, 0.51, 0.52], 0.38, 1.0), ('Yellow band', [0.85, 0.52, 0.03], 0.45, 0.0),
-             ('Turf mat', [0.05, 0.14, 0.06], 0.95, 0.0), ('Wood', [0.27, 0.17, 0.09], 0.8, 0.0),
+             ('Turf mat', [0.022, 0.030, 0.024], 0.95, 0.0),
              ('White', [0.8, 0.8, 0.78], 0.6, 0.0), ('Red', [0.70, 0.05, 0.04], 0.45, 0.0),
              ('Putter plastic', [0.90, 0.88, 0.80], 0.40, 0.0), ('Mid plastic', [0.02, 0.32, 0.72], 0.32, 0.0),
              ('Fairway plastic', [0.88, 0.22, 0.02], 0.28, 0.0), ('Approach plastic', [0.10, 0.42, 0.16], 0.40, 0.0),
@@ -22,6 +24,9 @@ SHIRTS = [(.66, .05, .03), (.03, .17, .66), (.85, .43, .02), (.04, .33, .09), (.
 MATERIALS += [('Shirt %d' % (i + 1), list(c), 0.85, 0.0) for i, c in enumerate(SHIRTS)]
 MATERIALS += [('Skin', [0.52, 0.31, 0.21], 0.6, 0.0), ('Trousers', [0.06, 0.07, 0.09], 0.9, 0.0)]
 MATERIALS += [('Mando orange', [0.90, 0.24, 0.02], 0.5, 0.0)]
+# With pictures, which tools/timber.py paints
+FILES = {'Timber': 'assets/timber/Timber.lmat', 'Signs': 'assets/timber/Signs.lmat'}
+MATERIALS += [(n, [1.0, 1.0, 1.0], 1.0, 0.0) for n in FILES]
 M = {m[0]: i for i, m in enumerate(MATERIALS)}
 
 
@@ -201,10 +206,14 @@ def add(name, parent, m=None, at=(0, 0, 0), yaw=0.0, **more):
 
 POLE, TRAY, CHAINS = mesh('Pole', pole, 'Steel'), mesh('Tray', tray, 'Steel'), mesh('Chains', chain, 'Steel')
 BAND, UNDER = mesh('Band', band, 'Yellow band'), mesh('Band inside', under, 'Steel')
-PAD = mesh('Tee pad', box(-0.9, -0.35, -1.7, 0.9, 0.035, 1.7), 'Turf mat')
-EDGE = mesh('Tee edge', join(box(-1.0, -0.35, -1.8, -0.9, 0.06, 1.8), box(0.9, -0.35, -1.8, 1.0, 0.06, 1.8), box(-0.9, -0.35, 1.7, 0.9, 0.06, 1.8), box(-0.9, -0.35, -1.8, 0.9, 0.03, -1.7)), 'Wood')
-POST = mesh('Marker post', box(-0.04, -0.3, -0.04, 0.04, 1.5, 0.04), 'White')
-SIGN_POST = mesh('Sign post', box(-0.05, -0.4, -0.05, 0.05, 1.75, 0.05), 'Wood')
+MAT = mesh('Tee mat', box(-0.62, 0.02, -1.50, 0.62, 0.042, 1.50), 'Turf mat')
+TEE = mesh('Tee', timber.tee(), 'Timber')
+FRAME, BENCH = mesh('Tee sign', timber.sign(), 'Timber'), mesh('Bench', timber.bench(), 'Timber')
+PLATE = mesh('Plate', timber.plate(), 'Timber')
+MANDO_FRAME = mesh('Mando frame', timber.mando_frame(), 'Timber')
+POSTS = [mesh('Fence post %d' % k, timber.fence_post(k), 'Timber') for k in range(3)]
+RAILS = [mesh('Rail %d' % k, timber.rail(k), 'Timber') for k in range(4)]
+POST = mesh('Marker post', timber.mark_post(), 'Timber')
 SIGN = mesh('Sign', join(box(-0.62, 1.75, -0.03, 0.62, 2.35, 0.03)), 'Mando orange')
 
 
@@ -228,6 +237,8 @@ def arrow(side):
 ARROWS = {1: mesh('Arrow right', arrow(1), 'White'), -1: mesh('Arrow left', arrow(-1), 'White')}
 STAKE = mesh('Stake', box(-0.035, -0.3, -0.035, 0.035, 1.05, 0.035), 'White')
 STAKE_CAP = mesh('Stake cap', box(-0.042, 0.80, -0.042, 0.042, 1.07, 0.042), 'Red')
+MARK_BOARD = mesh('Mark board', timber.mark_board(), 'Timber')
+MARKS = {k: mesh('Number %d' % k, timber.picture(timber.plate_cell(19 + k), 0.5, 0.5, 1.72, -0.055, True).done(), 'Signs') for k in range(1, 6)}
 CAP = mesh('Marker cap', box(-0.046, 1.40, -0.046, 0.046, 1.46, 0.046), 'Red')
 add('Chain links', -1, mesh('Links', link, 'Steel'), (0, -50, 0))
 
@@ -244,12 +255,14 @@ for line in open(os.path.join(HERE, 'spots.txt')):
 # number: (par, wind, name, corners of another way)
 plan = {0: (3, 1.0, 'Practice range', [])}
 bounds_of = {0: 0.0}
+wide_of = {0: 34.0}
 mando_side = {}
 for line in open(os.path.join(HERE, 'holes.txt'), encoding='utf-8'):
     head, _, tail = line.partition(':')
     w = head.split()
     if w[:1] == ['hole']:
         plan[int(w[1])] = (int(w[2]), float(w[3]), ' '.join(w[5:]), [])
+        wide_of[int(w[1])] = float(w[4])
         bounds_of[int(w[1])] = float(w[4]) + 17.0
     elif w[:1] == ['mando']:
         mando_side[int(w[1])] = 1 if w[3] == 'right' else -1
@@ -259,11 +272,54 @@ for line in open(os.path.join(HERE, 'holes.txt'), encoding='utf-8'):
         plan[int(w[1])][3].extend(tuple(map(float, p.split(','))) for p in tail.split()[1:-1])
 
 
-def basket(at, hole):
+def spun(yaw, up=0.0, axis='x'):
+    """A turn about y after one that lifts the entity's x (or its z)."""
+    a, b, c, d = math.sin(yaw / 2), math.cos(yaw / 2), math.sin(up / 2), math.cos(up / 2)
+    q = (a * c, a * d, b * c, b * d) if axis == 'x' else (-b * c, a * d, a * c, b * d)
+    return [round(v, 6) for v in q]
+
+
+def block(at, half, rotation):
+    add('Block', -1, None, at, rotation=rotation, components={'block': dict(zip('xyz', [round(v, 4) for v in half]))})
+
+
+def beside(at, yaw, x, y, z):
+    """A place in the world, from one beside a tee that looks down -z."""
+    c, s = math.cos(yaw), math.sin(yaw)
+    return at[0] + x * c + z * s, at[1] + y, at[2] - x * s + z * c
+
+
+signs = {}
+
+
+def furnish(hole, tee, yaw, name, par, ways):
+    """The sign ahead of a tee on its left, where one sees it when one steps up, and the bench behind."""
+    long = round(sum(math.dist(p, q) for p, q in zip(ways[0], ways[0][1:])))
+    signs[hole] = (name, par, long, wide_of[hole], ways)
+    at, turn = beside(tee, yaw, -2.5, 0, -3.0), yaw + 0.72
+    s = add('Sign %d' % hole, -1, FRAME, at, turn)
+    face = timber.picture(timber.sign_cell(hole), 0.96, 0.72, 1.28, 0.027).done()
+    add('Face', s, mesh('Sign face %d' % hole, face, 'Signs'))
+    block((at[0], at[1] + 1.35, at[2]), (0.65, 0.68, 0.06), spun(turn))
+    at, turn = beside(tee, yaw, 2.7, 0, 2.0), yaw + 0.45
+    add('Bench', -1, BENCH, at, turn)
+    block((at[0], at[1] + 0.42, at[2]), (0.80, 0.06, 0.20), spun(turn))
+    back = beside(at, turn, 0, 0.72, 0.24)
+    block(back, (0.80, 0.17, 0.04), spun(turn))
+
+
+def basket(at, hole, yaw=0.0):
     b = add('Basket %d' % hole, -1, None, at, components={'basket': {'hole': hole}})
     for n, m in (('Pole', POLE), ('Tray', TRAY), ('Band', BAND), ('Band inside', UNDER)):
         add(n, b, m)
     add('Chains', b, CHAINS)
+    if hole:
+        p = add('Plate', b, PLATE, (0, 0, 0), yaw)
+        both = [timber.picture(timber.plate_cell(hole - 1), 0.19, 0.19, 1.77, z, z < 0) for z in (0.020, -0.020)]
+        first, second = both
+        first.idx += [i + len(first.pos) for i in second.idx]
+        first.pos, first.nrm, first.uv = first.pos + second.pos, first.nrm + second.nrm, first.uv + second.uv
+        add('Number', p, mesh('Hole number %d' % hole, first.done(), 'Signs'))
 
 
 for hole, (par, wind, name, side) in plan.items():
@@ -271,8 +327,12 @@ for hole, (par, wind, name, side) in plan.items():
     to = corners[0] if corners else end
     yaw = math.atan2(-(to[0] - tee[0]), -(to[2] - tee[2]))
     t = add(name, -1, None, (tee[0], tee[1] + 0.04, tee[2]), yaw, components={'tee': {'hole': hole, 'par': par, 'wind': wind, 'bounds': bounds_of[hole]}})
-    add('Pad', t, PAD, (0, -0.04, 0))
-    add('Edge', t, EDGE, (0, -0.04, 0))
+    add('Deck', t, TEE, (0, -0.04, 0))
+    add('Mat', t, MAT, (0, -0.04, 0))
+    ways = [[(p[0], p[2]) for p in spots['hole', hole]]]
+    if side:
+        ways.append([ways[0][0], *side, ways[0][-1]])
+    furnish(hole, tee, yaw, name, par, ways)
     for k, at in enumerate(corners):
         add('Corner', -1, None, at, components={'corner': {'hole': hole, 'side': 0}})
     for x, z in side:
@@ -287,16 +347,41 @@ for hole, (par, wind, name, side) in plan.items():
         a, b = line[max(k - 12, 0)], line[min(k + 12, len(line) - 1)]
         turn = math.atan2(-(b[0] - a[0]), -(b[2] - a[2]))
         m = add('Mando %d' % hole, -1, None, at, turn, components={'mando': {'hole': hole, 'side': mando_side[hole]}})
-        add('Post', m, SIGN_POST, (0, 0, 0.9))
+        add('Frame', m, MANDO_FRAME, (0, 0, 0.9))
         add('Board', m, SIGN, (0, 0, 0.9))
         add('Arrow', m, ARROWS[mando_side[hole]], (0, 0, 0.9))
     # the range's basket is a long putt away, the hole's at its end
     share = 0.12 if hole == 0 else 1.0
-    basket([a + (b - a) * share for a, b in zip(tee, end)], hole)
+    last = corners[-1] if corners else tee
+    basket([a + (b - a) * share for a, b in zip(tee, end)], hole, math.atan2(last[0] - end[0], last[2] - end[2]))
 for r, at in stones:
     add('Stone', -1, None, at, components={'stone': {'radius': r}})
 for r, at in brambles:
     add('Bramble', -1, None, at, components={'bramble': {'radius': r}})
+dice = random.Random(6)
+for (what, n), line in sorted(spots.items()):
+    if what == 'bridge':
+        a, b = line
+        # (over a pond its piles go deeper than over the stream)
+        way = timber.Footbridge(a, b, 2.4 if math.dist(a, b) > 14 else 1.5)
+        add('Footbridge', -1, mesh('Footbridge %d' % n, way.part(), 'Timber'), way.mid, way.yaw,
+            components={'bridge': {'long': round(way.long / 2, 3), 'wide': way.WIDE}})
+        for (y0, z0), (y1, z1) in way.spans(10):
+            up, half = math.atan2(y1 - y0, z1 - z0), math.dist((y0, z0), (y1, z1)) / 2 + 0.01
+            turn = spun(way.yaw, up, 'z')
+            block(beside(way.mid, way.yaw, 0, (y0 + y1) / 2 - 0.10, (z0 + z1) / 2), (0.80, 0.10, half), turn)
+            for x in (-0.80, 0.80):
+                block(beside(way.mid, way.yaw, x, (y0 + y1) / 2 + 0.52, (z0 + z1) / 2), (0.05, 0.52, half), turn)
+    if what == 'fence':
+        for x, y, z in line:
+            add('Fence post', -1, dice.choice(POSTS), (x, y, z), dice.uniform(0, math.tau))
+            block((x, y + 0.35, z), (0.06, 0.45, 0.06), spun(0))
+        for a, b in zip(line, line[1:]):
+            d = timber.sub(b, a)
+            turn = spun(math.atan2(-d[2], d[0]), math.atan2(d[1], math.hypot(d[0], d[2])))
+            for high in (0.34, 0.66):
+                add('Rail', -1, dice.choice(RAILS), [(p + q) / 2 + (high if i == 1 else 0) for i, (p, q) in enumerate(zip(a, b))],
+                    rotation=turn, components={'block': {'x': 1.25, 'y': 0.05, 'z': 0.05}})
 # The game puts them about the hole that is played (src/bounds.lane)
 for _ in range(120):
     add('Cap', add('Stake', -1, STAKE, (0, -50, 0)), STAKE_CAP)
@@ -304,6 +389,8 @@ for _ in range(120):
 for k in range(1, 6):
     for at in spots['marker', k]:
         p = add('%d m' % (25 * k), -1, POST, at)
+        add('Board', p, MARK_BOARD)
+        add('Number', p, MARKS[k])
         for j in range(k):
             add('Cap', p, CAP, (0, -0.12 * j, 0))
 
@@ -365,8 +452,8 @@ for i in range(8):
 
 g = Glb()
 gm, nodes, bounds = [], [], []
-for name, (pos, nrm, idx), material in meshes:
-    uv = [(p[0] * 2 + p[1], p[2] * 2 + p[1]) for p in pos]
+for name, (pos, nrm, idx, *uv), material in meshes:
+    uv = uv[0] if uv else [(p[0] * 2 + p[1], p[2] * 2 + p[1]) for p in pos]
     gm.append({'name': name, 'primitives': [{'attributes': {
         'POSITION': g.floats(pos, 'VEC3', True), 'NORMAL': g.floats([unit(n) for n in nrm], 'VEC3'), 'TEXCOORD_0': g.floats(uv, 'VEC2')},
         'indices': g.indices(idx, 5125), 'material': material}]})
@@ -379,6 +466,15 @@ g.write(os.path.join(GAME, 'assets', 'models', 'course.glb'), {
     'scene': 0, 'scenes': [{'nodes': list(range(len(nodes)))}], 'nodes': nodes, 'meshes': gm,
     'materials': [{'name': n, 'pbrMetallicRoughness': {'baseColorFactor': [*c, 1.0], 'roughnessFactor': r, 'metallicFactor': m}}
                   for n, c, r, m in MATERIALS]})
+where = os.path.join(GAME, 'assets', 'timber')
+os.makedirs(where, exist_ok=True)
+land = os.path.join(GAME, 'Course.lterrain')
+painted, asked = os.path.join(where, 'signs.txt'), repr((signs, timber.pond_lines(land), open(timber.__file__).read()))
+if not os.path.exists(painted) or open(painted).read() != str(zlib.crc32(asked.encode())):
+    # (10 seconds: only when a hole or the painter changed)
+    timber.paint_wood(where)
+    timber.paint_signs(where, signs, timber.pond_lines(land))
+    open(painted, 'w', newline='\n').write(str(zlib.crc32(asked.encode())))
 env = json.load(open(os.path.join(GAME, 'scenes', 'light.lscene'), encoding='utf-8'))['environment']
 # The light and the air, over what the land's own scene has: a late afternoon. (Degrees: from 0
 # north over 90 east; up over the horizon.)
@@ -403,8 +499,10 @@ env.update({
 })
 text = json.dumps({'version': 1, 'environment': env}, indent=2)[:-2]
 for key, table in (
-        ('assets', [{'kind': 'file', 'path': 'assets/models/course.glb', 'bounds': [0, 0, 0, 3]}]),
-        ('materials', [{'name': n, 'base_color': [*c, 1.0], 'roughness': r, 'metallic': m, 'model': 0, 'model_material': i}
+        ('assets', [{'kind': 'file', 'path': 'assets/models/course.glb', 'bounds': [0, 0, 0, 3]}]
+                   + [{'kind': 'material', 'path': p, 'bounds': [0, 0, 0, 0]} for p in FILES.values()]),
+        ('materials', [{'name': n, 'base_color': [*c, 1.0], 'roughness': r, 'metallic': m,
+                        **({'asset': 1 + list(FILES).index(n)} if n in FILES else {'model': 0, 'model_material': i})}
                        for i, (n, c, r, m) in enumerate(MATERIALS)]),
         ('meshes', [{'asset': 0, 'asset_mesh': i, 'bounds': b} for i, b in enumerate(bounds)]), ('entities', entities)):
     text += ',\n  "%s": [\n    ' % key + ',\n    '.join(json.dumps(r) for r in table) + '\n  ]'

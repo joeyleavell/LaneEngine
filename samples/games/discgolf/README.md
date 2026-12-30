@@ -47,7 +47,7 @@ After 15 throws at a hole the disc is picked up. These cost one throw each, and 
 
 Both maps show the stakes, the brambles and the mandos.
 
-The stream is not a pond: play it as it lies. Where a disc lies against a tree one stands a step or a few aside, no nearer to the basket, for nothing. What the chains hold is in. Every hole has its own share of the wind, less in the woods and more on the ridges (`Tee`, Wind).
+The stream is not a pond: play it as it lies. A disc that stays on a footbridge, or under one, is played from the bridge's nearer end, for nothing. Where a disc lies against a tree one stands a step or a few aside, no nearer to the basket, for nothing. What the chains hold is in. Every hole has its own share of the wind, less in the woods and more on the ridges (`Tee`, Wind).
 
 ## Computer opponents
 
@@ -118,6 +118,7 @@ The numbers are the `Disc` component's: change them in the Inspector in Play and
 - Leaves (`brush_leaves`) drag on a disc, and twigs take a good part of its speed now and then. Where they are comes from the trees' own crowns (`collision.leaves_at`).
 - [src/course.lane](src/course.lane): a hole's way over its corners, where one looks along it, and the ponds.
 - [src/bounds.lane](src/bounds.lane): the stakes, the brambles and the mandos. [src/penalty.lane](src/penalty.lane): what is shown of them.
+- [src/built.lane](src/built.lane): signs, benches, fences and footbridges, which are solid (`Block`, `Bridge`).
 - [src/hud.lane](src/hud.lane): what is written over the picture, with the hole's map and the card.
 - [src/putt.lane](src/putt.lane): putting.
 - [src/rivals.lane](src/rivals.lane): the computer's players.
@@ -128,14 +129,14 @@ For tools, `--command` (and the editor's `game_command`) takes `hole 1`, `disc 4
 
 ## The land
 
-[tools/holes.txt](tools/holes.txt) is the course: every hole's tee, corners and basket, its width, wind, name and bounds, and the ponds, mandos, brambles, mounds, trees and boulders. After a change to it:
+[tools/holes.txt](tools/holes.txt) is the course: every hole's tee, corners and basket, its width, wind, name and bounds, and the ponds, mandos, brambles, fences, footbridges, mounds, trees and boulders. After a change to it:
 
 ```
 lane-out\course\course.exe land
 python tools/make_scene.py
 ```
 
-The first takes a few seconds: it makes the engine's "Oak wood", 1024 m a side, levels and mows the holes, lets clover, tired grass, worn paths and a longer edge into what is mown (`vary`), digs the ponds, and writes `Course.lterrain`, its tiles and `scenes/light.lscene`, and it paints the picture the maps are drawn on (`maps/course.png`; `course picture` paints only that). The second writes the models and `scenes/course.lscene`, and sets the light and the air: a low late sun, haze with sunbeams, mist in the hollows and light bounced off the ground (`env.update` in [tools/make_scene.py](tools/make_scene.py); it runs in a second, then start the game again). Both write over what was changed by hand in those files.
+The first takes a few seconds: it makes the engine's "Oak wood", 1024 m a side, levels and mows the holes, lets clover, tired grass, worn paths and a longer edge into what is mown (`vary`), digs the ponds, and writes `Course.lterrain`, its tiles and `scenes/light.lscene`, and it paints the picture the maps are drawn on (`maps/course.png`; `course picture` paints only that). The second writes the models and `scenes/course.lscene`, and sets the light and the air: a low late sun, haze with sunbeams, mist in the hollows and light bounced off the ground (`env.update` in [tools/make_scene.py](tools/make_scene.py); it runs in a second, then start the game again). It also builds the wooden tees, signs, benches, fences and bridges and paints the signs with each hole's map ([tools/timber.py](tools/timber.py), into `assets/timber`; it needs Pillow and the font Rockwell Bold). Both write over what was changed by hand in those files.
 
 ## Not there yet
 
