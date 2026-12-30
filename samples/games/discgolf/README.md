@@ -16,7 +16,7 @@ or open `DiscGolf.lproject` in the editor and press Play.
 
 | | |
 |---|---|
-| Throw | Hold the left mouse button, pull the mouse back (how far is how hard: a finger's width is a toss at one's feet), and flick it ahead. A flick to the side goes off line. Letting the button go instead puts the arm down |
+| Throw | Hold the left mouse button and pull the mouse back: how far is how hard, a finger's width a toss at one's feet. Pushing it ahead again takes power off, and letting the button go throws. Pushed all the way ahead, letting go only puts the arm down |
 | Putt | Within 22 m of the basket with Pebble in the hand. Aim at the chains, hold the left mouse button, pull back, and let the button go. The farther back, the harder: the ring climbs from the ground before the basket up to the chains and over them. It is where the disc will come to at the basket, as large as the disc and green when that is in the chains; it sways, more from farther away and the longer the arm is held back, so a long putt is let go of at the right moment, and the mouse to the sides still moves it. Pushed all the way ahead, letting go only puts the arm down. Gusts are not in it. Any other disc is thrown as always |
 | A, D | Tilt the disc: hyzer and anhyzer |
 | W, S | Nose down and up |
@@ -27,7 +27,7 @@ or open `DiscGolf.lproject` in the editor and press Play.
 | Tab (held) | The card |
 | Left, Right | The hole before and after: any hole can be played alone |
 | Right mouse button | Look closer |
-| Space | The guide on and off: where the throw goes as hard as the arm is drawn (at full power before that), in the steady wind. Its color is its height, from red at the ground over yellow, green and blue; a ring marks where the disc comes to rest, with the meters, and a cross a tree in the way. Gusts, leaves and a crooked flick are not in it |
+| Space | The guide on and off: how the throw leaves the hand as hard as the arm is drawn (at full power before that), colored by its height from red at the ground over yellow, green and blue. On the course it ends after 24 m (`TOLD` in [src/guide.lane](src/guide.lane)); how far a throw goes and where it bends to is learned on the range, where all of it is drawn, with a ring where the disc comes to rest. Gusts and leaves are not in it |
 | M (held) | The map of the whole course: the land from above with every hole, where everyone is, and the holes played in the colors of the card. On a controller Back |
 | Backspace | The range, and back to the course; the card is kept. On a controller it is in the menu |
 | R | This hole again |
