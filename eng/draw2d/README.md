@@ -47,6 +47,8 @@ Both run clean under the Khronos validation layer, synchronization validation in
 
 `render.canvas(&r)` is the batch between `begin_frame` and `end_frame`. In a 3D frame (`LIT_PRESENT`) the canvas draws over the composed image inside the compose pass; `render.Desc{ scene = false, .. }` makes a 2D-only frame (`PRESENT_2D`: the canvas alone, then present). `render.load_font` loads a font for `draw2d.text`.
 
+On something in the world (`eng/render/surfaces.lane`): `render.surface(r, name, width, height)` makes a picture of that size at load time, and `render.draw_surface(r, s, place)` returns its batch for the frame. The picture lies on the place's rectangle, for a screen; or with `far_spread` it is infinitely far away and seen through it, for a head-up display. It is drawn once a frame, both eyes of a headset share it, and what is in front hides it. `samples/games/cockpit/src/glass.lane` uses it.
+
 ## Shape layout
 
 `Style` (32 bits): `kind` u3, `nearest` u1, `radius` u12 and `width` u12 (eighths of a pixel), `corners` u1, 3 spare bits. `corners` took one of the four spare bits; code that writes `Style` literals (a kernel filling shapes through `reserve`, say) names it: `{ kind = .rect, nearest = 0, radius = 12, width = 0, corners = 0, _ = 0 }`. `Shape` stays 48 bytes; `uv` holds the corner radii of a plain shape with `corners`, `color2` the border of a `framed` one, and `width` the blur of a `rect`.
