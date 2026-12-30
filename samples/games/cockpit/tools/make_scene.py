@@ -15,7 +15,7 @@ from make_test_glbs import Glb
 
 MATERIALS = [
     ('Hull', [0.33, 0.36, 0.39], 0.45, 0.0), ('Tub', [0.06, 0.07, 0.08], 0.8, 0.0),
-    ('Panel', [0.13, 0.14, 0.15], 0.6, 0.0), ('Screen', [0.02, 0.10, 0.06], 0.15, 0.0),
+    ('Panel', [0.13, 0.14, 0.15], 0.6, 0.0), ('Button', [0.34, 0.35, 0.36], 0.6, 0.0),
     ('Grip', [0.65, 0.22, 0.04], 0.5, 0.0), ('Glove', [0.62, 0.60, 0.55], 0.8, 0.0)]
 M = {name: i for i, (name, *_) in enumerate(MATERIALS)}
 
@@ -80,9 +80,20 @@ jet = add('Jet', -1, at=(-2300, 900, 7400), components={'jet': {}})
 add('Tub', jet, join(box(-0.46, -0.06, -0.95, 0.46, 0.0, 0.62),
                      sides(lambda s: mirrored(s, 0.24, 0.0, -0.62, 0.42, 0.58, 0.45)),
                      box(-0.24, 0.0, 0.05, 0.24, 0.42, 0.40), box(-0.22, 0.42, 0.24, 0.22, 1.22, 0.38)), 'Tub')
-add('Dash', jet, solid((-0.42, -0.95, 0.42, -0.62, 0.35), (-0.36, -0.95, 0.36, -0.70, 0.88)), 'Panel')
-add('Screens', jet, join(*[box(x - 0.085, y - 0.085, z - 0.03, x + 0.085, y + 0.085, z)
-                           for x, y, z in ((-0.2, 0.68, -0.655), (0.2, 0.68, -0.655), (0.0, 0.52, -0.63))]), 'Screen')
+add('Dash', jet, solid((-0.42, -0.95, 0.42, -0.56, 0.35), (-0.36, -0.95, 0.36, -0.74, 0.88)), 'Panel')
+
+
+def on_dash(part):
+    """From (along, up the dash's face, out of it) to the cockpit: src/screens.lane has the same face."""
+    turn = lambda p: (p[0], p[1] * 0.9469 + p[2] * 0.3216, p[2] * 0.9469 - p[1] * 0.3216)
+    pos, nrm, idx = part
+    return [tuple(a + b for a, b in zip((0.0, 0.735, -0.6907), turn(p))) for p in pos], [turn(n) for n in nrm], idx
+
+
+# The game draws the screens' pictures in front of these
+add('Screens', jet, on_dash(join(*[box(x - 0.105, -0.124, -0.02, x + 0.105, 0.102, 0.010) for x in (-0.24, 0.0, 0.24)])), 'Tub')
+add('Buttons', jet, on_dash(join(*[box(x + k * 0.036 - 0.014, -0.116, 0.0, x + k * 0.036 + 0.014, -0.098, 0.018)
+                                   for x in (-0.24, 0.0, 0.24) for k in range(-2, 3)])), 'Button')
 add('Hull', jet, join(
     sides(lambda s: mirrored(s, 0.42, -0.2, -1.0, 0.50, 0.80, 0.80)),
     solid((-0.22, -5.2, 0.22, -0.95, 0.10), (-0.10, -4.6, 0.10, -0.95, 0.42)),

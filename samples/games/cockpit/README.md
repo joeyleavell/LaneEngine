@@ -10,7 +10,7 @@ lane-out\cockpit\cockpit.exe Cockpit.lproject --vr
 ```
 
 - **In a headset:** sit, look straight ahead and press both sticks to take the seat. Close your right hand (grip) at the stick to hold it, then move the hand: sideways rolls, back pulls. The left hand holds the throttle on the left console the same way: forward is more, and it stays where you let go. The left thumbstick is the rudder; X and Y move the throttle too.
-- **On a monitor** (without `--vr`): A and D roll, W and S push and pull, E and Q more and less throttle, the arrows the rudder, Space the air brake, R starts again.
+- **On a monitor** (without `--vr`): A and D roll, W and S push and pull, E and Q more and less throttle, the arrows the rudder, Space the air brake, Tab looks down at the screens and back, the mouse presses their buttons, R starts again.
 
 ## How it flies
 
@@ -27,6 +27,16 @@ Mass, thrust, limits and rate of roll are the `Jet` component's. Fuel, wind, gea
 [src/glass.lane](src/glass.lane): a glass on the dash whose picture is infinitely far away (`render.surface`), so the horizon line lies on the horizon and the circle with wings, the flight path marker, on the spot the jet flies to, wherever the head is. The small cross is the nose. Rungs are 5 degrees apart, dashed under the horizon. The marker is crossed out when the path is outside the glass.
 
 Left: speed (indicated, knots), `M` Mach, `G`, `A` angle of attack, `T` throttle in percent, with `AB` when the afterburner burns. Right: height over the sea and, up to 1500 m, `R` over the ground, both in feet.
+
+## The screens
+
+[src/screens.lane](src/screens.lane): three on the dash, each with five buttons under it. The first three choose its page, the others belong to the page. Press them with a finger, or point at one with an empty hand and pull the trigger; the name of the button you are at lights up.
+
+- `ATT`: attitude, heading, speed, height and climb.
+- `MAP`: the land from above, the way the jet points up. `RNG` steps through 2, 4, 8 and 16 km to the outer ring. `TER` paints land as high as the jet red, and land less than 150 m under it amber.
+- `ENG`: throttle and engine (the mark is where the afterburner lights), G with the most and least so far (`CLR` clears them), angle of attack, Mach and true speed.
+
+The map's picture is made once, from the land as it is when the game starts. The screens are redrawn in turn, one a frame.
 
 ## How the seat works
 
