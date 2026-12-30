@@ -27,7 +27,8 @@ or open `DiscGolf.lproject` in the editor and press Play.
 | Left, Right | The hole before and after: any hole can be played alone |
 | Right mouse button | Look closer |
 | Space | The guide on and off: where the throw goes as hard as the arm is drawn (at full power before that), in the steady wind. Its color is its height, from red at the ground over yellow, green and blue; a ring marks where the disc comes to rest, with the meters, and a cross a tree in the way. Gusts, leaves and a crooked flick are not in it |
-| M | The range, and back to the course; the card is kept |
+| M (held) | The map of the whole course: every hole, the water, where everyone is, and the holes played in the colors of the card. On a controller Back |
+| Backspace | The range, and back to the course; the card is kept. On a controller it is in the menu |
 | R | This hole again |
 | Escape | The menu: go on with a round, a new one, the range, others, quit |
 
@@ -101,6 +102,7 @@ The numbers are the `Disc` component's: change them in the Inspector in Play and
 - Leaves (`brush_leaves`) drag on a disc, and twigs take a good part of its speed now and then. Where they are comes from the trees' own crowns (`collision.leaves_at`).
 - [src/course.lane](src/course.lane): a hole's way over its corners, where one looks along it, and the ponds.
 - [src/hud.lane](src/hud.lane): what is written over the picture, with the hole's map and the card.
+- [src/course_map.lane](src/course_map.lane): the map of the whole course.
 - [assets/recipes/sfx.lane](assets/recipes/sfx.lane): the sounds.
 
 For tools, `--command` (and the editor's `game_command`) takes `hole 1`, `disc 4`, `aim -3 2` (degrees to the right and up) `throw 80 10` (percent of power, degrees of hyzer), `wait 5` (seconds) and `pick 2` (a line of the menu). Each waits for the one before, and a throw for one's turn.
