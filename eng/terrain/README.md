@@ -186,12 +186,14 @@ are as with any other.
 - **Collision** asks for the land's own samples with `collision.come_near(level, at, reach)` before its
   queries, so they answer the same in every run. Further out it meets the coarser ones. Something that
   asks far from the camera without it (navigation, a bullet's far end) gets those too.
-- **Plants** are on the finest tiles only, so none is further than about 6 km.
+- **Plants** are on the finest tiles only, so none is further than about 6 km. There can be any number on
+  the land. The editor, which has it whole, stands the first 1,048,576 and says how many it left out.
 - `"cell": 16` in `"landscape"` is the meters of the cells that it is worn in; without it a large land has
   1/2048 of its side, too coarse for valleys.
 
 Not there: 16 rivers are the most for a whole land, however large. The world's origin does not move with
-the camera: 30 km from it positions are in steps of 2 mm.
+the camera: positions are in steps of 2 mm from 16 km on and 4 mm from 33 km on, where shadows on a
+cockpit get stripes. So 64 tiles of 4 m a sample around the origin are as far as it goes.
 
 ## Files
 
