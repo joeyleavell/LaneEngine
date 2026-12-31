@@ -94,7 +94,7 @@ The War component of the scene has where the front starts, both strengths and ho
 
 ## Two players
 
-Two can fly, a jet each: the one who hosts in gray, the one who joins in sand. The `DUO` page is behind the `WAR` button: press it twice.
+Two can fly, a jet each, in the paint they picked ([The liveries](#the-liveries)). The `DUO` page is behind the `WAR` button: press it twice.
 
 - `HOST` opens your game to other PCs, then `LINK` puts the link for your friend on the clipboard. Over the internet your router has to pass UDP port 27960 on to your PC. `PC` opens it on this PC only.
 - `JOIN` takes the link your friend sent from the clipboard. `LEAVE` goes back to your own game.
