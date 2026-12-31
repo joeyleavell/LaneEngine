@@ -15,6 +15,7 @@ import random
 import golfers
 import landmarks
 import masonry
+import night
 import timber
 
 CLIFFS = sys.argv[1:2] == ['cliffs']
@@ -37,6 +38,7 @@ if CLIFFS:   # and tools/masonry.py
     MATERIALS += masonry.PLAIN
     FILES.update((n, 'assets/timber/%s.lmat' % n) for n in masonry.MADE)
 MATERIALS += [(n, [1.0, 1.0, 1.0], 1.0, 0.0) for n in FILES]
+MATERIALS += night.MATERIALS
 M = {m[0]: i for i, m in enumerate(MATERIALS)}
 
 
@@ -403,8 +405,9 @@ for name, numbers, shape, material in (
     for _ in range(8):
         add(name, -1, m, (0, -50, 0), components={'disc': dict(zip(('speed', 'glide', 'turn', 'fade'), numbers))})
 
-golfers.put(add, mesh, SHIRTS)
 landmarks.put(add, mesh, KEY, spots, block, beside, spun)
+night.put(add, mesh, lathe)
+golfers.put(add, mesh, SHIRTS)
 
 g = Glb()
 gm, nodes, bounds = [], [], []
