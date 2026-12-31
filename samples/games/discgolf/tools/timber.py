@@ -368,7 +368,7 @@ def paint_signs(where, sheet, holes, ponds):
             put('text', (left, y0 + 90), 'Range', fill=CREAM, font=fitted(d, 'Range', wide, 220))
         put('text', (left, y0 + 440), name, fill=CREAM, font=fitted(d, name, wide, 92))
         put('line', [(left, y0 + 566), (left + wide, y0 + 566)], fill=ORANGE, width=8)
-        told = 'Par %d   %d m' % (par, long) if hole else 'A mark every 25 m'
+        told = 'Par %d   %d ft / %d m' % (par, round(long * 3.28084), long) if hole else 'A mark every 82 ft / 25 m'
         put('text', (left, y0 + 594), told, fill=CREAM, font=fitted(d, told, wide, 80))
         # The hole from above, its tee at the bottom
         a, b = ways[0][0], ways[0][-1]
@@ -405,8 +405,11 @@ def paint_signs(where, sheet, holes, ponds):
         put('ellipse', (z - 11, w - 11, z + 11, w + 11), fill=ORANGE)
     for k in range(40):
         text = str(k + 1) if k < 18 else str(25 * (k - 19)) if 20 <= k < 25 else ''
-        if text:
-            x0, y0, x1, y1 = [2 * v for v in plate_cell(k)]
+        x0, y0, x1, y1 = [2 * v for v in plate_cell(k)]
+        if k >= 20 and text:   # the range's: feet, and under them meters
+            for part, y, size in ((str(round(int(text) * 3.28084)) + ' ft', 0.36, 110), (text + ' m', 0.70, 70)):
+                put('text', ((x0 + x1) / 2, y0 + (y1 - y0) * y), part, fill=CREAM, font=fitted(d, part, 176, size), anchor='mm')
+        elif text:
             put('text', ((x0 + x1) / 2, (y0 + y1) / 2), text, fill=CREAM, font=fitted(d, text, 170, 160), anchor='mm')
     paint, cut, mask = [i.resize(SHEET, Image.LANCZOS) for i in (paint, cut, mask)]
     g = Image.new('L', SHEET)

@@ -28,10 +28,10 @@ or open `DiscGolf.lproject` in the editor and press Play.
 | Left, Right | The hole before and after: any hole can be played alone |
 | Right mouse button | Look closer |
 | Space | The guide on and off: how the throw leaves the hand as hard as the arm is drawn (at full power before that), colored by its height from red at the ground over yellow, green and blue. On the course it ends after 24 m (`TOLD` in [src/guide.lane](src/guide.lane)); how far a throw goes and where it bends to is learned on the range, where all of it is drawn, with a ring where the disc comes to rest. Gusts and leaves are not in it |
-| M (held) | The map of the whole course: the land from above with every hole, where everyone is, and the holes played in the colors of the card. On a controller Back |
+| M | Opens and closes the map of the whole course: the land from above with every hole, where everyone is, and the holes played in the colors of the card. A click or Escape closes it too. On a controller Back |
 | Backspace | The range, and back to the course; the card is kept. On a controller it is in the menu |
 | R | This hole again |
-| Escape | The menu: go on with a round, a new one, the range, another course, others, quit |
+| Escape | The menu: go on with a round, a new one, the range, another course, others, feet or meters, quit |
 
 On a controller the right stick is the mouse and the right trigger its left button.
 
@@ -212,6 +212,7 @@ The numbers are the `Disc` component's: change them in the Inspector in Play and
 - [src/rivals.lane](src/rivals.lane): the computer's players.
 - [src/golfer.lane](src/golfer.lane): the players as one sees them. The round puts a player from lie to lie; here that becomes somebody who walks there, stands aside for the one who throws, lines up, throws, watches the disc, picks it up and minds how it went (`Mind`, by `Temper`). Each PC works it out for itself, nothing of it is sent, and it never holds a throw up: who is late runs, or is there already if nobody looks. Which motion follows which is the state machine [assets/golfers/golfer.lanim](assets/golfers/golfer.lanim), edited by hand or in the editor.
 - [src/season.lane](src/season.lane): the season. Everything in it is in its `Book`, on the player's PC; the server is only told who plays the next hole in what wind. What comes next follows from the book alone (`proceed`). [src/season_events.lane](src/season_events.lane) is the calendar and the points, [src/season_field.lane](src/season_field.lane) the 19 more rivals and the dice, [src/season_board.lane](src/season_board.lane) who leads, [src/season_discs.lane](src/season_discs.lane) the bag and wear, [src/season_save.lane](src/season_save.lane) the file, [src/season_screens.lane](src/season_screens.lane) the screens.
+- [src/units.lane](src/units.lane): distances and speeds as they are written, in feet and mph or in meters and m/s. The menu's Distances turns it (a `units` line in `scores.txt`); feet if nothing was chosen. The signs in the scene have both.
 - [src/wood.lane](src/wood.lane): the carved wood that the menu, the card and the season's screens are made of. [tools/carve.py](tools/carve.py) paints it (`assets/timber/Board.png`).
 - [src/sky.lane](src/sky.lane): the time of day, the weather and the time of year. The server has what was chosen and when; the wind (`sky_wind`, `sky_veer`), the wet (`wet_now`, `sky_turf`) and a slip (`sky_release`) come from that and the step's number, so they are the same on every PC and in a replay.
 - [src/sky_light.lane](src/sky_light.lane): what is seen of it. Everything goes out from the light the scene has (`make_scene.py`), which is what clear late afternoons look like. The sun's way is `sun_at`, the exposure `ev_at`, and what each weather adds stands in `show_sky`, a number for each of the five.
