@@ -24,7 +24,8 @@ MATERIALS = [
 if WAR:
     MATERIALS += [('Raider', [0.115, 0.165, 0.205], 0.5, 0.0), ('Raider nose', [0.30, 0.32, 0.32], 0.5, 0.0), ('Raider glass', [0.012, 0.014, 0.014], 0.08, 0.0),
                   ('Raider dark', [0.022, 0.024, 0.026], 0.7, 0.0), ('Raider metal', [0.20, 0.17, 0.14], 0.4, 0.0)]
-GLOWS = {'Light white': [1.0, 0.95, 0.8], 'Light red': [1.0, 0.05, 0.02]}
+MATERIALS += [('Sand skin', [0.46, 0.36, 0.235], 0.5, 0.0), ('Sand skin dark', [0.27, 0.185, 0.11], 0.5, 0.0), ('Sand nose', [0.10, 0.085, 0.07], 0.5, 0.0), ('Flame', [1.0, 0.45, 0.15], 0.9, 0.0)]
+GLOWS = {'Light white': [1.0, 0.95, 0.8], 'Light red': [1.0, 0.05, 0.02], 'Flame': [1.0, 0.42, 0.16]}
 M = {name: i for i, (name, *_) in enumerate(MATERIALS)}
 
 
@@ -158,11 +159,25 @@ for side in ('Left', 'Right'):   # the game shows one of the two
     modelled(side + ' open', hand, side + ' hand')
     modelled(side + ' fist', hand)
 
+# The other player's jet (src/wing.lane): the same from outside, in the second paint
+far = add('Far jet', -1, at=(0, -90, 0))
+for part in ('Hull', 'Bubble', 'Canopy', 'Seat'):
+    for mesh, material, _ in MODEL[part]:
+        name = MODEL_MATERIALS[material]['name'].lower()
+        paint = part == 'Hull' and M.get('Sand ' + name)
+        e = add('Far ' + name if paint else '%s %s far' % (part, name), far)
+        entities[e].update(mesh=('jet', mesh), material=paint or len(MATERIALS) + material)
+for part, at in (('Nose wheel', (0, -0.1, -1.6)), ('Main wheel', (-1.3, -0.1, 3.7)), ('Main wheel', (1.3, -0.1, 3.7))):
+    modelled('Far wheel', far, part, at=at)
+add('Far flame', far, join(*[spun([(9.5, 0.30), (10.3, 0.27), (11.6, 0.16), (13.2, 0.02)], 12, 2, (0.51 * s, 0.19, 0)) for s in (-1, 1)]), 'Flame')
+
 # src/bombs.lane puts these under the wings
 bomb = join(spun([(-1.12, 0.02), (-0.95, 0.07), (-0.6, 0.125), (-0.2, 0.137), (0.35, 0.13), (0.8, 0.075), (1.0, 0.06)], 10),
             box(-0.19, -0.008, 0.68, 0.19, 0.008, 1.05), box(-0.008, -0.19, 0.68, 0.008, 0.19, 1.05))
 for _ in range(6):
     add('Bomb', -1, bomb, 'Olive', at=(0, -50, 0))
+for _ in range(6):
+    add('Far bomb', -1, bomb, 'Olive', at=(0, -50, 0))
 
 # What there is to bomb
 truck = join(box(-1.25, 0.9, -1.6, 1.25, 1.2, 4.2), solid((-1.2, -3.6, 1.2, -1.7, 0.7), (-1.1, -3.0, 1.1, -1.7, 2.7)), box(-1.25, 1.2, -1.4, 1.25, 3.1, 4.2),
@@ -300,7 +315,7 @@ for e in entities:
 text = json.dumps({'version': 1, 'environment': env}, indent=2)[:-2]
 for key, table in (
         ('assets', [{'kind': 'file', 'path': 'assets/%s.glb' % MESHES, 'bounds': [0, 0, 0, 30]},
-                    {'kind': 'file', 'path': 'assets/jet.glb', 'bounds': [0, 0, 0, 10]}]),
+                    {'kind': 'file', 'path': 'assets/jet.glb', 'bounds': [0, 0, 0, 12]}]),
         ('materials', [{'name': n, 'base_color': [*c, 1.0], 'roughness': r, 'metallic': m, 'model': 0, 'model_material': i,
                         **({'emissive': GLOWS[n], 'emissive_intensity': 250000.0} if n in GLOWS else {})}
                        for i, (n, c, r, m) in enumerate(MATERIALS)] + [
