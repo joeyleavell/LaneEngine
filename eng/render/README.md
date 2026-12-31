@@ -749,6 +749,12 @@ nothing (the ground then has the stage it had). The ground costs 0.02 more in a 
 0.18 where all one sees lies between the two, which reads two materials a sample. Plants cost 0.02 more at most. What
 comes with a season costs as it does anywhere: grass on a wood's floor 0.25.
 
+### Wetness
+
+`Lighting.wetness`, 0 to 1, is what rain does to all that is lit: its color is darker and its roughness less, most of all
+where it lies level (`data.wetted`, when the G-buffer is shaded). It is one number of the frame, so it may change every
+frame and costs a few multiplications a pixel. It knows no roofs, and water, glass and bounced light are as they are.
+
 ### Cloth
 
 `render.set_cloth_patterns(&r, patterns)` and each frame `render.put_cloth(&r, piece)` move flags, banners and clothes
