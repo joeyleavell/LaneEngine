@@ -137,6 +137,8 @@ The numbers are the `Disc` component's: change them in the Inspector in Play and
 - [src/hud.lane](src/hud.lane): what is written over the picture, with the hole's map and the card.
 - [src/putt.lane](src/putt.lane): putting.
 - [src/rivals.lane](src/rivals.lane): the computer's players.
+- [src/golfer.lane](src/golfer.lane): the players' bodies ([tools/golfers.py](tools/golfers.py) makes them).
+- [src/season.lane](src/season.lane) and [src/sky.lane](src/sky.lane): where a tournament season and the time and weather will be. The game asks both already; neither does anything yet.
 - [src/course_map.lane](src/course_map.lane): the map of the whole course.
 - [src/courses.lane](src/courses.lane): the courses and the way from one to the other (`Wish.scene` in [eng/game/lobby.lane](../../../eng/game/lobby.lane)). A scene with a `Course` component is by the sea.
 - [assets/recipes/sfx.lane](assets/recipes/sfx.lane): the sounds.
