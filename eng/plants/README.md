@@ -83,6 +83,9 @@ or not placing a hut inside an oak.
 **Drifts.** With `drifts` over 0 the kinds of a set keep to patches of their own, some 12 places across with wavering edges,
 as flowers do in a meadow; at 0 they are mixed place by place.
 
+**Outcrops.** With `downhill` each plant looks (+z) down the slope it stands on, give or take 25 degrees, in place of any way
+by chance: rocks of one hill then lie as one bed. Long rocks need a deep foot (`sunk`), as the ground falls away under their front.
+
 **Sizes by place** ([sizes.lane](sizes.lane)). By chance alone neighbors even out, and a wood looks level from afar. A set may also have
 
 - `stretches` (0 to 1): how far a tree's size, within its kind's `size`, follows a broad noise in place of chance, so one part
