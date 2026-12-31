@@ -174,7 +174,7 @@ The numbers are the `Disc` component's: change them in the Inspector in Play and
 - [src/hud.lane](src/hud.lane): what is written over the picture, with the hole's map and the card.
 - [src/putt.lane](src/putt.lane): putting.
 - [src/rivals.lane](src/rivals.lane): the computer's players.
-- [src/golfer.lane](src/golfer.lane): the players' bodies ([tools/golfers.py](tools/golfers.py) makes them).
+- [src/golfer.lane](src/golfer.lane): the players as one sees them. The round puts a player from lie to lie; here that becomes somebody who walks there, stands aside for the one who throws, lines up, throws, watches the disc, picks it up and minds how it went (`Mind`, by `Temper`). Each PC works it out for itself, nothing of it is sent, and it never holds a throw up: who is late runs, or is there already if nobody looks. Which motion follows which is the state machine [assets/golfers/golfer.lanim](assets/golfers/golfer.lanim), edited by hand or in the editor.
 - [src/season.lane](src/season.lane): where a tournament season will be. The game asks it already; it does nothing yet.
 - [src/sky.lane](src/sky.lane): the time of day, the weather and the time of year. The server has what was chosen and when; the wind (`sky_wind`, `sky_veer`), the wet (`wet_now`, `sky_turf`) and a slip (`sky_release`) come from that and the step's number, so they are the same on every PC and in a replay.
 - [src/sky_light.lane](src/sky_light.lane): what is seen of it. Everything goes out from the light the scene has (`make_scene.py`), which is what clear late afternoons look like. The sun's way is `sun_at`, the exposure `ev_at`, and what each weather adds stands in `show_sky`, a number for each of the five.
@@ -205,7 +205,17 @@ python tools/make_scene.py cliffs
 
 What grows there, the cliffs' shape, and the sea around it are in [tools/course/sites.lane](tools/course/sites.lane) (`dress_cliffs`, `sink_edges`, `pour_sea`, and `stack` and `gully`, which its holes ask for); the lighthouse, the chapel, the rope bridge and the walls are in [tools/landmarks.py](tools/landmarks.py); `course make cliffs` also bakes plants and materials that are new.
 
+The golfers, eight for the seats and Moss, Juniper, Reed and Flint, are made too:
+
+```
+python tools/golfers.py bodies
+python tools/make_scene.py
+python tools/make_scene.py cliffs
+```
+
+[tools/golfer_bodies.py](tools/golfer_bodies.py) makes the bodies and their clothes (`LOOKS` says who wears what), [tools/golfer_moves.py](tools/golfer_moves.py) the motions, each from a few poses set by hand. Without `bodies` only the motions are written (`assets/golfers/moves.glb`), and then the scenes can stay as they are.
+
 ## Not there yet
 
-- Players are simple figures: they do not walk, and only their arm moves.
+- Golfers' fingers do not move, and nobody shows a caddie's cart, an umbrella or rain clothes. A golfer walks around trees one at a time, not by a planned way.
 - The menu's own keys are the mouse, the arrows and E; a name can only be typed on a keyboard.

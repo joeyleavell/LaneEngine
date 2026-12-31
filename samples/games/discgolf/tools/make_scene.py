@@ -28,9 +28,6 @@ MATERIALS = [('Steel', [0.50, 0.51, 0.52], 0.38, 1.0), ('Yellow band', [0.85, 0.
              ('Putter plastic', [0.90, 0.88, 0.80], 0.40, 0.0), ('Mid plastic', [0.02, 0.32, 0.72], 0.32, 0.0),
              ('Fairway plastic', [0.88, 0.22, 0.02], 0.28, 0.0), ('Approach plastic', [0.10, 0.42, 0.16], 0.40, 0.0),
              ('Stable plastic', [0.90, 0.62, 0.03], 0.28, 0.0), ('Heavy plastic', [0.24, 0.05, 0.42], 0.25, 0.0), ('Driver plastic', [0.75, 0.02, 0.22], 0.25, 0.0)]
-SHIRTS = [(.66, .05, .03), (.03, .17, .66), (.85, .43, .02), (.04, .33, .09), (.28, .08, .53), (.82, .20, .02), (.06, .46, .50), (.72, .72, .69)]
-MATERIALS += [('Shirt %d' % (i + 1), list(c), 0.85, 0.0) for i, c in enumerate(SHIRTS)]
-MATERIALS += [('Skin', [0.52, 0.31, 0.21], 0.6, 0.0), ('Trousers', [0.06, 0.07, 0.09], 0.9, 0.0)]
 MATERIALS += [('Mando orange', [0.90, 0.24, 0.02], 0.5, 0.0)]
 # With pictures, which tools/timber.py paints
 FILES = {'Timber': 'assets/timber/Timber.lmat', 'Signs': 'assets/timber/%s.lmat' % SIGNS}
@@ -407,7 +404,6 @@ for name, numbers, shape, material in (
 
 landmarks.put(add, mesh, KEY, spots, block, beside, spun)
 night.put(add, mesh, lathe)
-golfers.put(add, mesh, SHIRTS)
 
 g = Glb()
 gm, nodes, bounds = [], [], []
@@ -467,6 +463,8 @@ if CLIFFS:
         'fog_density': 0.0005, 'fog_height': 0.0, 'mist': False,
         'shadow_distance': 200.0,
     })
+# (the players have files of their own: their rows come after all others)
+people = golfers.put(add, 1 + len(FILES), len(MATERIALS), len(meshes))
 text = json.dumps({'version': 1, 'environment': env}, indent=2)[:-2]
 for key, table in (
         ('assets', [{'kind': 'file', 'path': 'assets/models/%s.glb' % KEY, 'bounds': [0, 0, 0, 3]}]
@@ -475,6 +473,7 @@ for key, table in (
                         **({'asset': 1 + list(FILES).index(n)} if n in FILES else {'model': 0, 'model_material': i})}
                        for i, (n, c, r, m) in enumerate(MATERIALS)]),
         ('meshes', [{'asset': 0, 'asset_mesh': i, 'bounds': b} for i, b in enumerate(bounds)]), ('entities', entities)):
+    table = table + people.get(key, [])
     text += ',\n  "%s": [\n    ' % key + ',\n    '.join(json.dumps(r) for r in table) + '\n  ]'
 with open(os.path.join(GAME, 'scenes', KEY + '.lscene'), 'w', encoding='utf-8', newline='\n') as f:
     f.write(text + '\n}\n')
