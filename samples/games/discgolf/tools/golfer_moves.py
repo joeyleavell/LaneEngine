@@ -563,7 +563,7 @@ FOLDED = dict(rh=((0.10, -0.07, 0.205), (0.95, 0.15, 0.10), (0.1, 0.1, 1.0), (-0
 WAIT_FOLD = clip('Arms folded', [
     (0.0, also(LEFT, cp=-1.0, **FOLDED)), (1.6, also(LEFT, cp=1.0, head=(-12.0, 1.0), **FOLDED)),
     (3.0, also(RIGHT, cp=-1.0, head=(-4.0, 3.0), **FOLDED)), (4.4, also(RIGHT, cp=1.0, head=(12.0, 1.0), **FOLDED)), (5.8, also(LEFT, cp=-1.0, **FOLDED))])
-BROW = ((0.105, 0.285, 0.185), (-0.93, 0.10, -0.05), (0.0, 0.75, 0.65), (0.9, -0.6, 0.5))
+BROW = ((0.150, 0.350, 0.165), (-0.93, 0.08, -0.05), (0.0, 0.75, 0.65), (0.9, -0.6, 0.5))
 WAIT_SHADE = clip('Shading the eyes', [
     (0.0, also(LEFT, lh=BROW, cp=-2.0, head=(0.0, -4.0))), (1.8, also(LEFT, lh=BROW, cp=-1.0, hips=(0.03, 0.955, 0.01), head=(0.0, -5.0))),
     (3.6, also(LEFT, lh=BROW, cp=-2.0, head=(0.0, -4.0)))])
@@ -690,15 +690,15 @@ SHRUG = clip('Shrug', [
                              lh=((0.36, -0.13, 0.22), (0.7, 0.1, 0.6), (-0.2, -1.0, 0.2), (0.3, -1.0, -0.4)))),
     (0.75, also(STAND, cp=1.0, head=(-10.0, 6.0), rh=((-0.35, -0.15, 0.22), (-0.7, 0.0, 0.6), (0.2, -1.0, 0.2), (-0.3, -1.0, -0.4)),
                 lh=((0.35, -0.15, 0.22), (0.7, 0.0, 0.6), (-0.2, -1.0, 0.2), (0.3, -1.0, -0.4)))), (1.3, STAND)])
-BRIM = ((0.115, 0.30, 0.205), (-0.75, 0.25, 0.15), (0.3, 0.2, 0.9), (0.95, -0.6, 0.4))
+BRIM = ((0.150, 0.345, 0.175), (-0.70, 0.35, 0.25), (0.3, 0.2, 0.9), (0.95, -0.6, 0.4))
 TIP = clip('Tip of the cap', [
-    (0.0, STAND), (0.45, also(STAND, lh=BRIM)), (0.75, also(STAND, lh=((0.115, 0.275, 0.235), *BRIM[1:]), cp=8.0, head=(0.0, 20.0))),
+    (0.0, STAND), (0.45, also(STAND, lh=BRIM)), (0.75, also(STAND, lh=((0.150, 0.32, 0.205), *BRIM[1:]), cp=8.0, head=(0.0, 20.0))),
     (1.05, also(STAND, lh=BRIM, head=(0.0, 0.0))), (1.6, STAND)])
 
 # What is added to whatever else they do: how they hold themselves, and a lean to help the disc along
 HELD = [still('Upright', STAND), still('Downcast', also(STAND, **{k: SLUMPED[k] for k in ('cp', 'hp')}, head=(0.0, 26.0))),
         still('Proud', also(STAND, cp=-5.0, head=(0.0, -4.0))),
-        still('Lean left', also(STAND, cr=20.0, cy=0.0, head=(0.0, 2.0))), still('Lean right', also(STAND, cr=-20.0, head=(0.0, 2.0)))]
+        still('Lean left', also(STAND, cr=-20.0, head=(0.0, 2.0))), still('Lean right', also(STAND, cr=20.0, head=(0.0, 2.0)))]
 
 
 def turned_only(c):
