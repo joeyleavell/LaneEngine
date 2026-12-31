@@ -186,7 +186,8 @@ are as with any other.
 - **Collision** asks for the land's own samples with `collision.come_near(level, at, reach)` before its
   queries, so they answer the same in every run. Further out it meets the coarser ones. Something that
   asks far from the camera without it (navigation, a bullet's far end) gets those too.
-- **Plants** are on the finest tiles only, so none is further than about 6 km. There can be any number on
+- **Plants** are on the finest tiles only, so none is further than about 6 km, and with a sample every 4 m about 3 km.
+  A layer's `"woods": [r, g, b]` colors its ground from afar as the trees on it would, so a wood does not end there. There can be any number on
   the land. The editor, which has it whole, stands the first 1,048,576 and says how many it left out.
 - `"cell": 16` in `"landscape"` is the meters of the cells that it is worn in; without it a large land has
   1/2048 of its side, too coarse for valleys.
