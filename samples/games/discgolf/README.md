@@ -1,6 +1,6 @@
 # Disc golf
 
-A course of 18 holes in an oak wood, par 64 and 2.6 km, with a practice range, and the first three holes of one on sea cliffs, with seven discs that fly as real ones do, for one player or up to eight.
+A course of 18 holes in an oak wood, par 64 and 2.6 km, with a practice range, and one of 18 holes on sea cliffs, par 65 and 2.6 km, with seven discs that fly as real ones do, for one player or up to eight.
 
 After a fresh clone, make what is not in the repository (trees, materials, sounds), here in this folder:
 
@@ -43,7 +43,7 @@ After 15 throws at a hole the disc is picked up. These cost one throw each, and 
 - *Water*: from where it crossed the pond's shore.
 - *Over the edge*, on the sea cliffs: the cliff's face and all that lies at its foot are out of bounds too, inside the stakes or not. From the last safe ground it flew over, also when the sea took it.
 - *Brambles*: patches of thorns beside some fairways, that also stop a disc. From beside them.
-- *Mandos*: on holes 3, 6, 8 and 13 a tree with a sign has to be passed on the side its arrow points to. From the drop zone before it, and a basket hit after missing it does not count. A disc that comes back over the line is good again.
+- *Mandos*: on holes 3, 6, 8 and 13 in the wood, and 11 and 18 on the cliffs, a tree with a sign has to be passed on the side its arrow points to. From the drop zone before it, and a basket hit after missing it does not count. A disc that comes back over the line is good again.
 - *Off the land*: again from the same place.
 
 Both maps show the stakes, the brambles and the mandos.
@@ -96,13 +96,30 @@ Escape, Course: the other one. The game closes and starts again there, as a prog
 
 ### Sea Cliffs
 
-45 m over the sea, no trees in the way and a strong wind off the water, into one's face and a little from the right on the first and the third hole, from the right on the second.
+Once around an island, 45 to 70 m over the sea, with few trees and a strong wind from the southwest: behind one along the south coast (4 to 7), across along the east (8 to 10), and against one over the top and the north (11 to 14). Only the 13th and the 15th have no way around the drop.
 
 | Hole | Par | Meters | |
 |---|---|---|---|
 | 1 First Breath | 3 | 109 | Along the edge, and toward it |
 | 2 Cut the Corner | 4 | 195 | Around the cove, or straight across it |
 | 3 Land's End | 3 | 103 | 21 m down the headland |
+| 4 The Long Stair | 4 | 160 | 24 m up out of the bowl, the sea on the right |
+| 5 The Shelf | 3 | 68 | Down to a ledge under the edge: high and soft |
+| 6 Rope and Plank | 4 | 172 | Over a gully with a rope bridge, and up to the top |
+| 7 Three Walls | 3 | 115 | Three stone walls to skip over, the edge on the right |
+| 8 Over the Brow | 4 | 171 | Up to a crest that hides the basket, and down behind it |
+| 9 The Bite | 3 | 98 | 41 m of nothing, or around it on the left |
+| 10 The Long Watch | 5 | 303 | Inland behind the gorse, or straight on along the edge |
+| 11 Into the Teeth | 4 | 172 | Uphill against the wind, to the left of the pine |
+| 12 Chapel Door | 3 | 91 | Through the ruined chapel, or around it |
+| 13 Gannet's Drop | 3 | 78 | 40 m straight down to a shelf over the sea |
+| 14 Bent Pines | 4 | 175 | A lane of pines, out of the wind |
+| 15 The Stack | 3 | 81 | To a rock in the sea: the 43 m over the water are for everyone |
+| 16 The Wind Behind | 4 | 185 | 20 m up with the wind behind, over an old wall |
+| 17 Into Thin Air | 3 | 105 | Off the high top, into the wind |
+| 18 Home Light | 5 | 247 | Left of the pine, around the corner and home to the lighthouse |
+
+A lighthouse stands on the headland by the first tee and the last basket, a ruined chapel on the 12th, a rope bridge over the gully on the 6th, and old stone walls on the 7th, 12th and 16th. All of it is solid; a disc on the rope bridge is played as one on a footbridge is.
 
 ## The discs
 
@@ -163,11 +180,9 @@ lane-out\course\course.exe land cliffs
 python tools/make_scene.py cliffs
 ```
 
-What grows there, the cliffs' shape, and the sea around it are in [tools/course/sites.lane](tools/course/sites.lane) (`dress_cliffs`, `sink_edges`, `pour_sea`); `course make cliffs` also bakes plants and materials that are new.
+What grows there, the cliffs' shape, and the sea around it are in [tools/course/sites.lane](tools/course/sites.lane) (`dress_cliffs`, `sink_edges`, `pour_sea`, and `stack` and `gully`, which its holes ask for); the lighthouse, the chapel, the rope bridge and the walls are in [tools/landmarks.py](tools/landmarks.py); `course make cliffs` also bakes plants and materials that are new.
 
 ## Not there yet
-
-- The sea cliffs have three holes of 18.
 
 - Players are simple figures: they do not walk, and only their arm moves.
 - The menu's own keys are the mouse, the arrows and E; a name can only be typed on a keyboard.
