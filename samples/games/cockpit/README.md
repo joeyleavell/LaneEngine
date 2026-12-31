@@ -84,7 +84,9 @@ The left screen starts on `WAR`: the road with the front, both sides' strength (
 - **Bomb post:** two buildings of the nearest of their posts.
 - **Bomb guns:** two of the guns.
 
-Then land: standing on the paving for two seconds counts it, and brings us 5 strength. The war goes on whether the jet flies or not. R, the number keys and a crash bring back the jet only, and what was destroyed stays so; when the front has reached either end, R begins another war. It is not saved: closing the game ends it.
+Then land: standing on the paving for two seconds counts it, and brings us 5 strength. The war goes on whether the jet flies or not. R, the number keys and a crash bring back the jet only, and what was destroyed stays so; when the front has reached either end, R begins another war, and `NEW` on the `WAR` screen, pressed twice, does at any time.
+
+The war is saved every 15 seconds ([src/kept.lane](src/kept.lane)) in `Saved Games\cockpit\war.txt`, and the next start goes on from there: the front, strengths, convoys, guns, the mission and what was destroyed. The jet begins at its start. The editor neither reads nor writes it, and a war laid out anew starts afresh.
 
 The War component of the scene has where the front starts, both strengths and how often convoys leave. [tools/lay_war.py](tools/lay_war.py) laid out the road, the posts and the airfield; it wants the land's heights, so run it only to lay them out anew or after changing the land's shape, and `tools/make_scene.py` after it.
 
