@@ -301,6 +301,8 @@ def beside(at, yaw, x, y, z):
     return at[0] + x * c + z * s, at[1] + y, at[2] - x * s + z * c
 
 
+if OWN and hasattr(OWN, 'raised'):   # (what stands on boards over the ground there)
+    OWN.raised(spots)
 signs = {}
 if NUMBER:
     add(NAME, -1, components={'course': {'number': NUMBER, 'low': LOW}})
