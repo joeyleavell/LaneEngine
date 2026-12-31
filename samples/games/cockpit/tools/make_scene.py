@@ -21,6 +21,9 @@ MATERIALS = [
     ('Steel', [0.52, 0.53, 0.52], 0.4, 0.0), ('Concrete', [0.40, 0.39, 0.37], 0.9, 0.0),
     ('Asphalt', [0.075, 0.077, 0.080], 0.92, 0.0), ('Rubber', [0.030, 0.030, 0.032], 0.8, 0.0),
     ('Paint', [0.72, 0.72, 0.70], 0.7, 0.0), ('Light white', [0.9, 0.9, 0.85], 0.5, 0.0), ('Light red', [0.6, 0.02, 0.01], 0.5, 0.0)]
+if WAR:
+    MATERIALS += [('Raider', [0.115, 0.165, 0.205], 0.5, 0.0), ('Raider nose', [0.30, 0.32, 0.32], 0.5, 0.0), ('Raider glass', [0.012, 0.014, 0.014], 0.08, 0.0),
+                  ('Raider dark', [0.022, 0.024, 0.026], 0.7, 0.0), ('Raider metal', [0.20, 0.17, 0.14], 0.4, 0.0)]
 GLOWS = {'Light white': [1.0, 0.95, 0.8], 'Light red': [1.0, 0.05, 0.02]}
 M = {name: i for i, (name, *_) in enumerate(MATERIALS)}
 
@@ -263,6 +266,13 @@ else:
         add('War truck', -1, truck, 'Olive', at=(0, -50, 0))
     for _ in range(8):
         add('War gun', -1, gun, 'Olive', at=(0, -50, 0))
+    # src/planes.lane flies these
+    import raider
+    for _ in range(4):
+        e = add('War jet', -1, raider.PARTS['Raider'], 'Raider', at=(0, -90, 0))
+        for name, part in raider.PARTS.items():
+            if name != 'Raider':
+                add(name, e, part, name)
 
 g = Glb()
 gm, nodes, bounds = [], [], []

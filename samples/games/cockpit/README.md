@@ -86,7 +86,9 @@ The left screen starts on `WAR`: the road with the front, both sides' strength (
 
 Then land: standing on the paving for two seconds counts it, and brings us 5 strength. The war goes on whether the jet flies or not. R, the number keys and a crash bring back the jet only, and what was destroyed stays so; when the front has reached either end, R begins another war, and `NEW` on the `WAR` screen, pressed twice, does at any time.
 
-The war is saved every 15 seconds ([src/kept.lane](src/kept.lane)) in `Saved Games\cockpit\war.txt`, and the next start goes on from there: the front, strengths, convoys, guns, the mission and what was destroyed. The jet begins at its start. The editor neither reads nor writes it, and a war laid out anew starts afresh.
+The war is saved every 15 seconds ([src/kept.lane](src/kept.lane)) in `Saved Games\Cockpit\war.txt`, and the next start goes on from there: the front, strengths, convoys, guns, the mission and what was destroyed. The jet begins at its start. The editor neither reads nor writes it, and a war laid out anew starts afresh.
+
+Two pairs of their jets ([src/planes.lane](src/planes.lane)) patrol to and fro across the road, 4.5 and 9 km behind their side of the front, and move with it. They only fly: nobody shoots yet, nothing hits them, and they do not mind you. `tools/raider.py` is their model.
 
 The War component of the scene has where the front starts, both strengths and how often convoys leave. [tools/lay_war.py](tools/lay_war.py) laid out the road, the posts and the airfield; it wants the land's heights, so run it only to lay them out anew or after changing the land's shape, and `tools/make_scene.py` after it.
 
@@ -96,13 +98,15 @@ The War component of the scene has where the front starts, both strengths and ho
 
 The B button on the right controller, Shift, or `LCK` on the page locks the nearest target; each press goes on to the next one farther away, and after the last there is no lock. The locked one has a box on the HUD, or a line from the nose toward it while it is off the glass, with its distance in kilometers (`L`), and a ring on `RDR` and `MAP`. A lock is lost after two seconds without sight of the target.
 
+Jets are red arrowheads that point the way they fly. `AIR` leaves only them on the page and to lock; a locked one's height and how fast you close on it stand in the page's lower corners.
+
 ## The screens
 
 [src/screens.lane](src/screens.lane): three on the dash, each with five buttons over it and five under it. The upper ones choose its page, the lower ones belong to the page. Press them with a finger, or point at one with an empty hand and pull the trigger; the name of the button you are at lights up.
 
 - `ATT`: attitude, heading, speed, height and climb.
 - `MAP`: the land from above, the way the jet points up. `RNG` steps through 2, 4, 8, 16 and 32 km to the outer ring. `TER` paints land as high as the jet red, and land less than 150 m under it amber.
-- `RDR`: what the radar sees, ahead is up. `RNG` steps through 4, 8 and 16 km, `LCK` locks the next target.
+- `RDR`: what the radar sees, ahead is up. `RNG` steps through 4, 8 and 16 km, `LCK` locks the next target, `AIR` leaves only the jets.
 - `ENG`: throttle and engine (the mark is where the afterburner lights), G with the most and least so far (`CLR` clears them), the fuel, how fast it burns and how many minutes that leaves.
 - `WAR`: the front and the missions ([The war](#the-war)).
 
