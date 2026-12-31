@@ -199,7 +199,7 @@ cockpit get stripes. So 64 tiles of 4 m a sample around the origin are as far as
 
 `valley.lterrain` is text a person or an agent can edit: extent, `shape` (seed, hills,
 mountains, cliffs, a level meadow), `layers`, `grasses`, `plants`, `water`, and `ways` (paths, laid again whenever the land is
-shaped). Beside it, `valley.tiles/` holds `x_z.r16` and `x_z.paint` for tiles that were
+shaped; one with a `level` is dead level at that height, for a runway or a yard). Beside it, `valley.tiles/` holds `x_z.r16` and `x_z.paint` for tiles that were
 sculpted or painted by hand, and only for those: land made from numbers costs a kilobyte.
 
 `land.read_heightmap` reads 16-bit gray PNGs and square `.r16`/`.raw` files; `lay_heights` lays
