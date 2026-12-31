@@ -29,6 +29,12 @@ MATERIALS = [('Steel', [0.50, 0.51, 0.52], 0.38, 1.0), ('Yellow band', [0.85, 0.
              ('Fairway plastic', [0.88, 0.22, 0.02], 0.28, 0.0), ('Approach plastic', [0.10, 0.42, 0.16], 0.40, 0.0),
              ('Stable plastic', [0.90, 0.62, 0.03], 0.28, 0.0), ('Heavy plastic', [0.24, 0.05, 0.42], 0.25, 0.0), ('Driver plastic', [0.75, 0.02, 0.22], 0.25, 0.0)]
 MATERIALS += [('Mando orange', [0.90, 0.24, 0.02], 0.5, 0.0)]
+# The discs that are won in a season: name, numbers, shape (rim, height, dome), color (src/look.lane has the same)
+WON = [('Thistle', (3, 3, 0, 2), (0.011, 0.021, 0.0015), (.305, .150, .515)), ('Moth', (3, 6, -1, 0), (0.010, 0.020, 0.0045), (.760, .672, .434)),
+       ('Otter', (5, 5, -4, 0), (0.013, 0.019, 0.003), (.195, .076, .032)), ('Anvil', (5, 3, 0, 5), (0.014, 0.021, 0.001), (.069, .084, .107)),
+       ('Swift', (9, 6, -2, 1), (0.018, 0.0165, 0.0035), (.051, .578, .515)), ('Petrel', (10, 4, 0, 4), (0.020, 0.0165, 0.002), (.009, .054, .188)),
+       ('Kestrel', (13, 6, -1, 2), (0.023, 0.0150, 0.0035), (.617, .076, .021)), ('Falcon', (14, 4, -1, 3), (0.024, 0.0145, 0.002), (.730, .021, .025))]
+MATERIALS += [(name + ' plastic', list(color), 0.28, 0.0) for name, _, _, color in WON]
 # With pictures, which tools/timber.py paints
 FILES = {'Timber': 'assets/timber/Timber.lmat', 'Signs': 'assets/timber/%s.lmat' % SIGNS}
 if CLIFFS:   # and tools/masonry.py
@@ -397,7 +403,8 @@ for name, numbers, shape, material in (
         ('Pebble', (2, 3, 0, 1), (0.010, 0.021, 0.002), 'Putter plastic'), ('Badger', (4, 2, 0, 3), (0.012, 0.020, 0.0015), 'Approach plastic'),
         ('Heron', (5, 5, -1, 1), (0.013, 0.019, 0.003), 'Mid plastic'), ('Willow', (7, 5, -3, 1), (0.016, 0.017, 0.003), 'Fairway plastic'),
         ('Rowan', (7, 5, 0, 2), (0.016, 0.017, 0.0025), 'Stable plastic'), ('Comet', (12, 5, -1, 3), (0.022, 0.0155, 0.003), 'Driver plastic'),
-        ('Boar', (12, 3, 0, 4), (0.022, 0.0160, 0.002), 'Heavy plastic')):
+        ('Boar', (12, 3, 0, 4), (0.022, 0.0160, 0.002), 'Heavy plastic'),
+        *((name, numbers, shape, name + ' plastic') for name, numbers, shape, _ in WON)):
     m = mesh(name, disc(*shape), material)
     for _ in range(8):
         add(name, -1, m, (0, -50, 0), components={'disc': dict(zip(('speed', 'glide', 'turn', 'fade'), numbers))})

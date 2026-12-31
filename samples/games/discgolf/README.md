@@ -22,9 +22,9 @@ or open `DiscGolf.lproject` in the editor and press Play.
 | W, S | Nose down and up |
 | Q | Flat again |
 | E | Backhand or forehand: the disc spins the other way, and everything it does is mirrored |
-| 1 to 7, Up, Down | Another disc |
+| 1 to 8, Up, Down | Another disc: the seven everyone has, in the season those of the bag |
 | Shift (held) | Before a throw: fly along the hole. While another throws: stay where you stand |
-| Tab (held) | The card |
+| Tab (held) | The card; in the season the whole leaderboard |
 | Left, Right | The hole before and after: any hole can be played alone |
 | Right mouse button | Look closer |
 | Space | The guide on and off: how the throw leaves the hand as hard as the arm is drawn (at full power before that), colored by its height from red at the ground over yellow, green and blue. On the course it ends after 24 m (`TOLD` in [src/guide.lane](src/guide.lane)); how far a throw goes and where it bends to is learned on the range, where all of it is drawn, with a ring where the disc comes to rest. Gusts and leaves are not in it |
@@ -35,7 +35,7 @@ or open `DiscGolf.lproject` in the editor and press Play.
 
 On a controller the right stick is the mouse and the right trigger its left button.
 
-The round, the best at each hole, the best round (each course has its own) and the longest throws on the range are kept in `Saved Games\DiscGolf\scores.txt`. In the editor there is no menu and nothing is kept.
+The round, the best at each hole, the best round (each course has its own) and the longest throws on the range are kept in `Saved Games\DiscGolf\scores.txt`. The season has a file of its own beside it. In the editor there is no menu and nothing is kept.
 
 After 15 throws at a hole the disc is picked up. These cost one throw each, and a card says so:
 
@@ -73,6 +73,29 @@ The wind's dial, the guide and the computer's players know the wind as it is now
 ## Computer opponents
 
 Escape, Computer opponents: four who play the round with you, any of them at once. Moss is safe and steady, Juniper throws all out, Reed bends discs around things and Flint has a short arm but putts well. The camera is with them for their turn (Shift stays with oneself). A click while they are at it hurries them. Who played last is there again the next time; on a round one goes on with, their card starts anew. They think with the guide's flight and then their hand shakes a little: how much, and all else that tells them apart, is in `style_of` ([src/rivals.lane](src/rivals.lane)).
+
+## The season
+
+Escape, Tournament season, for one who plays alone: eight events against 23 rivals, points for every place, and a champion. The next season begins after the last event, with rivals whose hands shake less.
+
+| Event | Course | |
+|---|---|---|
+| First Leaves | Oak Wood | Holes 1 to 9 |
+| Oak Wood Open | Oak Wood | A whole round |
+| Edge of the World | Sea Cliffs | All its holes |
+| The Long Way Home | Oak Wood | Holes 10 to 18 |
+| Midsummer Classic | Oak Wood | Two rounds; the best twelve and ties play the second. Half as many points again |
+| Gale Day | Sea Cliffs | 1.8 times the wind |
+| The Old Oak | Oak Wood | Two rounds, a cut, 1.4 times the wind. Half as many points again |
+| The Last Eight | Oak Wood | Match play, hole against hole, three rounds. The player is always one of the eight |
+
+- *The group.* None to three rivals, as one likes, really throw beside the player. All the others are scored by dice, hole by hole as the player goes on: from par, length, wind, their style and their day. The dice come from a seed that is kept, so quitting and coming back changes nothing, and they are set by how those who really threw did, so both kinds play about alike.
+- *The leaderboard.* A short one while playing, with the top, the player's place and who moves up or down; the whole one between the holes and with Tab. A tie for the first place is played off on the last hole.
+- *Discs.* Eight more to win (below), by places and feats. A bag of at most eight, one of them a putter, is packed before a round.
+- *Wear.* A disc slowly gets less stable with throws, and more so with trunks it meets; the numbers, the guide and the flight are all those of the worn disc. A fully worn one took 372 throws. Every event one finishes lets one worn disc be taken new.
+- *Leaving.* What was played is kept after every hole, and it goes on there; a hole that was left before its end is played anew. An event on the other course starts the program again and goes on by itself.
+
+All of it is in `Saved Games\DiscGolf\season.txt`. A file from a newer game, or one that cannot be read to its end, is never written over: then a season can be played, but it is not kept, and the first screen says so. `scores.txt` only gets the best at each hole from a season's round.
 
 ## With others
 
@@ -153,6 +176,19 @@ A lighthouse stands on the headland by the first tee and the last basket, a ruin
 | Comet | 12 / 5 / -1 / 3 | Distance driver: out to the right at full power, and hard back |
 | Boar | 12 / 3 / 0 / 4 | Overstable driver: for the wind and hard left bends |
 
+And these are won in the season:
+
+| Disc | Speed / glide / turn / fade | | Won by |
+|---|---|---|---|
+| Thistle | 3 / 3 / 0 / 2 | A putter that the wind cannot move | Finishing an event |
+| Moth | 3 / 6 / -1 / 0 | Floats, and hardly fades | Five holes in a row, none over par |
+| Otter | 5 / 5 / -4 / 0 | Bends right and stays there | Four birdies in one round |
+| Anvil | 5 / 3 / 0 / 5 | Dives left, whatever you do | A place among the first three |
+| Swift | 9 / 6 / -2 / 1 | Glides a long way for its speed | Making the cut |
+| Petrel | 10 / 4 / 0 / 4 | Goes under the gale | The first eight on Gale Day |
+| Kestrel | 13 / 6 / -1 / 2 | Farther than Comet, if thrown flat | Winning an event |
+| Falcon | 14 / 4 / -1 / 3 | The fastest of all, for a full arm | Winning the season, or an ace |
+
 The numbers are the `Disc` component's: change them in the Inspector in Play and throw again.
 
 ## How it works
@@ -175,7 +211,8 @@ The numbers are the `Disc` component's: change them in the Inspector in Play and
 - [src/putt.lane](src/putt.lane): putting.
 - [src/rivals.lane](src/rivals.lane): the computer's players.
 - [src/golfer.lane](src/golfer.lane): the players as one sees them. The round puts a player from lie to lie; here that becomes somebody who walks there, stands aside for the one who throws, lines up, throws, watches the disc, picks it up and minds how it went (`Mind`, by `Temper`). Each PC works it out for itself, nothing of it is sent, and it never holds a throw up: who is late runs, or is there already if nobody looks. Which motion follows which is the state machine [assets/golfers/golfer.lanim](assets/golfers/golfer.lanim), edited by hand or in the editor.
-- [src/season.lane](src/season.lane): where a tournament season will be. The game asks it already; it does nothing yet.
+- [src/season.lane](src/season.lane): the season. Everything in it is in its `Book`, on the player's PC; the server is only told who plays the next hole in what wind. What comes next follows from the book alone (`proceed`). [src/season_events.lane](src/season_events.lane) is the calendar and the points, [src/season_field.lane](src/season_field.lane) the 19 more rivals and the dice, [src/season_board.lane](src/season_board.lane) who leads, [src/season_discs.lane](src/season_discs.lane) the bag and wear, [src/season_save.lane](src/season_save.lane) the file, [src/season_screens.lane](src/season_screens.lane) the screens.
+- [src/wood.lane](src/wood.lane): the carved wood that the menu, the card and the season's screens are made of. [tools/carve.py](tools/carve.py) paints it (`assets/timber/Board.png`).
 - [src/sky.lane](src/sky.lane): the time of day, the weather and the time of year. The server has what was chosen and when; the wind (`sky_wind`, `sky_veer`), the wet (`wet_now`, `sky_turf`) and a slip (`sky_release`) come from that and the step's number, so they are the same on every PC and in a replay.
 - [src/sky_light.lane](src/sky_light.lane): what is seen of it. Everything goes out from the light the scene has (`make_scene.py`), which is what clear late afternoons look like. The sun's way is `sun_at`, the exposure `ev_at`, and what each weather adds stands in `show_sky`, a number for each of the five.
 - [src/sky_night.lane](src/sky_night.lane): what glows (`glows`, by the material's name) and how much light it gives (`draw_sky`), the trail, rain, rings on ponds and fireflies ([assets/effects](assets/effects)). [tools/night.py](tools/night.py) makes the stars and the lamps. [src/sky_sound.lane](src/sky_sound.lane): rain, thunder, crickets and an owl.
@@ -183,7 +220,7 @@ The numbers are the `Disc` component's: change them in the Inspector in Play and
 - [src/courses.lane](src/courses.lane): the courses and the way from one to the other (`Wish.scene` in [eng/game/lobby.lane](../../../eng/game/lobby.lane)). A scene with a `Course` component is by the sea.
 - [assets/recipes/sfx.lane](assets/recipes/sfx.lane): the sounds.
 
-For tools, `--command` (and the editor's `game_command`) takes `hole 1`, `disc 4`, `aim -3 2` (degrees to the right and up) `throw 80 10` (percent of power, degrees of hyzer), `wait 5` (seconds) and `pick 2` (a line of the menu). Each waits for the one before, and a throw for one's turn. At once: `time 5` (1 morning to 5 night), `clock 1` (the hours go by), `weather 4` (1 clear, 2 breezy, 3 fog, 4 rain, 5 storm, 6 changing) and `autumn 3` (1 summer to 3 autumn).
+For tools, `--command` (and the editor's `game_command`) takes `hole 1`, `disc 4`, `aim -3 2` (degrees to the right and up) `throw 80 10` (percent of power, degrees of hyzer), `wait 5` (seconds), `pick 2` (a line of the menu) and `season 0` (the season's first screen; other numbers press its buttons, see [src/season_screens.lane](src/season_screens.lane)). Each waits for the one before, and a throw for one's turn. At once: `time 5` (1 morning to 5 night), `clock 1` (the hours go by), `weather 4` (1 clear, 2 breezy, 3 fog, 4 rain, 5 storm, 6 changing) and `autumn 3` (1 summer to 3 autumn).
 
 ## The land
 
