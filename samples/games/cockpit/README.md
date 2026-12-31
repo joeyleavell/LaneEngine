@@ -47,6 +47,14 @@ A red guard opens first; closed again, it puts its switch back. A start sets all
 - **Once:** the gear's pump and locks, tires at touchdown, a bomb let go and where it hits, a radar lock, the switches and buttons, fuel under a fifth, a crash. The gear's pump also runs, softer, while the tank is filled.
 - **Warnings**, the most pressing one at a time: rising whoops when the path meets the land within 3.5 seconds (not with the gear down), a fast warble from 20 degrees angle of attack, two slow notes when sinking low and slow with the wheels up.
 
+## The radio and the music
+
+[src/radio.lane](src/radio.lane) says when who speaks. `M`, or `RDO` on the `WAR` screen, is your call, about what it can only be about then: on the runway a clearance to take off, on a mission the bearing to its target and the nearest enemy jet in turn, near the field a clearance to land, else the way home. Unasked come the tower (off the ground, gear down on the way in, a wave-off with the gear up, a crash), Overlord (a mission's orders, its end, posts won and lost, an enemy jet within 14 km, little fuel) and, in a scenario, the other jet. One line sounds at a time, the music steps back for it, and without power the radio is dead.
+
+The lines are in [voices/lines.txt](voices/lines.txt). [tools/make_voices.py](tools/make_voices.py) has them said on this PC by invented voices, puts them on the air ([tools/radio.py](tools/radio.py): a narrow band, pressed flat, noise, the key's clicks) and packs them into `assets/voice`. **They are for private use:** the voice model, Higgs Audio v3, is licensed for research and non-commercial use only. A game that is sold needs them made anew with another.
+
+The score is one piece in four layers that play in step ([tools/score](tools/score/main.lane) writes it: `lane build --target score`, then `lane-out\score\score.exe assets\music`, half a minute). [src/music.lane](src/music.lane) brings them up and down: calm on the ground, the drive in the air, drums and brass near the front, an enemy jet or the target, the horns' tune after a takeoff, in battle and when a mission is done. `MUS` on the `ENG` screen turns it off and on.
+
 ## The HUD
 
 [src/glass.lane](src/glass.lane): a glass on the dash whose picture is infinitely far away (`render.surface`), so the horizon line lies on the horizon and the circle with wings, the flight path marker, on the spot the jet flies to, wherever the head is. The small cross is the nose. Rungs are 5 degrees apart, dashed under the horizon. The marker is crossed out when the path is outside the glass.
@@ -94,7 +102,7 @@ The War component of the scene has where the front starts, both strengths and ho
 
 ## Two players
 
-Two can fly, a jet each: the one who hosts in gray, the one who joins in sand. The `DUO` page is behind the `WAR` button: press it twice.
+Two can fly, a jet each, in the paint they picked ([The liveries](#the-liveries)). The `DUO` page is behind the `WAR` button: press it twice.
 
 - `HOST` opens your game to other PCs, then `LINK` puts the link for your friend on the clipboard. Over the internet your router has to pass UDP port 27960 on to your PC. `PC` opens it on this PC only.
 - `JOIN` takes the link your friend sent from the clipboard. `LEAVE` goes back to your own game.
@@ -119,7 +127,7 @@ The races and the pair strike are only in the scene with the war. The HUD says h
 
 How it works ([src/wing.lane](src/wing.lane), [src/duo.lane](src/duo.lane)): each PC flies its own jet and sends where it is, 24 bytes a step, so flying never waits for the network. The server passes that on and has the war, the hits and the scenarios. The other jet is shown where it must be by now, from its speed and its turn. The two cannot collide.
 
-The host's war is the one both fly in, and the one that is saved. For tools: `--command "fly FINGERTIP"`, `--command "page 0 5"`.
+The host's war is the one both fly in, and the one that is saved. For tools: `--command "fly FINGERTIP"`, `--command "page 0 5"`, `--command "paint KITES"`.
 
 ## The radar
 
@@ -136,10 +144,26 @@ Jets are red arrowheads that point the way they fly. `AIR` leaves only them on t
 - `ATT`: attitude, heading, speed, height and climb.
 - `MAP`: the land from above, the way the jet points up. `RNG` steps through 2, 4, 8, 16 and 32 km to the outer ring. `TER` paints land as high as the jet red, and land less than 150 m under it amber.
 - `RDR`: what the radar sees, ahead is up. `RNG` steps through 4, 8 and 16 km, `LCK` locks the next target, `AIR` leaves only the jets.
-- `ENG`: throttle and engine (the mark is where the afterburner lights), G with the most and least so far (`CLR` clears them), the fuel, how fast it burns and how many minutes that leaves.
+- `ENG`: throttle and engine (the mark is where the afterburner lights), G with the most and least so far (`CLR` clears them), the fuel, how fast it burns and how many minutes that leaves. `PNT` opens the jet's paint.
 - `WAR`: the front and the missions ([The war](#the-war)). Pressed again it is `DUO`: a second player and the scenarios ([Two players](#two-players)).
 
 The map's picture is made once, from the land as it is when the game starts. The screens are redrawn in turn, one a frame.
+
+## The liveries
+
+`PNT` on the `ENG` page shows the jet's paint: a picture, its name and its squadron. `PREV` and `NEXT` step through the twelve and paint the jet at once, `BACK` goes back to `ENG`. The one picked is kept in `Saved Games\Cockpit\jet.txt` and is there at the next start; the editor neither reads nor writes it. Two players see each other's. Until a player has picked one, the host has `GRANITE` and the second player, or a robot, `DUNE` (`HARBOR` if the other has that).
+
+[src/liveries.lane](src/liveries.lane): a livery is a number, from 0. `dress(c, w, root, livery)` puts one on any jet of the scene, from `pose`; each jet has its own. The squadrons and marks are made up, and new ones should be too.
+
+They are painted by [tools/make_liveries.py](tools/make_liveries.py) (Blender again, about two minutes for all) into `assets/liveries`, one picture of 2048 x 2048 each. [tools/schemes.py](tools/schemes.py) has the schemes, each a function of where a point is on the jet in metres, so a stripe or an edge of camouflage goes on from the wing to the hull. [tools/paint.py](tools/paint.py) lays the model's painted parts out on the picture when `make_cockpit.py` runs, whatever their shape. After a change to the jet's outside, run all three:
+
+```
+python tools\make_cockpit.py
+python tools\make_liveries.py
+python tools\make_scene.py
+```
+
+For a new one: a line at the end of `tools/livery_names.py`, its function in `schemes.py`, and its name and the count in `src/liveries.lane`. `make_liveries.py --draft DIR NAME` paints only that one, with a large picture of it from four sides. All of them are loaded at the start (about 6 MB each on the graphics card), so that changing one does not make the picture wait.
 
 ## How the seat works
 
@@ -162,6 +186,6 @@ The second overwrites changes made to the scene in the editor. The places of the
 
 [Alps.lterrain](Alps.lterrain): the "Alpine peaks" landscape over 16 x 16 tiles with a sample every 4 m, with the ground and trees of the "Alpine forest" place. Trees stand further apart and are larger than in a land to walk in, so that one land holds them all (at most a million plants). The first start shapes the land, which takes about half a minute; later ones read it from `.cache`. It is loaded whole, and past its edge is only haze.
 
-[Wide Alps.lterrain](Wide%20Alps.lterrain) is of the same kind over 64 x 64 tiles, 65 x 65 km, with higher mountains, gullies in their steep faces (the "Crags" slider), a layered rock on them and slabs of it that stand out (the plants "outcrops", which face downhill), of which only the part around the jet is in memory ([Large lands](../../../eng/terrain/README.md#large-lands)). Its first start takes about 3 minutes and 1.4 GB in `.cache`, later ones seconds. The war's road, yards and runway are its `ways`.
+[Wide Alps.lterrain](Wide%20Alps.lterrain) is of the same kind over 64 x 64 tiles, 65 x 65 km, with higher mountains, gullies in their steep faces (the "Crags" slider), a layered rock on them and slabs of it that stand out (the plants "outcrops", which face downhill), of which only the part around the jet is in memory ([Large lands](../../../eng/terrain/README.md#large-lands)). Its first start takes about 3 minutes and 1.4 GB in `.cache`, later ones seconds. The war's road, yards and runway are its `ways`. Around the asphalt they mow the grass; the rough field beyond has weeds and scrub (the plants `field_weeds` and `field_scrub`, from `assets/plants`) and no trees.
 
 Agents fly it without a headset: `play_step`'s `headset` and `eye` ([tools/mcp](../../../tools/mcp/README.md#playing-the-game)). From the resting eyes the stick's grip is at `[0, -0.53, -0.36]`, and the throttle's at `[-0.33, -0.53, -0.10 - 0.22 * throttle]`.
