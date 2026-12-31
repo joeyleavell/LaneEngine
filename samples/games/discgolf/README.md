@@ -218,7 +218,8 @@ The numbers are the `Disc` component's: change them in the Inspector in Play and
 - [src/sky_light.lane](src/sky_light.lane): what is seen of it. Everything goes out from the light the scene has (`make_scene.py`), which is what clear late afternoons look like. The sun's way is `sun_at`, the exposure `ev_at`, and what each weather adds stands in `show_sky`, a number for each of the five.
 - [src/sky_night.lane](src/sky_night.lane): what glows (`glows`, by the material's name) and how much light it gives (`draw_sky`), the trail, rain, rings on ponds and fireflies ([assets/effects](assets/effects)). [tools/night.py](tools/night.py) makes the stars and the lamps. [src/sky_sound.lane](src/sky_sound.lane): rain, thunder, crickets and an owl.
 - [src/course_map.lane](src/course_map.lane): the map of the whole course.
-- [src/courses.lane](src/courses.lane): the courses and the way from one to the other (`Wish.scene` in [eng/game/lobby.lane](../../../eng/game/lobby.lane)). A scene with a `Course` component is by the sea.
+- [src/courses.lane](src/courses.lane): the courses and the way from one to the other (`Wish.scene` in [eng/game/lobby.lane](../../../eng/game/lobby.lane)); one is in the menu when it is `ready`. A scene's `Course` component says which it is.
+- [src/places.lane](src/places.lane): what a course does its own way: ground, air, what a disc bounces off, what moves. Each has a file, `src/at_canyon.lane` and so on, with `tools/course/site_canyon.lane` for its land, `tools/canyon_holes.txt` for its holes and `tools/at_canyon.py` for what stands on it.
 - [assets/recipes/sfx.lane](assets/recipes/sfx.lane): the sounds.
 
 For tools, `--command` (and the editor's `game_command`) takes `hole 1`, `disc 4`, `aim -3 2` (degrees to the right and up) `throw 80 10` (percent of power, degrees of hyzer), `wait 5` (seconds), `pick 2` (a line of the menu) and `season 0` (the season's first screen; other numbers press its buttons, see [src/season_screens.lane](src/season_screens.lane)). Each waits for the one before, and a throw for one's turn. At once: `time 5` (1 morning to 5 night), `clock 1` (the hours go by), `weather 4` (1 clear, 2 breezy, 3 fog, 4 rain, 5 storm, 6 changing) and `autumn 3` (1 summer to 3 autumn).
@@ -252,6 +253,8 @@ python tools/make_scene.py cliffs
 ```
 
 [tools/golfer_bodies.py](tools/golfer_bodies.py) makes the bodies and their clothes (`LOOKS` says who wears what), [tools/golfer_moves.py](tools/golfer_moves.py) the motions, each from a few poses set by hand. Without `bodies` only the motions are written (`assets/golfers/moves.glb`), and then the scenes can stay as they are.
+
+In a course's holes file `thing NAME x,z yaw` and `span NAME x,z x,z ...` ask for something built there: `put` in `tools/at_*.py` gets them, with the ground's heights, in `spots`.
 
 ## Not there yet
 

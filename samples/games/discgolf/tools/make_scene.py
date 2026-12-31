@@ -1,10 +1,11 @@
 """Writes the course's models (assets/models/course.glb), its boards and signs (assets/timber) and scene (scenes/course.lscene), from
 tools/holes.txt, and tools/spots.txt and scenes/light.lscene, which tools/course made. Running it again overwrites
-changes made to them in the editor. With `cliffs` it is the course by the sea, whose files are named so.
+changes made to them in the editor. With `cliffs`, `canyon`, `snow`, `bayou`, `castle` or `moon` it is that course, whose
+files are named so; what the last five have of their own is in tools/at_canyon.py and so on.
 
     python samples/games/discgolf/tools/make_scene.py [cliffs]
 """
-import json, math, os, sys, zlib
+import importlib, json, math, os, sys, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GAME = os.path.dirname(HERE)
@@ -18,10 +19,15 @@ import masonry
 import night
 import timber
 
-CLIFFS = sys.argv[1:2] == ['cliffs']
-SEA = {'number': 1, 'low': 14.0}   # as tools/course/sites.lane has it: lower over the sea is out of bounds
-FROM = 'cliffs_' if CLIFFS else ''
-KEY, SIGNS = ('cliffs', 'Cliff signs') if CLIFFS else ('course', 'Signs')
+ALL = ['woods', 'cliffs', 'canyon', 'snow', 'bayou', 'castle', 'moon']   # numbered as in src/courses.lane
+SITE = (sys.argv[1:2] or ['woods'])[0]
+NUMBER = ALL.index(SITE)
+CLIFFS, OWN = SITE == 'cliffs', importlib.import_module('at_' + SITE) if NUMBER > 1 else None
+# (the lowest ground to play on, as tools/course/sites.lane has it)
+NAME, LOW = (OWN.NAME, OWN.LOW) if OWN else ('Sea Cliffs', 14.0)
+FROM = SITE + '_' if NUMBER else ''
+KEY, SIGNS = [('course', 'Signs'), ('cliffs', 'Cliff signs'), (SITE, SITE.capitalize() + ' signs')][min(NUMBER, 2)]
+STONE = CLIFFS or OWN and OWN.MASONRY
 MATERIALS = [('Steel', [0.50, 0.51, 0.52], 0.38, 1.0), ('Yellow band', [0.85, 0.52, 0.03], 0.45, 0.0),
              ('Turf mat', [0.022, 0.030, 0.024], 0.95, 0.0),
              ('White', [0.8, 0.8, 0.78], 0.6, 0.0), ('Red', [0.70, 0.05, 0.04], 0.45, 0.0),
@@ -37,9 +43,12 @@ WON = [('Thistle', (3, 3, 0, 2), (0.011, 0.021, 0.0015), (.305, .150, .515)), ('
 MATERIALS += [(name + ' plastic', list(color), 0.28, 0.0) for name, _, _, color in WON]
 # With pictures, which tools/timber.py paints
 FILES = {'Timber': 'assets/timber/Timber.lmat', 'Signs': 'assets/timber/%s.lmat' % SIGNS}
-if CLIFFS:   # and tools/masonry.py
+if STONE:   # and tools/masonry.py
     MATERIALS += masonry.PLAIN
     FILES.update((n, 'assets/timber/%s.lmat' % n) for n in masonry.MADE)
+if OWN:
+    MATERIALS += OWN.MATERIALS
+    FILES.update(OWN.FILES)
 MATERIALS += [(n, [1.0, 1.0, 1.0], 1.0, 0.0) for n in FILES]
 MATERIALS += night.MATERIALS
 M = {m[0]: i for i, m in enumerate(MATERIALS)}
@@ -256,7 +265,7 @@ for line in open(os.path.join(HERE, FROM + 'spots.txt')):
     else:
         spots.setdefault((what, int(n)), []).append(at)
 # number: (par, wind, name, corners of another way)
-plan = {} if CLIFFS else {0: (3, 1.0, 'Practice range', [])}
+plan = {} if NUMBER else {0: (3, 1.0, 'Practice range', [])}
 bounds_of = {0: 0.0}
 wide_of = {0: 34.0}
 mando_side = {}
@@ -293,8 +302,8 @@ def beside(at, yaw, x, y, z):
 
 
 signs = {}
-if CLIFFS:
-    add('Sea Cliffs', -1, components={'course': SEA})
+if NUMBER:
+    add(NAME, -1, components={'course': {'number': NUMBER, 'low': LOW}})
 
 
 def furnish(hole, tee, yaw, name, par, ways):
@@ -410,6 +419,8 @@ for name, numbers, shape, material in (
         add(name, -1, m, (0, -50, 0), components={'disc': dict(zip(('speed', 'glide', 'turn', 'fade'), numbers))})
 
 landmarks.put(add, mesh, KEY, spots, block, beside, spun)
+if OWN:
+    OWN.put(add, mesh, spots, block, beside, spun, {'box': box, 'lathe': lathe, 'tube': tube, 'ring': ring})
 night.put(add, mesh, lathe)
 
 g = Glb()
@@ -430,15 +441,17 @@ g.write(os.path.join(GAME, 'assets', 'models', KEY + '.glb'), {
                   for n, c, r, m in MATERIALS]})
 where = os.path.join(GAME, 'assets', 'timber')
 os.makedirs(where, exist_ok=True)
-land = os.path.join(GAME, 'Cliffs.lterrain' if CLIFFS else 'Course.lterrain')
+land = os.path.join(GAME, SITE.capitalize() + '.lterrain' if NUMBER else 'Course.lterrain')
 painted, asked = os.path.join(where, FROM + 'signs.txt'), repr((signs, timber.pond_lines(land), open(timber.__file__).read()))
 if not os.path.exists(painted) or open(painted).read() != str(zlib.crc32(asked.encode())):
     # (10 seconds: only when a hole or the painter changed)
     timber.paint_wood(where)
     timber.paint_signs(where, SIGNS, signs, timber.pond_lines(land))
     open(painted, 'w', newline='\n').write(str(zlib.crc32(asked.encode())))
-if CLIFFS:
+if STONE:
     masonry.paint(where)
+if OWN:
+    OWN.paint(where)
 env = json.load(open(os.path.join(GAME, 'scenes', FROM + 'light.lscene'), encoding='utf-8'))['environment']
 # The light and the air, over what the land's own scene has: a late afternoon. (Degrees: from 0
 # north over 90 east; up over the horizon.)
@@ -451,10 +464,10 @@ env.update({
     'air_mie': 1.8, 'air_distance': 1.4,
     # A thin haze that the sun shines through between the trees, thinner up the hills. Its beams
     # reach fog_distance; past that it is as at that distance
-    'fog_density': 0.0024, 'fog_height': 40.0, 'fog_falloff': 0.02, 'fog_distance': 110.0,
+    'fog_density': 0.0013, 'fog_height': 40.0, 'fog_falloff': 0.02, 'fog_distance': 110.0,
     'fog_anisotropy': 0.6,
     # And mist in the hollows, on the ponds and along the stream
-    'mist': True, 'mist_amount': 0.55, 'mist_level': 7.0, 'mist_softness': 0.85,
+    'mist': True, 'mist_amount': 0.22, 'mist_level': 7.0, 'mist_softness': 0.85,
     'mist_patches': 0.75, 'mist_patch_size': 420.0,
     # What the sunlit ground and leaves give to the shade beside them (High and Ultra)
     'diffuse_gi': 'screen',
@@ -470,6 +483,8 @@ if CLIFFS:
         'fog_density': 0.0005, 'fog_height': 0.0, 'mist': False,
         'shadow_distance': 200.0,
     })
+if OWN:
+    OWN.light(env)
 # (the players have files of their own: their rows come after all others)
 people = golfers.put(add, 1 + len(FILES), len(MATERIALS), len(meshes))
 text = json.dumps({'version': 1, 'environment': env}, indent=2)[:-2]
