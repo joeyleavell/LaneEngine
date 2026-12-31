@@ -17,7 +17,7 @@ SIDE, T, N = 65536, 256, 1024
 CELL = SIDE // N
 STEP = 50.0              # of the road's points in the game
 POSTS = 8
-GRASS, GRAVEL = 3, 7     # layers of the land without trees
+GRASS, GRAVEL, FIELD = 3, 7, 10     # layers of the land without trees; the last is the airfield's meadow
 
 
 def read(path):
@@ -144,7 +144,12 @@ print('airfield at', ox, oz, 'turned', turn, 'y %.1f' % level, 'ground within %.
 s, c = math.sin(math.radians(turn)), math.cos(math.radians(turn))
 def on(x, z): return ox + x * c + z * s, oz - x * s + z * c
 level = round(level, 1)
-ways = [{'width': PAD_WIDE, 'bank': 90.0, 'layer': GRASS, 'level': level, 'points': [on(PAD_AT, OVER), on(PAD_AT, -LONG - OVER)]}]
+def strip(wide, bank, layer, x, z0, z1): return {'width': wide, 'bank': bank, 'layer': layer, 'level': level, 'points': [on(x, z0), on(x, z1)]}
+# The rough field, mown grass beside the asphalt, and gravel under it, where nothing grows (make_scene.py's
+# 'Runway' lies on it)
+ways = [strip(PAD_WIDE, 90.0, FIELD, PAD_AT, OVER, -LONG - OVER),
+        strip(112.0, 8.0, GRASS, 0, 60, -LONG - 60), strip(150.0, 8.0, GRASS, -100, -190, -460),
+        strip(51.0, 1.0, GRAVEL, 0, 3, -LONG - 3), strip(130.0, 1.0, GRAVEL, -86, -227, -423)]
 
 gate = min((on(-215, -325), on(110, -325)), key=lambda p: math.dist(p, TO))   # where the road leaves it
 way = even(smooth(even(find_way(gate, TO), 50.0), 5), 420.0)
