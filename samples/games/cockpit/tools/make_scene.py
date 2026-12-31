@@ -1,11 +1,12 @@
-"""Writes Cockpit's meshes (assets/cockpit.glb) and scene (scenes/cockpit.lscene). Running it again
-overwrites changes made in the editor.
+"""Writes Cockpit's two scenes with their meshes: scenes/cockpit.lscene with assets/cockpit.glb, and the war's,
+scenes/wide.lscene with assets/war.glb, where lay_war.py says. Running it again overwrites changes made in
+the editor.
 
     python samples/games/cockpit/tools/make_scene.py
 
 In metres, y up, -z ahead. The jet's own origin is on the cockpit's floor under the pilot's eyes.
 """
-import json, math, os, sys
+import json, math, os, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GAME = os.path.dirname(HERE)
@@ -13,6 +14,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(GAME)))
 sys.path.insert(0, os.path.join(ROOT, 'tools', 'assetc'))
 from make_test_glbs import Glb
 
+WAR = json.load(open(os.path.join(HERE, 'war.json'))) if 'war' in sys.argv[1:] else None
+SCENE, MESHES, LAND = ('wide', 'war', 'Wide Alps') if WAR else ('cockpit', 'cockpit', 'Alps')
 MATERIALS = [
     ('Olive', [0.10, 0.12, 0.06], 0.7, 0.0), ('Sand', [0.42, 0.36, 0.25], 0.9, 0.0),
     ('Steel', [0.52, 0.53, 0.52], 0.4, 0.0), ('Concrete', [0.40, 0.39, 0.37], 0.9, 0.0),
@@ -158,7 +161,7 @@ bomb = join(spun([(-1.12, 0.02), (-0.95, 0.07), (-0.6, 0.125), (-0.2, 0.137), (0
 for _ in range(6):
     add('Bomb', -1, bomb, 'Olive', at=(0, -50, 0))
 
-# What there is to bomb: four sites on the road up the valley, their ground levelled in Alps.tiles
+# What there is to bomb
 truck = join(box(-1.25, 0.9, -1.6, 1.25, 1.2, 4.2), solid((-1.2, -3.6, 1.2, -1.7, 0.7), (-1.1, -3.0, 1.1, -1.7, 2.7)), box(-1.25, 1.2, -1.4, 1.25, 3.1, 4.2),
              *[box(s * 1.1 - 0.2, 0.0, z - 0.5, s * 1.1 + 0.2, 1.0, z + 0.5) for s in (-1, 1) for z in (-2.7, 1.6, 3.2)])
 tanks = join(*[spun([(0.0, 6.0), (8.0, 6.0), (9.2, 0.6)], 20, 1, (x, 0, z)) for x, z in ((-8, -7), (8, -7), (0, 8))])
@@ -167,7 +170,8 @@ radar = join(box(-4, 0, -4, 4, 3.2, 4), spun([(3.2, 1.1), (9.0, 0.8)], 10, 1), m
 arch = [(k / 14 * math.pi) for k in range(15)]
 hangar = flat([[(15 * math.cos(a), 11 * math.sin(a), -19), (15 * math.cos(b), 11 * math.sin(b), -19), (15 * math.cos(b), 11 * math.sin(b), 19), (15 * math.cos(a), 11 * math.sin(a), 19)][::-1]
                for a, b in zip(arch, arch[1:])] + [[(15 * math.cos(a), 11 * math.sin(a), z) for a in (arch if z > 0 else arch[::-1])] for z in (-19, 19)])
-for name, part, material, at, turn, radius in (
+# four sites on the road up the valley, their ground levelled in Alps.tiles
+for name, part, material, at, turn, radius in () if WAR else (
         ('Truck', truck, 'Olive', (-1762, 90.04, 5615), 20, 18), ('Truck', truck, 'Olive', (-1748, 90.04, 5596), 35, 18),
         ('Truck', truck, 'Olive', (-1735, 90.04, 5578), 10, 18), ('Fuel tanks', tanks, 'Steel', (-1600, 109.8, 4640), 0, 32),
         ('Store', store, 'Sand', (-1565, 109.8, 4590), 70, 28), ('Radar', radar, 'Steel', (-1300, 133.79, 3740), 200, 24),
@@ -178,6 +182,8 @@ for name, part, material, at, turn, radius in (
 # The airfield, on a plain south of the targets: along -z from its start, x to the right
 LONG, HALF = 1342.0, 22.5
 FIELD, YAW = (1330.0, 338.0, 608.0), math.radians(125.0)
+if WAR:
+    FIELD, YAW = WAR['field'], math.radians(WAR['turn'])
 
 
 def turned(a): return [0, round(math.sin(a / 2), 6), 0, round(math.cos(a / 2), 6)]
@@ -203,7 +209,8 @@ def one_end(number):
     return m + [(s * 6.0, -280.0, s * 13.0, -325.0) for s in (-1, 1)]                                    # where to aim
 
 
-marks = one_end('23') + [(-x0, -LONG - z0, -x1, -LONG - z1) for x0, z0, x1, z1 in one_end('05')]
+ends = ('20', '02') if WAR else ('23', '05')
+marks = one_end(ends[0]) + [(-x0, -LONG - z0, -x1, -LONG - z1) for x0, z0, x1, z1 in one_end(ends[1])]
 marks += [(-0.5, -80.0 - k * 50, 0.5, -110.0 - k * 50) for k in range(24)] + [(s * 21.2, -4, s * 22.0, -LONG + 4) for s in (-1, 1)]
 rubber = [(s * (2.2 + k * 1.1), z0, s * (2.9 + k * 1.1), z1) for s in (-1, 1) for k, (a, b) in enumerate(((250, 520), (290, 610), (270, 440)))
           for z0, z1 in ((-a, -b), (-LONG + a, -LONG + b))]
@@ -223,7 +230,39 @@ place('Runway start', None, None, 0, -40, y=1.68, components={'start': {'speed':
 down = add('Approach start', -1, at=on_field(0, 1.7 + 1900 * math.tan(math.radians(3.8)), -LONG + 300 - 1900), components={'start': {'speed': 84.0, 'throttle': 0.14, 'fuel': 0.25}})
 half, dip = (YAW + math.pi) / 2, math.radians(-3.8) / 2
 entities[down]['rotation'] = [round(v, 6) for v in (math.cos(half) * math.sin(dip), math.sin(half) * math.cos(dip), -math.sin(half) * math.sin(dip), math.cos(half) * math.cos(dip))]
-add('Valley start', -1, at=(-2300, 900, 7400), components={'start': {'speed': 200.0, 'throttle': 0.6, 'fuel': 0.7}})
+if not WAR:
+    add('Valley start', -1, at=(-2300, 900, 7400), components={'start': {'speed': 200.0, 'throttle': 0.6, 'fuel': 0.7}})
+else:
+    # On the way to the front, along the road from the first post to the second
+    p, q = (WAR['posts'][k]['at'] for k in (1, 2))
+    aloft = add('Valley start', -1, at=(p[0], 1700, p[1]), components={'start': {'speed': 200.0, 'throttle': 0.6, 'fuel': 0.8}})
+    entities[aloft]['rotation'] = turned(math.atan2(p[0] - q[0], p[1] - q[1]))
+
+    add('War', -1, components={'war': {}})
+    for k, post in enumerate(WAR['posts']):
+        yaw, (px, pz) = math.radians(post['turn']), post['at']
+        def there(x, z): return (round(px + x * math.cos(yaw) + z * math.sin(yaw), 3), post['y'], round(pz - x * math.sin(yaw) + z * math.cos(yaw), 3))
+        add(post['name'], -1, at=there(0, 0), components={'post': {'along': post['along'] / 1000}})
+        if k == 0:
+            continue
+        built = [('Store', store, 'Sand', -40, -32, 90, 28), ('Fuel tanks', tanks, 'Steel', 38, -36, 0, 32)]
+        built += [('Radar', radar, 'Steel', 44, 42, 20, 24)] if k % 2 else [('Hangar', hangar, 'Concrete', 36, 40, 0, 30)]
+        built += [('Hangar', hangar, 'Concrete', -42, 40, 0, 30)] if k == len(WAR['posts']) - 1 else []
+        for name, part, material, x, z, turn, radius in built:
+            e = add(name, -1, part, material, there(x, z), components={'target': {'radius': radius}})
+            entities[e]['rotation'] = turned(yaw + math.radians(turn))
+    deck = join(box(-5.5, -1.2, -48, 5.5, 0, 48), *[box(s * 5.5 - 0.2, 0, -48, s * 5.5 + 0.2, 1.1, 48) for s in (-1, 1)],
+                *[box(-4.5, -9, z - 1.2, 4.5, -1.2, z + 1.2) for z in (-24, 0, 24)])
+    for b in WAR['bridges']:
+        e = add('Bridge', -1, deck, 'Concrete', (b['at'][0], b['y'], b['at'][1]))
+        entities[e]['rotation'] = turned(math.radians(b['turn']))
+    # src/war.lane drives these: lorries on the road, and guns on their own tracks (their barrels to -z)
+    gun = join(solid((-1.5, -3.2, 1.5, 3.2, 0.5), (-1.7, -3.6, 1.7, 3.4, 1.5)), box(-1.75, 0, -3.0, -1.1, 1.0, 3.0), box(1.1, 0, -3.0, 1.75, 1.0, 3.0),
+               solid((-1.4, -0.6, 1.4, 3.0, 1.5), (-1.2, -0.2, 1.2, 2.8, 2.9)), box(-0.14, 2.1, -6.2, 0.14, 2.4, -0.4), box(-0.24, 2.0, -6.8, 0.24, 2.5, -6.2))
+    for _ in range(30):
+        add('War truck', -1, truck, 'Olive', at=(0, -50, 0))
+    for _ in range(8):
+        add('War gun', -1, gun, 'Olive', at=(0, -50, 0))
 
 g = Glb()
 gm, nodes, bounds = [], [], []
@@ -236,12 +275,12 @@ for name, (pos, nrm, idx), material in meshes:
     lo, hi = [min(p[i] for p in pos) for i in range(3)], [max(p[i] for p in pos) for i in range(3)]
     mid = [(a + b) / 2 for a, b in zip(lo, hi)]
     bounds.append([round(c, 4) for c in mid] + [round(max(math.dist(p, mid) for p in pos), 4)])
-g.write(os.path.join(GAME, 'assets', 'cockpit.glb'), {
+g.write(os.path.join(GAME, 'assets', MESHES + '.glb'), {
     'scene': 0, 'scenes': [{'nodes': list(range(len(nodes)))}], 'nodes': nodes, 'meshes': gm,
     'materials': [{'name': n, 'pbrMetallicRoughness': {'baseColorFactor': [*c, 1.0], 'roughnessFactor': r, 'metallicFactor': m}}
                   for n, c, r, m in MATERIALS]})
 env = json.load(open(os.path.join(ROOT, 'samples', 'outdoor', 'scenes', 'outdoor.lscene'), encoding='utf-8'))['environment']
-env.update({'terrain': 'Alps.lterrain', 'ground_color': [0.20, 0.25, 0.17], 'shadow_distance': 600.0, 'ev100': 13.6, 'clouds': [
+env.update({'terrain': LAND + '.lterrain', 'ground_color': [0.20, 0.25, 0.17], 'shadow_distance': 600.0, 'ev100': 13.6, 'clouds': [
     {'kind': 'cumulus', 'coverage': 0.33, 'density': 1.0, 'base': 2600.0, 'thickness': 1100.0, 'size': 0.6, 'detail': 1.0, 'wind': 8.0, 'wind_from': 250.0},
     {'kind': 'cirrus', 'coverage': 0.35, 'density': 1.0, 'base': 8800.0, 'thickness': 500.0, 'size': 1.0, 'detail': 1.0, 'wind': 30.0, 'wind_from': 250.0}]})
 model_meshes = sorted(m for part in MODEL.values() for m in part)
@@ -250,7 +289,7 @@ for e in entities:
         e['mesh'] = len(meshes) + e['mesh'][1]
 text = json.dumps({'version': 1, 'environment': env}, indent=2)[:-2]
 for key, table in (
-        ('assets', [{'kind': 'file', 'path': 'assets/cockpit.glb', 'bounds': [0, 0, 0, 30]},
+        ('assets', [{'kind': 'file', 'path': 'assets/%s.glb' % MESHES, 'bounds': [0, 0, 0, 30]},
                     {'kind': 'file', 'path': 'assets/jet.glb', 'bounds': [0, 0, 0, 10]}]),
         ('materials', [{'name': n, 'base_color': [*c, 1.0], 'roughness': r, 'metallic': m, 'model': 0, 'model_material': i,
                         **({'emissive': GLOWS[n], 'emissive_intensity': 250000.0} if n in GLOWS else {})}
@@ -261,6 +300,8 @@ for key, table in (
         ('meshes', [{'asset': 0, 'asset_mesh': i, 'bounds': b} for i, b in enumerate(bounds)] +
                    [{'asset': 1, 'asset_mesh': i, 'bounds': b} for i, _, b in model_meshes]), ('entities', entities)):
     text += ',\n  "%s": [\n    ' % key + ',\n    '.join(json.dumps(r) for r in table) + '\n  ]'
-with open(os.path.join(GAME, 'scenes', 'cockpit.lscene'), 'w', encoding='utf-8', newline='\n') as f:
+with open(os.path.join(GAME, 'scenes', SCENE + '.lscene'), 'w', encoding='utf-8', newline='\n') as f:
     f.write(text + '\n}\n')
-print(len(entities), 'entities,', len(meshes), 'meshes')
+print(SCENE + ':', len(entities), 'entities,', len(meshes), 'meshes')
+if not WAR:
+    subprocess.check_call([sys.executable, os.path.abspath(__file__), 'war'])
