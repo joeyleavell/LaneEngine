@@ -119,7 +119,7 @@ The races and the pair strike are only in the scene with the war. The HUD says h
 
 How it works ([src/wing.lane](src/wing.lane), [src/duo.lane](src/duo.lane)): each PC flies its own jet and sends where it is, 24 bytes a step, so flying never waits for the network. The server passes that on and has the war, the hits and the scenarios. The other jet is shown where it must be by now, from its speed and its turn. The two cannot collide.
 
-The host's war is the one both fly in, and the one that is saved. For tools: `--command "fly FINGERTIP"`, `--command "page 0 5"`.
+The host's war is the one both fly in, and the one that is saved. For tools: `--command "fly FINGERTIP"`, `--command "page 0 5"`, `--command "paint KITES"`.
 
 ## The radar
 
