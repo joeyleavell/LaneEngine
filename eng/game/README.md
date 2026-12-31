@@ -150,6 +150,7 @@ A host may lend a game a [`Lobby`](lobby.lane) (`Support.lobby`; the player does
 | `.host` | Others may join this game at `link`; with `network` from other PCs too. Only when a person chose it |
 | `.join`, `.leave` | To the game at `link`, and back. One's own game stands still meanwhile and goes on where it was |
 | `.copy`, `.paste` | The link to the clipboard, and from it: anything else there is refused and not shown |
+| `.scene` | The program ends and starts again with `scene` (`set_lobby_scene`), for a game with several: a world is made for one. In someone else's game it joins that one again there |
 
 `name` is who plays here, `typed` the letters typed since the game set `typed_size` to 0 (for asking a name), `why` what did not work. [Disc golf's menu.lane](../../samples/games/discgolf/src/menu.lane) uses all of it.
 
