@@ -6,7 +6,7 @@ Up olive terraces from a warm bay to a ruined hill fort, through its gate, over 
 |---|---|---|---|
 | 1 Salt Terrace | 3 | 92 | Along the lowest terrace, the bay on the left |
 | 2 Olive Steps | 4 | 182 | Bends right and climbs 12 m over three old walls |
-| 3 The Long Wall | 3 | 88 | Up beside the fort's outer wall: it takes nothing from a disc that brushes it |
+| 3 The Long Wall | 3 | 88 | Up beside the fort's outer wall, which sends a disc back clean |
 | 4 Goat Road | 4 | 162 | Around the hill's shoulder between stone pines |
 | 5 The Gatehouse | 4 | 157 | Up to the fort and through its gate, 5.6 m wide and 6.8 high; or through the fallen wall on the right, which is longer |
 | 6 High or Low | 3 | 93 | From the bastion across the lower court to the upper: over the wall between them, or through its arch |
@@ -20,7 +20,7 @@ Up olive terraces from a warm bay to a ruined hill fort, through its gate, over 
 | 14 Sailors' Chapel | 3 | 80 | Uphill to a basket inside a ruined chapel |
 | 15 Smugglers' Drop | 3 | 114 | 24 m down to the shore |
 | 16 The Strand | 4 | 157 | Along the beach, where the sand holds what lands in it |
-| 17 The Temple | 3 | 75 | Between columns, 4.4 m from one to the next |
+| 17 The Temple | 3 | 75 | Between columns, with a little over 3 m from one to the next |
 | 18 Evening Bell | 5 | 252 | Right of the mando, around the corner and home to the bell wall |
 
 ## What plays differently
