@@ -11,7 +11,8 @@ import json, math, os, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 GAME = os.path.dirname(HERE)
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(GAME)))
-sys.path.insert(0, os.path.join(ROOT, 'tools', 'assetc'))
+sys.path[:0] = [os.path.join(ROOT, 'tools', 'assetc'), HERE]
+from livery_names import LIVERIES
 from make_test_glbs import Glb
 
 WAR = json.load(open(os.path.join(HERE, 'war.json'))) if 'war' in sys.argv[1:] else None
@@ -300,13 +301,16 @@ for e in entities:
 text = json.dumps({'version': 1, 'environment': env}, indent=2)[:-2]
 for key, table in (
         ('assets', [{'kind': 'file', 'path': 'assets/%s.glb' % MESHES, 'bounds': [0, 0, 0, 30]},
-                    {'kind': 'file', 'path': 'assets/jet.glb', 'bounds': [0, 0, 0, 10]}]),
+                    {'kind': 'file', 'path': 'assets/jet.glb', 'bounds': [0, 0, 0, 10]}] +
+                   [{'kind': 'material', 'path': 'assets/liveries/%s.lmat' % n, 'bounds': [0, 0, 0, 0]} for n, *_ in LIVERIES]),
         ('materials', [{'name': n, 'base_color': [*c, 1.0], 'roughness': r, 'metallic': m, 'model': 0, 'model_material': i,
                         **({'emissive': GLOWS[n], 'emissive_intensity': 250000.0} if n in GLOWS else {})}
                        for i, (n, c, r, m) in enumerate(MATERIALS)] + [
                        {'name': 'Jet ' + m['name'].lower(), 'base_color': m['pbrMetallicRoughness'].get('baseColorFactor', [1, 1, 1, 1]),
                         'roughness': m['pbrMetallicRoughness'].get('roughnessFactor', 1.0), 'metallic': m['pbrMetallicRoughness'].get('metallicFactor', 1.0),
-                        'model': 1, 'model_material': i} for i, m in enumerate(MODEL_MATERIALS)]),
+                        'model': 1, 'model_material': i} for i, m in enumerate(MODEL_MATERIALS)] + [
+                       # (src/liveries.lane finds them by these names)
+                       {'name': 'Livery %d' % (i + 1), 'base_color': [1, 1, 1, 1], 'roughness': 0.5, 'metallic': 0.0, 'asset': 2 + i} for i in range(len(LIVERIES))]),
         ('meshes', [{'asset': 0, 'asset_mesh': i, 'bounds': b} for i, b in enumerate(bounds)] +
                    [{'asset': 1, 'asset_mesh': i, 'bounds': b} for i, _, b in model_meshes]), ('entities', entities)):
     text += ',\n  "%s": [\n    ' % key + ',\n    '.join(json.dumps(r) for r in table) + '\n  ]'

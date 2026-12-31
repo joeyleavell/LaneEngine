@@ -107,10 +107,26 @@ Jets are red arrowheads that point the way they fly. `AIR` leaves only them on t
 - `ATT`: attitude, heading, speed, height and climb.
 - `MAP`: the land from above, the way the jet points up. `RNG` steps through 2, 4, 8, 16 and 32 km to the outer ring. `TER` paints land as high as the jet red, and land less than 150 m under it amber.
 - `RDR`: what the radar sees, ahead is up. `RNG` steps through 4, 8 and 16 km, `LCK` locks the next target, `AIR` leaves only the jets.
-- `ENG`: throttle and engine (the mark is where the afterburner lights), G with the most and least so far (`CLR` clears them), the fuel, how fast it burns and how many minutes that leaves.
+- `ENG`: throttle and engine (the mark is where the afterburner lights), G with the most and least so far (`CLR` clears them), the fuel, how fast it burns and how many minutes that leaves. `PNT` opens the jet's paint.
 - `WAR`: the front and the missions ([The war](#the-war)).
 
 The map's picture is made once, from the land as it is when the game starts. The screens are redrawn in turn, one a frame.
+
+## The liveries
+
+`PNT` on the `ENG` page shows the jet's paint: a picture, its name and its squadron. `PREV` and `NEXT` step through the twelve and paint the jet at once, `BACK` goes back to `ENG`. The one picked is kept in `Saved Games\Cockpit\jet.txt` and is there at the next start; the editor neither reads nor writes it.
+
+[src/liveries.lane](src/liveries.lane): a livery is a number, from 0. `dress(c, w, root, livery)` puts one on any jet of the scene, from `pose`; each jet has its own. The squadrons and marks are made up, and new ones should be too.
+
+They are painted by [tools/make_liveries.py](tools/make_liveries.py) (Blender again, about two minutes for all) into `assets/liveries`, one picture of 2048 x 2048 each. [tools/schemes.py](tools/schemes.py) has the schemes, each a function of where a point is on the jet in metres, so a stripe or an edge of camouflage goes on from the wing to the hull. [tools/paint.py](tools/paint.py) lays the model's painted parts out on the picture when `make_cockpit.py` runs, whatever their shape. After a change to the jet's outside, run all three:
+
+```
+python tools\make_cockpit.py
+python tools\make_liveries.py
+python tools\make_scene.py
+```
+
+For a new one: a line at the end of `tools/livery_names.py`, its function in `schemes.py`, and its name and the count in `src/liveries.lane`. `make_liveries.py --draft DIR NAME` paints only that one, with a large picture of it from four sides. All of them are loaded at the start (about 6 MB each on the graphics card), so that changing one does not make the picture wait.
 
 ## How the seat works
 

@@ -31,6 +31,7 @@ except ImportError:
 
 import bmesh
 import numpy as np
+import paint
 from mathutils import Matrix, Vector
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -760,6 +761,7 @@ for o in list(SCENE.collection.objects):
         bpy.data.objects.remove(o)
         continue
     groups.setdefault((o['part'], o['mat']), []).append(o)
+paint.lay_out([o for (part, mat), objects in groups.items() if part == 'Hull' and mat in paint.PAINTED for o in objects])
 total = 0
 for (part, mat), objects in groups.items():
     for o in objects:
