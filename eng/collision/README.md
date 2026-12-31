@@ -76,6 +76,9 @@ same tests as if each had been added, at every lane count. A hit's `prim` then h
 `GROUND`: use `is_ground`, `owner_of` and `triangle_of`, not the level's arrays. The ground may
 change between queries; there is nothing to build again.
 
+**Large lands.** A terrain that is read as one goes has its own samples only near the camera.
+`come_near(level, at, reach)` before a query brings them there (it does nothing on other terrains).
+
 **Trunks** (`trunks.lane`). `Ground.trunks` adds the trees that stand on it ([eng.plants](../plants/README.md)): each
 trunk a prism of six sides, worked out from its 16-byte plant when a query passes near, found by
 tile, then cluster, then plant. A hit has the bit `TRUNK` beside `GROUND`: `is_trunk` tells, `plant_of` says

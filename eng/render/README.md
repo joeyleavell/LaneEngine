@@ -502,7 +502,7 @@ turns and shifts its material by chance, which hides the repetition, and lays it
 suits its slope: cliffs cost no more than meadows, without triplanar sampling.
 
 **Distance.** Where a pixel covers more than about a third of a sample, it takes the far map: five
-levels of 768 x 768 around the camera with the blended color and roughness, filled in strips as
+levels (up to seven on a land over 20 km) of 768 x 768 around the camera with the blended color and roughness, filled in strips as
 the camera moves. Drawn all from the far map the ground is cheaper still, but blurred near the
 camera; drawn all from the materials it costs about
 the same, with two of them a pixel where a pixel covers many samples. The default uses both.
