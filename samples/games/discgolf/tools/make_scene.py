@@ -14,6 +14,7 @@ from make_test_glbs import Glb
 import random
 import golfers
 import landmarks
+import night
 import timber
 
 CLIFFS = sys.argv[1:2] == ['cliffs']
@@ -33,6 +34,7 @@ MATERIALS += [('Mando orange', [0.90, 0.24, 0.02], 0.5, 0.0)]
 # With pictures, which tools/timber.py paints
 FILES = {'Timber': 'assets/timber/Timber.lmat', 'Signs': 'assets/timber/%s.lmat' % SIGNS}
 MATERIALS += [(n, [1.0, 1.0, 1.0], 1.0, 0.0) for n in FILES]
+MATERIALS += night.MATERIALS
 M = {m[0]: i for i, m in enumerate(MATERIALS)}
 
 
@@ -401,6 +403,7 @@ for name, numbers, shape, material in (
 
 golfers.put(add, mesh, SHIRTS)
 landmarks.put(add, mesh, KEY, spots)
+night.put(add, mesh, lathe)
 
 g = Glb()
 gm, nodes, bounds = [], [], []
