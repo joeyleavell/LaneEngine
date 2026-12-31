@@ -645,7 +645,7 @@ and 0.34 for the leaves themselves). A picture comes in before its leaves go, fr
 the same trees drawn with leaves for as long as can be, they cover within 5% as much. Near the change they are within 6% as bright;
 farther off maples are up to 21% brighter, and pines in a low sun up to 28% darker.
 
-`Quality.plant_picture_mb` is the room for them (Low 32 MB, else 64): the lowest plants get coarser ones first, and at 0,
+`Quality.plant_picture_mb` is the room for them (Low 32 MB, else 128): the lowest plants get coarser ones first, and at 0,
 or where they do not fit, there are none and far plants are leaves and then hulls. Colors change without making them anew.
 
 **The shade under woods** (`canopy.lane`, `shaders/canopy`): the sun's shadow maps end at `Lighting.shadow_distance`. Beyond,
