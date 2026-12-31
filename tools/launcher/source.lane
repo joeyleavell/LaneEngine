@@ -1,0 +1,265 @@
+// Where the store's files are read from: a folder, or an https address with an invite code
+// (tools/store/worker answers there). WinHTTP checks the certificate; what is in a file is checked
+// by its hash, by whoever reads it.
+import std.mem;
+import std.str;
+import eng.assetdb;
+import eng.project;
+
+@link("winhttp") extern "C" fn WinHttpOpen(
+    agent: *const u16,
+    access: u32,
+    proxy: *const u16,
+    bypass: *const u16,
+    flags: u32,
+) -> u64;
+@link("winhttp") extern "C" fn WinHttpConnect(
+    session: u64,
+    server: *const u16,
+    port: u32,
+    reserved: u32,
+) -> u64;
+@link("winhttp") extern "C" fn WinHttpOpenRequest(
+    connection: u64,
+    verb: *const u16,
+    object: *const u16,
+    version: *const u16,
+    referrer: *const u16,
+    accept: *void,
+    flags: u32,
+) -> u64;
+@link("winhttp") extern "C" fn WinHttpSetOption(
+    handle: u64,
+    option: u32,
+    value: *const u32,
+    size: u32,
+) -> i32;
+@link("winhttp") extern "C" fn WinHttpSetTimeouts(
+    handle: u64,
+    resolve: i32,
+    connect: i32,
+    send: i32,
+    receive: i32,
+) -> i32;
+@link("winhttp") extern "C" fn WinHttpSendRequest(
+    request: u64,
+    headers: *const u16,
+    headers_len: u32,
+    body: *void,
+    body_len: u32,
+    total: u32,
+    context: u64,
+) -> i32;
+@link("winhttp") extern "C" fn WinHttpReceiveResponse(request: u64, reserved: *void) -> i32;
+@link("winhttp") extern "C" fn WinHttpQueryHeaders(
+    request: u64,
+    what: u32,
+    name: *const u16,
+    value: *u32,
+    size: *u32,
+    index: *u32,
+) -> i32;
+@link("winhttp") extern "C" fn WinHttpReadData(
+    request: u64,
+    buffer: *u8,
+    bytes: u32,
+    read: *u32,
+) -> i32;
+@link("winhttp") extern "C" fn WinHttpCloseHandle(handle: u64) -> i32;
+
+const AUTOMATIC_PROXY: u32 = 4;
+const SECURE: u32 = 0x00800000;
+const REDIRECT_POLICY: u32 = 88;
+const STATUS_AS_NUMBER: u32 = 19 | 0x20000000;
+
+struct Source
+{
+    folder: []const u8,
+    web: bool,
+    secure: bool,
+    base: []const u8,   // the address's path, without a '/' at its end
+    code: []const u8,
+    session: u64,
+    connection: u64,
+}
+
+// A file being read, from either.
+struct Reader
+{
+    file: u64,
+    request: u64,
+}
+
+enum Answer : u8 { ok, unreachable, refused, missing }
+
+fn is_web(s: []const u8) -> bool
+{
+    return str.starts_with(s, "https://") || str.starts_with(s, "http://");
+}
+
+// What a code is made of; nothing else may go into a request's headers.
+fn good_code(s: []const u8) -> bool
+{
+    if (len(s) < 16 || len(s) > 100) { return false; }
+    for (i in 0..len(s))
+    {
+        let c = s[i];
+        if (!(str.is_digit(c) || c == '-' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Host, port, path and whether it is https; false when it is no address to use. Without https the
+// code could be read on the way: only for this PC.
+fn read_address(s: []const u8) -> ([]const u8, u32, []const u8, bool, bool)
+{
+    let secure = str.starts_with(s, "https://");
+    var rest = s[select(secure, u64(8), u64(7))..len(s)];
+    var path: []const u8 = "";
+    let (slash, has_path) = str.find_byte(rest, '/');
+    if (has_path)
+    {
+        path = rest[slash..len(rest)];
+        rest = rest[0..slash];
+        while (len(path) > 0 && path[len(path) - 1] == '/') { path = path[0..len(path) - 1]; }
+    }
+    var port: u64 = select(secure, u64(443), u64(80));
+    let (colon, has_port) = str.find_byte(rest, ':');
+    if (has_port)
+    {
+        let (v, ok) = str.parse_uint(rest[colon + 1..len(rest)]);
+        if (!ok || v == 0 || v > 65535) { return ("", 0, "", false, false); }
+        port = v;
+        rest = rest[0..colon];
+    }
+    let ok = len(rest) > 0 && len(s) < 300 && (secure || str.equal(rest, "127.0.0.1"));
+    return (rest, trunc(u32, port), path, secure, ok);
+}
+
+test "a store's address is https, but for this PC"
+{
+    let (host, port, path, secure, ok) = read_address("https://games.example.dev/a/");
+    expect(ok && secure && port == 443);
+    expect(str.equal(host, "games.example.dev") && str.equal(path, "/a"));
+    let (_, near, _, _, here) = read_address("http://127.0.0.1:8080");
+    expect(here && near == 8080);
+    let (_, _, _, _, far) = read_address("http://games.example.dev");
+    expect(!far);
+    let (_, _, _, _, fooled) = read_address("http://127.0.0.1.example.dev");
+    expect(!fooled);
+    expect(good_code("a1b2c3-d4e5f6-000000")
+        && !good_code("a1b2c3-d4e5f6\r\nHost: x")
+        && !good_code(""));
+}
+
+fn open_source(arena: *mem.Arena, at: []const u8, code: []const u8) -> (Source, bool)
+{
+    var s = Source{
+        folder = at,
+        web = is_web(at),
+        secure = false,
+        base = "",
+        code = code,
+        session = 0,
+        connection = 0,
+    };
+    if (!s.web) { return (s, len(at) > 0); }
+    let (host, port, path, secure, ok) = read_address(at);
+    if (!ok) { return (s, false); }
+    s.base = path;
+    s.secure = secure;
+    var agent: [520]u16 = undefined;
+    var server: [520]u16 = undefined;
+    if (!assetdb.wide("LaneGames", &agent) || !assetdb.wide(host, &server)) { return (s, false); }
+    s.session = WinHttpOpen(&agent[0], AUTOMATIC_PROXY, null, null, 0);
+    if (s.session == 0) { return (s, false); }
+    WinHttpSetTimeouts(s.session, 10000, 10000, 20000, 20000);
+    s.connection = WinHttpConnect(s.session, &server[0], port, 0);
+    return (s, s.connection != 0);
+}
+
+fn close_source(s: *const Source)
+{
+    if (s.connection != 0) { WinHttpCloseHandle(s.connection); }
+    if (s.session != 0) { WinHttpCloseHandle(s.session); }
+}
+
+fn open_local(path: []const u8) -> Reader
+{
+    return { file = open_file(path, GENERIC_READ, SHARE_READ, OPEN_EXISTING), request = 0 };
+}
+
+// `rel` of the store, with '/'. Close the reader whatever the answer.
+fn open_reader(s: *const Source, rel: []const u8) -> (Reader, Answer)
+{
+    if (!s.web)
+    {
+        var full: [520]u8 = undefined;
+        let r = open_local(full[0..project.absolute_in(s.folder, rel, full[..])]);
+        return (r, select(r.file != NO_FILE, Answer.ok, Answer.unreachable));
+    }
+    var r = Reader{ file = NO_FILE, request = 0 };
+    var text: [520]u8 = undefined;
+    var object: [520]u16 = undefined;
+    var verb: [520]u16 = undefined;
+    var headers: [520]u16 = undefined;
+    var b = str.Builder{ buf = text[..], .. };
+    str.append(&b, f"{s.base}/{rel}");
+    if (!assetdb.wide(str.text(&b), &object) || !assetdb.wide("GET", &verb))
+    {
+        return (r, .unreachable);
+    }
+    r.request = WinHttpOpenRequest(
+        s.connection,
+        &verb[0],
+        &object[0],
+        null,
+        null,
+        null,
+        select(s.secure, SECURE, u32(0)),
+    );
+    if (r.request == 0) { return (r, .unreachable); }
+    var never: u32 = 0;   // a redirect would take the code elsewhere
+    WinHttpSetOption(r.request, REDIRECT_POLICY, &never, 4);
+    str.clear(&b);
+    str.append(&b, f"Authorization: Bearer {s.code}");
+    let size = trunc(u32, len(str.text(&b)));
+    if (!good_code(s.code) || !assetdb.wide(str.text(&b), &headers)) { return (r, .refused); }
+    if (WinHttpSendRequest(r.request, &headers[0], size, null, 0, 0, 0) == 0
+        || WinHttpReceiveResponse(r.request, null) == 0)
+    {
+        return (r, .unreachable);
+    }
+    var status: u32 = 0;
+    var bytes: u32 = 4;
+    if (WinHttpQueryHeaders(r.request, STATUS_AS_NUMBER, null, &status, &bytes, null) == 0)
+    {
+        return (r, .unreachable);
+    }
+    if (status == 200) { return (r, .ok); }
+    if (status == 401) { return (r, .refused); }
+    return (r, select(status == 404, Answer.missing, Answer.unreachable));
+}
+
+// The next bytes; 0 at the end. False when they cannot be read.
+fn read_some(r: *const Reader, out: []u8) -> (u32, bool)
+{
+    var n: u32 = 0;
+    let room = trunc(u32, len(out));
+    if (r.request != 0)
+    {
+        let ok = WinHttpReadData(r.request, &out[0], room, &n) != 0;
+        return (n, ok);
+    }
+    let ok = ReadFile(r.file, &out[0], room, &n, null) != 0;
+    return (n, ok);
+}
+
+fn close_reader(r: *const Reader)
+{
+    if (r.request != 0) { WinHttpCloseHandle(r.request); }
+    if (r.file != NO_FILE) { CloseHandle(r.file); }
+}

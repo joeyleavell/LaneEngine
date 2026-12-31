@@ -1,0 +1,183 @@
+// What the launcher needs of Windows: files copied and hashed a piece at a time, and programs.
+import std.cpu;
+import eng.assetdb;
+
+const GENERIC_READ: u32 = 0x80000000;
+const GENERIC_WRITE: u32 = 0x40000000;
+const SHARE_READ: u32 = 1;
+const CREATE_ALWAYS: u32 = 2;
+const OPEN_EXISTING: u32 = 3;
+const NORMAL: u32 = 0x80;
+const NO_FILE: u64 = 0xFFFFFFFFFFFFFFFF;
+const SHA256: u64 = 0x41;    // Windows' ready-made algorithm handle
+const PIECE: u32 = 1 << 20;
+const WIDE_CAP: u32 = 520;   // as assetdb.wide takes
+
+@link("kernel32") extern "C" fn CreateFileW(
+    name: *const u16,
+    access: u32,
+    share: u32,
+    security: *void,
+    disposition: u32,
+    flags: u32,
+    template: u64,
+) -> u64;
+@link("kernel32") extern "C" fn ReadFile(
+    file: u64,
+    buffer: *u8,
+    bytes: u32,
+    read: *u32,
+    overlapped: *void,
+) -> i32;
+@link("kernel32") extern "C" fn WriteFile(
+    file: u64,
+    buffer: *const u8,
+    bytes: u32,
+    written: *u32,
+    overlapped: *void,
+) -> i32;
+@link("kernel32") extern "C" fn GetFileSizeEx(file: u64, size: *u64) -> i32;
+@link("kernel32") extern "C" fn DeleteFileW(name: *const u16) -> i32;
+@link("kernel32") extern "C" fn CloseHandle(h: u64) -> i32;
+@link("kernel32") extern "C" fn WaitForSingleObject(h: u64, ms: u32) -> u32;
+@link("kernel32") extern "C" fn CreateProcessW(
+    app: *const u16,
+    cmd: *u16,
+    process_attrs: *void,
+    thread_attrs: *void,
+    inherit: i32,
+    flags: u32,
+    env: *void,
+    dir: *const u16,
+    startup: *u8,
+    info: *u64,
+) -> i32;
+@link("bcrypt") extern "C" fn BCryptCreateHash(
+    alg: u64,
+    hash: *u64,
+    object: *u8,
+    object_size: u32,
+    secret: *const u8,
+    secret_size: u32,
+    flags: u32,
+) -> i32;
+@link("bcrypt") extern "C" fn BCryptHashData(
+    hash: u64,
+    input: *const u8,
+    size: u32,
+    flags: u32,
+) -> i32;
+@link("bcrypt") extern "C" fn BCryptFinishHash(hash: u64, out: *u8, size: u32, flags: u32) -> i32;
+@link("bcrypt") extern "C" fn BCryptDestroyHash(hash: u64) -> i32;
+
+fn open_file(path: []const u8, access: u32, share: u32, how: u32) -> u64
+{
+    var w: [WIDE_CAP]u16 = undefined;
+    if (len(path) == 0 || !assetdb.wide(path, &w)) { return NO_FILE; }
+    return CreateFileW(&w[0], access, share, null, how, NORMAL, 0);
+}
+
+// The file's size; false when there is none.
+fn size_of_file(path: []const u8) -> (u64, bool)
+{
+    let f = open_file(path, GENERIC_READ, SHARE_READ, OPEN_EXISTING);
+    if (f == NO_FILE) { return (0, false); }
+    defer CloseHandle(f);
+    var size: u64 = 0;
+    let ok = GetFileSizeEx(f, &size) != 0;
+    return (size, ok);
+}
+
+// Whether a program is running from this file, or something else holds it.
+fn is_held(path: []const u8) -> bool
+{
+    let f = open_file(path, GENERIC_WRITE, 0, OPEN_EXISTING);
+    if (f == NO_FILE) { return true; }
+    CloseHandle(f);
+    return false;
+}
+
+fn delete_file(path: []const u8) -> bool
+{
+    var w: [WIDE_CAP]u16 = undefined;
+    return len(path) > 0 && assetdb.wide(path, &w) && DeleteFileW(&w[0]) != 0;
+}
+
+// Reads all there is, a piece at a time through `piece`, and writes it to `to` when that is not
+// "". Its SHA-256, in hexadecimal, goes to `sha`. `done` counts the bytes as they pass; `stop`
+// set by another thread ends it. False: it could not all be read and written.
+fn pass(
+    r: *const Reader,
+    to: []const u8,
+    piece: []u8,
+    sha: *[64]u8,
+    done: *u64,
+    stop: *const u32,
+) -> bool
+{
+    var out = NO_FILE;
+    if (len(to) > 0)
+    {
+        out = open_file(to, GENERIC_WRITE, 0, CREATE_ALWAYS);
+        if (out == NO_FILE) { return false; }
+    }
+    defer if (out != NO_FILE) { CloseHandle(out); }
+    var hash: u64 = 0;
+    if (BCryptCreateHash(SHA256, &hash, null, 0, null, 0, 0) != 0) { return false; }
+    defer BCryptDestroyHash(hash);
+    while (true)
+    {
+        if (cpu.atomic_load(stop, .relaxed) != 0) { return false; }
+        let (n, ok) = read_some(r, piece);
+        if (!ok) { return false; }
+        if (n == 0) { break; }
+        if (BCryptHashData(hash, &piece[0], n, 0) != 0) { return false; }
+        if (out != NO_FILE)
+        {
+            var written: u32 = 0;
+            if (WriteFile(out, &piece[0], n, &written, null) == 0 || written != n) { return false; }
+        }
+        cpu.atomic_add(done, u64(n), .relaxed);
+    }
+    var raw: [32]u8 = undefined;
+    if (BCryptFinishHash(hash, &raw[0], 32, 0) != 0) { return false; }
+    let digits: []const u8 = "0123456789abcdef";
+    for (i in 0..u64(32))
+    {
+        sha[i * 2] = digits[u64(raw[i] >> 4)];
+        sha[i * 2 + 1] = digits[u64(raw[i] & 15)];
+    }
+    return true;
+}
+
+// Starts a program in its folder. Its process, to ask is_running about; 0 when it did not start.
+fn start_program(exe: []const u8, dir: []const u8) -> u64
+{
+    var app: [WIDE_CAP]u16 = undefined;
+    var cmd: [WIDE_CAP]u16 = undefined;
+    var on: [WIDE_CAP]u16 = undefined;
+    var quoted: [600]u8 = undefined;
+    if (len(exe) == 0 || len(exe) > 500) { return 0; }
+    quoted[0] = '"';
+    for (i in 0..len(exe)) { quoted[i + 1] = exe[i]; }
+    quoted[len(exe) + 1] = '"';
+    if (!assetdb.wide(exe, &app)
+        || !assetdb.wide(quoted[0..len(exe) + 2], &cmd)
+        || !assetdb.wide(dir, &on))
+    {
+        return 0;
+    }
+    var startup: [104]u8 = undefined;   // STARTUPINFOW, its size first
+    for (i in 0..u64(104)) { startup[i] = 0; }
+    startup[0] = 104;
+    var info: [3]u64 = [0, 0, 0];       // process, thread, their ids
+    if (CreateProcessW(&app[0], &cmd[0], null, null, 0, 0, null, &on[0], &startup[0], &info[0])
+        == 0)
+    {
+        return 0;
+    }
+    CloseHandle(info[1]);
+    return info[0];
+}
+
+fn is_running(process: u64) -> bool { return WaitForSingleObject(process, 0) != 0; }
