@@ -233,12 +233,12 @@ entities[down]['rotation'] = [round(v, 6) for v in (math.cos(half) * math.sin(di
 if not WAR:
     add('Valley start', -1, at=(-2300, 900, 7400), components={'start': {'speed': 200.0, 'throttle': 0.6, 'fuel': 0.7}})
 else:
-    # On the way to the front, along the road from the first post to the second
-    p, q = (WAR['posts'][k]['at'] for k in (1, 2))
-    aloft = add('Valley start', -1, at=(p[0], 1700, p[1]), components={'start': {'speed': 200.0, 'throttle': 0.6, 'fuel': 0.8}})
+    # Where the valley bends south to the front, looking down it
+    p, q = (9000.0, 6600.0), WAR['posts'][3]['at']
+    aloft = add('Valley start', -1, at=(p[0], 1200, p[1]), components={'start': {'speed': 200.0, 'throttle': 0.6, 'fuel': 0.8}})
     entities[aloft]['rotation'] = turned(math.atan2(p[0] - q[0], p[1] - q[1]))
 
-    add('War', -1, components={'war': {}})
+    add('War', -1, components={'war': {'front': 11.0}})
     for k, post in enumerate(WAR['posts']):
         yaw, (px, pz) = math.radians(post['turn']), post['at']
         def there(x, z): return (round(px + x * math.cos(yaw) + z * math.sin(yaw), 3), post['y'], round(pz - x * math.sin(yaw) + z * math.cos(yaw), 3))

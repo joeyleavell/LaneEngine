@@ -72,7 +72,7 @@ Four sites stand along the road up the valley: trucks, fuel tanks and a store, a
 
 ## The war
 
-`lane-out\cockpit\cockpit.exe Cockpit.lproject --scene scenes\wide.lscene --vr` flies in it: [src/war.lane](src/war.lane), on the 65 x 65 km land ([The land](#the-land) says what its first start takes). Two sides hold a road of 37 km down a valley. The airfield is at its north end, and seven posts stand along it, each a yard with a store, fuel tanks, and a radar or a hangar. The road up to the front is ours, from there on it is theirs.
+`lane-out\cockpit\cockpit.exe Cockpit.lproject --scene scenes\wide.lscene --vr` flies in it: [src/war.lane](src/war.lane), on the 65 x 65 km land ([The land](#the-land) says what its first start takes). Two sides hold a road of 33 km that follows a river down from the airfield, round a bend and south along a wide valley between high mountains. Seven posts stand along it, each a yard with a store, fuel tanks, and a radar or a hangar. Smoke stands over the front, and a strip without trees along the road shows it from the air. The road up to the front is ours, from there on it is theirs.
 
 - **Strength**, 0 to 100 each, is what the two sides have at the front. Fighting uses it up, and the more so the stronger the other is. The stronger side pushes, at most 8 m/s, slowly within 400 m of a post. A post that the front goes past changes hands.
 - **Convoys** of five lorries bring 13 strength from the second post behind each side's front, at 14 m/s. When three lorries of one are gone, the rest turn back. A post with buildings gone sends the next one later.
@@ -86,7 +86,7 @@ The left screen starts on `WAR`: the road with the front, both sides' strength (
 
 Then land: standing on the paving for two seconds counts it, and brings us 5 strength. The war goes on whether the jet flies or not. R, the number keys and a crash bring back the jet only, and what was destroyed stays so; when the front has reached either end, R begins another war. It is not saved: closing the game ends it.
 
-The War component of the scene has where the front starts, both strengths and how often convoys leave. [tools/lay_war.py](tools/lay_war.py) laid out the road, the posts and the airfield; it wants the land's heights, so run it only to lay them out anew, and `tools/make_scene.py` after it.
+The War component of the scene has where the front starts, both strengths and how often convoys leave. [tools/lay_war.py](tools/lay_war.py) laid out the road, the posts and the airfield; it wants the land's heights, so run it only to lay them out anew or after changing the land's shape, and `tools/make_scene.py` after it.
 
 ## The radar
 
@@ -127,6 +127,6 @@ The second overwrites changes made to the scene in the editor. The places of the
 
 [Alps.lterrain](Alps.lterrain): the "Alpine peaks" landscape over 16 x 16 tiles with a sample every 4 m, with the ground and trees of the "Alpine forest" place. Trees stand further apart and are larger than in a land to walk in, so that one land holds them all (at most a million plants). The first start shapes the land, which takes about half a minute; later ones read it from `.cache`. It is loaded whole, and past its edge is only haze.
 
-[Wide Alps.lterrain](Wide%20Alps.lterrain) is the same over 64 x 64 tiles, 65 x 65 km, of which only the part around the jet is in memory ([Large lands](../../../eng/terrain/README.md#large-lands)). Its first start takes about 5 minutes and 1.2 GB in `.cache`, later ones seconds. The war's road, yards and runway are its `ways`.
+[Wide Alps.lterrain](Wide%20Alps.lterrain) is of the same kind over 64 x 64 tiles, 65 x 65 km, with higher mountains, gullies in their steep faces (the "Crags" slider), a layered rock on them and slabs of it that stand out (the plants "outcrops", which face downhill), of which only the part around the jet is in memory ([Large lands](../../../eng/terrain/README.md#large-lands)). Its first start takes about 3 minutes and 1.4 GB in `.cache`, later ones seconds. The war's road, yards and runway are its `ways`.
 
 Agents fly it without a headset: `play_step`'s `headset` and `eye` ([tools/mcp](../../../tools/mcp/README.md#playing-the-game)). From the resting eyes the stick's grip is at `[0, -0.53, -0.36]`, and the throttle's at `[-0.33, -0.53, -0.10 - 0.22 * throttle]`.

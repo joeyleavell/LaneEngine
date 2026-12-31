@@ -12,7 +12,7 @@ import numpy as np
 
 GAME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAND = os.path.join(GAME, 'Wide Alps.lterrain')
-FROM, TO = (4128, 3552), (12704, 30144)   # near where the two sides begin
+FROM, TO = (2428, 5552), (-3968, 27776)   # near where the two sides begin
 SIDE, T, N = 65536, 256, 1024
 CELL = SIDE // N
 STEP = 50.0              # of the road's points in the game
