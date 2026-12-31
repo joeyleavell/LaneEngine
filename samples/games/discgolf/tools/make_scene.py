@@ -14,6 +14,7 @@ from make_test_glbs import Glb
 import random
 import golfers
 import landmarks
+import masonry
 import timber
 
 CLIFFS = sys.argv[1:2] == ['cliffs']
@@ -32,6 +33,9 @@ MATERIALS += [('Skin', [0.52, 0.31, 0.21], 0.6, 0.0), ('Trousers', [0.06, 0.07, 
 MATERIALS += [('Mando orange', [0.90, 0.24, 0.02], 0.5, 0.0)]
 # With pictures, which tools/timber.py paints
 FILES = {'Timber': 'assets/timber/Timber.lmat', 'Signs': 'assets/timber/%s.lmat' % SIGNS}
+if CLIFFS:   # and tools/masonry.py
+    MATERIALS += masonry.PLAIN
+    FILES.update((n, 'assets/timber/%s.lmat' % n) for n in masonry.MADE)
 MATERIALS += [(n, [1.0, 1.0, 1.0], 1.0, 0.0) for n in FILES]
 M = {m[0]: i for i, m in enumerate(MATERIALS)}
 
@@ -400,7 +404,7 @@ for name, numbers, shape, material in (
         add(name, -1, m, (0, -50, 0), components={'disc': dict(zip(('speed', 'glide', 'turn', 'fade'), numbers))})
 
 golfers.put(add, mesh, SHIRTS)
-landmarks.put(add, mesh, KEY, spots)
+landmarks.put(add, mesh, KEY, spots, block, beside, spun)
 
 g = Glb()
 gm, nodes, bounds = [], [], []
@@ -427,6 +431,8 @@ if not os.path.exists(painted) or open(painted).read() != str(zlib.crc32(asked.e
     timber.paint_wood(where)
     timber.paint_signs(where, SIGNS, signs, timber.pond_lines(land))
     open(painted, 'w', newline='\n').write(str(zlib.crc32(asked.encode())))
+if CLIFFS:
+    masonry.paint(where)
 env = json.load(open(os.path.join(GAME, 'scenes', FROM + 'light.lscene'), encoding='utf-8'))['environment']
 # The light and the air, over what the land's own scene has: a late afternoon. (Degrees: from 0
 # north over 90 east; up over the horizon.)
