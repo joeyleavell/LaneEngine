@@ -1,8 +1,8 @@
 """Writes the course's models (assets/models/course.glb), its boards and signs (assets/timber) and scene (scenes/course.lscene), from
 tools/holes.txt, and tools/spots.txt and scenes/light.lscene, which tools/course made. Running it again overwrites
-changes made to them in the editor.
+changes made to them in the editor. With `cliffs` it is the course by the sea, whose files are named so.
 
-    python samples/games/discgolf/tools/make_scene.py
+    python samples/games/discgolf/tools/make_scene.py [cliffs]
 """
 import json, math, os, sys, zlib
 
@@ -14,6 +14,10 @@ from make_test_glbs import Glb
 import random
 import timber
 
+CLIFFS = sys.argv[1:2] == ['cliffs']
+SEA = {'number': 1, 'low': 14.0}   # as tools/course/sites.lane has it: lower over the sea is out of bounds
+FROM = 'cliffs_' if CLIFFS else ''
+KEY, SIGNS = ('cliffs', 'Cliff signs') if CLIFFS else ('course', 'Signs')
 MATERIALS = [('Steel', [0.50, 0.51, 0.52], 0.38, 1.0), ('Yellow band', [0.85, 0.52, 0.03], 0.45, 0.0),
              ('Turf mat', [0.022, 0.030, 0.024], 0.95, 0.0),
              ('White', [0.8, 0.8, 0.78], 0.6, 0.0), ('Red', [0.70, 0.05, 0.04], 0.45, 0.0),
@@ -25,7 +29,7 @@ MATERIALS += [('Shirt %d' % (i + 1), list(c), 0.85, 0.0) for i, c in enumerate(S
 MATERIALS += [('Skin', [0.52, 0.31, 0.21], 0.6, 0.0), ('Trousers', [0.06, 0.07, 0.09], 0.9, 0.0)]
 MATERIALS += [('Mando orange', [0.90, 0.24, 0.02], 0.5, 0.0)]
 # With pictures, which tools/timber.py paints
-FILES = {'Timber': 'assets/timber/Timber.lmat', 'Signs': 'assets/timber/Signs.lmat'}
+FILES = {'Timber': 'assets/timber/Timber.lmat', 'Signs': 'assets/timber/%s.lmat' % SIGNS}
 MATERIALS += [(n, [1.0, 1.0, 1.0], 1.0, 0.0) for n in FILES]
 M = {m[0]: i for i, m in enumerate(MATERIALS)}
 
@@ -243,7 +247,7 @@ CAP = mesh('Marker cap', box(-0.046, 1.40, -0.046, 0.046, 1.46, 0.046), 'Red')
 add('Chain links', -1, mesh('Links', link, 'Steel'), (0, -50, 0))
 
 spots, stones, brambles = {}, [], []
-for line in open(os.path.join(HERE, 'spots.txt')):
+for line in open(os.path.join(HERE, FROM + 'spots.txt')):
     what, n, *at = line.split()
     at = tuple(map(float, at))
     if what == 'stone':
@@ -253,11 +257,11 @@ for line in open(os.path.join(HERE, 'spots.txt')):
     else:
         spots.setdefault((what, int(n)), []).append(at)
 # number: (par, wind, name, corners of another way)
-plan = {0: (3, 1.0, 'Practice range', [])}
+plan = {} if CLIFFS else {0: (3, 1.0, 'Practice range', [])}
 bounds_of = {0: 0.0}
 wide_of = {0: 34.0}
 mando_side = {}
-for line in open(os.path.join(HERE, 'holes.txt'), encoding='utf-8'):
+for line in open(os.path.join(HERE, FROM + 'holes.txt'), encoding='utf-8'):
     head, _, tail = line.partition(':')
     w = head.split()
     if w[:1] == ['hole']:
@@ -290,6 +294,8 @@ def beside(at, yaw, x, y, z):
 
 
 signs = {}
+if CLIFFS:
+    add('Sea Cliffs', -1, components={'course': SEA})
 
 
 def furnish(hole, tee, yaw, name, par, ways):
@@ -387,7 +393,7 @@ for _ in range(120):
     add('Cap', add('Stake', -1, STAKE, (0, -50, 0)), STAKE_CAP)
 # A red ring for every 25 m
 for k in range(1, 6):
-    for at in spots['marker', k]:
+    for at in spots.get(('marker', k), []):
         p = add('%d m' % (25 * k), -1, POST, at)
         add('Board', p, MARK_BOARD)
         add('Number', p, MARKS[k])
@@ -462,20 +468,20 @@ for name, (pos, nrm, idx, *uv), material in meshes:
     mid = [(a + b) / 2 for a, b in zip(lo, hi)]
     bounds.append([round(c, 4) for c in mid] + [round(max(math.dist(p, mid) for p in pos), 4)])
 os.makedirs(os.path.join(GAME, 'assets', 'models'), exist_ok=True)
-g.write(os.path.join(GAME, 'assets', 'models', 'course.glb'), {
+g.write(os.path.join(GAME, 'assets', 'models', KEY + '.glb'), {
     'scene': 0, 'scenes': [{'nodes': list(range(len(nodes)))}], 'nodes': nodes, 'meshes': gm,
     'materials': [{'name': n, 'pbrMetallicRoughness': {'baseColorFactor': [*c, 1.0], 'roughnessFactor': r, 'metallicFactor': m}}
                   for n, c, r, m in MATERIALS]})
 where = os.path.join(GAME, 'assets', 'timber')
 os.makedirs(where, exist_ok=True)
-land = os.path.join(GAME, 'Course.lterrain')
-painted, asked = os.path.join(where, 'signs.txt'), repr((signs, timber.pond_lines(land), open(timber.__file__).read()))
+land = os.path.join(GAME, 'Cliffs.lterrain' if CLIFFS else 'Course.lterrain')
+painted, asked = os.path.join(where, FROM + 'signs.txt'), repr((signs, timber.pond_lines(land), open(timber.__file__).read()))
 if not os.path.exists(painted) or open(painted).read() != str(zlib.crc32(asked.encode())):
     # (10 seconds: only when a hole or the painter changed)
     timber.paint_wood(where)
-    timber.paint_signs(where, signs, timber.pond_lines(land))
+    timber.paint_signs(where, SIGNS, signs, timber.pond_lines(land))
     open(painted, 'w', newline='\n').write(str(zlib.crc32(asked.encode())))
-env = json.load(open(os.path.join(GAME, 'scenes', 'light.lscene'), encoding='utf-8'))['environment']
+env = json.load(open(os.path.join(GAME, 'scenes', FROM + 'light.lscene'), encoding='utf-8'))['environment']
 # The light and the air, over what the land's own scene has: a late afternoon. (Degrees: from 0
 # north over 90 east; up over the horizon.)
 SUN_FROM, SUN_UP = 285.0, 23.0
@@ -497,15 +503,24 @@ env.update({
     'shadow_distance': 160.0,
     'bloom': 0.07,
 })
+if CLIFFS:
+    # Clear sea air, the sun lower over the water, and nothing that stands in the hollows
+    turn, up = math.radians(256.0), math.radians(25.0)
+    env.update({
+        'sun_toward': [math.sin(turn) * math.cos(up), math.sin(up), -math.cos(turn) * math.cos(up)],
+        'ev100': 13.1, 'air_mie': 1.3, 'air_distance': 1.0,
+        'fog_density': 0.0005, 'fog_height': 0.0, 'mist': False,
+        'shadow_distance': 200.0,
+    })
 text = json.dumps({'version': 1, 'environment': env}, indent=2)[:-2]
 for key, table in (
-        ('assets', [{'kind': 'file', 'path': 'assets/models/course.glb', 'bounds': [0, 0, 0, 3]}]
+        ('assets', [{'kind': 'file', 'path': 'assets/models/%s.glb' % KEY, 'bounds': [0, 0, 0, 3]}]
                    + [{'kind': 'material', 'path': p, 'bounds': [0, 0, 0, 0]} for p in FILES.values()]),
         ('materials', [{'name': n, 'base_color': [*c, 1.0], 'roughness': r, 'metallic': m,
                         **({'asset': 1 + list(FILES).index(n)} if n in FILES else {'model': 0, 'model_material': i})}
                        for i, (n, c, r, m) in enumerate(MATERIALS)]),
         ('meshes', [{'asset': 0, 'asset_mesh': i, 'bounds': b} for i, b in enumerate(bounds)]), ('entities', entities)):
     text += ',\n  "%s": [\n    ' % key + ',\n    '.join(json.dumps(r) for r in table) + '\n  ]'
-with open(os.path.join(GAME, 'scenes', 'course.lscene'), 'w', encoding='utf-8', newline='\n') as f:
+with open(os.path.join(GAME, 'scenes', KEY + '.lscene'), 'w', encoding='utf-8', newline='\n') as f:
     f.write(text + '\n}\n')
 print(len(entities), 'entities,', len(meshes), 'meshes,', sum(len(m[1][2]) // 3 for m in meshes), 'triangles')

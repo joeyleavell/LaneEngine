@@ -1,6 +1,6 @@
 # Disc golf
 
-A course of 18 holes in an oak wood, par 64 and 2.6 km, and a practice range, with seven discs that fly as real ones do, for one player or up to eight.
+A course of 18 holes in an oak wood, par 64 and 2.6 km, with a practice range, and the first three holes of one on sea cliffs, with seven discs that fly as real ones do, for one player or up to eight.
 
 After a fresh clone, make what is not in the repository (trees, materials, sounds), here in this folder:
 
@@ -31,16 +31,17 @@ or open `DiscGolf.lproject` in the editor and press Play.
 | M (held) | The map of the whole course: the land from above with every hole, where everyone is, and the holes played in the colors of the card. On a controller Back |
 | Backspace | The range, and back to the course; the card is kept. On a controller it is in the menu |
 | R | This hole again |
-| Escape | The menu: go on with a round, a new one, the range, others, quit |
+| Escape | The menu: go on with a round, a new one, the range, another course, others, quit |
 
 On a controller the right stick is the mouse and the right trigger its left button.
 
-The round, the best at each hole, the best round and the longest throws on the range are kept in `Saved Games\DiscGolf\scores.txt`. In the editor there is no menu and nothing is kept.
+The round, the best at each hole, the best round (each course has its own) and the longest throws on the range are kept in `Saved Games\DiscGolf\scores.txt`. In the editor there is no menu and nothing is kept.
 
 After 15 throws at a hole the disc is picked up. These cost one throw each, and a card says so:
 
 - *Out of bounds*: a disc that comes to rest past the red and white stakes beside the hole. One plays on from a step inside of where it went out. Only where it ends counts, not where it flies.
 - *Water*: from where it crossed the pond's shore.
+- *Over the edge*, on the sea cliffs: the cliff's face and all that lies at its foot are out of bounds too, inside the stakes or not. From the last safe ground it flew over, also when the sea took it.
 - *Brambles*: patches of thorns beside some fairways, that also stop a disc. From beside them.
 - *Mandos*: on holes 3, 6, 8 and 13 a tree with a sign has to be passed on the side its arrow points to. From the drop zone before it, and a basket hit after missing it does not count. A disc that comes back over the line is good again.
 - *Off the land*: again from the same place.
@@ -66,7 +67,11 @@ The first player decides on the hole, the range and a new round. Leaving a frien
 
 `discgolf.exe DiscGolf.lproject --server` is a server that nobody plays on, and `--join LINK --name Ann` joins from the command line.
 
-## The course
+## The courses
+
+Escape, Course: the other one. The game closes and starts again there, as a program has one scene; a round begun alone is kept and goes on when one is back. While others may join it stays where it is, and who joins a game on another course goes there by itself.
+
+### Oak Wood
 
 | Hole | Par | Meters | |
 |---|---|---|---|
@@ -88,6 +93,16 @@ The first player decides on the hole, the range and a new round. Leaving a frien
 | 16 The Edge | 3 | 119 | Off the high top |
 | 17 Last Bank | 3 | 85 | Water behind the basket |
 | 18 Homeward | 5 | 295 | Down and home |
+
+### Sea Cliffs
+
+45 m over the sea, no trees in the way and a strong wind off the water, into one's face and a little from the right on the first and the third hole, from the right on the second.
+
+| Hole | Par | Meters | |
+|---|---|---|---|
+| 1 First Breath | 3 | 109 | Along the edge, and toward it |
+| 2 Cut the Corner | 4 | 195 | Around the cove, or straight across it |
+| 3 Land's End | 3 | 103 | 21 m down the headland |
 
 ## The discs
 
@@ -123,6 +138,7 @@ The numbers are the `Disc` component's: change them in the Inspector in Play and
 - [src/putt.lane](src/putt.lane): putting.
 - [src/rivals.lane](src/rivals.lane): the computer's players.
 - [src/course_map.lane](src/course_map.lane): the map of the whole course.
+- [src/courses.lane](src/courses.lane): the courses and the way from one to the other (`Wish.scene` in [eng/game/lobby.lane](../../../eng/game/lobby.lane)). A scene with a `Course` component is by the sea.
 - [assets/recipes/sfx.lane](assets/recipes/sfx.lane): the sounds.
 
 For tools, `--command` (and the editor's `game_command`) takes `hole 1`, `disc 4`, `aim -3 2` (degrees to the right and up) `throw 80 10` (percent of power, degrees of hyzer), `wait 5` (seconds) and `pick 2` (a line of the menu). Each waits for the one before, and a throw for one's turn.
@@ -138,7 +154,18 @@ python tools/make_scene.py
 
 The first takes a few seconds: it makes the engine's "Oak wood", 1024 m a side, levels and mows the holes, lets clover, tired grass, worn paths and a longer edge into what is mown (`vary`), digs the ponds, and writes `Course.lterrain`, its tiles and `scenes/light.lscene`, and it paints the picture the maps are drawn on (`maps/course.png`; `course picture` paints only that). The second writes the models and `scenes/course.lscene`, and sets the light and the air: a low late sun, haze with sunbeams, mist in the hollows and light bounced off the ground (`env.update` in [tools/make_scene.py](tools/make_scene.py); it runs in a second, then start the game again). It also builds the wooden tees, signs, benches, fences and bridges and paints the signs with each hole's map ([tools/timber.py](tools/timber.py), into `assets/timber`; it needs Pillow and the font Rockwell Bold). Both write over what was changed by hand in those files.
 
+The sea cliffs are made the same way from [tools/cliffs_holes.txt](tools/cliffs_holes.txt), into files whose names begin with `cliffs`:
+
+```
+lane-out\course\course.exe land cliffs
+python tools/make_scene.py cliffs
+```
+
+What grows there, the cliffs' shape, and the sea around it are in [tools/course/sites.lane](tools/course/sites.lane) (`dress_cliffs`, `sink_edges`, `pour_sea`); `course make cliffs` also bakes plants and materials that are new.
+
 ## Not there yet
+
+- The sea cliffs have three holes of 18.
 
 - Players are simple figures: they do not walk, and only their arm moves.
 - The menu's own keys are the mouse, the arrows and E; a name can only be typed on a keyboard.

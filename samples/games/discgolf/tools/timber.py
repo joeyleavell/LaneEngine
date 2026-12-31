@@ -343,7 +343,7 @@ def fitted(d, text, box, size):
         size -= 2
 
 
-def paint_signs(where, holes, ponds):
+def paint_signs(where, sheet, holes, ponds):
     """holes: number: (name, par, meters, half width, [ways of points, the first from tee to basket])."""
     # Twice as large and then made small, for clean edges
     big = tuple(2 * c for c in SHEET)
@@ -419,7 +419,7 @@ def paint_signs(where, holes, ponds):
     edge = ImageChops.subtract(cut.filter(ImageFilter.MaxFilter(3)), cut)   # burnt at its edge
     color = Image.composite(Image.new('RGB', SHEET, (28, 18, 11)), color, edge.point([i // 2 for i in range(256)]))
     deep = ImageChops.subtract(g.point([150 + i // 6 for i in range(256)]), cut.point([i // 3 for i in range(256)]))
-    save(where, 'Signs', color, normals(deep.filter(ImageFilter.GaussianBlur(1.0)), 2.2), 0.7)
+    save(where, sheet, color, normals(deep.filter(ImageFilter.GaussianBlur(1.0)), 2.2), 0.7)
 
 
 def pond_lines(terrain):
