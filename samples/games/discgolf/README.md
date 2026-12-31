@@ -50,6 +50,26 @@ Both maps show the stakes, the brambles and the mandos.
 
 The stream is not a pond: play it as it lies. A disc that stays on a footbridge, or under one, is played from the bridge's nearer end, for nothing. Where a disc lies against a tree one stands a step or a few aside, no nearer to the basket, for nothing. What the chains hold is in. Every hole has its own share of the wind, less in the woods and more on the ridges (`Tee`, Wind).
 
+## Time and weather
+
+Escape, Time and weather. The first player chooses, at any time, and it is the same for all; what was chosen last is there again the next time (a `sky` line in `scores.txt`).
+
+- **Time of day**: morning, midday, late afternoon (the course as it is by itself), dusk or night. **Clock** lets it go by, an hour every five minutes.
+- **Night**: the moon and the stars, and light where one needs it. Discs glow in their own colors and shine on the grass about them, the hole's basket has a ring of light, the stakes and mandos glow, two small lamps stand at the tee, and a throw leaves a trail of light. It begins at dusk.
+- **Weather**: clear, breezy, fog, rain, storm, or changing: another one every two or three minutes.
+- **Time of year**, in the woods: summer, early autumn or autumn, with colored crowns and leaves in the wind. Grass keeps its color.
+
+What it does to a throw:
+
+| | Wind (woods, cliffs) | |
+|---|---|---|
+| Breezy | x 1.7, x 1.35 | |
+| Fog | x 0.35, x 0.4 | A basket 100 m away is hidden; its marker over the picture stays |
+| Rain | x 1.25, x 1.15 | Wet: a disc slides about 40% farther on its belly and hops less. About one harder throw in six slips: 1 to 4 degrees off the line and 3 to 12% slower. Tosses and putts do not slip |
+| Storm | x 2.4, x 1.7 | Wet, one in four slips, and the wind goes slowly round, up to 50 degrees to each side |
+
+The wind's dial, the guide and the computer's players know the wind as it is now and the wet ground; nobody knows of a slip before it happens. After rain that ends by itself it takes about two minutes to dry.
+
 ## Computer opponents
 
 Escape, Computer opponents: four who play the round with you, any of them at once. Moss is safe and steady, Juniper throws all out, Reed bends discs around things and Flint has a short arm but putts well. The camera is with them for their turn (Shift stays with oneself). A click while they are at it hurries them. Who played last is there again the next time; on a round one goes on with, their card starts anew. They think with the guide's flight and then their hand shakes a little: how much, and all else that tells them apart, is in `style_of` ([src/rivals.lane](src/rivals.lane)).
@@ -63,7 +83,7 @@ Escape, Play with others:
 - **Join a friend** takes the link from the clipboard. Everyone needs the same build of the game.
 - **Throws** is in turns, or all at once. In turns the best of the hole before begins at the tee, and then the one farthest from the basket throws; the camera goes with them. One who has not thrown for 45 seconds holds nobody up.
 
-The first player decides on the hole, the range and a new round. Leaving a friend's game brings back your own as it was.
+The first player decides on the hole, the range, a new round, the time and the weather. Leaving a friend's game brings back your own as it was.
 
 `discgolf.exe DiscGolf.lproject --server` is a server that nobody plays on, and `--join LINK --name Ann` joins from the command line.
 
@@ -138,12 +158,15 @@ The numbers are the `Disc` component's: change them in the Inspector in Play and
 - [src/putt.lane](src/putt.lane): putting.
 - [src/rivals.lane](src/rivals.lane): the computer's players.
 - [src/golfer.lane](src/golfer.lane): the players' bodies ([tools/golfers.py](tools/golfers.py) makes them).
-- [src/season.lane](src/season.lane) and [src/sky.lane](src/sky.lane): where a tournament season and the time and weather will be. The game asks both already; neither does anything yet.
+- [src/season.lane](src/season.lane): where a tournament season will be. The game asks it already; it does nothing yet.
+- [src/sky.lane](src/sky.lane): the time of day, the weather and the time of year. The server has what was chosen and when; the wind (`sky_wind`, `sky_veer`), the wet (`wet_now`, `sky_turf`) and a slip (`sky_release`) come from that and the step's number, so they are the same on every PC and in a replay.
+- [src/sky_light.lane](src/sky_light.lane): what is seen of it. Everything goes out from the light the scene has (`make_scene.py`), which is what clear late afternoons look like. The sun's way is `sun_at`, the exposure `ev_at`, and what each weather adds stands in `show_sky`, a number for each of the five.
+- [src/sky_night.lane](src/sky_night.lane): what glows (`glows`, by the material's name) and how much light it gives (`draw_sky`), the trail, rain, rings on ponds and fireflies ([assets/effects](assets/effects)). [tools/night.py](tools/night.py) makes the stars and the lamps. [src/sky_sound.lane](src/sky_sound.lane): rain, thunder, crickets and an owl.
 - [src/course_map.lane](src/course_map.lane): the map of the whole course.
 - [src/courses.lane](src/courses.lane): the courses and the way from one to the other (`Wish.scene` in [eng/game/lobby.lane](../../../eng/game/lobby.lane)). A scene with a `Course` component is by the sea.
 - [assets/recipes/sfx.lane](assets/recipes/sfx.lane): the sounds.
 
-For tools, `--command` (and the editor's `game_command`) takes `hole 1`, `disc 4`, `aim -3 2` (degrees to the right and up) `throw 80 10` (percent of power, degrees of hyzer), `wait 5` (seconds) and `pick 2` (a line of the menu). Each waits for the one before, and a throw for one's turn.
+For tools, `--command` (and the editor's `game_command`) takes `hole 1`, `disc 4`, `aim -3 2` (degrees to the right and up) `throw 80 10` (percent of power, degrees of hyzer), `wait 5` (seconds) and `pick 2` (a line of the menu). Each waits for the one before, and a throw for one's turn. At once: `time 5` (1 morning to 5 night), `clock 1` (the hours go by), `weather 4` (1 clear, 2 breezy, 3 fog, 4 rain, 5 storm, 6 changing) and `autumn 3` (1 summer to 3 autumn).
 
 ## The land
 
