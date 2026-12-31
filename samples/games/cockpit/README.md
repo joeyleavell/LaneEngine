@@ -92,6 +92,35 @@ Two pairs of their jets ([src/planes.lane](src/planes.lane)) patrol to and fro a
 
 The War component of the scene has where the front starts, both strengths and how often convoys leave. [tools/lay_war.py](tools/lay_war.py) laid out the road, the posts and the airfield; it wants the land's heights, so run it only to lay them out anew or after changing the land's shape, and `tools/make_scene.py` after it.
 
+## Two players
+
+Two can fly, a jet each: the one who hosts in gray, the one who joins in sand. The `DUO` page is behind the `WAR` button: press it twice.
+
+- `HOST` opens your game to other PCs, then `LINK` puts the link for your friend on the clipboard. Over the internet your router has to pass UDP port 27960 on to your PC. `PC` opens it on this PC only.
+- `JOIN` takes the link your friend sent from the clipboard. `LEAVE` goes back to your own game.
+- `SEL` picks a scenario, `FLY` begins it for both, `END` stops it. After one is over, `FLY` begins it again with the places changed, and `SEL` goes back to the list.
+
+To try it with two windows on one PC, press `PC` in the first and start the second with `--join 127.0.0.1:27960 --name Bob`. `--server` runs a game nobody sits in.
+
+| Scenario | What to do | Alone |
+| --- | --- | --- |
+| Fingertip, Trail, Spread, Follow me | Keep your place beside or behind the leader; the score is the share of the time you were in it | a robot leads |
+| Join up | Get to the leader's wing from 5 km away and stay 5 seconds | a robot leads |
+| Dual takeoff | Roll and lift off together and stay close to 1000 ft | a robot flies beside you |
+| Pair landing | Touch down side by side at one time | |
+| Best landing | Soft, in the middle, at the marks | yes |
+| Valley race, Low race | 14 gates over the road; a missed one costs 5 seconds | against the clock |
+| Bomb contest | Six bombs each on one mark | yes |
+| Pair strike | Hit five of the enemy's targets together: what one's radar finds, both see | yes |
+| Hide and seek | One hides behind the mountains, the other has to hold a radar lock for 4 seconds | a robot hides |
+| Tag | Keep the other before your nose, within 1 km, for 10 seconds in all | a robot flees |
+
+The races and the pair strike are only in the scene with the war. The HUD says how it goes under everything else, and a diamond marks what to fly to. In a formation it says which way your place is, in meters: `R5 UP2 FWD12`.
+
+How it works ([src/wing.lane](src/wing.lane), [src/duo.lane](src/duo.lane)): each PC flies its own jet and sends where it is, 24 bytes a step, so flying never waits for the network. The server passes that on and has the war, the hits and the scenarios. The other jet is shown where it must be by now, from its speed and its turn. The two cannot collide.
+
+The host's war is the one both fly in, and the one that is saved. For tools: `--command "fly FINGERTIP"`, `--command "page 0 5"`.
+
 ## The radar
 
 [src/radar.lane](src/radar.lane): a beam sweeps 60 degrees to each side in a second and a half and finds the targets within its range that no land hides (trees do not hide them). The green picture is what the land sends back, painted as the beam goes by; behind a hill it stays black. A target that is not seen again leaves the page after five seconds.
@@ -108,13 +137,13 @@ Jets are red arrowheads that point the way they fly. `AIR` leaves only them on t
 - `MAP`: the land from above, the way the jet points up. `RNG` steps through 2, 4, 8, 16 and 32 km to the outer ring. `TER` paints land as high as the jet red, and land less than 150 m under it amber.
 - `RDR`: what the radar sees, ahead is up. `RNG` steps through 4, 8 and 16 km, `LCK` locks the next target, `AIR` leaves only the jets.
 - `ENG`: throttle and engine (the mark is where the afterburner lights), G with the most and least so far (`CLR` clears them), the fuel, how fast it burns and how many minutes that leaves. `PNT` opens the jet's paint.
-- `WAR`: the front and the missions ([The war](#the-war)).
+- `WAR`: the front and the missions ([The war](#the-war)). Pressed again it is `DUO`: a second player and the scenarios ([Two players](#two-players)).
 
 The map's picture is made once, from the land as it is when the game starts. The screens are redrawn in turn, one a frame.
 
 ## The liveries
 
-`PNT` on the `ENG` page shows the jet's paint: a picture, its name and its squadron. `PREV` and `NEXT` step through the twelve and paint the jet at once, `BACK` goes back to `ENG`. The one picked is kept in `Saved Games\Cockpit\jet.txt` and is there at the next start; the editor neither reads nor writes it.
+`PNT` on the `ENG` page shows the jet's paint: a picture, its name and its squadron. `PREV` and `NEXT` step through the twelve and paint the jet at once, `BACK` goes back to `ENG`. The one picked is kept in `Saved Games\Cockpit\jet.txt` and is there at the next start; the editor neither reads nor writes it. Two players see each other's. Until a player has picked one, the host has `GRANITE` and the second player, or a robot, `DUNE` (`HARBOR` if the other has that).
 
 [src/liveries.lane](src/liveries.lane): a livery is a number, from 0. `dress(c, w, root, livery)` puts one on any jet of the scene, from `pose`; each jet has its own. The squadrons and marks are made up, and new ones should be too.
 
@@ -143,7 +172,7 @@ python tools\make_cockpit.py
 python tools\make_scene.py
 ```
 
-The second overwrites changes made to the scene in the editor. The places of the stick, the throttle, the gear's handle and the screens' buttons are also in `src/`, as the top of the script says. There is no glass in the canopy.
+The second overwrites changes made to the scene in the editor. The places of the stick, the throttle, the gear's handle and the screens' buttons are also in `src/`, as the top of the script says. There is no glass in the canopy of your own jet; the others' have it (`Bubble`). From outside it is much like an F/A-18.
 
 ## The land
 
